@@ -251,10 +251,27 @@ pub(crate) struct LanguageTaskCliOptions {
     pub(crate) task: Option<TranscriptionTask>,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum SkillTopic {
+    /// File, batch, alignment, capture, and model management examples.
+    Workflows,
+    /// Local HTTP endpoints and request/response formats.
+    Http,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Print the agent guide bundled with this executable.
+    Skill {
+        #[arg(value_enum)]
+        topic: Option<SkillTopic>,
+    },
     /// List installed model packs.
-    List,
+    List {
+        /// Emit an array of installed pack records.
+        #[arg(long)]
+        json: bool,
+    },
     /// Search the model catalog for models you can pull.
     Search {
         /// Optional name or family filter.
@@ -309,6 +326,9 @@ pub(crate) enum Command {
     Show {
         /// A model id, or a path to a local `.oasr` pack.
         target: String,
+        /// Emit one exact model ID as JSON (catalog lookup only).
+        #[arg(long)]
+        json: bool,
     },
     /// Validate and inspect local OpenASR model packs (`.oasr`).
     ModelPack {

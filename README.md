@@ -80,6 +80,8 @@ openasr align recording.wav --transcript script.txt -f srt -o recording.srt
 
 See [Quickstart](docs/QUICKSTART.md) for a guided walkthrough, or run `openasr --help`.
 
+Using Codex or Claude Code? Install the [OpenASR Skill](docs/AGENT_INTEGRATION.md#1-skill-cli-path), then ask it to transcribe a local recording and quote a timestamped segment. Run `openasr skill` to read the guide bundled with your CLI.
+
 ### Local API
 
 ```bash

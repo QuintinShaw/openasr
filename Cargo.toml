@@ -34,7 +34,7 @@ axum = { version = "0.8", features = ["multipart", "ws"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 indicatif = "0.17"
 cpal = { version = "0.17.3", default-features = false }
-ed25519-dalek = { version = "2.2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
 futures-util = "0.3"
 libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry"] }
@@ -76,7 +76,7 @@ rubato = "0.15"
 # libsqlite3-sys' build script) so the daemon history store needs no system
 # libsqlite3 -- matches the rest of this workspace's "vendor the native deps"
 # posture (see ggml git submodule in openasr-core).
-rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
 rustls = "0.23.46"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

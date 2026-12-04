@@ -7,11 +7,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 
+- Update the Ed25519, bundled SQLite, and URL dependencies to patched versions.
+
 - Update the QUIC, TLS/certificate, Tokio, ZIP and Windows audio dependencies
   to patched releases. ZIP extraction retains the existing path, file-type
   and signed unpacked-size checks.
 
 ### Added
+
+- CLI: `openasr skill` prints the running binary's guide for agents.
+  `openasr list --json` reports installed packs, and `openasr show MODEL --json`
+  looks up an exact catalog ID with download, license, and minimum-version details.
 
 - API: `POST /v1/audio/transcriptions` and `/v1/audio/translations` accept
   opt-in `return_speaker_embeddings=true` with `diarize=true` and

@@ -372,6 +372,7 @@ pub(crate) fn bench_receipt_short_audio(
         },
         options.model_pack,
         &config,
+        false,
     )?;
 
     // Native without a resolved pack cannot bind content bytes; fail closed.

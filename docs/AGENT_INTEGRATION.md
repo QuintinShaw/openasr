@@ -23,25 +23,31 @@ convention: any file host on GitHub is a valid registry entry, no separate
 publishing step. Install it into a project with:
 
 ```bash
+npx skills add QuintinShaw/openasr --skill openasr --agent codex
 npx skills add QuintinShaw/openasr --skill openasr --agent claude-code
 # or interactively: npx skills add QuintinShaw/openasr
 ```
 
-This copies the whole skill directory -- `SKILL.md` plus
-`references/http-api.md` -- into the agent's local skills directory (for
-example `.claude/skills/openasr/` for Claude Code). Verified locally with
-`npx skills add <path-to-checkout> --skill openasr --agent claude-code`,
-which installs both files under `./.claude/skills/openasr/`. The Skill
-teaches the agent the `openasr` CLI surface: `transcribe`, `align`, `live`,
-`search`/`pull`/`list`, `serve`, and `apikey`, including expected output
-shapes and common failure modes (missing model, `--offline` fail-closed,
-unsupported codecs needing a converter); the reference file carries the HTTP API
-parameter matrix so it only enters the agent's context when needed
-(progressive disclosure).
+Install the CLI separately using the [CLI quickstart](../README.md#cli-quickstart).
+The entry Skill resolves the active executable and runs `openasr skill` to
+load the first-transcription guide built into that binary. It checks this
+capability directly because a different installation can shadow a new build
+on PATH. In the agent, ask to transcribe a local audio file and return the
+JSON file plus a timestamped quotation.
 
-Prerequisite: the `openasr` binary must be on `PATH` (`cargo install
---path crates/openasr-cli` from a source checkout, or a released binary).
-The Skill itself does not install OpenASR.
+- `openasr list --json` returns installed pack records (an array, including
+  `model_id` and quantized `pull`). Empty is `[]`.
+- `openasr show ID --json` returns one exact catalog/registry ID. An unknown
+  ID fails with a nonzero status. Catalog-specific fields are null for
+  registry-only cards. Before proposing a download, inspect
+  `update_required_to` (null when no update is required) and
+  `requires_license_acceptance` with `license_url`. In an offline workflow
+  set `OPENASR_OFFLINE=1` for all discovery commands. A remote catalog
+  override uses its verified local cache; a fresh home can still use the
+  built-in signed catalog for the official source. Use `search` for partial names and plain `show PATH`
+  for inspecting a local pack.
+- `openasr skill workflows` and `openasr skill http` print the matching
+  extended guides. The CLI reports its own version at both ends of each guide.
 
 ## 2. Local HTTP API path
 

@@ -150,7 +150,7 @@ async fn main() {
 fn command_reads_the_model_store(command: &Command) -> bool {
     matches!(
         command,
-        Command::List
+        Command::List { .. }
             | Command::Pull { .. }
             | Command::Rm { .. }
             | Command::Doctor
@@ -210,6 +210,23 @@ fn migrate_model_store_once() {
 
 async fn run() -> Result<()> {
     let command = match Cli::parse().command {
+        Command::Skill { topic } => {
+            let guide = match topic {
+                None => include_str!("../../../skills/openasr/references/first-transcription.md"),
+                Some(SkillTopic::Workflows) => {
+                    include_str!("../../../skills/openasr/references/workflows.md")
+                }
+                Some(SkillTopic::Http) => {
+                    include_str!("../../../skills/openasr/references/http-api.md")
+                }
+            };
+            let version = env!("CARGO_PKG_VERSION");
+            println!(
+                "[openasr:skill] CLI {version}\n\n{}\n[openasr:skill] end {version}",
+                guide.trim_end()
+            );
+            return Ok(());
+        }
         Command::MemoryPressureHelper {
             parent_pid,
             candidate_required_bytes,
@@ -325,8 +342,13 @@ async fn run() -> Result<()> {
         migrate_model_store_once();
     }
     match command {
-        Command::List => pull_cli::list_installed(),
-        Command::Search { query } => search_models(query.as_deref()),
+        Command::Skill { .. } => unreachable!("handled before runtime initialization"),
+        Command::List { json } => pull_cli::list_installed(json),
+        Command::Search { query } => {
+            tokio::task::spawn_blocking(move || search_models(query.as_deref()))
+                .await
+                .context("openasr search worker task failed")?
+        }
         Command::Pull {
             reference,
             quant,
@@ -355,7 +377,11 @@ async fn run() -> Result<()> {
         Command::Config { command } => config_command(command),
         Command::Doctor => doctor(),
         Command::Verify { path } => model_pack_cli::validate_model_pack_path_command(&path),
-        Command::Show { target } => show_model(&target),
+        Command::Show { target, json } => {
+            tokio::task::spawn_blocking(move || show_model(&target, json))
+                .await
+                .context("openasr show worker task failed")?
+        }
         Command::ModelPack { command } => model_pack_command(command),
         Command::BackendPlugin { .. } => unreachable!("handled before runtime initialization"),
         Command::MemoryPressureHelper { .. } => {
@@ -649,8 +675,8 @@ async fn run() -> Result<()> {
 }
 
 fn search_models(query: Option<&str>) -> Result<()> {
-    // Offline by design: the derived registry comes from the local/embedded signed
-    // catalog (no network), so `openasr search` never triggers a download.
+    // The default listing uses a verified local/embedded catalog. Only an
+    // explicit remote catalog override outside offline mode can fetch metadata.
     //
     // A catalog load failure degrades to the builtin registry rather than
     // failing the command (this is a read-only listing command, not `serve`,
@@ -678,18 +704,22 @@ fn search_models(query: Option<&str>) -> Result<()> {
     };
     let cards = runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
     let needle = query.map(|q| q.to_ascii_lowercase());
+    print_model_table(cards.iter().filter(|card| {
+        needle.as_deref().is_none_or(|needle| {
+            format!("{} {} {}", card.id, card.family_name(), card.display_name)
+                .to_ascii_lowercase()
+                .contains(needle)
+        })
+    }));
+    Ok(())
+}
+
+fn print_model_table<'a>(cards: impl IntoIterator<Item = &'a ModelCard>) {
     println!(
         "{:<30} {:<24} {:<10} {:<7} {:<14} {:<10} {:<10} {:<14} {:<28} DISPLAY NAME",
         "ID", "FAMILY", "TAG", "DEFAULT", "BACKEND", "FORMAT", "QUANT", "SIZE", "QUALITY"
     );
     for card in cards {
-        if let Some(needle) = needle.as_deref() {
-            let hay = format!("{} {} {}", card.id, card.family_name(), card.display_name)
-                .to_ascii_lowercase();
-            if !hay.contains(needle) {
-                continue;
-            }
-        }
         let family = card.family_name();
         let tag = card.variant_tag().unwrap_or("-");
         let default = if card.is_default_variant() {
@@ -713,21 +743,70 @@ fn search_models(query: Option<&str>) -> Result<()> {
             card.display_name
         );
     }
-    Ok(())
 }
 
 /// Shows details for a model id (its catalog card) or a local `.oasr` pack file.
 /// A path ending in `.oasr` is probed via ggml; anything else is treated as a
 /// model id and matched against the catalog.
-fn show_model(target: &str) -> Result<()> {
-    let path = std::path::Path::new(target);
+fn show_model(target: &str, json: bool) -> Result<()> {
+    let path = Path::new(target);
     if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("oasr") {
+        if json {
+            bail!("--json expects a catalog model ID. To inspect a local pack, omit --json.");
+        }
         return model_pack_cli::inspect_model_pack_path_command(path);
     }
-    search_models(Some(target))?;
-    // Follow the model table with its advertised source-language facts (codes,
-    // policy, default) so `openasr show <id>` documents what `--language` accepts.
-    print_model_language_details(target);
+
+    let home = openasr_home()?;
+    let catalog = match load_cli_model_catalog(&home)? {
+        Some(catalog) => catalog,
+        None => openasr_core::load_embedded_signed_catalog(&home)?,
+    };
+    let cards = runtime_registry(Some(&catalog)).context("Could not load model registry")?;
+    let card = cards
+        .iter()
+        .find(|card| card.id == target)
+        .with_context(|| {
+            format!("Unknown model ID '{target}'. Use `openasr search` to find a catalog ID.")
+        })?;
+    let model = catalog
+        .models
+        .iter()
+        .find(|model| model.public && model.id == card.id);
+    if json {
+        let update_required_to = model.and_then(|model| match model.availability() {
+            openasr_core::ModelAvailability::Available => None,
+            openasr_core::ModelAvailability::RequiresUpdate {
+                min_cli_version, ..
+            } => Some(min_cli_version),
+        });
+        let requires_license_acceptance = model.map(|model| {
+            openasr_core::model_install_license_decision(&model.license_class, false)
+                == openasr_core::ModelInstallLicenseDecision::ExplicitAcceptanceRequired
+        });
+        let details = serde_json::json!({
+            "id": card.id,
+            "display_name": card.display_name,
+            "languages": card.languages,
+            "license": card.license,
+            "license_url": model.map(|m| m.license_url.as_str()),
+            "requires_license_acceptance": requires_license_acceptance,
+            "update_required_to": update_required_to,
+            "kind": model.map(|m| m.kind),
+            "language_mode": model.and_then(|m| m.language_mode),
+            "language_default": model.and_then(|m| m.language_default.as_deref()),
+            "word_timestamp_source": model.and_then(|m| m.word_timestamp_source),
+            "quants": model.map(|m| m.quants.iter().map(|q| serde_json::json!({
+                "pull": q.pull, "size_bytes": q.size_bytes, "recommended": q.recommended,
+            })).collect::<Vec<_>>()),
+        });
+        println!("{}", serde_json::to_string(&details)?);
+    } else {
+        print_model_table([card]);
+        if let Some(model) = model {
+            print_model_language_details(model);
+        }
+    }
     Ok(())
 }
 
@@ -1205,7 +1284,7 @@ fn normalize_language_hint(language: Option<String>) -> Option<String> {
 /// snapshot can't be read/verified, in which case callers fall back to core's
 /// fail-closed executor seam. Language validation must never add a download.
 fn offline_language_catalog(home: &Path) -> Option<openasr_core::ModelCatalog> {
-    if let Ok(Some(catalog)) = load_cli_model_catalog(home) {
+    if let Ok(Some(catalog)) = load_cli_model_catalog_for_run(home, true) {
         return Some(catalog);
     }
     openasr_core::load_embedded_signed_catalog(home).ok()
@@ -1275,21 +1354,7 @@ fn language_mode_label(mode: Option<openasr_core::CatalogLanguageMode>) -> &'sta
     }
 }
 
-/// Print the catalog's advertised source-language facts for a model id -- the
-/// selectable `--language` codes, the per-request selection policy
-/// (`language_mode`), and the conditioned/default language. Best-effort and
-/// network-free: silent when the ref matches no public catalog model (a
-/// local-only / staged pack) or no catalog is available.
-fn print_model_language_details(target: &str) {
-    let Ok(home) = openasr_home() else {
-        return;
-    };
-    let Some(catalog) = offline_language_catalog(&home) else {
-        return;
-    };
-    let Some(model) = catalog.resolve_public_model(target) else {
-        return;
-    };
+fn print_model_language_details(model: &openasr_core::CatalogModel) {
     println!();
     println!("Languages for {}:", model.id);
     println!("- codes: {}", model.languages.join(", "));
@@ -1390,6 +1455,7 @@ fn transcribe(
         &options.runtime_paths,
         options.model_pack,
         &config,
+        options.consent.offline,
     )?;
     ensure_cli_diarization_packs_installed(
         native_execution_services,
@@ -1896,6 +1962,7 @@ mod tests {
             BackendKind::Mock,
             Some(Path::new("model.gguf")),
             &OpenAsrConfig::default(),
+            false,
         )
         .unwrap_err()
         .to_string();
@@ -1915,6 +1982,7 @@ mod tests {
             BackendKind::Native,
             Some(&pack_root),
             &OpenAsrConfig::default(),
+            false,
         )
         .expect("native local source should resolve without eager model-id probing");
         assert_eq!(source.model_id, NATIVE_RUNTIME_MODEL_ID_AUTO);
@@ -1929,6 +1997,7 @@ mod tests {
             BackendKind::Mock,
             None,
             &OpenAsrConfig::default(),
+            false,
         )
         .expect("local catalog should resolve qwen alias for mock backend");
 
@@ -1948,6 +2017,7 @@ mod tests {
             BackendKind::Native,
             Some(&pack_root),
             &OpenAsrConfig::default(),
+            false,
         )
         .expect("local catalog should resolve qwen alias for native backend");
 
