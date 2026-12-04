@@ -157,9 +157,13 @@ pub(crate) fn automatic_pull_license_refusal(resolved: &ResolvedCatalogPull) -> 
     }
 }
 
-pub(crate) fn list_installed() -> Result<()> {
+pub(crate) fn list_installed(json: bool) -> Result<()> {
     let home = openasr_home()?;
     let packs = list_installed_packs(home)?;
+    if json {
+        println!("{}", serde_json::to_string(&packs)?);
+        return Ok(());
+    }
     if packs.is_empty() {
         println!("No models installed. Pull one with: openasr pull qwen3-asr-0.6b");
         return Ok(());

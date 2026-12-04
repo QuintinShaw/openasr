@@ -327,6 +327,190 @@ fn write_gated_catalog_fixture(path: &std::path::Path) {
 }
 
 #[test]
+fn agent_skill_is_version_bound_and_needs_no_model_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let unusable_home = temp.path().join("file");
+    std::fs::write(&unusable_home, b"not a directory").unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    for (args, expected) in [
+        (vec!["skill"], "openasr list --json"),
+        (vec!["skill", "workflows"], "openasr align"),
+        (vec!["skill", "http"], "/v1/audio/transcriptions"),
+    ] {
+        let result = openasr_with_home(&unusable_home)
+            .args(args)
+            .assert()
+            .success();
+        let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+        assert!(output.starts_with(&format!("[openasr:skill] CLI {version}\n")));
+        assert!(output.contains(expected));
+        assert!(
+            output
+                .trim_end()
+                .ends_with(&format!("[openasr:skill] end {version}"))
+        );
+    }
+}
+
+#[test]
+fn agent_list_json_discovers_a_pack_from_a_pre_content_store_install() {
+    let home = tempfile::tempdir().unwrap();
+    let model = "whisper-runtime";
+    let dir = home.path().join("models").join(model).join("q8_0");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pack = dir.join("fixture.oasr");
+    write_tiny_gguf_runtime_source(
+        &pack,
+        &TinyGgufFixtureSpec::whisper_oasr_v1_graph_ready_for_runtime_fail_closed(model),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&pack).unwrap();
+    let legacy = json!({
+        "model_id": model, "display_name": model, "quant": "q8_0", "suffix": "q8",
+        "pull": "whisper-runtime:q8", "filename": "fixture.oasr", "path": pack,
+        "url": "https://example.invalid/fixture.oasr", "hf_revision": "test",
+        "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        "size_bytes": bytes.len(), "installed_at_unix_seconds": 1,
+    });
+    std::fs::write(
+        dir.join("installed.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+
+    let result = openasr_with_home(home.path())
+        .args(["list", "--json"])
+        .assert()
+        .success();
+    let packs: Vec<openasr_core::InstalledPack> =
+        serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].pull, "whisper-runtime:q8");
+    assert!(
+        packs[0]
+            .path
+            .starts_with(home.path().join("models/objects"))
+    );
+    assert!(packs[0].path.is_file());
+}
+
+#[test]
+fn agent_model_discovery_distinguishes_inventory_search_and_exact_lookup() {
+    let home = tempfile::tempdir().unwrap();
+    let query = |args: &[&str]| {
+        let result = openasr_with_home(home.path()).args(args).assert().success();
+        serde_json::from_slice::<Value>(&result.get_output().stdout).unwrap()
+    };
+    assert_eq!(query(&["list", "--json"]), json!([]));
+    let card = query(&["show", "whisper-small", "--json"]);
+    assert_eq!(card["id"], "whisper-small");
+    assert_eq!(card["kind"], "asr-model");
+    assert_eq!(card["requires_license_acceptance"], false);
+    assert_eq!(card.get("update_required_to"), Some(&Value::Null));
+    assert!(
+        card["quants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|q| q["recommended"] == true)
+    );
+    openasr_with_home(home.path())
+        .args(["search", "whisper-small"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("whisper-small.en"));
+    openasr_with_home(home.path())
+        .args(["show", "whisper-small"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("whisper-small.en").not())
+        .stdout(predicate::str::contains("Languages for whisper-small:"));
+    for id in ["whisper-sma", "nonexistent-test-model"] {
+        openasr_with_home(home.path())
+            .args(["show", id, "--json"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("Unknown model ID"));
+    }
+}
+
+#[test]
+fn offline_agent_discovery_and_file_transcription_do_not_contact_a_remote_catalog() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = format!("https://{}/catalog.json", listener.local_addr().unwrap());
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], offline_env: bool| {
+        let mut command = openasr_with_home(home.path());
+        command
+            .env("OPENASR_CATALOG_URL", &source)
+            .env("NO_PROXY", "*");
+        if offline_env {
+            command.env("OPENASR_OFFLINE", "1");
+        }
+        command
+            .args(args)
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+    };
+    // Search retains its documented fallback; exact lookup must never substitute
+    // the official model card for an unavailable custom catalog.
+    run(&["search", "whisper"], true).success();
+    run(&["show", "whisper-small", "--json"], true)
+        .failure()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("offline"));
+    run(
+        &[
+            "transcribe",
+            sample_wav_fixture_path().to_str().unwrap(),
+            "--model",
+            "whisper-small",
+            "--backend",
+            "mock",
+            "--offline",
+        ],
+        false,
+    )
+    .failure()
+    .stderr(predicate::str::contains("offline"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn agent_show_reports_pull_requirements_before_consent() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("catalog.json");
+    let mut model = catalog_model_fixture(
+        "moonshine-tiny",
+        "Moonshine Tiny",
+        "moonshine",
+        vec![],
+        "tiny",
+        "CC BY-NC 4.0",
+        "https://example.invalid/license",
+        "noncommercial",
+        &"0".repeat(64),
+        1024,
+    );
+    model["min_core_version"] = json!("99.0.0");
+    write_catalog_models_fixture(&path, vec![model]);
+    let result = openasr_with_home(&temp.path().join("home"))
+        .env("OPENASR_CATALOG_URL", format!("file://{}", path.display()))
+        .args(["show", "moonshine-tiny", "--json"])
+        .assert()
+        .success();
+    let card: Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
+    assert_eq!(card["update_required_to"], "99.0.0");
+    assert_eq!(card["requires_license_acceptance"], true);
+    assert_eq!(card["license_url"], "https://example.invalid/license");
+}
+
+#[test]
 fn help_does_not_list_removed_legacy_backends() {
     // --backend is hidden from the default help now (native is the default; mock
     // is a testing-only affordance), so the help surfaces no backend names at all
@@ -339,6 +523,37 @@ fn help_does_not_list_removed_legacy_backends() {
         .stdout(predicate::str::contains("sensevoice-onnx").not())
         .stdout(predicate::str::contains("whisper.cpp").not())
         .stdout(predicate::str::contains("vad-threshold-db").not());
+}
+
+#[test]
+fn live_file_replay_stops_at_the_requested_capture_limit() {
+    let input = sample_wav_fixture_path();
+    let result = openasr()
+        .args([
+            "live",
+            "--input-file",
+            input.to_str().unwrap(),
+            "--model",
+            "whisper-small",
+            "--backend",
+            "mock",
+            "--offline",
+            "--format",
+            "jsonl",
+            "--max-seconds",
+            "1",
+        ])
+        .assert()
+        .success();
+    let output = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let events: Vec<Value> = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["type"], "session.closed");
+    let ends: Vec<u64> = events.iter().filter_map(|e| e["end_ms"].as_u64()).collect();
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|end| *end <= 1000), "{ends:?}");
 }
 
 #[test]

@@ -27,7 +27,7 @@ use openasr_core::{
     atomic_write_text, prepare_audio_input,
 };
 
-use crate::catalog_cli::load_cli_model_catalog;
+use crate::catalog_cli::load_cli_model_catalog_for_run;
 use crate::{
     BackendKind, RuntimePathOverrides, TranscriptionRequest, backend_name, find_model, load_config,
     openasr_home, resolve_backend, runtime_registry, selected_model_ref, transcribe_with_backend,
@@ -131,7 +131,7 @@ pub(crate) async fn run_live(
 
     let home = openasr_home()?;
     let config = load_config(&home)?;
-    let catalog = load_cli_model_catalog(&home)?;
+    let catalog = load_cli_model_catalog_for_run(&home, options.consent.offline)?;
     let cards = runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
     let model_ref = selected_model_ref(options.model, &home)?;
     let card = find_model(&cards, &model_ref)?.card;
@@ -383,9 +383,15 @@ fn run_live_from_input_file(
         model_pack_path,
         LiveTranscriptionQueuePolicy::WaitForCapacity,
     );
-    let samples = prepare_input_file_samples_pcm16_mono_16khz(input_file, options)?;
-    let frame_sample_count = RealtimeAudioFormat::pcm16_mono_16khz()
-        .sample_count_for_duration_ms(options.frame_duration_ms)?;
+    let mut samples = prepare_input_file_samples_pcm16_mono_16khz(input_file, options)?;
+    let format = RealtimeAudioFormat::pcm16_mono_16khz();
+    // Limit file replay by source duration so slower decoding or a busy host
+    // cannot shorten the requested recording excerpt.
+    if let Some(seconds) = options.max_seconds {
+        let limit = seconds.saturating_mul(u64::from(format.sample_rate_hz));
+        samples.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    }
+    let frame_sample_count = format.sample_count_for_duration_ms(options.frame_duration_ms)?;
     let replay_started_at = Instant::now();
     let mut start_ms = 0_u64;
     for (frame_seq, chunk) in samples.chunks(frame_sample_count).enumerate() {
@@ -2659,7 +2665,7 @@ mod tests {
         unsafe { std::env::set_var("OPENASR_HOME", temp.path()) };
         let home = openasr_home().unwrap();
         let config = openasr_core::OpenAsrConfig::default();
-        let catalog = load_cli_model_catalog(&home).unwrap();
+        let catalog = load_cli_model_catalog_for_run(&home, true).unwrap();
         assert!(
             catalog.is_some(),
             "repo-local model-registry/catalog.json must load"
@@ -2737,6 +2743,7 @@ mod tests {
             BackendKind::Native,
             None,
             &config,
+            true,
         )
         .expect("transcribe resolution must resolve the qwen:q8 alias via the catalog");
         assert_eq!(

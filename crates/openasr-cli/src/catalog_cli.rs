@@ -13,12 +13,21 @@ use openasr_core::{
 const OPENASR_CATALOG_URL: &str = "OPENASR_CATALOG_URL";
 
 pub(super) fn load_cli_model_catalog(openasr_home: &Path) -> Result<Option<ModelCatalog>> {
-    load_cli_model_catalog_from_candidates(openasr_home, &local_catalog_candidates()?)
+    load_cli_model_catalog_for_run(openasr_home, false)
+}
+
+pub(super) fn load_cli_model_catalog_for_run(
+    openasr_home: &Path,
+    offline: bool,
+) -> Result<Option<ModelCatalog>> {
+    let offline = crate::consent::PullConsent::resolve(false, offline).offline;
+    load_cli_model_catalog_from_candidates(openasr_home, &local_catalog_candidates()?, offline)
 }
 
 fn load_cli_model_catalog_from_candidates(
     openasr_home: &Path,
     checkout_candidates: &[PathBuf],
+    offline: bool,
 ) -> Result<Option<ModelCatalog>> {
     // `OPENASR_CATALOG_FILE`/`OPENASR_CATALOG_IDENTITY` (bytes from a local
     // file, verification identity declared explicitly) take precedence over
@@ -52,6 +61,11 @@ fn load_cli_model_catalog_from_candidates(
         .ok()
         .filter(|value| !value.trim().is_empty())
     {
+        if offline {
+            return openasr_core::load_model_catalog_offline(&catalog_url, openasr_home)
+                .map(Some)
+                .with_context(|| format!("Could not load {OPENASR_CATALOG_URL} offline"));
+        }
         return load_catalog(Some(catalog_url.as_str()), openasr_home)
             .map(Some)
             .with_context(|| format!("Could not load model catalog from {OPENASR_CATALOG_URL}"));
@@ -401,7 +415,7 @@ mod tests {
         let home = temp.path().join("home");
         copy_verified_home_catalog_to(&home);
 
-        let catalog = load_cli_model_catalog_from_candidates(&home, &[])
+        let catalog = load_cli_model_catalog_from_candidates(&home, &[], false)
             .expect("verified home catalog must load")
             .expect("present signed home catalog must produce Some(catalog)");
         assert!(
@@ -434,7 +448,7 @@ mod tests {
         let home = temp.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
 
-        let catalog = load_cli_model_catalog_from_candidates(&home, &[])
+        let catalog = load_cli_model_catalog_from_candidates(&home, &[], false)
             .expect("missing home catalog is absence, not an error");
         assert!(catalog.is_none());
     }
@@ -450,7 +464,7 @@ mod tests {
         bytes.push(b'\n');
         std::fs::write(&catalog_path, bytes).expect("tamper home catalog");
 
-        let error = load_cli_model_catalog_from_candidates(&home, &[])
+        let error = load_cli_model_catalog_from_candidates(&home, &[], false)
             .unwrap_err()
             .to_string();
         assert!(

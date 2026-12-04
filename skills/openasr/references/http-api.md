@@ -18,21 +18,30 @@ explicit operator action, separate from transcription.
 
 ## Starting the server
 
+Choose an installed reference from `openasr list --json` and launch the
+server as a managed background process on loopback:
+
 ```bash
-openasr serve                          # 127.0.0.1:8080, installed default pack
-openasr serve --model <installed-id>   # pick one installed pack by id
-openasr serve --model-pack /path/to/model.oasr   # explicit local pack file
+openasr serve --model MODEL:QUANT
 ```
 
-One active model per server process. Operators can switch an installed model
-through `POST /v1/models/default` (also `PUT`); blocked native rebinding returns
-202 and queues an activation attempt when idle. Validation and activation may
-fail; read back the active selection rather than treating 202 as success.
-A fresh install with no
-models still starts (health works) but transcription requests fail closed
-until a pack is installed (`openasr pull <id>`). `--model` accepts bare or
-quant-pinned ids (`whisper-tiny`, `whisper-tiny:q8`); it must name the same
-pack that is being served.
+The default address is `127.0.0.1:8080`. Use `--addr` with a free loopback
+port if needed. Keep the process handle. Confirm its PID via `GET /health`
+and wait for `model_installed: true` before sending audio. Obtain the request
+model ID from `GET /v1/models`. Stop the process you launched after the task
+unless the user needs a persistent endpoint.
+
+```bash
+curl --fail-with-body -sS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@audio.wav -F model=REPORTED_ID -F response_format=verbose_json
+```
+
+A server can start with no model bound. Install a pack with explicit
+consent and select it before sending a compute request. Operators can switch
+an installed model through `POST /v1/models/default` (also `PUT`). A blocked
+switch returns 202 and queues an activation attempt when idle. Read back the
+active selection after a switch. `--model` accepts both bare and quant-pinned
+IDs (e.g. `whisper-tiny` and `whisper-tiny:q8`).
 
 ## Endpoints
 

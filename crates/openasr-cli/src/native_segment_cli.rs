@@ -331,9 +331,10 @@ pub(super) fn resolve_model_source_for_backend(
     backend_kind: BackendKind,
     model_pack: Option<&Path>,
     config: &OpenAsrConfig,
+    offline: bool,
 ) -> Result<ResolvedModelSource> {
     let home = openasr_home()?;
-    let catalog = load_cli_model_catalog(&home)?;
+    let catalog = load_cli_model_catalog_for_run(&home, offline)?;
 
     if backend_kind != BackendKind::Native {
         if model_pack.is_some() {
@@ -535,10 +536,17 @@ pub(super) fn prepare_backend_run(
     runtime_paths: &RuntimePathOverrides,
     model_pack: Option<&Path>,
     config: &OpenAsrConfig,
+    offline: bool,
 ) -> Result<PreparedBackendRun> {
     let backend_kind = resolve_backend(backend_kind, config)?;
-    let model_source =
-        resolve_model_source_for_backend(command_label, model, backend_kind, model_pack, config)?;
+    let model_source = resolve_model_source_for_backend(
+        command_label,
+        model,
+        backend_kind,
+        model_pack,
+        config,
+        offline,
+    )?;
     let ffmpeg_bin_explicit =
         resolve_explicit_ffmpeg_bin(runtime_paths.ffmpeg_bin.clone(), config).is_some();
     let ffmpeg_bin = resolve_ffmpeg_bin(runtime_paths.ffmpeg_bin.clone(), config);
@@ -581,7 +589,14 @@ pub(super) fn resolve_serve_model_source(
         });
     }
     if backend_kind != BackendKind::Native {
-        return resolve_model_source_for_backend("serve", model, backend_kind, model_pack, config);
+        return resolve_model_source_for_backend(
+            "serve",
+            model,
+            backend_kind,
+            model_pack,
+            config,
+            false,
+        );
     }
     let catalog = load_cli_model_catalog(&openasr_home()?)?;
     let model_pack_root = match model_pack {
@@ -2103,6 +2118,7 @@ mod tests {
                 BackendKind::Native,
                 model_pack,
                 &OpenAsrConfig::default(),
+                true,
             )
             .expect("installed native model source must resolve");
 
@@ -2140,6 +2156,7 @@ mod tests {
                 BackendKind::Native,
                 Some(&pack.path),
                 &OpenAsrConfig::default(),
+                true,
             )
             .expect("explicit packs must work independently of installation records");
 

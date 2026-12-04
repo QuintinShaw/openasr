@@ -1429,6 +1429,19 @@ pub fn load_verified_home_catalog(
     load_model_catalog_from_verified_cache(None, home).map(Some)
 }
 
+/// Resolve an explicit catalog source without opening a network transport.
+pub fn load_model_catalog_offline(source: &str, home: &Path) -> Result<ModelCatalog, CatalogError> {
+    if catalog_security::classify_catalog_identity(source)
+        == catalog_security::CatalogSourceKind::Local
+    {
+        return load_model_catalog(Some(source), home);
+    }
+    if source == DEFAULT_CATALOG_URL && !default_catalog_cache_path(home).is_file() {
+        return load_embedded_signed_catalog(home);
+    }
+    load_model_catalog_from_verified_cache(Some(source), home)
+}
+
 /// Loads only the already-verified on-disk catalog cache. Runtime backend
 /// enumeration can run inside an async server handler, so it must never create
 /// a blocking HTTP client or perform network I/O. Backend installation already
