@@ -1662,6 +1662,7 @@ fn warn_about_truncated_decodes(transcription: &openasr_core::Transcription) {
     if transcription.truncated_decodes.is_empty() {
         return;
     }
+    let source_ranges = transcription.truncated_source_audio_ranges();
     for truncated in &transcription.truncated_decodes {
         let where_ = match truncated.slice_index {
             Some(index) => format!("slice {index}"),
@@ -1671,6 +1672,15 @@ fn warn_about_truncated_decodes(transcription: &openasr_core::Transcription) {
             Some(seconds) => format!(" The transcript covers it only up to {seconds:.2}s."),
             None => String::new(),
         };
+        let input_range =
+            source_ranges
+                .get(&truncated.slice_index)
+                .map_or_else(String::new, |range| {
+                    format!(
+                        " Affected input in the original recording: [{:.2}s, {:.2}s).",
+                        range.start_seconds, range.end_seconds
+                    )
+                });
         let cause = match truncated.truncation.reason {
             openasr_core::DecodeTruncationReason::DegenerateRepeatGuard => {
                 "the model started repeating itself and decoding was stopped"
@@ -1679,7 +1689,9 @@ fn warn_about_truncated_decodes(transcription: &openasr_core::Transcription) {
                 "the decode ran out of its token budget before the model finished"
             }
         };
-        eprintln!("warning: the transcript is incomplete for {where_}: {cause}.{covered}");
+        eprintln!(
+            "warning: the transcript is incomplete for {where_}: {cause}.{covered}{input_range}"
+        );
     }
 }
 
