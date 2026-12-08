@@ -179,11 +179,17 @@ degenerate-repeat guard cuts off a model that started looping, or the token
 budget runs out before the model finishes. The request still succeeds; the
 transcript is simply short. Both JSON formats therefore carry a top-level
 `truncated` array (absent when the transcript covers its audio), and every
-format sets the `x-openasr-truncated` response header:
+format sets the existing `x-openasr-truncated` response header plus
+`x-openasr-truncated-source-ranges` for non-JSON clients:
 
 ```json
 "truncated": [
-  { "slice": 3, "reason": "degenerate-repeat-guard", "covers_up_to_seconds": 12.5 }
+  {
+    "slice": 3,
+    "reason": "degenerate-repeat-guard",
+    "covers_up_to_seconds": 12.5,
+    "source_audio_range": { "start_seconds": 42.0, "end_seconds": 60.0 }
+  }
 ]
 ```
 
@@ -192,8 +198,39 @@ format sets the `x-openasr-truncated` response header:
 `covers_up_to_seconds` is absent for families that emit no intra-decode
 timestamps -- there is no honest value, and the clip length would read as
 "nothing was lost". Treat the presence of an entry, not its anchor, as the
-signal. The CLI prints the same fact as a `warning:` line on stderr, so it
-is visible for `text`/`srt`/`vtt`/`markdown` output too.
+signal. Native decodes report `source_audio_range` in seconds on the original
+recording. A truncated single-pass native decode records its window in
+`longform.provenance` with a chunk count of one. Older transcripts and custom
+backends can omit the range when their provenance lacks a recorded window.
+A VAD-packed seam can map to one source boundary or span a
+removed gap; the range is still a locator, not an assertion that every sample
+between its endpoints reached the model. It lets a client locate a truncated
+window even without a model anchor, but is not an exact missing-audio interval:
+overlap does not establish that a neighboring decode recovered anything. The CLI prints the same fact as
+a `warning:` line on stderr, so it is visible for `text`/`srt`/`vtt`/`markdown`
+output too.
+
+`x-openasr-truncated` keeps its existing `<slice>:<reason>[@<seconds>s]`
+entries. `x-openasr-truncated-source-ranges` carries matching
+`<slice>@<start>-<end>` entries (seconds implied), for example
+`3@42.00-60.00`. Both headers expose at most eight entries, then append
+`+<n> more`; use JSON for the full list.
+
+To investigate rather than assume recovery, crop the reported source window,
+retry it with a shorter longform window, and compare the result before merging
+anything back into the original timeline. For example, for the range above:
+
+```bash
+ffmpeg -ss 42 -t 18 -i recording.wav -c copy suspect.wav
+openasr transcribe suspect.wav --model "$MODEL" --offline --chunk-seconds 6 -f verbose_json
+```
+
+The retry's timestamps are relative to `suspect.wav`; add the crop start
+(`42s` here) when comparing them with the source. Check `longform.provenance`
+for the effective policy before relying on a requested overlap: a model policy
+can reduce it to zero. This is a manual diagnostic workflow, not automatic
+completion: neither an overlapping slice nor a retry proves that omitted speech
+was recovered.
 
 The full parameter-by-parameter matrix lives in the Skill's
 [`references/http-api.md`](../skills/openasr/references/http-api.md); the

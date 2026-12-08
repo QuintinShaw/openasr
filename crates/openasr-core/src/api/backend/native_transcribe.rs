@@ -27,7 +27,7 @@ use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig, RequestBacken
 use crate::longform::plan_longform_slices;
 use crate::longform::{
     AudioSliceKind, LongFormMode, LongFormSliceError, LongFormSlicePlanningError,
-    LongFormVadProvider, SegmentMergePolicy, SegmentTimeDomain, SliceTranscript,
+    LongFormVadProvider, SegmentMergePolicy, SegmentTimeDomain, SliceTranscript, TimelineMap,
     TranscriptAssembler, plan_longform_slices_with_materialization_gate,
 };
 use crate::models::decode_policy_component_registry::{
@@ -53,7 +53,9 @@ use crate::api::backend::{
 use super::{BackendError, Transcription, TranscriptionRequest};
 use crate::Segment;
 use crate::WordTimestamp;
-use crate::api::backend::{DecodeTruncation, TranscriptionLongFormMetadata, TruncatedDecode};
+use crate::api::backend::{
+    DecodeSourceAudioRange, DecodeTruncation, TranscriptionLongFormMetadata, TruncatedDecode,
+};
 use crate::models::firered_punc::pack::resolve_firered_punc_pack_path;
 use crate::models::firered_punc::policy_runtime::{FireRedPuncActor, load_actor, punctuate};
 #[cfg(test)]
@@ -672,6 +674,7 @@ struct DecodedSlice {
 struct ConcurrentSlicePipeline<'a> {
     width: usize,
     slices: Vec<crate::longform::AudioSlice>,
+    source_timeline: &'a TimelineMap,
     plan_audio: &'a PcmBuffer,
     dispatch: &'a GgmlAsrExecutionDispatch,
     execution_services: &'a Arc<NativeExecutionServices>,
@@ -722,6 +725,7 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
     let ConcurrentSlicePipeline {
         width,
         slices,
+        source_timeline,
         plan_audio,
         dispatch,
         execution_services,
@@ -931,8 +935,13 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
                     degraded_slice_fallbacks.push((slice_index, fallback));
                 }
                 if let Some(truncation) = decoded.truncation {
-                    truncated_slices
-                        .push(format_truncated_slice_provenance(slice_index, &truncation));
+                    let source_audio_range =
+                        source_audio_range_for_slice(&item.slice, source_timeline);
+                    truncated_slices.push(format_truncated_slice_provenance(
+                        slice_index,
+                        &truncation,
+                        source_audio_range,
+                    ));
                     truncated_decodes.push(TruncatedDecode {
                         slice_index: Some(slice_index),
                         truncation,
@@ -2957,6 +2966,7 @@ fn run_native_transcription_impl(
                 run_concurrent_slice_pipeline(ConcurrentSlicePipeline {
                     width: pipeline_width,
                     slices: plan.slices,
+                    source_timeline: &plan.timeline,
                     plan_audio: &plan_audio,
                     dispatch,
                     execution_services,
@@ -3079,8 +3089,13 @@ fn run_native_transcription_impl(
                         // other "this run did not behave like the naive default"
                         // facts, rather than left as a log line the caller never
                         // sees.
-                        truncated_slices
-                            .push(format_truncated_slice_provenance(slice_index, &truncation));
+                        let source_audio_range =
+                            source_audio_range_for_slice(&slice, &plan.timeline);
+                        truncated_slices.push(format_truncated_slice_provenance(
+                            slice_index,
+                            &truncation,
+                            source_audio_range,
+                        ));
                         truncated_decodes.push(TruncatedDecode {
                             slice_index: Some(slice_index),
                             truncation,
@@ -3161,7 +3176,7 @@ fn run_native_transcription_impl(
             }
             let (assembled, assemble_stats, speaker_scope_by_segment) =
                 assembler.into_parts_with_speaker_scopes();
-            let run_metadata = build_longform_metadata(
+            let mut run_metadata = build_longform_metadata(
                 &longform_options,
                 plan_stats.chunk_count,
                 plan_stats
@@ -3194,20 +3209,29 @@ fn run_native_transcription_impl(
                 // This whole-file fallback replaces the slice results entirely,
                 // so its own truncation is the only one that describes the
                 // transcript being returned.
-                let fallback_truncated_decodes = fallback
-                    .decode_truncation
-                    .map(|truncation| TruncatedDecode {
+                let fallback_truncated_decodes = fallback.decode_truncation.map(|truncation| {
+                    let source_audio_range = DecodeSourceAudioRange {
+                        start_seconds: 0.0,
+                        end_seconds: audio_duration_seconds,
+                    };
+                    run_metadata.provenance.push(format!(
+                        "core.native.decode.truncated:slices={}",
+                        format_truncated_slice_provenance_for_single_pass(
+                            &truncation,
+                            source_audio_range,
+                        )
+                    ));
+                    TruncatedDecode {
                         slice_index: None,
                         truncation,
-                    })
-                    .into_iter()
-                    .collect();
+                    }
+                });
                 let transcription = prepare_native_transcription(
                     fallback.into_transcription(),
                     audio_duration_seconds,
                     Some(run_metadata),
                     reported_language.clone(),
-                    fallback_truncated_decodes,
+                    fallback_truncated_decodes.into_iter().collect(),
                 );
                 return Ok(NativeTranscriptionOutcome {
                     transcription,
@@ -3303,11 +3327,26 @@ fn run_native_transcription_impl(
         // Unlike the GPU-fallback tag above, this one is NOT dependent on
         // long-form metadata existing: it rides on the transcript itself, so a
         // plain short-audio decode that the guard cut short still reports it.
+        let source_audio_range = DecodeSourceAudioRange {
+            start_seconds: 0.0,
+            end_seconds: audio_duration_seconds,
+        };
+        let provenance = format!(
+            "core.native.decode.truncated:slices={}",
+            format_truncated_slice_provenance_for_single_pass(&truncation, source_audio_range)
+        );
         if let Some(metadata) = longform_metadata.as_mut() {
-            metadata.provenance.push(format!(
-                "core.native.decode.truncated:slices={}",
-                format_truncated_slice_provenance_for_single_pass(&truncation)
-            ));
+            metadata.provenance.push(provenance);
+        } else {
+            // A genuinely short, single-pass decode has no longform plan, but
+            // a truncation still needs the same lossless source-window record.
+            // Do not create metadata for normal short audio.
+            longform_metadata = Some(TranscriptionLongFormMetadata {
+                chunk_count: 1,
+                skipped_silent_chunks: 0,
+                duplicate_merge_count: 0,
+                provenance: vec![provenance],
+            });
         }
         truncated_decodes.push(TruncatedDecode {
             slice_index: None,
@@ -3355,25 +3394,52 @@ fn longform_planning_error_to_backend(
 }
 
 /// Render one truncated slice for the `core.native.decode.truncated`
-/// provenance string: `<index>@<seconds>s:<reason>`, or `<index>@?:<reason>`
+/// provenance string: `<index>@<seconds>s:<reason>:input=[<start>s,<end>s)`, or `<index>@?:<reason>:input=[<start>s,<end>s)`
 /// when the family emits no intra-decode timestamps to anchor it (see
 /// [`DecodeTruncation::transcript_covers_up_to_seconds`]). Reporting `?` keeps
 /// the missing anchor legible instead of substituting the clip length, which
 /// would read as "nothing was lost".
-fn format_truncated_slice_provenance(slice_index: usize, truncation: &DecodeTruncation) -> String {
+fn format_truncated_slice_provenance(
+    slice_index: usize,
+    truncation: &DecodeTruncation,
+    source_audio_range: DecodeSourceAudioRange,
+) -> String {
     format!(
-        "{slice_index}@{}:{}",
+        "{slice_index}@{}:{}:input=[{}s,{}s)",
         format_truncation_anchor(truncation),
-        truncation.reason.as_str()
+        truncation.reason.as_str(),
+        source_audio_range.start_seconds,
+        source_audio_range.end_seconds,
     )
 }
 
-fn format_truncated_slice_provenance_for_single_pass(truncation: &DecodeTruncation) -> String {
+fn format_truncated_slice_provenance_for_single_pass(
+    truncation: &DecodeTruncation,
+    source_audio_range: DecodeSourceAudioRange,
+) -> String {
     format!(
-        "single-pass@{}:{}",
+        "single-pass@{}:{}:input=[{}s,{}s)",
         format_truncation_anchor(truncation),
-        truncation.reason.as_str()
+        truncation.reason.as_str(),
+        source_audio_range.start_seconds,
+        source_audio_range.end_seconds,
     )
+}
+
+/// Map one decode's processed input window back to its original recording.
+/// The range deliberately describes the whole window given to the decoder,
+/// including any planner overlap, rather than inventing an exact omitted span.
+fn source_audio_range_for_slice(
+    slice: &crate::longform::AudioSlice,
+    timeline: &TimelineMap,
+) -> DecodeSourceAudioRange {
+    const LONGFORM_SAMPLE_RATE_HZ: f32 = 16_000.0;
+    DecodeSourceAudioRange {
+        start_seconds: timeline
+            .map_processed_to_original_seconds(slice.start_sample as f32 / LONGFORM_SAMPLE_RATE_HZ),
+        end_seconds: timeline
+            .map_processed_to_original_seconds(slice.end_sample as f32 / LONGFORM_SAMPLE_RATE_HZ),
+    }
 }
 
 fn format_truncation_anchor(truncation: &DecodeTruncation) -> String {
@@ -5007,6 +5073,44 @@ fn quant_tag_for_log(requested_model_id: &str, runtime_pack_path: &Path) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_slice_source_range_maps_packed_window_to_original_audio() {
+        let timeline = TimelineMap::from_anchors(vec![
+            crate::longform::TimelineAnchor {
+                processed_seconds: 0.0,
+                original_seconds: 10.0,
+            },
+            crate::longform::TimelineAnchor {
+                processed_seconds: 1.0,
+                original_seconds: 20.0,
+            },
+            crate::longform::TimelineAnchor {
+                processed_seconds: 2.0,
+                original_seconds: 40.0,
+            },
+        ]);
+        let slice = crate::longform::AudioSlice {
+            index: 7,
+            kind: AudioSliceKind::Vad,
+            start_sample: 16_000,
+            end_sample: 32_000,
+            content_start_sample: 16_000,
+            content_end_sample: 32_000,
+        };
+        let range = source_audio_range_for_slice(&slice, &timeline);
+        assert_eq!(range.start_seconds, 20.0);
+        assert_eq!(range.end_seconds, 40.0);
+
+        let truncation = DecodeTruncation {
+            reason: crate::DecodeTruncationReason::BudgetExhausted,
+            transcript_covers_up_to_seconds: None,
+        };
+        assert_eq!(
+            format_truncated_slice_provenance(3, &truncation, range),
+            "3@?:budget-exhausted:input=[20s,40s)"
+        );
+    }
 
     #[test]
     fn forced_aligner_session_plan_matches_validated_provider_topologies() {
@@ -9891,6 +9995,7 @@ mod tests {
         run_concurrent_slice_pipeline(ConcurrentSlicePipeline {
             width,
             slices,
+            source_timeline: &timeline,
             plan_audio: &audio,
             dispatch: &dispatch,
             execution_services: &execution_services,

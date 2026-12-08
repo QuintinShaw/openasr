@@ -1,4 +1,9 @@
-use std::{collections::BTreeMap, fmt, str::FromStr, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -821,6 +826,19 @@ pub struct DecodeTruncation {
     pub transcript_covers_up_to_seconds: Option<f32>,
 }
 
+/// Absolute range of the original recording supplied to one decode.
+///
+/// This identifies the input window for a truncated decode after any longform
+/// packing has been mapped back to the source recording. It is deliberately
+/// not an assertion about the exact portion omitted by the model: a decode
+/// without an intra-decode anchor cannot honestly identify that boundary, and
+/// overlapping windows do not mean another decode recovered its transcript.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodeSourceAudioRange {
+    pub start_seconds: f32,
+    pub end_seconds: f32,
+}
+
 /// A truncated decode as seen from the finished transcript, tagged with which
 /// decode unit produced it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -985,6 +1003,79 @@ impl Transcription {
     pub fn is_truncated(&self) -> bool {
         !self.truncated_decodes.is_empty()
     }
+
+    /// Original-recording windows supplied to truncated native decodes.
+    ///
+    /// Native records these in longform provenance instead of extending
+    /// [`TruncatedDecode`], which callers construct as a public struct literal.
+    /// Only the native `input=[<f32>s,<f32>s)` spelling is accepted. Rust's
+    /// shortest f32 display representation round-trips through this parser;
+    /// malformed, non-finite, negative, reversed, and conflicting records are
+    /// deliberately omitted rather than guessed.
+    pub fn truncated_source_audio_ranges(&self) -> BTreeMap<Option<usize>, DecodeSourceAudioRange> {
+        const PREFIX: &str = "core.native.decode.truncated:slices=";
+        let mut ranges = BTreeMap::new();
+        let mut conflicts = BTreeSet::new();
+        let Some(metadata) = self.longform.as_ref() else {
+            return ranges;
+        };
+        for provenance in &metadata.provenance {
+            let Some(entries) = provenance.strip_prefix(PREFIX) else {
+                continue;
+            };
+            for entry in entries.split(';') {
+                let Some((slice, range)) = parse_truncated_source_audio_range(entry) else {
+                    continue;
+                };
+                if conflicts.contains(&slice) {
+                    continue;
+                }
+                match ranges.get(&slice) {
+                    Some(existing) if existing != &range => {
+                        ranges.remove(&slice);
+                        conflicts.insert(slice);
+                    }
+                    Some(_) => {}
+                    None => {
+                        ranges.insert(slice, range);
+                    }
+                }
+            }
+        }
+        ranges
+    }
+}
+
+fn parse_truncated_source_audio_range(
+    entry: &str,
+) -> Option<(Option<usize>, DecodeSourceAudioRange)> {
+    let (scope, remainder) = entry.split_once('@')?;
+    let slice = if scope == "single-pass" {
+        None
+    } else {
+        Some(scope.parse::<usize>().ok().filter(|index| *index > 0)?)
+    };
+    let (_, encoded_range) = remainder.rsplit_once(":input=[")?;
+    let encoded_range = encoded_range.strip_suffix(')')?;
+    let (start_seconds, end_seconds) = encoded_range.split_once("s,")?;
+    let end_seconds = end_seconds.strip_suffix('s')?;
+    let start_seconds = start_seconds.parse::<f32>().ok()?;
+    let end_seconds = end_seconds.parse::<f32>().ok()?;
+    if !start_seconds.is_finite()
+        || !end_seconds.is_finite()
+        || start_seconds < 0.0
+        || end_seconds < 0.0
+        || start_seconds >= end_seconds
+    {
+        return None;
+    }
+    Some((
+        slice,
+        DecodeSourceAudioRange {
+            start_seconds,
+            end_seconds,
+        },
+    ))
 }
 
 pub fn add_segment_word_timestamps(transcription: &mut Transcription) {
@@ -1300,6 +1391,60 @@ impl BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn transcription_with_truncation_provenance(provenance: Vec<&str>) -> Transcription {
+        Transcription {
+            longform: Some(TranscriptionLongFormMetadata {
+                chunk_count: 1,
+                skipped_silent_chunks: 0,
+                duplicate_merge_count: 0,
+                provenance: provenance.into_iter().map(str::to_owned).collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn truncated_source_ranges_parse_lossless_native_provenance() {
+        let start = 20.125_f32;
+        let end = 40.375_f32;
+        let transcription = transcription_with_truncation_provenance(vec![&format!(
+            "core.native.decode.truncated:slices=3@?:budget-exhausted:input=[{start}s,{end}s);single-pass@?:degenerate-repeat-guard:input=[0s,1s)"
+        )]);
+        let ranges = transcription.truncated_source_audio_ranges();
+        assert_eq!(ranges[&Some(3)].start_seconds.to_bits(), start.to_bits());
+        assert_eq!(ranges[&Some(3)].end_seconds.to_bits(), end.to_bits());
+        assert_eq!(ranges[&None].start_seconds, 0.0);
+        assert_eq!(ranges[&None].end_seconds, 1.0);
+    }
+
+    #[test]
+    fn truncated_source_ranges_reject_unknown_invalid_and_conflicting_records() {
+        let transcription = transcription_with_truncation_provenance(vec![
+            "unrelated:data",
+            "core.native.decode.truncated:slices=0@?:budget-exhausted:input=[0s,1s);1@?:budget-exhausted:input=[-1s,1s);2@?:budget-exhausted:input=[NaNs,1s);3@?:budget-exhausted:input=[2s,1s);4@?:budget-exhausted:input=[0s,1s);5@?:budget-exhausted:input=[1s,1s)",
+            "core.native.decode.truncated:slices=4@?:budget-exhausted:input=[0s,2s)",
+        ]);
+        assert!(transcription.truncated_source_audio_ranges().is_empty());
+    }
+
+    #[test]
+    fn truncated_source_ranges_allow_repeated_identical_provenance() {
+        let transcription = transcription_with_truncation_provenance(vec![
+            "core.native.decode.truncated:slices=2@?:budget-exhausted:input=[1s,2s)",
+            "core.native.decode.truncated:slices=2@?:budget-exhausted:input=[1s,2s)",
+        ]);
+        assert_eq!(
+            transcription.truncated_source_audio_ranges(),
+            BTreeMap::from([(
+                Some(2),
+                DecodeSourceAudioRange {
+                    start_seconds: 1.0,
+                    end_seconds: 2.0,
+                },
+            )])
+        );
+    }
 
     #[test]
     fn backend_kind_parser_accepts_mock() {

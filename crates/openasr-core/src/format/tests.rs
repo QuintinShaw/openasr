@@ -481,6 +481,14 @@ fn renders_markdown_coalesces_consecutive_same_speaker_cues() {
 #[test]
 fn json_formats_report_a_truncated_decode() {
     let mut transcription = sample();
+    transcription.longform = Some(TranscriptionLongFormMetadata {
+        chunk_count: 3,
+        skipped_silent_chunks: 0,
+        duplicate_merge_count: 0,
+        provenance: vec![
+            "core.native.decode.truncated:slices=3@12.5s:degenerate-repeat-guard:input=[42s,60s);single-pass@?:budget-exhausted:input=[0s,20s)".to_string(),
+        ],
+    });
     transcription.truncated_decodes = vec![
         TruncatedDecode {
             slice_index: Some(3),
@@ -512,6 +520,14 @@ fn json_formats_report_a_truncated_decode() {
             "{format}"
         );
         assert_eq!(truncated[0]["covers_up_to_seconds"], 12.5, "{format}");
+        assert_eq!(
+            truncated[0]["source_audio_range"]["start_seconds"], 42.0,
+            "{format}"
+        );
+        assert_eq!(
+            truncated[0]["source_audio_range"]["end_seconds"], 60.0,
+            "{format}"
+        );
         // A single-pass decode has no slice, and a family without intra-decode
         // timestamps has no anchor: both are omitted rather than filled with a
         // placeholder a consumer would read as real.
@@ -521,6 +537,39 @@ fn json_formats_report_a_truncated_decode() {
             truncated[1].get("covers_up_to_seconds").is_none(),
             "{format}"
         );
+        assert_eq!(
+            truncated[1]["source_audio_range"]["start_seconds"], 0.0,
+            "{format}"
+        );
+        assert_eq!(
+            truncated[1]["source_audio_range"]["end_seconds"], 20.0,
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn json_omits_unproven_truncated_source_range() {
+    let mut transcription = sample();
+    transcription.longform = Some(TranscriptionLongFormMetadata {
+        chunk_count: 1,
+        skipped_silent_chunks: 0,
+        duplicate_merge_count: 0,
+        provenance: vec![
+            "core.native.decode.truncated:slices=1@?:budget-exhausted:input=[NaNs,1s)".to_string(),
+        ],
+    });
+    transcription.truncated_decodes = vec![TruncatedDecode {
+        slice_index: Some(1),
+        truncation: DecodeTruncation {
+            reason: DecodeTruncationReason::BudgetExhausted,
+            transcript_covers_up_to_seconds: None,
+        },
+    }];
+    for format in [ResponseFormat::Json, ResponseFormat::VerboseJson] {
+        let rendered = render_transcription(&transcription, format).expect("render");
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        assert!(parsed["truncated"][0].get("source_audio_range").is_none());
     }
 }
 

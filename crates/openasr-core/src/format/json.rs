@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::api::backend::{
-    SpeakerEmbeddingSpace, Transcription, TranscriptionLongFormMetadata, TruncatedDecode,
+    DecodeSourceAudioRange, SpeakerEmbeddingSpace, Transcription, TranscriptionLongFormMetadata,
+    TruncatedDecode,
 };
 use crate::diarize::voice_id::SpeakerNamingRefusal;
 use crate::subtitle::TimelineQuality;
@@ -103,9 +104,20 @@ struct JsonTruncatedDecode {
     /// lost".
     #[serde(skip_serializing_if = "Option::is_none")]
     covers_up_to_seconds: Option<f32>,
+    /// Absolute original-recording input window for this decode. Omitted when
+    /// native provenance cannot prove a non-conflicting range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_audio_range: Option<JsonDecodeSourceAudioRange>,
+}
+
+#[derive(Serialize)]
+struct JsonDecodeSourceAudioRange {
+    start_seconds: f32,
+    end_seconds: f32,
 }
 
 fn json_truncated_decodes(transcription: &Transcription) -> Vec<JsonTruncatedDecode> {
+    let source_ranges = transcription.truncated_source_audio_ranges();
     transcription
         .truncated_decodes
         .iter()
@@ -113,8 +125,19 @@ fn json_truncated_decodes(transcription: &Transcription) -> Vec<JsonTruncatedDec
             slice: truncated.slice_index,
             reason: truncated.truncation.reason.as_str(),
             covers_up_to_seconds: truncated.truncation.transcript_covers_up_to_seconds,
+            source_audio_range: source_ranges
+                .get(&truncated.slice_index)
+                .copied()
+                .map(json_decode_source_audio_range),
         })
         .collect()
+}
+
+fn json_decode_source_audio_range(range: DecodeSourceAudioRange) -> JsonDecodeSourceAudioRange {
+    JsonDecodeSourceAudioRange {
+        start_seconds: range.start_seconds,
+        end_seconds: range.end_seconds,
+    }
 }
 
 /// One anonymous speaker and the reason Voice ID left it that way.

@@ -1387,6 +1387,13 @@ async fn run_offline_transcription(
                 .expect("truncation summary is ASCII and valid as a header"),
         );
     }
+    if let Some(value) = truncated_source_ranges_header_value(&transcription) {
+        response_headers.insert(
+            "x-openasr-truncated-source-ranges",
+            HeaderValue::from_str(&value)
+                .expect("truncation source ranges are ASCII and valid as a header"),
+        );
+    }
     Ok((response_headers, rendered).into_response())
 }
 
@@ -1437,17 +1444,74 @@ fn truncated_decodes_header_value(transcription: &openasr_core::Transcription) -
     Some(entries.join(";"))
 }
 
+/// Summarize the original-recording input windows for
+/// `x-openasr-truncated-source-ranges` as `<slice>@<start>-<end>` entries
+/// joined by `;`, with seconds implied and `<slice>` matching
+/// `x-openasr-truncated`. The range is an input-window locator, not an exact
+/// missing-audio interval. The same bounded-prefix and `+<n> more` rule as
+/// [`truncated_decodes_header_value`] applies.
+fn truncated_source_ranges_header_value(
+    transcription: &openasr_core::Transcription,
+) -> Option<String> {
+    let ranges = transcription.truncated_source_audio_ranges();
+    let mut known = transcription.truncated_decodes.iter().filter_map(|decode| {
+        ranges
+            .get(&decode.slice_index)
+            .map(|range| (decode.slice_index, range))
+    });
+    let mut entries: Vec<String> = known
+        .by_ref()
+        .take(TRUNCATED_HEADER_ENTRY_LIMIT)
+        .map(|(index, range)| {
+            let slice = index.map_or_else(|| "single-pass".to_string(), |index| index.to_string());
+            format!(
+                "{slice}@{:.2}-{:.2}",
+                range.start_seconds, range.end_seconds
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    let remaining = known.count();
+    if remaining > 0 {
+        entries.push(format!("+{remaining} more"));
+    }
+    Some(entries.join(";"))
+}
+
 #[cfg(test)]
 mod truncated_header_tests {
+    use openasr_core::api::backend::TranscriptionLongFormMetadata;
     use openasr_core::{DecodeTruncation, DecodeTruncationReason, Transcription, TruncatedDecode};
 
-    use super::{TRUNCATED_HEADER_ENTRY_LIMIT, truncated_decodes_header_value};
+    use super::{
+        TRUNCATED_HEADER_ENTRY_LIMIT, truncated_decodes_header_value,
+        truncated_source_ranges_header_value,
+    };
 
     fn transcription_with_truncations(count: usize) -> Transcription {
         Transcription {
             text: String::new(),
             segments: Vec::new(),
-            longform: None,
+            longform: Some(TranscriptionLongFormMetadata {
+                chunk_count: count,
+                skipped_silent_chunks: 0,
+                duplicate_merge_count: 0,
+                provenance: vec![format!(
+                    "core.native.decode.truncated:slices={}",
+                    (0..count)
+                        .map(|index| format!(
+                            "{}@{}.00s:budget-exhausted:input=[{}s,{}s)",
+                            index + 1,
+                            index,
+                            index * 10,
+                            (index + 1) * 10
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                )],
+            }),
             language: None,
             truncated_decodes: (0..count)
                 .map(|index| TruncatedDecode {
@@ -1472,11 +1536,26 @@ mod truncated_header_tests {
     }
 
     #[test]
+    fn old_truncation_without_source_provenance_keeps_original_header() {
+        let mut transcription = transcription_with_truncations(1);
+        transcription.longform = None;
+        assert_eq!(
+            truncated_decodes_header_value(&transcription).as_deref(),
+            Some("1:budget-exhausted@0.00s")
+        );
+        assert_eq!(truncated_source_ranges_header_value(&transcription), None);
+    }
+
+    #[test]
     fn a_handful_of_truncations_lists_every_one() {
         let transcription = transcription_with_truncations(3);
         let value = truncated_decodes_header_value(&transcription).unwrap();
         assert_eq!(value.split(';').count(), 3);
         assert!(!value.contains("more"));
+        assert_eq!(
+            truncated_source_ranges_header_value(&transcription),
+            Some("1@0.00-10.00;2@10.00-20.00;3@20.00-30.00".to_string())
+        );
     }
 
     /// A long, degraded transcript can produce on the order of 180 truncated
@@ -1489,6 +1568,7 @@ mod truncated_header_tests {
         let total = 181;
         let transcription = transcription_with_truncations(total);
         let value = truncated_decodes_header_value(&transcription).unwrap();
+        let source_ranges = truncated_source_ranges_header_value(&transcription).unwrap();
 
         assert!(
             value.len() < 512,
@@ -1506,6 +1586,13 @@ mod truncated_header_tests {
         let overflow_marker = entries[TRUNCATED_HEADER_ENTRY_LIMIT];
         let expected_remaining = total - TRUNCATED_HEADER_ENTRY_LIMIT;
         assert_eq!(overflow_marker, format!("+{expected_remaining} more"));
+
+        let source_range_entries: Vec<&str> = source_ranges.split(';').collect();
+        assert_eq!(source_range_entries.len(), TRUNCATED_HEADER_ENTRY_LIMIT + 1);
+        assert_eq!(
+            source_range_entries[TRUNCATED_HEADER_ENTRY_LIMIT],
+            format!("+{expected_remaining} more")
+        );
     }
 }
 
