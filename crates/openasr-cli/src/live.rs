@@ -27,11 +27,9 @@ use openasr_core::{
     atomic_write_text, prepare_audio_input,
 };
 
-use crate::catalog_cli::load_cli_model_catalog_for_run;
 use crate::{
-    BackendKind, RuntimePathOverrides, TranscriptionRequest, backend_name, find_model, load_config,
-    openasr_home, resolve_backend, runtime_registry, selected_model_ref, transcribe_with_backend,
-    validate_local_native_model_pack_path,
+    BackendKind, RuntimePathOverrides, TranscriptionRequest, backend_name, load_config,
+    openasr_home, resolve_backend, transcribe_with_backend,
 };
 
 const LIVE_CAPTURE_QUEUE_CAPACITY: usize = 64;
@@ -131,10 +129,6 @@ pub(crate) async fn run_live(
 
     let home = openasr_home()?;
     let config = load_config(&home)?;
-    let catalog = load_cli_model_catalog_for_run(&home, options.consent.offline)?;
-    let cards = runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
-    let model_ref = selected_model_ref(options.model, &home)?;
-    let card = find_model(&cards, &model_ref)?.card;
     let backend = resolve_backend(options.backend, &config)?;
     // CLI-only consent-pull: native without an explicit --model-pack ensures the
     // resolved model is installed first (see the transcribe handler).
@@ -146,20 +140,29 @@ pub(crate) async fn run_live(
             &options.consent,
         )?;
     }
-    let model_pack_path = resolve_live_model_pack(
+    let model_source = resolve_live_model_source(
         backend,
         options.model,
         &config,
         options.model_pack,
-        catalog.as_ref(),
+        options.consent.offline,
     )?;
+    let model_pack_path = model_source.model_pack_path;
     ensure_live_backend_ready(backend, model_pack_path.as_deref())?;
-    let live_config =
-        LivePipelineConfig::from_options(&options, card.id.clone(), model_pack_path.clone())?;
+    let live_config = LivePipelineConfig::from_options(
+        &options,
+        model_source.public_model_id.clone(),
+        model_source.request_model_id,
+        model_pack_path.clone(),
+    )?;
     let save_options = build_save_options(&options)?;
     let obs_options = build_obs_options(&options)?;
-    let markdown_note_options =
-        build_markdown_note_options(&options, backend, &card.id, timestamp_now())?;
+    let markdown_note_options = build_markdown_note_options(
+        &options,
+        backend,
+        &model_source.public_model_id,
+        timestamp_now(),
+    )?;
     validate_no_sink_path_collisions(
         save_options.as_ref(),
         obs_options.as_ref(),
@@ -506,36 +509,75 @@ fn ensure_live_backend_ready(backend: BackendKind, model_pack: Option<&Path>) ->
     Ok(())
 }
 
-fn resolve_live_model_pack(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveModelSource {
+    /// Model reference passed into the native request. This may be AUTO when
+    /// an explicit pack intentionally owns identity selection.
+    request_model_id: String,
+    /// Verified model identity used in session/history/Markdown output.
+    public_model_id: String,
+    model_pack_path: Option<PathBuf>,
+}
+
+/// Resolve live's request identity and its user-visible identity separately.
+/// An explicit native pack without `--model` carries AUTO into decode so core
+/// selects from that verified pack, while visible session fields use the
+/// pack's verified metadata identity rather than exposing the internal marker.
+fn resolve_live_model_source(
     backend: BackendKind,
     model: Option<&str>,
     config: &openasr_core::OpenAsrConfig,
     model_pack: Option<&Path>,
-    catalog: Option<&openasr_core::ModelCatalog>,
-) -> Result<Option<PathBuf>> {
-    if backend != BackendKind::Native {
-        if model_pack.is_some() {
-            bail!("--model-pack is only supported with --backend native for live mode.");
-        }
-        return Ok(None);
-    }
-    match model_pack {
-        Some(path) => {
-            let validated = validate_local_native_model_pack_path(path).map_err(|error| {
+    offline: bool,
+) -> Result<LiveModelSource> {
+    let source = crate::native_segment_cli::resolve_model_source_for_backend(
+        "live", model, backend, model_pack, config, offline,
+    )?;
+    let public_model_id = if backend == BackendKind::Native {
+        let path = source.model_pack_path.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("live native transcription requires a local .oasr runtime pack file")
+        })?;
+        let adapter =
+            openasr_core::native_runtime_model_adapter_for_path(path).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Native model-pack path rejected for live mode: {error}\nNative live execution is local-path-only and fail-closed."
+                    "could not verify and select a native model adapter from local source '{}'",
+                    path.display()
                 )
             })?;
-            Ok(Some(validated))
+        let local_model_id = adapter
+            .verified_runtime_model_identity(None)
+            .map_err(|error| {
+                anyhow::anyhow!("could not resolve native runtime model identity: {error}")
+            })?
+            .model_id;
+        // Validate an explicit reference before a live session emits any
+        // user-visible lifecycle event. The request's resolved catalog ref may
+        // include a quant tag while runtime metadata is bare, so use the
+        // verified adapter's tolerant matcher rather than string equality.
+        if let Some(model_ref) = model
+            && !adapter
+                .verified_pack_matches_model_ref(&source.model_id)
+                .map_err(|error| {
+                    anyhow::anyhow!("could not match model against verified runtime pack: {error}")
+                })?
+        {
+            bail!(
+                "Native GGUF local-source live mode requires --model to match local source id '{}', got '{}' (resolved '{}').\nUse --model {} or omit --model.",
+                local_model_id,
+                model_ref,
+                source.model_id,
+                local_model_id
+            );
         }
-        // No explicit pack: resolve an installed pack by model id. The consent-pull
-        // in run_live already ensured it is installed; this never pulls. Forward
-        // the catalog already loaded by run_live so family:tag aliases (e.g.
-        // `qwen:q8`) resolve the same way here as they do for `transcribe`.
-        None => Ok(Some(
-            crate::native_segment_cli::resolve_installed_native_pack(model, config, catalog)?,
-        )),
-    }
+        local_model_id
+    } else {
+        source.model_id.clone()
+    };
+    Ok(LiveModelSource {
+        request_model_id: source.model_id,
+        public_model_id,
+        model_pack_path: source.model_pack_path,
+    })
 }
 
 fn build_save_options(options: &LiveCommandOptions<'_>) -> Result<Option<LiveSaveOptions>> {
@@ -1336,6 +1378,7 @@ impl Drop for LiveTranscriptionWorker {
 #[derive(Debug, Clone)]
 struct LivePipelineConfig {
     model_id: String,
+    request_model_id: String,
     model_pack_path: Option<PathBuf>,
     vad: VadConfig,
     buffer: RealtimeBufferConfig,
@@ -1358,6 +1401,7 @@ impl LivePipelineConfig {
     fn from_options(
         options: &LiveCommandOptions<'_>,
         model_id: String,
+        request_model_id: String,
         model_pack_path: Option<PathBuf>,
     ) -> Result<Self> {
         openasr_core::RealtimeAudioFormat::pcm16_mono_16khz()
@@ -1415,6 +1459,7 @@ impl LivePipelineConfig {
         }
         Ok(Self {
             model_id,
+            request_model_id,
             model_pack_path,
             vad,
             buffer,
@@ -1426,6 +1471,7 @@ impl LivePipelineConfig {
 
 struct LivePipeline {
     controller: RealtimeSessionController,
+    request_model_id: String,
     output_format: LiveOutputFormat,
     max_utterances: Option<usize>,
     accepted_utterances: usize,
@@ -1553,6 +1599,7 @@ impl LivePipeline {
                 execution_services,
                 openasr_core::ExecutionTarget::Auto,
             )?,
+            request_model_id: config.request_model_id,
             output_format,
             max_utterances,
             accepted_utterances: 0,
@@ -1697,7 +1744,7 @@ impl LivePipeline {
             start_ms: snapshot.start_ms,
             end_ms: snapshot.end_ms,
             segment_id,
-            model_id: self.controller.config().model_id.clone(),
+            model_id: self.request_model_id.clone(),
             model_pack_path: self.model_pack_path.clone(),
             display_name,
             temp_wav,
@@ -1915,7 +1962,7 @@ impl LivePipeline {
             start_ms: utterance.start_ms,
             end_ms: utterance.end_ms,
             segment_id,
-            model_id: self.controller.config().model_id.clone(),
+            model_id: self.request_model_id.clone(),
             model_pack_path: self.model_pack_path.clone(),
             display_name,
             temp_wav,
@@ -2586,6 +2633,7 @@ mod tests {
     fn test_live_config() -> LivePipelineConfig {
         LivePipelineConfig {
             model_id: "whisper-large-v3-turbo".to_string(),
+            request_model_id: "whisper-large-v3-turbo".to_string(),
             model_pack_path: None,
             vad: VadConfig {
                 frame_duration_ms: 20,
@@ -2610,6 +2658,36 @@ mod tests {
 
     fn mock_transcription_worker() -> LiveTranscriptionWorker {
         LiveTranscriptionWorker::spawn(test_native_execution_services(), BackendKind::Mock, None)
+    }
+
+    #[test]
+    fn live_public_model_identity_is_used_for_session_and_markdown() {
+        let mut config = test_live_config();
+        config.model_id = "qwen3-asr-0.6b".to_string();
+        config.request_model_id = openasr_core::NATIVE_RUNTIME_MODEL_ID_AUTO.to_string();
+        let mut pipeline = LivePipeline::new(config, LiveOutputFormat::Text, None, None).unwrap();
+        pipeline.start().unwrap();
+
+        let configured = serde_json::to_value(&pipeline.emitted_events[1]).unwrap();
+        assert_eq!(configured["model"], "qwen3-asr-0.6b");
+        assert_ne!(
+            configured["model"],
+            openasr_core::NATIVE_RUNTIME_MODEL_ID_AUTO
+        );
+
+        let note = LiveMarkdownNoteOptions {
+            path: tempfile::tempdir().unwrap().path().join("session.md"),
+            append: false,
+            title: None,
+            suggest_title: false,
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+            source_label: "file".to_string(),
+            model_id: "qwen3-asr-0.6b".to_string(),
+            backend: "native".to_string(),
+        };
+        let markdown = pipeline.render_markdown_note(&note);
+        assert!(markdown.contains("- model: qwen3-asr-0.6b"));
+        assert!(!markdown.contains(openasr_core::NATIVE_RUNTIME_MODEL_ID_AUTO));
     }
 
     fn frame(seq: u64, start_ms: u64, sample: i16) -> RealtimeAudioFrame {
@@ -2652,34 +2730,21 @@ mod tests {
     }
 
     #[test]
-    fn live_model_pack_resolution_matches_transcribe_for_catalog_aliases() {
-        // Regression for the `openasr live` catalog-blindness bug: resolving an
-        // installed pack by a catalog family:tag alias (e.g. `qwen:q8`) must
-        // succeed the same way it does for `transcribe`'s
-        // `resolve_model_source_for_backend`, which forwards the loaded
-        // catalog into `resolve_installed_native_pack`. Before the fix, `live`
-        // hardcoded `None` for the catalog there, so the same alias that
-        // installed cleanly for `transcribe` was reported "not installed" for
-        // `live`.
+    fn live_model_source_matches_transcribe_and_separates_public_identity() {
+        // `live` must use the same resolver as `transcribe`: catalog aliases
+        // select installed packs, while an explicit pack without --model keeps
+        // AUTO so core derives identity from the verified local source.
         let temp = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("OPENASR_HOME", temp.path()) };
         let home = openasr_home().unwrap();
         let config = openasr_core::OpenAsrConfig::default();
-        let catalog = load_cli_model_catalog_for_run(&home, true).unwrap();
-        assert!(
-            catalog.is_some(),
-            "repo-local model-registry/catalog.json must load"
-        );
 
         // Publish an installed pack directly (bypassing the real
         // download/signature-verified install path, which is orthogonal to this
         // alias-resolution regression): the store holds a model as an immutable
         // object at `models/objects/sha256/<digest>/content` plus a ref at
         // `models/refs/<model_id>/<quant>.json`. The object must be a
-        // structurally valid (if tiny) runtime pack because reads re-validate
-        // it -- the registry-facing `model_id` label is independent of the
-        // pack's internal `openasr.*` GGUF metadata, so a generic one-layer
-        // fixture works under the "qwen3-asr-0.6b" registry id.
+        // valid for the native adapter selected by this catalog entry.
         let model_id = "qwen3-asr-0.6b";
         let quant = "q8_0";
         let models = home.join("models");
@@ -2689,9 +2754,7 @@ mod tests {
         fs::create_dir_all(&scratch).unwrap();
         let staged = scratch.join(&pack_filename);
         let fixture_spec =
-            openasr_core::testing::TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer(
-                model_id,
-            );
+            openasr_core::testing::TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready(model_id);
         openasr_core::testing::write_tiny_gguf_runtime_source(&staged, &fixture_spec).unwrap();
         let bytes = fs::read(&staged).unwrap();
         fs::remove_dir_all(&scratch).unwrap();
@@ -2751,17 +2814,52 @@ mod tests {
             Some(installed.path.clone())
         );
 
-        let live_pack = resolve_live_model_pack(
+        let live_source = resolve_live_model_source(
             BackendKind::Native,
             Some("qwen:q8"),
             &config,
             None,
-            catalog.as_ref(),
+            true,
         )
         .expect(
             "live resolution must resolve the qwen:q8 alias via the catalog, matching transcribe",
         );
-        assert_eq!(live_pack, Some(installed.path));
+        assert_eq!(live_source.request_model_id, transcribe_source.model_id);
+        assert_eq!(live_source.public_model_id, model_id);
+        assert_eq!(
+            live_source.model_pack_path,
+            transcribe_source.model_pack_path
+        );
+
+        let auto_source = resolve_live_model_source(
+            BackendKind::Native,
+            None,
+            &config,
+            Some(&installed.path),
+            true,
+        )
+        .expect("an explicit pack without --model must resolve");
+        assert_eq!(
+            auto_source.request_model_id,
+            openasr_core::NATIVE_RUNTIME_MODEL_ID_AUTO,
+            "live must not force the persisted/default model onto an explicit pack"
+        );
+        assert_eq!(auto_source.public_model_id, model_id);
+        assert_eq!(auto_source.model_pack_path, Some(installed.path.clone()));
+
+        let explicit_model_error = resolve_live_model_source(
+            BackendKind::Native,
+            Some("whisper-large-v3-turbo"),
+            &config,
+            Some(&installed.path),
+            true,
+        )
+        .expect_err("an explicit mismatched model must be rejected before session start");
+        assert!(
+            explicit_model_error
+                .to_string()
+                .contains("requires --model to match local source id")
+        );
     }
 
     fn assert_eventually_file_equals(path: &Path, expected: &str) {
@@ -4515,6 +4613,7 @@ mod tests {
     fn buffer_overflow_returns_typed_error() {
         let config = LivePipelineConfig {
             model_id: "whisper-large-v3-turbo".to_string(),
+            request_model_id: "whisper-large-v3-turbo".to_string(),
             model_pack_path: None,
             vad: VadConfig {
                 frame_duration_ms: 20,
@@ -4552,6 +4651,7 @@ mod tests {
     fn shutdown_flushes_active_utterance() {
         let config = LivePipelineConfig {
             model_id: "whisper-large-v3-turbo".to_string(),
+            request_model_id: "whisper-large-v3-turbo".to_string(),
             model_pack_path: None,
             vad: VadConfig {
                 frame_duration_ms: 20,
