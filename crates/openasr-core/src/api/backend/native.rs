@@ -75,6 +75,54 @@ pub struct NativeBackend {
     execution_services: Arc<NativeExecutionServices>,
 }
 
+/// Command-scoped proof cache for serial native batch transcription.
+///
+/// This is intentionally owned by a caller's one batch command, rather than a
+/// process-wide cache. The proof is reused only while the canonical local path
+/// still resolves to the same strong file generation.
+#[derive(Debug, Default)]
+pub struct NativeBackendBatch {
+    verified_pack: Option<Arc<crate::models::pack_verifier::VerifiedPack>>,
+}
+
+impl NativeBackendBatch {
+    fn verified_pack_for_path(
+        &mut self,
+        model_pack_path: &Path,
+    ) -> Result<(PathBuf, Arc<crate::models::pack_verifier::VerifiedPack>), BackendError> {
+        let current_source = native_path::validate_local_native_runtime_source(model_pack_path)?;
+        // Use the path retained by the validated, open source. Do not resolve
+        // the request path again before deciding whether its proof is reusable.
+        let canonical_path = current_source.path().to_path_buf();
+        let can_reuse = self.verified_pack.as_ref().is_some_and(|verified_pack| {
+            let verified_source = verified_pack.preflight().runtime_source();
+            verified_source.path() == canonical_path
+                && verified_source.strong_file_identity() == current_source.strong_file_identity()
+        });
+        let verified_pack = if can_reuse {
+            Arc::clone(
+                self.verified_pack
+                    .as_ref()
+                    .expect("proof presence was checked before reuse"),
+            )
+        } else {
+            let verified_pack = Arc::new(
+                crate::models::pack_verifier::PackVerifier
+                    .verify_runtime_source(current_source)
+                    .map_err(|error| BackendError::NativeFailClosed {
+                        reason: format!(
+                            "runtime pack verification failed for '{}': {error}",
+                            canonical_path.display()
+                        ),
+                    })?,
+            );
+            self.verified_pack = Some(Arc::clone(&verified_pack));
+            verified_pack
+        };
+        Ok((canonical_path, verified_pack))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeBackendExecutor {
     execution_services: Arc<NativeExecutionServices>,
@@ -87,6 +135,32 @@ impl NativeBackend {
 
     pub fn execution_services(&self) -> &Arc<NativeExecutionServices> {
         &self.execution_services
+    }
+
+    /// Dispatch one batch item through a command-scoped verified-pack cache.
+    ///
+    /// Every item first opens and validates its requested local path. A cached
+    /// proof is retained only for the same canonical path and strong source
+    /// generation; a replacement or in-place write is verified anew from that
+    /// just-opened source. Failed re-verification leaves the cache unchanged
+    /// and is returned to the caller as that item's ordinary error.
+    pub fn transcribe_batch_item(
+        &self,
+        batch: &mut NativeBackendBatch,
+        mut request: TranscriptionRequest,
+    ) -> Result<Transcription, BackendError> {
+        let model_pack_path = request
+            .model_pack_path
+            .as_deref()
+            .ok_or(BackendError::NativeModelPackPathRequired)?;
+        let (canonical_path, verified_pack) = batch.verified_pack_for_path(model_pack_path)?;
+        request.model_pack_path = Some(canonical_path);
+        native_transcribe::run_native_transcription_with_verified_pack(
+            request,
+            Arc::clone(&self.execution_services),
+            None,
+            verified_pack,
+        )
     }
 }
 
@@ -3426,6 +3500,61 @@ mod tests {
                 .runtime_source()
                 .backing_mmap()
         ));
+    }
+
+    #[test]
+    fn batch_pack_cache_reverifies_changed_generation_and_keeps_last_valid_proof() {
+        let temp = tempfile::tempdir().unwrap();
+        let pack_path = temp.path().join("batch.oasr");
+        write_tiny_gguf_runtime_source(
+            &pack_path,
+            &TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("batch-initial"),
+        )
+        .unwrap();
+        let mut batch = NativeBackendBatch::default();
+        let (_, first) = batch.verified_pack_for_path(&pack_path).unwrap();
+        let first_content_id = first.content_id().to_string();
+
+        // Writing replacement bytes into the existing path preserves its inode
+        // on ordinary filesystems; length/mtime still change the strong
+        // generation identity and must force a new sandbox verification.
+        let replacement_path = temp.path().join("replacement.oasr");
+        write_tiny_gguf_runtime_source(
+            &replacement_path,
+            &TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready(
+                "batch-replacement-with-a-distinct-length",
+            ),
+        )
+        .unwrap();
+        fs::write(&pack_path, fs::read(&replacement_path).unwrap()).unwrap();
+        let (_, replaced) = batch.verified_pack_for_path(&pack_path).unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &replaced),
+            "an in-place generation change must not reuse the earlier proof"
+        );
+        assert_ne!(first_content_id, replaced.content_id());
+
+        let invalid_path = temp.path().join("invalid.oasr");
+        fs::write(&invalid_path, b"GGUFnot-a-complete-runtime-pack").unwrap();
+        fs::rename(&invalid_path, &pack_path).unwrap();
+        let error = batch
+            .verified_pack_for_path(&pack_path)
+            .expect_err("a replacement with an invalid runtime contract must fail");
+        assert!(matches!(
+            error,
+            BackendError::NativeFailClosed { reason }
+                if reason.contains("runtime pack verification failed")
+        ));
+        assert!(
+            Arc::ptr_eq(
+                &replaced,
+                batch
+                    .verified_pack
+                    .as_ref()
+                    .expect("last valid proof remains cached")
+            ),
+            "a failed re-verification must not poison the command-scoped cache"
+        );
     }
 
     #[test]

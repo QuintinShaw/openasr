@@ -3,6 +3,14 @@ use openasr_core::NativeAsrModelAdapter;
 use openasr_core::TranscriptionTask;
 use openasr_core::{batch_output_path, render_transcription};
 
+/// One native backend and one package proof owned by a multi-input command.
+/// Its proof cache is deliberately command-scoped: it is not a process cache
+/// and cannot survive a separate CLI invocation.
+struct NativeBatchDispatch {
+    backend: NativeBackend,
+    batch: openasr_core::NativeBackendBatch,
+}
+
 /// Expands transcribe inputs: a directory is scanned for supported audio/video
 /// files; a plain file passes through. Returns the flat file list plus the count
 /// of directory entries skipped as unsupported.
@@ -54,11 +62,24 @@ pub(super) fn transcribe_many(
         language: options.language.clone(),
         task: options.task,
     };
+    // Each item validates its requested path. NativeBackend lazily verifies
+    // the first open generation, then reuses that proof only while its strong
+    // identity and canonical path still match this command-scoped cache.
+    let mut native_batch_dispatch =
+        (prepared_run.backend_kind == BackendKind::Native).then(|| NativeBatchDispatch {
+            backend: NativeBackend::new(Arc::clone(native_execution_services)),
+            batch: openasr_core::NativeBackendBatch::default(),
+        });
 
     let mut outputs = Vec::new();
     let mut failures = Vec::new();
     for file in files {
-        match transcribe_batch_item(native_execution_services, file, &context) {
+        match transcribe_batch_item(
+            native_execution_services,
+            native_batch_dispatch.as_mut(),
+            file,
+            &context,
+        ) {
             Ok(output) => outputs.push(output),
             Err(error) if options.continue_on_error => failures.push(BatchFailure {
                 input_path: file.clone(),
@@ -111,8 +132,9 @@ pub(super) fn transcribe_many(
     Ok(())
 }
 
-pub(super) fn transcribe_batch_item(
+fn transcribe_batch_item(
     native_execution_services: &Arc<NativeExecutionServices>,
+    native_batch_dispatch: Option<&mut NativeBatchDispatch>,
     input_path: &Path,
     context: &BatchRunContext<'_>,
 ) -> Result<BatchOutput> {
@@ -127,8 +149,22 @@ pub(super) fn transcribe_batch_item(
     print_audio_input_notes(prepared.original());
     print_audio_preparation_notes(&prepared);
     let request = batch_item_transcription_request(input_path, context, &prepared);
-    let transcription =
-        transcribe_with_backend(native_execution_services, context.backend_kind, request)?;
+    let transcription = match context.backend_kind {
+        BackendKind::Mock => {
+            transcribe_with_backend(native_execution_services, BackendKind::Mock, request)?
+        }
+        BackendKind::Native => {
+            let native_batch_dispatch = native_batch_dispatch.ok_or_else(|| {
+                anyhow!(
+                    "native batch dispatch was not prepared; the request was rejected rather than falling back to a path-based model load"
+                )
+            })?;
+            configure_native_cpu_inference_threads();
+            native_batch_dispatch
+                .backend
+                .transcribe_batch_item(&mut native_batch_dispatch.batch, request)?
+        }
+    };
     let written = write_rendered_formats(
         &transcription,
         context.formats,

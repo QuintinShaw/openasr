@@ -187,6 +187,18 @@ class MaterializeResultSidecarsTest(unittest.TestCase):
         sidecar = build_sidecar(model, "fp16", pack)
         self.assertEqual(sidecar["model"], model)
 
+    def test_cohere_v2_sidecar_requires_v2_runtime_architecture(self) -> None:
+        model = "cohere-transcribe-2.0-nano"
+        pack = self.root / f"{model}-q8_0.oasr"
+        pack.write_bytes(b"general.architecture\0cohere\0oasr-pack")
+
+        with self.assertRaisesRegex(ResultSidecarError, "expected cohere_asr_v2"):
+            build_sidecar(model, "q8_0", pack)
+
+        pack.write_bytes(b"general.architecture\0cohere_asr_v2\0oasr-pack")
+        sidecar = build_sidecar(model, "q8_0", pack)
+        self.assertEqual(sidecar["model"], model)
+
     def test_rejects_quant_outside_catalog(self) -> None:
         with self.assertRaisesRegex(ResultSidecarError, "not in publish catalog"):
             materialize_model(

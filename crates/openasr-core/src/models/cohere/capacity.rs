@@ -146,26 +146,37 @@ pub(crate) fn cohere_encoder_frame_count_for_samples(
     samples: usize,
     sample_rate_hz: u32,
 ) -> Result<usize, TopologyError> {
-    if sample_rate_hz != metadata.sample_rate_hz {
+    encoder_frames(
+        metadata.n_fft,
+        metadata.hop_length,
+        metadata.sample_rate_hz,
+        samples,
+        sample_rate_hz,
+    )
+}
+
+pub(crate) fn encoder_frames(
+    n_fft: usize,
+    hop: usize,
+    expected_rate: u32,
+    samples: usize,
+    sample_rate_hz: u32,
+) -> Result<usize, TopologyError> {
+    if sample_rate_hz != expected_rate {
         return Err(TopologyError::UnsupportedSampleRate {
-            expected_hz: metadata.sample_rate_hz,
+            expected_hz: expected_rate,
             actual_hz: sample_rate_hz,
         });
     }
-    let mel_frames = StftFramer::output_frame_count_for(
-        metadata.n_fft,
-        metadata.hop_length,
-        PadMode::ZeroCenter,
-        samples,
-    )
-    .map_err(|error| TopologyError::Unavailable {
-        reason: format!("cohere STFT shape is invalid: {error}"),
-    })?
-    .checked_sub(1)
-    .filter(|&frames| frames > 0)
-    .ok_or(TopologyError::Unavailable {
-        reason: "cohere audio is too short after the final mel-row drop".to_string(),
-    })?;
+    let mel_frames = StftFramer::output_frame_count_for(n_fft, hop, PadMode::ZeroCenter, samples)
+        .map_err(|error| TopologyError::Unavailable {
+            reason: format!("cohere STFT shape is invalid: {error}"),
+        })?
+        .checked_sub(1)
+        .filter(|&frames| frames > 0)
+        .ok_or(TopologyError::Unavailable {
+            reason: "cohere audio is too short after the final mel-row drop".to_string(),
+        })?;
     super::encoder_graph::predicted_encoder_time_frames(mel_frames).map_err(|error| {
         TopologyError::Unavailable {
             reason: format!("cohere encoder shape is invalid: {error}"),

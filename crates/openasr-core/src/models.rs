@@ -96,4 +96,5 @@ pub mod whisper;
 pub(crate) mod xasr_zipformer;
 
 // xtask generated model-family modules begin
+pub(crate) mod cohere_v2;
 // xtask generated model-family modules end

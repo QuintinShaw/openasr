@@ -1,0 +1,41 @@
+# Per-model card prose for OpenASR/cohere-transcribe-2.0. Architecture,
+# parameter count, languages, and license are taken from the pinned upstream
+# CohereLabs/cohere-transcribe-2.0 model card.
+
+tagline = "Open-weight 2B speech recognition for 14 languages"
+
+highlights = [
+  "🎙️ **Dedicated speech recognition** — a 2B-parameter model trained for multilingual transcription",
+  "🌍 **14 languages** — Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
+  "🧱 **FastConformer encoder-decoder** — rotary position embeddings, QK normalization, SwiGLU, RMSNorm, and grouped-query attention",
+  "🦀 **Native in OpenASR** — `.oasr` packs run with no Python at inference on CPU and Apple Silicon",
+]
+
+intro = """
+Cohere Transcribe 2 is Cohere and Cohere Labs' open-weight, 2B-parameter
+automatic speech recognition model for 14 languages. Its FastConformer encoder
+uses rotary position embeddings, QK normalization, SwiGLU, and RMSNorm; a
+lightweight Transformer decoder with grouped-query attention generates the
+transcript. This repository converts the pinned upstream checkpoint into
+OpenASR `.oasr` packs for native local transcription without Python at
+inference time. OpenASR ships fp16 and q8_0 builds, with q8_0 as the recommended
+default.
+"""
+
+acknowledgement = """
+This pack redistributes **Cohere Transcribe 2**, developed and released by
+**Cohere** and **Cohere Labs**
+([CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)).
+All credit for the original model, training, and weights belongs to Cohere and
+Cohere Labs. The pinned upstream model card declares Apache-2.0 licensing;
+OpenASR converts the weights into `.oasr` packages and provides quantized builds
+for local runtime use.
+"""
+
+import_command = """# Existing local checkpoint directory containing config.json,
+# processor_config.json, tokenizer.json, and model.safetensors:
+openasr model-pack import cohere-v2 ./cohere-transcribe-2.0-checkpoint ./cohere-transcribe-2.0-q8_0.oasr \
+  --package-id cohere-transcribe-2.0 --source-name CohereLabs/cohere-transcribe-2.0 \
+  --source-revision 48365bd792a8542f8a833ee468c261106a9dc80d \
+  --license-source https://huggingface.co/CohereLabs/cohere-transcribe-2.0/blob/48365bd792a8542f8a833ee468c261106a9dc80d/README.md \
+  --quantization q8_0"""

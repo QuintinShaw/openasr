@@ -43,6 +43,8 @@ RELEASE_LANE_MODELS = (
     "moonshine-tiny",
     "xasr-zh-en",
     "cohere-transcribe-03-2026",
+    "cohere-transcribe-2.0",
+    "cohere-transcribe-2.0-nano",
     "dolphin-cn-dialect-small",
     "sensevoice-small",
     "whisper-small",

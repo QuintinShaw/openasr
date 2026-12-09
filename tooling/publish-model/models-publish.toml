@@ -63,6 +63,20 @@ source_revision = "d263bc2fa85c492529a6f6c38f07ce5a79adbf31"
 needs_license_flags = true
 required_source_files = ["config.json", "tokenizer.json", "model.safetensors"]
 
+["cohere-transcribe-2.0"]
+import_subcommand = "import cohere-v2"
+upstream_repo = "CohereLabs/cohere-transcribe-2.0"
+source_revision = "48365bd792a8542f8a833ee468c261106a9dc80d"
+needs_license_flags = true
+required_source_files = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"]
+
+["cohere-transcribe-2.0-nano"]
+import_subcommand = "import cohere-v2"
+upstream_repo = "CohereLabs/cohere-transcribe-2.0-nano"
+source_revision = "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8"
+needs_license_flags = true
+required_source_files = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"]
+
 # The large-v3 repos ship the same model FOUR times over (fp16 safetensors,
 # sharded fp32 safetensors, pytorch_model.bin, sharded fp32 bins); the importer
 # reads only model.safetensors. Fetch exactly the transformer-format files and

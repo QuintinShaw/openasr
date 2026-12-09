@@ -1158,6 +1158,30 @@ pub(crate) enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportCohereQuantization::Fp16)]
         quantization: ImportCohereQuantization,
     },
+    /// Build a local Cohere Transcribe 2 or Transcribe 2 Nano runtime pack.
+    #[command(name = "cohere-v2")]
+    CohereV2 {
+        /// Directory containing the official checkpoint, tokenizer, and processor configuration.
+        source_root: PathBuf,
+        /// Destination .oasr file.
+        output_root: PathBuf,
+        /// Package id of this checkpoint.
+        #[arg(long)]
+        package_id: String,
+        #[arg(long)]
+        package_variant: Option<String>,
+        /// Upstream repository for this checkpoint (CohereLabs/cohere-transcribe-2.0 or its -nano variant).
+        #[arg(long)]
+        source_name: String,
+        #[arg(long)]
+        source_revision: String,
+        #[arg(long, default_value = "Apache-2.0")]
+        license_name: String,
+        #[arg(long)]
+        license_source: String,
+        #[arg(long,value_enum,default_value_t = ImportCohereV2Quantization::Fp16)]
+        quantization: ImportCohereV2Quantization,
+    },
     /// Import one local Parakeet-CTC (NVIDIA FastConformer-CTC) HF-style source directory into one runtime pack file (`.oasr`).
     #[command(name = "parakeet-ctc")]
     ParakeetCtc {
@@ -1454,6 +1478,13 @@ pub(crate) enum ImportCohereQuantization {
     Fp16,
     Q8_0,
     Q4_K,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ImportCohereV2Quantization {
+    Fp16,
+    #[value(name = "q8_0", alias = "q8-0")]
+    Q8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

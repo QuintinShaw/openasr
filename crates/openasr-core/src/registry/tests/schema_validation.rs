@@ -219,6 +219,8 @@ fn bundled_registry_ordering_is_deterministic() {
         vec![
             "qwen3-asr-0.6b",
             "cohere-transcribe-03-2026",
+            "cohere-transcribe-2.0",
+            "cohere-transcribe-2.0-nano",
             "diarizen-large-s80-v2",
             "dolphin-base",
             "dolphin-cn-dialect-base",

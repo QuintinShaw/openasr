@@ -3553,16 +3553,23 @@ mod tests {
                 }
             }
         }
-        // Bookkeeping: exactly one family (granite-speech) is skeleton-exempt,
-        // and every descriptor was either covered or exempted.
+        // Bookkeeping: only families with an explicit geometry/weight reason
+        // may be skeleton-exempt, and every descriptor was either covered or
+        // exempted.
         assert_eq!(
             exempted.len(),
-            1,
-            "exactly one family may be skeleton-exempt: {exempted:?}"
+            2,
+            "only the explicitly audited families may be skeleton-exempt: {exempted:?}"
         );
-        assert_eq!(
-            exempted[0].0, "granite-speech",
-            "only granite-speech is skeleton-exempt: {exempted:?}"
+        assert!(
+            exempted
+                .iter()
+                .any(|(family, _)| *family == "granite-speech")
+        );
+        assert!(
+            exempted
+                .iter()
+                .any(|(family, _)| *family == "cohere-transcribe-v2")
         );
         assert_eq!(covered + exempted.len(), descriptors.len());
     }

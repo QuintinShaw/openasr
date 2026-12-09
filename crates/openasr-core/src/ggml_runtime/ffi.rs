@@ -994,6 +994,12 @@ unsafe extern "C" {
     pub(crate) fn ggml_gelu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_gelu_erf(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_tanh(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
+    pub(crate) fn ggml_clamp(
+        ctx: GgmlContextRaw,
+        a: GgmlTensorRaw,
+        min: f32,
+        max: f32,
+    ) -> GgmlTensorRaw;
     pub(crate) fn ggml_relu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_sigmoid(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_softplus(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
@@ -1006,6 +1012,28 @@ unsafe extern "C" {
     ) -> GgmlTensorRaw;
     pub(crate) fn ggml_exp(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     #[allow(dead_code)]
+    pub(crate) fn ggml_im2col(
+        ctx: GgmlContextRaw,
+        kernel: GgmlTensorRaw,
+        src: GgmlTensorRaw,
+        s0: c_int,
+        s1: c_int,
+        p0: c_int,
+        p1: c_int,
+        d0: c_int,
+        d1: c_int,
+        is_2d: bool,
+        dst_type: c_int,
+    ) -> GgmlTensorRaw;
+    pub(crate) fn ggml_pad(
+        ctx: GgmlContextRaw,
+        src: GgmlTensorRaw,
+        p0: c_int,
+        p1: c_int,
+        p2: c_int,
+        p3: c_int,
+    ) -> GgmlTensorRaw;
+    pub(crate) fn ggml_swiglu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_silu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     #[allow(dead_code)]
     pub(crate) fn ggml_cast(ctx: GgmlContextRaw, a: GgmlTensorRaw, type_: c_int) -> GgmlTensorRaw;

@@ -143,6 +143,21 @@ pub(crate) const COHERE_TRANSCRIBE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyC
         ctc_blank_token_id: None,
     };
 
+/// Cohere Transcribe 2 uses the shared greedy loop. Its KV and prompt state
+/// belong to a single utterance, so longform chunks start independently.
+pub(crate) const COHERE_V2_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
+    BuiltinDecodePolicyComponentDescriptor {
+        decode_policy_id: crate::arch::COHERE_V2_DECODE_POLICY_ID,
+        execution_kind: BuiltinDecodePolicyExecutionKind::Seq2SeqGreedyV0,
+        seq2seq_text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
+        seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
+        seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind::None,
+        seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::None,
+        longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
+        longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
+        ctc_blank_token_id: None,
+    };
+
 pub(crate) const WHISPER_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
     BuiltinDecodePolicyComponentDescriptor {
         decode_policy_id: crate::WHISPER_DECODE_POLICY_ID,

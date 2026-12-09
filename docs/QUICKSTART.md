@@ -47,6 +47,9 @@ is an alias for `transcribe`. Run `openasr --help` for the full command set, and
 see [FAQ](FAQ.md) and [Known Limitations](KNOWN_LIMITATIONS.md) for current
 scope.
 
+For Cohere Transcribe 2 and Transcribe 2 Nano, see the [model IDs, catalog
+installation commands and local checkpoint import instructions](../crates/openasr-core/src/models/cohere_v2/README.md#install-from-the-model-catalog).
+
 ## 4. Align an existing transcript
 
 When you already have a verbatim manuscript and want a timeline / subtitles:

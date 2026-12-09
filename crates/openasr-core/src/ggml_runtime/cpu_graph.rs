@@ -2944,6 +2944,8 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     _runner_borrow: PhantomData<&'a mut GgmlCpuGraphRunner>,
 }
 
+type MixedOutputs = (Vec<Vec<f32>>, Vec<Vec<i32>>);
+
 /// A graph output paired with proof minted only after the corresponding
 /// native compute completed and its output readback succeeded. Evidence is
 /// absent when no request-local graph lifecycle collector is installed.
@@ -3893,7 +3895,7 @@ impl GgmlLoadedWeightContext {
         self.inner.tensors.get(name).copied()
     }
 
-    fn record_receipt_reuse(&self) {
+    pub(crate) fn record_receipt_reuse(&self) {
         match &self.inner.materialization {
             GgmlWeightMaterialization::HostImported {
                 _buffer,
@@ -5467,6 +5469,42 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_argmax")
     }
 
+    /// An in-graph proposal is only an embedding index. Map the native -1
+    /// sentinel to a safe row even for an all-NaN/-infinity score vector.
+    /// The host still selects every committed token from the original logits.
+    pub(crate) fn greedy_proposal_index(
+        &self,
+        scores: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        let width = self.tensor_shape_4d(scores)?[0];
+        if width == 0 || width > 1 << 24 {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "proposed vocabulary indices must be exactly representable as f32",
+            });
+        }
+        let index = self.top1_argmax(scores)?;
+        let raw = unsafe {
+            ffi::ggml_cast(
+                self.context.as_ptr(),
+                index.raw.as_ptr(),
+                ffi::GGML_TYPE_F32,
+            )
+        };
+        let converted = self.new_tensor_checked(raw, "cast proposal index to f32")?;
+        let raw = unsafe {
+            ffi::ggml_clamp(
+                self.context.as_ptr(),
+                converted.raw.as_ptr(),
+                0.,
+                (width - 1) as f32,
+            )
+        };
+        let safe = self.new_tensor_checked(raw, "bound speculative embedding index")?;
+        let raw =
+            unsafe { ffi::ggml_cast(self.context.as_ptr(), safe.raw.as_ptr(), ffi::GGML_TYPE_I32) };
+        self.new_tensor_checked(raw, "cast safe proposal index to i32")
+    }
+
     /// Returns the lowest column index whose value is maximal in each row.
     /// A row containing any NaN or infinity returns the `-1` fail-closed
     /// sentinel; family token validation rejects it before decode can continue.
@@ -6089,7 +6127,91 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_exp")
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn pad_first_axis_f32(
+        &self,
+        tensor: GgmlCpuTensor<'a>,
+        extra: i32,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("zero-pad first axis")?;
+        self.ensure_tensor_type(tensor, ffi::GGML_TYPE_F32, "zero-pad first axis")?;
+        if extra < 0 {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "padding cannot be negative",
+            });
+        }
+        self.new_tensor_checked(
+            unsafe { ffi::ggml_pad(self.context.as_ptr(), tensor.raw.as_ptr(), extra, 0, 0, 0) },
+            "zero-pad first axis",
+        )
+    }
+
+    /// A 3x3 single-channel patch has nine coefficients. Zero-padding that dot
+    /// product to 64 enables the Metal simdgroup matrix kernel. The transpose
+    /// restores the spatial-major layout used by subsequent convolutions.
+    pub(crate) fn conv_3x3_single_channel_stride2_mm(
+        &self,
+        kernel: GgmlCpuTensor<'a>,
+        src: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("patch projection")?;
+        let [k0, k1, ic, channels] = self.tensor_shape_4d(kernel)?;
+        let [w, h, c, n] = self.tensor_shape_4d(src)?;
+        if [k0, k1, ic, c, n] != [3, 3, 1, 1, 1] {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "patch projection requires a single-channel 3x3 convolution",
+            });
+        }
+        self.ensure_tensor_type(kernel, ffi::GGML_TYPE_F16, "patch projection kernel")?;
+        self.ensure_tensor_type(src, ffi::GGML_TYPE_F32, "patch projection source")?;
+        let (w, h) = (w.div_ceil(2), h.div_ceil(2));
+        let patches = unsafe {
+            ffi::ggml_im2col(
+                self.context.as_ptr(),
+                kernel.raw.as_ptr(),
+                src.raw.as_ptr(),
+                2,
+                2,
+                1,
+                1,
+                1,
+                1,
+                true,
+                ffi::GGML_TYPE_F32,
+            )
+        };
+        let patches = self.new_tensor_checked(patches, "extract stride-two 3x3 patches")?;
+        let patches = self.reshape_2d(
+            patches,
+            9,
+            w.checked_mul(h)
+                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "patch count overflow",
+                })?,
+        )?;
+        let pad = |x| self.pad_first_axis_f32(x, 55);
+        let kernel = self.reshape_2d(kernel, 9, channels)?;
+        let kernel = self.cast(kernel, ffi::GGML_TYPE_F32)?;
+        let result = self.mul_mat(self.cast_to_f16(pad(kernel)?)?, pad(patches)?)?;
+        self.reshape_4d(self.cont(self.transpose(result)?)?, w, h, channels, 1)
+    }
+
+    /// Compute SiLU(gate) times up from adjacent halves of each packed row.
+    pub(crate) fn swiglu(
+        &self,
+        input: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("ggml_swiglu")?;
+        self.ensure_tensor_contiguous(input, "ggml_swiglu input")?;
+        self.ensure_tensor_type(input, ffi::GGML_TYPE_F32, "ggml_swiglu input")?;
+        if !self.tensor_shape_4d(input)?[0].is_multiple_of(2) {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "packed SwiGLU rows must have even width",
+            });
+        }
+        let raw = unsafe { ffi::ggml_swiglu(self.context.as_ptr(), input.raw.as_ptr()) };
+        self.new_tensor_checked(raw, "ggml_swiglu")
+    }
+
     pub(crate) fn silu(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -8286,6 +8408,14 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     reason: "row-partitioned output element count overflow",
                 })?;
         let output = self.compute_output_f32_with_evidence(output, expected_len)?;
+        self.bind_output_rows(output, row_count)
+    }
+
+    fn bind_output_rows(
+        &mut self,
+        output: GgmlComputeOutput<Vec<f32>>,
+        row_count: usize,
+    ) -> Result<GgmlComputeRowsOutput<Vec<f32>>, GgmlCpuGraphError> {
         let (value, compute) = output.into_raw_parts();
         let evidence = if let Some(compute) = compute {
             let mut rows = Vec::with_capacity(row_count);
@@ -8720,6 +8850,47 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
         i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<i32>>), GgmlCpuGraphError> {
+        Ok(self.compute_mixed_outputs(f32_outputs, i32_outputs)?.value)
+    }
+
+    /// Bind each vocabulary row to the compute that produced it. The
+    /// auxiliary indices are the actual inputs selected inside that graph.
+    pub(crate) fn compute_greedy_block(
+        &mut self,
+        logits: GgmlCpuTensor<'a>,
+        inputs: GgmlCpuTensor<'a>,
+        vocab: usize,
+        count: usize,
+    ) -> Result<(GgmlComputeRowsOutput<Vec<f32>>, Vec<i32>), GgmlCpuGraphError> {
+        self.ensure_tensor_shape_prefix_matches(logits, &[vocab, count], "greedy block logits")?;
+        self.ensure_tensor_shape_prefix_matches(inputs, &[count], "greedy block inputs")?;
+        let length = vocab
+            .checked_mul(count)
+            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "greedy block logit count overflow",
+            })?;
+        let output = self.compute_mixed_outputs(&[(logits, length)], &[(inputs, count)])?;
+        let ((mut rows, mut ids), evidence) = output.into_raw_parts();
+        if self.lifecycle.is_some() && evidence.is_none() {
+            return Err(
+                self.fail_output_evidence("greedy block primary readback missing compute evidence")
+            );
+        }
+        let rows = self.bind_output_rows(
+            GgmlComputeOutput {
+                value: rows.remove(0),
+                evidence,
+            },
+            count,
+        )?;
+        Ok((rows, ids.remove(0)))
+    }
+
+    fn compute_mixed_outputs(
+        &mut self,
+        f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
+        i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
+    ) -> Result<GgmlComputeOutput<MixedOutputs>, GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
         if f32_outputs.is_empty() && i32_outputs.is_empty() {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -8787,6 +8958,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         }
         self.compute_graph_with_memory_gate(graph)?;
 
+        let mut primary_evidence = None;
         let mut f32_results = Vec::with_capacity(f32_outputs.len());
         for ((output, expected_len), output_nbytes) in f32_outputs.iter().zip(f32_output_nbytes) {
             let mut values = vec![0.0f32; *expected_len];
@@ -8798,7 +8970,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     output_nbytes,
                 )
             };
-            self.finish_output_read(status, output_nbytes)?;
+            let evidence = self.finish_output_read(status, output_nbytes)?;
+            if f32_results.is_empty() {
+                primary_evidence = evidence;
+            }
             f32_results.push(values);
         }
 
@@ -8817,7 +8992,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             i32_results.push(values);
         }
 
-        Ok((f32_results, i32_results))
+        Ok(GgmlComputeOutput {
+            value: (f32_results, i32_results),
+            evidence: primary_evidence,
+        })
     }
 
     pub(crate) fn compute_side_effects(&mut self) -> Result<(), GgmlCpuGraphError> {
@@ -9404,7 +9582,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(shape)
     }
 
-    #[cfg(test)]
     fn ensure_tensor_shape_prefix_matches(
         &self,
         tensor: GgmlCpuTensor<'a>,
@@ -19952,6 +20129,58 @@ mod tests {
             .expect("top_k(1) should compute");
         assert_eq!(top1_index, vec![3]);
         assert_eq!(topk_index, vec![3]);
+    }
+
+    #[test]
+    fn stride_two_patch_projection_preserves_kernel_order_and_odd_borders() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut g = runner.start_graph();
+        let src = g.new_tensor_4d_f32(5, 3, 1, 1, "mel").unwrap();
+        let kernel = g
+            .new_tensor_4d_typed(3, 3, 1, 2, ffi::GGML_TYPE_F16, "weights")
+            .unwrap();
+        g.set_input(src).unwrap();
+        g.set_input(kernel).unwrap();
+        let out = g.conv_3x3_single_channel_stride2_mm(kernel, src).unwrap();
+        g.set_output(out).unwrap();
+        g.prepare_one_shot_outputs_for_upload(&[out]).unwrap();
+        g.set_f32_slice(src, &(1..=15).map(|i| i as f32).collect::<Vec<_>>(), "mel")
+            .unwrap();
+        let mut weights = [0u16; 18];
+        weights[0] = 0x3c00; // first output channel reads the upper-left neighbor
+        weights[9 + 8] = 0x3c00; // second reads the lower-right neighbor
+        g.set_f16_bits_slice(kernel, &weights, "weights").unwrap();
+        assert_eq!(
+            g.compute_output_f32(out, 12).unwrap(),
+            [0., 0., 0., 0., 7., 9., 7., 9., 0., 0., 0., 0.]
+        );
+    }
+
+    #[test]
+    fn greedy_block_returns_separate_score_rows_and_their_device_inputs() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut g = runner.start_graph();
+        let gate_up = g.new_tensor_2d_f32(4, 2, "gate_up").unwrap();
+        g.set_input(gate_up).unwrap();
+        let scores = g.swiglu(gate_up).unwrap();
+        let proposed = g.greedy_proposal_index(scores).unwrap();
+        g.set_output(scores).unwrap();
+        g.set_output(proposed).unwrap();
+        g.prepare_outputs_for_upload(&[scores, proposed]).unwrap();
+        g.set_f32_slice(
+            gate_up,
+            &[0.0, 1.0, 2.0, 3.0, 2.0, 0.0, 4.0, 1.0],
+            "gate_up",
+        )
+        .unwrap();
+        let (rows, ids) = g.compute_greedy_block(scores, proposed, 2, 2).unwrap();
+        assert_eq!(ids, [1, 0]);
+        let (logits, _) = rows.into_parts();
+        assert_eq!(logits.len(), 4);
+        assert_eq!(logits[0], 0.0);
+        assert!((logits[1] - 3.0 / (1.0 + (-1.0f32).exp())).abs() < 1e-5);
+        assert!((logits[2] - 8.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-5);
+        assert_eq!(logits[3], 0.0);
     }
 
     #[test]

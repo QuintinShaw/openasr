@@ -8538,16 +8538,23 @@ mod tests {
             );
             match descriptor.longform_max_safe_chunk_seconds() {
                 Some(max_safe_chunk_seconds) => {
+                    let expected_ceiling = if descriptor.identity.model_architecture
+                        == crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID
+                    {
+                        35.0
+                    } else {
+                        DEFAULT_ENCODER_SAFE_CHUNK_SECONDS
+                    };
                     assert_eq!(
-                        max_safe_chunk_seconds, DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                        "'{}' GlobalQuadratic ceiling must be the shared default absent a cited \
+                        max_safe_chunk_seconds, expected_ceiling,
+                        "'{}' GlobalQuadratic ceiling must match the shared default or its cited \
                          upstream override",
                         descriptor.identity.model_architecture
                     );
                     assert_eq!(
                         resolution.options.max_chunk_seconds,
-                        max_safe_chunk_seconds,
-                        "'{}' must resolve max_chunk_seconds to exactly {max_safe_chunk_seconds}, got {}",
+                        expected_ceiling.min(DEFAULT_ENCODER_SAFE_CHUNK_SECONDS),
+                        "'{}' must resolve max_chunk_seconds to the tighter encoder/decode ceiling, got {}",
                         descriptor.identity.model_architecture,
                         resolution.options.max_chunk_seconds
                     );

@@ -61,44 +61,58 @@ pub(crate) fn load_cohere_transcribe_frontend_plan_from_reader(
     reader: &GgufTensorDataReader,
     metadata: CohereTranscribeExecutionMetadata,
 ) -> Result<CohereTranscribeFrontendPlan, CohereTranscribeFrontendError> {
-    if metadata.hop_length > metadata.win_length || metadata.win_length > metadata.n_fft {
+    load_frontend_plan(
+        reader,
+        metadata.n_fft,
+        metadata.hop_length,
+        metadata.win_length,
+        metadata.sample_rate_hz,
+        metadata.n_mels,
+    )
+}
+
+pub(crate) fn load_frontend_plan(
+    reader: &GgufTensorDataReader,
+    n_fft: usize,
+    hop_length: usize,
+    win_length: usize,
+    sample_rate_hz: u32,
+    n_mels: usize,
+) -> Result<CohereTranscribeFrontendPlan, CohereTranscribeFrontendError> {
+    if hop_length > win_length || win_length > n_fft {
         return Err(CohereTranscribeFrontendError::UnsupportedMetadata {
             reason: format!(
                 "expected hop_length <= win_length <= n_fft, got {} <= {} <= {}",
-                metadata.hop_length, metadata.win_length, metadata.n_fft
+                hop_length, win_length, n_fft
             ),
         });
     }
-    let expected_fft_bins = metadata
-        .n_fft
+    let expected_fft_bins = n_fft
         .checked_div(2)
         .and_then(|value| value.checked_add(1))
         .ok_or(CohereTranscribeFrontendError::FrameCountOverflow)?;
     let mel_filters = reader
         .host_tensor_f32_copy_dequantized_by_name(
             COHERE_FILTER_TENSOR_NAME,
-            &[expected_fft_bins as u64, metadata.n_mels as u64],
+            &[expected_fft_bins as u64, n_mels as u64],
         )
         .map_err(|source| CohereTranscribeFrontendError::TensorRead {
             tensor_name: COHERE_FILTER_TENSOR_NAME,
             source,
         })?;
     let window = reader
-        .host_tensor_f32_copy_dequantized_by_name(
-            COHERE_WINDOW_TENSOR_NAME,
-            &[metadata.win_length as u64],
-        )
+        .host_tensor_f32_copy_dequantized_by_name(COHERE_WINDOW_TENSOR_NAME, &[win_length as u64])
         .map_err(|source| CohereTranscribeFrontendError::TensorRead {
             tensor_name: COHERE_WINDOW_TENSOR_NAME,
             source,
         })?;
 
     Ok(CohereTranscribeFrontendPlan {
-        n_fft: metadata.n_fft,
-        hop_length: metadata.hop_length,
-        win_length: metadata.win_length,
-        sample_rate_hz: metadata.sample_rate_hz,
-        n_mels: metadata.n_mels,
+        n_fft,
+        hop_length,
+        win_length,
+        sample_rate_hz,
+        n_mels,
         window,
         mel_filters,
     })
@@ -185,18 +199,30 @@ fn project_power_spectrogram_to_time_major_mels(
     plan: &CohereTranscribeFrontendPlan,
 ) -> Vec<f32> {
     let mut mel_values = vec![0.0_f32; frame_count * plan.n_mels];
-    for frame_idx in 0..frame_count {
-        let power_row = &power_spectrogram[frame_idx * fft_bins..(frame_idx + 1) * fft_bins];
-        for mel_idx in 0..plan.n_mels {
-            let mut sum = 0.0f32;
-            for (freq_idx, power) in power_row.iter().enumerate() {
-                // GGUF stores the raw tensor dims as [n_freqs, n_mels], but the
-                // flattened payload is laid out as mel-major rows. Match the
-                // reference implementation's fb[m * n_freqs + k] indexing.
-                let filter_idx = mel_idx * fft_bins + freq_idx;
-                sum += *power * plan.mel_filters[filter_idx];
-            }
-            mel_values[frame_idx * plan.n_mels + mel_idx] = sum;
+    // Mel filters have compact support. Preserve the original accumulation
+    // order inside each band, including any zeros between nonzero weights.
+    let bands: Vec<_> = plan
+        .mel_filters
+        .chunks_exact(fft_bins)
+        .map(|row| {
+            let start = row.iter().position(|&w| w != 0.0).unwrap_or(row.len());
+            let end = row.iter().rposition(|&w| w != 0.0).map_or(start, |i| i + 1);
+            (row, start..end)
+        })
+        .collect();
+    for (power, output) in power_spectrogram
+        .chunks_exact(fft_bins)
+        .zip(mel_values.chunks_exact_mut(plan.n_mels))
+    {
+        let finite = power.iter().all(|v| v.is_finite());
+        for (out, (filter, band)) in output.iter_mut().zip(&bands) {
+            // Retain IEEE zero times infinity/NaN behavior for extreme inputs.
+            let span = if finite { band.clone() } else { 0..fft_bins };
+            *out = power[span.clone()]
+                .iter()
+                .zip(&filter[span])
+                .map(|(p, w)| p * w)
+                .fold(0.0, |sum, value| sum + value);
         }
     }
     mel_values

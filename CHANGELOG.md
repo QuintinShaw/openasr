@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Add native Cohere Transcribe 2 and Transcribe 2 Nano for multilingual
+  verbatim transcription on CPU and Apple Metal, in FP16 and Q8_0.
+
 - CLI: `openasr skill` prints the running binary's guide for agents.
   `openasr list --json` reports installed packs, and `openasr show MODEL --json`
   looks up an exact catalog ID with download, license, and minimum-version details.

@@ -969,6 +969,9 @@ const FIRERED_LLM_RESIDENT_COMPONENTS: &[ResidentComponentSpec] = &[
 
 pub(crate) const COHERE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
+/// Cohere v2 releases its self/cross attention arena at the end of each view.
+pub(crate) const COHERE_V2_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
 pub(crate) const WHISPER_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
 pub(crate) const QWEN_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
