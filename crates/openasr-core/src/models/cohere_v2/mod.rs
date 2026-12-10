@@ -10,6 +10,7 @@ pub(crate) mod runtime_contract;
 
 mod capacity;
 mod ggml_executor;
+pub(crate) mod longform;
 mod prepared_runtime;
 pub(crate) use ggml_executor::{ADAPTER_ID, CohereV2Executor, EXECUTOR_ID};
 

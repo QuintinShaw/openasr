@@ -17,8 +17,15 @@ automatic speech recognition model for 14 languages. It is the smaller sibling
 of Cohere Transcribe 2 and uses the same FastConformer encoder-decoder
 architecture family. This repository converts the pinned upstream checkpoint
 into OpenASR `.oasr` packs for native local transcription without Python at
-inference time. OpenASR ships fp16 and q8_0 builds, with q8_0 as the recommended
-default.
+inference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the
+recommended default.
+
+The mixed-precision Q4_K download is 402,058,080 bytes. On a 56-recording
+FLEURS holdout covering all 14 languages, its Metal output matched official
+FP16 on 50 recordings after text normalization. Against human references,
+it made 189 character edits across 5,524 characters (3.42% CER). On a separate
+69.35-second English/Mandarin fixture, it matched the normalized official
+Nano transcript.
 """
 
 acknowledgement = """

@@ -8,8 +8,11 @@ use std::collections::BTreeSet;
 
 use thiserror::Error;
 
+use super::package_import::TENSOR_QUANTIZATION_CONTRACT;
 use crate::arch::GENERAL_ARCHITECTURE_KEY;
+use crate::ggml_runtime::GgufWriteTensorType;
 use crate::models::oasr_metadata::{TOKENIZER_GGML_TOKENS_KEY, required_metadata_string_array};
+use crate::models::pack_quant::PackQuant;
 use crate::models::runtime_contract::{
     MetadataContractError, ScalarMetadataView, optional_u64_scalar, required_string_scalar,
     required_u64_scalar, u64_to_u32, u64_to_usize, validate_bounded_usize, validate_positive_usize,
@@ -32,6 +35,10 @@ pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY: &str =
 /// the legacy projection layout so already-installed packs remain loadable.
 pub(crate) const COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY: &str =
     "cohere_v2.fused_projections_layout_version";
+/// Opt-in compact layout for Q4 packs. Its absence retains the legacy 3-D
+/// fp16 pointwise tensors, so existing packs remain loadable.
+pub(crate) const COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY: &str =
+    "cohere_v2.compact_conformer_pointwise_layout_version";
 pub(crate) const COHERE_V2_DECODER_LAYERS_KEY: &str = "cohere_v2.decoder.n_layers";
 pub(crate) const COHERE_V2_DECODER_D_MODEL_KEY: &str = "cohere_v2.decoder.d_model";
 pub(crate) const COHERE_V2_DECODER_HEADS_KEY: &str = "cohere_v2.decoder.n_heads";
@@ -95,6 +102,7 @@ pub(crate) struct CohereV2ExecutionMetadata {
     pub fused_projections: bool,
     /// Layout version 2 additionally fuses decoder self QKV and cross KV.
     pub fused_decoder_attention: bool,
+    pub compact_conformer_pointwise: bool,
     pub vocab_size: usize,
     pub encoder_layers: usize,
     pub encoder_d_model: usize,
@@ -178,6 +186,21 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
                 );
             }
         };
+    let compact_conformer_pointwise = match optional_u64_scalar(
+        metadata,
+        COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY,
+    )
+    .map_err(map_metadata_contract_error)?
+    {
+        None | Some(0) => false,
+        Some(1) => true,
+        Some(version) => {
+            return invalid(
+                COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY,
+                &format!("unsupported compact conformer pointwise layout version {version}"),
+            );
+        }
+    };
     let vocab_size = required_usize(metadata, COHERE_V2_VOCAB_SIZE_KEY, usize::MAX)?;
     let encoder_layers = required_usize(metadata, COHERE_V2_ENCODER_LAYERS_KEY, MAX_LAYERS)?;
     let encoder_d_model = required_usize(metadata, COHERE_V2_ENCODER_D_MODEL_KEY, MAX_D_MODEL)?;
@@ -294,6 +317,7 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
     Ok(CohereV2ExecutionMetadata {
         fused_projections,
         fused_decoder_attention,
+        compact_conformer_pointwise,
         vocab_size,
         encoder_layers,
         encoder_d_model,
@@ -525,8 +549,16 @@ fn required_tensors(m: CohereV2ExecutionMetadata, pre: usize) -> Vec<RequiredTen
             tensor(format!("{p}.attn.out.bias"), vec![d], TensorTypeRule::F32),
             tensor(
                 format!("{p}.conv.pw1.weight"),
-                vec![1, d, 2 * d],
-                TensorTypeRule::F16,
+                if m.compact_conformer_pointwise {
+                    vec![d, 2 * d]
+                } else {
+                    vec![1, d, 2 * d]
+                },
+                if m.compact_conformer_pointwise {
+                    TensorTypeRule::Matrix
+                } else {
+                    TensorTypeRule::F16
+                },
             ),
             tensor(
                 format!("{p}.conv.pw1.bias"),
@@ -540,8 +572,16 @@ fn required_tensors(m: CohereV2ExecutionMetadata, pre: usize) -> Vec<RequiredTen
             ),
             tensor(
                 format!("{p}.conv.pw2.weight"),
-                vec![1, d, d],
-                TensorTypeRule::F16,
+                if m.compact_conformer_pointwise {
+                    vec![d, d]
+                } else {
+                    vec![1, d, d]
+                },
+                if m.compact_conformer_pointwise {
+                    TensorTypeRule::Matrix
+                } else {
+                    TensorTypeRule::F16
+                },
             ),
             tensor(format!("{p}.conv.pw2.bias"), vec![d], TensorTypeRule::F32),
         ]);
@@ -691,9 +731,14 @@ fn validate_type(
     let (valid, expected) = match rule {
         TensorTypeRule::F32 => (t.type_name == "f32", "f32"),
         TensorTypeRule::F16 => (t.type_name == "f16", "f16"),
+        TensorTypeRule::Matrix if t.type_name.eq_ignore_ascii_case("q4_k") => (
+            TENSOR_QUANTIZATION_CONTRACT.target_write_type(&t.name, &t.dims, PackQuant::Q4_K)
+                == Some(GgufWriteTensorType::Q4_K),
+            "q4_k on an eligible block-aligned matrix",
+        ),
         TensorTypeRule::Matrix => (
             matches!(t.type_name.as_str(), "f16" | "q8_0"),
-            "f16 or q8_0",
+            "f16, q8_0, or q4_k on an eligible block-aligned matrix",
         ),
     };
     if valid {
@@ -1033,6 +1078,75 @@ mod tests {
         let error = validate_official_tokenizer_entries(&tokens, metadata).unwrap_err();
         assert!(error.to_string().contains("must be unique"));
     }
+    #[test]
+    fn admits_q4_only_on_eligible_matrices() {
+        let metadata = parse_cohere_v2_execution_metadata(&metadata()).unwrap();
+        let index = index(metadata);
+        for (name, eligible) in [
+            ("dec.blk.0.ffn.down.weight", true),
+            ("enc.blk.0.ff1.down.weight", true),
+            ("enc.blk.0.conv.dw.weight", false),
+        ] {
+            let mut snapshot = index.to_snapshot();
+            let tensor = snapshot
+                .tensors
+                .iter_mut()
+                .find(|t| t.name == name)
+                .unwrap();
+            tensor.type_name = "q4_K".to_owned();
+            tensor.ggml_type = GgufWriteTensorType::Q4_K.ggml_type();
+            let changed = GgufTensorIndex::from_snapshot(snapshot).unwrap();
+            assert_eq!(
+                validate_cohere_v2_runtime_tensors_with_index(&changed, metadata).is_ok(),
+                eligible,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_pointwise_marker_selects_q4_matrix_layout_only_when_present() {
+        let mut values = metadata();
+        values.insert(
+            COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY.to_string(),
+            "2".to_string(),
+        );
+        let legacy = parse_cohere_v2_execution_metadata(&values).unwrap();
+        values.insert(
+            COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY.to_string(),
+            "1".to_string(),
+        );
+        let compact = parse_cohere_v2_execution_metadata(&values).unwrap();
+        assert!(!legacy.compact_conformer_pointwise);
+        assert!(compact.compact_conformer_pointwise);
+
+        let mut snapshot = index(compact).to_snapshot();
+        for name in ["enc.blk.0.conv.pw1.weight", "enc.blk.0.conv.pw2.weight"] {
+            let tensor = snapshot
+                .tensors
+                .iter_mut()
+                .find(|tensor| tensor.name == name)
+                .unwrap();
+            tensor.type_name = "q4_k".to_string();
+            tensor.ggml_type = GgufWriteTensorType::Q4_K.ggml_type();
+        }
+        let compact_index = GgufTensorIndex::from_snapshot(snapshot).unwrap();
+        validate_cohere_v2_runtime_tensors_with_index(&compact_index, compact).unwrap();
+        assert!(validate_cohere_v2_runtime_tensors_with_index(&compact_index, legacy).is_err());
+        assert!(validate_cohere_v2_runtime_tensors_with_index(&index(legacy), compact).is_err());
+
+        let mut legacy_snapshot = index(legacy).to_snapshot();
+        let tensor = legacy_snapshot
+            .tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "enc.blk.0.conv.pw1.weight")
+            .unwrap();
+        tensor.type_name = "q4_k".to_string();
+        tensor.ggml_type = GgufWriteTensorType::Q4_K.ggml_type();
+        let legacy_index = GgufTensorIndex::from_snapshot(legacy_snapshot).unwrap();
+        assert!(validate_cohere_v2_runtime_tensors_with_index(&legacy_index, legacy).is_err());
+    }
+
     #[test]
     fn validates_reference_set_and_rejects_conv_quantization() {
         let m = parse_cohere_v2_execution_metadata(&metadata()).unwrap();

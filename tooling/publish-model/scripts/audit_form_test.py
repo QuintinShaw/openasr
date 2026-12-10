@@ -135,6 +135,35 @@ class ValidateFamilyAuditFormTest(unittest.TestCase):
         )
         return inventory, catalog
 
+    def test_cpu_utilization_accepts_not_applicable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inventory, catalog = self.advertised_gpu_sources(root)
+            for status in ("N/A", "N/A (CPU)"):
+                with self.subTest(status=status):
+                    text = completed_form_text().replace(
+                        "| CPU | Supported | Supported | Supported | evidence |",
+                        f"| CPU | Supported | Supported | {status} | evidence |",
+                    )
+                    (root / "gpu-family.md").write_text(text)
+                    audit_form.validate_family_audit_form(
+                        "gpu-family", audit_dir=root, inventory_path=inventory, catalog_path=catalog
+                    )
+
+    def test_gpu_utilization_rejects_not_applicable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            inventory, catalog = self.advertised_gpu_sources(root)
+            text = completed_form_text().replace(
+                "| CUDA | Supported | Supported | Supported | evidence |",
+                "| CUDA | Supported | Supported | N/A | evidence |",
+            )
+            (root / "gpu-family.md").write_text(text)
+            with self.assertRaisesRegex(audit_form.AuditFormError, r"cuda but Utilization measured"):
+                audit_form.validate_family_audit_form(
+                    "gpu-family", audit_dir=root, inventory_path=inventory, catalog_path=catalog
+                )
+
     def test_advertised_unproven_backend_cell_fails_closed(self) -> None:
         cases = (
             ("Deferred", "unproven or stale status"),

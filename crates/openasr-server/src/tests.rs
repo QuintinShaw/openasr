@@ -712,18 +712,263 @@ fn default_pack_lookup_resolves_series_alias_through_catalog() {
 }
 
 #[test]
-fn form_model_resolution_preserves_native_request_id() {
+fn native_form_preserves_literal_id_until_verified_pack_resolution() {
     let temp = tempfile::tempdir().unwrap();
-    let catalog_url = bundled_catalog_url_for_test(temp.path());
-    let catalog = load_model_catalog(Some(&catalog_url), temp.path()).unwrap();
+    let url = bundled_catalog_url_for_test(temp.path());
+    let catalog = load_model_catalog(Some(&url), temp.path()).unwrap();
+    for model in ["qwen:q8", "qwen", "qwen:unknown", "local-pack:q4"] {
+        assert_eq!(
+            resolve_and_validate_form_model_id(model, BackendKind::Native, Some(&catalog)).unwrap(),
+            model
+        );
+    }
+    assert_eq!(
+        resolve_and_validate_form_model_id("qwen:q8", BackendKind::Mock, Some(&catalog)).unwrap(),
+        "qwen3-asr-0.6b"
+    );
+}
 
-    let native_model =
-        resolve_and_validate_form_model_id("qwen:q8", BackendKind::Native, Some(&catalog)).unwrap();
-    assert_eq!(native_model, "qwen:q8");
+pub(crate) fn signed_native_alias_test_distribution(
+    root: &Path,
+    pack_path: &Path,
+) -> DistributionRuntime {
+    let catalog_url = bundled_catalog_url_for_test(root);
+    let home = root.join("home");
+    let mut catalog = load_model_catalog(Some(&catalog_url), &home).unwrap();
+    let model = catalog
+        .models
+        .iter_mut()
+        .find(|model| model.id == "moonshine-tiny")
+        .unwrap();
+    model.aliases.push("server-verified-alias".to_owned());
+    let bytes = fs::read(pack_path).unwrap();
+    let q8 = model
+        .quants
+        .iter_mut()
+        .find(|quant| quant.quant == "q8_0")
+        .unwrap();
+    q8.sha256 = format!("{:x}", Sha256::digest(&bytes));
+    q8.size_bytes = bytes.len() as u64;
+    let mut q4 = q8.clone();
+    q4.quant = "q4_k".to_owned();
+    q4.suffix = "q4".to_owned();
+    q4.pull = "moonshine-tiny:q4".to_owned();
+    q4.filename = "moonshine-tiny-q4_k.oasr".to_owned();
+    q4.url = q4.url.replace("q8_0.oasr", "q4_k.oasr");
+    q4.sha256 = "0".repeat(64);
+    q4.recommended = false;
+    model.quants.retain(|quant| quant.quant != "q4_k");
+    model.quants.push(q4);
+    let catalog_path = root.join("native-alias-catalog.json");
+    openasr_core::testing::write_local_dev_signed_catalog(
+        &catalog_path,
+        &serde_json::to_string(&catalog).unwrap(),
+        1,
+    );
+    DistributionRuntime {
+        openasr_home: Some(home),
+        catalog_url: Some(format!("file://{}", catalog_path.display())),
+        catalog_local_override: None,
+    }
+}
 
-    let mock_model =
-        resolve_and_validate_form_model_id("qwen:q8", BackendKind::Mock, Some(&catalog)).unwrap();
-    assert_eq!(mock_model, "qwen3-asr-0.6b");
+#[test]
+fn native_alias_binds_verified_content_and_keeps_literal_and_bare_semantics() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("moonshine-tiny.oasr");
+    write_mock_gguf_runtime_source(&source, Some("moonshine-tiny"));
+    let runtime = signed_native_alias_test_distribution(temp.path(), &source);
+    let distribution = DistributionContext::new(runtime);
+    let catalog = load_runtime_model_catalog(
+        distribution.catalog_source(),
+        &distribution.openasr_home().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let adapter = validate_native_runtime_pack(&source).unwrap();
+    let resolve = |model: &str| {
+        resolve_verified_native_request_ref(&adapter, model, || Ok(Some(catalog.clone())))
+    };
+    assert_eq!(
+        resolve("server-verified-alias:q8").unwrap(),
+        "moonshine-tiny:q8_0"
+    );
+    assert_eq!(resolve("server-verified-alias").unwrap(), "moonshine-tiny");
+    assert!(resolve("server-verified-alias:q4").is_err());
+    assert!(resolve("unknown-local").is_err());
+
+    let mut wrong_length = catalog.clone();
+    let entry = wrong_length
+        .models
+        .iter_mut()
+        .find(|entry| entry.id == "moonshine-tiny")
+        .unwrap();
+    entry
+        .quants
+        .iter_mut()
+        .find(|quant| quant.quant == "q8_0")
+        .unwrap()
+        .size_bytes += 1;
+    assert!(
+        resolve_verified_native_request_ref(&adapter, "server-verified-alias:q8", || Ok(Some(
+            wrong_length
+        )))
+        .is_err()
+    );
+
+    let literal = temp.path().join("literal.oasr");
+    write_mock_gguf_runtime_source(&literal, Some("server-verified-alias"));
+    let literally_named = validate_native_runtime_pack(&literal).unwrap();
+    assert_eq!(
+        resolve_verified_native_request_ref(&literally_named, "server-verified-alias", || {
+            panic!("a literal pack must not consult the alias catalog")
+        })
+        .unwrap(),
+        "server-verified-alias"
+    );
+    let tagged_root = tempfile::tempdir().unwrap();
+    let tagged = tagged_root.path().join("tagged.oasr");
+    write_mock_gguf_runtime_source(&tagged, Some("moonshine-tiny:q8_0"));
+    let tagged_adapter = validate_native_runtime_pack(&tagged).unwrap();
+    let tagged_distribution = signed_native_alias_test_distribution(tagged_root.path(), &tagged);
+    let tagged_catalog = load_model_catalog(
+        tagged_distribution.catalog_url.as_deref(),
+        tagged_distribution.openasr_home.as_ref().unwrap(),
+    )
+    .unwrap();
+    assert!(
+        resolve_verified_native_request_ref(&tagged_adapter, "server-verified-alias", || Ok(Some(
+            tagged_catalog.clone()
+        )))
+        .is_err()
+    );
+    assert!(
+        resolve_verified_native_request_ref(&tagged_adapter, "server-verified-alias:q8", || Ok(
+            Some(tagged_catalog)
+        ))
+        .is_ok()
+    );
+}
+
+#[test]
+fn default_native_alias_catalog_uses_only_verified_local_contents() {
+    let temp = tempfile::tempdir().unwrap();
+    let embedded = load_default_native_alias_catalog(temp.path()).unwrap();
+    assert!(!embedded.models.is_empty());
+
+    let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../model-registry");
+    let cache = temp.path().join("catalog.json");
+    fs::copy(registry.join("catalog.public.json"), &cache).unwrap();
+    fs::copy(
+        registry.join("catalog.public.signature.json"),
+        temp.path().join(openasr_core::CATALOG_SIGNATURE_FILE_NAME),
+    )
+    .unwrap();
+    assert!(load_default_native_alias_catalog(temp.path()).is_ok());
+    fs::write(cache, "{}").unwrap();
+    assert!(load_default_native_alias_catalog(temp.path()).is_err());
+}
+
+#[test]
+fn native_alias_remote_catalog_reads_only_cache_and_preserves_model_mismatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let registry = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../model-registry");
+    let cache = home.join("catalog.json");
+    let manifest = home.join(openasr_core::CATALOG_SIGNATURE_FILE_NAME);
+    let cache_bytes = fs::read(registry.join("catalog.public.json")).unwrap();
+    let manifest_bytes = fs::read(registry.join("catalog.public.signature.json")).unwrap();
+    fs::write(&cache, &cache_bytes).unwrap();
+    fs::write(&manifest, &manifest_bytes).unwrap();
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let distribution = DistributionContext::new(DistributionRuntime {
+        openasr_home: Some(home.to_path_buf()),
+        catalog_url: Some(format!("https://{addr}/catalog.json")),
+        catalog_local_override: None,
+    });
+    let error = load_native_alias_catalog(&distribution).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("runtime backend activation is network-free"),
+        "{message}"
+    );
+    assert!(message.contains("cached catalog rejected"), "{message}");
+    assert_eq!(fs::read(cache).unwrap(), cache_bytes);
+    assert_eq!(fs::read(manifest).unwrap(), manifest_bytes);
+
+    let pack = home.join("moonshine-tiny.oasr");
+    write_mock_gguf_runtime_source(&pack, Some("moonshine-tiny"));
+    let adapter = validate_native_runtime_pack(&pack).unwrap();
+    let resolve = |model| {
+        resolve_verified_native_request_ref(&adapter, model, || {
+            load_native_alias_catalog(&distribution)
+        })
+    };
+    assert_eq!(resolve("moonshine-tiny:q8").unwrap(), "moonshine-tiny:q8");
+    let mismatch = resolve("unknown-native-alias").unwrap_err();
+    assert!(
+        mismatch
+            .to_string()
+            .contains("does not match server native local runtime source id")
+    );
+    assert_eq!(mismatch.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn http_native_alias_reaches_audio_validation_only_for_bound_quant() {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let pack = temp.path().join("moonshine-tiny.oasr");
+    write_mock_gguf_runtime_source(&pack, Some("moonshine-tiny"));
+    let distribution = signed_native_alias_test_distribution(temp.path(), &pack);
+    let app = app_with_runtime_and_distribution(
+        ServerRuntime {
+            backend: BackendKind::Native,
+            native_execution: NativeExecutionSupervisor::default(),
+            ffmpeg_bin: None,
+            ffmpeg_bin_explicit: false,
+            model_pack_path: Some(pack).into(),
+        },
+        distribution,
+    );
+    for (model, expect_mismatch) in [
+        ("server-verified-alias:q4", true),
+        ("server-verified-alias:q8", false),
+    ] {
+        let boundary = "native-alias-regression";
+        let body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\nnot a wave file\r\n--{boundary}--\r\n"
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/audio/transcriptions")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 1024 * 32).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        let expected = if expect_mismatch {
+            "does not match server native local runtime source id"
+        } else {
+            "Could not prepare uploaded audio for transcription"
+        };
+        assert!(body.contains(expected), "{body}");
+    }
 }
 
 #[test]

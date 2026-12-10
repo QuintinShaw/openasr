@@ -61,10 +61,19 @@ const CPU_AND_FULL_DEVICE_EXECUTION: ExecutionCapabilities = ExecutionCapabiliti
         AcceleratedPlacementCapabilities::FULL_DEVICE,
     );
 
-const COHERE_V2_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(true).with_provider(
-    ExecutionProvider::Metal,
-    AcceleratedPlacementCapabilities::FULL_DEVICE,
-);
+const COHERE_V2_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(true)
+    .with_provider(
+        ExecutionProvider::Metal,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    )
+    .with_provider(
+        ExecutionProvider::Cuda,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    )
+    .with_provider(
+        ExecutionProvider::Vulkan,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    );
 
 const MOONSHINE_EXECUTION_CAPABILITIES: ExecutionCapabilities = ExecutionCapabilities::new(true)
     .with_provider(
@@ -1824,7 +1833,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
             execution_capabilities: COHERE_V2_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
+            phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: true,
             adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
@@ -1838,7 +1847,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             word_timestamp_source: WordTimestampSource::ForcedAligner,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
-            emits_punctuation: None,
+            emits_punctuation: Some(true),
         },
         topology_contract: OpenAsrTopologyContract {
             decoder_state_topology: OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
@@ -1855,7 +1864,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                 // The upstream model card recommends splitting audio longer
                 // than 35 seconds at quiet points.
-                max_safe_chunk_seconds: 35.0,
+                max_safe_chunk_seconds: crate::models::cohere_v2::longform::MAX_CLIP_SECONDS,
             },
         },
         quantization_contract: OpenAsrQuantizationContract {
@@ -1863,7 +1872,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
         },
         conformance_contract: OpenAsrConformanceContract {
             profile_id: "cohere-transcribe-v2",
-            reference_dumper_source: None,
+            reference_dumper_source: Some("tooling/cohere-v2-reference-dumper/dump_golden.py"),
             // The admission contract is deliberately exact to the two public
             // geometries (2B/Nano). A tiny synthetic fixture would either be
             // rejected or weaken that trust boundary; use the contract's
@@ -3430,7 +3439,7 @@ mod tests {
             let capabilities = descriptor.execution_contract.execution_capabilities;
             assert!(capabilities.supports_cpu());
             if descriptor.identity.model_architecture == COHERE_V2_GGML_ARCHITECTURE_ID {
-                // Only the full-device Metal graph is qualified for Cohere v2.
+                // Cohere v2 uses full-device execution for its enabled GPU providers.
                 for provider in [
                     ExecutionProvider::Metal,
                     ExecutionProvider::Cuda,
@@ -3442,7 +3451,12 @@ mod tests {
                             provider,
                             crate::device::execution_policy::ExecutionPlacement::FullDevice
                         ),
-                        provider == ExecutionProvider::Metal
+                        matches!(
+                            provider,
+                            ExecutionProvider::Metal
+                                | ExecutionProvider::Cuda
+                                | ExecutionProvider::Vulkan
+                        )
                     );
                     assert!(!capabilities.supports(
                         provider,
@@ -3699,7 +3713,7 @@ mod tests {
             (
                 COHERE_V2_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
-                None,
+                Some(true),
             ),
             (
                 WHISPER_GGML_ARCHITECTURE_ID,

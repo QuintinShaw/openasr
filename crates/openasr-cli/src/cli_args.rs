@@ -170,7 +170,7 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
 }
 
-#[derive(Debug, Clone, PartialEq, Args)]
+#[derive(Debug, Default, Clone, PartialEq, Args)]
 pub(crate) struct NativeLongFormCliOptions {
     /// Native longform segmentation mode for ggml local runtime execution.
     #[arg(long, hide = true)]
@@ -179,38 +179,23 @@ pub(crate) struct NativeLongFormCliOptions {
     #[arg(long, hide = true)]
     pub(crate) chunk_seconds: Option<f64>,
     /// Native longform overlap between adjacent chunks in seconds.
-    #[arg(long, default_value_t = 0.5, hide = true)]
-    pub(crate) segment_overlap_seconds: f64,
+    #[arg(long, hide = true)]
+    pub(crate) segment_overlap_seconds: Option<f64>,
     /// Native longform silence threshold in dBFS for energy-aware splitting/suppression.
-    #[arg(long, default_value_t = -38.0, hide = true)]
-    pub(crate) vad_threshold_db: f32,
+    #[arg(long, hide = true)]
+    pub(crate) vad_threshold_db: Option<f32>,
     /// Native longform VAD minimum silence duration that ends a segment.
-    #[arg(long, default_value_t = 450, hide = true)]
-    pub(crate) vad_min_silence_ms: usize,
+    #[arg(long, hide = true)]
+    pub(crate) vad_min_silence_ms: Option<usize>,
     /// Native longform context padding around each segment.
-    #[arg(long, default_value_t = 250, hide = true)]
-    pub(crate) vad_padding_ms: usize,
+    #[arg(long, hide = true)]
+    pub(crate) vad_padding_ms: Option<usize>,
     /// Native longform minimum segment duration before padding.
-    #[arg(long, default_value_t = 1.0, hide = true)]
-    pub(crate) min_segment_seconds: f64,
+    #[arg(long, hide = true)]
+    pub(crate) min_segment_seconds: Option<f64>,
     /// Skip whole longform chunks whose in-window audio is effectively silent.
     #[arg(long, default_value_t = false, hide = true)]
     pub(crate) suppress_silent_slices: bool,
-}
-
-impl Default for NativeLongFormCliOptions {
-    fn default() -> Self {
-        Self {
-            segment_mode: None,
-            chunk_seconds: None,
-            segment_overlap_seconds: 0.5,
-            vad_threshold_db: -38.0,
-            vad_min_silence_ms: 450,
-            vad_padding_ms: 250,
-            min_segment_seconds: 1.0,
-            suppress_silent_slices: false,
-        }
-    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Args)]
@@ -1485,6 +1470,8 @@ pub(crate) enum ImportCohereV2Quantization {
     Fp16,
     #[value(name = "q8_0", alias = "q8-0")]
     Q8,
+    #[value(name = "q4_k", alias = "q4-k")]
+    Q4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -832,3 +832,26 @@ fn voice_id_embedder_preference_has_stable_wire_values() {
         VoiceIdEmbedderPreference::ReDimNet2
     );
 }
+
+#[test]
+fn process_download_source_overrides_saved_value_only_for_downloads() {
+    let config = OpenAsrConfig {
+        download_source: DownloadSourcePref::pinned(DownloadSource::Hf),
+        ..OpenAsrConfig::default()
+    };
+    for (raw, expected) in [
+        (Some("china"), DownloadSourcePref::auto_region(true)),
+        (None, config.download_source.clone()),
+    ] {
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_DOWNLOAD_SOURCE", raw.map(std::ffi::OsString::from))],
+            || {
+                assert_eq!(config.effective_download_source(), expected);
+                assert_eq!(
+                    config.download_source,
+                    DownloadSourcePref::pinned(DownloadSource::Hf)
+                );
+            },
+        );
+    }
+}

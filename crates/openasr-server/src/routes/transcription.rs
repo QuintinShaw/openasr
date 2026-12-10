@@ -1181,10 +1181,11 @@ pub(crate) async fn transcribe_parsed_file(
         execution_context = execution_context.with_native_execution_receipt(receipt.clone());
     }
     let execution_context = Arc::new(execution_context);
-    let transcription = match transcribe_with_runtime(
+    let transcription = match transcribe_with_runtime_and_catalog(
         runtime.clone(),
         parsed.request,
         Arc::clone(&execution_context),
+        Some(distribution.clone()),
     )
     .await
     {
@@ -1262,7 +1263,11 @@ async fn run_offline_transcription(
     request_attempt_id: openasr_core::RequestAttemptId,
 ) -> Result<Response, ApiError> {
     let home = distribution.openasr_home()?;
-    let catalog = load_runtime_model_catalog(distribution.catalog_source(), &home)?;
+    let catalog = if runtime.backend == BackendKind::Mock {
+        load_runtime_model_catalog(distribution.catalog_source(), &home)?
+    } else {
+        None
+    };
     let upload_ingest_started = Instant::now();
     let parsed = parse_transcription_multipart(multipart, runtime.backend, catalog.as_ref()).await;
     let upload_ingest_duration = upload_ingest_started.elapsed();
@@ -2197,19 +2202,96 @@ pub(crate) fn resolve_and_validate_form_model_id(
             Ok(resolved.model_id)
         }
         BackendKind::Native => {
-            parse_model_ref(model).map_err(|error| {
-                ApiError::BadRequest(format!(
-                    "Native backend requires a valid model id in form field 'model': {error}"
-                ))
-            })?;
-            if is_retired_native_model_ref(model) {
-                return Err(ApiError::BadRequest(format!(
-                    "Model '{model}' is a retired legacy metadata id and is not executable in native mode."
-                )));
-            }
-            Ok(model.to_string())
+            resolve_native_request_ref(model, "form field 'model'").map_err(ApiError::BadRequest)
         }
     }
+}
+
+/// Validate the request syntax without overriding a literal local pack identity.
+pub(crate) fn resolve_native_request_ref(model: &str, field: &str) -> Result<String, String> {
+    parse_model_ref(model)
+        .map_err(|error| format!("Native backend requires a valid model id in {field}: {error}"))?;
+    if is_retired_native_model_ref(model) {
+        return Err(format!(
+            "Model '{model}' is a retired legacy metadata id and is not executable in native mode."
+        ));
+    }
+    Ok(model.to_owned())
+}
+
+pub(crate) fn load_default_native_alias_catalog(
+    home: &Path,
+) -> Result<openasr_core::ModelCatalog, CatalogError> {
+    match openasr_core::load_verified_home_catalog(home)? {
+        Some(catalog) => Ok(catalog),
+        None => openasr_core::load_embedded_signed_catalog(home),
+    }
+}
+
+pub(crate) fn load_native_alias_catalog(
+    distribution: &DistributionContext,
+) -> Result<Option<openasr_core::ModelCatalog>, ApiError> {
+    let home = distribution.openasr_home()?;
+    let catalog = match distribution.catalog_source() {
+        Some(CatalogSource::Url(url)) => openasr_core::load_model_catalog_offline(url, &home),
+        Some(CatalogSource::LocalFile { path, identity }) => {
+            openasr_core::load_local_catalog_file_with_identity(path, identity, &home)
+        }
+        None => load_default_native_alias_catalog(&home),
+    };
+    catalog.map(Some).map_err(ApiError::Catalog)
+}
+
+/// Bind a catalog alias to the same verified pack generation that will execute.
+pub(crate) fn resolve_verified_native_request_ref(
+    adapter: &openasr_core::NativeRuntimeModelAdapter,
+    model: &str,
+    load_catalog: impl FnOnce() -> Result<Option<openasr_core::ModelCatalog>, ApiError>,
+) -> Result<String, ApiError> {
+    let mismatch = match validate_native_request_model(adapter, model) {
+        Ok(()) => return Ok(model.to_owned()),
+        Err(message) => ApiError::BadRequest(message),
+    };
+    // A missing or unverifiable catalog cannot establish an alias. Keep the
+    // native model mismatch response rather than replacing it with a catalog
+    // infrastructure error.
+    let Ok(Some(catalog)) = load_catalog() else {
+        return Err(mismatch);
+    };
+    let Ok(parsed) = parse_model_ref(model) else {
+        return Err(mismatch);
+    };
+    let Some(entry) = catalog.resolve_public_model(&parsed.family) else {
+        return Err(mismatch);
+    };
+    if entry.id == parsed.family {
+        return Err(mismatch);
+    }
+    let (content_id, size_bytes) = adapter
+        .verified_pack_content_identity()
+        .map_err(native_asr_error_to_backend)
+        .map_err(ApiError::Backend)?;
+    let requested_quant = parsed.tag.as_deref().map(openasr_core::canonical_quant_tag);
+    let Some(quant) = entry.quants.iter().find(|quant| {
+        requested_quant.is_none_or(|tag| {
+            tag == openasr_core::canonical_quant_tag(&quant.quant)
+                || tag == openasr_core::canonical_quant_tag(&quant.suffix)
+        }) && size_bytes == quant.size_bytes
+            && content_id.strip_prefix("sha256:") == Some(quant.sha256.as_str())
+    }) else {
+        return Err(mismatch);
+    };
+    let canonical = if requested_quant.is_some() {
+        format!(
+            "{}:{}",
+            entry.id,
+            openasr_core::canonical_quant_tag(&quant.quant)
+        )
+    } else {
+        entry.id.clone()
+    };
+    validate_native_request_model(adapter, &canonical).map_err(ApiError::BadRequest)?;
+    Ok(canonical)
 }
 
 // Native model handling is intentionally two-phase: form parsing rejects invalid
@@ -2891,6 +2973,15 @@ pub(crate) async fn transcribe_with_runtime(
     request: TranscriptionRequest,
     execution_context: Arc<openasr_core::RequestExecutionContext>,
 ) -> Result<openasr_core::Transcription, ApiError> {
+    transcribe_with_runtime_and_catalog(runtime, request, execution_context, None).await
+}
+
+async fn transcribe_with_runtime_and_catalog(
+    runtime: ServerRuntime,
+    mut request: TranscriptionRequest,
+    execution_context: Arc<openasr_core::RequestExecutionContext>,
+    distribution: Option<DistributionContext>,
+) -> Result<openasr_core::Transcription, ApiError> {
     let execution_receipt = execution_context.native_execution_receipt();
     match runtime.backend {
         BackendKind::Mock => {
@@ -2956,14 +3047,15 @@ pub(crate) async fn transcribe_with_runtime(
                     })
                 })?;
                 let active_model = served.snapshot;
-                let model_pack_path = active_model.path().to_path_buf();
-                let adapter = native_runtime_model_adapter_for_path(&model_pack_path).ok_or_else(|| {
-                    ApiError::Backend(openasr_core::BackendError::NativeFailClosed {
-                        reason: "could not verify and select a native model adapter from the selected runtime source".to_string(),
-                    })
-                })?;
-                validate_native_request_model(&adapter, &request.model_id)
-                    .map_err(ApiError::BadRequest)?;
+                let adapter = served.adapter;
+                request.model_id = resolve_verified_native_request_ref(
+                    &adapter,
+                    &request.model_id,
+                    || match distribution.as_ref() {
+                        Some(distribution) => load_native_alias_catalog(distribution),
+                        None => Ok(None),
+                    },
+                )?;
                 // Audio normalization may run an external converter or decode a
                 // full upload in process, but it does not touch a native model
                 // runtime. Keep it outside the per-model admission window so

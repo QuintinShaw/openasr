@@ -618,6 +618,8 @@ struct HttpDownloadClient {
     /// requests whose host is `huggingface.co`, never to the CDN/mirror redirect
     /// targets — the same origin-scoping rule applied to redirect cookies.
     hf_token: Option<String>,
+    /// Explicit read credential for a private first-party ModelScope replica.
+    modelscope_token: Option<String>,
 }
 
 /// A download-and-install request for a resolved catalog model pack.
@@ -4197,6 +4199,9 @@ impl HttpDownloadClient {
         Ok(Self {
             client,
             hf_token: hf_token_from_env(),
+            modelscope_token: normalize_download_token(
+                std::env::var("OPENASR_MODELSCOPE_TOKEN").ok(),
+            ),
         })
     }
 }
@@ -4212,16 +4217,16 @@ const HF_TOKEN_ENV_VARS: &[&str] = &["OPENASR_HF_TOKEN", "HF_TOKEN", "HUGGING_FA
 /// injects it so model pulls can authenticate under shared-IP rate limits. Never
 /// read on any fail-closed local path, and only ever attached to a direct
 /// huggingface.co request (see [`hf_token_allowed_for_host`]): an unset var simply
-/// means anonymous downloads, and the worker/mirror sources are always anonymous.
+/// means anonymous HF downloads. Other origins never receive this credential.
 fn hf_token_from_env() -> Option<String> {
     HF_TOKEN_ENV_VARS
         .iter()
-        .find_map(|var| normalize_hf_token(std::env::var(var).ok()))
+        .find_map(|var| normalize_download_token(std::env::var(var).ok()))
 }
 
 /// Trim a raw token value and drop it if empty. Extracted so the selection logic is
 /// unit-testable without mutating process-global environment variables.
-fn normalize_hf_token(value: Option<String>) -> Option<String> {
+fn normalize_download_token(value: Option<String>) -> Option<String> {
     value
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
@@ -4233,6 +4238,12 @@ fn normalize_hf_token(value: Option<String>) -> Option<String> {
 /// attacker-controlled redirect target.
 fn hf_token_allowed_for_host(host: Option<&str>) -> bool {
     host == Some("huggingface.co")
+}
+
+/// The replica serves private packs at this exact HTTPS origin. CDN redirects
+/// carry their own signed authorization and must never inherit the hub token.
+fn modelscope_token_allowed(initial: &str, current: &str) -> bool {
+    initial == current && current.starts_with("https://www.modelscope.cn/models/openasr/")
 }
 
 impl DownloadClient for HttpDownloadClient {
@@ -4250,6 +4261,10 @@ impl DownloadClient for HttpDownloadClient {
             // can't leak across origins (same scoping as redirect cookies below).
             if let Some(token) = self.hf_token.as_deref()
                 && hf_token_allowed_for_host(current_host.as_deref())
+            {
+                request = request.bearer_auth(token);
+            } else if let Some(token) = self.modelscope_token.as_deref()
+                && modelscope_token_allowed(url, &current)
             {
                 request = request.bearer_auth(token);
             }

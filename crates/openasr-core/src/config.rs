@@ -394,6 +394,11 @@ impl Default for Preferences {
 }
 
 impl OpenAsrConfig {
+    /// The process override applies to downloads without changing the saved preference.
+    pub fn effective_download_source(&self) -> DownloadSourcePref {
+        DownloadSourcePref::from_env().unwrap_or_else(|| self.download_source.clone())
+    }
+
     fn set_key(&mut self, key: ConfigKey, value: String) {
         if let Some(slot) = self.key_slot_mut(key) {
             *slot = Some(value);

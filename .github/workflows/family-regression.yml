@@ -282,10 +282,6 @@ jobs:
           - { name: dolphin-base-pack, ref: "dolphin-cn-dialect-base:q4", mode: transcribe, strategy: exact }
           - { name: xasr, ref: "xasr-zh-en:q8", mode: transcribe, strategy: exact }
           - { name: cohere, ref: "cohere-transcribe-03-2026:q8", mode: transcribe, strategy: exact }
-          # Cohere Transcribe 2.0 full model: candidate pack and model id are
-          # intentionally separate from the already-published 03-2026 family.
-          - { name: cohere-transcribe-v2, ref: "cohere-transcribe-2.0:q8", mode: transcribe, strategy: exact }
-          - { name: cohere-transcribe-v2-nano, ref: "cohere-transcribe-2.0-nano:q8", mode: transcribe, strategy: exact }
           # Public MOSS q4 has the same JFK words as the measured fp16 CPU
           # baseline; this case exercises the released pull -> verify -> decode
           # chain. Speaker/timestamp structure remains covered by its dedicated

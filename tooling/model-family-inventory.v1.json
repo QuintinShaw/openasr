@@ -225,6 +225,15 @@
           "cpu": true,
           "providers": [
             {
+              "provider": "cuda",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
               "provider": "metal",
               "full_device": true,
               "hybrid": false,
@@ -232,14 +241,23 @@
                 "graph_mode": "fresh_graph",
                 "capability_evidence_revision": 2
               }
+            },
+            {
+              "provider": "vulkan",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
             }
           ]
         },
         "streaming_partial_granularity": "revisable-snapshot",
         "speaker_segmentation": "external",
-        "emits_punctuation": null,
-        "supports_phrase_bias": false,
-        "phrase_bias_strategy": "unsupported",
+        "emits_punctuation": true,
+        "supports_phrase_bias": true,
+        "phrase_bias_strategy": "always",
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
@@ -270,7 +288,7 @@
       },
       "conformance": {
         "profile_id": "cohere-transcribe-v2",
-        "reference_dumper_source": null
+        "reference_dumper_source": "tooling/cohere-v2-reference-dumper/dump_golden.py"
       }
     },
     {

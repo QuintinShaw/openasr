@@ -147,7 +147,7 @@ class RenderCardTest(unittest.TestCase):
         )
         self.assertNotIn("not yet wired", result.stdout)
 
-    def test_cohere_v2_cards_show_only_shipped_quants_and_pinned_imports(self) -> None:
+    def test_cohere_v2_cards_show_shipped_quants_and_pinned_imports(self) -> None:
         cases = {
             "cohere-transcribe-2.0": "48365bd792a8542f8a833ee468c261106a9dc80d",
             "cohere-transcribe-2.0-nano": "5c711e69110b7a9759876fe2e1ad4d831ab7bdc8",
@@ -165,10 +165,11 @@ class RenderCardTest(unittest.TestCase):
                 self.assertIn("openasr model-pack import cohere-v2", result.stdout)
                 self.assertIn(f"--source-revision {revision}", result.stdout)
                 self.assertIn("--quantization q8_0", result.stdout)
+                self.assertIn(f"openasr pull {model}:q4", result.stdout)
+                self.assertIn(f"openasr pull {model}:q8", result.stdout)
                 self.assertIn("processor_config.json", result.stdout)
                 self.assertNotIn("<source-dir>", result.stdout)
                 self.assertNotIn("{fp16,q8-0}", result.stdout)
-                self.assertNotIn("q4-k", result.stdout)
 
 
 if __name__ == "__main__":

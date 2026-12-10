@@ -217,6 +217,12 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
         input: Seq2SeqGreedyDecodeStepInput<'_>,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError>;
 
+    /// Text-only adapters can omit token confidence scores. Token choice and
+    /// execution receipts always use the same decoder output.
+    fn needs_token_probabilities(&self) -> bool {
+        true
+    }
+
     /// Consume proof for the immediately preceding successful decoder step.
     /// The default keeps uninstrumented families usable, while formal GPU
     /// evidence fails closed when no ref minted by a graph output read exists.
@@ -335,6 +341,7 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
     let stop_token_ids = build_seq2seq_greedy_stop_token_ids(config);
     let mut generated = Vec::new();
     let mut generated_probabilities = Vec::new();
+    let score_tokens = step_executor.needs_token_probabilities();
     let mut stop_reason: Option<Seq2SeqGreedyDecodeStopReason> = None;
 
     for step_index in 0..config.max_generated_tokens {
@@ -353,18 +360,19 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         };
         let step_logits = step_executor.decode_step_logits(step_input)?;
         let compute_evidence = step_executor.take_compute_evidence();
-        let logits_for_receipt = step_logits.logits.clone();
-        let selection = select_seq2seq_greedy_step_token(
+        let receipt =
+            crate::models::native_execution_services::current_execution_receipt_collector()
+                .map(|collector| (collector, step_logits.logits.clone()));
+        let selection = select_step_token(
             config,
             &generated,
             step_index,
             step_logits,
             stop_token_ids.as_slice(),
+            score_tokens,
             on_topk,
         )?;
-        if let Some(receipt) =
-            crate::models::native_execution_services::current_execution_receipt_collector()
-        {
+        if let Some((receipt, logits_for_receipt)) = receipt {
             receipt.commit_decode_step(
                 compute_evidence,
                 selection.token_id,
@@ -381,7 +389,9 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
             break;
         }
         generated.push(selection.token_id);
-        generated_probabilities.push(selection.probability);
+        if score_tokens {
+            generated_probabilities.push(selection.probability);
+        }
         if let Some(hook) = on_generated_tokens.as_mut() {
             hook(&generated);
         }
@@ -442,6 +452,33 @@ pub(crate) fn select_seq2seq_greedy_step_token(
     stop_token_ids: &[u32],
     on_topk: &mut dyn FnMut(usize, &[f32]),
 ) -> Result<Seq2SeqGreedyStepSelection, Seq2SeqGreedyDecodeError> {
+    select_step_token(
+        config,
+        generated_tokens,
+        step_index,
+        step_logits,
+        stop_token_ids,
+        true,
+        on_topk,
+    )
+}
+
+fn select_step_token(
+    config: &Seq2SeqGreedyDecodeConfig,
+    generated_tokens: &[u32],
+    step_index: usize,
+    step_logits: Seq2SeqGreedyDecodeStepLogitsOutput,
+    stop_token_ids: &[u32],
+    score_tokens: bool,
+    on_topk: &mut dyn FnMut(usize, &[f32]),
+) -> Result<Seq2SeqGreedyStepSelection, Seq2SeqGreedyDecodeError> {
+    let token_probability = |logits: &[f32], token: usize| {
+        if score_tokens {
+            token_softmax_probability(logits, token)
+        } else {
+            0.0
+        }
+    };
     if step_logits.logits.is_empty() {
         // Hint-only step: executors whose decode step ends in a fused
         // device-side argmax never
@@ -488,7 +525,7 @@ pub(crate) fn select_seq2seq_greedy_step_token(
             return Ok(Seq2SeqGreedyStepSelection {
                 token_id: next_token,
                 reached_eot: is_stop_token(next_token, stop_token_ids),
-                probability: token_softmax_probability(&step_logits.logits, next_token as usize),
+                probability: token_probability(&step_logits.logits, next_token as usize),
             });
         }
     }
@@ -516,7 +553,7 @@ pub(crate) fn select_seq2seq_greedy_step_token(
     Ok(Seq2SeqGreedyStepSelection {
         token_id: next_token,
         reached_eot: is_stop_token(next_token, stop_token_ids),
-        probability: token_softmax_probability(&logits, next_token_idx),
+        probability: token_probability(&logits, next_token_idx),
     })
 }
 

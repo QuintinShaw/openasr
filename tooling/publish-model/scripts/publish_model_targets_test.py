@@ -53,10 +53,10 @@ class PublishModelTargetsTest(unittest.TestCase):
         # a model the lane does not list is rejected before any quant check.
         publish.validate_scope("moonshine-tiny", ["fp16", "q8_0"], ["fp16", "q8_0"])
         publish.validate_scope(
-            "cohere-transcribe-2.0", ["fp16", "q8_0"], ["fp16", "q8_0"]
+            "cohere-transcribe-2.0", ["fp16", "q8_0", "q4_k"], ["fp16", "q8_0", "q4_k"]
         )
         publish.validate_scope(
-            "cohere-transcribe-2.0-nano", ["fp16", "q8_0"], ["fp16", "q8_0"]
+            "cohere-transcribe-2.0-nano", ["fp16", "q8_0", "q4_k"], ["fp16", "q8_0", "q4_k"]
         )
         with self.assertRaisesRegex(SystemExit, "only publishes qwen3-asr-0.6b"):
             publish.validate_scope(

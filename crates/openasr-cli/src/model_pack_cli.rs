@@ -238,6 +238,9 @@ fn import_command(command: ImportCommand) -> Result<()> {
                         ImportCohereV2Quantization::Fp16 => {
                             openasr_core::CohereV2RuntimeQuantizationMode::Fp16
                         }
+                        ImportCohereV2Quantization::Q4 => {
+                            openasr_core::CohereV2RuntimeQuantizationMode::Q4_K
+                        }
                         ImportCohereV2Quantization::Q8 => {
                             openasr_core::CohereV2RuntimeQuantizationMode::Q8_0
                         }

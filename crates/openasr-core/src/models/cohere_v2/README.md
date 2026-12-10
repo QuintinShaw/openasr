@@ -13,8 +13,12 @@ without a language label.
 
 ## Install from the model catalog
 
-These models require a build with the Cohere v2 runtime (CLI 0.2.1 or later)
-and a catalog listing the models. Check the exact quant before installing.
+These two model entries are currently **prerelease** (`release_public = false`):
+the production signed catalog may not list them yet. Use a verified development
+catalog that contains the entries, then check the exact quant before installing.
+The catalog exposes `:q8` for `q8_0` (the recommended default), `:q4` for
+`q4_k`, and `:fp16`. The Cohere v2 runtime requires CLI 0.2.1 or later.
+
 For example, to install Nano Q8 and transcribe offline:
 
 ```sh
@@ -23,9 +27,21 @@ openasr pull cohere-transcribe-2.0-nano:q8
 openasr transcribe recording.wav --model cohere-transcribe-2.0-nano:q8 --offline
 ```
 
-For the 2B checkpoint, use `cohere-transcribe-2.0:q8`. Both models also
-offer `:fp16`. The installer verifies the pack and keeps it in the model
-store so a new CLI process can reuse its content digest.
+The Full Q4_K download is 1,202,465,568 bytes. Nano Q4_K uses mixed precision
+and is 402,058,080 bytes. Install either pack with its usual model name.
+
+```sh
+openasr pull cohere-transcribe-2.0:q4
+openasr pull cohere-transcribe-2.0-nano:q4
+```
+
+Use the standard transcription options such as `--hotword "New York"`,
+`--word-timestamps=aligned` and `-f srt`. Word alignment and speaker labels
+use the same capability packs as the other model families.
+
+The installer verifies each pack and keeps it in the model store so a new CLI
+process can reuse its content digest. If the entries are not present in the
+catalog selected by the CLI, use the local checkpoint import flow below.
 
 ## Import a local checkpoint
 
@@ -49,23 +65,35 @@ openasr model-pack import cohere-v2 "$model" "$model.oasr" \
 openasr transcribe recording.wav --model-pack "$model.oasr" --offline
 ```
 
-The importer defaults to FP16 and also accepts `--quantization q8_0`. The
-checkpoint weights are available under Apache 2.0. These local packs use the
-OpenASR `cohere-transcribe-v2` family. An imported file outside the model store is hashed
-on first use in each process.
+Local imports use the stock conversion for each quantization tier. Use the catalog install above for the tuned Nano Q4_K pack.
+
+The importer defaults to FP16 and also accepts `--quantization q8_0` or
+`--quantization q4_k`. The checkpoint weights are available under Apache 2.0.
+These local packs use the OpenASR `cohere-transcribe-v2` family. An imported
+file outside the model store is hashed on first use in each process.
 
 New imports combine the encoder and decoder projections into larger matrix
 operations. To use that layout with an existing checkpoint, run the import
 command again with a new output filename. Older split-projection packs remain
 readable by the current runtime.
 
-This adapter runs on CPU and on Apple Silicon using Metal. Verbatim decoding
-uses the upstream generation limit of 512 tokens per audio chunk, including
-the six prompt tokens. For several recordings, pass the input paths to one
+The CPU and Apple Silicon Metal runtimes support all three precision tiers.
+On a 56-recording, 14-language FLEURS holdout, the downloadable Nano Q4_K
+matched the normalized official FP16 output on 50 recordings using Metal.
+It also reproduced the normalized official Nano output on a 69.35-second
+English/Mandarin recording. On the separate 28-recording Metal benchmark,
+Full Q4_K produced 266 character edits across 4,147 human-reference
+characters, compared with 272 for official Full FP16.
+See the [family audit](../../../../../docs/model-audits/cohere-transcribe-v2.md)
+for device-specific qualification and comparison conditions.
+
+Verbatim decoding uses the
+upstream generation limit of 512 tokens per audio chunk, including the six
+prompt tokens. For several recordings, pass the input paths to one
 `openasr transcribe` invocation with `--output <directory>` to reuse model
-weights and the local pack’s content digest across recordings. The adapter
-currently supports verbatim text. The upstream checkpoints also provide clean
-transcription and word alignment.
+weights and the local pack’s content digest across recordings. The upstream checkpoints also provide clean
+transcription and word alignment. This adapter exposes verbatim text. For word timings,
+OpenASR supports `--word-timestamps=aligned` with its separate forced aligner.
 
 ## Reproduce a reference transcription
 

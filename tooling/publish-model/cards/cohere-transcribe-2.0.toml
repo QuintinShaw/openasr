@@ -18,8 +18,13 @@ uses rotary position embeddings, QK normalization, SwiGLU, and RMSNorm; a
 lightweight Transformer decoder with grouped-query attention generates the
 transcript. This repository converts the pinned upstream checkpoint into
 OpenASR `.oasr` packs for native local transcription without Python at
-inference time. OpenASR ships fp16 and q8_0 builds, with q8_0 as the recommended
-default.
+inference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the
+recommended default.
+
+On 28 FLEURS recordings across 14 languages, compact Q4_K on Metal matched the official FP16
+text exactly on 17/28 clips. Normalized character error rate against human
+references was 6.41% for compact Q4_K and 6.56% for official FP16 (4,147 characters).
+OpenASR Q8_0 and FP16 matched the official output on all 28 clips.
 """
 
 acknowledgement = """

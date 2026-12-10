@@ -50,6 +50,10 @@ scope.
 For Cohere Transcribe 2 and Transcribe 2 Nano, see the [model IDs, catalog
 installation commands and local checkpoint import instructions](../crates/openasr-core/src/models/cohere_v2/README.md#install-from-the-model-catalog).
 
+For private OpenASR model previews, `OPENASR_DOWNLOAD_SOURCE=china` uses the
+ModelScope replica first. Set `OPENASR_MODELSCOPE_TOKEN` to a ModelScope token
+with read access. Public packs can be downloaded anonymously.
+
 ## 4. Align an existing transcript
 
 When you already have a verbatim manuscript and want a timeline / subtitles:

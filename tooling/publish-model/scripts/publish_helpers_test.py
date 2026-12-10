@@ -60,6 +60,8 @@ class PublishHelpersTest(unittest.TestCase):
 
         self.assertEqual(QUANT_METADATA["q8_0"].cli_token, "q8-0")
         self.assertEqual(QUANT_METADATA["q8_0"].suffix, "q8")
+        self.assertEqual(QUANT_METADATA["q4_k"].cli_token, "q4-k")
+        self.assertEqual(QUANT_METADATA["q4_k"].suffix, "q4")
         self.assertEqual(QUANT_METADATA["q4_k_m"].cli_token, "q4-k-m")
         self.assertEqual(QUANT_METADATA["q4_k_m"].suffix, "q4km")
 
@@ -169,6 +171,15 @@ class PublishHelpersTest(unittest.TestCase):
         self.assertEqual(catalog["xasr-zh-en"]["aliases"], ["xasr", "x-asr"])
         self.assertEqual(catalog["xasr-zh-en"]["pull_alias"], "xasr")
         self.assertIn("xasr-zipformer", series["xasr-zipformer"]["aliases"])
+
+    def test_cohere_v2_quant_tiers_keep_q8_recommended_and_q4_pull_alias(self) -> None:
+        catalog = load()
+
+        for model in ("cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"):
+            with self.subTest(model=model):
+                self.assertEqual(catalog[model]["quants"], ["fp16", "q8_0", "q4_k"])
+                self.assertEqual(catalog[model]["recommended_quant"], "q8_0")
+                self.assertEqual(QUANT_METADATA[catalog[model]["quants"][-1]].suffix, "q4")
 
 
 if __name__ == "__main__":

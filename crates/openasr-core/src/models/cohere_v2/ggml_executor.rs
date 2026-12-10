@@ -35,6 +35,10 @@ struct Decoder<'a> {
 }
 
 impl Seq2SeqGreedyDecodeStepExecutor for Decoder<'_> {
+    fn needs_token_probabilities(&self) -> bool {
+        false
+    }
+
     fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
         self.evidence.take()
     }
@@ -105,14 +109,16 @@ fn transcribe(
     };
     let preflight = req.runtime_source_preflight();
     let lane: ExecutionLaneKey = current_execution_lane_key(req.resolved_runtime.backend());
-    if !matches!(
-        lane.backend(),
-        crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
-            | crate::ggml_runtime::GgmlCpuGraphBackend::Metal
-    ) {
-        return Err(fail(
-            "Cohere v2 requires a CPU or Metal execution lane".into(),
-        ));
+    if !req
+        .selected_family
+        .execution_capabilities
+        .supports(lane.provider(), lane.placement())
+    {
+        return Err(fail(format!(
+            "unsupported Cohere v2 execution lane: {:?} {:?}",
+            lane.provider(),
+            lane.placement()
+        )));
     }
     let prepared = cache.get_or_try_insert_with(
         preflight.runtime_source(),
@@ -153,6 +159,7 @@ fn transcribe(
         super::capacity::IDS,
     )
     .map_err(|e| fail(e.to_string()))?;
+    let phrase_bias = req.request_options.phrase_bias.clone();
     let owner = weight_owners.checkout(preflight, lane)?;
     let metadata = *metadata;
     let decode_policy_id = req.selected_family.decode_policy_id;
@@ -180,6 +187,7 @@ fn transcribe(
                 metadata,
                 &prepared.tokenizer,
                 conf,
+                phrase_bias.as_ref(),
                 state,
                 decode_policy_id,
                 adapter_id,
@@ -200,6 +208,7 @@ fn transcribe_with_weight_owner(
     metadata: super::runtime_contract::CohereV2ExecutionMetadata,
     tokenizer: &crate::models::cohere::tokenizer::CohereTranscribeTokenizer,
     conf: BuiltinSeq2SeqDecodePolicyConfigInput,
+    phrase_bias: Option<&crate::PhraseBiasConfig>,
     state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
     decode_policy_id: &'static str,
     adapter_id: &'static str,
@@ -252,7 +261,7 @@ fn transcribe_with_weight_owner(
         decode_policy_id,
         &conf,
         tokenizer,
-        None,
+        phrase_bias,
         &mut decoder,
         &|ids| {
             tokenizer.decode_text_token_ids(ids).map_err(|e| {
@@ -311,7 +320,7 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
         self.weight_owners.clear();
     }
     fn supports_phrase_bias(&self) -> bool {
-        false
+        true
     }
     fn decoder_state_contract(
         &self,

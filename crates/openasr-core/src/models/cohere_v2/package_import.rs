@@ -7,7 +7,10 @@ use serde::Deserialize;
 use crate::VerifiedPack;
 use crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID;
 use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, quantize_f32_to_ggml_tensor_data};
-use crate::models::cohere_v2::runtime_contract::COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY;
+use crate::models::cohere_v2::runtime_contract::{
+    COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY,
+    COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY,
+};
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, compose_model_id,
     decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
@@ -16,9 +19,7 @@ use crate::models::local_source_import::{
 use crate::models::oasr_metadata::{
     OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
 };
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 pub type CohereV2LocalSourceError = LocalSourceImportError;
 pub type CohereV2RuntimeQuantizationMode = PackQuant;
@@ -27,6 +28,7 @@ const PROCESSOR: &str = "processor_config.json";
 const TOKENIZER: &str = "tokenizer.json";
 const WEIGHTS: &str = "model.safetensors";
 const FUSED_PROJECTIONS_LAYOUT_VERSION: u32 = 2;
+const COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CohereV2LocalSourceImportRequest {
@@ -125,9 +127,12 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
     request: &CohereV2LocalSourceImportRequest,
 ) -> Result<CohereV2LocalSourceImportResult, CohereV2LocalSourceError> {
     validate_request(request)?;
-    if !matches!(request.quantization, PackQuant::Fp16 | PackQuant::Q8_0) {
+    if !matches!(
+        request.quantization,
+        PackQuant::Fp16 | PackQuant::Q8_0 | PackQuant::Q4_K
+    ) {
         return Err(validate_error(format!(
-            "cohere-v2 local-source converter supports only fp16 and q8_0, not {:?}",
+            "cohere-v2 local-source converter supports fp16, q8_0 and q4_k, not {:?}",
             request.quantization
         )));
     }
@@ -154,6 +159,7 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
             request,
             &model_id,
             &tokens,
+            request.quantization,
         )?,
         &tensors,
     )
@@ -174,7 +180,8 @@ fn runtime_tensors(
     let mut names = BTreeSet::new();
     let mut out = Vec::new();
     for tensor in &source.header().tensors {
-        let Some((name, dims, f32_required)) = map_tensor(&tensor.name, &tensor.shape)? else {
+        let Some((name, dims, f32_required)) = map_tensor(&tensor.name, &tensor.shape, quant)?
+        else {
             continue;
         };
         if !names.insert(name.clone()) {
@@ -235,7 +242,7 @@ fn runtime_tensors(
 /// Materialize the new encoder/decoder projection layout without changing a
 /// component's storage representation.  GGML's rows are the final dimension
 /// of these reversed 2-D shapes, so appending the already-materialized data
-/// preserves both FP16 bits and each Q8_0 row's scale exactly.
+/// preserves each original row, including its quantization scales.
 fn fuse_new_layout_tensors(
     tensors: Vec<GgufWriteTensor>,
     config: &Config,
@@ -526,6 +533,7 @@ fn insert_f32_vector(
 fn map_tensor(
     source: &str,
     shape: &[u64],
+    quant: PackQuant,
 ) -> Result<Option<(String, Vec<u64>, bool)>, LocalSourceImportError> {
     if source == "preprocessor.featurizer.fb" {
         if shape.len() != 3 || shape[0] != 1 {
@@ -558,6 +566,18 @@ fn map_tensor(
     }
     if let Some(rest) = source.strip_prefix("encoder.layers.") {
         let (layer, tail) = layer_tail(rest)?;
+        if matches!(
+            tail,
+            "conv.pointwise_conv1.weight" | "conv.pointwise_conv2.weight"
+        ) && quant == PackQuant::Q4_K
+        {
+            let output = if tail == "conv.pointwise_conv1.weight" {
+                "pw1"
+            } else {
+                "pw2"
+            };
+            return Ok(Some(compact_pointwise_weight(layer, output, shape)?));
+        }
         let tail = match tail {
             "norm_feed_forward1.weight" => "ff1.norm.weight",
             "norm_self_att.weight" => "attn.norm.weight",
@@ -659,18 +679,13 @@ fn quant_type(
 ) -> Option<GgufWriteTensorType> {
     if f32_required
         || quant == PackQuant::Fp16
-        || name.contains(".conv.")
+        || (name.contains(".conv.") && !is_compact_pointwise_weight(name))
         || dims.len() != 2
         || !name.ends_with(".weight")
     {
         return None;
     }
-    classify_quant_tensor_role(
-        dims,
-        quant,
-        classify_cohere_v2_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
+    TENSOR_QUANTIZATION_CONTRACT.target_write_type(name, dims, quant)
 }
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
@@ -679,7 +694,9 @@ pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
         quantized_axis: QuantizedAxis::First,
     };
 fn classify_cohere_v2_quant_tensor_role(name: &str) -> TensorRole {
-    if name.starts_with("enc.") && name.ends_with(".weight") {
+    if is_request_quantizable_encoder_matrix(name) {
+        TensorRole::RequestQuantizableAcousticMatrix
+    } else if name.starts_with("enc.") && name.ends_with(".weight") {
         TensorRole::AcousticEncoderMatrix
     } else if name.ends_with(".weight") {
         TensorRole::TextDecoderMatrix
@@ -688,12 +705,51 @@ fn classify_cohere_v2_quant_tensor_role(name: &str) -> TensorRole {
     }
 }
 
+fn is_compact_pointwise_weight(name: &str) -> bool {
+    name.starts_with("enc.blk.")
+        && matches!(
+            name.rsplit_once('.'),
+            Some((prefix, "weight"))
+                if prefix.ends_with(".conv.pw1") || prefix.ends_with(".conv.pw2")
+        )
+}
+
+fn is_request_quantizable_encoder_matrix(name: &str) -> bool {
+    name.starts_with("enc.")
+        && name.ends_with(".weight")
+        && !name.starts_with("enc.pre.conv.")
+        && !name.contains(".conv.dw.")
+}
+
+fn compact_pointwise_weight(
+    layer: usize,
+    output: &str,
+    shape: &[u64],
+) -> Result<(String, Vec<u64>, bool), LocalSourceImportError> {
+    let [cout, cin, 1] = *shape else {
+        return Err(validate_error(format!(
+            "cohere-v2 compact conformer pointwise weight must be [cout,cin,1], got {shape:?}"
+        )));
+    };
+    if cin == 0 || cout == 0 {
+        return Err(validate_error(
+            "cohere-v2 compact conformer pointwise dimensions must be positive",
+        ));
+    }
+    Ok((
+        format!("enc.blk.{layer}.conv.{output}.weight"),
+        vec![cin, cout],
+        false,
+    ))
+}
+
 fn metadata(
     config: &Config,
     processor: &FeatureExtractor,
     req: &CohereV2LocalSourceImportRequest,
     model_id: &str,
     tokens: &[String],
+    quant: PackQuant,
 ) -> Result<BTreeMap<String, crate::ggml_runtime::GgufWriteValue>, LocalSourceImportError> {
     let e = &config.encoder_config;
     let d = &config.decoder_config;
@@ -704,7 +760,7 @@ fn metadata(
         u32::try_from(value)
             .map_err(|_| validate_error(format!("cohere-v2 {name} does not fit u32")))
     };
-    Ok(OasrMetadataBuilder::new()
+    let mut metadata = OasrMetadataBuilder::new()
         .str("openasr.model.id", model_id)
         .str("openasr.provenance.source_name", &req.source_name)
         .str("openasr.provenance.source_revision", &req.source_revision)
@@ -806,8 +862,14 @@ fn metadata(
         .u32(
             COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY,
             FUSED_PROJECTIONS_LAYOUT_VERSION,
-        )
-        .build_family_metadata())
+        );
+    if quant == PackQuant::Q4_K {
+        metadata = metadata.u32(
+            COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY,
+            COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION,
+        );
+    }
+    Ok(metadata.build_family_metadata())
 }
 fn vocab_tokens(
     vocab: &BTreeMap<String, usize>,
@@ -932,13 +994,19 @@ mod tests {
     #[test]
     fn mapping_reverses_dims_but_not_data() {
         assert_eq!(
-            map_tensor("preprocessor.featurizer.fb", &[1, 128, 257]).unwrap(),
+            map_tensor(
+                "preprocessor.featurizer.fb",
+                &[1, 128, 257],
+                PackQuant::Fp16
+            )
+            .unwrap(),
             Some(("fe.mel_fb".into(), vec![257, 128], true))
         );
         assert_eq!(
             map_tensor(
                 "encoder.layers.2.conv.pointwise_conv1.weight",
-                &[1536, 768, 1]
+                &[1536, 768, 1],
+                PackQuant::Fp16,
             )
             .unwrap(),
             Some((
@@ -950,10 +1018,85 @@ mod tests {
         assert_eq!(
             map_tensor(
                 "transf_decoder._decoder.layers.1.cross_attention.k_proj.weight",
-                &[512, 1024]
+                &[512, 1024],
+                PackQuant::Fp16,
             )
             .unwrap(),
             Some(("dec.blk.1.cross.k.weight".into(), vec![1024, 512], false))
+        );
+    }
+
+    #[test]
+    fn q4_compact_pointwise_normalizes_only_official_conformer_layout() {
+        assert_eq!(
+            map_tensor(
+                "encoder.layers.2.conv.pointwise_conv1.weight",
+                &[2560, 1280, 1],
+                PackQuant::Q4_K,
+            )
+            .unwrap(),
+            Some(("enc.blk.2.conv.pw1.weight".into(), vec![1280, 2560], false,))
+        );
+        assert_eq!(
+            map_tensor(
+                "encoder.layers.2.conv.pointwise_conv2.weight",
+                &[1280, 1280, 1],
+                PackQuant::Q4_K,
+            )
+            .unwrap(),
+            Some(("enc.blk.2.conv.pw2.weight".into(), vec![1280, 1280], false,))
+        );
+        for shape in [
+            &[1, 1280, 2560][..],
+            &[2560, 1, 1280][..],
+            &[2560, 1280][..],
+        ] {
+            assert!(
+                map_tensor(
+                    "encoder.layers.2.conv.pointwise_conv1.weight",
+                    shape,
+                    PackQuant::Q4_K,
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            quant_type(
+                "enc.blk.2.conv.pw1.weight",
+                &[1280, 2560],
+                false,
+                PackQuant::Q4_K,
+            ),
+            Some(GgufWriteTensorType::Q4_K)
+        );
+        assert_eq!(
+            quant_type(
+                "enc.blk.2.conv.dw.weight",
+                &[1280, 9],
+                false,
+                PackQuant::Q4_K,
+            ),
+            None
+        );
+        assert_eq!(
+            quant_type("enc.pre.conv.0.weight", &[32, 32], false, PackQuant::Q4_K,),
+            None
+        );
+    }
+
+    #[test]
+    fn q4_qualifies_encoder_matrices_without_relabeling_them_as_decoder() {
+        assert_eq!(
+            classify_cohere_v2_quant_tensor_role("enc.blk.0.ff1.down.weight"),
+            TensorRole::RequestQuantizableAcousticMatrix
+        );
+        assert_eq!(
+            classify_cohere_v2_quant_tensor_role("enc.blk.0.conv.dw.weight"),
+            TensorRole::AcousticEncoderMatrix
+        );
+        assert_eq!(
+            classify_cohere_v2_quant_tensor_role("dec.blk.0.ffn.down.weight"),
+            TensorRole::TextDecoderMatrix
         );
     }
 

@@ -1278,23 +1278,23 @@ impl WsSession {
             }
         };
         let active_model = served.snapshot;
-        let model_pack_path = active_model.path().to_path_buf();
-        let Some(adapter) = native_runtime_model_adapter_for_path(&model_pack_path) else {
-            self.emit_error(
-                RealtimeErrorCode::StartupConfigError,
-                "Could not select a native streaming adapter from the selected runtime source.",
-                false,
-            )
-            .await?;
-            return Err(());
-        };
-        if let Err(message) =
-            crate::routes::transcription::validate_native_request_model(&adapter, &model_id)
-        {
-            self.emit_error(RealtimeErrorCode::StartupConfigError, &message, false)
+        let adapter = served.adapter;
+        let model_id = match crate::routes::transcription::resolve_verified_native_request_ref(
+            &adapter,
+            &model_id,
+            || crate::routes::transcription::load_native_alias_catalog(&self.distribution),
+        ) {
+            Ok(model_id) => model_id,
+            Err(error) => {
+                self.emit_error(
+                    RealtimeErrorCode::StartupConfigError,
+                    &error.to_string(),
+                    false,
+                )
                 .await?;
-            return Err(());
-        }
+                return Err(());
+            }
+        };
         let resolved_route = match crate::routes::transcription::resolve_execution_route_for_target(
             self.execution_target.clone(),
         ) {

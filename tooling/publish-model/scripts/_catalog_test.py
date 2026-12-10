@@ -800,6 +800,7 @@ class WordTimestampSourceForModelTest(unittest.TestCase):
         expected = {
             "languages": expected_languages,
             "language_mode": "detect_and_specify",
+            "emits_punctuation": True,
             "speaker_source": "external",
             "word_timestamp_source": "forced_aligner",
         }

@@ -50,6 +50,10 @@ impl PackQuant {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TensorRole {
     AcousticEncoderMatrix,
+    /// An acoustic matrix qualified by its architecture for the requested
+    /// storage rung. It remains encoder math without inheriting the general
+    /// acoustic Q8_0 floor.
+    RequestQuantizableAcousticMatrix,
     TextDecoderMatrix,
     EmbeddingTable,
     OutputProjection,
@@ -150,8 +154,9 @@ impl TensorRole {
     /// Every quantizable semantic role. Consumers which derive the set of
     /// producible storage rungs use this inventory instead of maintaining a
     /// second, incomplete role table.
-    pub(crate) const QUANTIZABLE: [Self; 5] = [
+    pub(crate) const QUANTIZABLE: [Self; 6] = [
         Self::AcousticEncoderMatrix,
+        Self::RequestQuantizableAcousticMatrix,
         Self::TextDecoderMatrix,
         Self::EmbeddingTable,
         Self::OutputProjection,

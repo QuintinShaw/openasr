@@ -146,8 +146,7 @@ impl<'a> Ops<'_, 'a> {
             && matches!(d, 96 | 128)
         {
             let v = g.permute(v, 0, 2, 1, 3)?;
-            let mask = a.mask.map(|m| g.cast_to_f16(m)).transpose()?;
-            g.flash_attn_ext(q, k, v, mask, scale, 0.0, 0.0)?
+            g.flash_attn_ext(q, k, v, a.mask, scale, 0.0, 0.0)?
         } else if a.encoder
             && d == 160
             && g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal
@@ -202,7 +201,13 @@ impl<'a> Ops<'_, 'a> {
         let stride = 2 * d * 4;
         let value = g.view_2d(x, d, t, stride, 0)?;
         let gate = g.view_2d(x, d, t, stride, d * 4)?;
-        let x = g.mul(g.cont(value)?, g.sigmoid(g.cont(gate)?)?)?;
+        let x = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+            // Per-frame halves retain a contiguous feature axis. The Metal
+            // elementwise kernels take row strides for both inputs.
+            g.mul(value, g.sigmoid(gate)?)?
+        } else {
+            g.mul(g.cont(value)?, g.sigmoid(g.cont(gate)?)?)?
+        };
         let x = g.reshape_4d(g.cont(g.transpose(x)?)?, t, 1, d, 1)?;
         let dw = g.reshape_4d(self.w(&format!("{prefix}.dw.weight"))?, 9, 1, 1, d)?;
         let x = g.depthwise_conv_2d(dw, x, 1, 1, 4, 0, 1, 1)?;
@@ -454,8 +459,19 @@ impl AttentionCache {
             } else {
                 op.project_kv(audio, frames, 128, 8, &prefix, None)?
             };
-            let write_k = g.cpy(k, cross_frames(&g, layer.cross_key, frames)?)?;
-            let write_v = g.cpy(v, cross_frames(&g, layer.cross_value, frames)?)?;
+            let write_cross = |projected, store| {
+                let target = cross_frames(&g, store, frames)?;
+                if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+                    // Write each head's full time axis contiguously once. Flash
+                    // attention then reads it directly on every decoder step.
+                    let transposed = g.cont(g.permute(projected, 0, 2, 1, 3)?)?;
+                    g.cpy(transposed, g.permute(target, 0, 2, 1, 3)?)
+                } else {
+                    g.cpy(projected, target)
+                }
+            };
+            let write_k = write_cross(k, layer.cross_key)?;
+            let write_v = write_cross(v, layer.cross_value)?;
             g.add_kv_write_root(write_k)?;
             g.add_kv_write_root(write_v)?;
         }
@@ -477,12 +493,13 @@ impl AttentionCache {
 }
 
 fn cross_frames<'a>(g: &Graph<'a>, tensor: GgmlStaticTensor, frames: usize) -> Result<Tensor<'a>> {
-    g.reshape_3d(
-        g.view_1d(tensor.as_graph_tensor(), 1024 * frames, 0)?,
-        128,
-        8,
-        frames,
-    )
+    let storage = g.view_1d(tensor.as_graph_tensor(), 1024 * frames, 0)?;
+    if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+        let heads = g.reshape_3d(storage, 128, frames, 8)?;
+        g.permute(heads, 0, 2, 1, 3)
+    } else {
+        g.reshape_3d(storage, 128, 8, frames)
+    }
 }
 
 // Stored layout [head_dim, kv_heads, position] makes each new token a
@@ -585,6 +602,13 @@ fn decoder_logits<'a>(
     step: bool,
 ) -> Result<Tensor<'a>> {
     let t = cache.frames;
+    // Every decoder layer uses the same causal mask. Metal flash attention
+    // consumes FP16, so share one cast across the entire decoder step.
+    let mask = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+        mask.map(|m| g.cast_to_f16(m)).transpose()?
+    } else {
+        mask
+    };
     let past = cache.positions;
     let mut writes = Vec::with_capacity(2 * cache.layers.len());
     let op = Ops {
