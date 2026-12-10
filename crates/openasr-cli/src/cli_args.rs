@@ -5,7 +5,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use openasr_core::{BackendKind, BenchmarkFormat, ResponseFormat, TranscriptionTask};
+use openasr_core::{
+    BackendKind, BenchmarkFormat, MAX_PHRASE_BIAS_ENTRIES, MAX_PHRASE_BIAS_PHRASE_CHARS,
+    MAX_PHRASE_BIAS_TOTAL_CHARS, ResponseFormat, TranscriptionTask,
+};
 
 use crate::{
     live, parse_backend_kind, parse_benchmark_format, parse_response_format,
@@ -200,8 +203,16 @@ pub(crate) struct NativeLongFormCliOptions {
 
 #[derive(Debug, Default, Clone, PartialEq, Args)]
 pub(crate) struct PhraseBiasCliOptions {
-    /// Bias transcription toward this phrase. Repeat for multiple hotwords.
-    #[arg(long = "hotword", value_name = "PHRASE")]
+    #[arg(
+        long = "hotword",
+        value_name = "PHRASE",
+        help = format!(
+            "Bias transcription toward this phrase on supported models. Repeat for up to \
+             {MAX_PHRASE_BIAS_ENTRIES} phrases, with at most {MAX_PHRASE_BIAS_PHRASE_CHARS} \
+             characters per phrase and {MAX_PHRASE_BIAS_TOTAL_CHARS} total after normalizing \
+             whitespace. Phrases must be non-empty and unique (case-insensitive)."
+        )
+    )]
     pub(crate) hotwords: Vec<String>,
     /// Base boost for each --hotword phrase. Defaults to 5.0 when --hotword is
     /// present. Positive favors the phrase; a negative value suppresses it
