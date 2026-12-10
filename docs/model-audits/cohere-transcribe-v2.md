@@ -122,11 +122,13 @@ The six final artifacts passed the publisher’s staging identity check with a 4
 
 | Backend | Supported? | Golden-verified? | Utilization measured? | Justification + unlock plan if unsupported |
 | --- | --- | --- | --- | --- |
-| CPU | Yes | Yes | N/A | M1 CPU long-form checks include the selected Nano Q4_K. |
+| CPU | Yes | Yes | N/A | M1 CPU long-form checks include the selected Nano Q4_K. Windows x64 passed the Q8_0 and Q4_K checks below. |
 | Metal | Yes | Yes | Yes | M1 Metal placement was observed. The six measured packs ran the holdout and long-form fixture. |
 | CUDA | Yes | Yes | Yes | Full and Nano Q8_0 and Q4_K completed the default whole-file path on physical Tesla T4 with full-device placement and zero normalized edits. Final-build FP16 coverage on this backend remains open. |
 | Vulkan | Yes | Yes | Yes | Full and Nano Q8_0 and Q4_K completed the default whole-file path on physical Tesla T4 with full-device placement and zero normalized edits. Final-build FP16 coverage on this backend remains open. |
 | HIP | No | No | No | The family inventory does not advertise HIP. Add the route and measure parity and placement before enabling it. |
+
+On Windows Server 2025 x64 (AMD EPYC 9V45), an unsigned neutral archive built at `4dc064c5f` loaded its bundled CPU backend. Full and Nano in Q8_0 and Q4_K each matched the normalized JFK and 69.35 s references offline. All four long-form runs split at 32.2 s and 63.2 s. A second Windows runner used the same executable and a signed preview catalog. In four empty model stores, `openasr pull <model>` selected Q8_0 and `openasr pull <model>:q4` selected Q4_K. Each private Hugging Face download matched the catalog digest and produced the JFK reference offline. Windows GPU execution and FP16 remain unverified.
 
 ## 8. Correctness & quality
 
