@@ -8,7 +8,7 @@ highlights = [
   "🎙️ **Compact speech recognition** — a 450M-parameter model for multilingual transcription",
   "🌍 **14 languages** — Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
   "🧱 **FastConformer encoder-decoder** — the same architecture family and transcription feature set as Cohere Transcribe 2",
-  "🦀 **Native in OpenASR** — `.oasr` packs run with no Python at inference on CPU and Apple Silicon",
+  "🦀 **Native in OpenASR** — `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan",
 ]
 
 intro = """
@@ -20,7 +20,7 @@ into OpenASR `.oasr` packs for native local transcription without Python at
 inference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the
 recommended default.
 
-The mixed-precision Q4_K download is 402,058,080 bytes. On a 56-recording
+The mixed-precision Q4_K download is 402 MB. On a 56-recording
 FLEURS holdout covering all 14 languages, its Metal output matched official
 FP16 on 50 recordings after text normalization. Against human references,
 it made 189 character edits across 5,524 characters (3.42% CER). On a separate

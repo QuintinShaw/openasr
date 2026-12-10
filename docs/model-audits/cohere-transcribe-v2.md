@@ -5,21 +5,23 @@
 | Family (`models-core.toml` `family`) | cohere-transcribe-v2 |
 | Models covered | Cohere Transcribe 2 Full and Nano in FP16, Q8_0 and Q4_K |
 | Auditor / date | OpenASR qualification record, 2026-12-11 |
-| Core version + commit audited | Core 0.2.1 development builds. Exact release build commit pending. |
+| Core version + commit audited | Core 0.2.1 candidate `633bcf1bffc699ae57fec836309dcf53c83c8e7e`. The FP16 and Q8_0 packs were built at `0c109994767f196d52e7133eba2f4732e50aa42c`. |
 | Bench hardware | Apple M1 iMac21,1 with 16 GB RAM on macOS 27.2.1. NVIDIA Tesla T4 (sm_75) on Linux x86_64 with driver 580.82.07. |
 
-**Release artifact acceptance pending (Class C).** The existing qualification runs do not supply all required `build_commit` provenance for the exact release artifacts. Repeat the applicable checks against the final build and signed catalog, with the source commit, binary and pack digests, requested backend and observed placement recorded. Both models remain unpublished in the production catalog.
+The private release candidate uses all six packs listed below. Each Q4_K pack was rebuilt from its pinned checkpoint, adding `openasr.build.commit`. The standard pack’s 1,282 tensors and the Nano pack’s 650 tensors kept the same names, shapes, types, order and payloads. The original Q4_K pack digests for the comparison runs are recorded below.
+
+The staging catalog lists both models with `public:false`. For installation tests, a local development signature enabled these two entries in a preview catalog with the same pack identities. On M1 Metal, the selected Nano Q4_K still trails stock CrispASR in warm throughput. Public catalog promotion and release qualification remain pending.
 
 ### Packs and reproduction
 
 | Checkpoint | Upstream revision | FP16 bytes | Q8_0 bytes | Q4_K bytes |
 | --- | --- | ---: | ---: | ---: |
-| [Full](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | `48365bd792a8542f8a833ee468c261106a9dc80d` | 4,255,182,432 | 2,485,464,672 | 1,202,465,568 |
-| [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8` | 886,304,032 | 512,011,552 | 402,058,080 |
+| [Full](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | `48365bd792a8542f8a833ee468c261106a9dc80d` | 4,255,182,432 | 2,485,464,672 | 1,202,465,664 |
+| [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | `5c711e69110b7a9759876fe2e1ad4d831ab7bdc8` | 886,304,032 | 512,011,552 | 402,058,176 |
 
-Q8_0 is the recommended default. The measured 1.20 GB Full Q4_K has SHA-256 `7787c7223a2264217ac0d9936e5ce7c3949c00e7dcd51024e891a521cfac750a`. The measured 402 MB Nano Q4_K is a mixed-precision distribution pack with SHA-256 `c9c99590f6d7ed3e3e623b6f5f660b2c4a7fab15151fe3964ac92afaa12567ba`. The [local importer](../../crates/openasr-core/src/models/cohere_v2/README.md#import-a-local-checkpoint) uses stock quantization and does not reproduce the tuned Nano artifact.
+Q8_0 is the recommended default. Candidate Q4_K SHA-256 digests are `2993966364a1c63b9fb8f45639ebe5ef0c349b2b96f817da6f3557f6669dfdc1` for Full and `4966a06aabb12f6323a9434b0906e1cbfaa6114ac59b319db07745d1daf7815b` for Nano. The earlier measured 1.20 GB Full Q4_K has SHA-256 `7787c7223a2264217ac0d9936e5ce7c3949c00e7dcd51024e891a521cfac750a`. The earlier measured 402 MB Nano Q4_K is a mixed-precision distribution pack with SHA-256 `c9c99590f6d7ed3e3e623b6f5f660b2c4a7fab15151fe3964ac92afaa12567ba`. The [local importer](../../crates/openasr-core/src/models/cohere_v2/README.md#import-a-local-checkpoint) uses stock quantization and does not reproduce the tuned Nano artifact.
 
-Use the pinned upstream files and [reference dumper](../../tooling/cohere-v2-reference-dumper/dump_golden.py) with Transformers `5cae48904109d566abca842923786e7fd63fd16c`. Run `openasr transcribe fixtures/jfk.wav --model-pack <pack> --language auto --offline --format json` for the short-form check. Use `fixtures/longform_en_zh.wav` for default file segmentation. Reference runs use greedy verbatim decoding and automatic language selection. Compare normalized text with NFKC, case folding and alphanumeric filtering. These public fixtures support reproduction of the short-form and long-form checks. Corpus summaries below report their denominators. The exact sampled FLEURS manifests are not published with this audit.
+Use the pinned upstream files and [reference dumper](../../tooling/cohere-v2-reference-dumper/dump_golden.py) with Transformers `5cae48904109d566abca842923786e7fd63fd16c`. Run `openasr transcribe fixtures/jfk.wav --model-pack <pack> --language auto --offline --format json` for the short-form check. Use `fixtures/longform_en_zh.wav` for default file segmentation. Reference runs use greedy verbatim decoding and automatic language selection. Compare normalized text with NFKC, case folding and alphanumeric filtering. These public fixtures support reproduction of the short-form and long-form checks. Corpus summaries below report their denominators. The 28-recording comparison uses all recordings in the pinned Cohere checkpoint’s `tests/samples.json`, ordered by sample ID. The [56-recording holdout manifest](cohere-transcribe-v2-holdout.tsv) gives source rows, WAV filenames, mirror IDs and verified SHA-256 digests. These recordings come from [Google FLEURS test](https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd) under CC BY 4.0, using the [pinned WAV mirror](https://huggingface.co/datasets/FluidInference/fleurs-full/tree/1cca811bb8ea4d370345f108f00518167040282c). The two sets have no WAV digest in common.
 
 ### Paired performance and accuracy
 
@@ -28,15 +30,17 @@ Each row shows **OpenASR / CrispASR v0.8.58 (`ce620b0c`)**. First result include
 | Model and backend | First result, s | Warm throughput, × real time | Human-reference character edits |
 | --- | ---: | ---: | ---: |
 | Full Q4_K, M1 Metal | 0.722 / 0.895 | 18.14 / 18.14 | 266 / 266 |
-| Nano Q4_K, M1 Metal | 0.333 / 0.369 | 47.67 / 56.54 | 294 / 286 |
+| Nano Q4_K, M1 Metal, final candidate | 0.342 / 0.362 | 47.25 / 55.95 | 294 / 286 |
 | Full Q4_K, T4 CUDA | 1.055 / 1.329 | 61.18 / 43.52 | 274 / 274 |
 | Full Q4_K, T4 Vulkan | 0.986 / 1.332 | 46.12 / 30.44 | 274 / 274 |
-| Nano Q4_K, T4 CUDA | 2.927 / 0.803 | 112.82 / 68.47 | 23 / 14 |
-| Nano Q4_K, T4 Vulkan | 3.512 / 0.866 | 85.54 / 42.93 | 20 / 13 |
+| Nano Q4_K, T4 CUDA, final candidate | 0.765 / 0.901 | 132.04 / 69.05 | 23 / 14 |
+| Nano Q4_K, T4 Vulkan, final candidate | 0.583 / 0.786 | 90.03 / 48.19 | 20 / 13 |
 
-An independent Metal holdout used 56 FLEURS recordings, four per language, with 5,524 normalized human-reference characters. Word edits use 44 recordings with space-delimited references and 894 words. Full FP16, Q8_0 and Q4_K recorded 111, 111 and 112 character edits and 23, 23 and 24 word edits. Nano FP16, Q8_0 and the selected Q4_K recorded 189, 190 and 189 character edits. Nano FP16, Q8_0 and Q4_K recorded 49, 48 and 49 word edits. The selected Nano Q4_K matched official Nano FP16 on 50 of 56 recordings, with eight character edits against the official output. This record does not report a word-edit count for that pack.
+For the earlier 1.20 GB Full Q4_K on T4, a separate three-trial comparison explicitly evicted the model file from the OS page cache. Page residency was 0% before each run. Median first-result time was 1.423 / 1.740 s on CUDA and 1.497 / 1.788 s on Vulkan (OpenASR / CrispASR). These cold-file numbers use the earlier tensor-identical Full pack. The final installed Nano Q4_K under the same cold-file condition returned its first transcript in 0.972 / 0.981 s on CUDA and 0.859 / 0.973 s on Vulkan (three-trial medians).
 
-The 69.35 s bilingual file split at 32.2 s and 63.2 s on M1 Metal. The six measured packs matched the respective official output after normalization. The Full official output omitted both Mandarin passages, so parity on this fixture does not establish bilingual accuracy. The selected Nano Q4_K matched the normalized official output on M1 CPU and Metal using the entire file, and on T4 CUDA and Vulkan when the three official PCM slices were supplied separately.
+An independent Metal holdout used 56 FLEURS recordings, four per language, with 5,524 normalized human-reference characters. Word edits use 44 recordings with space-delimited references and 894 words. Full FP16, Q8_0 and Q4_K recorded 111, 111 and 112 character edits and 23, 23 and 24 word edits. Nano FP16, Q8_0 and the selected Q4_K recorded 189, 190 and 189 character edits. Nano FP16, Q8_0 and Q4_K recorded 49, 48 and 49 word edits. The selected Nano Q4_K matched official Nano FP16 on 50 of 56 recordings, with eight character edits against the official output.
+
+The 69.35 s bilingual file split at 32.2 s and 63.2 s on M1 Metal. The six measured packs matched the respective official output after normalization. The Full official output omitted both Mandarin passages, so parity on this fixture does not establish bilingual accuracy. The selected Nano Q4_K matched the normalized official whole-file output on M1 CPU and Metal. On Linux T4, the final default Q8_0 and explicit Q4_K for both models ran the same complete file on CUDA and Vulkan. All eight combinations used the official segment boundaries and produced zero normalized character edits. Full matched the reference byte for byte on this fixture. Nano matched after normalization. Each run recorded the pack digest, CLI digest, physical GPU identity and actual backend. The qualification Linux build serialized shader generation under emulation. The inference source and shader inputs were unchanged.
 
 | Model and backend | FP16 peak RSS, MiB | Q8_0 peak RSS, MiB | Q4_K peak RSS, MiB |
 | --- | ---: | ---: | ---: |
@@ -46,6 +50,20 @@ The 69.35 s bilingual file split at 32.2 s and 63.2 s on M1 Metal. The six measu
 | Nano, M1 Metal | 898.2 | 541.1 | 435.8 |
 
 RSS is the median peak across three fresh processes on the same 6.96 s fixture. It describes process memory. GPU allocation peaks and Metal wired memory still need measurement.
+
+### Optimization decisions
+
+On the 28-recording M1 set, the initial FP16 implementation delivered 12.61× real time for Full and 29.96× for Nano in a single trial. The later three-trial medians reached 15.01× and 35.53×. Weight reuse reduced the median cost of binding weights for a subsequent recording from 90.45 ms to 0.062 ms for Full and from 17.60 ms to 0.062 ms for Nano. The cumulative changes also included fused projections, FP16 Metal attention state and the stride-two frontend projection. The end-to-end comparison measures the combined effect.
+
+Precision selection also used the complete 69.35 s bilingual fixture. The 251 MB Nano Q4_K and the peer’s stock Q4_K each differed from the official Nano output by 80 normalized character edits. The selected 402 MB package matched it. Among the 21 recorded file trials, the smallest tested pack with an exact normalized result was 402 MB. The independent 56-recording holdout above measures generalization beyond this fixture.
+
+On the final Nano Q4_K, the M1 warm portion took 10.12 s. Stock CrispASR took 8.55 s with its 283.64 MB Q4_K pack. In a within-CrispASR control, replacing its corresponding late-encoder and decoder matrices with the higher-precision tensors used in the OpenASR release candidate took 9.66 s (49.50×, 291 human-reference character edits). Each value is the median of three interleaved runs. The 1.11 s increase in the peer runtime isolates the cost of the precision change on this corpus. The remaining 0.46 s spans differences in execution and pack layout. A separate Metal Q8_0 packed-load change produced 47.39× versus 47.25× and identical transcripts in all three trials. Its paired throughput improvement did not repeat in every trial, so the candidate retains the original kernel.
+
+A second within-CrispASR experiment used the same precision-matched pack and changed only the Metal decoder’s four-token pipeline switch. Alternating the switch off and on over three paired trials changed the median warm time from 10.241 to 9.639 s, or 46.71× to 49.63×. All 28 transcripts matched in all six runs. The OpenASR implementation validates each device proposal through its shared decode policy. An asynchronous two-block implementation would need to preserve cancellation, KV state and validation when a proposal diverges. These measurements quantify the peer’s pipeline; OpenASR has no measurement for that design.
+
+A separate encoder experiment kept projected audio on device across the encoder and cross-attention setup. With an exploratory 251 MB Nano Q4_K pack the two control runs reached 53.26× and 53.09×, while the combined graph reached 43.75× and 43.89× on the same recordings. All 28 transcripts remained identical. The candidate graph layout keeps these steps separate.
+
+The six final artifacts passed the publisher’s staging identity check with a 40-hex build commit. On the 11 s JFK fixture, every tier matched its own FP16 reference across 22 normalized words. For the final Q4_K packages, M1 CPU / Metal real-time factors were 0.1687 / 0.0553 for Full and 0.0470 / 0.0210 for Nano (median of three sequential publisher runs, each best of three). Both Q4_K packages also matched the normalized official short and bilingual whole-file outputs on CPU and Metal.
 
 ## 1. Graph & scheduling
 
@@ -106,8 +124,8 @@ RSS is the median peak across three fresh processes on the same 6.96 s fixture. 
 | --- | --- | --- | --- | --- |
 | CPU | Yes | Yes | N/A | M1 CPU long-form checks include the selected Nano Q4_K. |
 | Metal | Yes | Yes | Yes | M1 Metal placement was observed. The six measured packs ran the holdout and long-form fixture. |
-| CUDA | Yes | Yes | Yes | Full and Nano Q4_K ran on T4 with full-device placement. The Nano official-slice replay matched. Extend coverage to the other tiers and the automatic whole-file route. |
-| Vulkan | Yes | Yes | Yes | Full and Nano Q4_K ran on T4 with full-device placement. The Nano official-slice replay matched. Extend coverage to the other tiers and the automatic whole-file route. |
+| CUDA | Yes | Yes | Yes | Full and Nano Q8_0 and Q4_K completed the default whole-file path on physical Tesla T4 with full-device placement and zero normalized edits. Final-build FP16 coverage on this backend remains open. |
+| Vulkan | Yes | Yes | Yes | Full and Nano Q8_0 and Q4_K completed the default whole-file path on physical Tesla T4 with full-device placement and zero normalized edits. Final-build FP16 coverage on this backend remains open. |
 | HIP | No | No | No | The family inventory does not advertise HIP. Add the route and measure parity and placement before enabling it. |
 
 ## 8. Correctness & quality
@@ -116,7 +134,7 @@ RSS is the median peak across three fresh processes on the same 6.96 s fixture. 
 | --- | --- | --- |
 | WER vs FP16 across tiers | Supported | All six packs were scored on the same holdout. The selected Nano Q4_K and FP16 each had 49 word edits across 894 reference words. |
 | Model ref alias parity | Supported | Installed Q4_K CLI and HTTP exercised the canonical model IDs, catalog aliases and both Q4 spellings. Tests rejected wrong-quant and wrong-model requests. |
-| Long-audio golden and cross-backend parity | Deferred | M1 whole-file checks and T4 sliced replay passed within their scopes. Run the same default whole-file path on both T4 routes. |
+| Long-audio golden and cross-backend parity | Supported | Default whole-file tests on M1 and physical T4 matched the pinned reference after normalization for Full/Nano Q8_0 and Q4_K. T4 receipts cover CUDA and Vulkan. |
 | Official decode parameters | Supported | `cohere_v2` tests cover prompt order, auto-language, language hints and EOT. The pinned reference dumper exercises greedy verbatim decoding. |
 | Long-audio degradation checked | Supported | The bilingual reference comparison covers a 69.35 s recording and records the limitations above. |
 
@@ -138,7 +156,7 @@ RSS is the median peak across three fresh processes on the same 6.96 s fixture. 
 | Real warm-up | Supported | The shared incremental driver transcribes one second of synthetic silence and verified packs reached serving state. |
 | Reference dumper | Supported | `tooling/cohere-v2-reference-dumper/dump_golden.py` records token IDs, upstream text and digests. JFK was verified on the pinned checkpoints. |
 | Registry / catalog / docs wired | Supported | The family inventory, model source rows and local import docs are wired. Catalog publication remains pending. Word timing uses the shared forced aligner and speaker labels use the external speaker pipeline. |
-| Peer benchmark recorded | Supported | See paired results, methodology and artifact coverage above. Exact reproduction of the sampled corpora requires the corresponding file manifests. |
+| Peer benchmark recorded | Supported | See paired results, methodology and artifact coverage above. The checkpoint manifest and holdout TSV above identify the recordings. |
 
 ### Peer benchmark record
 

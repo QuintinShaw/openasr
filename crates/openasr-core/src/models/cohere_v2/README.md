@@ -27,12 +27,20 @@ openasr pull cohere-transcribe-2.0-nano:q8
 openasr transcribe recording.wav --model cohere-transcribe-2.0-nano:q8 --offline
 ```
 
-The Full Q4_K download is 1,202,465,568 bytes. Nano Q4_K uses mixed precision
-and is 402,058,080 bytes. Install either pack with its usual model name.
+The Full Q4_K download is 1.20 GB. Nano Q4_K uses mixed precision
+and is 402 MB. Install either pack with its usual model name.
 
 ```sh
 openasr pull cohere-transcribe-2.0:q4
 openasr pull cohere-transcribe-2.0-nano:q4
+```
+
+If you downloaded an official pack from ModelScope, install the local file
+against the same signed catalog. OpenASR checks the size and SHA-256 before
+binding it to the model name.
+
+```sh
+openasr pull cohere-transcribe-2.0-nano:q4 --from ./cohere-transcribe-2.0-nano-q4_k.oasr
 ```
 
 Use the standard transcription options such as `--hotword "New York"`,

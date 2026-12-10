@@ -8,7 +8,7 @@ highlights = [
   "🎙️ **Dedicated speech recognition** — a 2B-parameter model trained for multilingual transcription",
   "🌍 **14 languages** — Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
   "🧱 **FastConformer encoder-decoder** — rotary position embeddings, QK normalization, SwiGLU, RMSNorm, and grouped-query attention",
-  "🦀 **Native in OpenASR** — `.oasr` packs run with no Python at inference on CPU and Apple Silicon",
+  "🦀 **Native in OpenASR** — `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan",
 ]
 
 intro = """
