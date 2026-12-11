@@ -221,16 +221,42 @@ retry it with a shorter longform window, and compare the result before merging
 anything back into the original timeline. For example, for the range above:
 
 ```bash
-ffmpeg -ss 42 -t 18 -i recording.wav -c copy suspect.wav
+ffmpeg -i recording.wav -ss 42 -t 18 -map 0:a:0 -ac 1 -ar 16000 -c:a pcm_s16le suspect.wav
 openasr transcribe suspect.wav --model "$MODEL" --offline --chunk-seconds 6 -f verbose_json
 ```
 
-The retry's timestamps are relative to `suspect.wav`; add the crop start
-(`42s` here) when comparing them with the source. Check `longform.provenance`
+The retry's segment and word times are relative to `suspect.wav`. Add the crop
+start (`42s` here) when comparing them with the source. Check `longform.provenance`
 for the effective policy before relying on a requested overlap: a model policy
-can reduce it to zero. This is a manual diagnostic workflow, not automatic
-completion: neither an overlapping slice nor a retry proves that omitted speech
-was recovered.
+can reduce it to zero. Input padding can also make adjacent windows decode some
+of the same audio even with zero overlap. To compare disjoint windows, use
+`--segment-mode energy --segment-overlap-seconds 0 --vad-padding-ms 0` with
+the shorter chunk size. Listen at the cuts before merging: a retry can restore
+a missing phrase, introduce a new word, or miss a genuine repetition even if
+it finishes without a truncation warning.
+
+The OpenASR Skill includes a Python 3 helper for reviewing every repeat-guard
+range with the matching PCM WAV and installed model. Run it from the installed
+Skill directory (or `skills/openasr/` in a source checkout):
+
+```bash
+python3 scripts/retry_truncated.py original.json recording.wav \
+  --model "$MODEL" --output-dir retry-review
+```
+
+Use the same recording, model variant and language as the original run. You
+can select the exact local pack with `--model-pack` and pass `--language` if
+the original run specified one. Use a new output directory. If a candidate still
+hits the guard inside a smaller source window, the helper retries that region
+once in isolation. It retains both attempts. The entries in `remaining_windows`
+refer to the original WAV, rounding reported seconds to the nearest frame.
+The precision is limited by the timestamps in the original response. A warning on the
+entire crop is preserved without repeating the same request. In
+`retry-review/review.json`, add the reported crop offset to candidate segment
+times and source audio ranges. A truncation's `covers_up_to_seconds` belongs
+to its individual decoder window. The helper retries plain transcription.
+If the original has speaker labels or aligned word times, check those
+annotations against the audio before incorporating any candidate text.
 
 The full parameter-by-parameter matrix lives in the Skill's
 [`references/http-api.md`](../skills/openasr/references/http-api.md); the

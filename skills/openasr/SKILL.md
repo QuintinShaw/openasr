@@ -25,3 +25,15 @@ If no compatible CLI is available, report the detected path and version
 (or that the CLI is missing) and consult [installation](references/install.md).
 Resume the original task after the executable passes the guide check.
 Keep audio local. Obtain consent before downloading any model or capability.
+
+For a repeat-guard warning with a source audio range, the optional
+[local retry helper](scripts/retry_truncated.py) can generate alternative text
+for review. From this Skill directory, use the matching PCM WAV and the same
+model as the original request.
+
+```sh
+python3 scripts/retry_truncated.py original.json recording.wav \
+  --model MODEL:QUANT --openasr /path/to/openasr --output-dir review
+```
+
+Keep the original transcript and verify proposed changes against the recording.
