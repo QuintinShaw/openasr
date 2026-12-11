@@ -12,7 +12,8 @@ runs native ggml-backed model packs offline.
 ## What native model families run today?
 
 Families are dispatched by a data-driven architecture registry (`arch/`): Whisper,
-Cohere Transcribe, Qwen3-ASR, Parakeet-CTC, Parakeet-TDT (25 European
+Cohere Transcribe, Cohere Transcribe 2 (Full and Nano), Qwen3-ASR,
+Parakeet-CTC, Parakeet-TDT (25 European
 languages), wav2vec2-CTC (incl. data2vec), Moonshine, Dolphin (Chinese
 dialects), SenseVoice (zh/yue/en/ja/ko), MiMo-V2.5-ASR (zh/en/yue; RVQ
 tokenizer + Qwen2 decoder), FireRedASR-AED (Mandarin + English bilingual),

@@ -38,6 +38,7 @@ from _manifest import prose_locales_block, read_prose  # noqa: E402
 FAMILY_DOC_KEYWORDS = {
     "whisper": "whisper",
     "cohere": "cohere",
+    "cohere-transcribe-v2": "cohere transcribe 2",
     "qwen": "qwen",
     "moonshine": "moonshine",
     "dolphin": "dolphin",

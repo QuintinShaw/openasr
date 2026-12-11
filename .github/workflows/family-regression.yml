@@ -100,13 +100,26 @@ jobs:
         id: published
         env:
           GH_TOKEN: ${{ github.token }}
+          PRE_PUBLICATION: ${{ inputs.pre_publication }}
           ASSET_SUFFIX: linux-x86_64
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
           set -uo pipefail
           available=false
           tag="${RELEASE_TAG}"
-          if [ -z "${tag}" ]; then
+          attestation_args=(
+            --repo "${GITHUB_REPOSITORY}"
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-binaries.yml"
+          )
+          if [ "${PRE_PUBLICATION}" = "true" ]; then
+            if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::pre-publication regression requires an exact vX.Y.Z release tag"
+              exit 1
+            fi
+            git fetch --no-tags origin "refs/tags/${tag}:refs/tags/${tag}" || exit 1
+            source_digest="$(git rev-parse --verify "refs/tags/${tag}^{commit}")" || exit 1
+            attestation_args+=(--source-digest "${source_digest}")
+          elif [ -z "${tag}" ]; then
             tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
           fi
           version="${tag#v}"
@@ -117,9 +130,7 @@ jobs:
               "${tag}" "${workdir}" "${asset}" SHA256SUMS --repo "${GITHUB_REPOSITORY}"; then
             python3 tooling/release-manifest/release_asset_verifier.py \
               --asset "${workdir}/${asset}" --checksums "${workdir}/SHA256SUMS" || exit 1
-            gh attestation verify "${workdir}/${asset}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-binaries.yml" || exit 1
+            gh attestation verify "${workdir}/${asset}" "${attestation_args[@]}" || exit 1
             if tar -xzf "${workdir}/${asset}" -C "${workdir}" \
               && bin="$(find "${workdir}" -type f -name openasr | head -n 1)" \
               && test -n "${bin}" \
@@ -131,6 +142,10 @@ jobs:
           fi
           echo "available=${available}" >> "${GITHUB_OUTPUT}"
           if [ "${available}" != "true" ]; then
+            if [ "${PRE_PUBLICATION}" = "true" ]; then
+              echo "::error::candidate release ${tag} is missing usable ${asset}; refusing a local build"
+              exit 1
+            fi
             if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
               echo "::error::published release ${tag} is missing usable ${asset}; refusing a duplicate local build"
               exit 1
@@ -182,13 +197,26 @@ jobs:
         id: published
         env:
           GH_TOKEN: ${{ github.token }}
+          PRE_PUBLICATION: ${{ inputs.pre_publication }}
           ASSET_SUFFIX: macos-arm64
           RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
           set -uo pipefail
           available=false
           tag="${RELEASE_TAG}"
-          if [ -z "${tag}" ]; then
+          attestation_args=(
+            --repo "${GITHUB_REPOSITORY}"
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-binaries.yml"
+          )
+          if [ "${PRE_PUBLICATION}" = "true" ]; then
+            if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::pre-publication regression requires an exact vX.Y.Z release tag"
+              exit 1
+            fi
+            git fetch --no-tags origin "refs/tags/${tag}:refs/tags/${tag}" || exit 1
+            source_digest="$(git rev-parse --verify "refs/tags/${tag}^{commit}")" || exit 1
+            attestation_args+=(--source-digest "${source_digest}")
+          elif [ -z "${tag}" ]; then
             tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
           fi
           version="${tag#v}"
@@ -199,9 +227,7 @@ jobs:
               "${tag}" "${workdir}" "${asset}" SHA256SUMS --repo "${GITHUB_REPOSITORY}"; then
             python3 tooling/release-manifest/release_asset_verifier.py \
               --asset "${workdir}/${asset}" --checksums "${workdir}/SHA256SUMS" || exit 1
-            gh attestation verify "${workdir}/${asset}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release-binaries.yml" || exit 1
+            gh attestation verify "${workdir}/${asset}" "${attestation_args[@]}" || exit 1
             if tar -xzf "${workdir}/${asset}" -C "${workdir}" \
               && bin="$(find "${workdir}" -type f -name openasr | head -n 1)" \
               && test -n "${bin}" \
@@ -213,6 +239,10 @@ jobs:
           fi
           echo "available=${available}" >> "${GITHUB_OUTPUT}"
           if [ "${available}" != "true" ]; then
+            if [ "${PRE_PUBLICATION}" = "true" ]; then
+              echo "::error::candidate release ${tag} is missing usable ${asset}; refusing a local build"
+              exit 1
+            fi
             if [ "${GITHUB_EVENT_NAME}" = "release" ]; then
               echo "::error::published release ${tag} is missing usable ${asset}; refusing a duplicate local build"
               exit 1
@@ -282,6 +312,10 @@ jobs:
           - { name: dolphin-base-pack, ref: "dolphin-cn-dialect-base:q4", mode: transcribe, strategy: exact }
           - { name: xasr, ref: "xasr-zh-en:q8", mode: transcribe, strategy: exact }
           - { name: cohere, ref: "cohere-transcribe-03-2026:q8", mode: transcribe, strategy: exact }
+          # Cohere Transcribe 2.0 full model: candidate pack and model id are
+          # intentionally separate from the already-published 03-2026 family.
+          - { name: cohere-transcribe-v2, ref: "cohere-transcribe-2.0:q8", mode: transcribe, strategy: exact }
+          - { name: cohere-transcribe-v2-nano, ref: "cohere-transcribe-2.0-nano:q8", mode: transcribe, strategy: exact }
           # Public MOSS q4 has the same JFK words as the measured fp16 CPU
           # baseline; this case exercises the released pull -> verify -> decode
           # chain. Speaker/timestamp structure remains covered by its dedicated

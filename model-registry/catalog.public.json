@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-04T16:42:57+00:00",
+  "generated_at": "2026-12-11T12:55:33+00:00",
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
   "models": [
     {
@@ -1029,6 +1029,218 @@
       "min_core_version": "0.1.17",
       "speaker_source": "external",
       "word_timestamp_source": "forced_aligner"
+    },
+    {
+      "id": "cohere-transcribe-2.0",
+      "kind": "asr-model",
+      "display_name": "Cohere Transcribe 2",
+      "family": "cohere-transcribe-v2",
+      "aliases": [
+        "cohere-transcribe-2",
+        "cohere-v2"
+      ],
+      "pull_alias": "cohere-transcribe-2",
+      "size": "2b",
+      "languages": [
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ],
+      "vendor": "CohereLabs",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/blob/48365bd792a8542f8a833ee468c261106a9dc80d/README.md",
+      "license_class": "permissive",
+      "hf_repo": "OpenASR/cohere-transcribe-2.0",
+      "hf_revision": "3d6439428a13c81c311126c92f73fc43bd1cded9",
+      "public": true,
+      "min_cli_version": "0.2.1",
+      "recommended_quant": "q8_0",
+      "pull_recommended": "cohere-transcribe-2.0:q8",
+      "prose": {
+        "tagline": "Open-weight 2B speech recognition for 14 languages",
+        "overview": [
+          "Cohere Transcribe 2 is Cohere and Cohere Labs' open-weight, 2B-parameter\nautomatic speech recognition model for 14 languages. Its FastConformer encoder\nuses rotary position embeddings, QK normalization, SwiGLU, and RMSNorm; a\nlightweight Transformer decoder with grouped-query attention generates the\ntranscript. This repository converts the pinned upstream checkpoint into\nOpenASR `.oasr` packs for native local transcription without Python at\ninference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the\nrecommended default.\n\nOn 28 FLEURS recordings across 14 languages, compact Q4_K on Metal matched the official FP16\ntext exactly on 17/28 clips. Normalized character error rate against human\nreferences was 6.41% for compact Q4_K and 6.56% for official FP16 (4,147 characters).\nOpenASR Q8_0 and FP16 matched the official output on all 28 clips."
+        ],
+        "highlights": [
+          "\ud83c\udf99\ufe0f **Dedicated speech recognition** \u2014 a 2B-parameter model trained for multilingual transcription",
+          "\ud83c\udf0d **14 languages** \u2014 Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
+          "\ud83e\uddf1 **FastConformer encoder-decoder** \u2014 rotary position embeddings, QK normalization, SwiGLU, RMSNorm, and grouped-query attention",
+          "\ud83e\udd80 **Native in OpenASR** \u2014 `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan"
+        ]
+      },
+      "quants": [
+        {
+          "quant": "fp16",
+          "suffix": "fp16",
+          "pull": "cohere-transcribe-2.0:fp16",
+          "filename": "cohere-transcribe-2.0-fp16.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0/resolve/3d6439428a13c81c311126c92f73fc43bd1cded9/cohere-transcribe-2.0-fp16.oasr",
+          "sha256": "35a3ac53bec2da85098ddae21690a57f54d5338cab9162bbc663cf1854a0f9cf",
+          "size_bytes": 4255182432,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.18333073481818185,
+            "rtf_metal": 0.05753747354545455,
+            "peak_rss_bytes": 4447830016,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q8_0",
+          "suffix": "q8",
+          "pull": "cohere-transcribe-2.0:q8",
+          "filename": "cohere-transcribe-2.0-q8_0.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0/resolve/3d6439428a13c81c311126c92f73fc43bd1cded9/cohere-transcribe-2.0-q8_0.oasr",
+          "sha256": "91b9bf389b51363e135440d11e8f738644c5ef798c779271a4687a36ff025828",
+          "size_bytes": 2485464672,
+          "recommended": true,
+          "perf": {
+            "rtf_cpu": 0.16645113254545454,
+            "rtf_metal": 0.053390098454545454,
+            "peak_rss_bytes": 2650292224,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q4_k",
+          "suffix": "q4",
+          "pull": "cohere-transcribe-2.0:q4",
+          "filename": "cohere-transcribe-2.0-q4_k.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0/resolve/3d6439428a13c81c311126c92f73fc43bd1cded9/cohere-transcribe-2.0-q4_k.oasr",
+          "sha256": "2993966364a1c63b9fb8f45639ebe5ef0c349b2b96f817da6f3557f6669dfdc1",
+          "size_bytes": 1202465664,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.1686643068181818,
+            "rtf_metal": 0.05534318563636364,
+            "peak_rss_bytes": 1395376128,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        }
+      ],
+      "language_mode": "detect_and_specify",
+      "emits_punctuation": true,
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner",
+      "upstream_release_date": "2026-12-04",
+      "min_core_version": "0.2.1"
+    },
+    {
+      "id": "cohere-transcribe-2.0-nano",
+      "kind": "asr-model",
+      "display_name": "Cohere Transcribe 2 Nano",
+      "family": "cohere-transcribe-v2",
+      "aliases": [
+        "cohere-transcribe-2-nano",
+        "cohere-v2-nano"
+      ],
+      "pull_alias": "cohere-transcribe-2-nano",
+      "size": "0.5b",
+      "languages": [
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ],
+      "vendor": "CohereLabs",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/README.md",
+      "license_class": "permissive",
+      "hf_repo": "OpenASR/cohere-transcribe-2.0-nano",
+      "hf_revision": "124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5",
+      "public": true,
+      "min_cli_version": "0.2.1",
+      "recommended_quant": "q8_0",
+      "pull_recommended": "cohere-transcribe-2.0-nano:q8",
+      "prose": {
+        "tagline": "Open-weight 450M speech recognition for 14 languages",
+        "overview": [
+          "Cohere Transcribe 2 Nano is Cohere and Cohere Labs' open-weight, 450M-parameter\nautomatic speech recognition model for 14 languages. It is the smaller sibling\nof Cohere Transcribe 2 and uses the same FastConformer encoder-decoder\narchitecture family. This repository converts the pinned upstream checkpoint\ninto OpenASR `.oasr` packs for native local transcription without Python at\ninference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the\nrecommended default.\n\nThe mixed-precision Q4_K download is 402 MB. On a 56-recording\nFLEURS holdout covering all 14 languages, its Metal output matched official\nFP16 on 50 recordings after text normalization. Against human references,\nit made 189 character edits across 5,524 characters (3.42% CER). On a separate\n69.35-second English/Mandarin fixture, it matched the normalized official\nNano transcript."
+        ],
+        "highlights": [
+          "\ud83c\udf99\ufe0f **Compact speech recognition** \u2014 a 450M-parameter model for multilingual transcription",
+          "\ud83c\udf0d **14 languages** \u2014 Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
+          "\ud83e\uddf1 **FastConformer encoder-decoder** \u2014 the same architecture family and transcription feature set as Cohere Transcribe 2",
+          "\ud83e\udd80 **Native in OpenASR** \u2014 `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan"
+        ]
+      },
+      "quants": [
+        {
+          "quant": "fp16",
+          "suffix": "fp16",
+          "pull": "cohere-transcribe-2.0-nano:fp16",
+          "filename": "cohere-transcribe-2.0-nano-fp16.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano/resolve/124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5/cohere-transcribe-2.0-nano-fp16.oasr",
+          "sha256": "b8949482487afdc729f876f8bbedaed59bbb8e2e9c9847fa8e10964aa3524279",
+          "size_bytes": 886304032,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.05468122727272728,
+            "rtf_metal": 0.022832803,
+            "peak_rss_bytes": 1037041664,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q8_0",
+          "suffix": "q8",
+          "pull": "cohere-transcribe-2.0-nano:q8",
+          "filename": "cohere-transcribe-2.0-nano-q8_0.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano/resolve/124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5/cohere-transcribe-2.0-nano-q8_0.oasr",
+          "sha256": "4861ecb52e7f2f1f168579e5269c7ee4bf5a01c680dc486c4a3e4de4f21a8e6d",
+          "size_bytes": 512011552,
+          "recommended": true,
+          "perf": {
+            "rtf_cpu": 0.0465578409090909,
+            "rtf_metal": 0.020564170454545453,
+            "peak_rss_bytes": 663011328,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q4_k",
+          "suffix": "q4",
+          "pull": "cohere-transcribe-2.0-nano:q4",
+          "filename": "cohere-transcribe-2.0-nano-q4_k.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano/resolve/124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5/cohere-transcribe-2.0-nano-q4_k.oasr",
+          "sha256": "4966a06aabb12f6323a9434b0906e1cbfaa6114ac59b319db07745d1daf7815b",
+          "size_bytes": 402058176,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.04700647727272727,
+            "rtf_metal": 0.020991958272727273,
+            "peak_rss_bytes": 550060032,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        }
+      ],
+      "language_mode": "detect_and_specify",
+      "emits_punctuation": true,
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner",
+      "upstream_release_date": "2026-12-04",
+      "min_core_version": "0.2.1"
     },
     {
       "id": "moss-transcribe-diarize",

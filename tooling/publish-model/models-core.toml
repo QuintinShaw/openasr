@@ -99,7 +99,7 @@ upstream_release_date = "2026-03-24"
 ["cohere-transcribe-2.0"]
 family = "cohere-transcribe-v2"
 hf_repo = "OpenASR/cohere-transcribe-2.0"
-release_public = false
+release_public = true
 aliases = ["cohere-transcribe-2", "cohere-v2"]
 pull_alias = "cohere-transcribe-2"
 size = "2b"
@@ -119,7 +119,7 @@ min_cli_version = "0.2.1"
 ["cohere-transcribe-2.0-nano"]
 family = "cohere-transcribe-v2"
 hf_repo = "OpenASR/cohere-transcribe-2.0-nano"
-release_public = false
+release_public = true
 aliases = ["cohere-transcribe-2-nano", "cohere-v2-nano"]
 pull_alias = "cohere-transcribe-2-nano"
 size = "0.5b"
