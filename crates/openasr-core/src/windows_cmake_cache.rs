@@ -13,6 +13,24 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+/// Find the staging directory beside Cargo's executable, including cross builds.
+/// Cargo 1.95 uses build/pkg-hash/out, 1.100 uses build/pkg/hash/out.
+pub(crate) fn cargo_profile_dir(out: &Path) -> Option<&Path> {
+    if out.file_name()? != "out" {
+        return None;
+    }
+    let parent = out.parent()?.parent()?;
+    let build = if parent.file_name()? == "build" {
+        parent
+    } else {
+        parent.parent()?
+    };
+    if build.file_name()? != "build" {
+        return None;
+    }
+    build.parent()
+}
+
 /// Directories CMake can compile or include for the production ggml library.
 ///
 /// Cargo recursively watches directory paths emitted through
@@ -440,6 +458,24 @@ mod tests {
             before,
             build_relevant_fingerprint(fixture.path()).expect("fingerprint after docs")
         );
+    }
+
+    #[test]
+    fn windows_dll_staging_finds_profile_for_both_cargo_layouts() {
+        let profile = Path::new("target/aarch64-pc-windows-msvc/release");
+        for suffix in [
+            "build/openasr-core-1234/out",
+            "build/openasr-core/1234/out",
+            "build/openasr-plugin-build/5678/out",
+        ] {
+            assert_eq!(
+                super::cargo_profile_dir(&profile.join(suffix)),
+                Some(profile)
+            );
+        }
+        for suffix in ["unrelated/pkg/hash/out", "build/pkg/hash/not-out"] {
+            assert_eq!(super::cargo_profile_dir(&profile.join(suffix)), None);
+        }
     }
 
     #[test]

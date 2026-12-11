@@ -261,7 +261,9 @@ fn read_wav_mono_16k_pcm16(path: &std::path::Path) -> Result<Vec<i16>, String> {
     }
     let data = data.ok_or_else(|| format!("'{}' has no data chunk", path.display()))?;
     Ok(data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
         .collect())
 }

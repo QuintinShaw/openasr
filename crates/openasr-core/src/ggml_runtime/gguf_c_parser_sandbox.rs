@@ -504,8 +504,9 @@ fn sandbox_mode() -> SandboxMode {
 }
 
 fn is_openasr_helper_exe(path: &Path) -> bool {
-    // Cargo test harnesses live under `target/{profile}/deps` and use names
-    // such as `openasr-<crate-hash>`. They do not implement the hidden helper
+    // Cargo test harnesses use names such as `openasr-<crate-hash>`.
+    // Cargo 1.95 stores them in `deps`; Cargo 1.100 uses
+    // `build/openasr-cli/<crate-hash>/out`. They do not implement the hidden helper
     // argument even though their stem otherwise resembles a triple-suffixed
     // sidecar. Auto mode must use the bounded in-process parser there.
     if path
@@ -513,6 +514,26 @@ fn is_openasr_helper_exe(path: &Path) -> bool {
         .and_then(Path::file_name)
         .is_some_and(|parent| parent == "deps")
     {
+        return false;
+    }
+    let cargo_build_harness = (|| {
+        let hash = path.file_stem()?.to_str()?.strip_prefix("openasr-")?;
+        if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let out = path.parent()?;
+        let hash_dir = out.parent()?;
+        let package_dir = hash_dir.parent()?;
+        let build_dir = package_dir.parent()?;
+        Some(
+            out.file_name()? == "out"
+                && hash_dir.file_name()? == hash
+                && package_dir.file_name()? == "openasr-cli"
+                && build_dir.file_name()? == "build",
+        )
+    })()
+    .unwrap_or(false);
+    if cargo_build_harness {
         return false;
     }
     // Accept the bundled sidecar name ("openasr") and any triple-suffixed /
@@ -575,6 +596,12 @@ mod tests {
     fn helper_detection_excludes_cargo_test_harnesses_but_keeps_sidecars() {
         assert!(!is_openasr_helper_exe(Path::new(
             "/tmp/target/debug/deps/openasr-deadbeef"
+        )));
+        assert!(!is_openasr_helper_exe(Path::new(
+            "/tmp/target/debug/build/openasr-cli/bcae56fe17e8e067/out/openasr-bcae56fe17e8e067"
+        )));
+        assert!(is_openasr_helper_exe(Path::new(
+            "/tmp/target/debug/build/openasr-cli/bcae56fe17e8e067/out/openasr-aarch64-apple-darwin"
         )));
         assert!(is_openasr_helper_exe(Path::new("/usr/local/bin/openasr")));
         assert!(is_openasr_helper_exe(Path::new(

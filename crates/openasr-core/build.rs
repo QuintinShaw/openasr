@@ -1371,10 +1371,8 @@ fn stage_windows_backend_dl_artifacts(
     cuda_tuning: &str,
     hip_tuning: &str,
 ) {
-    // out_dir = target/<profile>/build/<pkg>-<hash>/out -> nth(3) = target/<profile>
-    let Some(profile_dir) = out_dir.ancestors().nth(3) else {
-        return;
-    };
+    let profile_dir = windows_cmake_cache::cargo_profile_dir(out_dir)
+        .expect("unexpected Cargo OUT_DIR layout while staging Windows DLLs");
     let cmake_contract = windows_cmake_build_contract(
         &bin_dir
             .parent()
