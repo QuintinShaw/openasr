@@ -40,8 +40,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/quintinshaw/openasr-ci-linux-rocm:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=openasr-linux-rocm
+          cache-to: type=gha,scope=openasr-linux-rocm,mode=min,ignore-error=true
 
       - name: Verify published image contract
         env:

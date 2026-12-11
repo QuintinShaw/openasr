@@ -40,8 +40,8 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ghcr.io/quintinshaw/openasr-ci-linux-cuda:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=openasr-linux-cuda
+          cache-to: type=gha,scope=openasr-linux-cuda,mode=min,ignore-error=true
 
       - name: Verify published image contract
         env:
