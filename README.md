@@ -108,7 +108,7 @@ docker run --rm -d --name openasr \
   -p 8080:8080 -v openasr-data:/data quintinshaw/openasr:latest
 docker logs openasr
 # pairing admin token: <token> (saved at /data/pairing-admin-token)
-docker exec openasr openasr pull whisper-small --yes
+docker exec openasr openasr pull whisper-small
 
 # NVIDIA GPU (requires NVIDIA Container Toolkit; sm_75 / Turing+)
 docker pull quintinshaw/openasr:cuda-latest
