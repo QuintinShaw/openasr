@@ -357,7 +357,8 @@ jobs:
       - name: Install MSVC ARM64 build tools
         if: matrix.rust_target == 'aarch64-pc-windows-msvc'
         shell: pwsh
-        # windows-latest preinstalls VS with only the x86_64 v143 toolset.
+        # Keep this cross-build on windows-2022 (v143). The VS 2026 STL on
+        # windows-latest requires Clang 22, but the image ships clang-cl 20.
         # build.rs cross-compiles ggml for aarch64-pc-windows-msvc via
         # cc::windows_registry::find_tool(target=aarch64-...), which needs the
         # Hostx64/arm64 `cl.exe` from the "VC.Tools.ARM64" component. Modify
@@ -385,7 +386,7 @@ jobs:
         shell: pwsh
         # ggml's ARM CPU backend refuses MSVC cl ("MSVC is not supported for
         # ARM, use clang"), so build.rs compiles this cross with clang-cl (which
-        # still links the MSVC ARM64 libs installed above). windows-latest
+        # still links the MSVC ARM64 libs installed above). windows-2022
         # preinstalls LLVM, but pull it via choco if a runner image ever drops
         # it. build.rs invokes `clang-cl` off PATH.
         run: |

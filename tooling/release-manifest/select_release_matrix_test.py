@@ -27,6 +27,10 @@ class SelectReleaseMatrixTests(unittest.TestCase):
         self.assertEqual(selected[0]["target"], "x86_64-apple-darwin")
         self.assertEqual(selected[0]["os"], "macos-15-intel")
 
+    def test_windows_arm64_uses_v143_runner(self) -> None:
+        row, = select_matrix(load_matrix(), "aarch64-pc-windows-msvc")
+        self.assertEqual(row["os"], "windows-2022")
+
     def test_unknown_target_fails_closed(self) -> None:
         with self.assertRaises(SystemExit) as raised:
             select_matrix(load_matrix(), "not-a-real-target")
