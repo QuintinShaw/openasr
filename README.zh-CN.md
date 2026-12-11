@@ -103,16 +103,21 @@ model-registry 元数据;模型权重在运行时拉取到挂载在 `/data` 的�
 
 ```bash
 docker pull quintinshaw/openasr:latest
+docker run --rm -v openasr-data:/data quintinshaw/openasr:latest pull whisper-small
 docker run --rm -d --name openasr \
-  -p 8080:8080 -v openasr-data:/data quintinshaw/openasr:latest
+  -p 127.0.0.1:8080:8080 -v openasr-data:/data quintinshaw/openasr:latest \
+  serve --addr 0.0.0.0:8080 --model whisper-small --tls-self-signed \
+    --pairing-admin-token-file /data/pairing-admin-token
 docker logs openasr
 # pairing admin token: <token> (saved at /data/pairing-admin-token)
-docker exec openasr openasr pull whisper-small --yes
 
 # NVIDIA GPU(需要 NVIDIA Container Toolkit; sm_75 / Turing 及以上)
+docker stop openasr
 docker pull quintinshaw/openasr:cuda-latest
 docker run --rm -d --name openasr-cuda --gpus all \
-  -p 8080:8080 -v openasr-data:/data quintinshaw/openasr:cuda-latest
+  -p 127.0.0.1:8080:8080 -v openasr-data:/data quintinshaw/openasr:cuda-latest \
+  serve --addr 0.0.0.0:8080 --model whisper-small --tls-self-signed \
+    --pairing-admin-token-file /data/pairing-admin-token
 ```
 
 默认命令在 `0.0.0.0:8080` 上启用 HTTPS（`--tls-self-signed`）和设备配对。配对完成前，未认证的 `/v1/*` 请求返回 401；`GET /health` 仍是存活探针。直连容器请用 `curl -k`，或钉住自签证书。
@@ -125,10 +130,10 @@ docker run --rm -d --name openasr-cuda --gpus all \
 
 ```bash
 docker run --rm -d --name openasr \
-  -p 8080:8080 -v openasr-data:/data \
+  -p 127.0.0.1:8080:8080 -v openasr-data:/data \
   -e OPENASR_ALLOW_INSECURE_NON_LOOPBACK=1 \
   quintinshaw/openasr:latest \
-  serve --addr 0.0.0.0:8080 --pairing-admin-token-file /data/pairing-admin-token
+  serve --addr 0.0.0.0:8080 --model whisper-small --pairing-admin-token-file /data/pairing-admin-token
 ```
 
 | 标签 | 平台 | 说明 |

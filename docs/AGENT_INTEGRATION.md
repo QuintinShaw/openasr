@@ -52,8 +52,8 @@ JSON file plus a timestamped quotation.
 ## 2. Local HTTP API path
 
 ```bash
-openasr serve --addr 127.0.0.1:8080 --backend native \
-  --model-pack /path/to/model.oasr --model your-runtime-model-id
+openasr pull whisper-small
+openasr serve --addr 127.0.0.1:8080 --model whisper-small
 ```
 
 `--addr` defaults to `127.0.0.1:8080` -- a fixed, predictable port on purpose,
