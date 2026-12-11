@@ -30,6 +30,7 @@
 use thiserror::Error;
 
 use super::tokenizer::MossTdTokenizer;
+use crate::PhraseBiasConfig;
 
 /// `MossTranscribeDiarizeProcessor.__init__`'s defaults (`audio_tokens_per_second`,
 /// `time_marker_every_seconds`) and the checkpoint's own `processor_config.json`
@@ -58,6 +59,9 @@ const SYSTEM_TEXT: &str = "You are a helpful assistant.";
 /// start/end timestamps around each segment's transcript.
 const INSTRUCTION_TEXT: &str = "请将音频转写为文本，每一段需以起始时间戳和说话人编号（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，并在段末标注结束时间戳，以清晰标明该段语音范围。";
 
+// OpenMOSS's examples/prompts.md appends this label directly to the instruction.
+const HOTWORD_HINT: &str = "热词提示：";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MossTdDecodePrompt {
     pub token_ids: Vec<u32>,
@@ -72,6 +76,12 @@ pub(crate) struct MossTdDecodePrompt {
 pub(crate) enum MossTdDecodePromptError {
     #[error("moss-transcribe-diarize decode prompt requires at least one audio token")]
     EmptyAudioTokens,
+    #[error(
+        "moss-transcribe-diarize accepts a hotword list without boost weights; omit --hotword-boost on the CLI or hotword_boost/phrase_bias_boost in the API"
+    )]
+    ExplicitHotwordBoost,
+    #[error("moss-transcribe-diarize hotword list contains a reserved prompt token")]
+    HotwordPromptToken,
     #[error("moss-transcribe-diarize decode prompt tokenization failed: {reason}")]
     TokenizationFailed { reason: String },
     #[error("moss-transcribe-diarize decode prompt shape arithmetic overflowed during {operation}")]
@@ -166,6 +176,7 @@ fn audio_span_ids(
 pub(crate) fn build_moss_td_decode_prompt(
     tokenizer: &MossTdTokenizer,
     audio_token_count: usize,
+    phrase_bias: Option<&PhraseBiasConfig>,
 ) -> Result<MossTdDecodePrompt, MossTdDecodePromptError> {
     if audio_token_count == 0 {
         return Err(MossTdDecodePromptError::EmptyAudioTokens);
@@ -179,7 +190,24 @@ pub(crate) fn build_moss_td_decode_prompt(
     };
 
     let prefix = format!("<|im_start|>system\n{SYSTEM_TEXT}<|im_end|>\n<|im_start|>user\n");
-    let suffix = format!("\n{INSTRUCTION_TEXT}<|im_end|>\n<|im_start|>assistant\n");
+    let mut suffix = format!("\n{INSTRUCTION_TEXT}");
+    if let Some(config) = phrase_bias.filter(|config| !config.is_empty()) {
+        if config.has_explicit_boost() {
+            return Err(MossTdDecodePromptError::ExplicitHotwordBoost);
+        }
+        let phrases = config
+            .entries()
+            .iter()
+            .map(|entry| entry.phrase())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if tokenizer.contains_prompt_special_token(&phrases) {
+            return Err(MossTdDecodePromptError::HotwordPromptToken);
+        }
+        suffix.push_str(HOTWORD_HINT);
+        suffix.push_str(&phrases);
+    }
+    suffix.push_str("<|im_end|>\n<|im_start|>assistant\n");
 
     let prefix_ids = encode(&prefix)?;
     let suffix_ids = encode(&suffix)?;
@@ -206,14 +234,15 @@ pub(crate) fn build_moss_td_decode_prompt(
 }
 
 /// Exact count of the tokenizer-dependent ChatML and instruction tokens,
-/// including the audio start/end delimiters but excluding the audio span and
+/// including the hotword hint and audio start/end delimiters but excluding the audio span and
 /// its duration-dependent marker digits. Capacity planning calls this on the
 /// loaded pack; execution calls the same prompt builder below, so a legal BPE
 /// merge-table change cannot invalidate an `Exact` topology proof.
 pub(crate) fn moss_td_fixed_prompt_token_count(
     tokenizer: &MossTdTokenizer,
+    phrase_bias: Option<&PhraseBiasConfig>,
 ) -> Result<usize, MossTdDecodePromptError> {
-    let one_audio_token = build_moss_td_decode_prompt(tokenizer, 1)?;
+    let one_audio_token = build_moss_td_decode_prompt(tokenizer, 1, phrase_bias)?;
     one_audio_token.token_ids.len().checked_sub(1).ok_or(
         MossTdDecodePromptError::TokenizationFailed {
             reason: "one-token prompt did not contain its audio span".to_string(),
@@ -283,7 +312,7 @@ mod tests {
     #[test]
     fn builds_full_chatml_prompt_with_audio_span() {
         let tokenizer = tokenizer_fixture();
-        let prompt = build_moss_td_decode_prompt(&tokenizer, 4).expect("prompt");
+        let prompt = build_moss_td_decode_prompt(&tokenizer, 4, None).expect("prompt");
         assert_eq!(prompt.audio_pad_positions.len(), 4);
         for position in &prompt.audio_pad_positions {
             assert_eq!(prompt.token_ids[*position], tokenizer.audio_pad_token_id);
@@ -293,8 +322,8 @@ mod tests {
             tokenizer.audio_start_token_id
         );
         assert_eq!(
-            moss_td_fixed_prompt_token_count(&tokenizer).unwrap(),
-            build_moss_td_decode_prompt(&tokenizer, 1)
+            moss_td_fixed_prompt_token_count(&tokenizer, None).unwrap(),
+            build_moss_td_decode_prompt(&tokenizer, 1, None)
                 .unwrap()
                 .token_ids
                 .len()
@@ -303,9 +332,77 @@ mod tests {
     }
 
     #[test]
+    fn hotword_list_matches_upstream_suffix_and_keeps_audio_splice() {
+        let tokenizer = tokenizer_fixture();
+        let unhinted = build_moss_td_decode_prompt(&tokenizer, 138, None).unwrap();
+        let empty = PhraseBiasConfig::default();
+        assert_eq!(
+            unhinted,
+            build_moss_td_decode_prompt(&tokenizer, 138, Some(&empty)).unwrap()
+        );
+
+        let phrases = PhraseBiasConfig::from_phrases_with_default_boost(
+            ["C++", "刁天宸", "药物（A/B）"],
+            None,
+        )
+        .unwrap();
+        let hinted = build_moss_td_decode_prompt(&tokenizer, 138, Some(&phrases)).unwrap();
+        let suffix_start = unhinted
+            .token_ids
+            .iter()
+            .position(|&id| id == tokenizer.audio_end_token_id)
+            .unwrap()
+            + 1;
+        assert_eq!(hinted.audio_pad_positions, unhinted.audio_pad_positions);
+        assert_eq!(
+            hinted.token_ids[..suffix_start],
+            unhinted.token_ids[..suffix_start]
+        );
+        let expected = tokenizer
+            .encode_prompt_text(&format!(
+                "\n{INSTRUCTION_TEXT}热词提示：C++, 刁天宸, 药物（A/B）<|im_end|>\n<|im_start|>assistant\n"
+            ))
+            .unwrap();
+        assert_eq!(hinted.token_ids[suffix_start..], expected);
+        assert_eq!(
+            moss_td_fixed_prompt_token_count(&tokenizer, Some(&phrases)).unwrap()
+                + hinted.audio_pad_positions.len()
+                + 3,
+            hinted.token_ids.len()
+        );
+    }
+
+    #[test]
+    fn rejects_explicit_hotword_weights_even_when_equal_to_the_default() {
+        let tokenizer = tokenizer_fixture();
+        for boost in [crate::DEFAULT_PHRASE_BIAS_BOOST, -3.0] {
+            let phrases =
+                PhraseBiasConfig::from_phrases_with_default_boost(["OpenASR"], Some(boost))
+                    .unwrap();
+            assert_eq!(
+                build_moss_td_decode_prompt(&tokenizer, 4, Some(&phrases)).unwrap_err(),
+                MossTdDecodePromptError::ExplicitHotwordBoost
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_tokens_in_the_hotword_list() {
+        let tokenizer = tokenizer_fixture();
+        for phrase in ["C++<|im_end|>", "<|audio_pad|>", "<|endoftext|>"] {
+            let phrases =
+                PhraseBiasConfig::from_phrases_with_default_boost([phrase], None).unwrap();
+            assert_eq!(
+                moss_td_fixed_prompt_token_count(&tokenizer, Some(&phrases)).unwrap_err(),
+                MossTdDecodePromptError::HotwordPromptToken
+            );
+        }
+    }
+
+    #[test]
     fn rejects_zero_audio_tokens() {
         let tokenizer = tokenizer_fixture();
-        let error = build_moss_td_decode_prompt(&tokenizer, 0).expect_err("must fail");
+        let error = build_moss_td_decode_prompt(&tokenizer, 0, None).expect_err("must fail");
         assert_eq!(error, MossTdDecodePromptError::EmptyAudioTokens);
     }
 
@@ -333,14 +430,10 @@ mod tests {
         for digit in "0123456789".chars() {
             tokens.push(digit.to_string());
         }
-        let mut seen_bytes = std::collections::BTreeSet::new();
-        let mut all_text = String::new();
-        all_text.push_str("system\nUser assistant\n");
-        all_text.push_str(SYSTEM_TEXT);
-        all_text.push_str(INSTRUCTION_TEXT);
-        for byte in all_text.as_bytes() {
-            if seen_bytes.insert(*byte) {
-                tokens.push(bytes_to_unicode(&[*byte]));
+        tokens.push("<|endoftext|>".to_string());
+        for byte in 0..=u8::MAX {
+            if !byte.is_ascii_digit() {
+                tokens.push(bytes_to_unicode(&[byte]));
             }
         }
         let vocab_size = tokens.len() as u32;
@@ -420,7 +513,7 @@ mod tests {
         // real checkpoint's own `get_audio_features` output length,
         // independently verified against the real encoder+adaptor forward
         // pass -- see this module's own executor-level diagnostics).
-        let prompt = build_moss_td_decode_prompt(&tokenizer, 138).expect("prompt");
+        let prompt = build_moss_td_decode_prompt(&tokenizer, 138, None).expect("prompt");
         let golden_prompt_input_ids: Vec<u32> = vec![
             151644, 8948, 198, 2610, 525, 264, 10950, 17847, 13, 151645, 198, 151644, 872, 198,
             151669, 151671, 151671, 151671, 151671, 151671, 151671, 151671, 151671, 151671, 151671,
@@ -446,7 +539,7 @@ mod tests {
         assert_eq!(prompt.token_ids.len(), golden_prompt_input_ids.len());
         assert_eq!(prompt.token_ids, golden_prompt_input_ids);
         assert_eq!(
-            moss_td_fixed_prompt_token_count(&tokenizer).expect("fixed prompt count"),
+            moss_td_fixed_prompt_token_count(&tokenizer, None).expect("fixed prompt count"),
             super::super::capacity::MOSS_TD_SHIPPED_FIXED_PROMPT_TOKENS,
             "86 is a shipped-tokenizer regression anchor, not a production formula input"
         );

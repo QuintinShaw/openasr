@@ -142,7 +142,7 @@ _INVENTORY_ADAPTER_BINDINGS = {
     "moonshine-lora-v1",
 }
 _INVENTORY_CONFORMANCE_KEYS = {"profile_id", "reference_dumper_source"}
-_INVENTORY_PHRASE_BIAS_STRATEGIES = {"unsupported", "always", "requires-tensor"}
+_INVENTORY_PHRASE_BIAS_STRATEGIES = {"unsupported", "always", "prompt-only", "requires-tensor"}
 _INVENTORY_WORD_TIMESTAMP_STRATEGIES = {"decode-invariant", "decode-sensitive"}
 _INVENTORY_PREPARED_RUNTIME_SHARED_RE = re.compile(r"shared-[a-z0-9-]+-v[1-9][0-9]*")
 _INVENTORY_LANGUAGE_POLICIES = {
@@ -427,7 +427,7 @@ def _validate_model_family_inventory(payload: object) -> None:
         if phrase_bias_strategy not in _INVENTORY_PHRASE_BIAS_STRATEGIES:
             raise _inventory_error(
                 f"{path}.execution.phrase_bias_strategy",
-                f"unsupported strategy {phrase_bias_strategy!r}; expected unsupported, always, or requires-tensor",
+                f"unsupported strategy {phrase_bias_strategy!r}; expected unsupported, always, prompt-only, or requires-tensor",
             )
         if execution["supports_phrase_bias"] != (phrase_bias_strategy != "unsupported"):
             raise _inventory_error(

@@ -135,12 +135,16 @@ impl PhraseBiasEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhraseBiasConfig {
     entries: Vec<PhraseBiasEntry>,
+    explicit_boost: bool,
 }
 
 impl PhraseBiasConfig {
     pub fn new(entries: Vec<PhraseBiasEntry>) -> Result<Self, PhraseBiasError> {
         validate_entries(&entries)?;
-        Ok(Self { entries })
+        Ok(Self {
+            explicit_boost: !entries.is_empty(),
+            entries,
+        })
     }
 
     pub fn from_phrases<I, P>(entries: I) -> Result<Self, PhraseBiasError>
@@ -167,8 +171,14 @@ impl PhraseBiasConfig {
         I: IntoIterator<Item = P>,
         P: Into<String>,
     {
-        let boost = boost.unwrap_or(DEFAULT_PHRASE_BIAS_BOOST);
-        Self::from_phrases(phrases.into_iter().map(|phrase| (phrase, boost)))
+        let value = boost.unwrap_or(DEFAULT_PHRASE_BIAS_BOOST);
+        let mut config = Self::from_phrases(phrases.into_iter().map(|phrase| (phrase, value)))?;
+        config.explicit_boost &= boost.is_some();
+        Ok(config)
+    }
+
+    pub(crate) fn has_explicit_boost(&self) -> bool {
+        self.explicit_boost
     }
 
     pub fn entries(&self) -> &[PhraseBiasEntry] {

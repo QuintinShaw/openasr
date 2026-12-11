@@ -117,7 +117,6 @@ fn backend_result_timeout() -> Duration {
 }
 const DEFAULT_MAX_BUFFERED_FRAMES: usize = 1_510;
 const MAX_VAD_BUFFER_WINDOW_MS: u32 = 120_000;
-const DEFAULT_REALTIME_HOTWORD_BOOST: f32 = openasr_core::DEFAULT_PHRASE_BIAS_BOOST;
 const WS_TEMP_PREFIX: &str = "openasr-ws-utterance-";
 const DICTATION_SOURCE_NAME: &str = "Dictation";
 const DICTATION_SPEAKERS_UNSUPPORTED_MESSAGE: &str = "Dictation does not support speaker labels. Use Live or Meeting for anonymous speaker separation.";
@@ -694,14 +693,9 @@ fn build_realtime_phrase_bias_config(
         else {
             return Ok(None);
         };
-        return PhraseBiasConfig::from_phrases(
-            hotwords
-                .iter()
-                .cloned()
-                .map(|phrase| (phrase, DEFAULT_REALTIME_HOTWORD_BOOST)),
-        )
-        .map(Some)
-        .map_err(|error| format!("Invalid realtime hotword fields: {error}"));
+        return PhraseBiasConfig::from_phrases_with_default_boost(hotwords.iter().cloned(), None)
+            .map(Some)
+            .map_err(|error| format!("Invalid realtime hotword fields: {error}"));
     };
 
     if phrase_bias.phrases.is_empty() {
@@ -710,9 +704,9 @@ fn build_realtime_phrase_bias_config(
             .as_ref()
             .filter(|hotwords| !hotwords.is_empty())
         {
-            let boost = phrase_bias.boost.unwrap_or(DEFAULT_REALTIME_HOTWORD_BOOST);
-            return PhraseBiasConfig::from_phrases(
-                hotwords.iter().cloned().map(|phrase| (phrase, boost)),
+            return PhraseBiasConfig::from_phrases_with_default_boost(
+                hotwords.iter().cloned(),
+                phrase_bias.boost,
             )
             .map(Some)
             .map_err(|error| format!("Invalid realtime hotword fields: {error}"));
@@ -725,13 +719,9 @@ fn build_realtime_phrase_bias_config(
         return Ok(None);
     }
 
-    let boost = phrase_bias.boost.unwrap_or(DEFAULT_REALTIME_HOTWORD_BOOST);
-    PhraseBiasConfig::from_phrases(
-        phrase_bias
-            .phrases
-            .iter()
-            .cloned()
-            .map(|phrase| (phrase, boost)),
+    PhraseBiasConfig::from_phrases_with_default_boost(
+        phrase_bias.phrases.iter().cloned(),
+        phrase_bias.boost,
     )
     .map(Some)
     .map_err(|error| format!("Invalid realtime phrase_bias fields: {error}"))

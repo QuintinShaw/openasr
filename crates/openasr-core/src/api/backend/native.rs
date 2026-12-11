@@ -507,7 +507,7 @@ fn native_runtime_descriptor_supports_phrase_bias(
 ) -> bool {
     match descriptor.phrase_bias {
         OpenAsrPhraseBiasStrategy::Unsupported => false,
-        OpenAsrPhraseBiasStrategy::Always => true,
+        OpenAsrPhraseBiasStrategy::Always | OpenAsrPhraseBiasStrategy::PromptOnly => true,
         OpenAsrPhraseBiasStrategy::RequiresTensor { tensor_name } => {
             tensor_index.is_some_and(|tensor_index| tensor_index.get(tensor_name).is_some())
         }
@@ -2874,8 +2874,8 @@ mod tests {
         );
         assert!(adapter.segments_speakers_in_decoder());
         assert!(
-            !capabilities.supports_phrase_bias,
-            "moss declares phrase bias Unsupported on its execution facet"
+            capabilities.supports_phrase_bias,
+            "moss must advertise its native prompt-based phrase bias"
         );
         assert_eq!(
             adapter.tensor_layout().unwrap().name,

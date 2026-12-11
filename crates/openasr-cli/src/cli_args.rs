@@ -210,7 +210,9 @@ pub(crate) struct PhraseBiasCliOptions {
             "Bias transcription toward this phrase on supported models. Repeat for up to \
              {MAX_PHRASE_BIAS_ENTRIES} phrases, with at most {MAX_PHRASE_BIAS_PHRASE_CHARS} \
              characters per phrase and {MAX_PHRASE_BIAS_TOTAL_CHARS} total after normalizing \
-             whitespace. Phrases must be non-empty and unique (case-insensitive)."
+             whitespace. Phrases must be non-empty and unique (case-insensitive). \
+             MOSS uses a prompt list. Its prompt, audio and generation share the decoder \
+             context, capped at 8,192 tokens."
         )
     )]
     pub(crate) hotwords: Vec<String>,
@@ -218,6 +220,7 @@ pub(crate) struct PhraseBiasCliOptions {
     /// present. Positive favors the phrase; a negative value suppresses it
     /// (anti-context). Applied as-is to a phrase's first token and scaled up
     /// mid-phrase with matched depth; every applied value is capped at 20.0.
+    /// Omit for MOSS, which accepts an unweighted prompt list.
     #[arg(long = "hotword-boost", value_name = "BOOST")]
     pub(crate) hotword_boost: Option<f32>,
 }

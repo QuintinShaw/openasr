@@ -282,6 +282,7 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
             phrase_bias_strategy: match execution_contract.phrase_bias {
                 crate::arch::OpenAsrPhraseBiasStrategy::Unsupported => "unsupported",
                 crate::arch::OpenAsrPhraseBiasStrategy::Always => "always",
+                crate::arch::OpenAsrPhraseBiasStrategy::PromptOnly => "prompt-only",
                 crate::arch::OpenAsrPhraseBiasStrategy::RequiresTensor { .. } => "requires-tensor",
             }
             .to_string(),
@@ -290,7 +291,8 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
                     Some(tensor_name.to_string())
                 }
                 crate::arch::OpenAsrPhraseBiasStrategy::Unsupported
-                | crate::arch::OpenAsrPhraseBiasStrategy::Always => None,
+                | crate::arch::OpenAsrPhraseBiasStrategy::Always
+                | crate::arch::OpenAsrPhraseBiasStrategy::PromptOnly => None,
             },
             supports_translation_task: execution_contract.supports_translation_task,
             supports_source_language_hint: execution_contract.supports_source_language_hint,

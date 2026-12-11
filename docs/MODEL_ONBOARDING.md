@@ -102,7 +102,7 @@ shared-module invariants and are deliberately not self-declared by each family.
 
 The execution facet also requires explicit typed capability choices:
 
-- `phrase_bias`: `Unsupported`, `Always`, or `RequiresTensor { tensor_name }`;
+- `phrase_bias`: `Unsupported`, `Always`, `PromptOnly`, or `RequiresTensor { tensor_name }`;
   the last case is valid only when pack preflight proves that tensor exists.
 - `adapter_binding`: `Unsupported` or the concrete executable binding strategy
   implemented by the family executor. Dispatch cross-checks both sides; a bool
