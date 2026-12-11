@@ -25,6 +25,7 @@ CATALOG = CATALOG_CORE
 QWEN3_ASR_EXPECTED_GENERAL_ARCHITECTURE = b"qwen3-asr"
 QWEN3_ASR_LEGACY_GENERAL_ARCHITECTURE = b"qwen3asr"
 DIARIZEN_EXPECTED_GENERAL_ARCHITECTURE = b"diarizen-wavlm-conformer-segmentation"
+COHERE_V2_EXPECTED_GENERAL_ARCHITECTURE = b"cohere_asr_v2"
 DIARIZEN_REQUIRED_HEADER_MARKERS = (
     b"openasr.source.name",
     b"BUT-FIT/diarizen-wavlm-large-s80-md-v2",
@@ -70,6 +71,8 @@ def sha256_file(path: Path) -> str:
 def expected_general_architecture(model: str) -> bytes | None:
     if model.startswith("qwen3-asr-"):
         return QWEN3_ASR_EXPECTED_GENERAL_ARCHITECTURE
+    if model in {"cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"}:
+        return COHERE_V2_EXPECTED_GENERAL_ARCHITECTURE
     if model == "diarizen-large-s80-v2":
         return DIARIZEN_EXPECTED_GENERAL_ARCHITECTURE
     return None

@@ -1,0 +1,47 @@
+# Per-model card prose for OpenASR/cohere-transcribe-2.0-nano. Architecture,
+# parameter count, languages, and license are taken from the pinned upstream
+# CohereLabs/cohere-transcribe-2.0-nano model card.
+
+tagline = "Open-weight 450M speech recognition for 14 languages"
+
+highlights = [
+  "🎙️ **Compact speech recognition** — a 450M-parameter model for multilingual transcription",
+  "🌍 **14 languages** — Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
+  "🧱 **FastConformer encoder-decoder** — the same architecture family and transcription feature set as Cohere Transcribe 2",
+  "🦀 **Native in OpenASR** — `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan",
+]
+
+intro = """
+Cohere Transcribe 2 Nano is Cohere and Cohere Labs' open-weight, 450M-parameter
+automatic speech recognition model for 14 languages. It is the smaller sibling
+of Cohere Transcribe 2 and uses the same FastConformer encoder-decoder
+architecture family. This repository converts the pinned upstream checkpoint
+into OpenASR `.oasr` packs for native local transcription without Python at
+inference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the
+recommended default.
+
+The mixed-precision Q4_K download is 402 MB. On a 56-recording
+FLEURS holdout covering all 14 languages, its Metal output matched official
+FP16 on 50 recordings after text normalization. Against human references,
+it made 189 character edits across 5,524 characters (3.42% CER). On a separate
+69.35-second English/Mandarin fixture, it matched the normalized official
+Nano transcript.
+"""
+
+acknowledgement = """
+This pack redistributes **Cohere Transcribe 2 Nano**, developed and released by
+**Cohere** and **Cohere Labs**
+([CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)).
+All credit for the original model, training, and weights belongs to Cohere and
+Cohere Labs. The pinned upstream model card declares Apache-2.0 licensing;
+OpenASR converts the weights into `.oasr` packages and provides quantized builds
+for local runtime use.
+"""
+
+import_command = """# Existing local checkpoint directory containing config.json,
+# processor_config.json, tokenizer.json, and model.safetensors:
+openasr model-pack import cohere-v2 ./cohere-transcribe-2.0-nano-checkpoint ./cohere-transcribe-2.0-nano-q8_0.oasr \
+  --package-id cohere-transcribe-2.0-nano --source-name CohereLabs/cohere-transcribe-2.0-nano \
+  --source-revision 5c711e69110b7a9759876fe2e1ad4d831ab7bdc8 \
+  --license-source https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/README.md \
+  --quantization q8_0"""

@@ -90,6 +90,12 @@ impl DownloadSourcePref {
         Self::AutoRegion { prefer_china }
     }
 
+    pub(crate) fn from_env() -> Option<Self> {
+        env::var(DOWNLOAD_SOURCE_ENV)
+            .ok()
+            .and_then(|value| Self::parse_env_value(&value))
+    }
+
     pub fn parse_env_value(value: &str) -> Option<Self> {
         let value = value.trim();
         if value.eq_ignore_ascii_case("auto") {
@@ -121,10 +127,7 @@ pub fn resolve_chain(pref: &DownloadSourcePref) -> Vec<DownloadSource> {
 }
 
 pub(crate) fn source_chain_from_env() -> Vec<DownloadSource> {
-    if let Some(pref) = env::var(DOWNLOAD_SOURCE_ENV)
-        .ok()
-        .and_then(|value| DownloadSourcePref::parse_env_value(&value))
-    {
+    if let Some(pref) = DownloadSourcePref::from_env() {
         return resolve_chain(&pref);
     }
     default_source_chain(

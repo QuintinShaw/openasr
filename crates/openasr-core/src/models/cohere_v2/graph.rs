@@ -1,0 +1,889 @@
+//! Shared GGML graph for the two Cohere ASR v2 checkpoint sizes.
+use crate::ggml_runtime::{
+    GgmlCpuGraphBuilder as Graph, GgmlCpuGraphError as Error, GgmlCpuGraphRunner,
+    GgmlCpuTensor as Tensor, GgmlLoadedWeightContext, GgmlRopeExtParams, GgmlStaticTensor,
+    GgmlStaticTensorArena,
+};
+use crate::nn::decoder::Seq2SeqReusableDecodeGraph;
+use crate::nn::norm::{RmsNormSteps, apply_rms_norm};
+
+type Result<T> = std::result::Result<T, Error>;
+const EPS: f32 = 2.441_406_3e-10;
+
+struct Ops<'g, 'a> {
+    g: &'g Graph<'a>,
+    weights: &'g GgmlLoadedWeightContext,
+    fused: bool,
+}
+
+impl<'a> Ops<'_, 'a> {
+    fn w(&self, name: &str) -> Result<Tensor<'a>> {
+        self.weights
+            .tensor(name)
+            .map(|t| t.as_graph_tensor())
+            .ok_or_else(|| Error::LoadedWeightContextFailed {
+                reason: format!("missing validated Cohere v2 tensor '{name}'"),
+            })
+    }
+
+    fn norm(&self, x: Tensor<'a>, prefix: &str) -> Result<Tensor<'a>> {
+        apply_rms_norm(
+            self.g,
+            x,
+            EPS,
+            self.w(&format!("{prefix}.weight"))?,
+            RmsNormSteps {
+                norm: "cohere v2 RMSNorm",
+                scale: "cohere v2 RMSNorm gain",
+            },
+            |_, e| e,
+        )
+    }
+
+    fn linear(&self, x: Tensor<'a>, prefix: &str, bias: bool) -> Result<Tensor<'a>> {
+        let y = self
+            .g
+            .mul_mat_preserving_f32_rhs_range(self.w(&format!("{prefix}.weight"))?, x)?;
+        if bias {
+            self.g.add(y, self.w(&format!("{prefix}.bias"))?)
+        } else {
+            Ok(y)
+        }
+    }
+
+    fn ffn(&self, x: Tensor<'a>, prefix: &str, bias: bool) -> Result<Tensor<'a>> {
+        if self.fused {
+            let projected = self.linear(x, &format!("{prefix}.gate_up"), bias)?;
+            return self.linear(self.g.swiglu(projected)?, &format!("{prefix}.down"), bias);
+        }
+        let gate = self
+            .g
+            .silu(self.linear(x, &format!("{prefix}.gate"), bias)?)?;
+        let up = self.linear(x, &format!("{prefix}.up"), bias)?;
+        self.linear(self.g.mul(gate, up)?, &format!("{prefix}.down"), bias)
+    }
+
+    fn project_heads(
+        &self,
+        x: Tensor<'a>,
+        len: usize,
+        dim: usize,
+        heads: usize,
+        name: &str,
+    ) -> Result<Tensor<'a>> {
+        self.g
+            .reshape_3d(self.linear(x, name, false)?, dim, heads, len)
+    }
+
+    fn rotate(
+        &self,
+        x: Tensor<'a>,
+        positions: Option<Tensor<'a>>,
+        dim: usize,
+    ) -> Result<Tensor<'a>> {
+        match positions {
+            Some(pos) => self
+                .g
+                .rope_ext(x, pos, GgmlRopeExtParams::qwen_neox(dim, 4096, 10000.0)?),
+            None => Ok(x),
+        }
+    }
+
+    fn project_kv(
+        &self,
+        x: Tensor<'a>,
+        len: usize,
+        dim: usize,
+        heads: usize,
+        prefix: &str,
+        positions: Option<Tensor<'a>>,
+    ) -> Result<(Tensor<'a>, Tensor<'a>)> {
+        let k = self.project_heads(x, len, dim, heads, &format!("{prefix}.k"))?;
+        let k = self.rotate(self.norm(k, &format!("{prefix}.k_norm"))?, positions, dim)?;
+        let v = self.project_heads(x, len, dim, heads, &format!("{prefix}.v"))?;
+        Ok((k, v))
+    }
+
+    // GGML broadcasts query groups over their corresponding KV head.
+    fn attention(&self, a: Attention<'a, '_>) -> Result<Tensor<'a>> {
+        let g = self.g;
+        let d = a.width / 8;
+        let (q, k, v) = match a.context {
+            Context::Project(x) if self.fused => {
+                let packed = self.linear(x, &format!("{}.qkv", a.prefix), false)?;
+                let part =
+                    |i| g.view_3d(packed, d, 8, a.nq, d * 4, 3 * a.width * 4, i * a.width * 4);
+                let k = self.rotate(
+                    self.norm(part(1)?, &format!("{}.k_norm", a.prefix))?,
+                    a.positions,
+                    d,
+                )?;
+                (part(0)?, k, part(2)?)
+            }
+            Context::Project(x) => {
+                let q = self.project_heads(a.query, a.nq, d, 8, &format!("{}.q", a.prefix))?;
+                let (k, v) = self.project_kv(x, a.nk, d, a.kv_heads, a.prefix, a.positions)?;
+                (q, k, v)
+            }
+            Context::Projected(k, v) => (
+                self.project_heads(a.query, a.nq, d, 8, &format!("{}.q", a.prefix))?,
+                k,
+                v,
+            ),
+            Context::AllProjected(k, v) => (a.query, k, v),
+        };
+        let q = self.rotate(
+            self.norm(q, &format!("{}.q_norm", a.prefix))?,
+            a.positions,
+            d,
+        )?;
+        let q = g.permute(q, 0, 2, 1, 3)?;
+        let k = g.permute(k, 0, 2, 1, 3)?;
+        let scale = (d as f32).sqrt().recip();
+        // Metal implements the 96- and 128-wide heads used by Nano and
+        // both decoders. The full encoder uses 160-wide heads.
+        let context = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal
+            && matches!(d, 96 | 128)
+        {
+            let v = g.permute(v, 0, 2, 1, 3)?;
+            g.flash_attn_ext(q, k, v, a.mask, scale, 0.0, 0.0)?
+        } else if a.encoder
+            && d == 160
+            && g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal
+        {
+            // The full encoder has 160-wide heads. Thirty-two zero lanes
+            // preserve QK's dot product and let Metal use its 192-wide
+            // attention kernel. Keep the scale based on the real width.
+            let v = g.permute(v, 0, 2, 1, 3)?;
+            let ctx = g.flash_attn_ext(
+                g.pad_first_axis_f32(q, 32)?,
+                g.pad_first_axis_f32(k, 32)?,
+                g.pad_first_axis_f32(v, 32)?,
+                None,
+                scale,
+                0.,
+                0.,
+            )?;
+            g.cont(g.view_3d(ctx, d, 8, a.nq, 192 * 4, 192 * 8 * 4, 0)?)?
+        } else {
+            let scores = g.scale(g.mul_mat(k, q)?, scale)?;
+            let scores = match a.mask {
+                Some(mask) => g.add(scores, mask)?,
+                None => scores,
+            };
+            let probs = g.soft_max(scores)?;
+            let v = g.cont(g.permute(v, 1, 2, 0, 3)?)?;
+            let context = g.mul_mat(v, probs)?;
+            g.cont(g.permute(context, 0, 2, 1, 3)?)?
+        };
+        let context = g.reshape_2d(context, a.width, a.nq)?;
+        let output = if a.encoder { "out" } else { "o" };
+        self.linear(context, &format!("{}.{output}", a.prefix), a.encoder)
+    }
+
+    fn conformer_conv(
+        &self,
+        x: Tensor<'a>,
+        prefix: &str,
+        d: usize,
+        t: usize,
+        epsilon: Option<Tensor<'a>>,
+    ) -> Result<Tensor<'a>> {
+        let g = self.g;
+        let pointwise = |input, name, cin, cout| {
+            let w = g.reshape_2d(self.w(&format!("{prefix}.{name}.weight"))?, cin, cout)?;
+            g.add(
+                g.mul_mat(w, input)?,
+                self.w(&format!("{prefix}.{name}.bias"))?,
+            )
+        };
+        let x = pointwise(x, "pw1", d, 2 * d)?;
+        let stride = 2 * d * 4;
+        let value = g.view_2d(x, d, t, stride, 0)?;
+        let gate = g.view_2d(x, d, t, stride, d * 4)?;
+        let x = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+            // Per-frame halves retain a contiguous feature axis. The Metal
+            // elementwise kernels take row strides for both inputs.
+            g.mul(value, g.sigmoid(gate)?)?
+        } else {
+            g.mul(g.cont(value)?, g.sigmoid(g.cont(gate)?)?)?
+        };
+        let x = g.reshape_4d(g.cont(g.transpose(x)?)?, t, 1, d, 1)?;
+        let dw = g.reshape_4d(self.w(&format!("{prefix}.dw.weight"))?, 9, 1, 1, d)?;
+        let x = g.depthwise_conv_2d(dw, x, 1, 1, 4, 0, 1, 1)?;
+        let x = g.cont(g.transpose(g.reshape_2d(x, t, d)?)?)?;
+        let bn = |name| self.w(&format!("{prefix}.bn.{name}"));
+        let x = if let Some(epsilon) = epsilon {
+            let x = g.add(x, self.w(&format!("{prefix}.dw.bias"))?)?;
+            let x = g.sub(x, bn("mean")?)?;
+            let gain = g.div(bn("weight")?, g.sqrt(g.add(bn("var")?, epsilon)?)?)?;
+            g.add(g.mul(x, gain)?, bn("bias")?)?
+        } else {
+            g.add(g.mul(x, bn("scale")?)?, bn("offset")?)?
+        };
+        let x = g.silu(x)?;
+        pointwise(x, "pw2", d, d)
+    }
+}
+
+enum Context<'a> {
+    Project(Tensor<'a>),
+    Projected(Tensor<'a>, Tensor<'a>),
+    AllProjected(Tensor<'a>, Tensor<'a>),
+}
+
+struct Attention<'a, 'p> {
+    query: Tensor<'a>,
+    context: Context<'a>,
+    nq: usize,
+    nk: usize,
+    width: usize,
+    kv_heads: usize,
+    prefix: &'p str,
+    positions: Option<Tensor<'a>>,
+    mask: Option<Tensor<'a>>,
+    encoder: bool,
+}
+
+pub(super) fn encode(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    mel: &[f32],
+    frames: usize,
+    width: usize,
+    layers: usize,
+    fused: bool,
+) -> Result<Vec<f32>> {
+    let mut g = runner.start_graph();
+    let input = g.new_tensor_2d_f32(128, frames, "cohere_v2_mel")?;
+    let t = frames.div_ceil(8);
+    let pos = g.new_tensor_1d_i32(t, "cohere_v2_positions")?;
+    let epsilon = if fused {
+        None
+    } else {
+        let value = g.new_tensor_1d_f32(1, "cohere_v2_bn_epsilon")?;
+        g.set_input(value)?;
+        Some(value)
+    };
+    for x in [input, pos] {
+        g.set_input(x)?;
+    }
+    let op = Ops {
+        g: &g,
+        weights,
+        fused,
+    };
+    let mut x = g.reshape_4d(input, 128, frames, 1, 1)?;
+    for (layer, stride, depthwise) in [
+        (0, 2, false),
+        (2, 2, true),
+        (3, 1, false),
+        (5, 2, true),
+        (6, 1, false),
+    ] {
+        let prefix = format!("enc.pre.conv.{layer}");
+        let w = op.w(&format!("{prefix}.weight"))?;
+        let p = stride - 1;
+        x = if depthwise {
+            g.depthwise_conv_2d(w, x, stride, stride, p, p, 1, 1)?
+        } else if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+            if stride == 1 {
+                // Each location has the same 1x1 projection. A single GEMM
+                // lets Metal tile the full 256x256 weight matrix.
+                let factor = if layer == 3 { 4 } else { 8 };
+                let (f, t) = (128 / factor, frames.div_ceil(factor));
+                let locations = f * t;
+                let channels = g.cont(g.transpose(g.reshape_2d(x, locations, 256)?)?)?;
+                let projected = g.mul_mat(g.reshape_2d(w, 256, 256)?, channels)?;
+                g.reshape_4d(g.cont(g.transpose(projected)?)?, f, t, 256, 1)?
+            } else {
+                g.conv_3x3_single_channel_stride2_mm(w, x)?
+            }
+        } else {
+            g.conv_2d(w, x, stride, stride, p, p, 1, 1)?
+        };
+        let bias = g.reshape_4d(op.w(&format!("{prefix}.bias"))?, 1, 1, 256, 1)?;
+        x = g.add(x, bias)?;
+        if !depthwise {
+            x = g.silu(x)?;
+        }
+    }
+    x = g.reshape_2d(g.cont(g.permute(x, 0, 2, 1, 3)?)?, 4096, t)?;
+    x = op.linear(x, "enc.pre.out", true)?;
+    for i in 0..layers {
+        let p = format!("enc.blk.{i}");
+        let ffn = |x, n| {
+            let norm = op.norm(x, &format!("{p}.ff{n}.norm"))?;
+            g.add(x, g.scale(op.ffn(norm, &format!("{p}.ff{n}"), true)?, 0.5)?)
+        };
+        x = ffn(x, 1)?;
+        let q = op.norm(x, &format!("{p}.attn.norm"))?;
+        x = g.add(
+            x,
+            op.attention(Attention {
+                query: q,
+                context: Context::Project(q),
+                nq: t,
+                nk: t,
+                width,
+                kv_heads: 8,
+                prefix: &format!("{p}.attn"),
+                positions: Some(pos),
+                mask: None,
+                encoder: true,
+            })?,
+        )?;
+        let cnn = op.conformer_conv(
+            op.norm(x, &format!("{p}.conv.norm"))?,
+            &format!("{p}.conv"),
+            width,
+            t,
+            epsilon,
+        )?;
+        x = ffn(g.add(x, cnn)?, 2)?;
+    }
+    x = op.linear(op.norm(x, "enc.final_norm")?, "dec.bridge", false)?;
+    g.set_output(x)?;
+    g.prepare_one_shot_outputs_for_upload(&[x])?;
+    g.set_f32_slice(input, mel, "cohere_v2_mel")?;
+    g.set_i32_slice(
+        pos,
+        &(0..t as i32).collect::<Vec<_>>(),
+        "cohere_v2_positions",
+    )?;
+    if let Some(epsilon) = epsilon {
+        g.set_f32_slice(epsilon, &[1e-5], "cohere_v2_bn_epsilon")?;
+    }
+    g.compute_output_f32(x, 1024 * t)
+}
+
+/// The cross projections stay fixed for an utterance. Self keys and values
+/// are appended as the greedy decoder accepts tokens and are dropped with it.
+struct LayerCache {
+    cross_key: GgmlStaticTensor,
+    cross_value: GgmlStaticTensor,
+    self_key: GgmlStaticTensor,
+    self_value: GgmlStaticTensor,
+}
+
+// Both official generation_config.json files specify max_length=512, including the prompt.
+pub(super) const MAX_POSITIONS: usize = 512;
+
+type StepLogits = (
+    Vec<f32>,
+    Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
+);
+struct BlockGraph {
+    session: crate::ggml_runtime::GgmlPersistentGraphSession,
+    span: usize,
+    positions: Vec<Tensor<'static>>,
+    masks: Vec<Tensor<'static>>,
+    token: Tensor<'static>,
+    logits: Tensor<'static>,
+    used_tokens: Tensor<'static>,
+}
+
+pub(super) struct AttentionCache {
+    // Both persistent sessions borrow the arena below.
+    block: Option<BlockGraph>,
+    pending: std::collections::VecDeque<(i32, StepLogits)>,
+    // Drop the graph before its borrowed KV storage.
+    step: Option<Seq2SeqReusableDecodeGraph>,
+    _arena: GgmlStaticTensorArena,
+    layers: Vec<LayerCache>,
+    positions: usize,
+    frames: usize,
+    fused: bool,
+    fused_decoder_attention: bool,
+}
+
+pub(super) fn kv_element_bytes(backend: crate::ggml_runtime::GgmlCpuGraphBackend) -> usize {
+    if backend == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+        size_of::<u16>()
+    } else {
+        size_of::<f32>()
+    }
+}
+
+impl AttentionCache {
+    pub(super) fn prepare(
+        runner: &mut GgmlCpuGraphRunner,
+        weights: &GgmlLoadedWeightContext,
+        encoded: &[f32],
+        layers: usize,
+        resident_frames: usize,
+        fused: bool,
+        fused_decoder_attention: bool,
+    ) -> Result<Self> {
+        let frames = encoded.len() / 1024;
+        let mut arena = runner.start_state_tensor_arena(
+            crate::ggml_runtime::GgmlCpuGraphConfig::metadata_context_bytes(4 * layers),
+        )?;
+        let bytes = kv_element_bytes(runner.backend_kind());
+        let tensor = if bytes == size_of::<u16>() {
+            GgmlStaticTensorArena::new_tensor_3d_f16
+        } else {
+            GgmlStaticTensorArena::new_tensor_3d_f32
+        };
+        let mut cache = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            cache.push(LayerCache {
+                cross_key: tensor(&arena, 128, 8, resident_frames, "cohere_v2_cross_k")?,
+                cross_value: tensor(&arena, 128, 8, resident_frames, "cohere_v2_cross_v")?,
+                self_key: tensor(&arena, 128, 4, MAX_POSITIONS, "cohere_v2_self_k")?,
+                self_value: tensor(&arena, 128, 4, MAX_POSITIONS, "cohere_v2_self_v")?,
+            });
+        }
+        arena.allocate_backend_buffer()?;
+        // Masked future values participate in floating-point products and must be finite.
+        let zeros = vec![0u8; MAX_POSITIONS * 128 * 4 * bytes];
+        for layer in &cache {
+            arena.set_bytes_slice(layer.self_key, &zeros, "cohere_v2_self_k")?;
+            arena.set_bytes_slice(layer.self_value, &zeros, "cohere_v2_self_v")?;
+        }
+        let mut g = runner.start_graph();
+        let audio = g.new_tensor_2d_f32(1024, frames, "cohere_v2_context")?;
+        g.set_input(audio)?;
+        for (i, layer) in cache.iter().enumerate() {
+            let op = Ops {
+                g: &g,
+                weights,
+                fused,
+            };
+            let prefix = format!("dec.blk.{i}.cross");
+            let (k, v) = if fused_decoder_attention {
+                let kv = op.linear(audio, &format!("{prefix}.kv"), false)?;
+                let k = g.view_3d(kv, 128, 8, frames, 128 * 4, 2048 * 4, 0)?;
+                let v = g.view_3d(kv, 128, 8, frames, 128 * 4, 2048 * 4, 1024 * 4)?;
+                (op.norm(k, &format!("{prefix}.k_norm"))?, g.cont(v)?)
+            } else {
+                op.project_kv(audio, frames, 128, 8, &prefix, None)?
+            };
+            let write_cross = |projected, store| {
+                let target = cross_frames(&g, store, frames)?;
+                if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+                    // Write each head's full time axis contiguously once. Flash
+                    // attention then reads it directly on every decoder step.
+                    let transposed = g.cont(g.permute(projected, 0, 2, 1, 3)?)?;
+                    g.cpy(transposed, g.permute(target, 0, 2, 1, 3)?)
+                } else {
+                    g.cpy(projected, target)
+                }
+            };
+            let write_k = write_cross(k, layer.cross_key)?;
+            let write_v = write_cross(v, layer.cross_value)?;
+            g.add_kv_write_root(write_k)?;
+            g.add_kv_write_root(write_v)?;
+        }
+        g.prepare_side_effects_for_upload()?;
+        g.set_f32_slice(audio, encoded, "cohere_v2_context")?;
+        g.compute_side_effects()?;
+        Ok(Self {
+            step: None,
+            block: None,
+            pending: Default::default(),
+            _arena: arena,
+            layers: cache,
+            positions: 0,
+            frames,
+            fused,
+            fused_decoder_attention,
+        })
+    }
+}
+
+fn cross_frames<'a>(g: &Graph<'a>, tensor: GgmlStaticTensor, frames: usize) -> Result<Tensor<'a>> {
+    let storage = g.view_1d(tensor.as_graph_tensor(), 1024 * frames, 0)?;
+    if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+        let heads = g.reshape_3d(storage, 128, frames, 8)?;
+        g.permute(heads, 0, 2, 1, 3)
+    } else {
+        g.reshape_3d(storage, 128, 8, frames)
+    }
+}
+
+// Stored layout [head_dim, kv_heads, position] makes each new token a
+// contiguous append. The write roots run before attention reads the prefix.
+fn append_self_kv<'a>(
+    g: &Graph<'a>,
+    store: GgmlStaticTensor,
+    projected: Tensor<'a>,
+    previous: usize,
+    count: usize,
+    writes: &mut Vec<Tensor<'a>>,
+) -> Result<Tensor<'a>> {
+    const WIDTH: usize = 128 * 4;
+    let store = store.as_graph_tensor();
+    let append = g.view_1d(
+        store,
+        WIDTH * count,
+        WIDTH * previous * kv_element_bytes(g.backend_kind()),
+    )?;
+    let src = g.view_1d(g.cont(projected)?, WIDTH * count, 0)?;
+    writes.push(g.cpy(src, append)?);
+    let live = previous + count;
+    g.reshape_3d(g.view_1d(store, WIDTH * live, 0)?, 128, 4, live)
+}
+
+pub(super) fn decode(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    cache: &mut AttentionCache,
+    tokens: &[i32],
+) -> Result<StepLogits> {
+    let n = tokens.len();
+    let past = cache.positions;
+    let total = past + n;
+    if n == 0 || total > MAX_POSITIONS {
+        return Err(Error::UnsupportedInputs {
+            reason: "Cohere v2 decoder positions exceed the model context",
+        });
+    }
+    if n == 1 && past != 0 {
+        let output = if runner.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+            decode_block(runner, weights, cache, tokens[0], past)?
+        } else {
+            decode_incremental(runner, weights, cache, tokens[0], past)?.into_parts()
+        };
+        cache.positions = total;
+        return Ok(output);
+    }
+    let mut g = runner.start_graph();
+    let positions = g.new_tensor_1d_i32(n, "cohere_v2_positions")?;
+    let ids = g.new_tensor_1d_i32(n, "cohere_v2_token_ids")?;
+    let mask = if n > 1 {
+        let m = g.new_tensor_2d_f32(total, n, "cohere_v2_causal")?;
+        g.set_input(m)?;
+        Some(m)
+    } else {
+        None
+    };
+    for x in [positions, ids] {
+        g.set_input(x)?;
+    }
+    let logits = decoder_logits(
+        &mut g, weights, cache, ids, positions, mask, n, total, false,
+    )?;
+    g.set_output(logits)?;
+    g.prepare_one_shot_outputs_for_upload(&[logits])?;
+    g.set_i32_slice(ids, tokens, "cohere_v2_token_ids")?;
+    g.set_i32_slice(
+        positions,
+        &(past as i32..total as i32).collect::<Vec<_>>(),
+        "cohere_v2_positions",
+    )?;
+    if let Some(mask) = mask {
+        let causal = (0..n * total)
+            .map(|i| {
+                if i % total > past + i / total {
+                    f32::NEG_INFINITY
+                } else {
+                    0.0
+                }
+            })
+            .collect::<Vec<_>>();
+        g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
+    }
+    let output = g.compute_output_f32_with_evidence(logits, 16384)?;
+    cache.positions = total;
+    Ok(output.into_parts())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decoder_logits<'a>(
+    g: &mut Graph<'a>,
+    weights: &GgmlLoadedWeightContext,
+    cache: &AttentionCache,
+    ids: Tensor<'a>,
+    positions: Tensor<'a>,
+    mask: Option<Tensor<'a>>,
+    n: usize,
+    total: usize,
+    step: bool,
+) -> Result<Tensor<'a>> {
+    let t = cache.frames;
+    // Every decoder layer uses the same causal mask. Metal flash attention
+    // consumes FP16, so share one cast across the entire decoder step.
+    let mask = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
+        mask.map(|m| g.cast_to_f16(m)).transpose()?
+    } else {
+        mask
+    };
+    let past = cache.positions;
+    let mut writes = Vec::with_capacity(2 * cache.layers.len());
+    let op = Ops {
+        g,
+        weights,
+        fused: cache.fused,
+    };
+    let emb = op.w("dec.emb.weight")?;
+    let mut x = g.get_rows(emb, ids)?;
+    for (i, layer) in cache.layers.iter().enumerate() {
+        let p = format!("dec.blk.{i}");
+        let q = op.norm(x, &format!("{p}.self.norm"))?;
+        let (q, k, v) = if cache.fused_decoder_attention {
+            let qkv = op.linear(q, &format!("{p}.self.qkv"), false)?;
+            let part =
+                |offset: usize, heads| g.view_3d(qkv, 128, heads, n, 128 * 4, 2048 * 4, offset * 4);
+            let k = op.rotate(
+                op.norm(part(1024, 4)?, &format!("{p}.self.k_norm"))?,
+                Some(positions),
+                128,
+            )?;
+            (part(0, 8)?, k, part(1536, 4)?)
+        } else {
+            let (k, v) = op.project_kv(q, n, 128, 4, &format!("{p}.self"), Some(positions))?;
+            (
+                op.project_heads(q, n, 128, 8, &format!("{p}.self.q"))?,
+                k,
+                v,
+            )
+        };
+        let mut write = |store: GgmlStaticTensor, projected| {
+            if step {
+                let rows = g.reshape_2d(store.as_graph_tensor(), 512, MAX_POSITIONS)?;
+                let src = g.reshape_2d(g.cont(projected)?, 512, 1)?;
+                let updated = g.set_rows(rows, src, positions)?;
+                writes.push(updated);
+                g.reshape_3d(g.view_1d(updated, 512 * total, 0)?, 128, 4, total)
+            } else {
+                append_self_kv(g, store, projected, past, n, &mut writes)
+            }
+        };
+        let k = write(layer.self_key, k)?;
+        let v = write(layer.self_value, v)?;
+        x = g.add(
+            x,
+            op.attention(Attention {
+                query: q,
+                context: Context::AllProjected(k, v),
+                nq: n,
+                nk: total,
+                width: 1024,
+                kv_heads: 4,
+                prefix: &format!("{p}.self"),
+                positions: Some(positions),
+                mask,
+                encoder: false,
+            })?,
+        )?;
+        let q = op.norm(x, &format!("{p}.cross.norm"))?;
+        x = g.add(
+            x,
+            op.attention(Attention {
+                query: q,
+                context: Context::Projected(
+                    cross_frames(g, layer.cross_key, t)?,
+                    cross_frames(g, layer.cross_value, t)?,
+                ),
+                nq: n,
+                nk: t,
+                width: 1024,
+                kv_heads: 8,
+                prefix: &format!("{p}.cross"),
+                positions: None,
+                mask: None,
+                encoder: false,
+            })?,
+        )?;
+        let norm = op.norm(x, &format!("{p}.ffn.norm"))?;
+        x = g.add(x, op.ffn(norm, &format!("{p}.ffn"), false)?)?;
+    }
+    let last = g.view_1d(x, 1024, (n - 1) * 1024 * 4)?;
+    let logits = g.mul_mat(emb, op.norm(last, "dec.final_norm")?)?;
+    for write in writes {
+        g.add_kv_write_root(write)?;
+    }
+    Ok(logits)
+}
+
+fn decode_incremental(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    cache: &mut AttentionCache,
+    token: i32,
+    past: usize,
+) -> Result<crate::ggml_runtime::GgmlComputeOutput<Vec<f32>>> {
+    let span = (past + 1).next_multiple_of(32);
+    if cache
+        .step
+        .as_ref()
+        .is_none_or(|step| step.max_positions != span)
+    {
+        // Release the old graph before binding the next shape to this runner.
+        cache.step = None;
+        let mut session = runner.start_persistent_graph_session_with_node_capacity(2048)?;
+        let g = session.builder();
+        let ids = g.new_tensor_1d_i32(1, "cohere_v2_token_ids")?;
+        let positions = g.new_tensor_1d_i32(1, "cohere_v2_positions")?;
+        let mask = g.new_tensor_2d_f32(span, 1, "cohere_v2_causal")?;
+        for input in [ids, positions, mask] {
+            g.set_input(input)?;
+        }
+        let logits = decoder_logits(g, weights, cache, ids, positions, Some(mask), 1, span, true)?;
+        g.set_output(logits)?;
+        g.prepare_outputs_for_upload(&[logits])?;
+        cache.step = Some(Seq2SeqReusableDecodeGraph::new_with_borrowed_kv_arena(
+            session, span, 1, ids, positions, positions, mask, logits,
+        ));
+    }
+    let step = cache.step.as_mut().expect("incremental graph prepared");
+    let (ids, positions, mask, logits) = (
+        step.token_id,
+        step.position,
+        step.attention_mask,
+        step.logits,
+    );
+    let g = step.builder();
+    g.set_i32_slice(ids, &[token], "cohere_v2_token_ids")?;
+    g.set_i32_slice(positions, &[past as i32], "cohere_v2_positions")?;
+    let mut causal = vec![f32::NEG_INFINITY; span];
+    causal[..=past].fill(0.0);
+    g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
+    g.compute_output_f32_with_evidence(logits, 16384)
+}
+
+/// Metal proposes subsequent inputs in the same submit. The host decode
+/// policy remains authoritative, including ties, stopping, and cancellation.
+/// A disagreement invalidates all later rows; the retry overwrites their KV
+/// positions before they can enter the logical prefix.
+fn decode_block(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    cache: &mut AttentionCache,
+    token: i32,
+    past: usize,
+) -> Result<StepLogits> {
+    if let Some((input, row)) = cache.pending.pop_front() {
+        if input == token {
+            return Ok(row);
+        }
+        cache.pending.clear();
+    }
+    let count = 4;
+    if MAX_POSITIONS - past < count {
+        cache.block = None;
+        return Ok(decode_incremental(runner, weights, cache, token, past)?.into_parts());
+    }
+    let span = (past + count).next_multiple_of(32);
+    if cache
+        .block
+        .as_ref()
+        .is_none_or(|b| b.span != span || b.positions.len() != count)
+    {
+        cache.block = None;
+        let mut session = runner.start_persistent_graph_session_with_node_capacity(2048 * count)?;
+        let g = session.builder();
+        let token = g.new_tensor_1d_i32(1, "cohere_v2_token_ids")?;
+        g.set_input(token)?;
+        let mut ids = token;
+        let mut positions = Vec::with_capacity(count);
+        let mut masks = Vec::with_capacity(count);
+        let mut logits = None;
+        let mut used_tokens = token;
+        for i in 0..count {
+            let pos = g.new_tensor_1d_i32(1, "cohere_v2_positions")?;
+            let mask = g.new_tensor_2d_f32(span, 1, "cohere_v2_causal")?;
+            g.set_input(pos)?;
+            g.set_input(mask)?;
+            if i > 0 {
+                used_tokens = g.concat(used_tokens, ids, 0)?;
+            }
+            let row = decoder_logits(g, weights, cache, ids, pos, Some(mask), 1, span, true)?;
+            if i + 1 < count {
+                ids = g.greedy_proposal_index(row)?;
+            }
+            logits = Some(match logits {
+                Some(previous) => g.concat(previous, row, 1)?,
+                None => row,
+            });
+            positions.push(pos);
+            masks.push(mask);
+        }
+        let logits = logits.expect("block within the generation limit");
+        g.set_output(logits)?;
+        g.set_output(used_tokens)?;
+        g.prepare_outputs_for_upload(&[logits, used_tokens])?;
+        cache.block = Some(BlockGraph {
+            session,
+            span,
+            positions,
+            masks,
+            token,
+            logits,
+            used_tokens,
+        });
+    }
+    let block = cache.block.as_mut().expect("greedy block prepared");
+    let g = block.session.builder();
+    g.set_i32_slice(block.token, &[token], "cohere_v2_token_ids")?;
+    let mut mask = vec![f32::NEG_INFINITY; span];
+    mask[..past].fill(0.);
+    for i in 0..count {
+        mask[past + i] = 0.;
+        g.set_i32_slice(
+            block.positions[i],
+            &[(past + i) as i32],
+            "cohere_v2_positions",
+        )?;
+        g.set_f32_slice(block.masks[i], &mask, "cohere_v2_causal")?;
+    }
+    let (rows, inputs) = g.compute_greedy_block(block.logits, block.used_tokens, 16384, count)?;
+    if inputs.first() != Some(&token) || inputs.iter().any(|&id| !(0..16384).contains(&id)) {
+        return Err(Error::UnsupportedInputs {
+            reason: "greedy block produced an invalid decoder input",
+        });
+    }
+    let (values, witnesses) = rows.into_parts();
+    let mut witnesses = witnesses.unwrap_or_default().into_iter();
+    for (row, id) in values.chunks_exact(16384).zip(inputs) {
+        cache
+            .pending
+            .push_back((id, (row.to_vec(), witnesses.next())));
+    }
+    let (_, first) = cache
+        .pending
+        .pop_front()
+        .expect("block includes the requested position");
+    Ok(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ggml_runtime::GgmlCpuGraphConfig;
+
+    #[test]
+    fn kv_append_preserves_the_prefix_at_the_last_generated_position() {
+        const WIDTH: usize = 128 * 4;
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut arena = runner.start_state_tensor_arena(32 * 1024).unwrap();
+        let store = arena
+            .new_tensor_3d_f32(128, 4, MAX_POSITIONS, "self_k")
+            .unwrap();
+        arena.allocate_backend_buffer().unwrap();
+        for (past, count, value) in [(0, MAX_POSITIONS - 1, 1.0), (MAX_POSITIONS - 1, 1, 2.0)] {
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_3d_f32(128, 4, count, "projected").unwrap();
+            graph.set_input(input).unwrap();
+            let mut writes = Vec::new();
+            let live = append_self_kv(&graph, store, input, past, count, &mut writes).unwrap();
+            for write in writes {
+                graph.add_kv_write_root(write).unwrap();
+            }
+            let readback = graph.scale(live, 1.0).unwrap();
+            graph.set_output(readback).unwrap();
+            graph
+                .prepare_one_shot_outputs_for_upload(&[readback])
+                .unwrap();
+            graph
+                .set_f32_slice(input, &vec![value; WIDTH * count], "projected")
+                .unwrap();
+            let values = graph
+                .compute_output_f32(readback, WIDTH * (past + count))
+                .unwrap();
+            assert!(values[..past * WIDTH].iter().all(|v| *v == 1.0));
+            assert!(values[past * WIDTH..].iter().all(|v| *v == value));
+        }
+    }
+}

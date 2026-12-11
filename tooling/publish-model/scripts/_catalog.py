@@ -373,10 +373,17 @@ def _validate_model_family_inventory(payload: object) -> None:
         if not isinstance(execution_capabilities["cpu"], bool):
             raise _inventory_error(f"{path}.execution.execution_capabilities.cpu", "must be boolean")
         providers = execution_capabilities["providers"]
-        if not isinstance(providers, list) or not providers:
+        if not isinstance(providers, list):
             raise _inventory_error(
                 f"{path}.execution.execution_capabilities.providers",
-                "must be a non-empty list",
+                "must be a list",
+            )
+        # A family that is explicitly CPU-only has no provider entries. GPU
+        # capability rows still need at least one typed provider object.
+        if not providers and not execution_capabilities["cpu"]:
+            raise _inventory_error(
+                f"{path}.execution.execution_capabilities.providers",
+                "must be a non-empty list unless execution_capabilities.cpu is true",
             )
         seen_providers: set[str] = set()
         for provider_index, raw_provider in enumerate(providers):
@@ -784,6 +791,10 @@ WORD_TIMESTAMP_SOURCE_BY_FAMILY = {
     "qwen": "native",
     "parakeet-tdt": "native",
     "cohere": "native",
+    # The native Cohere v2 runtime currently exposes decode-invariant text only;
+    # its architecture descriptor deliberately routes word anchors through the
+    # shared forced aligner until native alignment is qualified.
+    "cohere-transcribe-v2": "forced_aligner",
     "whisper": "native",
     "xasr-zipformer": "native",
     "moonshine": "native",

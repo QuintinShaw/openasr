@@ -20,6 +20,7 @@ from _catalog import (
     language_labels_wire,
     language_mode_for_model,
     languages_for_model,
+    load,
     load_model_family_inventory,
     prose_locale_source_sha256,
     punctuation_for_model,
@@ -98,6 +99,21 @@ class ModelFamilyInventoryTest(unittest.TestCase):
             ValueError,
             r"families\[0\]\.execution\.supports_translation_task.*boolean",
         ):
+            load_model_family_inventory(self._write_payload(payload))
+
+    def test_accepts_cpu_only_execution_with_no_accelerated_providers(self) -> None:
+        payload = self._committed_payload()
+        capabilities = payload["families"][0]["execution"]["execution_capabilities"]
+        capabilities["cpu"] = True
+        capabilities["providers"] = []
+        load_model_family_inventory(self._write_payload(payload))
+
+    def test_rejects_non_cpu_execution_with_no_providers(self) -> None:
+        payload = self._committed_payload()
+        capabilities = payload["families"][0]["execution"]["execution_capabilities"]
+        capabilities["cpu"] = False
+        capabilities["providers"] = []
+        with self.assertRaisesRegex(ValueError, r"providers.*non-empty list"):
             load_model_family_inventory(self._write_payload(payload))
 
     def test_execution_typed_capability_projection(self) -> None:
@@ -768,12 +784,36 @@ class WordTimestampSourceForModelTest(unittest.TestCase):
                 )
 
     def test_forced_aligner_families_are_declared(self) -> None:
-        for family in ("dolphin", "sensevoice", "firered-aed", "firered2-llm", "funasr-nano", "mimo-asr", "moss-transcribe-diarize", "granite-speech"):
+        for family in ("cohere-transcribe-v2", "dolphin", "sensevoice", "firered-aed", "firered2-llm", "funasr-nano", "mimo-asr", "moss-transcribe-diarize", "granite-speech"):
             with self.subTest(family=family):
                 self.assertEqual(
                     word_timestamp_source_for_model({"kind": "asr-model", "family": family}),
                     {"word_timestamp_source": "forced_aligner"},
                 )
+
+    def test_real_cohere_v2_models_project_every_architecture_catalog_field(self) -> None:
+        entries = load()
+        expected_languages = [
+            "ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl",
+            "pl", "pt", "vi", "zh",
+        ]
+        expected = {
+            "languages": expected_languages,
+            "language_mode": "detect_and_specify",
+            "emits_punctuation": True,
+            "speaker_source": "external",
+            "word_timestamp_source": "forced_aligner",
+        }
+        for model in ("cohere-transcribe-2.0", "cohere-transcribe-2.0-nano"):
+            with self.subTest(model=model):
+                entry = entries[model]
+                languages = languages_for_model(entry)
+                projected = {"languages": languages}
+                projected.update(language_mode_for_model(entry, languages))
+                projected.update(punctuation_for_model(entry))
+                projected.update(speaker_source_for_model(entry))
+                projected.update(word_timestamp_source_for_model(entry))
+                self.assertEqual(projected, expected)
 
     def test_non_asr_kinds_omit_word_timestamp_source(self) -> None:
         self.assertEqual(

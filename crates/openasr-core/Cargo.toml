@@ -95,6 +95,11 @@ cc = "1"
 serde_json.workspace = true
 sha2.workspace = true
 
+# RustCrypto 0.10 gates ARMv8 SHA-256 dispatch behind its asm feature.
+# Local pack admission hashes the complete mapping on its first use.
+[target.'cfg(all(target_arch = "aarch64", target_vendor = "apple"))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 metal.workspace = true
 objc.workspace = true

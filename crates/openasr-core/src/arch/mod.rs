@@ -29,13 +29,13 @@ use block_stack::{
 };
 use hparams::{
     COHERE_TRANSCRIBE_DECODER_LAYERS_KEY, COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY,
-    COHERE_TRANSCRIBE_HPARAM_SCHEMA, DOLPHIN_HPARAM_SCHEMA, FIRERED_AED_HPARAM_SCHEMA,
-    FIRERED_LLM_HPARAM_SCHEMA, FUNASR_NANO_HPARAM_SCHEMA, GRANITE_SPEECH_HPARAM_SCHEMA,
-    MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA, MOSS_TD_HPARAM_SCHEMA,
-    PARAKEET_CTC_HPARAM_SCHEMA, PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE,
-    QWEN3_ASR_HPARAM_SCHEMA, QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY,
-    SENSEVOICE_HPARAM_SCHEMA, WAV2VEC2_CTC_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA,
-    XASR_ZIPFORMER_HPARAM_SCHEMA,
+    COHERE_TRANSCRIBE_HPARAM_SCHEMA, COHERE_V2_HPARAM_SCHEMA, DOLPHIN_HPARAM_SCHEMA,
+    FIRERED_AED_HPARAM_SCHEMA, FIRERED_LLM_HPARAM_SCHEMA, FUNASR_NANO_HPARAM_SCHEMA,
+    GRANITE_SPEECH_HPARAM_SCHEMA, MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA,
+    MOSS_TD_HPARAM_SCHEMA, PARAKEET_CTC_HPARAM_SCHEMA, PARAKEET_TDT_HPARAM_SCHEMA,
+    QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA, QWEN3_AUDIO_LAYERS_KEY,
+    QWEN3_LLM_LAYERS_KEY, SENSEVOICE_HPARAM_SCHEMA, WAV2VEC2_CTC_HPARAM_SCHEMA,
+    WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
 pub(crate) const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
@@ -54,6 +54,20 @@ const CPU_AND_FULL_DEVICE_EXECUTION: ExecutionCapabilities = ExecutionCapabiliti
     )
     .with_provider(
         ExecutionProvider::Hip,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    )
+    .with_provider(
+        ExecutionProvider::Vulkan,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    );
+
+const COHERE_V2_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(true)
+    .with_provider(
+        ExecutionProvider::Metal,
+        AcceleratedPlacementCapabilities::FULL_DEVICE,
+    )
+    .with_provider(
+        ExecutionProvider::Cuda,
         AcceleratedPlacementCapabilities::FULL_DEVICE,
     )
     .with_provider(
@@ -126,6 +140,17 @@ pub(crate) const COHERE_TRANSCRIBE_RUNTIME_TENSOR_CONTRACT_ID: &str =
     "cohere-transcribe.runtime-tensors.v1";
 pub(crate) const COHERE_TRANSCRIBE_EXECUTOR_COMPONENT_ID: &str =
     "cohere-transcribe.ggml-executor.v1";
+
+// Cohere Transcribe 2 (CohereLabs/cohere-transcribe-2.0 and -nano). Keep the
+// architecture id distinct from the older Cohere Transcribe row: the upstream
+// checkpoint's `general.architecture` is `cohere_asr_v2`, and its tensor/graph
+// contract is not compatible with the v1 importer or executor.
+pub const COHERE_V2_GGML_ARCHITECTURE_ID: &str = "cohere-transcribe-v2";
+pub const COHERE_V2_AUDIO_FRONTEND_ID: &str = "cohere-transcribe-v2.logmel128.16khz.mono.v0";
+pub const COHERE_V2_TOKENIZER_ID: &str = "cohere-transcribe-v2.spm.v1";
+pub const COHERE_V2_DECODE_POLICY_ID: &str = "cohere-transcribe-v2.greedy.seq2seq.v1";
+pub(crate) const COHERE_V2_RUNTIME_TENSOR_CONTRACT_ID: &str =
+    "cohere-transcribe-v2.runtime-tensors.v1";
 
 pub const WHISPER_GGML_ARCHITECTURE_ID: &str = "whisper-encoder-decoder";
 pub const WHISPER_GGML_ADAPTER_ID: &str = "ggml-family-whisper-runtime-v1";
@@ -1764,6 +1789,101 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
         },
     },
     OpenAsrArchitectureDescriptor {
+        resident_footprint: runtime_footprint::COHERE_V2_RESIDENT_FOOTPRINT,
+        identity: OpenAsrIdentityContract {
+            runtime_architecture_aliases: &[
+                hparams::COHERE_V2_ARCHITECTURE_VALUE,
+                COHERE_V2_GGML_ARCHITECTURE_ID,
+            ],
+            model_family: "cohere-transcribe-v2",
+            model_architecture: COHERE_V2_GGML_ARCHITECTURE_ID,
+            adapter_id: crate::models::cohere_v2::ADAPTER_ID,
+            catalog_family_id: "cohere-transcribe-v2",
+            module_slug: "cohere_v2",
+            recognized_languages: COHERE_RECOGNIZED_LANGUAGES,
+            // Cohere v2 emits `<|unklang|>` when no language is supplied and
+            // accepts an explicit language token otherwise. This mirrors the
+            // runtime's auto/explicit distinction; it is not a V1 English
+            // default.
+            language_family_hint: LanguageFamilyHint::DetectAndSelectsViaPrompt,
+            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
+        },
+        pack_contract: OpenAsrPackContract {
+            audio_frontend_id: COHERE_V2_AUDIO_FRONTEND_ID,
+            runtime_tensor_contract_id: COHERE_V2_RUNTIME_TENSOR_CONTRACT_ID,
+            tokenizer_id: COHERE_V2_TOKENIZER_ID,
+            pack_import: OpenAsrPackImportSurface::CoreConvert {
+                symbol: "convert_local_cohere_v2_source_to_runtime_pack",
+                force_link: || {
+                    let _ = std::hint::black_box(
+                        crate::models::cohere_v2::convert_local_cohere_v2_source_to_runtime_pack
+                            as *const (),
+                    );
+                },
+            },
+            hparam_schema: COHERE_V2_HPARAM_SCHEMA,
+            runtime_validator:
+                crate::models::cohere_v2::runtime_contract::validate_runtime_pack_contract,
+        },
+        execution_contract: OpenAsrExecutionContract {
+            executor_component_id: crate::models::cohere_v2::EXECUTOR_ID,
+            runtime_factory:
+                crate::models::executor_component_registry::materialize_builtin_executor::<
+                    crate::models::cohere_v2::CohereV2Executor,
+                >,
+            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
+            execution_capabilities: COHERE_V2_EXECUTION,
+            phrase_bias: OpenAsrPhraseBiasStrategy::Always,
+            supports_translation_task: false,
+            supports_source_language_hint: true,
+            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
+            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
+            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
+            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
+            speaker_segmentation: SpeakerSegmentationSource::External,
+            // The upstream model card documents word timestamps, but this
+            // landing has not qualified the native alignment output in the
+            // OpenASR runtime. Do not advertise it as native here.
+            word_timestamp_source: WordTimestampSource::ForcedAligner,
+            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
+            invocation_span: OpenAsrInvocationSpan::Elastic,
+            emits_punctuation: Some(true),
+        },
+        topology_contract: OpenAsrTopologyContract {
+            decoder_state_topology: OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
+            decode_driver: OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
+                policy: decode_policy::COHERE_V2_DECODE_POLICY_COMPONENT,
+            },
+            block_stack: OpenAsrBlockStackStrategy::ArchitectureGraph {
+                reason: "Cohere Transcribe 2 uses a dedicated graph for RMSNorm/QK-normalized RoPE/SwiGLU FastConformer encoder and GQA decoder bindings.",
+            },
+        },
+        optimization_contract: OpenAsrOptimizationContract {
+            prefer_cpu_decoder_for_multichunk_metal: false,
+            auto_gpu_policy: AutoGpuPolicy::AllBackends,
+            encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
+                // The upstream model card recommends splitting audio longer
+                // than 35 seconds at quiet points.
+                max_safe_chunk_seconds: crate::models::cohere_v2::longform::MAX_CLIP_SECONDS,
+            },
+        },
+        quantization_contract: OpenAsrQuantizationContract {
+            tensor_classification: crate::models::cohere_v2::TENSOR_QUANTIZATION_CONTRACT,
+        },
+        conformance_contract: OpenAsrConformanceContract {
+            profile_id: "cohere-transcribe-v2",
+            reference_dumper_source: Some("tooling/cohere-v2-reference-dumper/dump_golden.py"),
+            // The admission contract is deliberately exact to the two public
+            // geometries (2B/Nano). A tiny synthetic fixture would either be
+            // rejected or weaken that trust boundary; use the contract's
+            // weight-free unit tests until a real converted pack is available.
+            skeleton_exemption: Some(
+                "official Cohere v2 geometry is too large for a synthetic tiny GGUF fixture; exact metadata/tensor contract is unit-tested",
+            ),
+            skeleton_fixture: None,
+        },
+    },
+    OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::WHISPER_RESIDENT_FOOTPRINT,
         identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &["whisper"],
@@ -3293,6 +3413,7 @@ mod tests {
         for family in [
             "qwen",
             "cohere",
+            "cohere-transcribe-v2",
             "moonshine",
             "xasr-zipformer",
             "firered-aed",
@@ -3317,6 +3438,33 @@ mod tests {
         for descriptor in OpenAsrArchitectureRegistry::with_builtins().descriptors() {
             let capabilities = descriptor.execution_contract.execution_capabilities;
             assert!(capabilities.supports_cpu());
+            if descriptor.identity.model_architecture == COHERE_V2_GGML_ARCHITECTURE_ID {
+                // Cohere v2 uses full-device execution for its enabled GPU providers.
+                for provider in [
+                    ExecutionProvider::Metal,
+                    ExecutionProvider::Cuda,
+                    ExecutionProvider::Hip,
+                    ExecutionProvider::Vulkan,
+                ] {
+                    assert_eq!(
+                        capabilities.supports(
+                            provider,
+                            crate::device::execution_policy::ExecutionPlacement::FullDevice
+                        ),
+                        matches!(
+                            provider,
+                            ExecutionProvider::Metal
+                                | ExecutionProvider::Cuda
+                                | ExecutionProvider::Vulkan
+                        )
+                    );
+                    assert!(!capabilities.supports(
+                        provider,
+                        crate::device::execution_policy::ExecutionPlacement::Hybrid
+                    ));
+                }
+                continue;
+            }
             for provider in [
                 ExecutionProvider::Metal,
                 ExecutionProvider::Cuda,
@@ -3504,6 +3652,7 @@ mod tests {
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let expected = [
             (COHERE_TRANSCRIBE_GGML_ADAPTER_ID, false, true),
+            (crate::models::cohere_v2::ADAPTER_ID, false, true),
             (WHISPER_GGML_ADAPTER_ID, true, true),
             (QWEN3_ASR_GGML_ADAPTER_ID, false, false),
             (PARAKEET_CTC_GGML_ADAPTER_ID, false, false),
@@ -3558,6 +3707,11 @@ mod tests {
         let expected: &[(&str, SpeakerSegmentationSource, Option<bool>)] = &[
             (
                 COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+                SpeakerSegmentationSource::External,
+                Some(true),
+            ),
+            (
+                COHERE_V2_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 Some(true),
             ),
@@ -3646,6 +3800,7 @@ mod tests {
             MIMO_ASR_GGML_ARCHITECTURE_ID,
             MOSS_TD_GGML_ARCHITECTURE_ID,
             GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
+            COHERE_V2_GGML_ARCHITECTURE_ID,
         ]);
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -3819,6 +3974,7 @@ mod tests {
                 COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
+            (COHERE_V2_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (WHISPER_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (QWEN3_ASR_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (
@@ -3991,6 +4147,12 @@ mod tests {
                 COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
+                },
+            ),
+            (
+                COHERE_V2_GGML_ARCHITECTURE_ID,
+                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
+                    max_safe_chunk_seconds: 35.0,
                 },
             ),
             (

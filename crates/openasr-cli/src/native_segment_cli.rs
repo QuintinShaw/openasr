@@ -3,6 +3,14 @@ use openasr_core::NativeAsrModelAdapter;
 use openasr_core::TranscriptionTask;
 use openasr_core::{batch_output_path, render_transcription};
 
+/// One native backend and one package proof owned by a multi-input command.
+/// Its proof cache is deliberately command-scoped: it is not a process cache
+/// and cannot survive a separate CLI invocation.
+struct NativeBatchDispatch {
+    backend: NativeBackend,
+    batch: openasr_core::NativeBackendBatch,
+}
+
 /// Expands transcribe inputs: a directory is scanned for supported audio/video
 /// files; a plain file passes through. Returns the flat file list plus the count
 /// of directory entries skipped as unsupported.
@@ -54,11 +62,24 @@ pub(super) fn transcribe_many(
         language: options.language.clone(),
         task: options.task,
     };
+    // Each item validates its requested path. NativeBackend lazily verifies
+    // the first open generation, then reuses that proof only while its strong
+    // identity and canonical path still match this command-scoped cache.
+    let mut native_batch_dispatch =
+        (prepared_run.backend_kind == BackendKind::Native).then(|| NativeBatchDispatch {
+            backend: NativeBackend::new(Arc::clone(native_execution_services)),
+            batch: openasr_core::NativeBackendBatch::default(),
+        });
 
     let mut outputs = Vec::new();
     let mut failures = Vec::new();
     for file in files {
-        match transcribe_batch_item(native_execution_services, file, &context) {
+        match transcribe_batch_item(
+            native_execution_services,
+            native_batch_dispatch.as_mut(),
+            file,
+            &context,
+        ) {
             Ok(output) => outputs.push(output),
             Err(error) if options.continue_on_error => failures.push(BatchFailure {
                 input_path: file.clone(),
@@ -111,8 +132,9 @@ pub(super) fn transcribe_many(
     Ok(())
 }
 
-pub(super) fn transcribe_batch_item(
+fn transcribe_batch_item(
     native_execution_services: &Arc<NativeExecutionServices>,
+    native_batch_dispatch: Option<&mut NativeBatchDispatch>,
     input_path: &Path,
     context: &BatchRunContext<'_>,
 ) -> Result<BatchOutput> {
@@ -127,8 +149,22 @@ pub(super) fn transcribe_batch_item(
     print_audio_input_notes(prepared.original());
     print_audio_preparation_notes(&prepared);
     let request = batch_item_transcription_request(input_path, context, &prepared);
-    let transcription =
-        transcribe_with_backend(native_execution_services, context.backend_kind, request)?;
+    let transcription = match context.backend_kind {
+        BackendKind::Mock => {
+            transcribe_with_backend(native_execution_services, BackendKind::Mock, request)?
+        }
+        BackendKind::Native => {
+            let native_batch_dispatch = native_batch_dispatch.ok_or_else(|| {
+                anyhow!(
+                    "native batch dispatch was not prepared; the request was rejected rather than falling back to a path-based model load"
+                )
+            })?;
+            configure_native_cpu_inference_threads();
+            native_batch_dispatch
+                .backend
+                .transcribe_batch_item(&mut native_batch_dispatch.batch, request)?
+        }
+    };
     let written = write_rendered_formats(
         &transcription,
         context.formats,
@@ -421,7 +457,7 @@ pub(super) fn resolve_model_source_for_backend(
     })
 }
 
-fn native_catalog_or_embedded(
+pub(super) fn native_catalog_or_embedded(
     catalog: Option<openasr_core::ModelCatalog>,
     home: &Path,
 ) -> Result<openasr_core::ModelCatalog> {
@@ -1271,7 +1307,7 @@ pub(super) fn ensure_cli_diarization_packs_installed(
         None => openasr_core::load_model_catalog(None, &home)?,
     };
     let installed_packs = openasr_core::list_installed_packs(&home)?;
-    let source_chain = openasr_core::resolve_chain(&config.download_source);
+    let source_chain = openasr_core::resolve_chain(&config.effective_download_source());
     let required_embedder = catalog
         .speaker_diarization_required_embedder_pack()
         .ok_or_else(|| {
@@ -1379,7 +1415,7 @@ pub(super) fn ensure_cli_word_timestamps_pack_installed(
         None => openasr_core::load_model_catalog(None, &home)?,
     };
     let installed_packs = openasr_core::list_installed_packs(&home)?;
-    let source_chain = openasr_core::resolve_chain(&config.download_source);
+    let source_chain = openasr_core::resolve_chain(&config.effective_download_source());
     let required_pack = catalog.word_timestamps_forced_aligner_pack().ok_or_else(|| {
         anyhow::anyhow!(
             "Public catalog does not contain a word-timestamps forced-alignment capability pack."
@@ -1503,18 +1539,11 @@ pub(super) fn ensure_phrase_bias_supported(
     ))
 }
 
-pub(super) fn native_longform_options_from_cli(
-    segment_mode: Option<NativeSegmentMode>,
-    chunk_seconds: Option<f64>,
-    segment_overlap_seconds: f64,
-    vad_threshold_db: f32,
-    vad_min_silence_ms: usize,
-    vad_padding_ms: usize,
-    min_segment_seconds: f64,
-    suppress_silent_slices: bool,
+fn native_longform_options_from_cli(
+    cli: &NativeLongFormCliOptions,
 ) -> Result<openasr_core::LongFormOptions> {
     let mut options = openasr_core::LongFormOptions::default();
-    if let Some(segment_mode) = segment_mode {
+    if let Some(segment_mode) = cli.segment_mode {
         options.mode = match segment_mode {
             NativeSegmentMode::Off => openasr_core::LongFormMode::Off,
             NativeSegmentMode::Auto => openasr_core::LongFormMode::Auto,
@@ -1523,18 +1552,29 @@ pub(super) fn native_longform_options_from_cli(
             NativeSegmentMode::Vad => openasr_core::LongFormMode::Vad,
         };
     }
-    if let Some(chunk_seconds) = chunk_seconds {
+    if let Some(chunk_seconds) = cli.chunk_seconds {
         options.chunk_seconds = chunk_seconds as f32;
     }
-    options.overlap_seconds = segment_overlap_seconds as f32;
-    options.min_chunk_seconds = min_segment_seconds as f32;
-    options.padding_seconds = vad_padding_ms as f32 / 1_000.0;
-    options.energy_silence_threshold_db = vad_threshold_db;
-    options.suppress_silent_slices = suppress_silent_slices;
-    options.vad.min_silence_duration_ms =
-        u32::try_from(vad_min_silence_ms).map_err(|_| anyhow::anyhow!(
-            "--vad-min-silence-ms value {vad_min_silence_ms} is too large for native longform options"
-        ))?;
+    if let Some(value) = cli.segment_overlap_seconds {
+        options.overlap_seconds = value as f32;
+    }
+    if let Some(value) = cli.min_segment_seconds {
+        options.min_chunk_seconds = value as f32;
+    }
+    if let Some(value) = cli.vad_padding_ms {
+        options.padding_seconds = value as f32 / 1_000.0;
+    }
+    if let Some(value) = cli.vad_threshold_db {
+        options.energy_silence_threshold_db = value;
+    }
+    if let Some(value) = cli.vad_min_silence_ms {
+        options.vad.min_silence_duration_ms = u32::try_from(value).map_err(|_| {
+            anyhow::anyhow!(
+                "--vad-min-silence-ms value {value} is too large for native longform options"
+            )
+        })?;
+    }
+    options.suppress_silent_slices = cli.suppress_silent_slices;
     options.validate().map_err(|error| {
         anyhow::anyhow!("native longform options are invalid after CLI mapping: {error}")
     })?;
@@ -1547,17 +1587,7 @@ pub(super) fn native_longform_options_override_from_cli(
     if *cli == NativeLongFormCliOptions::default() {
         return Ok(None);
     }
-    native_longform_options_from_cli(
-        cli.segment_mode,
-        cli.chunk_seconds,
-        cli.segment_overlap_seconds,
-        cli.vad_threshold_db,
-        cli.vad_min_silence_ms,
-        cli.vad_padding_ms,
-        cli.min_segment_seconds,
-        cli.suppress_silent_slices,
-    )
-    .map(Some)
+    native_longform_options_from_cli(cli).map(Some)
 }
 
 pub(super) fn backend_name(backend: BackendKind) -> &'static str {
@@ -2298,16 +2328,16 @@ mod tests {
 
     #[test]
     fn native_longform_options_maps_energy_mode() {
-        let options = native_longform_options_from_cli(
-            Some(NativeSegmentMode::Energy),
-            Some(42.0),
-            0.75,
-            -32.0,
-            300,
-            200,
-            1.5,
-            true,
-        )
+        let options = native_longform_options_from_cli(&NativeLongFormCliOptions {
+            segment_mode: Some(NativeSegmentMode::Energy),
+            chunk_seconds: Some(42.0),
+            segment_overlap_seconds: Some(0.75),
+            vad_threshold_db: Some(-32.0),
+            vad_min_silence_ms: Some(300),
+            vad_padding_ms: Some(200),
+            min_segment_seconds: Some(1.5),
+            suppress_silent_slices: true,
+        })
         .expect("options");
         assert_eq!(options.mode, openasr_core::LongFormMode::Energy);
         assert_eq!(options.chunk_seconds, 42.0);
@@ -2321,16 +2351,12 @@ mod tests {
 
     #[test]
     fn native_longform_options_fails_closed_on_invalid_overlap() {
-        let error = native_longform_options_from_cli(
-            Some(NativeSegmentMode::Fixed),
-            Some(2.0),
-            2.0,
-            -38.0,
-            450,
-            250,
-            1.0,
-            false,
-        )
+        let error = native_longform_options_from_cli(&NativeLongFormCliOptions {
+            segment_mode: Some(NativeSegmentMode::Fixed),
+            chunk_seconds: Some(2.0),
+            segment_overlap_seconds: Some(2.0),
+            ..Default::default()
+        })
         .expect_err("must fail");
         assert!(
             error
@@ -2349,18 +2375,13 @@ mod tests {
 
     #[test]
     fn native_longform_cli_defaults_match_core_defaults() {
-        let cli = NativeLongFormCliOptions::default();
-        let mapped = native_longform_options_from_cli(
-            cli.segment_mode,
-            cli.chunk_seconds,
-            cli.segment_overlap_seconds,
-            cli.vad_threshold_db,
-            cli.vad_min_silence_ms,
-            cli.vad_padding_ms,
-            cli.min_segment_seconds,
-            cli.suppress_silent_slices,
-        )
-        .expect("mapped defaults");
+        let cli = NativeLongFormCliOptions {
+            segment_overlap_seconds: Some(0.5),
+            ..Default::default()
+        };
+        let mapped = native_longform_options_override_from_cli(&cli)
+            .expect("valid overlap")
+            .expect("explicit default is an override");
         assert_eq!(mapped, openasr_core::LongFormOptions::default());
     }
 

@@ -143,6 +143,21 @@ pub(crate) const COHERE_TRANSCRIBE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyC
         ctc_blank_token_id: None,
     };
 
+/// Cohere Transcribe 2 uses the shared greedy loop. Its KV and prompt state
+/// belong to a single utterance, so longform chunks start independently.
+pub(crate) const COHERE_V2_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
+    BuiltinDecodePolicyComponentDescriptor {
+        decode_policy_id: crate::arch::COHERE_V2_DECODE_POLICY_ID,
+        execution_kind: BuiltinDecodePolicyExecutionKind::Seq2SeqGreedyV0,
+        seq2seq_text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
+        seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
+        seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind::None,
+        seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::None,
+        longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
+        longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
+        ctc_blank_token_id: None,
+    };
+
 pub(crate) const WHISPER_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
     BuiltinDecodePolicyComponentDescriptor {
         decode_policy_id: crate::WHISPER_DECODE_POLICY_ID,
@@ -809,10 +824,16 @@ fn emit_seq2seq_token_trace(
     is_eot: bool,
 ) {
     if kind == BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1 {
-        append_seq2seq_debug_jsonl_trace(&format!(
-            "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"token\",\"step_index\":{step_index},\"token_id\":{token_id},\"is_eot\":{}}}",
-            usize::from(is_eot)
-        ));
+        let Some(path) = std::env::var_os("OPENASR_SEQ2SEQ_TRACE_FILE") else {
+            return;
+        };
+        append_seq2seq_debug_jsonl_trace(
+            path,
+            &format!(
+                "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"token\",\"step_index\":{step_index},\"token_id\":{token_id},\"is_eot\":{}}}",
+                usize::from(is_eot)
+            ),
+        );
         return;
     }
     if kind != BuiltinDecodePolicySeq2SeqTraceKind::WhisperEnvV0
@@ -832,6 +853,9 @@ fn emit_seq2seq_topk_trace(
     logits: &[f32],
 ) {
     if kind == BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1 {
+        let Some(path) = std::env::var_os("OPENASR_SEQ2SEQ_TRACE_FILE") else {
+            return;
+        };
         let mut top = Vec::<(usize, f32)>::new();
         for (token_id, logit) in logits.iter().copied().enumerate() {
             if !logit.is_finite() {
@@ -854,9 +878,12 @@ fn emit_seq2seq_topk_trace(
             .map(|(token_id, logit)| format!("{{\"token_id\":{token_id},\"value\":{logit:.6}}}"))
             .collect::<Vec<_>>()
             .join(",");
-        append_seq2seq_debug_jsonl_trace(&format!(
-            "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"top_k\",\"step_index\":{step_index},\"items\":[{items}]}}"
-        ));
+        append_seq2seq_debug_jsonl_trace(
+            path,
+            &format!(
+                "{{\"schema\":\"{SEQ2SEQ_DEBUG_TRACE_SCHEMA}\",\"event\":\"top_k\",\"step_index\":{step_index},\"items\":[{items}]}}"
+            ),
+        );
         return;
     }
     if kind != BuiltinDecodePolicySeq2SeqTraceKind::WhisperEnvV0
@@ -891,10 +918,7 @@ fn emit_seq2seq_topk_trace(
     );
 }
 
-fn append_seq2seq_debug_jsonl_trace(line: &str) {
-    let Some(path) = std::env::var_os("OPENASR_SEQ2SEQ_TRACE_FILE") else {
-        return;
-    };
+fn append_seq2seq_debug_jsonl_trace(path: std::ffi::OsString, line: &str) {
     let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

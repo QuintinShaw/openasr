@@ -5150,6 +5150,63 @@ async fn session_start_accepts_hotwords_for_supporting_native_model() {
 }
 
 #[tokio::test]
+async fn ws_native_alias_admission_requires_the_bound_quant() {
+    let _openasr_device = isolate_openasr_device();
+    let temp = tempfile::tempdir().unwrap();
+    let pack = temp.path().join("moonshine-tiny.oasr");
+    write_moonshine_streaming_fixture_pack(&pack, "moonshine-tiny");
+    let distribution = DistributionContext::new(
+        crate::tests::signed_native_alias_test_distribution(temp.path(), &pack),
+    );
+    let runtime = ServerRuntime {
+        backend: openasr_core::BackendKind::Native,
+        native_execution: crate::NativeExecutionSupervisor::default(),
+        ffmpeg_bin: None,
+        ffmpeg_bin_explicit: false,
+        model_pack_path: Some(pack).into(),
+    };
+    let (event_sender, mut event_receiver) = mpsc::channel(16);
+    let mut session = WsSession::new(runtime, distribution, event_sender);
+    let refused = session
+        .start_session(StartSession {
+            model: Some("server-verified-alias:q4".to_owned()),
+            ..StartSession::default()
+        })
+        .await;
+    assert!(refused.is_err());
+    let event = event_receiver.recv().await.unwrap();
+    match event.event {
+        RealtimeEvent::Error(error) => {
+            assert_eq!(error.code, RealtimeErrorCode::StartupConfigError);
+            assert!(
+                error
+                    .message
+                    .contains("does not match server native local runtime source id")
+            );
+        }
+        other => panic!("expected native model mismatch, got {other:?}"),
+    }
+
+    session.test_native_streaming_session_factory = Some(ready_native_lifecycle_session_factory(
+        session.session_id.clone(),
+        "moonshine-tiny:q8_0",
+        true,
+        false,
+        false,
+    ));
+    session
+        .start_session(StartSession {
+            model: Some("server-verified-alias:q8".to_owned()),
+            partial_results: Some(true),
+            ..StartSession::default()
+        })
+        .await
+        .expect("signed alias must bind the served Q8 pack");
+    assert!(session.native_streaming.is_some());
+    let _ = session.finish("test_complete", true).await;
+}
+
+#[tokio::test]
 async fn local_native_streaming_session_rejects_enrolled_voice_id() {
     let _openasr_device = isolate_openasr_device();
     let temp = tempfile::tempdir().unwrap();

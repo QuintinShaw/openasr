@@ -96,6 +96,44 @@ quants = ["fp16", "q8_0"]
 recommended_quant = "q8_0"
 upstream_release_date = "2026-03-24"
 
+["cohere-transcribe-2.0"]
+family = "cohere-transcribe-v2"
+hf_repo = "OpenASR/cohere-transcribe-2.0"
+release_public = false
+aliases = ["cohere-transcribe-2", "cohere-v2"]
+pull_alias = "cohere-transcribe-2"
+size = "2b"
+registry_id = "cohere-transcribe-2.0"
+display_name = "Cohere Transcribe 2"
+license_name = "Apache-2.0"
+license_source = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/blob/48365bd792a8542f8a833ee468c261106a9dc80d/README.md"
+license_class = "permissive"
+quants = ["fp16", "q8_0", "q4_k"]
+recommended_quant = "q8_0"
+upstream_release_date = "2026-12-04"
+# Cohere Transcribe 2 is a new runtime family. Older clients must refuse the
+# catalog entry before pulling a pack they cannot dispatch.
+min_core_version = "0.2.1"
+min_cli_version = "0.2.1"
+
+["cohere-transcribe-2.0-nano"]
+family = "cohere-transcribe-v2"
+hf_repo = "OpenASR/cohere-transcribe-2.0-nano"
+release_public = false
+aliases = ["cohere-transcribe-2-nano", "cohere-v2-nano"]
+pull_alias = "cohere-transcribe-2-nano"
+size = "0.5b"
+registry_id = "cohere-transcribe-2.0-nano"
+display_name = "Cohere Transcribe 2 Nano"
+license_name = "Apache-2.0"
+license_source = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/README.md"
+license_class = "permissive"
+quants = ["fp16", "q8_0", "q4_k"]
+recommended_quant = "q8_0"
+upstream_release_date = "2026-12-04"
+min_core_version = "0.2.1"
+min_cli_version = "0.2.1"
+
 ["whisper-large-v3-turbo"]
 family = "whisper"
 hf_repo = "OpenASR/whisper-large-v3-turbo"

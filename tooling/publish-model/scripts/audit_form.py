@@ -78,7 +78,7 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _status(value: str) -> str:
-    match = re.match(r"\s*([A-Za-z]+)", value)
+    match = re.match(r"\s*(n/a(?![A-Za-z])|[A-Za-z]+)", value, re.IGNORECASE | re.ASCII)
     return match.group(1).lower() if match else ""
 
 

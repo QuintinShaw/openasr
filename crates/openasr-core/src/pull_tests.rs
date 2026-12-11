@@ -653,15 +653,34 @@ fn hf_token_only_attaches_to_the_huggingface_host() {
 }
 
 #[test]
+fn modelscope_token_stays_on_the_initial_private_replica_request() {
+    let pack = "https://www.modelscope.cn/models/openasr/model/resolve/master/model.oasr";
+    assert!(modelscope_token_allowed(pack, pack));
+    for other in [
+        "http://www.modelscope.cn/models/openasr/model",
+        "https://www.modelscope.cn:1234/models/openasr/model",
+        "https://www.modelscope.cn.example/models/openasr/model",
+        "https://www.modelscope.cn@other.example/models/openasr/model",
+        "https://www.modelscope.cn/models/another-owner/model",
+        "https://cdn.modelscope.cn/model",
+        "https://huggingface.co/OpenASR/model",
+    ] {
+        assert!(!modelscope_token_allowed(pack, other));
+        assert!(!modelscope_token_allowed(other, pack));
+        assert!(!modelscope_token_allowed(other, other));
+    }
+}
+
+#[test]
 fn hf_token_normalizes_and_drops_empty_values() {
     // A whitespace-only or empty token reads as absent (anonymous); a real token is
     // trimmed. This is the per-var selection used by `hf_token_from_env` across
     // OPENASR_HF_TOKEN / HF_TOKEN / HUGGING_FACE_HUB_TOKEN.
-    assert_eq!(normalize_hf_token(None), None);
-    assert_eq!(normalize_hf_token(Some("   ".to_string())), None);
-    assert_eq!(normalize_hf_token(Some(String::new())), None);
+    assert_eq!(normalize_download_token(None), None);
+    assert_eq!(normalize_download_token(Some("   ".to_string())), None);
+    assert_eq!(normalize_download_token(Some(String::new())), None);
     assert_eq!(
-        normalize_hf_token(Some("  hf_abc123  ".to_string())),
+        normalize_download_token(Some("  hf_abc123  ".to_string())),
         Some("hf_abc123".to_string())
     );
 }

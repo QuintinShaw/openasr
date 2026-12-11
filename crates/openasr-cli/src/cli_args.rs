@@ -5,7 +5,10 @@ use std::{
 };
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use openasr_core::{BackendKind, BenchmarkFormat, ResponseFormat, TranscriptionTask};
+use openasr_core::{
+    BackendKind, BenchmarkFormat, MAX_PHRASE_BIAS_ENTRIES, MAX_PHRASE_BIAS_PHRASE_CHARS,
+    MAX_PHRASE_BIAS_TOTAL_CHARS, ResponseFormat, TranscriptionTask,
+};
 
 use crate::{
     live, parse_backend_kind, parse_benchmark_format, parse_response_format,
@@ -170,7 +173,7 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
 }
 
-#[derive(Debug, Clone, PartialEq, Args)]
+#[derive(Debug, Default, Clone, PartialEq, Args)]
 pub(crate) struct NativeLongFormCliOptions {
     /// Native longform segmentation mode for ggml local runtime execution.
     #[arg(long, hide = true)]
@@ -179,44 +182,37 @@ pub(crate) struct NativeLongFormCliOptions {
     #[arg(long, hide = true)]
     pub(crate) chunk_seconds: Option<f64>,
     /// Native longform overlap between adjacent chunks in seconds.
-    #[arg(long, default_value_t = 0.5, hide = true)]
-    pub(crate) segment_overlap_seconds: f64,
+    #[arg(long, hide = true)]
+    pub(crate) segment_overlap_seconds: Option<f64>,
     /// Native longform silence threshold in dBFS for energy-aware splitting/suppression.
-    #[arg(long, default_value_t = -38.0, hide = true)]
-    pub(crate) vad_threshold_db: f32,
+    #[arg(long, hide = true)]
+    pub(crate) vad_threshold_db: Option<f32>,
     /// Native longform VAD minimum silence duration that ends a segment.
-    #[arg(long, default_value_t = 450, hide = true)]
-    pub(crate) vad_min_silence_ms: usize,
+    #[arg(long, hide = true)]
+    pub(crate) vad_min_silence_ms: Option<usize>,
     /// Native longform context padding around each segment.
-    #[arg(long, default_value_t = 250, hide = true)]
-    pub(crate) vad_padding_ms: usize,
+    #[arg(long, hide = true)]
+    pub(crate) vad_padding_ms: Option<usize>,
     /// Native longform minimum segment duration before padding.
-    #[arg(long, default_value_t = 1.0, hide = true)]
-    pub(crate) min_segment_seconds: f64,
+    #[arg(long, hide = true)]
+    pub(crate) min_segment_seconds: Option<f64>,
     /// Skip whole longform chunks whose in-window audio is effectively silent.
     #[arg(long, default_value_t = false, hide = true)]
     pub(crate) suppress_silent_slices: bool,
 }
 
-impl Default for NativeLongFormCliOptions {
-    fn default() -> Self {
-        Self {
-            segment_mode: None,
-            chunk_seconds: None,
-            segment_overlap_seconds: 0.5,
-            vad_threshold_db: -38.0,
-            vad_min_silence_ms: 450,
-            vad_padding_ms: 250,
-            min_segment_seconds: 1.0,
-            suppress_silent_slices: false,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, PartialEq, Args)]
 pub(crate) struct PhraseBiasCliOptions {
-    /// Bias transcription toward this phrase. Repeat for multiple hotwords.
-    #[arg(long = "hotword", value_name = "PHRASE")]
+    #[arg(
+        long = "hotword",
+        value_name = "PHRASE",
+        help = format!(
+            "Bias transcription toward this phrase on supported models. Repeat for up to \
+             {MAX_PHRASE_BIAS_ENTRIES} phrases, with at most {MAX_PHRASE_BIAS_PHRASE_CHARS} \
+             characters per phrase and {MAX_PHRASE_BIAS_TOTAL_CHARS} total after normalizing \
+             whitespace. Phrases must be non-empty and unique (case-insensitive)."
+        )
+    )]
     pub(crate) hotwords: Vec<String>,
     /// Base boost for each --hotword phrase. Defaults to 5.0 when --hotword is
     /// present. Positive favors the phrase; a negative value suppresses it
@@ -1158,6 +1154,30 @@ pub(crate) enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportCohereQuantization::Fp16)]
         quantization: ImportCohereQuantization,
     },
+    /// Build a local Cohere Transcribe 2 or Transcribe 2 Nano runtime pack.
+    #[command(name = "cohere-v2")]
+    CohereV2 {
+        /// Directory containing the official checkpoint, tokenizer, and processor configuration.
+        source_root: PathBuf,
+        /// Destination .oasr file.
+        output_root: PathBuf,
+        /// Package id of this checkpoint.
+        #[arg(long)]
+        package_id: String,
+        #[arg(long)]
+        package_variant: Option<String>,
+        /// Upstream repository for this checkpoint (CohereLabs/cohere-transcribe-2.0 or its -nano variant).
+        #[arg(long)]
+        source_name: String,
+        #[arg(long)]
+        source_revision: String,
+        #[arg(long, default_value = "Apache-2.0")]
+        license_name: String,
+        #[arg(long)]
+        license_source: String,
+        #[arg(long,value_enum,default_value_t = ImportCohereV2Quantization::Fp16)]
+        quantization: ImportCohereV2Quantization,
+    },
     /// Import one local Parakeet-CTC (NVIDIA FastConformer-CTC) HF-style source directory into one runtime pack file (`.oasr`).
     #[command(name = "parakeet-ctc")]
     ParakeetCtc {
@@ -1454,6 +1474,15 @@ pub(crate) enum ImportCohereQuantization {
     Fp16,
     Q8_0,
     Q4_K,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ImportCohereV2Quantization {
+    Fp16,
+    #[value(name = "q8_0", alias = "q8-0")]
+    Q8,
+    #[value(name = "q4_k", alias = "q4-k")]
+    Q4,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

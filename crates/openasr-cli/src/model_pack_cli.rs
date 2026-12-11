@@ -212,6 +212,49 @@ fn import_command(command: ImportCommand) -> Result<()> {
             &license_source,
             quantization,
         ),
+        ImportCommand::CohereV2 {
+            source_root,
+            output_root,
+            package_id,
+            package_variant,
+            source_name,
+            source_revision,
+            license_name,
+            license_source,
+            quantization,
+        } => {
+            ensure_ggml_package_output_suffix(&output_root)?;
+            let pack = openasr_core::convert_local_cohere_v2_source_to_runtime_pack(
+                &openasr_core::CohereV2LocalSourceImportRequest {
+                    source_root,
+                    output_root,
+                    package_id,
+                    package_variant,
+                    source_name,
+                    source_revision,
+                    license_name,
+                    license_source,
+                    quantization: match quantization {
+                        ImportCohereV2Quantization::Fp16 => {
+                            openasr_core::CohereV2RuntimeQuantizationMode::Fp16
+                        }
+                        ImportCohereV2Quantization::Q4 => {
+                            openasr_core::CohereV2RuntimeQuantizationMode::Q4_K
+                        }
+                        ImportCohereV2Quantization::Q8 => {
+                            openasr_core::CohereV2RuntimeQuantizationMode::Q8_0
+                        }
+                    },
+                },
+            )?;
+            println!(
+                "Imported {} ({} tensors) to {}",
+                pack.model_id,
+                pack.tensor_count,
+                pack.output_path.display()
+            );
+            Ok(())
+        }
         ImportCommand::ParakeetCtc {
             source_root,
             output_root,

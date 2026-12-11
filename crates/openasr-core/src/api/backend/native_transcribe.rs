@@ -2630,11 +2630,25 @@ fn run_native_transcription_impl(
     drop(external_diarizer);
     drop(speaker_runtime);
     let dispatch = execution_services.offline_dispatch();
-    let longform_resolution = resolve_native_longform_policy(
-        request.longform.as_ref(),
-        audio_duration_seconds,
+    let cohere_v2_default_file = uses_cohere_v2_default_file_policy(
+        &request,
+        speaker_plan,
         selected_family.model_architecture,
     );
+    let longform_resolution = if cohere_v2_default_file {
+        NativeLongformPolicyResolution {
+            options: crate::models::cohere_v2::longform::default_file_longform_options(
+                prepared_audio.len(),
+            ),
+            provenance: vec!["core.native.longform.policy:cohere-v2-official-file".to_owned()],
+        }
+    } else {
+        resolve_native_longform_policy(
+            request.longform.as_ref(),
+            audio_duration_seconds,
+            selected_family.model_architecture,
+        )
+    };
     let longform_options = longform_resolution.options.clone();
     let run_longform = !matches!(longform_options.mode, LongFormMode::Off);
     let execution_longform =
@@ -2754,74 +2768,88 @@ fn run_native_transcription_impl(
     // short recording used to come back silently cut with a success status.
     let mut truncated_decodes: Vec<TruncatedDecode> = Vec::new();
     if run_longform {
-        let vad_execution_plan = resolve_longform_vad_execution_plan(
-            execution_services.as_ref(),
-            &request_execution_intent,
-        )?;
-        let vad_activation_quote =
-            crate::models::native_execution_services::CandidateActivationQuoteSource::Declared(
-                crate::diarize::vad::FireRedStreamVadModel::system_memory_quote().map_err(
-                    |reason| BackendError::NativeFailClosed {
-                        reason: format!("longform Stream-VAD resident quote failed: {reason}"),
-                    },
-                )?,
-            );
-        let (mut plan, vad_engine_label) = run_auxiliary_stage_with_policy(
-            execution_services.as_ref(),
-            &vad_execution_plan,
-            "longform-vad",
-            vad_activation_quote,
-            |candidate| {
-                let (vad_provider, vad_engine_label) =
-                    resolve_longform_vad_provider(
+        let (mut plan, vad_engine_label) = if cohere_v2_default_file {
+            let plan = crate::models::cohere_v2::longform::plan_default_file_slices(
+                &prepared_audio,
+                &|| execution_context.is_canceled(),
+            )
+            .map_err(|error| {
+                longform_planning_error_to_backend(LongFormSlicePlanningError::Planning(error))
+            })?;
+            (plan, None)
+        } else {
+            let vad_execution_plan = resolve_longform_vad_execution_plan(
+                execution_services.as_ref(),
+                &request_execution_intent,
+            )?;
+            let vad_activation_quote =
+                crate::models::native_execution_services::CandidateActivationQuoteSource::Declared(
+                    crate::diarize::vad::FireRedStreamVadModel::system_memory_quote().map_err(
+                        |reason| BackendError::NativeFailClosed {
+                            reason: format!("longform Stream-VAD resident quote failed: {reason}"),
+                        },
+                    )?,
+                );
+            let (plan, vad_engine_label) = run_auxiliary_stage_with_policy(
+                execution_services.as_ref(),
+                &vad_execution_plan,
+                "longform-vad",
+                vad_activation_quote,
+                |candidate| {
+                    let (vad_provider, vad_engine_label) =
+                        resolve_longform_vad_provider(
+                            &longform_options,
+                            resolved_runtime_for_candidate(
+                                candidate,
+                                crate::diarize::vad::STREAM_VAD_OFFLINE_AUTO_GPU_POLICY,
+                            )
+                            .backend(),
+                            candidate.placement,
+                        )?;
+                    let plan = plan_longform_slices_with_materialization_gate(
+                        &prepared_audio,
+                        16_000,
                         &longform_options,
-                        resolved_runtime_for_candidate(
-                            candidate,
-                            crate::diarize::vad::STREAM_VAD_OFFLINE_AUTO_GPU_POLICY,
-                        )
-                        .backend(),
-                        candidate.placement,
-                    )?;
-                let plan = plan_longform_slices_with_materialization_gate(
-                    &prepared_audio,
-                    16_000,
-                    &longform_options,
-                    Some(vad_provider.as_ref()),
-                    &|| execution_context.is_canceled(),
-                    |packed_samples| {
-                        // Packing a VAD timeline creates a second, recording-sized
-                        // PCM buffer. Reject a known-impossible allocation before
-                        // materializing it, while retaining broker headroom for
-                        // driver and backend allocations outside OpenASR owners.
-                        let packed_bytes = u64::try_from(packed_samples)
-                            .unwrap_or(u64::MAX)
-                            .saturating_mul(std::mem::size_of::<f32>() as u64);
-                        let headroom_bytes =
-                            execution_services.memory_broker().minimum_headroom_bytes();
-                        let required_bytes = packed_bytes.saturating_add(headroom_bytes);
-                        if let Some(available_bytes) = crate::host::host_available_memory_bytes()
-                            && available_bytes < required_bytes
-                        {
-                            return Err(BackendError::NativeInsufficientHostMemory {
-                                reason: format!(
-                                    "longform packed-audio materialization needs {packed_bytes} bytes in addition to broker headroom ({headroom_bytes} bytes), but only {available_bytes} bytes are currently available"
-                                ),
-                            });
-                        }
-                        Ok(())
-                    },
-                )
-                .map_err(longform_planning_error_to_backend)?;
-                Ok((plan, vad_engine_label))
-            },
-        )
-        .map_err(required_auxiliary_stage_error)?;
+                        Some(vad_provider.as_ref()),
+                        &|| execution_context.is_canceled(),
+                        |packed_samples| {
+                            // Packing a VAD timeline creates a second, recording-sized
+                            // PCM buffer. Reject a known-impossible allocation before
+                            // materializing it, while retaining broker headroom for
+                            // driver and backend allocations outside OpenASR owners.
+                            let packed_bytes = u64::try_from(packed_samples)
+                                .unwrap_or(u64::MAX)
+                                .saturating_mul(std::mem::size_of::<f32>() as u64);
+                            let headroom_bytes =
+                                execution_services.memory_broker().minimum_headroom_bytes();
+                            let required_bytes = packed_bytes.saturating_add(headroom_bytes);
+                            if let Some(available_bytes) = crate::host::host_available_memory_bytes()
+                                && available_bytes < required_bytes
+                            {
+                                return Err(BackendError::NativeInsufficientHostMemory {
+                                    reason: format!(
+                                        "longform packed-audio materialization needs {packed_bytes} bytes in addition to broker headroom ({headroom_bytes} bytes), but only {available_bytes} bytes are currently available"
+                                    ),
+                                });
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(longform_planning_error_to_backend)?;
+                    Ok((plan, vad_engine_label))
+                },
+            )
+            .map_err(required_auxiliary_stage_error)?;
+            (plan, Some(vad_engine_label))
+        };
         let plan_stats = plan.stats.clone();
         let mut longform_provenance =
             combined_longform_provenance(&longform_resolution.provenance, &plan_stats.provenance);
         // Record which VAD engine actually ran, so the slice-kind label (which
         // reflects the slicing algorithm) is never mistaken for the provider.
-        longform_provenance.push(format!("core.native.vad.engine:{vad_engine_label}"));
+        if let Some(vad_engine_label) = vad_engine_label {
+            longform_provenance.push(format!("core.native.vad.engine:{vad_engine_label}"));
+        }
         request_options.longform_chunk_count_hint = Some(plan_stats.chunk_count);
         let multichunk_on_metal = should_prefer_cpu_decoder_for_multichunk_metal(
             selected_family.model_architecture,
@@ -3916,6 +3944,20 @@ fn resolve_longform_vad_provider(
         GgmlCpuGraphBackend::Gpu => "firered-stream-gpu",
     };
     Ok((Box::new(provider), label))
+}
+
+fn uses_cohere_v2_default_file_policy(
+    request: &TranscriptionRequest,
+    speaker_plan: SpeakerPlan,
+    model_architecture: &str,
+) -> bool {
+    model_architecture == crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID
+        && request.longform.is_none()
+        && speaker_plan == SpeakerPlan::Off
+        && matches!(
+            request.source,
+            crate::RequestSource::CliTranscribe | crate::RequestSource::ServerTranscribe
+        )
 }
 
 fn resolve_native_longform_policy(
@@ -8120,6 +8162,59 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn cohere_v2_official_file_policy_keeps_live_speaker_and_explicit_paths_shared() {
+        let mut request = TranscriptionRequest::new("fixture.wav", "cohere");
+        let architecture = crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID;
+        for source in [
+            crate::RequestSource::CliTranscribe,
+            crate::RequestSource::ServerTranscribe,
+        ] {
+            request.source = source;
+            assert!(uses_cohere_v2_default_file_policy(
+                &request,
+                SpeakerPlan::Off,
+                architecture
+            ));
+        }
+        for source in [
+            crate::RequestSource::CliLive,
+            crate::RequestSource::ServerRealtime,
+            crate::RequestSource::ServerTranslate,
+            crate::RequestSource::CliBenchSuite,
+            crate::RequestSource::Ffi,
+            crate::RequestSource::Unspecified,
+        ] {
+            request.source = source;
+            assert!(!uses_cohere_v2_default_file_policy(
+                &request,
+                SpeakerPlan::Off,
+                architecture
+            ));
+        }
+        request.source = crate::RequestSource::CliTranscribe;
+        assert!(!uses_cohere_v2_default_file_policy(
+            &request,
+            SpeakerPlan::External,
+            architecture
+        ));
+        assert!(!uses_cohere_v2_default_file_policy(
+            &request,
+            SpeakerPlan::Off,
+            "whisper"
+        ));
+        request.longform = Some(crate::LongFormOptions::default());
+        assert!(!uses_cohere_v2_default_file_policy(
+            &request,
+            SpeakerPlan::Off,
+            architecture
+        ));
+        let explicit =
+            resolve_native_longform_policy(request.longform.as_ref(), 69.0, architecture);
+        assert_eq!(explicit.options.mode, LongFormMode::Auto);
+        assert_eq!(explicit.options.max_chunk_seconds, 30.0);
+    }
+
     /// A `SharedWindow` family is untouched by the scoped-slice rule.
     #[test]
     fn shared_window_family_keeps_the_generic_longform_window() {
@@ -8538,16 +8633,23 @@ mod tests {
             );
             match descriptor.longform_max_safe_chunk_seconds() {
                 Some(max_safe_chunk_seconds) => {
+                    let expected_ceiling = if descriptor.identity.model_architecture
+                        == crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID
+                    {
+                        35.0
+                    } else {
+                        DEFAULT_ENCODER_SAFE_CHUNK_SECONDS
+                    };
                     assert_eq!(
-                        max_safe_chunk_seconds, DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                        "'{}' GlobalQuadratic ceiling must be the shared default absent a cited \
+                        max_safe_chunk_seconds, expected_ceiling,
+                        "'{}' GlobalQuadratic ceiling must match the shared default or its cited \
                          upstream override",
                         descriptor.identity.model_architecture
                     );
                     assert_eq!(
                         resolution.options.max_chunk_seconds,
-                        max_safe_chunk_seconds,
-                        "'{}' must resolve max_chunk_seconds to exactly {max_safe_chunk_seconds}, got {}",
+                        expected_ceiling.min(DEFAULT_ENCODER_SAFE_CHUNK_SECONDS),
+                        "'{}' must resolve max_chunk_seconds to the tighter encoder/decode ceiling, got {}",
                         descriptor.identity.model_architecture,
                         resolution.options.max_chunk_seconds
                     );

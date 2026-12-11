@@ -138,6 +138,69 @@ pub(crate) static COHERE_TRANSCRIBE_HPARAM_SCHEMA: &[&str] = &[
     COHERE_TRANSCRIBE_AUDIO_WIN_LENGTH_KEY,
 ];
 
+// ── Cohere Transcribe 2 hparam keys ─────────────────────────────────────────
+
+/// Hugging Face identifies the new checkpoint family as `cohere_asr_v2`.
+/// Keep its runtime metadata namespace separate from the older Cohere
+/// Transcribe importer: the two checkpoints use different tensor layouts and
+/// decoder contracts even though both are multilingual Conformer ASR models.
+pub(crate) const COHERE_V2_ARCHITECTURE_VALUE: &str = "cohere_asr_v2";
+pub(crate) const COHERE_V2_VOCAB_SIZE_KEY: &str = "cohere_v2.vocab_size";
+pub(crate) const COHERE_V2_ENCODER_LAYERS_KEY: &str = "cohere_v2.encoder.n_layers";
+pub(crate) const COHERE_V2_ENCODER_D_MODEL_KEY: &str = "cohere_v2.encoder.d_model";
+pub(crate) const COHERE_V2_ENCODER_HEADS_KEY: &str = "cohere_v2.encoder.n_heads";
+pub(crate) const COHERE_V2_ENCODER_HEAD_DIM_KEY: &str = "cohere_v2.encoder.head_dim";
+pub(crate) const COHERE_V2_ENCODER_FFN_DIM_KEY: &str = "cohere_v2.encoder.ffn_dim";
+pub(crate) const COHERE_V2_ENCODER_CONV_KERNEL_KEY: &str = "cohere_v2.encoder.conv_kernel";
+pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY: &str =
+    "cohere_v2.encoder.subsampling_channels";
+pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY: &str =
+    "cohere_v2.encoder.subsampling_factor";
+pub(crate) const COHERE_V2_DECODER_LAYERS_KEY: &str = "cohere_v2.decoder.n_layers";
+pub(crate) const COHERE_V2_DECODER_D_MODEL_KEY: &str = "cohere_v2.decoder.d_model";
+pub(crate) const COHERE_V2_DECODER_HEADS_KEY: &str = "cohere_v2.decoder.n_heads";
+pub(crate) const COHERE_V2_DECODER_KV_HEADS_KEY: &str = "cohere_v2.decoder.n_kv_heads";
+pub(crate) const COHERE_V2_DECODER_HEAD_DIM_KEY: &str = "cohere_v2.decoder.head_dim";
+pub(crate) const COHERE_V2_DECODER_FFN_DIM_KEY: &str = "cohere_v2.decoder.ffn_dim";
+pub(crate) const COHERE_V2_DECODER_MAX_CONTEXT_KEY: &str = "cohere_v2.decoder.max_ctx";
+pub(crate) const COHERE_V2_DECODER_START_TOKEN_ID_KEY: &str = "cohere_v2.decoder.start_token_id";
+pub(crate) const COHERE_V2_DECODER_BOS_TOKEN_ID_KEY: &str = "cohere_v2.decoder.bos_token_id";
+pub(crate) const COHERE_V2_DECODER_EOS_TOKEN_ID_KEY: &str = "cohere_v2.decoder.eos_token_id";
+pub(crate) const COHERE_V2_DECODER_PAD_TOKEN_ID_KEY: &str = "cohere_v2.decoder.pad_token_id";
+pub(crate) const COHERE_V2_AUDIO_SAMPLE_RATE_KEY: &str = "cohere_v2.audio.sample_rate";
+pub(crate) const COHERE_V2_AUDIO_MELS_COUNT_KEY: &str = "cohere_v2.audio.n_mels";
+pub(crate) const COHERE_V2_AUDIO_N_FFT_KEY: &str = "cohere_v2.audio.n_fft";
+pub(crate) const COHERE_V2_AUDIO_HOP_LENGTH_KEY: &str = "cohere_v2.audio.hop_length";
+pub(crate) const COHERE_V2_AUDIO_WIN_LENGTH_KEY: &str = "cohere_v2.audio.win_length";
+
+pub(crate) static COHERE_V2_HPARAM_SCHEMA: &[&str] = &[
+    COHERE_V2_VOCAB_SIZE_KEY,
+    COHERE_V2_ENCODER_LAYERS_KEY,
+    COHERE_V2_ENCODER_D_MODEL_KEY,
+    COHERE_V2_ENCODER_HEADS_KEY,
+    COHERE_V2_ENCODER_HEAD_DIM_KEY,
+    COHERE_V2_ENCODER_FFN_DIM_KEY,
+    COHERE_V2_ENCODER_CONV_KERNEL_KEY,
+    COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY,
+    COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY,
+    COHERE_V2_DECODER_LAYERS_KEY,
+    COHERE_V2_DECODER_D_MODEL_KEY,
+    COHERE_V2_DECODER_HEADS_KEY,
+    COHERE_V2_DECODER_KV_HEADS_KEY,
+    COHERE_V2_DECODER_HEAD_DIM_KEY,
+    COHERE_V2_DECODER_FFN_DIM_KEY,
+    COHERE_V2_DECODER_MAX_CONTEXT_KEY,
+    COHERE_V2_DECODER_START_TOKEN_ID_KEY,
+    COHERE_V2_DECODER_BOS_TOKEN_ID_KEY,
+    COHERE_V2_DECODER_EOS_TOKEN_ID_KEY,
+    COHERE_V2_DECODER_PAD_TOKEN_ID_KEY,
+    COHERE_V2_AUDIO_SAMPLE_RATE_KEY,
+    COHERE_V2_AUDIO_MELS_COUNT_KEY,
+    COHERE_V2_AUDIO_N_FFT_KEY,
+    COHERE_V2_AUDIO_HOP_LENGTH_KEY,
+    COHERE_V2_AUDIO_WIN_LENGTH_KEY,
+];
+
 // ── parakeet-ctc (FastConformer-CTC) hparam schema (goal-1) ──────────────────
 pub(crate) static PARAKEET_CTC_HPARAM_SCHEMA: &[&str] = &[
     "parakeet.n_layers",

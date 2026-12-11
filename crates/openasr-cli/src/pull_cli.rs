@@ -52,7 +52,7 @@ pub(crate) fn pull(
     let source_pref = match options.source {
         Some(source) => DownloadSourcePref::parse_env_value(source)
             .ok_or_else(|| anyhow::anyhow!("Unsupported download source '{source}'"))?,
-        None => config.download_source.clone(),
+        None => config.effective_download_source(),
     };
     let source_chain = resolve_chain(&source_pref);
 
@@ -251,6 +251,24 @@ pub(crate) fn ensure_asr_model_installed(
         return Ok(());
     }
 
+    // Model aliases live in the signed catalog. An installed pack must work
+    // offline and without a TTY. An unavailable remote cache is a miss here;
+    // only the consented download path below may contact its origin.
+    if !packs.is_empty()
+        && let Ok(catalog) = crate::catalog_cli::load_cli_model_catalog_for_run(&home, true)
+            .and_then(|local| crate::native_segment_cli::native_catalog_or_embedded(local, &home))
+        && resolve_launch_pack(
+            &packs,
+            &LaunchPackRequest {
+                catalog: Some(&catalog),
+                ..local_probe
+            },
+        )
+        .is_ok()
+    {
+        return Ok(());
+    }
+
     if consent.offline {
         return Err(CliExit::new(
             ExitCode::ModelNotInstalled,
@@ -359,7 +377,7 @@ fn perform_consent_pull(
 ) -> Result<InstalledPack> {
     let mut reporter = crate::progress::PullReporter::new(&resolved.pull);
     let progress = |event| reporter.on(event);
-    let source_chain = resolve_chain(&config.download_source);
+    let source_chain = resolve_chain(&config.effective_download_source());
     perform_consent_pull_with_installer(|| {
         Ok(PullModelPackRequest::new(resolved, home)
             .execution_services(native_execution_services.as_ref())

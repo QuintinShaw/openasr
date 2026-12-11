@@ -35,7 +35,7 @@ use openasr_core::{
     SessionCapabilitiesEvent, SpeechBoundaryEvent, TranscriptLifecycleResult, TranscriptSegmentId,
     TranscriptUpdate, TranscriptUtteranceId, Transcription, VadConfig, VadMode,
     VadSpeechStartedEvent, VadSpeechStoppedEvent, VadState, WordTimestamp,
-    native_runtime_model_adapter_for_path, parse_model_ref,
+    native_runtime_model_adapter_for_path,
     realtime::history::{
         DaemonHistoryKind, DaemonHistoryProvenance, DaemonHistoryRecord, DaemonHistoryStore,
     },
@@ -170,7 +170,11 @@ pub(crate) async fn stream_transcription(
     task_override: Option<openasr_core::TranscriptionTask>,
 ) -> Result<Response, ApiError> {
     let home = distribution.openasr_home()?;
-    let catalog = super::load_runtime_model_catalog(distribution.catalog_source(), &home)?;
+    let catalog = if runtime.backend == openasr_core::BackendKind::Mock {
+        super::load_runtime_model_catalog(distribution.catalog_source(), &home)?
+    } else {
+        None
+    };
     let mut parsed =
         parse_transcription_multipart(multipart, runtime.backend, catalog.as_ref()).await?;
     if remote_compute_client {
@@ -976,6 +980,10 @@ fn resolve_model(
     distribution: &DistributionContext,
     model: &str,
 ) -> Result<String, String> {
+    if runtime.backend == openasr_core::BackendKind::Native {
+        return super::resolve_native_request_ref(model, "session.model");
+    }
+
     let catalog = if distribution.catalog_source().is_some() {
         let home = distribution
             .openasr_home()
@@ -986,24 +994,9 @@ fn resolve_model(
         None
     };
     let registry = runtime_registry(catalog.as_ref()).map_err(|error| error.to_string())?;
-    match runtime.backend {
-        openasr_core::BackendKind::Mock => {
-            let resolved = resolve_runtime_model_ref(&registry, catalog.as_ref(), model)
-                .map_err(super::api_runtime_model_resolution_error)?;
-            Ok(resolved.model_id)
-        }
-        openasr_core::BackendKind::Native => {
-            parse_model_ref(model).map_err(|error| {
-                format!("Native backend requires a valid model id in session.model: {error}")
-            })?;
-            if super::is_retired_native_model_ref(model) {
-                return Err(format!(
-                    "Model '{model}' is a retired legacy metadata id and is not executable in native mode."
-                ));
-            }
-            Ok(model.to_string())
-        }
-    }
+    let resolved = resolve_runtime_model_ref(&registry, catalog.as_ref(), model)
+        .map_err(super::api_runtime_model_resolution_error)?;
+    Ok(resolved.model_id)
 }
 
 fn realtime_error_code_for_api_error(error: &ApiError) -> RealtimeErrorCode {

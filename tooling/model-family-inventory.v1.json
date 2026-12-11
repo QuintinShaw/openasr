@@ -148,6 +148,150 @@
       }
     },
     {
+      "catalog_family_id": "cohere-transcribe-v2",
+      "model_family": "cohere-transcribe-v2",
+      "model_architecture": "cohere-transcribe-v2",
+      "runtime_architecture_aliases": [
+        "cohere_asr_v2",
+        "cohere-transcribe-v2"
+      ],
+      "adapter_id": "cohere-transcribe-v2.ggml.v1",
+      "module_slug": "cohere_v2",
+      "language": {
+        "policy": "detect-and-selects-via-prompt",
+        "default_language": null,
+        "reject_reason": null,
+        "languages": [
+          "ar",
+          "de",
+          "el",
+          "en",
+          "es",
+          "fr",
+          "it",
+          "ja",
+          "ko",
+          "nl",
+          "pl",
+          "pt",
+          "vi",
+          "zh"
+        ],
+        "dialect_mode": "not-advertised",
+        "selectable_dialect_codes": []
+      },
+      "pack": {
+        "audio_frontend_id": "cohere-transcribe-v2.logmel128.16khz.mono.v0",
+        "decode_policy_id": "cohere-transcribe-v2.greedy.seq2seq.v1",
+        "runtime_tensor_contract_id": "cohere-transcribe-v2.runtime-tensors.v1",
+        "tokenizer_id": "cohere-transcribe-v2.spm.v1",
+        "hparam_schema": [
+          "cohere_v2.vocab_size",
+          "cohere_v2.encoder.n_layers",
+          "cohere_v2.encoder.d_model",
+          "cohere_v2.encoder.n_heads",
+          "cohere_v2.encoder.head_dim",
+          "cohere_v2.encoder.ffn_dim",
+          "cohere_v2.encoder.conv_kernel",
+          "cohere_v2.encoder.subsampling_channels",
+          "cohere_v2.encoder.subsampling_factor",
+          "cohere_v2.decoder.n_layers",
+          "cohere_v2.decoder.d_model",
+          "cohere_v2.decoder.n_heads",
+          "cohere_v2.decoder.n_kv_heads",
+          "cohere_v2.decoder.head_dim",
+          "cohere_v2.decoder.ffn_dim",
+          "cohere_v2.decoder.max_ctx",
+          "cohere_v2.decoder.start_token_id",
+          "cohere_v2.decoder.bos_token_id",
+          "cohere_v2.decoder.eos_token_id",
+          "cohere_v2.decoder.pad_token_id",
+          "cohere_v2.audio.sample_rate",
+          "cohere_v2.audio.n_mels",
+          "cohere_v2.audio.n_fft",
+          "cohere_v2.audio.hop_length",
+          "cohere_v2.audio.win_length"
+        ],
+        "importer": {
+          "kind": "core-convert",
+          "symbol": "convert_local_cohere_v2_source_to_runtime_pack",
+          "relative_path": null
+        }
+      },
+      "execution": {
+        "executor_component_id": "cohere-transcribe-v2.ggml.executor.v1",
+        "executor": "dedicated-runtime-executor-v1",
+        "execution_capabilities": {
+          "cpu": true,
+          "providers": [
+            {
+              "provider": "cuda",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "metal",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "fresh_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "vulkan",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            }
+          ]
+        },
+        "streaming_partial_granularity": "revisable-snapshot",
+        "speaker_segmentation": "external",
+        "emits_punctuation": true,
+        "supports_phrase_bias": true,
+        "phrase_bias_strategy": "always",
+        "phrase_bias_required_tensor": null,
+        "supports_translation_task": false,
+        "supports_source_language_hint": true,
+        "adapter_binding": "unsupported",
+        "prepared_runtime": "family-owned",
+        "word_timestamp_strategy": "decode-invariant",
+        "invocation_span": {
+          "policy": "elastic",
+          "max_seconds": null
+        }
+      },
+      "topology": {
+        "decode_driver": "shared-seq2seq-greedy",
+        "decode_driver_reason": null,
+        "block_stack": "architecture-graph",
+        "block_stack_reason": "Cohere Transcribe 2 uses a dedicated graph for RMSNorm/QK-normalized RoPE/SwiGLU FastConformer encoder and GQA decoder bindings.",
+        "decoder_state": "encoder-decoder-self-and-cross-attention-kv"
+      },
+      "optimization": {
+        "prefer_cpu_decoder_for_multichunk_metal": false,
+        "auto_gpu_policy": "all-backends",
+        "encoder_attention_span": "global-quadratic",
+        "encoder_attention_max_safe_chunk_seconds": 35.0
+      },
+      "quantization": {
+        "tensor_classification": "semantic-roles-v1",
+        "quantized_axis": "first"
+      },
+      "conformance": {
+        "profile_id": "cohere-transcribe-v2",
+        "reference_dumper_source": "tooling/cohere-v2-reference-dumper/dump_golden.py"
+      }
+    },
+    {
       "catalog_family_id": "dolphin",
       "model_family": "dolphin",
       "model_architecture": "dolphin-ebranchformer-ctc-attention",

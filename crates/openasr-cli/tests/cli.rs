@@ -2743,6 +2743,64 @@ fn pull_installs_local_pack_from_catalog_reference() {
 }
 
 #[test]
+fn offline_transcription_resolves_an_installed_signed_catalog_alias() {
+    let home = temp_home();
+    let temp = tempfile::tempdir().unwrap();
+    let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
+    write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
+    let bytes = std::fs::read(&pack).unwrap();
+    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let catalog = temp.path().join("catalog.json");
+    write_catalog_models_fixture(
+        &catalog,
+        vec![catalog_model_fixture(
+            "moonshine-tiny",
+            "Moonshine Tiny",
+            "moonshine",
+            vec!["signed-test-alias"],
+            "tiny",
+            "MIT",
+            "https://huggingface.co/UsefulSensors/moonshine-tiny",
+            "permissive",
+            &sha,
+            bytes.len() as u64,
+        )],
+    );
+    let url = format!("file://{}", catalog.display());
+    openasr_with_home(home.path())
+        .env("OPENASR_CATALOG_URL", &url)
+        .args([
+            "pull",
+            "moonshine-tiny:q8",
+            "--from",
+            pack.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    let run = |model: &str| {
+        openasr_with_home(home.path())
+            .env("OPENASR_CATALOG_URL", &url)
+            .env("OPENASR_GGML_BACKEND", "cpu")
+            .args([
+                "transcribe",
+                sample_wav_fixture_path().to_str().unwrap(),
+                "--offline",
+                "--model",
+                model,
+            ])
+            .assert()
+    };
+    // This metadata fixture exercises installation and dispatch; its tensors
+    // are synthetic. Pin the canonical identity actually sent to the executor.
+    for model in ["moonshine-tiny:q8", "signed-test-alias:q8"] {
+        run(model).stderr(predicate::str::contains(
+            "source=cli_transcribe model=moonshine-tiny:q8_0 ",
+        ));
+    }
+    run("signed-test-alias:q4").code(4);
+}
+
+#[test]
 fn pull_without_catalog_url_flag_honors_openasr_catalog_url() {
     let home = temp_home();
     let temp = tempfile::tempdir().expect("tempdir");
