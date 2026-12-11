@@ -3231,7 +3231,8 @@ fn backend_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
 fn qualification_archive_uses_signed_url_fallback_and_exact_unpacked_identity() {
     let temp = tempfile::tempdir().unwrap();
     let payload = b"signed runtime";
-    let archive = backend_zip_bytes(&[("runtime.dll", payload)]);
+    let member = "runtime/bin/runtime.dll";
+    let archive = backend_zip_bytes(&[(member, payload)]);
     let artifact = QualificationArtifact {
         file_name: "vendor.zip".to_string(),
         format: QualificationArtifactFormat::ZipArchive,
@@ -3240,7 +3241,7 @@ fn qualification_archive_uses_signed_url_fallback_and_exact_unpacked_identity() 
         unpacked_size_bytes: Some(payload.len() as u64),
         unpacked_tree_sha256: Some(materialized_tree_sha256(&[
             InstalledBackendMaterializedFile {
-                relative_path: "runtime.dll".to_string(),
+                relative_path: member.to_string(),
                 sha256: sha256_hex(payload),
                 size_bytes: payload.len() as u64,
             },
@@ -3277,8 +3278,9 @@ fn qualification_archive_uses_signed_url_fallback_and_exact_unpacked_identity() 
         ]
     );
     assert_eq!(prepared.materialized_files.len(), 1);
+    assert_eq!(prepared.materialized_files[0].relative_path, member);
     assert_eq!(
-        fs::read(prepared.payload_root.join("runtime.dll")).unwrap(),
+        fs::read(prepared.payload_root.join(member)).unwrap(),
         payload
     );
 }
@@ -3375,6 +3377,8 @@ fn qualification_archive_rejects_a_signed_unpacked_size_that_does_not_match() {
 fn backend_archive_rejects_windows_unsafe_and_case_colliding_entries_before_materializing() {
     for entries in [
         vec![("vendor/CON.dll", b"bad".as_slice())],
+        vec![(r"vendor\runtime.dll", b"bad".as_slice())],
+        vec![("vendor/../runtime.dll", b"bad".as_slice())],
         vec![
             ("vendor/Runtime.dll", b"one".as_slice()),
             ("vendor/runtime.DLL", b"two".as_slice()),

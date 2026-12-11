@@ -33,7 +33,8 @@
     "target": "x86_64-pc-windows-msvc",
     "asset": "windows-x86_64",
     "binary_name": "openasr.exe",
-    "archive_ext": "zip"
+    "archive_ext": "zip",
+    "distribution": "host"
   },
   {
     "os": "windows-latest",

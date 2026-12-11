@@ -30,7 +30,8 @@ use crate::{
     QualificationProvider, VerifiedQualificationManifest, atomic_file,
     pull::{
         PreparedQualificationArchive, PreparedQualificationFile, file_size_and_sha256,
-        prepare_qualification_release_artifacts, reject_qualification_file_links,
+        installed_backend_relative_path, prepare_qualification_release_artifacts,
+        reject_qualification_file_links,
     },
 };
 
@@ -1075,16 +1076,8 @@ fn collect_bound_host_files(
             )));
         }
         reject_qualification_file_links(&path)?;
-        let relative = path.strip_prefix(root).map_err(|_| {
-            QualificationRuntimeError::BinaryBundle(
-                "bundle file escaped the running executable directory".to_string(),
-            )
-        })?;
-        let relative = relative.to_str().ok_or_else(|| {
-            QualificationRuntimeError::BinaryBundle(
-                "running bundle contains a non-UTF-8 path".to_string(),
-            )
-        })?;
+        // Compare both the extracted tree and the running bundle with portable manifest keys.
+        let relative = installed_backend_relative_path(root, &path)?;
         let (size_bytes, sha256) = file_size_and_sha256(&path)?;
         if files
             .insert(relative.to_lowercase(), (path, size_bytes, sha256))
@@ -1259,12 +1252,16 @@ mod tests {
             &[
                 ("release/openasr.exe", b"host"),
                 ("release/ggml.dll", b"runtime"),
+                ("release/docs/FAQ.md", b"docs"),
             ],
         );
+        verify_prepared_archive_tree(&bundle).unwrap();
         let extracted = temp.path().join("extracted");
         fs::create_dir(&extracted).unwrap();
         fs::write(extracted.join("openasr.exe"), b"host").unwrap();
         fs::write(extracted.join("ggml.dll"), b"runtime").unwrap();
+        fs::create_dir(extracted.join("docs")).unwrap();
+        fs::write(extracted.join("docs").join("FAQ.md"), b"docs").unwrap();
         let binary = QualificationBinaryArtifact {
             file_name: "openasr.exe".to_string(),
             sha256: format!("{:x}", Sha256::digest(b"host")),
@@ -1274,7 +1271,7 @@ mod tests {
                 format: crate::QualificationArtifactFormat::ZipArchive,
                 sha256: "0".repeat(64),
                 size_bytes: 1,
-                unpacked_size_bytes: Some(11),
+                unpacked_size_bytes: Some(15),
                 unpacked_tree_sha256: Some("1".repeat(64)),
                 urls: vec!["https://example.invalid/host.zip".to_string()],
             },
@@ -1282,7 +1279,8 @@ mod tests {
 
         let bound =
             verify_binary_bundle_at_path(&bundle, &binary, &extracted.join("openasr.exe")).unwrap();
-        assert_eq!(bound.len(), 2);
+        assert_eq!(bound.len(), 3);
+        assert!(bound.iter().any(|file| file.relative_path == "docs/FAQ.md"));
 
         fs::write(extracted.join("ggml.dll"), b"changed").unwrap();
         assert!(matches!(

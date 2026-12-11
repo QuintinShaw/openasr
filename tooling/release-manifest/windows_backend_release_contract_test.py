@@ -57,14 +57,42 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertEqual(body.get("distribution"), distribution)
         self.assertIsNot(body.get("experimental"), True)
 
-    def test_terminal_host_and_target_scoped_provider_legs_are_release_blocking(self) -> None:
-        self.assert_matrix_leg(
-            "x86_64-pc-windows-msvc-neutral",
-            asset="windows-x86_64-neutral",
-            features=None,
-            provider=None,
-            distribution="host",
+    def test_both_windows_x64_archives_use_the_neutral_host_packaging_path(self) -> None:
+        for target, asset in (
+            ("x86_64-pc-windows-msvc", "windows-x86_64"),
+            ("x86_64-pc-windows-msvc-neutral", "windows-x86_64-neutral"),
+        ):
+            with self.subTest(asset=asset):
+                self.assert_matrix_leg(
+                    target,
+                    asset=asset,
+                    features=None,
+                    provider=None,
+                    distribution="host",
+                )
+                row = next(row for row in self.matrix if row["target"] == target)
+                self.assertFalse(row.get("rust_target"))
+
+        signed = self.workflow.split("      - name: Sign Windows binaries", 1)[1]
+        package = signed.split("      - name: Package archive\n", 1)[1].split(
+            "      - name: Build deterministic vendor archive", 1
+        )[0]
+        rebuild_guard = 'if ("${{ matrix.distribution }}" -eq "host") {'
+        doctor_guard = (
+            'if ("${{ matrix.distribution }}" -eq "host" '
+            '-and "${{ matrix.rust_target }}" -eq "") {'
         )
+        markers = (
+            rebuild_guard,
+            "backend_catalog.py bundle",
+            doctor_guard,
+            '$doctor = & "$env:DIST_DIR\\${{ matrix.binary_name }}" doctor',
+            "Compress-Archive",
+        )
+        offsets = [package.index(marker) for marker in markers]
+        self.assertEqual(offsets, sorted(offsets))
+
+    def test_target_scoped_provider_legs_are_release_blocking(self) -> None:
         self.assert_matrix_leg(
             "x86_64-pc-windows-msvc-vulkan-generic-plugin",
             asset="windows-x86_64-vulkan-generic-plugin",

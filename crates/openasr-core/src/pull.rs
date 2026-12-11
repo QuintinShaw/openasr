@@ -5126,7 +5126,10 @@ fn materialized_tree_sha256(files: &[InstalledBackendMaterializedFile]) -> Strin
     format!("{:x}", hasher.finalize())
 }
 
-fn installed_backend_relative_path(root: &Path, path: &Path) -> Result<String, PullError> {
+pub(crate) fn installed_backend_relative_path(
+    root: &Path,
+    path: &Path,
+) -> Result<String, PullError> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| PullError::BackendFilePreflight {
@@ -7932,26 +7935,22 @@ fn extract_backend_archive_with_expected_size(
                 reason: format!("could not decode zip entry {index} name: {error}"),
             })?
             .into_owned();
-        // enclosed_name() is None for any absolute / `..`-traversal path.
-        let Some(relative) = entry.enclosed_name().map(|path| path.to_path_buf()) else {
-            return Err(PullError::BackendFilePreflight {
-                path: zip_path.to_path_buf(),
-                reason: format!("zip entry '{entry_name}' escapes the extraction dir"),
-            });
-        };
-        let relative_text = relative
-            .to_str()
-            .ok_or_else(|| PullError::BackendFilePreflight {
-                path: zip_path.to_path_buf(),
-                reason: format!("zip entry '{entry_name}' has a non-UTF-8 path"),
-            })?;
-        validate_safe_relative_path("backend archive entry", relative_text).map_err(|reason| {
+        // ZIP names use '/' even on Windows. A directory entry ends in '/'.
+        let portable = entry_name.strip_suffix('/').unwrap_or(&entry_name);
+        validate_safe_relative_path("backend archive entry", portable).map_err(|reason| {
             PullError::BackendFilePreflight {
                 path: zip_path.to_path_buf(),
                 reason,
             }
         })?;
-        if !seen_paths.insert(relative_text.to_lowercase()) {
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(PullError::BackendFilePreflight {
+                path: zip_path.to_path_buf(),
+                reason: format!("zip entry '{entry_name}' escapes the extraction dir"),
+            });
+        };
+        // Compare the normalized destinations, including on case-insensitive volumes.
+        if !seen_paths.insert(relative.to_string_lossy().to_lowercase()) {
             return Err(PullError::BackendFilePreflight {
                 path: zip_path.to_path_buf(),
                 reason: format!(
