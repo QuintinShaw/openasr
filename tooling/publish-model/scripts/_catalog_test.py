@@ -139,7 +139,7 @@ class ModelFamilyInventoryTest(unittest.TestCase):
 
         self.assertEqual(
             phrase_bias_strategies,
-            {"unsupported", "always", "requires-tensor"},
+            {"unsupported", "always", "prompt-only", "requires-tensor"},
         )
         self.assertEqual(
             word_timestamp_strategies,

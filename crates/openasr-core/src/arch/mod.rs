@@ -796,6 +796,7 @@ pub(crate) enum OpenAsrDecoderStateTopology {
 pub enum OpenAsrPhraseBiasStrategy {
     Unsupported,
     Always,
+    PromptOnly,
     RequiresTensor { tensor_name: &'static str },
 }
 
@@ -3163,7 +3164,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
             execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
+            phrase_bias: OpenAsrPhraseBiasStrategy::PromptOnly,
             supports_translation_task: false,
             supports_source_language_hint: false,
             adapter_binding: GgmlAdapterBindingStrategy::Unsupported,

@@ -15,7 +15,7 @@ use crate::models::oasr_metadata::{
     TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY,
     required_metadata_string, required_metadata_string_array, required_metadata_u32,
 };
-use crate::models::phrase_bias_decode::{PhraseBiasTokenEncoder, encode_bpe_phrase_bias_variants};
+use crate::models::phrase_bias_decode::PhraseBiasTokenEncoder;
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 use super::runtime_contract::{
@@ -176,6 +176,10 @@ impl MossTdTokenizer {
         })
     }
 
+    pub(super) fn contains_prompt_special_token(&self, text: &str) -> bool {
+        self.bpe.contains_prompt_special_token(text)
+    }
+
     pub fn encode_prompt_text(&self, text: &str) -> Result<Vec<u32>, NativeAsrError> {
         self.bpe.encode_prompt_text(text)
     }
@@ -184,14 +188,8 @@ impl MossTdTokenizer {
 impl BuiltinSeq2SeqDecodePolicyTokenSource for MossTdTokenizer {}
 
 impl PhraseBiasTokenEncoder for MossTdTokenizer {
-    fn encode_phrase_bias_tokens(&self, phrase: &str) -> Result<Option<Vec<u32>>, String> {
-        self.encode_prompt_text(phrase)
-            .map(Some)
-            .map_err(|error| error.to_string())
-    }
-
-    fn encode_phrase_bias_variants(&self, phrase: &str) -> Result<Option<Vec<Vec<u32>>>, String> {
-        encode_bpe_phrase_bias_variants(phrase, |text| self.encode_prompt_text(text)).map(Some)
+    fn encode_phrase_bias_tokens(&self, _phrase: &str) -> Result<Option<Vec<u32>>, String> {
+        Ok(None)
     }
 }
 

@@ -1464,12 +1464,14 @@ impl MossTdGgmlExecutor {
             }
         };
 
-        let decode_prompt =
-            build_moss_td_decode_prompt(&tokenizer, audio_token_count).map_err(|error| {
-                MossTdExecutorError::DecodePromptFailed {
-                    reason: error.to_string(),
-                }
-            })?;
+        let decode_prompt = build_moss_td_decode_prompt(
+            &tokenizer,
+            audio_token_count,
+            request.request_options.phrase_bias.as_ref(),
+        )
+        .map_err(|error| MossTdExecutorError::DecodePromptFailed {
+            reason: error.to_string(),
+        })?;
 
         // Fail closed up front when this call's prompt plus the configured
         // decode budget cannot fit the decoder's KV context. The shared native
@@ -1579,9 +1581,9 @@ impl MossTdGgmlExecutor {
             }
         };
         // Normalize the model's own inline `[start][end][SNN]` markup into the
-        // engine's shared segment representation. The decode prompt is fixed,
-        // so the markers are written whether or not the request asked for
-        // speakers: stripping them from the transcript is this layer's job, and
+        // engine's shared segment representation. The prompt always asks for
+        // markers, including when speaker labels are disabled. This layer strips
+        // the markup from the transcript, and
         // `in_decoder_speakers` decides only whether the recording-local
         // `SPEAKER_NN` labels survive. See `speaker_segments`'s module doc for
         // the grammar, the fail-closed policy, and the degrade shape.
@@ -1634,7 +1636,7 @@ impl GgmlAsrViewExecutor for MossTdGgmlExecutor {
     }
 
     fn supports_phrase_bias(&self) -> bool {
-        false
+        true
     }
 
     fn decoder_state_contract(

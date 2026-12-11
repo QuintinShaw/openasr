@@ -161,6 +161,10 @@ impl Gpt2BpeTable {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
+    pub(crate) fn contains_prompt_special_token(&self, text: &str) -> bool {
+        find_next_special_token_boundary(text, 0, &self.token_to_id) < text.len()
+    }
+
     pub(crate) fn encode_prompt_text(&self, text: &str) -> Result<Vec<u32>, NativeAsrError> {
         encode_prompt_text(text, &self.token_to_id, &self.merge_rank, self.family)
     }

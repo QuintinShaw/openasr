@@ -64,13 +64,16 @@ pub(crate) fn plan_moss_td_decoder_state(
                 reason: error.to_string(),
             }
         })?;
-    let fixed_prompt_tokens = super::decode_prompt::moss_td_fixed_prompt_token_count(&tokenizer)
-        .map_err(
-            |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            },
-        )?;
+    let fixed_prompt_tokens = super::decode_prompt::moss_td_fixed_prompt_token_count(
+        &tokenizer,
+        input.request_options.phrase_bias.as_ref(),
+    )
+    .map_err(
+        |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+            family,
+            reason: error.to_string(),
+        },
+    )?;
     let geometry = moss_td_kv_geometry(&decoder);
     let spec = crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
         input.backend,

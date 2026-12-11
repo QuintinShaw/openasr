@@ -81,7 +81,13 @@ for the code map and [Roadmap](ROADMAP.md) for development priorities.
   the phrase *list* is the only signal it honors, and CTC prefix-beam n-best
   generation still runs over the un-biased encoder output (only the
   attention-rescoring decoder input is biased), matching the upstream
-  reference decode.
+  reference decode. MOSS-Transcribe-Diarize appends the hotword list to its
+  [upstream transcription prompt](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize/blob/main/examples/prompts.md).
+  Use repeated `--hotword` on the CLI or repeated `hotword` or `phrase_bias`
+  fields on the batch API. MOSS rejects explicit boost weights and reserved
+  prompt tokens in hotwords. The standard 128-phrase and character limits
+  apply, and each slice's full prompt and generation must fit the pack's
+  decoder context (at most 8,192 tokens).
 - Granite Speech 4.1 can omit a repeated utterance inside one decode window.
   A 30-second English recording containing two identical utterances produced
   only one in the upstream Transformers bf16/fp16 references and native CPU Q4/Q8.

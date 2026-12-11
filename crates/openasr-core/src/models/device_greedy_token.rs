@@ -49,10 +49,24 @@ pub(crate) fn decode_logits_consumers_for_request(
 ) -> GgmlDecodeLogitsConsumers {
     let debug_logits = adapter_id == crate::arch::COHERE_TRANSCRIBE_GGML_ADAPTER_ID
         && std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_some();
+    let descriptor =
+        crate::arch::OpenAsrArchitectureRegistry::with_builtins().find_by_adapter_id(adapter_id);
+    let prompt_only = descriptor.is_some_and(|descriptor| {
+        descriptor.execution_contract.phrase_bias
+            == crate::arch::OpenAsrPhraseBiasStrategy::PromptOnly
+    });
+    let suppression = descriptor
+        .and_then(|descriptor| descriptor.topology_contract.decode_driver.shared_policy())
+        .is_some_and(|policy| {
+            !matches!(
+                policy.seq2seq_suppression_kind,
+                crate::models::decode_policy_component_registry::BuiltinDecodePolicySeq2SeqSuppressionKind::None
+            )
+        });
     GgmlDecodeLogitsConsumers::new(
-        phrase_bias_active,
+        phrase_bias_active && !prompt_only,
         word_timestamps,
-        suppression_active_for_adapter(adapter_id),
+        suppression,
         debug_logits,
     )
     .with_host_visible(adapter_active)
@@ -86,18 +100,6 @@ pub(crate) fn resolved_runtime_for_family_candidate(
         decode_output_contract_for_adapter(adapter_id),
         logits_consumers,
     )
-}
-
-fn suppression_active_for_adapter(adapter_id: &str) -> bool {
-    crate::arch::OpenAsrArchitectureRegistry::with_builtins()
-        .find_by_adapter_id(adapter_id)
-        .and_then(|descriptor| descriptor.topology_contract.decode_driver.shared_policy())
-        .is_some_and(|policy| {
-            !matches!(
-                policy.seq2seq_suppression_kind,
-                crate::models::decode_policy_component_registry::BuiltinDecodePolicySeq2SeqSuppressionKind::None
-            )
-        })
 }
 
 /// Shared greedy-step finish for every seq2seq family. The graph output
@@ -394,6 +396,18 @@ mod tests {
             resolve_consumers(qwen).output_plan(),
             GgmlDecodeOutputPlan::NativeFirstMaxToken
         );
+    }
+
+    #[test]
+    fn moss_hotwords_do_not_require_complete_logits() {
+        let adapter = crate::arch::MOSS_TD_GGML_ADAPTER_ID;
+        let with_hotwords = decode_logits_consumers_for_request(adapter, true, false, false);
+        let no_hotwords = decode_logits_consumers_for_request(adapter, false, false, false);
+        assert_eq!(
+            resolve_consumers(with_hotwords).output_plan(),
+            resolve_consumers(no_hotwords).output_plan()
+        );
+        assert!(!with_hotwords.requires_complete_logits());
     }
 
     #[test]
