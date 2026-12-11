@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-04T16:42:57+00:00",
+  "generated_at": "2026-12-11T13:54:03+00:00",
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
   "models": [
     {
@@ -1029,6 +1029,218 @@
       "min_core_version": "0.1.17",
       "speaker_source": "external",
       "word_timestamp_source": "forced_aligner"
+    },
+    {
+      "id": "cohere-transcribe-2.0",
+      "kind": "asr-model",
+      "display_name": "Cohere Transcribe 2",
+      "family": "cohere-transcribe-v2",
+      "aliases": [
+        "cohere-transcribe-2",
+        "cohere-v2"
+      ],
+      "pull_alias": "cohere-transcribe-2",
+      "size": "2b",
+      "languages": [
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ],
+      "vendor": "CohereLabs",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0/blob/48365bd792a8542f8a833ee468c261106a9dc80d/README.md",
+      "license_class": "permissive",
+      "hf_repo": "OpenASR/cohere-transcribe-2.0",
+      "hf_revision": "3d6439428a13c81c311126c92f73fc43bd1cded9",
+      "public": true,
+      "min_cli_version": "0.2.1",
+      "recommended_quant": "q8_0",
+      "pull_recommended": "cohere-transcribe-2.0:q8",
+      "prose": {
+        "tagline": "Open-weight 2B speech recognition for 14 languages",
+        "overview": [
+          "Cohere Transcribe 2 is Cohere and Cohere Labs' open-weight, 2B-parameter\nautomatic speech recognition model for 14 languages. Its FastConformer encoder\nuses rotary position embeddings, QK normalization, SwiGLU, and RMSNorm; a\nlightweight Transformer decoder with grouped-query attention generates the\ntranscript. This repository converts the pinned upstream checkpoint into\nOpenASR `.oasr` packs for native local transcription without Python at\ninference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the\nrecommended default.\n\nOn 28 FLEURS recordings across 14 languages, compact Q4_K on Metal matched the official FP16\ntext exactly on 17/28 clips. Normalized character error rate against human\nreferences was 6.41% for compact Q4_K and 6.56% for official FP16 (4,147 characters).\nOpenASR Q8_0 and FP16 matched the official output on all 28 clips."
+        ],
+        "highlights": [
+          "\ud83c\udf99\ufe0f **Dedicated speech recognition** \u2014 a 2B-parameter model trained for multilingual transcription",
+          "\ud83c\udf0d **14 languages** \u2014 Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
+          "\ud83e\uddf1 **FastConformer encoder-decoder** \u2014 rotary position embeddings, QK normalization, SwiGLU, RMSNorm, and grouped-query attention",
+          "\ud83e\udd80 **Native in OpenASR** \u2014 `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan"
+        ]
+      },
+      "quants": [
+        {
+          "quant": "fp16",
+          "suffix": "fp16",
+          "pull": "cohere-transcribe-2.0:fp16",
+          "filename": "cohere-transcribe-2.0-fp16.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0/resolve/3d6439428a13c81c311126c92f73fc43bd1cded9/cohere-transcribe-2.0-fp16.oasr",
+          "sha256": "35a3ac53bec2da85098ddae21690a57f54d5338cab9162bbc663cf1854a0f9cf",
+          "size_bytes": 4255182432,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.18333073481818185,
+            "rtf_metal": 0.05753747354545455,
+            "peak_rss_bytes": 4447830016,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q8_0",
+          "suffix": "q8",
+          "pull": "cohere-transcribe-2.0:q8",
+          "filename": "cohere-transcribe-2.0-q8_0.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0/resolve/3d6439428a13c81c311126c92f73fc43bd1cded9/cohere-transcribe-2.0-q8_0.oasr",
+          "sha256": "91b9bf389b51363e135440d11e8f738644c5ef798c779271a4687a36ff025828",
+          "size_bytes": 2485464672,
+          "recommended": true,
+          "perf": {
+            "rtf_cpu": 0.16645113254545454,
+            "rtf_metal": 0.053390098454545454,
+            "peak_rss_bytes": 2650292224,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q4_k",
+          "suffix": "q4",
+          "pull": "cohere-transcribe-2.0:q4",
+          "filename": "cohere-transcribe-2.0-q4_k.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0/resolve/3d6439428a13c81c311126c92f73fc43bd1cded9/cohere-transcribe-2.0-q4_k.oasr",
+          "sha256": "2993966364a1c63b9fb8f45639ebe5ef0c349b2b96f817da6f3557f6669dfdc1",
+          "size_bytes": 1202465664,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.1686643068181818,
+            "rtf_metal": 0.05534318563636364,
+            "peak_rss_bytes": 1395376128,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        }
+      ],
+      "language_mode": "detect_and_specify",
+      "emits_punctuation": true,
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner",
+      "upstream_release_date": "2026-12-04",
+      "min_core_version": "0.2.1"
+    },
+    {
+      "id": "cohere-transcribe-2.0-nano",
+      "kind": "asr-model",
+      "display_name": "Cohere Transcribe 2 Nano",
+      "family": "cohere-transcribe-v2",
+      "aliases": [
+        "cohere-transcribe-2-nano",
+        "cohere-v2-nano"
+      ],
+      "pull_alias": "cohere-transcribe-2-nano",
+      "size": "0.5b",
+      "languages": [
+        "ar",
+        "de",
+        "el",
+        "en",
+        "es",
+        "fr",
+        "it",
+        "ja",
+        "ko",
+        "nl",
+        "pl",
+        "pt",
+        "vi",
+        "zh"
+      ],
+      "vendor": "CohereLabs",
+      "license": "Apache-2.0",
+      "license_url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/blob/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8/README.md",
+      "license_class": "permissive",
+      "hf_repo": "OpenASR/cohere-transcribe-2.0-nano",
+      "hf_revision": "124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5",
+      "public": true,
+      "min_cli_version": "0.2.1",
+      "recommended_quant": "q8_0",
+      "pull_recommended": "cohere-transcribe-2.0-nano:q8",
+      "prose": {
+        "tagline": "Open-weight 450M speech recognition for 14 languages",
+        "overview": [
+          "Cohere Transcribe 2 Nano is Cohere and Cohere Labs' open-weight, 450M-parameter\nautomatic speech recognition model for 14 languages. It is the smaller sibling\nof Cohere Transcribe 2 and uses the same FastConformer encoder-decoder\narchitecture family. This repository converts the pinned upstream checkpoint\ninto OpenASR `.oasr` packs for native local transcription without Python at\ninference time. OpenASR ships fp16, q8_0, and q4_k builds, with q8_0 as the\nrecommended default.\n\nThe mixed-precision Q4_K download is 402 MB. On a 56-recording\nFLEURS holdout covering all 14 languages, its Metal output matched official\nFP16 on 50 recordings after text normalization. Against human references,\nit made 189 character edits across 5,524 characters (3.42% CER). On a separate\n69.35-second English/Mandarin fixture, it matched the normalized official\nNano transcript."
+        ],
+        "highlights": [
+          "\ud83c\udf99\ufe0f **Compact speech recognition** \u2014 a 450M-parameter model for multilingual transcription",
+          "\ud83c\udf0d **14 languages** \u2014 Arabic, Chinese, English, Japanese, Korean, Vietnamese, and major European languages",
+          "\ud83e\uddf1 **FastConformer encoder-decoder** \u2014 the same architecture family and transcription feature set as Cohere Transcribe 2",
+          "\ud83e\udd80 **Native in OpenASR** \u2014 `.oasr` packs run locally without Python. Q8_0 and Q4_K have also been verified on Linux with NVIDIA T4 CUDA and Vulkan"
+        ]
+      },
+      "quants": [
+        {
+          "quant": "fp16",
+          "suffix": "fp16",
+          "pull": "cohere-transcribe-2.0-nano:fp16",
+          "filename": "cohere-transcribe-2.0-nano-fp16.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano/resolve/124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5/cohere-transcribe-2.0-nano-fp16.oasr",
+          "sha256": "b8949482487afdc729f876f8bbedaed59bbb8e2e9c9847fa8e10964aa3524279",
+          "size_bytes": 886304032,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.05468122727272728,
+            "rtf_metal": 0.022832803,
+            "peak_rss_bytes": 1037041664,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q8_0",
+          "suffix": "q8",
+          "pull": "cohere-transcribe-2.0-nano:q8",
+          "filename": "cohere-transcribe-2.0-nano-q8_0.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano/resolve/124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5/cohere-transcribe-2.0-nano-q8_0.oasr",
+          "sha256": "4861ecb52e7f2f1f168579e5269c7ee4bf5a01c680dc486c4a3e4de4f21a8e6d",
+          "size_bytes": 512011552,
+          "recommended": true,
+          "perf": {
+            "rtf_cpu": 0.0465578409090909,
+            "rtf_metal": 0.020564170454545453,
+            "peak_rss_bytes": 663011328,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        },
+        {
+          "quant": "q4_k",
+          "suffix": "q4",
+          "pull": "cohere-transcribe-2.0-nano:q4",
+          "filename": "cohere-transcribe-2.0-nano-q4_k.oasr",
+          "url": "https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano/resolve/124ca50fe6d50a1e0fb1b678c497456ab5b3d8d5/cohere-transcribe-2.0-nano-q4_k.oasr",
+          "sha256": "4966a06aabb12f6323a9434b0906e1cbfaa6114ac59b319db07745d1daf7815b",
+          "size_bytes": 402058176,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": 0.04700647727272727,
+            "rtf_metal": 0.020991958272727273,
+            "peak_rss_bytes": 550060032,
+            "jfk_wer_vs_fp16": 0.0
+          }
+        }
+      ],
+      "language_mode": "detect_and_specify",
+      "emits_punctuation": true,
+      "speaker_source": "external",
+      "word_timestamp_source": "forced_aligner",
+      "upstream_release_date": "2026-12-04",
+      "min_core_version": "0.2.1"
     },
     {
       "id": "moss-transcribe-diarize",
@@ -5314,6 +5526,354 @@
       ]
     },
     {
+      "id": "cuda-windows-x86_64-72f19f371844-sm_120",
+      "vendor": "cuda",
+      "version": "0.2.1",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_120"
+      ],
+      "min_driver_api": "12.8.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-cuda-sm_120-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_120-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_120-plugin.dll"
+            }
+          ],
+          "sha256": "9909dc1ee1c0aaf87926abc3406e06ef1162ac916731abe54c0494eda1f69fec",
+          "size_bytes": 52364048,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-cuda-runtime-b6076960c919.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-cuda-runtime-b6076960c919.zip"
+            }
+          ],
+          "sha256": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520",
+          "size_bytes": 567519248,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "da52825e4315fab3627b54c9f92a2a9da0384c72f3209d65da80daab2758cbcc"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-72f19f371844-sm_75",
+      "vendor": "cuda",
+      "version": "0.2.1",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_75"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-cuda-sm_75-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_75-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_75-plugin.dll"
+            }
+          ],
+          "sha256": "06b9b9d0a29b880077cf1a5016cac4391bad43e6053d2cf815dd403ec0b2a2a5",
+          "size_bytes": 184593168,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip"
+            }
+          ],
+          "sha256": "b71b06a075fea789ff651fa9f42e41f08c5b4c7d1fbf4de7c01456fe6d09f2a2",
+          "size_bytes": 434508472,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3794b1dfe8d3886e3a8dbffd9379259009a65e1a5108bbd1e0a868c2cd22eece"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-72f19f371844-sm_80",
+      "vendor": "cuda",
+      "version": "0.2.1",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_80"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-cuda-sm_80-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_80-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_80-plugin.dll"
+            }
+          ],
+          "sha256": "3ce5abab38bd48f66ec8e8bb36b57e71d760d127a5c27240042c1fc0d4a11f7f",
+          "size_bytes": 189394704,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip"
+            }
+          ],
+          "sha256": "b71b06a075fea789ff651fa9f42e41f08c5b4c7d1fbf4de7c01456fe6d09f2a2",
+          "size_bytes": 434508472,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3794b1dfe8d3886e3a8dbffd9379259009a65e1a5108bbd1e0a868c2cd22eece"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-72f19f371844-sm_86",
+      "vendor": "cuda",
+      "version": "0.2.1",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_86"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-cuda-sm_86-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_86-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_86-plugin.dll"
+            }
+          ],
+          "sha256": "8ab81f96efb394f8563773cd571e4e04c49c3c82a3c9b30d57eef2677de5a921",
+          "size_bytes": 188157192,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip"
+            }
+          ],
+          "sha256": "b71b06a075fea789ff651fa9f42e41f08c5b4c7d1fbf4de7c01456fe6d09f2a2",
+          "size_bytes": 434508472,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3794b1dfe8d3886e3a8dbffd9379259009a65e1a5108bbd1e0a868c2cd22eece"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-72f19f371844-sm_89",
+      "vendor": "cuda",
+      "version": "0.2.1",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_89"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-cuda-sm_89-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_89-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_89-plugin.dll"
+            }
+          ],
+          "sha256": "b8b4c1aa6ff6287836bbc0914bd4d2937e3783fde921d93a3a0d6a6f4888f47c",
+          "size_bytes": 187723024,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip"
+            }
+          ],
+          "sha256": "b71b06a075fea789ff651fa9f42e41f08c5b4c7d1fbf4de7c01456fe6d09f2a2",
+          "size_bytes": 434508472,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3794b1dfe8d3886e3a8dbffd9379259009a65e1a5108bbd1e0a868c2cd22eece"
+        }
+      ]
+    },
+    {
+      "id": "cuda-windows-x86_64-72f19f371844-sm_90",
+      "vendor": "cuda",
+      "version": "0.2.1",
+      "display_name": "OpenASR CUDA backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "sm_90"
+      ],
+      "min_driver_api": "12.0.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-cuda-sm_90-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_90-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-cuda-sm_90-plugin.dll"
+            }
+          ],
+          "sha256": "0e81723e7942af1987bf53e0a20a4b96df0a3ca32e67f8060333f8425f988bf9",
+          "size_bytes": 197468432,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-cuda-runtime-b71b06a075fe.zip"
+            }
+          ],
+          "sha256": "b71b06a075fea789ff651fa9f42e41f08c5b4c7d1fbf4de7c01456fe6d09f2a2",
+          "size_bytes": 434508472,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3794b1dfe8d3886e3a8dbffd9379259009a65e1a5108bbd1e0a868c2cd22eece"
+        }
+      ]
+    },
+    {
       "id": "hip-windows-x86_64-005a65ec86be-gfx1030",
       "vendor": "hip",
       "version": "0.1.37",
@@ -8562,6 +9122,818 @@
       ]
     },
     {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1030",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1030"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1030-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1030-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1030-plugin.dll"
+            }
+          ],
+          "sha256": "5a576e23ab6f8254de37c0bc024f2cc04e7ab4be324846f405f5dfe12ce2dba5",
+          "size_bytes": 61339408,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1031",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1031"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1031-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1031-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1031-plugin.dll"
+            }
+          ],
+          "sha256": "0d8c23e670549838fad33476b04b08e0efdfcc895963a44517675e8df70116e9",
+          "size_bytes": 61339408,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1032",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1032"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1032-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1032-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1032-plugin.dll"
+            }
+          ],
+          "sha256": "2a4e176673f42e640967c43ea61139a1884037f492a1238bba3e99f49f7e37f7",
+          "size_bytes": 61339408,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1035",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1035"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1035-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1035-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1035-plugin.dll"
+            }
+          ],
+          "sha256": "6a5cc6dfe9c838d14b8e2c015e178b9137df84f00fb387f4de6b4af381ba887b",
+          "size_bytes": 61339408,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1100",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1100"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1100-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1100-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1100-plugin.dll"
+            }
+          ],
+          "sha256": "1148054af69308a2062982c738daca2e412475109bf522b03ba8d712bc203339",
+          "size_bytes": 72336144,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1101",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1101"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1101-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1101-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1101-plugin.dll"
+            }
+          ],
+          "sha256": "e6ac8955adb1b079220125f254329e89194fcbfb68add168f6366f064dfce81b",
+          "size_bytes": 72323856,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1102",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1102"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1102-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1102-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1102-plugin.dll"
+            }
+          ],
+          "sha256": "149a7bd3328049b422a59fa36faf85afc6a48b8e0a07858082d192b1cf957066",
+          "size_bytes": 72276752,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1103",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1103"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1103-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1103-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1103-plugin.dll"
+            }
+          ],
+          "sha256": "fd334b02d16f825714e8c296641ad6a85396663af1b8e95025c1b11176ddb795",
+          "size_bytes": 72260368,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1150",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1150"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1150-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1150-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1150-plugin.dll"
+            }
+          ],
+          "sha256": "04ea5bcb1d002e8205a9bd339316d6abdfd8422e35855d46463859b227a624e3",
+          "size_bytes": 72266000,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1151",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1151"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1151-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1151-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1151-plugin.dll"
+            }
+          ],
+          "sha256": "84dc7431faab212755fe4ca33decea306204189b2ab5c073e15d4111393079a6",
+          "size_bytes": 72349960,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1152",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1152"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1152-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1152-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1152-plugin.dll"
+            }
+          ],
+          "sha256": "aab89eb3c0a06611a49c6e778d9589669f3b40e6a832bfc3cec3c89c4901c648",
+          "size_bytes": 72266000,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1153",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1153"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1153-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1153-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1153-plugin.dll"
+            }
+          ],
+          "sha256": "cc35dc871c085ff96cf97f168e8d62bc082ed94b88c491ea2fe4b6350198b270",
+          "size_bytes": 72266000,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1200",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1200"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1200-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1200-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1200-plugin.dll"
+            }
+          ],
+          "sha256": "af25fd007c27f7662045064ea22e7e71a8db3df1360c811950e0a2dc7c094b64",
+          "size_bytes": 74040584,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
+      "id": "hip-windows-x86_64-72f19f371844-gfx1201",
+      "vendor": "hip",
+      "version": "0.2.1",
+      "display_name": "OpenASR HIP backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [
+        "gfx1201"
+      ],
+      "min_driver_api": "7.2.0",
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-rocm-gfx1201-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1201-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-rocm-gfx1201-plugin.dll"
+            }
+          ],
+          "sha256": "523b985a092dd74e225328bcf666a498e4803cf60997c09ca665f4506b529977",
+          "size_bytes": 74040592,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-rocm-runtime-3715ddbe841d.zip"
+            }
+          ],
+          "sha256": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c",
+          "size_bytes": 211350771,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "8aa9f3f3ae484068f08dc3c53c6ee598b12c8d19a5738ccaf12f4d761680b1b0"
+        }
+      ]
+    },
+    {
       "id": "vulkan-windows-x86_64-005a65ec86be-generic",
       "vendor": "vulkan",
       "version": "0.1.37",
@@ -8719,6 +10091,62 @@
             {
               "source": "github",
               "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.0/openasr-vendor-vulkan-loader-85db5c49f739.zip"
+            }
+          ],
+          "sha256": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697",
+          "size_bytes": 460325,
+          "role": "archive",
+          "extract_subdir": "vendor",
+          "extracted_tree_sha256": "3952e09fdaee96cd4a01494b3983df8739805cdc8c564cd12f5ca033ba83bd41"
+        }
+      ]
+    },
+    {
+      "id": "vulkan-windows-x86_64-72f19f371844-generic",
+      "vendor": "vulkan",
+      "version": "0.2.1",
+      "display_name": "OpenASR VULKAN backend",
+      "description": "Optional verified GPU backend for the neutral Windows host.",
+      "targets": [],
+      "min_driver_api": null,
+      "min_cli_version": "0.2.1",
+      "activation": {
+        "state": "published-inert"
+      },
+      "host_abi": {
+        "compile_flags_sha256": "0ea8dcac32453ece2d3e6bc252f5bad3349a042d1713fb609d0bfd17bfcc6ff1",
+        "crt": "msvc-md",
+        "fingerprint": "72f19f3718449c99826cbb724c004af65787dadf4f1be07d6400cf8252df49d4",
+        "ggml_backend_api_version": 3,
+        "ggml_headers_sha256": "713367fedb4ebaf3062d4608286d30d74849463aae88b946289eb8b7abbf2116",
+        "ggml_revision": "29c187be3b84bbf59c6d5bd1099e883443416d32",
+        "openasr_extension_sha256": "3f58e452925ccef85439500814c33c419780d63bc98e345864c24239656dce0d",
+        "openasr_ffi_sha256": "1f4d74c89ed2b7722a251e5f412506b30468621e7ca0e70e89056740cb3c232b",
+        "schema_version": 3,
+        "target": "x86_64-pc-windows-msvc",
+        "toolchain": "msvc-v143"
+      },
+      "files": [
+        {
+          "filename": "openasr-0.2.1-windows-x86_64-vulkan-generic-plugin.dll",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-0.2.1-windows-x86_64-vulkan-generic-plugin.dll",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-0.2.1-windows-x86_64-vulkan-generic-plugin.dll"
+            }
+          ],
+          "sha256": "197f44443b684f8187297e86692a3b6859089bddab055f5add9f040036dba2a1",
+          "size_bytes": 50750224,
+          "role": "plugin"
+        },
+        {
+          "filename": "openasr-vendor-vulkan-loader-85db5c49f739.zip",
+          "url": "https://dl.openasr.org/core/v0.2.1/openasr-vendor-vulkan-loader-85db5c49f739.zip",
+          "mirrors": [
+            {
+              "source": "github",
+              "url": "https://github.com/QuintinShaw/openasr/releases/download/v0.2.1/openasr-vendor-vulkan-loader-85db5c49f739.zip"
             }
           ],
           "sha256": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697",

@@ -31,6 +31,8 @@ credits the people who built the original.
 
 - Whisper — <https://huggingface.co/OpenASR/whisper-small>
 - Cohere Transcribe — <https://huggingface.co/OpenASR/cohere-transcribe-03-2026>
+- Cohere Transcribe 2 — <https://huggingface.co/OpenASR/cohere-transcribe-2.0>
+- Cohere Transcribe 2 Nano — <https://huggingface.co/OpenASR/cohere-transcribe-2.0-nano>
 - Qwen3-ASR — <https://huggingface.co/OpenASR/qwen3-asr-0.6b>
 - MOSS-Transcribe-Diarize (OpenMOSS) — <https://huggingface.co/OpenASR/moss-transcribe-diarize>
 - Moonshine — <https://huggingface.co/OpenASR/moonshine-tiny>
