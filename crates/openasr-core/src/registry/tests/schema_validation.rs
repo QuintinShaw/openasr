@@ -312,6 +312,8 @@ fn bundled_catalog_public_ids_match_current_signed_release_projection() {
         public_ids,
         vec![
             "cohere-transcribe-03-2026",
+            "cohere-transcribe-2.0",
+            "cohere-transcribe-2.0-nano",
             "diarizen-large-s80-v2",
             "dolphin-base",
             "dolphin-cn-dialect-base",
@@ -363,6 +365,8 @@ fn bundled_catalog_market_listed_ids_exclude_capability_packs() {
         market_ids,
         vec![
             "cohere-transcribe-03-2026",
+            "cohere-transcribe-2.0",
+            "cohere-transcribe-2.0-nano",
             "dolphin-base",
             "dolphin-cn-dialect-base",
             "dolphin-cn-dialect-small",
