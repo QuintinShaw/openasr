@@ -29,6 +29,8 @@ const QWEN3_LLM_LOGITS_STATIC_TENSOR_COUNT: usize = 2;
 const OPENASR_QWEN3_LLM_LOGITS_GGML_ENV: &str = "OPENASR_QWEN3_LLM_LOGITS_GGML";
 static NEXT_LOGITS_HEAD_RUNTIME_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
+// `try_update` is unavailable on the supported Rust 1.95 MSRV.
+#[allow(deprecated)]
 fn next_logits_head_runtime_identity() -> u64 {
     NEXT_LOGITS_HEAD_RUNTIME_IDENTITY
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {

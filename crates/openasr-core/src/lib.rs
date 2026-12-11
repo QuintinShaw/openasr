@@ -1,3 +1,6 @@
+// Preserve existing chunk and remainder handling across the Rust toolchain upgrade.
+#![allow(clippy::chunks_exact_to_as_chunks)]
+
 mod atomic_file;
 mod backend_device_probe;
 mod catalog_security;

@@ -240,6 +240,8 @@ pub fn managed_daemon_http_client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
+// The Windows reparse-point check is compiled out on Unix.
+#[allow(clippy::needless_bool)]
 fn is_plain_regular_file(metadata: &std::fs::Metadata) -> bool {
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return false;

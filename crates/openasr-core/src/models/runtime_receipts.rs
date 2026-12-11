@@ -689,6 +689,8 @@ impl RuntimeReceiptCollector {
         Self::mark_incomplete(state, ReceiptCompletenessReason::IdentityExhausted);
     }
 
+    // `try_update` is unavailable on the supported Rust 1.95 MSRV.
+    #[allow(deprecated)]
     fn allocate_ordinal(counter: &AtomicU64) -> Option<u64> {
         // 0 is the exhausted sentinel, never a legal identity. The last legal
         // ordinal (`u64::MAX`) is handed out once; the counter then stores 0 so
