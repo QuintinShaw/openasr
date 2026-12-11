@@ -152,6 +152,11 @@ jobs:
       # cfg(windows) trust and plugin-loading paths. Keep one native Windows
       # compile gate so platform-only production code cannot merge unparsed.
       - run: cargo check --locked -p openasr-core
+      - uses: taiki-e/install-action@nextest
+      - name: Verify backend archive extraction and host identity on Windows
+        run: >
+          cargo nextest run --locked -p openasr-core --lib
+          qualification_archive_ backend_archive_rejects_ binary_bundle_comparison_
 
   system-audio-macos:
     runs-on: macos-latest
