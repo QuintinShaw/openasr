@@ -320,7 +320,7 @@
     "timeout": 240
   },
   {
-    "os": "windows-latest",
+    "os": "windows-2022",
     "target": "aarch64-pc-windows-msvc",
     "asset": "windows-arm64",
     "rust_target": "aarch64-pc-windows-msvc",
