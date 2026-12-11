@@ -353,6 +353,37 @@ if os.environ.get("OPENASR_TEST_MUTATE_CATALOG") == "1":
         with self.assertRaises(gate.EvidenceError):
             generate._verify_neutral_extraction(args.neutral_archive, args.binary)
 
+    def test_production_catalog_binds_release_bytes_and_key(self) -> None:
+        args, entry = self._fixture()
+        _, tested = gate._entry_identity(entry)
+        url = "https://catalog.openasr.org/v1/catalog.json"
+        candidate = json.loads(args.catalog_candidate.read_bytes())
+        candidate.update(catalog_url=url, generated_at="2026-01-01T00:00:00Z")
+        candidate["backends"][0]["activation"] = {"state": "published-inert"}
+        args.catalog_candidate.write_text(json.dumps(candidate), encoding="utf-8")
+        candidate["generated_at"] = "2026-01-02T00:00:00Z"
+        signature = json.loads(args.catalog_signature.read_bytes())
+        signature["catalog_url"] = url
+
+        def verify():
+            args.catalog.write_text(json.dumps(candidate), encoding="utf-8")
+            signature["catalog_sha256"] = self._sha(args.catalog)
+            args.catalog_signature.write_text(json.dumps(signature), encoding="utf-8")
+            return generate._verify_preview_catalog(
+                candidate_path=args.catalog_candidate, preview_path=args.catalog,
+                signature_path=args.catalog_signature, catalog_url=url, tested=tested,
+                plugin=args.plugin, vendor_archive=args.vendor_archive,
+                model=args.model, model_pack=args.model_pack,
+            )
+
+        with self.assertRaisesRegex(gate.EvidenceError, "signature metadata"):
+            verify()
+        signature["signature"]["key_id"] = "openasr-catalog-v1"
+        self.assertEqual(verify()[1], self._sha(args.catalog))
+        candidate["backends"][0]["files"][0]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(gate.EvidenceError, "differs"):
+            verify()
+
     def test_preview_catalog_rejects_unattested_model_pack(self) -> None:
         args, _ = self._fixture()
         args.model_pack.write_bytes(b"different-model")

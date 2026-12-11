@@ -367,8 +367,9 @@ def _verify_preview_catalog(
     model: str,
     model_pack: Path,
 ) -> tuple[str, str, str]:
+    production = catalog_url == "https://catalog.openasr.org/v1/catalog.json"
     expected_url = preview_path.resolve().as_uri()
-    if catalog_url != expected_url:
+    if not production and catalog_url != expected_url:
         raise gate.EvidenceError(
             f"--catalog-url must equal the canonical preview URI: {expected_url}"
         )
@@ -391,26 +392,36 @@ def _verify_preview_catalog(
         raise gate.EvidenceError(
             "candidate catalog does not contain exactly one tested backend"
         )
-    role_paths = {
-        "plugin": _core_payload_file_url(plugin),
-        "archive": _core_payload_file_url(vendor_archive),
-    }
-    seen_roles: set[str] = set()
-    for file in matching_backends[0].get("files", []):
-        if not isinstance(file, dict) or file.get("role") not in role_paths:
-            raise gate.EvidenceError("tested candidate backend has an unexpected file role")
-        role = file["role"]
-        if role in seen_roles:
-            raise gate.EvidenceError("tested candidate backend has a duplicate file role")
-        seen_roles.add(role)
-        file["url"] = role_paths[role]
-        file["mirrors"] = []
-    if seen_roles != set(role_paths):
-        raise gate.EvidenceError("tested candidate backend lacks plugin/vendor payloads")
-    if preview != expected_preview:
-        raise gate.EvidenceError(
-            "preview catalog differs from the attested candidate outside exact local URLs"
-        )
+    if production:
+        # Finalization refreshes generated_at after the attested matrix build.
+        if candidate.get("catalog_url") != catalog_url or matching_backends[0].get(
+            "activation"
+        ) != {"state": "published-inert"}:
+            raise gate.EvidenceError("expected a production PublishedInert candidate")
+        expected_preview["generated_at"] = preview.get("generated_at")
+        if preview != expected_preview:
+            raise gate.EvidenceError("production catalog differs from the attested candidate")
+    else:
+        role_paths = {
+            "plugin": _core_payload_file_url(plugin),
+            "archive": _core_payload_file_url(vendor_archive),
+        }
+        seen_roles: set[str] = set()
+        for file in matching_backends[0].get("files", []):
+            if not isinstance(file, dict) or file.get("role") not in role_paths:
+                raise gate.EvidenceError("tested candidate backend has an unexpected file role")
+            role = file["role"]
+            if role in seen_roles:
+                raise gate.EvidenceError("tested candidate backend has a duplicate file role")
+            seen_roles.add(role)
+            file["url"] = role_paths[role]
+            file["mirrors"] = []
+        if seen_roles != set(role_paths):
+            raise gate.EvidenceError("tested candidate backend lacks plugin/vendor payloads")
+        if preview != expected_preview:
+            raise gate.EvidenceError(
+                "preview catalog differs from the attested candidate outside exact local URLs"
+            )
 
     model_matches: list[dict[str, Any]] = []
     for model_entry in candidate.get("models", []):
@@ -443,7 +454,8 @@ def _verify_preview_catalog(
         or signature["catalog_epoch"] < 1
         or not isinstance(signature_value, dict)
         or signature_value.get("algorithm") != "ed25519"
-        or signature_value.get("key_id") != "openasr-catalog-local-dev-v1"
+        or signature_value.get("key_id")
+        != ("openasr-catalog-v1" if production else "openasr-catalog-local-dev-v1")
     ):
         raise gate.EvidenceError("preview catalog signature metadata is invalid")
     gate._lower_hex(signature_value.get("value"), 128, "preview catalog signature")
