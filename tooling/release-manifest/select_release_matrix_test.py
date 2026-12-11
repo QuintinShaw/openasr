@@ -73,18 +73,18 @@ class SelectReleaseMatrixTests(unittest.TestCase):
 
     def test_linux_release_legs_pin_digest_containers(self) -> None:
         rows = {row["target"]: row for row in load_matrix()}
-        self.assertEqual(
-            rows["x86_64-unknown-linux-gnu"]["container"],
-            "ghcr.io/quintinshaw/openasr-ci-linux@sha256:8ddcfdea6a758bab0c14a9108de9b3876d23f44bcf815db109593b370f8b1c29",
-        )
-        self.assertEqual(
-            rows["x86_64-unknown-linux-gnu-cuda"]["container"],
-            "ghcr.io/quintinshaw/openasr-ci-linux-cuda@sha256:7d3a80aae720b6e726c71f2da726857039abf52e9f32d0f8ae1f68b8a7de3a77",
-        )
-        self.assertEqual(
-            rows["x86_64-unknown-linux-gnu-rocm"]["container"],
-            "ghcr.io/quintinshaw/openasr-ci-linux-rocm@sha256:98ed26463af7dfd6bb4a3235145a914531fcd2c2a7c3ea8422cc8c9ad30b5917",
-        )
+        for suffix, lock in [
+            ("", "linux-build-env.lock"),
+            ("-cuda", "linux-cuda.lock"),
+            ("-rocm", "linux-rocm.lock"),
+        ]:
+            with self.subTest(image=lock):
+                pinned = (ROOT / ".github/ci" / lock).read_text(encoding="utf-8").strip()
+                self.assertRegex(
+                    pinned,
+                    rf"^ghcr\.io/quintinshaw/openasr-ci-linux{suffix}@sha256:[0-9a-f]{{64}}$",
+                )
+                self.assertEqual(rows[f"x86_64-unknown-linux-gnu{suffix}"]["container"], pinned)
         self.assertNotIn("container", rows["x86_64-unknown-linux-gnu-vulkan"])
         self.assertNotIn("container", rows["aarch64-unknown-linux-gnu"])
         self.assertNotIn("container", rows["x86_64-pc-windows-msvc-neutral"])
