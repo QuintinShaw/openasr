@@ -176,20 +176,28 @@ jobs:
           $executables = @(Get-ChildItem -LiteralPath $neutralDir -Filter "openasr.exe" -File -Recurse)
           if ($executables.Count -ne 1) { throw "neutral archive must contain exactly one openasr.exe" }
 
-          $home = Join-Path $env:RUNNER_TEMP "openasr-qualification-home"
-          New-Item -ItemType Directory -Force -Path $home | Out-Null
-          $catalog = Join-Path $home "catalog.json"
-          $signature = Join-Path $home "catalog.signature.json"
+          $qualificationHome = Join-Path $env:RUNNER_TEMP "openasr-qualification-home"
+          New-Item -ItemType Directory -Path $qualificationHome -ErrorAction Stop | Out-Null
+          $catalog = Join-Path $qualificationHome "catalog.json"
+          $signature = Join-Path $qualificationHome "catalog.signature.json"
           Invoke-WebRequest -UseBasicParsing "https://catalog.openasr.org/v1/catalog.json" -OutFile $catalog
           Invoke-WebRequest -UseBasicParsing "https://catalog.openasr.org/v1/catalog.signature.json" -OutFile $signature
-          $env:OPENASR_HOME = $home
+          $env:OPENASR_HOME = $qualificationHome
           $env:OPENASR_CATALOG_FILE = $catalog
           $env:OPENASR_CATALOG_IDENTITY = "https://catalog.openasr.org/v1/catalog.json"
           $modelRef = "{0}:{1}" -f $env:QUAL_MODEL_ID, $env:QUAL_QUANT
           & $executables[0].FullName pull $modelRef
           if ($LASTEXITCODE -ne 0) { throw "could not pull the exact public model pack" }
-          $packs = @(Get-ChildItem -LiteralPath (Join-Path $home "models") -Filter "*.oasr" -File -Recurse)
-          if ($packs.Count -ne 1) { throw "isolated home must contain exactly one pulled model pack" }
+          $installed = & $executables[0].FullName list --json
+          if ($LASTEXITCODE -ne 0) { throw "could not list installed models" }
+          $packs = @($installed | ConvertFrom-Json)
+          if ($packs.Count -ne 1 -or $packs[0].model_id -cne $env:QUAL_MODEL_ID -or
+              $packs[0].quant -cne $env:QUAL_QUANT -or
+              -not (Test-Path -LiteralPath $packs[0].path -PathType Leaf)) {
+            throw "isolated home must contain the requested model and quant"
+          }
+          & $executables[0].FullName __openasr-backend-plugin install $env:QUAL_BACKEND_ID
+          if ($LASTEXITCODE -ne 0) { throw "could not install the signed backend" }
 
           "OPENASR_QUAL_RELEASE_DIR=$releaseDir" | Out-File $env:GITHUB_ENV -Append
           "OPENASR_QUAL_NEUTRAL_ARCHIVE=$neutralArchive" | Out-File $env:GITHUB_ENV -Append
@@ -198,8 +206,9 @@ jobs:
           "OPENASR_QUAL_VENDOR_ARCHIVE=$(Join-Path $releaseDir $archiveRows[0].filename)" | Out-File $env:GITHUB_ENV -Append
           "OPENASR_QUAL_CATALOG=$catalog" | Out-File $env:GITHUB_ENV -Append
           "OPENASR_QUAL_SIGNATURE=$signature" | Out-File $env:GITHUB_ENV -Append
-          "OPENASR_QUAL_HOME=$home" | Out-File $env:GITHUB_ENV -Append
-          "OPENASR_QUAL_PACK=$($packs[0].FullName)" | Out-File $env:GITHUB_ENV -Append
+          "OPENASR_QUAL_PULL=$($packs[0].pull)" | Out-File $env:GITHUB_ENV -Append
+          "OPENASR_QUAL_HOME=$qualificationHome" | Out-File $env:GITHUB_ENV -Append
+          "OPENASR_QUAL_PACK=$($packs[0].path)" | Out-File $env:GITHUB_ENV -Append
 
       - name: Produce exact hardware evidence
         shell: pwsh
@@ -222,7 +231,7 @@ jobs:
             --checksums (Join-Path $env:OPENASR_QUAL_RELEASE_DIR "SHA256SUMS") `
             --repo $env:GITHUB_REPOSITORY `
             --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/release-binaries.yml" `
-            --model ("{0}:{1}" -f $env:QUAL_MODEL_ID, $env:QUAL_QUANT) --model-pack $env:OPENASR_QUAL_PACK `
+            --model $env:OPENASR_QUAL_PULL --model-pack $env:OPENASR_QUAL_PACK `
             --audio fixtures/jfk.wav --home $env:OPENASR_QUAL_HOME `
             --catalog-url "https://catalog.openasr.org/v1/catalog.json" `
             --core-commit $env:GITHUB_SHA --fresh-process-runs 5 `
@@ -233,6 +242,9 @@ jobs:
       - name: Prepare isolated correctness scope and project exact matrix
         shell: pwsh
         run: |
+          $env:OPENASR_HOME = $env:OPENASR_QUAL_HOME
+          $env:OPENASR_CATALOG_FILE = $env:OPENASR_QUAL_CATALOG
+          $env:OPENASR_CATALOG_IDENTITY = "https://catalog.openasr.org/v1/catalog.json"
           $nonce = [Guid]::NewGuid().ToString("N").ToLowerInvariant()
           $scope = "gpu-correctness/$nonce"
           & $env:OPENASR_QUAL_EXE __openasr-backend-plugin prepare-qualification `

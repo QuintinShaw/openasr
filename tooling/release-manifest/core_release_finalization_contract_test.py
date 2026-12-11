@@ -467,6 +467,11 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
             qualify.index("--release-preflight-only"),
             qualify.index("Expand-Archive"),
         )
+        self.assertNotIn("$home =", qualify.lower())
+        self.assertIn("list --json", qualify)
+        self.assertIn("OPENASR_QUAL_PACK=$($packs[0].path)", qualify)
+        self.assertIn("--model $env:OPENASR_QUAL_PULL", qualify)
+        self.assertIn("__openasr-backend-plugin install $env:QUAL_BACKEND_ID", qualify)
         self.assertIn("windows-backend-qualification/run.ps1", qualify)
         self.assertNotIn("gh release upload", qualify)
         self.assertIn("authorization", activate)
