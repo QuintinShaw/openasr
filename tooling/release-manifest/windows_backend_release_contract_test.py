@@ -164,7 +164,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertIn('"catalog.backends.candidate.json"', completeness)
 
     def test_plugin_rows_skip_cli_smoke(self) -> None:
-        self.assertIn("crate=\"openasr-core\"", self.workflow)
+        self.assertIn("cargo build --locked --release -p openasr-plugin-build", self.workflow)
         self.assertGreaterEqual(self.workflow.count("matrix.distribution != 'plugin'"), 2)
 
     def test_plugin_vendor_and_signing_steps_cover_all_gpu_providers(self) -> None:
@@ -620,6 +620,28 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
             self.workflow,
         )
 
+    def test_dependency_caches_have_one_writer_per_plugin_toolchain(self) -> None:
+        groups = {}
+        for row in self.matrix:
+            if row.get("distribution") == "plugin":
+                key = (row["os"], row["provider"], row.get("cuda_toolkit", "default"))
+                groups.setdefault(key, []).append(row)
+        self.assertEqual(len(groups), 4)
+        for key, rows in groups.items():
+            self.assertEqual(sum(bool(r.get("vendor_owner")) for r in rows), 1, key)
+        self.assertIn("matrix.os, matrix.provider, matrix.cuda_toolkit || 'default'", self.workflow)
+        self.assertIn("matrix.distribution != 'plugin' || env.VENDOR_OWNER == 'true'", self.workflow)
+        restore = self.workflow.index("id: cache-hip-sdk")
+        save = self.workflow.index("name: Save verified HIP SDK")
+        self.assertLess(restore, self.workflow.index("name: Resolve HIP SDK path"))
+        self.assertLess(self.workflow.index("name: Resolve HIP SDK path"), save)
+        self.assertLess(save, self.workflow.index("name: Build release binary"))
+        self.assertIn("actions/cache/restore@", self.workflow[restore:save])
+        section = self.workflow[save:self.workflow.index("name: Install CUDA toolkit (Linux)")]
+        self.assertIn("env.VENDOR_OWNER == 'true'", section)
+        self.assertIn("steps.cache-hip-sdk.outputs.cache-primary-key", section)
+        self.assertIn("actions/cache/save@", section)
+
     def test_hip_pe_gate_requires_only_direct_runtime_imports(self) -> None:
         self.assertIn(
             "foreach ($requiredImport in @('amdhip64', 'libhipblas'))",
@@ -672,12 +694,13 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         )[1].split(";", 1)[0]
         self.assertIn("is_windows_arm64", openmp_contract)
 
-    def test_plugin_legs_build_openasr_core_not_cli(self) -> None:
+    def test_plugin_legs_run_native_builder_without_compiling_cli(self) -> None:
         build = self.workflow.split("\n  build:\n", 1)[1].split(
             "\n  xcframework:\n", 1
         )[0]
         self.assertIn('[ "${{ matrix.distribution }}" = "plugin" ]', build)
-        self.assertIn('crate="openasr-core"', build)
+        self.assertIn('cargo build --locked --release -p openasr-plugin-build --features "release-plugin,${{ matrix.features }}"', build)
+        self.assertNotIn('crate="openasr-core"', build)
         self.assertIn('crate="openasr-cli"', build)
         self.assertIn('-p "${crate}"', build)
         self.assertNotIn("cargo build --release -p openasr-cli", build)

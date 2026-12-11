@@ -416,10 +416,11 @@ jobs:
       - name: Cache AMD HIP SDK install
         if: runner.os == 'Windows' && contains(matrix.features, 'hip')
         id: cache-hip-sdk
-        uses: actions/cache@v6
+        uses: actions/cache/restore@v6
+        continue-on-error: true
         with:
           path: C:\Program Files\AMD\ROCm
-          key: hip-sdk-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ runner.os }}
+          key: hip-sdk-v2-${{ env.HIPSDK_INSTALLER_VERSION }}-${{ matrix.os }}-${{ runner.arch }}
 
       - name: Install AMD HIP SDK
         if: runner.os == 'Windows' && contains(matrix.features, 'hip') && steps.cache-hip-sdk.outputs.cache-hit != 'true'
@@ -452,8 +453,22 @@ jobs:
           if (-not $clang) { Write-Error "AMD HIP SDK not found under C:\Program Files\AMD\ROCm"; exit 1 }
           $hipRoot = $clang.Directory.Parent.FullName
           & $clang.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "HIP compiler could not start" }
           Add-Content $env:GITHUB_ENV "HIP_PATH=$hipRoot"
           Add-Content $env:GITHUB_PATH "$hipRoot\bin"
+
+      # Publish once, before the lengthy GPU build. Late-starting HIP rows
+      # can restore this SDK even on a cold run. A miss never blocks a row.
+      - name: Save verified HIP SDK
+        if: >-
+          runner.os == 'Windows' && matrix.provider == 'hip' &&
+          env.VENDOR_OWNER == 'true' && steps.cache-hip-sdk.outcome == 'success' &&
+          steps.cache-hip-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: C:\Program Files\AMD\ROCm
+          key: ${{ steps.cache-hip-sdk.outputs.cache-primary-key }}
 
       - name: Install CUDA toolkit (Linux)
         if: runner.os == 'Linux' && contains(matrix.features, 'cuda') && !contains(matrix.container, 'nvidia/cuda') && !contains(matrix.container, 'openasr-ci-linux-cuda')
@@ -538,7 +553,10 @@ jobs:
         id: rust-cache
         continue-on-error: true
         with:
-          shared-key: release-binaries-${{ matrix.target }}
+          # Only Cargo dependencies are shared. Each plugin still builds its
+          # own workspace code, GPU kernels and signed release artifacts.
+          shared-key: release-binaries-${{ matrix.distribution == 'plugin' && format('{0}-{1}-{2}', matrix.os, matrix.provider, matrix.cuda_toolkit || 'default') || matrix.target }}
+          save-if: ${{ matrix.distribution != 'plugin' || env.VENDOR_OWNER == 'true' }}
 
       - name: Report rust-cache outcome
         if: steps.rust-cache.outcome != 'success'
@@ -613,10 +631,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ matrix.distribution }}" = "plugin" ]; then
-            crate="openasr-core"
-          else
-            crate="openasr-cli"
+            cargo build --locked --release -p openasr-plugin-build --features "release-plugin,${{ matrix.features }}"
+            exit 0
           fi
+          crate="openasr-cli"
           if [ "${{ matrix.zigbuild }}" = "true" ]; then
             cargo zigbuild --release -p "${crate}" --target ${{ matrix.rust_target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
           else
@@ -641,7 +659,7 @@ jobs:
       # import-links amdhip64.dll (AMD driver), neither of which this GPU-less
       # runner has, so those cannot launch here: build + package only. The
       # Vulkan exe resolves against the SDK loader installed above, so it
-      # launches and runs CPU paths here. Plugin rows compile openasr-core
+      # launches and runs CPU paths here. Plugin rows run the shared native builder
       # only and never emit openasr.exe, so they must not smoke the CLI.
       - name: Smoke release binary
         if: runner.os == 'Windows' && matrix.distribution != 'plugin' && !contains(matrix.features, 'cuda') && !contains(matrix.features, 'hip') && !matrix.rust_target

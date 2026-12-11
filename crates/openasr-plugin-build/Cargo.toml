@@ -1,0 +1,23 @@
+[package]
+name = "openasr-plugin-build"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+build = "../openasr-core/build.rs"
+
+[features]
+default = ["openmp"]
+release-plugin = []
+cuda = []
+hip = []
+vulkan = []
+openmp = []
+
+[build-dependencies]
+cc = "1"
+serde_json.workspace = true
+sha2.workspace = true
