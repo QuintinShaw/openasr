@@ -204,8 +204,8 @@ amd64). The separate macOS/Windows desktop apps ship from
 ## Is there an official Docker image?
 
 Yes. `quintinshaw/openasr` on Docker Hub. Images contain the release binary and
-model-registry metadata only — mount a volume at `/data`, then
-`docker exec … openasr pull <model>` before calling the HTTP API. The
+model-registry metadata only. Pull the model into a volume mounted at `/data`,
+then start the server with the same volume and select it with `--model`. The
 server never auto-pulls. They do not ship `perf/` bench-suite fixtures or
 baselines, so `openasr bench-suite` inside the container will fail looking for
 those files; run benchmarks from a git checkout. CUDA tags require the NVIDIA

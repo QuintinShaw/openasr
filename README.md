@@ -104,16 +104,21 @@ never auto-downloads a pack — install one first:
 
 ```bash
 docker pull quintinshaw/openasr:latest
+docker run --rm -v openasr-data:/data quintinshaw/openasr:latest pull whisper-small
 docker run --rm -d --name openasr \
-  -p 8080:8080 -v openasr-data:/data quintinshaw/openasr:latest
+  -p 127.0.0.1:8080:8080 -v openasr-data:/data quintinshaw/openasr:latest \
+  serve --addr 0.0.0.0:8080 --model whisper-small --tls-self-signed \
+    --pairing-admin-token-file /data/pairing-admin-token
 docker logs openasr
 # pairing admin token: <token> (saved at /data/pairing-admin-token)
-docker exec openasr openasr pull whisper-small
 
 # NVIDIA GPU (requires NVIDIA Container Toolkit; sm_75 / Turing+)
+docker stop openasr
 docker pull quintinshaw/openasr:cuda-latest
 docker run --rm -d --name openasr-cuda --gpus all \
-  -p 8080:8080 -v openasr-data:/data quintinshaw/openasr:cuda-latest
+  -p 127.0.0.1:8080:8080 -v openasr-data:/data quintinshaw/openasr:cuda-latest \
+  serve --addr 0.0.0.0:8080 --model whisper-small --tls-self-signed \
+    --pairing-admin-token-file /data/pairing-admin-token
 ```
 
 The default command listens on `0.0.0.0:8080` with HTTPS (`--tls-self-signed`)
@@ -141,10 +146,10 @@ mandatory. Do not set it on an untrusted network.
 
 ```bash
 docker run --rm -d --name openasr \
-  -p 8080:8080 -v openasr-data:/data \
+  -p 127.0.0.1:8080:8080 -v openasr-data:/data \
   -e OPENASR_ALLOW_INSECURE_NON_LOOPBACK=1 \
   quintinshaw/openasr:latest \
-  serve --addr 0.0.0.0:8080 --pairing-admin-token-file /data/pairing-admin-token
+  serve --addr 0.0.0.0:8080 --model whisper-small --pairing-admin-token-file /data/pairing-admin-token
 ```
 
 | Tag | Platforms | Notes |
