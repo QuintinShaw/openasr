@@ -24,14 +24,13 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-// ggml 75a4f5ab keeps the RHS of F16 CPU matmuls in F32. On the tiny
-// prelude, two of 16 elements moved by one ULP on each reference CPU,
-// at different indices. Keep exact digests for both reduction orders.
-const GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256: &str = if cfg!(target_arch = "aarch64") {
-    "1260f2256fff9f5e8a04fa69a2796290eef15cb70b7daeeb42432840222d05ea"
-} else {
-    "e45d77f079f0189481e187d90a2fbc0d9dccd62ab94dec960a4b596565125cb4"
-};
+// Original cross-platform prelude before ggml 75a4f5ab switched F16 CPU
+// matmuls to F32 RHS. Different SIMD reductions can move the high-valued
+// second frame by one ULP, even between two x86_64 runners.
+const TINY_WHISPER_PRELUDE: [f32; 16] = [
+    -2.2280273, 3.5140123, 2.1796875, 0.84375, -0.4921875, -1.828125, -3.1640625, 3.5039063,
+    96.818474, 91.91941, 87.02035, 82.12128, 77.22221, 80.32706, 83.43189, 78.53283,
+];
 // The decoder-step logit digest is captured on macOS (Apple Silicon).
 #[cfg(target_os = "macos")]
 const GOLDEN_DIFF_TINY_WHISPER_DECODER_STEP_LOGITS_SHA256: &str =
@@ -1048,7 +1047,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
     )
     .expect("run prelude seam");
     let smoke_shape = tiny_whisper_encoder_smoke_shape_for_default_fixture();
-    match prelude_result {
+    let uncached = match prelude_result {
         WhisperEncoderPreludeSeamResult::GraphExecuted {
             output_frames,
             output_hidden_size,
@@ -1058,11 +1057,20 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
             assert_eq!(output_frames, smoke_shape.output_frames);
             assert_eq!(output_hidden_size, smoke_shape.hidden_size);
             assert_tiny_whisper_encoder_output_shape_and_finite(&output_hidden_f32, smoke_shape);
-            assert_eq!(
-                sha256_f32_le(&output_hidden_f32),
-                GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256
-            );
+            output_hidden_f32
         }
+    };
+    assert_eq!(
+        sha256_f32_le(&TINY_WHISPER_PRELUDE),
+        "1249053500204b8b7e4b08b54e42a7d557e3a1d507a51ff709953ef003c2e826"
+    );
+    assert_eq!(uncached.len(), TINY_WHISPER_PRELUDE.len());
+    for (i, (&actual, expected)) in uncached.iter().zip(TINY_WHISPER_PRELUDE).enumerate() {
+        let max_ulps = u32::from(i >= smoke_shape.hidden_size);
+        assert!(
+            actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
+            "prelude[{i}] expected {expected}, got {actual} (limit {max_ulps} ULP)"
+        );
     }
 
     let mut cached_prelude = WhisperEncoderPreludeCachedRuntime::build(
@@ -1093,7 +1101,8 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
     );
     assert_eq!(
         sha256_f32_le(&first_values),
-        GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256
+        sha256_f32_le(&uncached),
+        "cached and uncached preludes must be byte-identical"
     );
 
     let services = crate::models::native_execution_services::test_native_execution_services();
