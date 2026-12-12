@@ -799,6 +799,9 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=cuda");
         println!("cargo:rustc-link-lib=dylib=cudart");
         println!("cargo:rustc-link-lib=dylib=cublas");
+        // Cargo links the ggml archive directly, so CMake's transitive
+        // CUDA::cublasLt dependency must be carried over explicitly.
+        println!("cargo:rustc-link-lib=dylib=cublasLt");
         if let Some(cuda_path) = cuda_path.as_deref() {
             println!(
                 "cargo:rustc-link-search=native={}",
