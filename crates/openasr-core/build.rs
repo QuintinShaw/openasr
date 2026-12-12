@@ -13,7 +13,29 @@ mod pe_image_identity;
 mod windows_cmake_cache;
 
 fn main() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let package_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let plugin_builder = env::var("CARGO_PKG_NAME").as_deref() == Ok("openasr-plugin-build");
+    if plugin_builder && env::var_os("CARGO_FEATURE_RELEASE_PLUGIN").is_none() {
+        return;
+    }
+    let manifest_dir = if plugin_builder {
+        let target = env::var("TARGET").expect("TARGET");
+        assert_eq!(
+            target, "x86_64-pc-windows-msvc",
+            "plugin builder requires the Windows x64 MSVC target"
+        );
+        let providers = ["CUDA", "HIP", "VULKAN"]
+            .into_iter()
+            .filter(|provider| env::var_os(format!("CARGO_FEATURE_{provider}")).is_some())
+            .count();
+        assert_eq!(
+            providers, 1,
+            "plugin builder requires exactly one GPU provider"
+        );
+        package_dir.join("../openasr-core")
+    } else {
+        package_dir
+    };
     let source_dir = manifest_dir.join("third_party/openasr-ggml");
     if !source_dir.join("CMakeLists.txt").is_file() {
         panic!(

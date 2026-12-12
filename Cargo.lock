@@ -1791,6 +1791,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openasr-plugin-build"
+version = "0.2.2"
+dependencies = [
+ "cc",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "openasr-server"
 version = "0.2.2"
 dependencies = [

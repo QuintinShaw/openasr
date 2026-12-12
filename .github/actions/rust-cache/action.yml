@@ -4,6 +4,10 @@ description: Wrapper so unused third-party action downloads happen only when the
 inputs:
   shared-key:
     required: true
+  save-if:
+    description: Allow only the selected producer to save a shared dependency cache.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -11,3 +15,5 @@ runs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: ${{ inputs.shared-key }}
+        cache-workspace-crates: false
+        save-if: ${{ inputs.save-if }}
