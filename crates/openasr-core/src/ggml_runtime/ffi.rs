@@ -380,9 +380,10 @@ pub(crate) const GGML_TYPE_Q5_K: c_int = 13;
 pub(crate) const GGML_TYPE_Q6_K: c_int = 14;
 pub(crate) const GGML_TYPE_I32: c_int = 26;
 pub(crate) const GGML_TYPE_Q2_0: c_int = 42;
+pub(crate) const GGML_TYPE_F8_E4M3: c_int = 43;
 
 /// Exclusive upper bound of `enum ggml_type` in vendored
-/// `third_party/openasr-ggml/include/ggml.h` (`GGML_TYPE_COUNT = 43`).
+/// `third_party/openasr-ggml/include/ggml.h` (`GGML_TYPE_COUNT = 44`).
 /// ggml indexes `type_traits[type]` without a range check, so ids outside
 /// `0..GGML_TYPE_COUNT` are an out-of-bounds read. Retired slots inside that
 /// range (removed Q4_2/Q4_3, Q4_0_*, IQ4_NL_*) keep `blck_size == 0`;
@@ -392,9 +393,10 @@ pub(crate) const GGML_TYPE_Q2_0: c_int = 42;
 /// ggml.h, add any new live type constants, and re-run
 /// `checked_ggml_type_matches_vendored_count` plus the retired-slot tests
 /// (type ids 4 and 31).
-pub(crate) const GGML_TYPE_COUNT: c_int = 43;
+pub(crate) const GGML_TYPE_COUNT: c_int = 44;
 
-const _: () = assert!(GGML_TYPE_Q2_0 < GGML_TYPE_COUNT);
+const _: () = assert!(GGML_TYPE_Q2_0 < GGML_TYPE_F8_E4M3);
+const _: () = assert!(GGML_TYPE_F8_E4M3 < GGML_TYPE_COUNT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InvalidGgmlType {
@@ -503,6 +505,8 @@ pub(crate) struct GgmlBackendDevCaps {
     pub host_buffer: bool,
     pub buffer_from_host_ptr: bool,
     pub events: bool,
+    pub mmap_support: bool,
+    pub fast_async_host_input: bool,
 }
 
 #[repr(C)]
