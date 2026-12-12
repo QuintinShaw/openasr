@@ -381,6 +381,8 @@ pub(crate) const GGML_TYPE_Q6_K: c_int = 14;
 pub(crate) const GGML_TYPE_I32: c_int = 26;
 pub(crate) const GGML_TYPE_Q2_0: c_int = 42;
 pub(crate) const GGML_TYPE_F8_E4M3: c_int = 43;
+/// enum ggml_tensor_flag in ggml.h.
+pub(crate) const GGML_TENSOR_FLAG_OUTPUT: i32 = 2;
 
 /// Exclusive upper bound of `enum ggml_type` in vendored
 /// `third_party/openasr-ggml/include/ggml.h` (`GGML_TYPE_COUNT = 44`).
@@ -1201,7 +1203,6 @@ unsafe extern "C" {
     pub(crate) fn ggml_graph_n_nodes(cgraph: GgmlCgraphRaw) -> c_int;
     pub(crate) fn ggml_graph_node(cgraph: GgmlCgraphRaw, index: c_int) -> GgmlTensorRaw;
     pub(crate) fn ggml_set_input(tensor: GgmlTensorRaw);
-    pub(crate) fn ggml_set_output(tensor: GgmlTensorRaw);
     // Sizing helpers for no_alloc metadata contexts. `ggml_tensor_overhead`
     // returns the per-tensor bookkeeping cost (ggml_object + ggml_tensor) and
     // `ggml_graph_overhead_custom` the bytes a cgraph of `size` nodes consumes

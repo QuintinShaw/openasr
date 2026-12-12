@@ -5187,7 +5187,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     break;
                 }
                 let view_src = (*layout).view_src;
-                ffi::ggml_set_output(raw);
+                // ggml_set_output now walks the entire view chain, including
+                // shared weights. Mark only this graph-owned tensor and let
+                // the ownership check above stop at the external boundary.
+                (*layout).flags |= ffi::GGML_TENSOR_FLAG_OUTPUT;
                 raw = view_src;
             }
         }

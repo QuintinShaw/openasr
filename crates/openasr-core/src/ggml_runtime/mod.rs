@@ -113,7 +113,7 @@ pub(crate) use execution_telemetry::{
     current_execution_telemetry_collector, install_execution_telemetry_collector,
 };
 #[cfg(test)]
-pub(crate) use ffi::{GGML_TYPE_COUNT, GGML_TYPE_Q2_0, checked_ggml_type};
+pub(crate) use ffi::{GGML_TYPE_COUNT, GGML_TYPE_F8_E4M3, GGML_TYPE_Q2_0, checked_ggml_type};
 pub(crate) use ffi::{
     GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, ggml_is_quantized_checked,
 };
