@@ -24,16 +24,18 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
-const GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256: &str =
-    "1249053500204b8b7e4b08b54e42a7d557e3a1d507a51ff709953ef003c2e826";
-// Reference-platform (macOS aarch64) bit-identity golden. ggml CPU float
-// compute is not bit-identical across architectures (libm / SIMD / reduction
-// order differ), so the decoder-step logit hash is pinned to the capture
-// platform; the cross-platform encoder-prelude golden above still gates every
-// target (incl. the Linux CI runner).
+// ggml 75a4f5ab keeps the RHS of F16 CPU matmuls in F32. On the tiny
+// prelude, two of 16 elements moved by one ULP on each reference CPU,
+// at different indices. Keep exact digests for both reduction orders.
+const GOLDEN_DIFF_TINY_WHISPER_ENCODER_PRELUDE_SHA256: &str = if cfg!(target_arch = "aarch64") {
+    "1260f2256fff9f5e8a04fa69a2796290eef15cb70b7daeeb42432840222d05ea"
+} else {
+    "e45d77f079f0189481e187d90a2fbc0d9dccd62ab94dec960a4b596565125cb4"
+};
+// The decoder-step logit digest is captured on macOS (Apple Silicon).
 #[cfg(target_os = "macos")]
 const GOLDEN_DIFF_TINY_WHISPER_DECODER_STEP_LOGITS_SHA256: &str =
-    "562f79a316fb538274ec4eb03a8ee28407dd5a8f258029d44fe6c1fba5882561";
+    "4f72a3e20dd0da2292427f9dd81610e22a55df2705fc625360592ef76610a6f8";
 
 fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackendPreference {
     RequestBackendPreference::Exact(crate::device::execution_route::ResolvedExecutionRoute {

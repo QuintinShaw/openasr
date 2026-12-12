@@ -481,7 +481,7 @@ jobs:
           # headers live in cuda-cccl, cuBLAS is a lib* package (installed
           # via non-cuda-sub-packages below), and the libcuda.so driver stub
           # ggml-cuda's VMM path links against comes from cuda-driver-dev.
-          sub-packages: '["nvcc", "crt", "cudart", "cudart-dev", "cccl", "driver-dev"]'
+          sub-packages: '["nvcc", "crt", "cudart", "cudart-dev", "cccl", "driver-dev", "nvml-dev"]'
           non-cuda-sub-packages: '["libcublas", "libcublas-dev"]'
           use-github-cache: true
 
@@ -504,7 +504,9 @@ jobs:
           # the installer for either fails before any build starts. `nvcc`
           # carries the compiler payload; cudart supplies the runtime DLL,
           # cublas(+dev) the GEMM library, and thrust the CUB/CCCL headers.
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
+          # ggml includes nvml.h for GPU identification. The driver supplies
+          # nvml.dll at runtime, so only the development component is needed.
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
       - name: Install official Linux GPU image extras
@@ -635,7 +637,11 @@ jobs:
             exit 0
           fi
           crate="openasr-cli"
-          if [ "${{ matrix.zigbuild }}" = "true" ]; then
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu-cuda" ]; then
+            # Only the distributed Linux CUDA binary looks up adjacent libraries.
+            cargo rustc --locked --release -p "$crate" --bin openasr --features cuda -- \
+              -C "link-arg=-Wl,-rpath,\$ORIGIN/lib"
+          elif [ "${{ matrix.zigbuild }}" = "true" ]; then
             cargo zigbuild --release -p "${crate}" --target ${{ matrix.rust_target }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
           else
             cargo build --release -p "${crate}" ${{ matrix.rust_target && format('--target {0}', matrix.rust_target) || '' }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
@@ -703,11 +709,22 @@ jobs:
           mkdir -p "$dist_dir/docs"
           cp "${RELEASE_DIR}/${{ matrix.binary_name }}" "$dist_dir/"
           if [ "${{ matrix.features }}" = "cuda" ]; then
-            # The CUDA exe dlopens the CUDA runtime; ship NVIDIA's
-            # redistributable runtime .so files so end users only need a
-            # GPU driver, not a CUDA toolkit install.
-            find "${CUDA_PATH}/lib64" -maxdepth 1 \( -name 'libcudart.so*' -o -name 'libcublas.so*' -o -name 'libcublasLt.so*' \) \
-              -exec cp {} "$dist_dir/" \;
+            # Toolkit lib64 can itself be a symlink. Copy only the three
+            # runtime SONAMEs the ELF needs, never the driver or its stub.
+            mkdir -p "$dist_dir/lib"
+            dynamic=$(readelf -d "$dist_dir/openasr")
+            for lib in libcudart libcublas libcublasLt; do
+              soname=$(awk -F '[][]' -v lib="$lib" '$1 ~ /NEEDED/ && index($2,lib ".so.") == 1 { print $2 }' <<<"$dynamic")
+              [[ "$soname" =~ ^(libcudart|libcublas|libcublasLt)\.so\.[0-9]+$ ]] || exit 1
+              cp -L "$CUDA_PATH/lib64/$soname" "$dist_dir/lib/$soname"
+            done
+            # libcuda.so.1 is provided by the driver on the target machine.
+            # Verify that the other libraries resolve inside the staged tree.
+            resolved=$(env -u LD_LIBRARY_PATH ldd "$dist_dir/openasr")
+            for file in "$dist_dir"/lib/*.so.*; do
+              actual=$(awk -v lib="$(basename "$file")" '$1 == lib { print $3 }' <<<"$resolved")
+              test "$file" -ef "$actual" || { echo "Wrong CUDA runtime for $file: $actual" >&2; exit 1; }
+            done
           fi
           if [ "${{ matrix.features }}" = "hip" ]; then
             # The HIP exe dlopens the ROCm runtime + rocBLAS; ship them (and

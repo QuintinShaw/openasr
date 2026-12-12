@@ -458,7 +458,8 @@ mod tests {
     #[test]
     fn materialization_peak_rejects_ggml_type_count_bounds() {
         use crate::ggml_runtime::{
-            GGML_TYPE_COUNT, GGML_TYPE_Q2_0, checked_ggml_type, ggml_is_quantized_checked,
+            GGML_TYPE_COUNT, GGML_TYPE_F8_E4M3, GGML_TYPE_Q2_0, checked_ggml_type,
+            ggml_is_quantized_checked,
         };
         assert!(
             materialization_extra_bytes(GGML_TYPE_COUNT, 10).is_err(),
@@ -469,11 +470,10 @@ mod tests {
             Ok(0),
             "Q2_0 is a quantized type with no host transient"
         );
-        assert_eq!(
-            ggml_is_quantized_checked(GGML_TYPE_COUNT - 1),
-            Ok(true),
-            "COUNT-1 must remain a live quantized slot in the vendored table"
-        );
+        assert_eq!(ggml_is_quantized_checked(GGML_TYPE_Q2_0), Ok(true));
+        assert_eq!(GGML_TYPE_COUNT - 1, GGML_TYPE_F8_E4M3);
+        assert_eq!(ggml_is_quantized_checked(GGML_TYPE_F8_E4M3), Ok(false));
+        assert!(materialization_extra_bytes(GGML_TYPE_F8_E4M3, 10).is_err());
         assert!(
             checked_ggml_type(u32::MAX).is_err(),
             "u32::MAX cannot be a ggml type id"

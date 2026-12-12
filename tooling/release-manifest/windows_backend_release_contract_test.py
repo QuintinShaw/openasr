@@ -673,7 +673,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
     def test_windows_cuda_uses_only_cuda_12_6_component_names(self) -> None:
         self.assertIn(
             "sub-packages: '[\"nvcc\", \"cudart\", \"cublas\", "
-            "\"cublas_dev\", \"thrust\"]'",
+            "\"cublas_dev\", \"thrust\", \"nvml_dev\"]'",
             self.workflow,
         )
         windows_cuda = self.workflow.split(
