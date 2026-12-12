@@ -481,7 +481,7 @@ jobs:
           # headers live in cuda-cccl, cuBLAS is a lib* package (installed
           # via non-cuda-sub-packages below), and the libcuda.so driver stub
           # ggml-cuda's VMM path links against comes from cuda-driver-dev.
-          sub-packages: '["nvcc", "crt", "cudart", "cudart-dev", "cccl", "driver-dev"]'
+          sub-packages: '["nvcc", "crt", "cudart", "cudart-dev", "cccl", "driver-dev", "nvml-dev"]'
           non-cuda-sub-packages: '["libcublas", "libcublas-dev"]'
           use-github-cache: true
 
@@ -504,7 +504,9 @@ jobs:
           # the installer for either fails before any build starts. `nvcc`
           # carries the compiler payload; cudart supplies the runtime DLL,
           # cublas(+dev) the GEMM library, and thrust the CUB/CCCL headers.
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust"]'
+          # ggml includes nvml.h for GPU identification. The driver supplies
+          # nvml.dll at runtime, so only the development component is needed.
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
       - name: Install official Linux GPU image extras
