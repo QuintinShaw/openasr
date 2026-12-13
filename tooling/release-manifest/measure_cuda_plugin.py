@@ -26,6 +26,8 @@ def targets(layout: str) -> list[str]:
     return {
         "all": arches,
         "standard": standard,
+        "share89": [arch for arch in standard if arch != "89"],
+        "major": [arch for arch in arches if arch not in pair],
         "pair": pair,
         "other": [arch for arch in standard if arch not in pair],
         "single": ["86"],

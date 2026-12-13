@@ -1,4 +1,4 @@
-name: Windows CUDA single DLL measurements
+name: Windows CUDA coverage by compute capability
 
 on:
   push:
@@ -18,17 +18,11 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 2
       matrix:
         include:
-          - { layout: all, mode: default, cuda: "12.8.1" }
-          - { layout: standard, mode: compact, cuda: "12.6.3" }
-          - { layout: standard, mode: default, cuda: "12.6.3" }
-          - { layout: pair, mode: compact, cuda: "12.6.3" }
-          - { layout: other, mode: compact, cuda: "12.6.3" }
-          - { layout: single, mode: default, cuda: "12.6.3" }
-          - { layout: single, mode: compact, cuda: "12.6.3" }
-          - { layout: new, mode: default, cuda: "12.8.1" }
+          - { layout: share89, mode: compact, cuda: "12.6.3" }
+          - { layout: major, mode: default, cuda: "12.8.1" }
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
