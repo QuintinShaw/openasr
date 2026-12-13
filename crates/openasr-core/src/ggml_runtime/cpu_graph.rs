@@ -8193,9 +8193,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             .as_mut()
             .expect("lifecycle presence checked before native observation");
         if !self.native_capture_allowed {
-            if !observation.capture_supported {
-                return Ok(());
-            }
             // SAFETY: this is the same live graph passed to the backend
             // observer above, before or immediately after synchronous compute.
             let allowed = unsafe { ggml_graph_capture_allowed(graph.as_ptr()) };
@@ -13513,6 +13510,45 @@ mod tests {
             state
                 .observe_one_shot_capture(untracked(), BeforeCompute, false)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn full_trace_retains_an_explicit_unsupported_capture_pair() {
+        use GgmlNativeGraphObservationPhase::{AfterCompute, BeforeCompute};
+        let collector = GgmlGraphLifecycleCollector::new();
+        collector.enable_full_compute_trace();
+        let mut state = test_graph_lifecycle_state(collector.clone());
+        let unsupported = || native_capture_observation(false, false, false, None, None);
+        state
+            .observe_one_shot_capture(unsupported(), BeforeCompute, false)
+            .unwrap();
+        let sequence = state.compute_started();
+        state
+            .observe_one_shot_capture(unsupported(), AfterCompute, false)
+            .unwrap();
+        state.compute_completed(sequence, false);
+        let phases = collector
+            .snapshot()
+            .events
+            .into_iter()
+            .filter_map(|event| match event.kind {
+                crate::GgmlGraphLifecycleEventKind::CaptureStateObserved {
+                    phase,
+                    capture_supported: false,
+                    graph_tracked: false,
+                    capture_enabled: None,
+                    executable_present: false,
+                } => Some(phase),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            phases,
+            [
+                crate::GgmlCaptureObservationPhase::BeforeCompute,
+                crate::GgmlCaptureObservationPhase::AfterCompute
+            ]
         );
     }
 

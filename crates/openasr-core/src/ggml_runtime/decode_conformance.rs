@@ -1210,7 +1210,7 @@ impl DiagnosticDecodeConformanceSuite {
                                                 DiagnosticDecoderGraphMode::FreshRebuild
                                             )
                                 })
-                            && validate_quadrant_lifecycle(trace).is_ok()
+                            && validate_quadrant_lifecycle(trace, self.provider).is_ok()
                     })
                 });
         let combined_quadrant_events = expected_quadrants
@@ -1234,7 +1234,7 @@ impl DiagnosticDecodeConformanceSuite {
                 &self.stable_device_id,
             )
             .is_err()
-            || summarize_lifecycle(&self.layer1.graph_lifecycle).is_err()
+            || summarize_lifecycle(&self.layer1.graph_lifecycle, self.provider).is_err()
             || validate_lifecycle_identity(
                 &self.layer2.graph_lifecycle,
                 self.provider,
@@ -1467,7 +1467,7 @@ fn bind_quadrant_lifecycle(
         overflowed: false,
     };
     validate_lifecycle_route(&trace.graph_lifecycle, route)?;
-    validate_quadrant_lifecycle(&trace)?;
+    validate_quadrant_lifecycle(&trace, route.provider)?;
     Ok(trace)
 }
 
@@ -1531,7 +1531,14 @@ struct DiagnosticLifecycleSummary {
 
 fn summarize_lifecycle(
     lifecycle: &GgmlGraphLifecycleSnapshot,
+    provider: ExecutionProvider,
 ) -> Result<DiagnosticLifecycleSummary, GgmlCpuGraphError> {
+    // All three plugin providers expose the native observation ABI. Even a
+    // backend without executable capture must say so on the actual graph.
+    let native_observation_required = matches!(
+        provider,
+        ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan
+    );
     if lifecycle.overflowed || lifecycle.events.is_empty() {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "conformance lifecycle is empty or overflowed",
@@ -1640,7 +1647,8 @@ fn summarize_lifecycle(
                     || input_generation_consumed.is_none()
                     || stats.latest_input_generation != *input_generation_consumed
                     || stats.capture_generation != *capture_executable_generation
-                    || (stats.capture_supported.is_some() && !stats.capture_before_pending)
+                    || ((native_observation_required || stats.capture_supported.is_some())
+                        && !stats.capture_before_pending)
                 {
                     return Err(GgmlCpuGraphError::UnsupportedInputs {
                         reason: "conformance lifecycle contains an invalid compute start",
@@ -1902,7 +1910,7 @@ fn validate_layer2_lifecycle(
     lifecycle: &GgmlGraphLifecycleSnapshot,
     provider: ExecutionProvider,
 ) -> Result<(), GgmlCpuGraphError> {
-    let summary = summarize_lifecycle(lifecycle)?;
+    let summary = summarize_lifecycle(lifecycle, provider)?;
     let computed = summary
         .graphs
         .values()
@@ -1950,8 +1958,11 @@ fn validate_layer2_lifecycle(
     Ok(())
 }
 
-fn validate_quadrant_lifecycle(trace: &DiagnosticQuadrantTrace) -> Result<(), GgmlCpuGraphError> {
-    let summary = summarize_lifecycle(&trace.graph_lifecycle)?;
+fn validate_quadrant_lifecycle(
+    trace: &DiagnosticQuadrantTrace,
+    provider: ExecutionProvider,
+) -> Result<(), GgmlCpuGraphError> {
+    let summary = summarize_lifecycle(&trace.graph_lifecycle, provider)?;
     let computed = summary
         .graphs
         .values()
@@ -2482,6 +2493,22 @@ mod tests {
             DecodeFirstDivergenceClass::NoneObserved
         );
         report.validate().expect("generated suite revalidates");
+        for provider in [
+            ExecutionProvider::Hip,
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Vulkan,
+        ] {
+            // Exercise the lifecycle gate in isolation. CPU supplies a valid
+            // host trace, but no capture query for either graph mode.
+            assert!(summarize_lifecycle(&report.layer1.graph_lifecycle, provider).is_err());
+            assert!(validate_layer2_lifecycle(&report.layer2.graph_lifecycle, provider).is_err());
+            for trace in [
+                &report.production_shape_four_quadrant.case_a,
+                &report.production_shape_four_quadrant.case_b,
+            ] {
+                assert!(validate_quadrant_lifecycle(trace, provider).is_err());
+            }
+        }
         let json = serde_json::to_string(&report).expect("serialize suite");
         let decoded: DiagnosticDecodeConformanceSuite =
             serde_json::from_str(&json).expect("strict suite round-trip");

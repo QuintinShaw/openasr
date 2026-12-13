@@ -650,8 +650,12 @@ per-thread stream rather than a blocking legacy-stream `cudaMemset`, which
 is illegal while another stream is capturing.
 
 Full diagnostic traces check the native capture flag and backend state
-before and after each direct one-shot compute. A fresh graph with capture
-disallowed must report an untracked pair, complete exactly one compute
+before and after each direct one-shot compute. CUDA, HIP and Vulkan must
+provide these observations for every compute in each exact-route probe.
+The Vulkan plugin explicitly reports no captured executable support.
+Missing events cannot establish that result. On a capture-enabled route,
+a fresh graph with capture disallowed must report an untracked pair,
+complete exactly one compute
 and be dropped in the same trace. This exception requires another graph
 to complete a verified executable replay. Missing observations, a repeated
 sequence or an abandoned replay cannot establish that proof. Ordinary

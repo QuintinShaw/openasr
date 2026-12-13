@@ -42,9 +42,10 @@ pub(crate) enum BackendGraphLifecycleBinding {
 
 impl BackendGraphLifecycleBinding {
     /// Resolve the optional table once for a live backend handle. An absent
-    /// proc is a supported state for CPU/Vulkan and builds without this
-    /// extension. A present but malformed table remains distinguishable so an
-    /// evidence run fails closed when it tries to observe it.
+    /// proc is a supported state for CPU and builds without this extension.
+    /// Exact-route GPU conformance still requires native observations even
+    /// when the provider has no executable capture support. A malformed
+    /// table must remain distinguishable from an absent one.
     pub(crate) unsafe fn resolve(backend: NonNull<c_void>) -> Self {
         // SAFETY: caller guarantees the backend remains live. The shared ggml
         // trampoline contains registry lookup and provider exceptions.
