@@ -25,8 +25,9 @@ use thiserror::Error;
 use crate::device::{
     execution_memory::{
         AllocationLifetime, DeviceMemoryBrokerSet, DeviceMemoryPolicy,
-        DeviceMemoryReservationBatch, DeviceMemorySnapshot, MappingEnvelopeHandle, MemoryDomainKey,
-        MemoryReservationCohortId, PhaseSet, PhysicalDeviceKey, QuoteConfidence,
+        DeviceMemoryReservationBatch, DeviceMemorySnapshot, HostActivationForecast,
+        MappingEnvelopeHandle, MemoryDomainKey, MemoryReservationCohortId, PhaseSet,
+        PhysicalDeviceKey, QuoteConfidence,
     },
     execution_policy::{
         DefaultExecutionPolicyResolver, ExecutionCandidate, ExecutionCandidateFailure,
@@ -74,7 +75,7 @@ use super::{
     runtime_receipts::{
         RuntimeOwnerPlacement, RuntimeReceiptCollector, SafeExecutionLaneProjection,
     },
-    system_memory_owner::SystemMemoryAllocationQuote,
+    system_memory_owner::{SystemMemoryAllocationQuote, reserve_host_activation},
 };
 
 static NEXT_EXECUTION_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
@@ -1724,7 +1725,7 @@ impl ActivationReservationContext {
 }
 
 pub struct BrokerActivationReservation {
-    batch: Option<DeviceMemoryReservationBatch>,
+    batch: Option<HostActivationForecast>,
     envelope: Option<MappingEnvelopeHandle>,
     context: ActivationReservationContext,
 }
@@ -1734,13 +1735,8 @@ impl BrokerActivationReservation {
         batch: DeviceMemoryReservationBatch,
         cohort_id: MemoryReservationCohortId,
     ) -> Result<Self, String> {
-        if batch.is_empty() {
-            return Err(
-                "candidate activation quote produced no physical-domain reservation".to_string(),
-            );
-        }
         Ok(Self {
-            batch: Some(batch),
+            batch: Some(HostActivationForecast::new(batch)?),
             envelope: None,
             context: ActivationReservationContext { cohort_id },
         })
@@ -2324,17 +2320,16 @@ fn reserve_pack_mapping(
     let cohort_id = current_memory_reservation_cohort_id()
         .unwrap_or_else(|| MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0));
     let collector = services.runtime_receipts();
-    let handle = services
-        .memory_broker()
-        .open_mapping_envelope(
-            mapping.snapshot,
+    let handle = reserve_host_activation(mapping.snapshot, |snapshot| {
+        services.memory_broker().open_mapping_envelope(
+            snapshot,
             mapping.source.clone(),
             cohort_id,
             mapping.resource_id.clone(),
             Some(services.scope_id),
             RuntimeOwnerPlacement::HostNeutral,
         )
-        .map_err(|error| format!("candidate activation reserve: {error}"))?;
+    })?;
     if collector.is_available()
         && let Some(owner) = collector.host_neutral_owner_descriptor(
             "mapping-envelope",
@@ -2369,12 +2364,14 @@ fn reserve_activation_plan(
     candidate: &ExecutionCandidate,
     content_id: Option<&str>,
 ) -> Result<BrokerActivationReservation, String> {
-    let mut requests = plan.reservation_requests().to_vec();
+    let [request] = plan.reservation_requests() else {
+        return Err("host activation must quote one physical domain".to_owned());
+    };
+    if request.domain != MemoryDomainKey::SystemMemory {
+        return Err("declared host activation must use system memory".to_owned());
+    }
     let cohort_id = current_memory_reservation_cohort_id()
         .unwrap_or_else(|| MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0));
-    for request in &mut requests {
-        request.cohort_id = Some(cohort_id);
-    }
     let collector = services.runtime_receipts();
     let backend = match candidate.device.route.provider {
         ExecutionProvider::Cpu => GgmlCpuGraphBackend::Cpu,
@@ -2395,14 +2392,18 @@ fn reserve_activation_plan(
         RuntimeOwnerPlacement::Unknown,
         RuntimeOwnerPlacement::LaneBound,
     );
-    let mut batch = services
-        .memory_broker()
-        .try_reserve_batch_for_scope_and_placement(
-            requests,
-            Some(services.scope_id),
-            owner_placement,
-        )
-        .map_err(|error| format!("candidate activation reserve: {error}"))?;
+    let mut batch = reserve_host_activation(request.snapshot, |snapshot| {
+        let mut request = request.clone();
+        request.cohort_id = Some(cohort_id);
+        request.snapshot = snapshot;
+        services
+            .memory_broker()
+            .try_reserve_batch_for_scope_and_placement(
+                vec![request],
+                Some(services.scope_id),
+                owner_placement,
+            )
+    })?;
     if let Some(lane) = lane
         && let Some(owner) = collector.owner_descriptor(
             "candidate-activation-reservation",

@@ -218,8 +218,8 @@ fn runtime_owner_placement(groups: &[NativeQuotedBackendGroup]) -> RuntimeOwnerP
 }
 
 impl NativeMemoryAdmissionPlan {
-    const DOMAIN_BUSY_WAIT: Duration = Duration::from_secs(30);
-    const DOMAIN_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
+    pub(crate) const DOMAIN_BUSY_WAIT: Duration = Duration::from_secs(30);
+    pub(crate) const DOMAIN_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(1);
     const DOMAIN_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(32);
 
     pub(crate) fn from_groups(
@@ -375,13 +375,11 @@ impl NativeMemoryAdmissionPlan {
         Self::from_groups(groups)
     }
 
-    fn wait_for_domain_busy_retry(
+    pub(crate) fn wait_for_domain_busy_retry(
         deadline: Instant,
         retry_delay: &mut Duration,
     ) -> Result<bool, NativeMemoryAdmissionError> {
-        if super::thread_job_cancel_flag()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if super::thread_job_cancel_requested() {
             return Err(NativeMemoryAdmissionError::CanceledWhileWaitingForDomain);
         }
         if Instant::now() >= deadline {
@@ -389,9 +387,7 @@ impl NativeMemoryAdmissionPlan {
         }
         thread::sleep(*retry_delay);
         *retry_delay = (*retry_delay * 2).min(Self::DOMAIN_BUSY_MAX_BACKOFF);
-        if super::thread_job_cancel_flag()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if super::thread_job_cancel_requested() {
             return Err(NativeMemoryAdmissionError::CanceledWhileWaitingForDomain);
         }
         Ok(true)

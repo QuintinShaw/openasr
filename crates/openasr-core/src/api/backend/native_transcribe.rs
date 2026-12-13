@@ -412,6 +412,9 @@ fn run_dispatch_once_with_progress_and_policy(
             execution_services.as_ref(),
             candidate,
             || {
+                if execution_context.is_canceled() {
+                    return Err(BackendError::TranscriptionCanceled);
+                }
                 run_dispatch_once_with_progress(
                     dispatch,
                     execution_services,
@@ -431,6 +434,9 @@ fn run_dispatch_once_with_progress_and_policy(
                 )
             },
         );
+        if execution_context.is_canceled() {
+            return Err(BackendError::TranscriptionCanceled);
+        }
         match (attempt.result, attempt.candidate_failure) {
             (Ok(result), None) => {
                 let fallback = (!failures.is_empty()).then(|| SliceExecutionFallback {
@@ -4670,8 +4676,18 @@ fn run_auxiliary_stage_with_policy<T>(
         let attempt = crate::models::native_execution_services::run_execution_candidate_attempt(
             execution_services,
             candidate,
-            || operation(candidate),
+            || {
+                if crate::ggml_runtime::thread_job_cancel_requested() {
+                    return Err(BackendError::TranscriptionCanceled);
+                }
+                operation(candidate)
+            },
         );
+        if crate::ggml_runtime::thread_job_cancel_requested() {
+            return Err(PolicyResolvedAuxRuntimeError::Operation(
+                BackendError::TranscriptionCanceled,
+            ));
+        }
         match (attempt.result, attempt.candidate_failure) {
             (Ok(value), None) => return Ok(value),
             (Err(error), None) => {
@@ -5435,6 +5451,53 @@ mod tests {
             required_auxiliary_stage_error(error),
             BackendError::TranscriptionCanceled
         ));
+    }
+
+    #[test]
+    fn canceled_auxiliary_admission_never_executes_or_retries_vad() {
+        use crate::device::execution_memory::{
+            DeviceMemorySnapshot, DomainReservationRequest, MemoryDomainKey,
+            MemoryObservationConfidence,
+        };
+        let services = native_execution_services_for_test();
+        let plan =
+            resolve_longform_vad_execution_plan(services.as_ref(), &ExecutionIntent::Auto).unwrap();
+        let broker = services.memory_broker();
+        let host = MemoryDomainKey::SystemMemory;
+        let baseline = broker.usage(&host);
+        let blocking = broker
+            .try_reserve_batch(vec![DomainReservationRequest {
+                domain: host.clone(),
+                snapshot: DeviceMemorySnapshot {
+                    free_bytes: 1 << 32,
+                    total_bytes: 1 << 33,
+                    confidence: MemoryObservationConfidence::DeviceSnapshot,
+                },
+                peak_bytes: 4096,
+                retained_bytes: 4096,
+                observed_peak_bytes: None,
+                requires_reconciliation: true,
+                resource_id: "blocking".into(),
+                cohort_id: None,
+            }])
+            .unwrap();
+        let control = Arc::new(crate::TranscriptionControl::new());
+        let _armed = control.arm_for_native_decode();
+        control.request_cancel();
+        let error = run_auxiliary_stage_with_policy::<()>(
+            services.as_ref(),
+            &plan,
+            "longform-vad",
+            longform_vad_activation_quote_for_test(),
+            |_| panic!("must not enter a canceled VAD operation"),
+        )
+        .expect_err("canceled reservation");
+        assert!(matches!(
+            required_auxiliary_stage_error(error),
+            BackendError::TranscriptionCanceled
+        ));
+        drop(blocking);
+        assert_eq!(broker.usage(&host), baseline);
     }
 
     #[test]

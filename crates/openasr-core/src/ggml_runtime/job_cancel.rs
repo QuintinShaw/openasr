@@ -111,8 +111,7 @@ pub(crate) fn cancel_flag_requested_from_data(data: *mut c_void) -> bool {
 }
 
 /// True when this thread's armed job cancel atomic is set. False when no control
-/// is installed. Test/helper path only -- production trampoline reads `data`.
-#[cfg(test)]
+/// is installed. Used at synchronous waits and policy retry boundaries.
 pub(crate) fn thread_job_cancel_requested() -> bool {
     ACTIVE_JOB_CANCEL.with(|cell| {
         cell.borrow()
