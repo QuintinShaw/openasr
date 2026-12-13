@@ -451,10 +451,10 @@ impl AttentionCache {
                 reason: "Cohere v2 audio batch exceeds decoder capacity",
             })?;
         let columns = frames * lanes;
-        let padded = encoded.iter().any(|slice| slice.len() != frames * 1024);
+        let padding = cross_padding(encoded, frames);
         let mut arena = runner.start_state_tensor_arena(
             crate::ggml_runtime::GgmlCpuGraphConfig::metadata_context_bytes(
-                4 * layers + usize::from(padded),
+                4 * layers + usize::from(padding.is_some()),
             ),
         )?;
         let bytes = kv_element_bytes(runner.backend_kind());
@@ -472,15 +472,12 @@ impl AttentionCache {
                 self_value: tensor(&arena, 128, 4, MAX_POSITIONS * lanes, "cohere_v2_self_v")?,
             });
         }
-        let cross_mask = padded
-            .then(|| arena.new_tensor_4d_f32(frames, 1, 1, lanes, "cohere_v2_cross_mask"))
+        let cross_mask = padding
+            .as_ref()
+            .map(|_| arena.new_tensor_4d_f32(frames, 1, 1, lanes, "cohere_v2_cross_mask"))
             .transpose()?;
         arena.allocate_backend_buffer()?;
-        if let Some(mask) = cross_mask {
-            let mut values = vec![f32::NEG_INFINITY; columns];
-            for (row, slice) in values.chunks_exact_mut(frames).zip(encoded) {
-                row[..slice.len() / 1024].fill(0.);
-            }
+        if let (Some(mask), Some(values)) = (cross_mask, padding) {
             arena.set_f32_slice(mask, &values, "cohere_v2_cross_mask")?;
         }
         // Masked future values participate in floating-point products and must be finite.
@@ -556,6 +553,47 @@ impl AttentionCache {
             fused_decoder_attention,
         })
     }
+}
+
+fn self_rows(past: usize) -> [i32; MAX_LANES] {
+    std::array::from_fn(|lane| (past + lane * MAX_POSITIONS) as i32)
+}
+
+// Each slice reserves a full self-attention history. Only expose its live
+// prefix, keeping the physical stride between independent histories.
+fn self_prefix<'a>(
+    g: &Graph<'a>,
+    updated: Tensor<'a>,
+    total: usize,
+    lanes: usize,
+) -> Result<Tensor<'a>> {
+    if lanes == 1 {
+        g.reshape_3d(g.view_1d(updated, 512 * total, 0)?, 128, 4, total)
+    } else {
+        let bytes = kv_element_bytes(g.backend_kind());
+        g.view_4d(
+            updated,
+            128,
+            4,
+            total,
+            lanes,
+            128 * bytes,
+            512 * bytes,
+            512 * MAX_POSITIONS * bytes,
+            0,
+        )
+    }
+}
+
+fn cross_padding(encoded: &[Vec<f32>], frames: usize) -> Option<Vec<f32>> {
+    if encoded.iter().all(|slice| slice.len() == frames * 1024) {
+        return None;
+    }
+    let mut values = vec![f32::NEG_INFINITY; frames * encoded.len()];
+    for (row, slice) in values.chunks_exact_mut(frames).zip(encoded) {
+        row[..slice.len() / 1024].fill(0.);
+    }
+    Some(values)
 }
 
 fn cross_frames<'a>(
@@ -720,22 +758,7 @@ fn decoder_logits<'a>(
                 let src = g.reshape_2d(g.cont(projected)?, 512, n)?;
                 let updated = g.set_rows(rows, src, index)?;
                 writes.push(updated);
-                if cache.lanes == 1 {
-                    g.reshape_3d(g.view_1d(updated, 512 * total, 0)?, 128, 4, total)
-                } else {
-                    let bytes = kv_element_bytes(g.backend_kind());
-                    g.view_4d(
-                        updated,
-                        128,
-                        4,
-                        total,
-                        cache.lanes,
-                        128 * bytes,
-                        512 * bytes,
-                        512 * MAX_POSITIONS * bytes,
-                        0,
-                    )
-                }
+                self_prefix(g, updated, total, cache.lanes)
             } else {
                 append_self_kv(g, store, projected, past, n, &mut writes)
             }
@@ -857,9 +880,7 @@ fn decode_incremental(
         "cohere_v2_positions",
     )?;
     if lanes > 1 {
-        let rows_in_batch =
-            std::array::from_fn::<_, MAX_LANES, _>(|i| (past + i * MAX_POSITIONS) as i32);
-        g.set_i32_slice(rows, &rows_in_batch[..lanes], "cohere_v2_rows")?;
+        g.set_i32_slice(rows, &self_rows(past)[..lanes], "cohere_v2_rows")?;
     }
     let mut causal = vec![f32::NEG_INFINITY; span];
     causal[..=past].fill(0.0);
@@ -1008,6 +1029,85 @@ fn decode_block(
 mod tests {
     use super::*;
     use crate::ggml_runtime::GgmlCpuGraphConfig;
+
+    #[test]
+    fn batched_cross_attention_masks_only_the_missing_frames_in_each_lane() {
+        let encoded = [vec![0.; 1024], vec![0.; 3072], vec![0.; 2048]];
+        assert_eq!(cross_padding(&encoded[1..2], 3), None);
+        let padding = cross_padding(&encoded, 3).unwrap();
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut g = runner.start_graph();
+        let mask = g.new_tensor_4d_f32(3, 1, 1, 3, "mask").unwrap();
+        let scores = g.new_tensor_4d_f32(3, 1, 8, 3, "scores").unwrap();
+        g.set_input(mask).unwrap();
+        g.set_input(scores).unwrap();
+        let probs = g.soft_max(g.add(scores, mask).unwrap()).unwrap();
+        g.set_output(probs).unwrap();
+        g.prepare_one_shot_outputs_for_upload(&[probs]).unwrap();
+        g.set_f32_slice(mask, &padding, "mask").unwrap();
+        g.set_f32_slice(scores, &[0.0; 72], "scores").unwrap();
+        let rows = g.compute_output_f32(probs, 72).unwrap();
+        for (lane, length) in rows.chunks_exact(24).zip([1, 3, 2]) {
+            for head in lane.chunks_exact(3) {
+                assert!(
+                    head[..length]
+                        .iter()
+                        .all(|p| (*p - 1. / length as f32).abs() < 1e-5)
+                );
+                assert!(head[length..].iter().all(|p| *p == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn batched_self_attention_never_reads_or_overwrites_a_neighboring_lane() {
+        const WIDTH: usize = 512;
+        const N: usize = MAX_LANES;
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut arena = runner.start_state_tensor_arena(32 * 1024).unwrap();
+        let store = arena
+            .new_tensor_3d_f32(128, 4, MAX_POSITIONS * N, "history")
+            .unwrap();
+        arena.allocate_backend_buffer().unwrap();
+        arena
+            .set_f32_slice(store, &vec![0.; WIDTH * MAX_POSITIONS * N], "history")
+            .unwrap();
+        let mut expected = vec![0.; WIDTH * MAX_POSITIONS * N];
+        for past in [0, 31, 32, MAX_POSITIONS - 1] {
+            let mut g = runner.start_graph();
+            let rows = g
+                .reshape_2d(store.as_graph_tensor(), WIDTH, MAX_POSITIONS * N)
+                .unwrap();
+            let index = g.new_tensor_1d_i32(N, "index").unwrap();
+            let projected = g.new_tensor_2d_f32(WIDTH, N, "projected").unwrap();
+            g.set_input(index).unwrap();
+            g.set_input(projected).unwrap();
+            let updated = g.set_rows(rows, projected, index).unwrap();
+            g.add_kv_write_root(updated).unwrap();
+            let live = past + 1;
+            let readback = g.cont(self_prefix(&g, updated, live, N).unwrap()).unwrap();
+            g.set_output(readback).unwrap();
+            g.prepare_one_shot_outputs_for_upload(&[readback]).unwrap();
+            let mut inputs = [0.; WIDTH * N];
+            for (lane, row) in inputs.chunks_exact_mut(WIDTH).enumerate() {
+                row.fill((1 + lane * MAX_POSITIONS + past) as f32);
+                let start = (lane * MAX_POSITIONS + past) * WIDTH;
+                expected[start..start + WIDTH].copy_from_slice(row);
+            }
+            g.set_i32_slice(index, &self_rows(past), "index").unwrap();
+            g.set_f32_slice(projected, &inputs, "projected").unwrap();
+            let data = g.compute_output_f32(readback, WIDTH * live * N).unwrap();
+            for (actual, reference) in data
+                .chunks_exact(WIDTH * live)
+                .zip(expected.chunks_exact(WIDTH * MAX_POSITIONS))
+            {
+                assert!(
+                    actual == &reference[..WIDTH * live],
+                    "lane contaminated at {past}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn kv_append_preserves_the_prefix_at_the_last_generated_position() {
