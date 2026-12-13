@@ -1,4 +1,4 @@
-name: Windows HIP per-source native code selection
+name: Windows HIP matched builds and per-source selection
 
 on:
   push:
@@ -13,9 +13,14 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: HIP / per-source selection / compact
+    name: HIP / ${{ matrix.layout }} / hipf
     runs-on: windows-2022
     timeout-minutes: 350
+    strategy:
+      max-parallel: 3
+      fail-fast: false
+      matrix:
+        layout: [rdna2, adaptive]
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
@@ -74,10 +79,72 @@ jobs:
           Add-Content $env:GITHUB_ENV "HIP_PATH=$hipRoot"
           Add-Content $env:GITHUB_PATH "$hipRoot\bin"
 
+      - name: Compile rdna2a
+        if: matrix.layout == 'rdna2'
+        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2a
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'rdna2'
+        with:
+          name: unsigned-hip-rdna2a-compact
+          path: measurement/rdna2a/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile rdna2b
+        if: matrix.layout == 'rdna2'
+        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2b
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'rdna2'
+        with:
+          name: unsigned-hip-rdna2b-compact
+          path: measurement/rdna2b/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile rdna2pair
+        if: matrix.layout == 'rdna2'
+        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2pair
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'rdna2'
+        with:
+          name: unsigned-hip-rdna2pair-compact
+          path: measurement/rdna2pair/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile rdna2once
+        if: matrix.layout == 'rdna2'
+        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2once
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'rdna2'
+        with:
+          name: unsigned-hip-rdna2once-compact
+          path: measurement/rdna2once/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile rdna2plain
+        if: matrix.layout == 'rdna2'
+        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2plain
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'rdna2'
+        with:
+          name: unsigned-hip-rdna2plain-compact
+          path: measurement/rdna2plain/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Compile adaptive
+        if: matrix.layout == 'adaptive'
         run: python -u tooling/release-manifest/measure_hip_plugin.py adaptive
 
       - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'adaptive'
         with:
           name: unsigned-hip-adaptive-compact
           path: measurement/adaptive/
