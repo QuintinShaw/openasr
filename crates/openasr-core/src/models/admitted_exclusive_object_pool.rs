@@ -7,7 +7,7 @@
 //!
 //! The pool enforces all cache invariants together:
 //! - one builder per key at a time;
-//! - an explicit active-plus-idle instance permit per key;
+//! - a per-key instance permit held through physical owner destruction;
 //! - entry-count and committed-requested-byte LRU limits for idle owners;
 //! - an owner-bound SystemMemory lease throughout checkout;
 //! - failed/panicking builds remain retryable;
@@ -116,7 +116,6 @@ struct PoolState<K, T> {
     idle_entries: usize,
     idle_committed_requested_bytes: u64,
     next_owner_id: u64,
-    global_epoch: u64,
 }
 
 impl<K, T> Default for PoolState<K, T> {
@@ -127,7 +126,6 @@ impl<K, T> Default for PoolState<K, T> {
             idle_entries: 0,
             idle_committed_requested_bytes: 0,
             next_owner_id: 1,
-            global_epoch: 1,
         }
     }
 }
@@ -137,6 +135,59 @@ struct PoolInner<K, T> {
     state: Mutex<PoolState<K, T>>,
     build_finished: Condvar,
     limits: AdmittedExclusiveObjectPoolLimits,
+}
+
+impl<K: Eq + Hash, T: AdmittedExclusivePoolOwner> PoolState<K, T> {
+    // Remove idle owners from the LRU now. They still consume instance
+    // permits until the caller can destroy them outside the pool mutex.
+    fn detach_lru(
+        &mut self,
+        limits: AdmittedExclusiveObjectPoolLimits,
+        requested_bytes: u64,
+        victims: &mut Vec<(K, T)>,
+    ) {
+        while self.idle_entries >= limits.max_idle_entries
+            || self
+                .idle_committed_requested_bytes
+                .checked_add(requested_bytes)
+                .is_none_or(|total| total > limits.max_idle_committed_requested_bytes)
+        {
+            let Some((victim_key, victim_id)) = self.idle_lru.pop_front() else {
+                break;
+            };
+            let victim = self.entries.get_mut(&victim_key).and_then(|entry| {
+                let index = entry.idle.iter().position(|idle| idle.id == victim_id)?;
+                entry.idle.remove(index)
+            });
+            let Some(victim) = victim else {
+                continue;
+            };
+            self.idle_entries = self.idle_entries.saturating_sub(1);
+            self.idle_committed_requested_bytes = self
+                .idle_committed_requested_bytes
+                .saturating_sub(victim.owner.committed_requested_bytes());
+            victims.push((victim_key, victim.owner));
+        }
+    }
+}
+
+impl<K: Eq + Hash, T> PoolInner<K, T> {
+    fn retire(&self, victims: impl IntoIterator<Item = (K, T)>) {
+        for (key, owner) in victims {
+            // A pinned actor joins its worker here. A concurrent checkout,
+            // including a timed waiter, must not load a second copy meanwhile.
+            drop(owner);
+            if let Ok(mut state) = self.state.lock()
+                && let Some(entry) = state.entries.get_mut(&key)
+            {
+                entry.instances -= 1;
+                if entry.instances == 0 && !entry.building {
+                    state.entries.remove(&key);
+                }
+            }
+            self.build_finished.notify_all();
+        }
+    }
 }
 
 /// Process-shared pool for mutable resident owners.
@@ -201,11 +252,10 @@ where
                 self.inner.state.lock().map_err(|_| {
                     map_internal_failure("exclusive owner pool lock poisoned".into())
                 })?;
-            let global_epoch = state.global_epoch;
             let epoch = state
                 .entries
                 .entry(key.clone())
-                .or_insert_with(|| PoolEntry::new(global_epoch))
+                .or_insert_with(|| PoolEntry::new(1))
                 .epoch;
 
             if let Some(idle) = state
@@ -320,28 +370,7 @@ where
     /// Drops every idle owner and invalidates every active checkout. Active
     /// owners keep their leases until their users drop them, then cannot return.
     pub(crate) fn clear(&self) {
-        let victims = {
-            let Ok(mut state) = self.inner.state.lock() else {
-                return;
-            };
-            state.global_epoch = state.global_epoch.wrapping_add(1).max(1);
-            let epoch = state.global_epoch;
-            let mut victims = Vec::new();
-            for entry in state.entries.values_mut() {
-                entry.epoch = epoch;
-                entry.instances = entry.instances.saturating_sub(entry.idle.len());
-                victims.extend(entry.idle.drain(..).map(|idle| idle.owner));
-            }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
-            state.idle_lru.clear();
-            state.idle_entries = 0;
-            state.idle_committed_requested_bytes = 0;
-            victims
-        };
-        drop(victims);
-        self.inner.build_finished.notify_all();
+        self.evict_where(|_| true);
     }
 
     /// Drops idle owners whose keys match `predicate` and invalidates matching
@@ -365,15 +394,8 @@ where
                     continue;
                 };
                 entry.epoch = entry.epoch.wrapping_add(1).max(1);
-                entry.instances = entry
-                    .instances
-                    .checked_sub(entry.idle.len())
-                    .expect("idle owners are included in the per-key instance ledger");
-                victims.extend(entry.idle.drain(..).map(|idle| idle.owner));
+                victims.extend(entry.idle.drain(..).map(|idle| (key.clone(), idle.owner)));
             }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
             state.idle_lru.retain(|(key, _)| !keys.contains(key));
             state.idle_entries = state.entries.values().map(|entry| entry.idle.len()).sum();
             state.idle_committed_requested_bytes = state
@@ -386,8 +408,7 @@ where
                 .expect("idle owner byte ledger cannot overflow its configured limit");
             victims
         };
-        drop(victims);
-        self.inner.build_finished.notify_all();
+        self.inner.retire(victims);
     }
 
     fn make_room_for<E, M>(&self, requested_bytes: u64, map_internal_failure: &M) -> Result<(), E>
@@ -405,39 +426,10 @@ where
                     map_internal_failure("exclusive owner pool lock poisoned".into())
                 })?;
             let mut victims = Vec::new();
-            while state.idle_entries >= self.inner.limits.max_idle_entries
-                || state
-                    .idle_committed_requested_bytes
-                    .checked_add(requested_bytes)
-                    .is_none_or(|total| {
-                        total > self.inner.limits.max_idle_committed_requested_bytes
-                    })
-            {
-                let Some((victim_key, victim_id)) = state.idle_lru.pop_front() else {
-                    break;
-                };
-                let victim = state.entries.get_mut(&victim_key).and_then(|entry| {
-                    let index = entry.idle.iter().position(|idle| idle.id == victim_id)?;
-                    entry.idle.remove(index)
-                });
-                let Some(victim) = victim else {
-                    continue;
-                };
-                state.idle_entries = state.idle_entries.saturating_sub(1);
-                state.idle_committed_requested_bytes = state
-                    .idle_committed_requested_bytes
-                    .saturating_sub(victim.owner.committed_requested_bytes());
-                if let Some(entry) = state.entries.get_mut(&victim_key) {
-                    entry.instances = entry.instances.saturating_sub(1);
-                }
-                victims.push(victim.owner);
-            }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
+            state.detach_lru(self.inner.limits, requested_bytes, &mut victims);
             victims
         };
-        drop(victims);
+        self.inner.retire(victims);
         Ok(())
     }
 
@@ -506,7 +498,6 @@ where
             epoch: self.epoch,
             cacheable: self.cacheable,
             owner: Some(owner),
-            completed: false,
         };
         stage_execution_cache_commit(move || pending.commit());
     }
@@ -522,7 +513,6 @@ where
     epoch: u64,
     cacheable: bool,
     owner: Option<T>,
-    completed: bool,
 }
 
 impl<K, T> PendingReturn<K, T>
@@ -545,32 +535,7 @@ where
                 && self.inner.limits.max_idle_entries > 0
                 && bytes <= self.inner.limits.max_idle_committed_requested_bytes;
             if can_cache {
-                while state.idle_entries >= self.inner.limits.max_idle_entries
-                    || state
-                        .idle_committed_requested_bytes
-                        .checked_add(bytes)
-                        .is_none_or(|total| {
-                            total > self.inner.limits.max_idle_committed_requested_bytes
-                        })
-                {
-                    let Some((victim_key, victim_id)) = state.idle_lru.pop_front() else {
-                        break;
-                    };
-                    let victim = state.entries.get_mut(&victim_key).and_then(|entry| {
-                        let index = entry.idle.iter().position(|idle| idle.id == victim_id)?;
-                        entry.idle.remove(index)
-                    });
-                    if let Some(victim) = victim {
-                        state.idle_entries = state.idle_entries.saturating_sub(1);
-                        state.idle_committed_requested_bytes = state
-                            .idle_committed_requested_bytes
-                            .saturating_sub(victim.owner.committed_requested_bytes());
-                        if let Some(entry) = state.entries.get_mut(&victim_key) {
-                            entry.instances = entry.instances.saturating_sub(1);
-                        }
-                        victims.push(victim.owner);
-                    }
-                }
+                state.detach_lru(self.inner.limits, bytes, &mut victims);
                 let id = state.next_owner_id;
                 state.next_owner_id = state.next_owner_id.wrapping_add(1).max(1);
                 if let Some(entry) = state.entries.get_mut(&self.key) {
@@ -582,21 +547,14 @@ where
                     .idle_committed_requested_bytes
                     .checked_add(bytes)
                     .expect("idle byte limit proves sum fits");
+                self.inner.build_finished.notify_all();
             } else {
-                if let Some(entry) = state.entries.get_mut(&self.key) {
-                    entry.instances = entry.instances.saturating_sub(1);
-                }
-                victims.push(owner);
+                victims.push((self.key.clone(), owner));
             }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
         } else {
-            victims.push(owner);
+            victims.push((self.key.clone(), owner));
         }
-        self.completed = true;
-        self.inner.build_finished.notify_all();
-        drop(victims);
+        self.inner.retire(victims);
     }
 }
 
@@ -606,20 +564,9 @@ where
     T: AdmittedExclusivePoolOwner,
 {
     fn drop(&mut self) {
-        if self.completed {
-            return;
+        if let Some(owner) = self.owner.take() {
+            self.inner.retire([(self.key.clone(), owner)]);
         }
-        let owner = self.owner.take();
-        if let Ok(mut state) = self.inner.state.lock() {
-            if let Some(entry) = state.entries.get_mut(&self.key) {
-                entry.instances = entry.instances.saturating_sub(1);
-            }
-            state
-                .entries
-                .retain(|_, entry| entry.instances > 0 || entry.building);
-        }
-        self.inner.build_finished.notify_all();
-        drop(owner);
     }
 }
 
@@ -676,6 +623,65 @@ mod tests {
             },
             |reason| reason,
         )
+    }
+
+    #[test]
+    fn teardown_holds_the_permit_without_holding_the_pool_lock() {
+        struct BlockingDrop(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for BlockingDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(5));
+            }
+        }
+
+        for cacheable in [false, true] {
+            let pool = AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(
+                1, 1024, 1,
+            ));
+            let (began, entering_drop) = mpsc::channel();
+            let (release, proceed) = mpsc::channel();
+            let bytes = if cacheable { 32 } else { 2048 };
+            let lease = pool
+                .checkout_or_try_build(
+                    "model",
+                    None,
+                    || Ok::<_, String>((bytes, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            BlockingDrop(began, proceed),
+                            bytes,
+                        ))
+                    },
+                    |reason| reason,
+                )
+                .unwrap();
+            let other = pool.clone();
+            let worker = thread::spawn(move || {
+                drop(lease);
+                if cacheable {
+                    other.clear();
+                }
+            });
+            entering_drop.recv_timeout(Duration::from_secs(3)).unwrap();
+            {
+                let state = pool
+                    .inner
+                    .state
+                    .try_lock()
+                    .expect("destructor cannot hold pool lock");
+                let entry = state
+                    .entries
+                    .get("model")
+                    .expect("owner still holds its lease");
+                assert_eq!(entry.instances, 1);
+                assert!(entry.idle.is_empty());
+                assert_eq!(state.idle_entries, 0);
+            }
+            release.send(()).unwrap();
+            worker.join().unwrap();
+            assert!(pool.inner.state.lock().unwrap().entries.is_empty());
+        }
     }
 
     #[test]
