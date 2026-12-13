@@ -1,4 +1,4 @@
-"""Build an unsigned Windows CUDA DLL and record only the build and binary measurements."""
+"""Measure a same-run CUDA object handoff. Never install or publish a backend."""
 
 from __future__ import annotations
 
@@ -12,147 +12,265 @@ import sys
 import time
 
 
-def targets(layout: str) -> list[str]:
-    matrix = Path(__file__).with_name("release_binaries_matrix.json")
-    arches = [
-        row["cuda_gpu_target"]
-        for row in json.loads(matrix.read_bytes())
-        if row.get("provider") == "cuda" and row["distribution"] == "plugin"
-    ]
-    if arches != ["75", "80", "86", "89", "90", "120"]:
-        raise ValueError("unexpected CUDA matrix")
-    if layout != "family":
-        raise ValueError("only the screened native layout is allowed")
-    return [a for a in arches if a not in {"86", "89"}]
+ROOT = Path("crates/openasr-core/third_party/openasr-ggml")
+BUILD = Path("probe-shared")
+PARTS = (
+    (
+        "acc.cu.obj",
+        "diag.cu.obj",
+        "fattn-mma-f16-instance-f16-f16-ncols1_2-ncols2_32.cu.obj",
+    ),
+    ("roll.cu.obj", "fill.cu.obj", "mmf-instance-ncols_8.cu.obj"),
+)
+ENV = os.environ
 
 
-def native_logs(release: Path) -> list[Path]:
-    # Cargo may separate the package name and fingerprint into two path components.
-    return [
-        p
-        for p in (release / "build").rglob(".ninja_log")
-        if p.parent.name == "openasr-ggml-build" and p.parent.parent.name == "out"
-    ]
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
 
 
-def compile_times(release: Path) -> list[dict]:
-    all_logs = native_logs(release)
-    if len(all_logs) != 1:
-        print("No unique Ninja log. Whole build time only.")
-        return []
-    (log,) = all_logs
-    phases = []
-    for line in log.read_text(encoding="utf-8").splitlines():
-        if line.startswith("#"):
-            continue
-        start, end, _, item, _ = line.split("\t")
-        if item.endswith((".cu.obj", ".cu.o")):
-            phases.append(
-                {"file": Path(item).name, "start_ms": int(start), "end_ms": int(end)}
-            )
-    print(len(phases), "CUDA source files")
-    return phases
+def digest(b):
+    return hashlib.sha256(b).hexdigest()
 
 
-def main() -> None:
-    layout, mode = sys.argv[1:]
-    arches = targets(layout)
-    nvcc = subprocess.check_output(["nvcc", "--version"], text=True).strip()
-    if "release 12.8," not in nvcc or mode != "real":
-        raise ValueError("expected CUDA 12.8 and native-only code")
-    if os.environ.get("NVCC_PREPEND_FLAGS") or os.environ.get("NVCC_APPEND_FLAGS"):
-        raise ValueError("unexpected external compiler override")
-    os.environ["NVCC_PREPEND_FLAGS"] = "--compress-mode=size"
-    requested = [arch + "-real" for arch in arches]
-    print(nvcc, mode, flush=True)
-    os.environ["OPENASR_CUDA_GPU_TARGETS"] = ";".join(requested)
-    print("CUDA targets", arches, flush=True)
-    started = time.monotonic()
-    command = [
-        "cargo",
-        "build",
-        "--locked",
-        "--release",
-        "-p",
-        "openasr-plugin-build",
-        "--features",
-        "release-plugin,cuda",
-    ]
-    release = Path("target/release")
-    with subprocess.Popen(command) as build:
-        while True:
-            try:
-                if build.wait(timeout=120):
-                    raise SystemExit(build.returncode)
-                break
-            except subprocess.TimeoutExpired:
-                logs = native_logs(release)
-                done = sum(len(log.read_bytes().splitlines()) - 1 for log in logs)
-                print(
-                    f"{time.monotonic() - started:.0f}s, {done} Ninja outputs",
-                    flush=True,
-                )
-    elapsed = time.monotonic() - started
-    pack = release / "openasr-backend-packs/cuda"
-    manifest = json.loads((pack / "openasr-backend-build-v1.json").read_bytes())
-    if manifest["backend_targets"]["cuda"] != ["sm_" + arch for arch in requested]:
-        raise ValueError("compiled target list differs from request")
-    plugin = pack / "ggml-cuda.dll"
-    with plugin.open("rb") as src:
-        if src.read(2) != b"MZ":
-            raise ValueError("expected a PE file")
-    result = {
-        "commit": os.environ["GITHUB_SHA"],
-        "ggml": subprocess.check_output(
-            [
-                "git",
-                "-C",
-                "crates/openasr-core/third_party/openasr-ggml",
-                "rev-parse",
-                "HEAD",
-            ],
-            text=True,
-        ).strip(),
-        "image": os.environ.get("ImageVersion"),
-        "cpus": os.cpu_count(),
-        "arches": arches,
-        "cmake_targets": requested,
-        "profile": compile_times(release),
-        "nvcc": nvcc,
-        "layout": layout,
-        "mode": mode,
-        "nvcc_override": os.environ.get("NVCC_PREPEND_FLAGS", ""),
-        "build_seconds": elapsed,
-        "dll_bytes": plugin.stat().st_size,
-        "host_abi": manifest["host_abi"],
-    }
-    with plugin.open("rb") as src:
-        digest = hashlib.sha256()
-        while block := src.read(1024 * 1024):
-            digest.update(block)
-        result["sha256"] = digest.hexdigest()
-    output = Path("measurement") / layout
-    output.mkdir(parents=True)
-    shutil.copyfile(plugin, output / plugin.name)
-    inspector = shutil.which("cuobjdump")
-    if inspector:
-        for kind in ("elf", "ptx"):
-            info = subprocess.run(
-                [inspector, f"--list-{kind}", plugin], capture_output=True, text=True
-            )
-            result[f"{kind}_inspection"] = info.returncode
-            (output / f"{kind}.txt").write_text(
-                info.stdout + info.stderr, encoding="utf-8"
-            )
-    for name in ("openasr-backend-host-abi-v1.json", "openasr-backend-build-v1.json"):
-        shutil.copyfile(pack / name, output / name)
-    (output / "result.json").write_text(
-        json.dumps(result, indent=2) + "\n", encoding="utf-8"
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
+def lines(*args):
+    return subprocess.check_output(args, text=True).splitlines()
+
+
+def ninja(*args):
+    return lines("ninja", "-C", BUILD, *args)
+
+
+def configure():
+    compiler = shutil.which("nvcc")
+    host = shutil.which("cl")
+    require(compiler and host, "missing CUDA compiler or host compiler")
+    require(
+        not ENV.get("NVCC_PREPEND_FLAGS") and not ENV.get("NVCC_APPEND_FLAGS"),
+        "unexpected flags",
     )
-    print(
-        f"Cargo {elapsed:.2f}s, one DLL {result['dll_bytes']} bytes, SHA-256 {result['sha256']}"
+    targets = ["75-real", "80-real", "90-real", "120-real"]
+    subprocess.run(
+        [
+            "cmake",
+            "-S",
+            ROOT,
+            "-B",
+            BUILD,
+            "-G",
+            "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_CUDA_COMPILER=" + Path(compiler).as_posix(),
+            "-DCMAKE_CUDA_HOST_COMPILER=" + Path(host).as_posix(),
+            "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(targets),
+            "-DCMAKE_CUDA_FLAGS=--compress-mode=size",
+            "-DGGML_NATIVE=OFF",
+            "-DGGML_CCACHE=OFF",
+            "-DBUILD_SHARED_LIBS=ON",
+            "-DGGML_BACKEND_DL=ON",
+            "-DOPENASR_VERIFIED_BACKEND_LOADING_ONLY=ON",
+            "-DGGML_BUILD_TESTS=OFF",
+            "-DGGML_BUILD_EXAMPLES=OFF",
+            "-DGGML_CUDA=ON",
+            "-DGGML_CUDA_FA=ON",
+            "-DGGML_CUDA_GRAPHS=OFF",
+            "-DGGML_CUDA_NCCL=OFF",
+            "-DGGML_CUDA_FORCE_MMQ=OFF",
+            "-DGGML_CUDA_FA_ALL_QUANTS=OFF",
+        ],
+        check=True,
     )
+
+
+def graph():
+    compile_edges = [
+        line.split(": ", 1)[0]
+        for line in ninja("-t", "targets", "all")
+        if line.split(": ", 1)[0].endswith(".cu.obj")
+    ]
+    outputs = {Path(s).name: s for s in compile_edges}
+    require(len(outputs) == len(compile_edges) == 154, "unexpected CUDA unit set")
+    sources = PARTS[0] + PARTS[1]
+    require(
+        len(sources) == len(set(sources)) and set(sources) <= outputs.keys(),
+        "bad partition",
+    )
+    for key, p in outputs.items():
+        require(
+            not Path(p).is_absolute()
+            and ".." not in Path(p).parts
+            and key.endswith(".cu.obj"),
+            "non-local object",
+        )
+    return outputs
+
+
+def inputs():
+    nvcc = lines("nvcc", "--version")
+    require("V12.8.93" in "\n".join(nvcc), "unexpected toolkit")
+    revision = lines("git", "-C", ROOT, "rev-parse", "HEAD")[0]
+    require(revision == "5222d62955dc27290f6bbee8439cb7231b053df1", "unknown ggml")
+    require(
+        not lines("git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"),
+        "modified ggml",
+    )
+    per_cuda = ninja("-t", "commands", "-s", *sorted(graph().values()))
+    require(
+        len(per_cuda) == 154, f"expected 154 compiler commands, got {len(per_cuda)}"
+    )
+    return dict(
+        sha=ENV["GITHUB_SHA"],
+        run=ENV["GITHUB_RUN_ID"],
+        attempt=ENV["GITHUB_RUN_ATTEMPT"],
+        ggml=revision,
+        compiler=nvcc,
+        sdk=ENV["WindowsSDKVersion"],
+        image=ENV["ImageVersion"],
+        msvc=ENV["VCToolsVersion"],
+        ninja=lines("ninja", "--version"),
+        cmake=lines("cmake", "--version")[0],
+        compile_commands=digest("\n".join(per_cuda).encode()),
+    )
+
+
+def inspect(path):
+    data = path.read_bytes()
+    require(data[:2] in (b"\x64\x86", b"\0\0"), "not an x64 COFF object")
+    magic = b"\x50\xed\x55\xba\x01\0\x10\0"
+    require(data.count(magic) == 1, "expected one fat binary")
+    start = data.index(magic)
+    end = start + 16 + int.from_bytes(data[start + 8 : start + 16], "little")
+    require(end <= len(data), "truncated fat binary")
+    pos = start + 16
+    arches = []
+    while pos < end:
+        require(pos + 64 <= end and data[pos : pos + 2] == b"\2\0", "non-native code")
+        arches.append(int.from_bytes(data[pos + 28 : pos + 32], "little"))
+        size = int.from_bytes(data[pos + 8 : pos + 16], "little")
+        header = int.from_bytes(data[pos + 4 : pos + 8], "little")
+        require(64 <= header <= 256 and size > 0, "invalid record")
+        pos += header + size
+    require(pos == end and sorted(arches) == [75, 80, 90, 120], "wrong device programs")
+    return dict(
+        size=len(data),
+        sha256=digest(data),
+        fatbin=digest(data[start:end]),
+        device_bytes=end - start,
+    )
+
+
+def compile_part(side):
+    begin = time.monotonic()
+    configure()
+    outputs = graph()
+    contract = inputs()
+    chosen = PARTS[side]
+    start = time.monotonic()
+    subprocess.run(
+        ["ninja", "-C", BUILD, "-j", "4", *(outputs[name] for name in chosen)],
+        check=True,
+    )
+    stop = time.monotonic()
+    out = Path("donor" if side == 0 else "local")
+    out.mkdir()
+    entries = {}
+    for row in (BUILD / ".ninja_log").read_text(encoding="utf-8").splitlines():
+        if not row.startswith("#"):
+            a, b, _, key, _ = row.split("\t")
+            if key.endswith(".cu.obj"):
+                name = Path(key).name
+                require(name in chosen and name not in entries, "unexpected compile")
+                src = BUILD / outputs[name]
+                entries[name] = dict(**inspect(src), start=int(a), end=int(b))
+                if side == 0:
+                    shutil.copyfile(src, out / name)
+    require(entries.keys() == set(chosen), "missing compile")
+    write(
+        out / "result.json",
+        dict(
+            contract=contract,
+            side=side,
+            entries=entries,
+            compile_s=stop - start,
+            setup_s=start - begin,
+            cpus=os.cpu_count(),
+        ),
+    )
+    print("Compiled", len(entries), "objects", stop - start)
+
+
+def validate(record, side, contract, base, outputs):
+    require(
+        record["side"] == side and record["contract"] == contract, "incompatible build"
+    )
+    require(record["entries"].keys() == set(PARTS[side]), "object set mismatch")
+    for name, row in record["entries"].items():
+        path = base / (name if side == 0 else outputs[name])
+        require(not path.is_symlink() and path.is_file(), "missing object")
+        for key, val in inspect(path).items():
+            require(val == row[key], f"{name} {key} mismatch")
+
+
+def join():
+    begin = time.monotonic()
+    outputs = graph()
+    contract = inputs()
+    folder = Path("incoming")
+    require(
+        {f.name for f in folder.iterdir()} == set(PARTS[0]) | {"result.json"},
+        "unexpected artifact content",
+    )
+    donor = read(folder / "result.json")
+    local = read(Path("local/result.json"))
+    validate(donor, 0, contract, folder, outputs)
+    validate(local, 1, contract, BUILD, outputs)
+    for name in PARTS[0]:
+        dest = BUILD / outputs[name]
+        dest.parent.mkdir(exist_ok=True, parents=True)
+        require(not dest.exists(), "would overwrite an object")
+        shutil.copyfile(folder / name, dest)
+    objects = [BUILD / outputs[name] for name in PARTS[0] + PARTS[1]]
+    report = Path("report")
+    report.mkdir()
+    lib = Path("transfer.lib")
+    subprocess.run(["lib.exe", "/nologo", "/out:" + str(lib), *objects], check=True)
+    members = lines("lib.exe", "/nologo", "/list", lib)
+    require(
+        sorted(Path(s).name for s in members if s.strip())
+        == sorted(p.name for p in objects),
+        "bad library index",
+    )
+    archive = lib.read_bytes()
+    for p in objects:
+        require(archive.count(p.read_bytes()) == 1, "changed archive member")
+        shutil.copyfile(p, report / p.name)
+    write(
+        report / "result.json",
+        dict(
+            donor=donor,
+            local=local,
+            join_s=time.monotonic() - begin,
+            archive_bytes=len(archive),
+            archive_sha256=digest(archive),
+            members=members,
+        ),
+    )
+    print("Verified transfer and COFF archive for", len(objects), "objects")
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["join"]:
+        join()
+    elif sys.argv[1:] in (["0"], ["1"]):
+        compile_part(int(sys.argv[1]))
+    else:
+        raise ValueError("unknown step")
