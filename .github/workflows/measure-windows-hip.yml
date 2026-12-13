@@ -1,0 +1,86 @@
+name: Windows HIP single DLL measurements
+
+on:
+  push:
+    branches: [experiment/windows-hip-fat-dll]
+    paths:
+      - .github/workflows/measure-windows-hip.yml
+      - tooling/release-manifest/measure_hip_plugin.py
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'QuintinShaw/openasr'
+    name: HIP / ${{ matrix.count }} targets in one DLL
+    runs-on: windows-2022
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        count: [14, 4, 2, 1]
+    env:
+      OPENASR_GGML_NATIVE: "0"
+      OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
+      HIPSDK_INSTALLER_VERSION: 26.Q1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Prepare build tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          rustc --version
+          cmake --version
+          ninja --version
+          python --version
+
+      - name: Restore release SDK
+        id: sdk
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: C:\Program Files\AMD\ROCm
+          key: hip-sdk-v2-${{ env.HIPSDK_INSTALLER_VERSION }}-windows-2022-${{ runner.arch }}
+
+      - name: Install AMD HIP SDK
+        if: steps.sdk.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://download.amd.com/developer/eula/rocm-hub/AMD-Software-PRO-Edition-$env:HIPSDK_INSTALLER_VERSION-Win11-For-HIP.exe"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP\rocm-install.exe"
+          $proc = Start-Process "$env:RUNNER_TEMP\rocm-install.exe" -ArgumentList '-install' -NoNewWindow -PassThru
+          if (-not $proc.WaitForExit(600000)) {
+            $proc.Kill()
+            throw "AMD HIP SDK installation timed out"
+          }
+          if ($proc.ExitCode -ne 0) { throw "AMD HIP SDK installation failed: $($proc.ExitCode)" }
+
+      - name: Select HIP compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $clang = Get-ChildItem 'C:\Program Files\AMD\ROCm\*\bin\clang.exe' | Select-Object -First 1
+          if (-not $clang) { throw "AMD HIP SDK not found" }
+          $hipRoot = $clang.Directory.Parent.FullName
+          & $clang.FullName --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content $env:GITHUB_ENV "HIP_PATH=$hipRoot"
+          Add-Content $env:GITHUB_PATH "$hipRoot\bin"
+
+      - name: Compile one Windows plugin
+        run: python -u tooling/release-manifest/measure_hip_plugin.py ${{ matrix.count }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-hip-${{ matrix.count }}-targets
+          path: measurement/
+          if-no-files-found: error
+          retention-days: 1
