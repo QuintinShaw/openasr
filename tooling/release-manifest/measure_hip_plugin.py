@@ -22,6 +22,14 @@ def targets(layout: str) -> list[str]:
     ]
     if len(arches) != 14 or len(set(arches)) != len(arches):
         raise ValueError("unexpected HIP matrix")
+    generic = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
+    if layout == "generic":
+        return generic
+    if layout == "mixed":
+        special = [arch for arch in arches if arch.startswith("gfx115")]
+        if len(special) != 4:
+            raise ValueError("unexpected RDNA 3.5 target count")
+        return generic + special
     if layout == "all":
         return arches
     families = ("gfx103", "gfx110", "gfx115", "gfx120")
@@ -63,6 +71,49 @@ def compressed_bundles(plugin: Path) -> int:
     raise ValueError("missing HIP offload section")
 
 
+def device_macros(arches: list[str]) -> dict[str, list[str]]:
+    compiler = Path(os.environ["HIP_PATH"]) / "bin/clang.exe"
+    shader = Path("target/arch_probe.hip")
+    shader.parent.mkdir(exist_ok=True)
+    shader.write_text("// Print target predefines only.\n", encoding="utf-8")
+    records = {}
+    for arch in dict.fromkeys([*arches, "gfx1030", "gfx1100", "gfx1151", "gfx1200"]):
+        macros = subprocess.check_output(
+            [
+                str(compiler),
+                "-x",
+                "hip",
+                "-nogpuinc",
+                "-nogpulib",
+                "--offload-device-only",
+                "--offload-arch=" + arch,
+                "-E",
+                "-dM",
+                str(shader),
+            ],
+            text=True,
+        )
+        selected = sorted(
+            line
+            for line in macros.splitlines()
+            if line.startswith(
+                (
+                    "#define __GFX",
+                    "#define __gfx",
+                    "#define __AMDGCN",
+                    "#define __HIP_DEVICE_COMPILE__",
+                )
+            )
+        )
+        if not any(
+            line.startswith("#define __HIP_DEVICE_COMPILE__") for line in selected
+        ):
+            raise ValueError(f"expected device compilation for {arch}")
+        records[arch] = selected
+        print(arch, selected, flush=True)
+    return records
+
+
 def main() -> None:
     layout = sys.argv[1]
     arches = targets(layout)
@@ -71,6 +122,7 @@ def main() -> None:
     os.environ["CXXFLAGS"] = "--offload-compress"
     os.environ["OPENASR_HIP_GPU_TARGETS"] = ";".join(arches)
     print("HIP targets", arches, flush=True)
+    macros = device_macros(arches)
     started = time.monotonic()
     command = [
         "cargo",
@@ -123,6 +175,7 @@ def main() -> None:
         "cpus": os.cpu_count(),
         "arches": arches,
         "layout": layout,
+        "device_macros": macros,
         "compression": os.environ["CXXFLAGS"],
         "bundle_version": compressed_bundles(plugin),
         "build_seconds": elapsed,

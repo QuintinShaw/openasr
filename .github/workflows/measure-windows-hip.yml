@@ -1,4 +1,4 @@
-name: Windows HIP native offload compression
+name: Windows HIP generic code object measurements
 
 on:
   push:
@@ -18,9 +18,9 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 2
       matrix:
-        layout: [all, gfx110, single, early, late, pair, gfx103, gfx115, gfx120]
+        layout: [generic, mixed]
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
