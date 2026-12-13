@@ -32,6 +32,19 @@ class SharedPluginTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     shared.plan(provider, changed)
 
+    def test_cuda_control_requires_one_screened_target_and_an_intact_matrix(self):
+        for sm in ("86", "89"):
+            self.assertEqual(
+                shared.plan("cuda", self.rows, cuda_control=sm), [sm + "-real"]
+            )
+        for sm in ("", "87", "86;89", "86-virtual"):
+            with self.assertRaises(ValueError):
+                shared.plan("cuda", self.rows, cuda_control=sm)
+        with self.assertRaises(ValueError):
+            shared.plan("hip", self.rows, cuda_control="86")
+        with self.assertRaisesRegex(ValueError, "target matrix"):
+            shared.plan("cuda", self.rows * 2, cuda_control="86")
+
     def test_each_operator_has_only_one_route_per_device(self):
         for name in (
             "mmq.cu",
@@ -103,4 +116,6 @@ class SharedPluginTest(unittest.TestCase):
             )
             self.assertEqual(len(shared.verify_pack(pack, "cuda", arches)), 64)
             with self.assertRaises(ValueError):
-                shared.verify_pack(pack, "cuda", ["86"])
+                shared.verify_pack(
+                    pack, "cuda", shared.plan("cuda", self.rows, cuda_control="86")
+                )

@@ -19,7 +19,7 @@ HIP_SOURCES = "92f245f259eadaa8baf6493ef198a40a3fd67206ceee9415953bb939631bf2b7"
 GENERIC = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
 
 
-def plan(provider, rows):
+def plan(provider, rows, *, cuda_control=None):
     logical = sorted(
         row[f"{provider}_gpu_target"]
         for row in rows
@@ -28,8 +28,14 @@ def plan(provider, rows):
     if provider == "cuda":
         if logical != sorted(["75", "80", "86", "89", "90", "120"]):
             raise ValueError("review the CUDA target matrix")
+        if cuda_control is not None:
+            if cuda_control not in logical:
+                raise ValueError("expected one CUDA target from the plugin matrix")
+            return [cuda_control + "-real"]
         # sm_80 also serves sm_86 and sm_89. No PTX fallback in this experiment.
         return ["75-real", "80-real", "90-real", "120-real"]
+    if cuda_control is not None:
+        raise ValueError("a CUDA control requires the cuda provider")
     gfx11 = [f"gfx{prefix}{i}" for prefix in (110, 115) for i in range(4)]
     if provider != "hip" or logical != [
         "gfx1030",
@@ -236,8 +242,18 @@ def main():
         metavar="NEW_DIRECTORY",
         help="compile the plan in a fresh directory (default: print only)",
     )
+    parser.add_argument(
+        "--cuda-control",
+        metavar="SM",
+        help="build a single native CUDA target (e.g. 86) for comparison",
+    )
     args = parser.parse_args()
-    arches = plan(args.provider, json.loads(MATRIX.read_bytes()))
+    try:
+        arches = plan(
+            args.provider, json.loads(MATRIX.read_bytes()), cuda_control=args.cuda_control
+        )
+    except ValueError as error:
+        parser.error(str(error))
     print(args.provider, ";".join(arches), flush=True)
     if args.build:
         build(args.provider, arches, args.build.resolve())
