@@ -3496,6 +3496,79 @@ fn hip_pack_resolved(plugin: &[u8], archive: &[u8]) -> ResolvedCatalogBackendPul
 }
 
 #[test]
+fn runtime_discovery_prepares_the_same_archive_without_fetching_the_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = tensile_zip_bytes();
+    let resolved = hip_pack_resolved(&minimal_pe_bytes(), &archive);
+    let source = tempfile::tempdir().unwrap();
+    fs::write(source.path().join(&resolved.files[1].filename), &archive).unwrap();
+    let imported = prepare_backend_runtime_objects_from_local_path(
+        &resolved,
+        source.path(),
+        home.path(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(imported.files.len(), 1);
+    assert_eq!(imported.dependency_dirs.len(), 1);
+    let runtime = &imported.files[0];
+    assert_eq!(
+        fs::read(&runtime.path).unwrap(),
+        b"fake tensile kernel object"
+    );
+    assert_eq!(runtime.path.parent().unwrap(), imported.dependency_dirs[0]);
+    assert!(!backend_content_object_dir(home.path(), &resolved.files[0]).exists());
+
+    let fresh = tempfile::tempdir().unwrap();
+    let mut client = FakeClient::with_responses(vec![ResponseSpec {
+        status: 200,
+        body: archive,
+    }]);
+    let downloaded = prepare_backend_runtime_objects_with_client(
+        &resolved,
+        fresh.path(),
+        &mut client,
+        &mut |_| {},
+        None,
+    )
+    .unwrap();
+    assert_eq!(client.urls(), [resolved.files[1].url.clone()]);
+    assert_eq!(downloaded.files.len(), 1);
+    let file = &downloaded.files[0];
+    assert_eq!(
+        file.path.strip_prefix(fresh.path()).unwrap(),
+        runtime.path.strip_prefix(home.path()).unwrap()
+    );
+    assert_eq!(file.size_bytes, runtime.size_bytes);
+    assert_eq!(file.sha256, runtime.sha256);
+    assert!(!backend_content_object_dir(fresh.path(), &resolved.files[0]).exists());
+}
+
+#[test]
+fn runtime_discovery_rejects_plugin_only_and_unknown_roles_before_fetching() {
+    let home = tempfile::tempdir().unwrap();
+    let mut resolved = hip_pack_resolved(&minimal_pe_bytes(), &tensile_zip_bytes());
+    resolved.files.truncate(1);
+    let mut client = FakeClient::default();
+    for (role, expected) in [
+        (CatalogBackendFileRole::Plugin, "backend.files"),
+        (CatalogBackendFileRole::Unknown, "backend.files.role"),
+    ] {
+        resolved.files[0].role = role;
+        let error = prepare_backend_runtime_objects_with_client(
+            &resolved,
+            home.path(),
+            &mut client,
+            &mut |_| {},
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PullError::InvalidTarget { field, .. } if field == expected));
+        assert!(client.urls().is_empty());
+    }
+}
+
+#[test]
 fn install_backend_pack_downloads_verifies_and_extracts() {
     let home = tempfile::tempdir().unwrap();
     let plugin = minimal_pe_bytes();

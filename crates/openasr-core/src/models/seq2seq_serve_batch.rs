@@ -1,14 +1,5 @@
-//! Generic seq2seq serve-batch owner.
-//!
-//! This module hosts the family-agnostic continuous-batching owner loop that
-//! the seq2seq serve-batch owners (whisper / cohere / moonshine / qwen) share.
-//! The control flow is ported VERBATIM from the cohere owner
-//! (`models/cohere/batched_decode.rs`, the cleanest no-special-casing
-//! baseline), with concrete types replaced by the `Seq2SeqServeBatchFamily`
-//! associated types and concrete method calls replaced by trait hooks.
-//!
-//! All four families (cohere / moonshine / whisper / qwen) are wired onto this
-//! generic owner.
+//! Continuous batching for Whisper, Cohere and Moonshine. Qwen uses the
+//! active registry and reuse signal but has its own batch owner.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
@@ -23,12 +14,13 @@ use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeReuseMode};
 #[cfg(not(test))]
 use crate::models::native_execution_services::current_execution_cache_attempt_id;
 use crate::models::native_execution_services::{
-    NativeExecutionContext, current_execution_lane, current_native_execution_context,
-    current_runtime_receipts, install_native_execution_context,
+    ExecutionCacheAttemptId, NativeExecutionContext, current_execution_lane,
+    current_native_execution_context, current_runtime_receipts, install_native_execution_context,
 };
 use crate::models::runtime_receipts::{
     RuntimeOwnerGuard, RuntimeReceiptCollector, RuntimeResourceGuard,
 };
+use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeConfig;
 use crate::models::serve_batch_env::{
     OwnerAliveGuard, SERVE_BATCH_COLLECT_WINDOW, ServeBatchPolicy, serve_batch_bucket_width,
     serve_batch_compact_active_slots, serve_batch_drain_compatible_batch, serve_batch_owner_alive,
@@ -97,7 +89,7 @@ pub(crate) trait Seq2SeqServeRuntime: Sized {
 /// Per-family identity/config/output seam. Bound once per family (a ZST).
 pub(crate) trait Seq2SeqServeBatchFamily: Sized + 'static {
     type Runtime: Seq2SeqServeRuntime<Job = Self::Job, Error = Self::Error>;
-    type Job: Clone;
+    type Job;
     type Slot;
     type Output;
     // `Display` lets the generic owner reproduce cohere's `error.to_string()`
@@ -108,7 +100,7 @@ pub(crate) trait Seq2SeqServeBatchFamily: Sized + 'static {
     type EngineKey: Clone + Eq + std::hash::Hash;
 
     const THREAD_NAME_PREFIX: &'static str;
-    /// Upper bound for eligible family batch width (all four families use 8).
+    /// Upper bound for eligible family batch width.
     /// Consumed by `ServeBatchConfig::from_policy`.
     const MAX_BATCH_LIMIT: usize;
     fn engine_key(job: &Self::Job, max_batch: usize) -> Self::EngineKey;
@@ -137,13 +129,14 @@ pub(crate) trait Seq2SeqServeBatchFamily: Sized + 'static {
         2
     }
 
-    fn initial_prompt_tokens(job: &Self::Job) -> &[u32];
-    fn vocab_size(job: &Self::Job) -> usize;
-    fn max_generated_tokens(job: &Self::Job) -> usize;
+    fn decode_config(job: &Self::Job) -> &Seq2SeqGreedyDecodeConfig;
     fn decoder_max_context(job: &Self::Job) -> usize; // reseed dummy_position
 
     fn slot_new(job: Self::Job) -> Result<Self::Slot, Self::Error>;
     fn slot_job(slot: &Self::Slot) -> &Self::Job;
+    /// Recover an unstarted job for serial fallback without
+    /// copying its encoder output.
+    fn into_job(slot: Self::Slot) -> Self::Job;
     fn slot_generated(slot: &Self::Slot) -> &[u32];
     fn slot_done(slot: &Self::Slot) -> bool;
     fn slot_select_next_token(slot: &mut Self::Slot, logits: Vec<f32>) -> Result<(), Self::Error>;
@@ -331,38 +324,26 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             return deferred;
         }
 
-        let mut contexts_and_replies = Vec::with_capacity(batch.len());
         let mut slots = Vec::with_capacity(batch.len());
-        for envelope in batch {
-            let Envelope {
-                job,
-                context,
-                native_execution_context,
-                reply,
-            } = envelope;
-            contexts_and_replies.push((context, native_execution_context, reply));
+        for Envelope {
+            job,
+            context,
+            native_execution_context,
+            reply,
+        } in batch
+        {
             match F::slot_new(job) {
-                Ok(slot) => slots.push(slot),
-                Err(error) => {
-                    let (_, _, reply) = contexts_and_replies
-                        .pop()
-                        .expect("context/reply pushed before slot build");
-                    let _ = reply.send(Err(error));
-                }
-            }
-        }
-        let mut slots = slots
-            .into_iter()
-            .zip(contexts_and_replies)
-            .map(|(slot, (context, native_execution_context, reply))| {
-                Some(ActiveBatchSlot::<F> {
+                Ok(slot) => slots.push(Some(ActiveBatchSlot::<F> {
                     slot,
                     context,
                     native_execution_context,
                     reply,
-                })
-            })
-            .collect::<Vec<_>>();
+                })),
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            }
+        }
         if slots.is_empty() {
             return deferred;
         }
@@ -384,7 +365,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 } = active;
                 let _native_execution =
                     native_execution_context.map(install_native_execution_context);
-                let result = self.decode_serial_job(F::slot_job(&slot).clone());
+                let result = self.decode_serial_job(F::into_job(slot));
                 let _ = reply.send(result);
             }
             return deferred;
@@ -394,10 +375,10 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             slots.resize_with(bucket_width, || None);
         }
 
-        let Some(first_job) = Self::first_active_job(&slots).cloned() else {
+        let Some(first_job) = Self::first_active_job(&slots) else {
             return deferred;
         };
-        let prompt_len = F::initial_prompt_tokens(&first_job).len();
+        let prompt_len = F::decode_config(first_job).initial_prompt_tokens.len();
         if prompt_len == 0 {
             Self::fail_all_active_slots(
                 &mut slots,
@@ -405,7 +386,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             );
             return deferred;
         }
-        let prompt_tokens = F::initial_prompt_tokens(&first_job).to_vec();
+        let prompt_tokens = F::decode_config(first_job).initial_prompt_tokens.clone();
         {
             let native_execution_context = match Self::active_native_execution_context(&slots) {
                 Ok(context) => context,
@@ -417,7 +398,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             let runtime_result = {
                 let _native_execution =
                     native_execution_context.map(install_native_execution_context);
-                self.batched_runtime_for(&first_job, slots.len())
+                self.batched_runtime_for(first_job, slots.len())
             };
             let runtime = match runtime_result {
                 Ok(runtime) => runtime,
@@ -430,7 +411,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 let Some(active) = slots[slot_index].as_ref() else {
                     continue;
                 };
-                let job = F::slot_job(&active.slot).clone();
+                let job = F::slot_job(&active.slot);
                 let native_execution_context = match Self::active_native_execution_context(&slots) {
                     Ok(context) => context,
                     Err(error) => {
@@ -441,7 +422,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 let populate_result = {
                     let _native_execution =
                         native_execution_context.map(install_native_execution_context);
-                    runtime.populate_cross_attention_cache_slot(slot_index, &job)
+                    runtime.populate_cross_attention_cache_slot(slot_index, job)
                 };
                 if let Err(error) = populate_result {
                     Self::fail_active_slot(
@@ -487,7 +468,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             // runtime and every healthy sibling slot continue unaffected.
             Self::finish_canceled_active_slots(&mut slots);
             Self::finish_maxed_active_slots(&mut slots);
-            if let Some(first_job) = Self::first_active_job(&slots).cloned() {
+            if let Some(first_job) = Self::first_active_job(&slots) {
                 let native_execution_context = match Self::active_native_execution_context(&slots) {
                     Ok(context) => context,
                     Err(error) => {
@@ -498,7 +479,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 let runtime_result = {
                     let _native_execution =
                         native_execution_context.map(install_native_execution_context);
-                    self.batched_runtime_for(&first_job, slots.len())
+                    self.batched_runtime_for(first_job, slots.len())
                 };
                 let runtime = match runtime_result {
                     Ok(runtime) => runtime,
@@ -554,7 +535,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                     break;
                 }
             };
-            let Some(first_job) = Self::first_active_job(&slots).cloned() else {
+            let Some(first_job) = Self::first_active_job(&slots) else {
                 break;
             };
             let native_execution_context = match Self::active_native_execution_context(&slots) {
@@ -567,7 +548,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             let logits = {
                 let _native_execution =
                     native_execution_context.map(install_native_execution_context);
-                let runtime = match self.batched_runtime_for(&first_job, slots.len()) {
+                let runtime = match self.batched_runtime_for(first_job, slots.len()) {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         Self::fail_all_active_slots(&mut slots, error);
@@ -617,12 +598,11 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         let Some(template) = Self::first_active_job(slots) else {
             return Ok(());
         };
-        let template = template.clone();
         let candidate_limit = max_batch.saturating_sub(active_count);
         let mut pending = Vec::new();
         while pending.len() < candidate_limit {
             let Some(envelope) =
-                Self::pop_compatible_refill_candidate(deferred, receiver, &template)
+                Self::pop_compatible_refill_candidate(deferred, receiver, template)
             else {
                 break;
             };
@@ -669,18 +649,9 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             F::owner_failed("seq2seq serve batch rebucket active count overflowed".to_string())
         })?;
         let bucket_width = serve_batch_bucket_width(target_active, max_batch);
-        if bucket_width <= slots.len() {
-            for (slot, context, native_execution_context, reply) in pending.into_iter().rev() {
-                deferred.push_front(Envelope {
-                    job: F::slot_job(&slot).clone(),
-                    context,
-                    native_execution_context,
-                    reply,
-                });
-            }
-            return Ok(());
-        }
-
+        // All slots are occupied and pending is nonempty. A bucket always
+        // fits at least its target count, so it must grow here.
+        debug_assert!(bucket_width > slots.len());
         let previous_width = slots.len();
         for (slot, context, native_execution_context, reply) in pending {
             slots.push(Some(ActiveBatchSlot::<F> {
@@ -738,16 +709,17 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
     ) -> Result<(), F::Error> {
         let native_execution_context = Self::active_native_execution_context(slots)?;
         let _native_execution = native_execution_context.map(install_native_execution_context);
-        let first_job = Self::first_active_job(slots).cloned().ok_or_else(|| {
+        let first_job = Self::first_active_job(slots).ok_or_else(|| {
             F::owner_failed("seq2seq serve batch rebucket has no active slots".to_string())
         })?;
-        let prompt_tokens = F::initial_prompt_tokens(&first_job).to_vec();
+        let prompt_tokens = &F::decode_config(first_job).initial_prompt_tokens;
+        let max_context = F::decoder_max_context(first_job);
         if prompt_tokens.len() != prompt_len {
             return Err(F::decode_failed(
                 "seq2seq serve batch rebucket prompt length changed".to_string(),
             ));
         }
-        let runtime = self.batched_runtime_for(&first_job, slots.len())?;
+        let runtime = self.batched_runtime_for(first_job, slots.len())?;
         runtime.reset_self_kv_state();
         #[allow(clippy::needless_range_loop)]
         for slot_index in 0..slots.len() {
@@ -760,7 +732,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         }
 
         let logits = runtime
-            .compute_batched_prefill_logits(&prompt_tokens)
+            .compute_batched_prefill_logits(prompt_tokens)
             .map_err(map_decoder_error::<F>)?;
         let n_seq = slots.len();
         #[allow(clippy::needless_range_loop)]
@@ -791,10 +763,9 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         // needs no dummy row beyond the prompt. Only materialize and validate
         // the inactive-lane row when a rebucket actually replays steps. For
         // G >= 2, the exact greedy arena K = P + G - 1 guarantees K - 1 >= P.
-        let dummy_position =
-            rebucket_dummy_position(F::decoder_max_context(&first_job), prompt_len, replay_steps)
-                .map_err(|reason| F::decode_failed(reason.to_string()))?
-                .unwrap_or(0);
+        let dummy_position = rebucket_dummy_position(max_context, prompt_len, replay_steps)
+            .map_err(|reason| F::decode_failed(reason.to_string()))?
+            .unwrap_or(0);
         for generated_index in 0..replay_steps {
             let mut token_ids = Vec::with_capacity(slots.len());
             let mut positions = Vec::with_capacity(slots.len());
@@ -858,9 +829,8 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 let Some(template) = Self::first_active_job(slots) else {
                     return;
                 };
-                let template = template.clone();
                 let Some(envelope) =
-                    Self::pop_compatible_refill_candidate(deferred, receiver, &template)
+                    Self::pop_compatible_refill_candidate(deferred, receiver, template)
                 else {
                     break;
                 };
@@ -1013,14 +983,14 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         let _native_execution = native_execution_context.map(install_native_execution_context);
         let n_seq = slots.len();
         let prompt_tokens =
-            F::initial_prompt_tokens(F::slot_job(&pending_refills[0].slot)).to_vec();
+            &F::decode_config(F::slot_job(&pending_refills[0].slot)).initial_prompt_tokens;
         if prompt_tokens.len() != prompt_len {
             return Err(F::decode_failed(
                 "seq2seq serve batch refill prompt length changed during seed".to_string(),
             ));
         }
         let logits = runtime
-            .compute_batched_prefill_logits(&prompt_tokens)
+            .compute_batched_prefill_logits(prompt_tokens)
             .map_err(map_decoder_error::<F>)?;
         for pending in pending_refills {
             Self::select_slot_from_batched_logits(
@@ -1085,7 +1055,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         slot_index: usize,
         n_seq: usize,
     ) -> Result<(), F::Error> {
-        let vocab_size = F::vocab_size(F::slot_job(slot));
+        let vocab_size = F::decode_config(F::slot_job(slot)).vocab_size;
         let expected = vocab_size.checked_mul(n_seq).ok_or_else(|| {
             F::decode_failed("seq2seq serve batch logits length overflowed".to_string())
         })?;
@@ -1114,7 +1084,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 .as_ref()
                 .map(|active| {
                     F::slot_generated(&active.slot).len()
-                        >= F::max_generated_tokens(F::slot_job(&active.slot))
+                        >= F::decode_config(F::slot_job(&active.slot)).max_generated_tokens
                 })
                 .unwrap_or(false);
             if should_finish {
@@ -1391,71 +1361,66 @@ struct ServeBatchOwner<F: Seq2SeqServeBatchFamily> {
     _receipt_owner: Option<RuntimeOwnerGuard>,
 }
 
-/// A single FIFO serialized actor for one serve-batch engine. The bounded
-/// request channel is unchanged; the actor wrapper makes owner-thread lifetime
-/// and deterministic shutdown explicit.
-struct ServeBatchReuseState {
-    latest_attempt: Option<crate::models::native_execution_services::ExecutionCacheAttemptId>,
-    pending: bool,
-    closed: bool,
+enum ServeBatchReuseState {
+    Idle,
+    Pending(Option<ExecutionCacheAttemptId>),
+    Closed,
 }
 
-struct ServeBatchReuseSignal {
+/// At most one notification is pending per owner. Reuse without an attempt
+/// id is still a notification, and closing permanently stops delivery.
+pub(super) struct ServeBatchReuseSignal {
     state: Mutex<ServeBatchReuseState>,
     collector: Option<RuntimeReceiptCollector>,
 }
 
 impl ServeBatchReuseSignal {
-    fn record(
-        &self,
-        attempt: Option<crate::models::native_execution_services::ExecutionCacheAttemptId>,
-    ) {
+    pub(super) fn new(collector: Option<RuntimeReceiptCollector>) -> Self {
+        Self {
+            state: Mutex::new(ServeBatchReuseState::Idle),
+            collector,
+        }
+    }
+
+    pub(super) fn record(&self, attempt: Option<ExecutionCacheAttemptId>) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state.closed {
-            if let Some(collector) = self.collector.as_ref() {
-                collector.record_notification_coalesced();
-            }
-            return;
-        }
-        if state.pending
+        if !matches!(*state, ServeBatchReuseState::Idle)
             && let Some(collector) = self.collector.as_ref()
         {
             collector.record_notification_coalesced();
         }
-        state.latest_attempt = attempt;
-        state.pending = true;
+        if !matches!(*state, ServeBatchReuseState::Closed) {
+            *state = ServeBatchReuseState::Pending(attempt);
+        }
     }
 
-    fn consume(
-        &self,
-    ) -> Option<Option<crate::models::native_execution_services::ExecutionCacheAttemptId>> {
-        let Ok(mut state) = self.state.lock() else {
+    pub(super) fn consume(&self) -> Option<Option<ExecutionCacheAttemptId>> {
+        let mut state = self.state.lock().ok()?;
+        let ServeBatchReuseState::Pending(attempt) = *state else {
             return None;
         };
-        if !state.pending {
-            return None;
-        }
-        state.pending = false;
-        Some(state.latest_attempt.take())
+        *state = ServeBatchReuseState::Idle;
+        Some(attempt)
     }
 
-    fn close_and_drop(&self) {
+    pub(super) fn close_and_drop(&self) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        state.closed = true;
-        if state.pending {
-            state.pending = false;
-            state.latest_attempt.take();
-            if let Some(collector) = self.collector.as_ref() {
-                collector.record_notification_coalesced();
-            }
+        if matches!(*state, ServeBatchReuseState::Pending(_))
+            && let Some(collector) = self.collector.as_ref()
+        {
+            collector.record_notification_coalesced();
         }
+        *state = ServeBatchReuseState::Closed;
     }
 }
 
+/// A single FIFO serialized actor for one serve-batch engine. The bounded
+/// request channel is unchanged; the actor wrapper makes owner-thread lifetime
+/// and deterministic shutdown explicit.
 pub(crate) struct ServeBatchEngine<F: Seq2SeqServeBatchFamily> {
     sender: Mutex<Option<SyncSender<Envelope<F>>>>,
     reuse: Arc<ServeBatchReuseSignal>,
@@ -1522,14 +1487,7 @@ impl<F: Seq2SeqServeBatchFamily> ServeBatchEngine<F> {
         let receipt_descriptor = serve_batch_receipt_descriptor::<F>(&key);
         let receipt_attempt_id =
             crate::models::native_execution_services::current_execution_cache_attempt_id();
-        let reuse = Arc::new(ServeBatchReuseSignal {
-            state: Mutex::new(ServeBatchReuseState {
-                latest_attempt: None,
-                pending: false,
-                closed: false,
-            }),
-            collector: receipt_collector.clone(),
-        });
+        let reuse = Arc::new(ServeBatchReuseSignal::new(receipt_collector.clone()));
         let worker_reuse = Arc::clone(&reuse);
         let owner_ready = Arc::new(AtomicBool::new(false));
         let worker_ready = Arc::clone(&owner_ready);
@@ -2322,7 +2280,7 @@ where
 
 /// Shared-layer slot isolation tests.
 ///
-/// `cohere` / `moonshine` / `whisper` / `qwen` are wired onto the exact
+/// `cohere` / `moonshine` / `whisper` are wired onto the exact
 /// `OwnerThreadState::run_batch` / `decode_continuous_batch` code in this
 /// module (see the module doc comment), so a fake, ggml-free family here
 /// exercises the real per-slot cancellation logic those families share -- one
@@ -2357,14 +2315,14 @@ mod slot_isolation_tests {
         InvalidEnabledBatch(usize),
     }
 
-    /// A job that always generates `max_tokens` tokens (no real vocabulary or
+    /// A job that always generates its configured token budget (no real vocabulary or
     /// logits -- `slot_select_next_token` below ignores the logits content
     /// entirely and just counts steps), carrying the same explicit execution
     /// context every real family job now requires.
     #[derive(Clone)]
     struct FakeJob {
         id: u32,
-        max_tokens: usize,
+        decode_config: Seq2SeqGreedyDecodeConfig,
         execution_context: Arc<RequestExecutionContext>,
         /// Set only on the job that becomes the *first* active slot (the one
         /// `build_batched` is constructed from): fires `request_cancel` on
@@ -2373,6 +2331,19 @@ mod slot_isolation_tests {
         /// independent HTTP thread canceling this request concurrently while
         /// the owner is mid-batch.
         self_cancel_after_step: Option<usize>,
+    }
+
+    fn fake_config(max_generated_tokens: usize) -> Seq2SeqGreedyDecodeConfig {
+        Seq2SeqGreedyDecodeConfig {
+            initial_prompt_tokens: vec![0],
+            eot_token_id: 1,
+            stop_token_ids: Vec::new(),
+            vocab_size: FAKE_VOCAB_SIZE,
+            max_generated_tokens,
+            suppress_first_step_token_ids: Vec::new(),
+            suppress_token_ids: Vec::new(),
+            phrase_biases: Vec::new(),
+        }
     }
 
     struct FakeSlot {
@@ -2495,16 +2466,8 @@ mod slot_isolation_tests {
             GgmlDecodeReuseMode::FreshGraph
         }
 
-        fn initial_prompt_tokens(_job: &Self::Job) -> &[u32] {
-            &[0]
-        }
-
-        fn vocab_size(_job: &Self::Job) -> usize {
-            FAKE_VOCAB_SIZE
-        }
-
-        fn max_generated_tokens(job: &Self::Job) -> usize {
-            job.max_tokens
+        fn decode_config(job: &Self::Job) -> &Seq2SeqGreedyDecodeConfig {
+            &job.decode_config
         }
 
         fn decoder_max_context(_job: &Self::Job) -> usize {
@@ -2522,12 +2485,16 @@ mod slot_isolation_tests {
             &slot.job
         }
 
+        fn into_job(slot: Self::Slot) -> Self::Job {
+            slot.job
+        }
+
         fn slot_generated(slot: &Self::Slot) -> &[u32] {
             &slot.generated
         }
 
         fn slot_done(slot: &Self::Slot) -> bool {
-            slot.generated.len() >= slot.job.max_tokens
+            slot.generated.len() >= slot.job.decode_config.max_generated_tokens
         }
 
         fn slot_select_next_token(
@@ -2627,7 +2594,7 @@ mod slot_isolation_tests {
 
         let job_a = FakeJob {
             id: 1,
-            max_tokens: 4,
+            decode_config: fake_config(4),
             execution_context: Arc::clone(&context_a),
             // A becomes the first active slot (batch order), so its own
             // cancel fires from inside the fake "graph" after the first
@@ -2637,7 +2604,7 @@ mod slot_isolation_tests {
         };
         let job_b = FakeJob {
             id: 2,
-            max_tokens: 4,
+            decode_config: fake_config(4),
             execution_context: Arc::clone(&context_b),
             self_cancel_after_step: None,
         };
@@ -2718,7 +2685,7 @@ mod slot_isolation_tests {
             Envelope {
                 job: FakeJob {
                     id: 1,
-                    max_tokens: 2,
+                    decode_config: fake_config(2),
                     execution_context: Arc::clone(&first_request),
                     self_cancel_after_step: None,
                 },
@@ -2729,7 +2696,7 @@ mod slot_isolation_tests {
             Envelope {
                 job: FakeJob {
                     id: 2,
-                    max_tokens: 2,
+                    decode_config: fake_config(2),
                     execution_context: Arc::clone(&second_request),
                     self_cancel_after_step: None,
                 },
@@ -2784,7 +2751,7 @@ mod slot_isolation_tests {
         fn receipt_job(id: u32) -> FakeJob {
             FakeJob {
                 id,
-                max_tokens: 2,
+                decode_config: fake_config(2),
                 execution_context: Arc::new(RequestExecutionContext::new(
                     Some(format!("receipt-job-{id}")),
                     Arc::new(crate::TranscriptionControl::new()),
@@ -2882,6 +2849,28 @@ mod slot_isolation_tests {
     }
 
     #[test]
+    fn reuse_without_an_attempt_is_delivered_once_and_closed_signals_stay_closed() {
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let collector = services.runtime_receipts();
+        let signal = ServeBatchReuseSignal::new(Some(collector.clone()));
+        let dropped = || collector.summary().completeness.dropped_notifications;
+        assert_eq!(signal.consume(), None);
+        signal.record(None);
+        assert_eq!(signal.consume(), Some(None));
+        assert_eq!(signal.consume(), None);
+        assert_eq!(dropped(), 0);
+        signal.record(None);
+        signal.record(None);
+        assert_eq!(dropped(), 1);
+        signal.close_and_drop();
+        signal.close_and_drop();
+        assert_eq!(dropped(), 2);
+        signal.record(None);
+        assert_eq!(dropped(), 3);
+        assert_eq!(signal.consume(), None);
+    }
+
+    #[test]
     fn generic_pending_reuse_shutdown_marks_dropped_and_incomplete() {
         let services = crate::models::native_execution_services::test_native_execution_services();
         let _guard = crate::models::native_execution_services::install_native_execution_services(
@@ -2952,7 +2941,7 @@ mod slot_isolation_tests {
         assert!(Arc::ptr_eq(&first_engine, &second_engine));
         let job = FakeJob {
             id: 1,
-            max_tokens: 1,
+            decode_config: fake_config(1),
             execution_context: Arc::new(RequestExecutionContext::new(
                 Some("single-flight-job".to_string()),
                 Arc::new(crate::TranscriptionControl::new()),
@@ -3053,7 +3042,7 @@ mod slot_isolation_tests {
                 engine
                     .submit(FakeJob {
                         id: 123,
-                        max_tokens: 1,
+                        decode_config: fake_config(1),
                         execution_context: Arc::new(RequestExecutionContext::new(
                             Some("rollback-retry".to_string()),
                             Arc::new(crate::TranscriptionControl::new()),
@@ -3120,7 +3109,7 @@ mod slot_isolation_tests {
         fn job(id: usize) -> FakeJob {
             FakeJob {
                 id: id as u32,
-                max_tokens: 1,
+                decode_config: fake_config(1),
                 execution_context: Arc::new(RequestExecutionContext::new(
                     Some(format!("lru-job-{id}")),
                     Arc::new(crate::TranscriptionControl::new()),

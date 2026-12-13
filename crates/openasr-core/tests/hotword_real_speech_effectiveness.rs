@@ -34,21 +34,32 @@ const QWEN_CJK_NAME_BASELINE_MISS: &str = "我有一个朋友叫刁天成。";
 const QWEN_CJK_NAME_CORRECTED: &str = "我有一个朋友叫刁天宸。";
 const QWEN_NEGATIVE_DAMO: &str = "欢迎大家来体验大摩院推出的语音识别模型。";
 const MOONSHINE_JFK_BASELINE: &str = "And so my fellow Americans ask not what your country can do for you, ask what you can do for your country.";
-const MOONSHINE_NEGATIVE_AMERICANS: &str = "And so my fellow America's ask not what your country can do for you as what you can do for your country.";
+const MOONSHINE_LEGACY_NEGATIVE: &str = "And so my fellow America's ask not what your country can do for you as what you can do for your country.";
 
 #[test]
-#[ignore = "real-pack effectiveness: needs qwen3-asr-0.6b q8_0 .oasr pack; set OPENASR_HOTWORD_QWEN_REAL_PACK or install the local pack"]
+#[ignore = "needs qwen3-asr-0.6b q8_0 plus OPENASR_HOTWORD_DAMO_REAL_AUDIO pointing to FunASR asr_example.wav"]
 fn qwen_real_speech_cjk_hotword_and_negative_boost_affect_decode() {
     let _guard = REAL_DECODE_LOCK.lock().expect("real decode lock");
     let pack_path = resolve_qwen_pack();
     let oracle = DecodeOracle::new(&pack_path, QWEN_VALIDATED_QUANT);
-    let audio_path = repo_root().join("fixtures/jfk.wav");
+    // Keep third-party audio outside the checkout. The JFK fixture is English.
+    // https://github.com/modelscope/FunASR/blob/a88f2d15366327d88924db50326fba7f29e9881a/runtime/funasr_api/asr_example.wav
+    let audio_path = std::env::var_os("OPENASR_HOTWORD_DAMO_REAL_AUDIO")
+        .map(PathBuf::from)
+        .expect("set OPENASR_HOTWORD_DAMO_REAL_AUDIO to FunASR asr_example.wav");
+    assert_eq!(
+        openasr_core::sha256_file(&audio_path)
+            .expect("hash DAMO audio")
+            .1,
+        "a1bd32dc78493c123f9625a66deee562aed2895f53fbc39f2cca3be7e6f4f20f",
+        "wrong DAMO recording"
+    );
     let backend = native_backend();
 
     let baseline = transcribe_text(&backend, QWEN_MODEL_ID, &oracle, &audio_path, None);
     oracle.assert_text_eq(&baseline, QWEN_BASELINE);
 
-    // Current checked-in speech is already correctly decoded, so default boost is
+    // The FunASR sample is already correctly decoded, so default boost is
     // an encoding/end-to-end sanity check rather than a positive correction case.
     let default_hotword = transcribe_text(
         &backend,
@@ -142,9 +153,22 @@ fn moonshine_real_speech_hotword_and_negative_boost_affect_decode() {
         &audio_path,
         Some(hotword("Americans", -20.0)),
     );
-    oracle.assert_text_eq(&suppressed, MOONSHINE_NEGATIVE_AMERICANS);
+    // Pin each exact transcript to its input, never select by observed text.
+    // The public tiny Q8_0 pack changed punctuation as well as the biased word.
+    let (expected, replacement) = match openasr_core::sha256_file(&pack_path)
+        .expect("hash Moonshine fixture")
+        .1
+        .as_str()
+    {
+        "80ec6caed0a99abb27aa6775c9616c94a397417b6696466dfe59ae43c16f3e77" => (
+            "And so my fellow America, ask not what your country can do for you, ask what you can do for your country.",
+            "America,",
+        ),
+        _ => (MOONSHINE_LEGACY_NEGATIVE, "America's"),
+    };
+    oracle.assert_text_eq(&suppressed, expected);
     oracle.assert_contains(&baseline, "Americans");
-    oracle.assert_contains(&suppressed, "America's");
+    oracle.assert_contains(&suppressed, replacement);
     oracle.assert_not_contains(&suppressed, "Americans");
 
     let causal_baseline = transcribe_text(&backend, MOONSHINE_MODEL_ID, &oracle, &audio_path, None);

@@ -15,12 +15,12 @@ use crate::models::ggml_asr_executor::{
 };
 use crate::models::ggml_streaming_audio::{FrameTimelineError, GgmlStreamingAudioBuffer};
 use crate::models::ggml_streaming_session::{
-    GgmlAsrStreamingTranscriptDriver, GgmlAsrStreamingTranscriptUpdate,
+    GgmlAsrStreamingTranscriptDriver, GgmlAsrStreamingTranscriptUpdate, TranscriptRevisions,
 };
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
 use crate::models::incremental_streaming_driver::StreamingPartialTuning;
 use crate::models::streaming_partial_cadence::PartialDecodeCadence;
-use crate::{RealtimeAudioFrame, TranscriptUpdate, Transcription};
+use crate::{RealtimeAudioFrame, Transcription};
 
 const STREAMING_WARM_UP_AUDIO_MS: usize = 1_000;
 const SAMPLES_PER_MS_16KHZ: usize = 16;
@@ -164,16 +164,12 @@ pub(crate) struct CtcWindowedStreamingTranscriptDriver {
     adapter_id: &'static str,
     utterance_id_prefix: String,
     segment_id_prefix: String,
-    utterance_id: String,
-    segment_id: String,
     utterance_index: u64,
     partial_results: bool,
     buffer: GgmlStreamingAudioBuffer,
     cadence: PartialDecodeCadence,
     base_cadence: PartialDecodeCadence,
-    last_text: Option<String>,
-    next_revision: u64,
-    final_emitted: bool,
+    revisions: TranscriptRevisions,
     window_ms: u64,
     partial_transcribe: Box<CtcPartialTranscriber>,
     final_transcribe: Box<CtcFinalTranscriber>,
@@ -199,16 +195,12 @@ impl CtcWindowedStreamingTranscriptDriver {
             adapter_id,
             utterance_id_prefix,
             segment_id_prefix,
-            utterance_id,
-            segment_id,
             utterance_index: 0,
             partial_results,
             buffer: GgmlStreamingAudioBuffer::default(),
             cadence: cadence.clone(),
             base_cadence: cadence,
-            last_text: None,
-            next_revision: 1,
-            final_emitted: false,
+            revisions: TranscriptRevisions::new(utterance_id, segment_id, 1),
             window_ms,
             partial_transcribe,
             final_transcribe,
@@ -240,7 +232,7 @@ impl CtcWindowedStreamingTranscriptDriver {
     fn decode_partial_if_due(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
-        if !self.partial_results || self.final_emitted || self.buffer.is_empty() {
+        if !self.partial_results || self.revisions.final_emitted || self.buffer.is_empty() {
             return Ok(Vec::new());
         }
         let audio_end_ms = self.buffer.end_ms().unwrap_or(0);
@@ -250,7 +242,7 @@ impl CtcWindowedStreamingTranscriptDriver {
         let started = Instant::now();
         let audio = self.buffer.prepared_audio_window(self.window_ms);
         let result = (self.partial_transcribe)(&audio)?;
-        let update = self.emit_update(&result.text, false);
+        let update = self.revisions.emit(&self.buffer, &result.text, false);
         self.cadence
             .record_decode(audio_end_ms, started.elapsed().as_millis() as u64);
         Ok(update.into_iter().collect())
@@ -258,55 +250,18 @@ impl CtcWindowedStreamingTranscriptDriver {
 
     fn reset_current_utterance(&mut self) {
         self.buffer.clear();
-        self.last_text = None;
-        self.final_emitted = false;
+        self.revisions.reset_utterance();
         self.cadence = self.base_cadence.clone();
         self.utterance_index = self.utterance_index.saturating_add(1);
-        self.utterance_id = format!("{}_{:06}", self.utterance_id_prefix, self.utterance_index);
-        self.segment_id = format!("{}_{:06}", self.segment_id_prefix, self.utterance_index);
+        self.revisions.utterance_id =
+            format!("{}_{:06}", self.utterance_id_prefix, self.utterance_index);
+        self.revisions.segment_id =
+            format!("{}_{:06}", self.segment_id_prefix, self.utterance_index);
     }
 
     fn decode_full_buffer(&mut self) -> Result<Transcription, GgmlAsrExecutionError> {
         let audio = self.buffer.prepared_audio_snapshot();
         (self.final_transcribe)(&audio)
-    }
-
-    fn emit_update(
-        &mut self,
-        raw_text: &str,
-        final_update: bool,
-    ) -> Option<GgmlAsrStreamingTranscriptUpdate> {
-        let text = raw_text.trim().to_string();
-        if text.is_empty() {
-            return None;
-        }
-        if !final_update && self.last_text.as_deref() == Some(text.as_str()) {
-            return None;
-        }
-        let revision = self.next_revision;
-        self.next_revision = self.next_revision.saturating_add(1);
-        self.last_text = Some(text.clone());
-        if final_update {
-            self.final_emitted = true;
-        }
-        let start_ms = self.buffer.start_ms().unwrap_or(0);
-        let end_ms = self
-            .buffer
-            .end_ms()
-            .unwrap_or_else(|| start_ms.saturating_add(self.buffer.duration_ms()));
-        let update = TranscriptUpdate::new(
-            self.utterance_id.clone(),
-            self.segment_id.clone(),
-            revision,
-            text,
-            start_ms,
-            end_ms,
-        );
-        Some(if final_update {
-            GgmlAsrStreamingTranscriptUpdate::final_(update)
-        } else {
-            GgmlAsrStreamingTranscriptUpdate::partial(update)
-        })
     }
 }
 
@@ -339,12 +294,13 @@ impl GgmlAsrStreamingTranscriptDriver for CtcWindowedStreamingTranscriptDriver {
     fn finish_updates(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
-        if self.buffer.is_empty() || self.final_emitted {
+        if self.buffer.is_empty() || self.revisions.final_emitted {
             return Ok(Vec::new());
         }
         let transcription = self.decode_full_buffer()?;
         Ok(self
-            .emit_update(&transcription.text, true)
+            .revisions
+            .emit(&self.buffer, &transcription.text, true)
             .into_iter()
             .collect())
     }

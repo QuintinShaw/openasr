@@ -71,23 +71,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["encoder.", "pr
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
-        classify: classify_granite_speech_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_granite_speech_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct GraniteSpeechImportRequest {

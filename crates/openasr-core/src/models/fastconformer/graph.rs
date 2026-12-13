@@ -51,7 +51,9 @@ pub(crate) fn conv_out_dim(input: usize) -> usize {
     (input + 2 * SUBSAMPLING_PADDING - SUBSAMPLING_KERNEL) / SUBSAMPLING_STRIDE + 1
 }
 
-fn bf<E: FastConformerGraphError>(step: &'static str) -> impl Fn(GgmlCpuGraphError) -> E {
+pub(in crate::models) fn build_err<E: FastConformerGraphError>(
+    step: &'static str,
+) -> impl Fn(GgmlCpuGraphError) -> E {
     move |source| E::graph_build_failed(step, source)
 }
 
@@ -94,7 +96,7 @@ pub(crate) fn upload_static<E: FastConformerGraphError>(
     weight: &NamedTensor,
     step: &'static str,
 ) -> Result<(), E> {
-    arena_upload_static_f32(arena, tensor, &weight.values, step).map_err(bf(step))
+    arena_upload_static_f32(arena, tensor, &weight.values, step).map_err(build_err(step))
 }
 
 /// Allocate an f16 arena tensor for a depthwise conv kernel (ggml
@@ -118,7 +120,8 @@ pub(crate) fn upload_static_f16<E: FastConformerGraphError>(
     weight: &NamedTensor,
     step: &'static str,
 ) -> Result<(), E> {
-    arena_upload_static_f16(arena, tensor, &weight.values, step, f32_to_f16_bits).map_err(bf(step))
+    arena_upload_static_f16(arena, tensor, &weight.values, step, f32_to_f16_bits)
+        .map_err(build_err(step))
 }
 
 pub(crate) fn upload_graph_f32<'a, E: FastConformerGraphError>(
@@ -127,7 +130,9 @@ pub(crate) fn upload_graph_f32<'a, E: FastConformerGraphError>(
     values: &[f32],
     step: &'static str,
 ) -> Result<(), E> {
-    graph.set_f32_slice(tensor, values, step).map_err(bf(step))
+    graph
+        .set_f32_slice(tensor, values, step)
+        .map_err(build_err(step))
 }
 
 fn find_sub<'a, E: FastConformerGraphError>(
@@ -682,12 +687,14 @@ pub(crate) fn build_conformer_stack<'a, E: FastConformerGraphError>(
 
     let mel_t = graph
         .new_tensor_2d_f32(n_mels, n_frames, mel_tensor_name)
-        .map_err(bf("new_mel"))?;
+        .map_err(build_err("new_mel"))?;
     let positions_t = graph
         .new_tensor_2d_f32(1, relative_position_count, pos_tensor_name)
-        .map_err(bf("new_pos"))?;
-    graph.set_input(mel_t).map_err(bf("set_input_mel"))?;
-    graph.set_input(positions_t).map_err(bf("set_input_pos"))?;
+        .map_err(build_err("new_pos"))?;
+    graph.set_input(mel_t).map_err(build_err("set_input_mel"))?;
+    graph
+        .set_input(positions_t)
+        .map_err(build_err("set_input_pos"))?;
     let pos_enc = build_sinusoidal_position_encoding_graph(
         graph,
         arena.graph_tensor(relative_position_inverse_timescales),
@@ -696,7 +703,7 @@ pub(crate) fn build_conformer_stack<'a, E: FastConformerGraphError>(
         relative_position_count,
         SinusoidalChannelLayout::Interleaved,
     )
-    .map_err(bf("build_relative_position_encoding"))?;
+    .map_err(build_err("build_relative_position_encoding"))?;
 
     let conv_map = |step, source| E::graph_build_failed(step, source);
     let stride2 = Conv2dParams {
@@ -722,7 +729,7 @@ pub(crate) fn build_conformer_stack<'a, E: FastConformerGraphError>(
     // ----- dw-striding subsampling (verbatim cohere FastConformer prelude) -----
     let mut state_4d = graph
         .reshape_4d(mel_t, n_mels, n_frames, 1, 1)
-        .map_err(bf("reshape_mel_4d"))?;
+        .map_err(build_err("reshape_mel_4d"))?;
     let conv0_b = bias4d(
         &*graph,
         sub.conv0_b,
@@ -831,22 +838,22 @@ pub(crate) fn build_conformer_stack<'a, E: FastConformerGraphError>(
         .ok_or_else(|| E::shape("flatten overflow".into()))?;
     let mut state = graph
         .permute(state_4d, 0, 2, 1, 3)
-        .map_err(bf("permute_flatten"))?;
-    state = graph.cont(state).map_err(bf("cont_flatten"))?;
+        .map_err(build_err("permute_flatten"))?;
+    state = graph.cont(state).map_err(build_err("cont_flatten"))?;
     state = graph
         .reshape_2d(state, flattened, subsampled_frames)
-        .map_err(bf("reshape_flatten"))?;
+        .map_err(build_err("reshape_flatten"))?;
     state = graph
         .mul_mat(sub.linear_w.graph(arena), state)
-        .map_err(bf("sub_linear"))?;
+        .map_err(build_err("sub_linear"))?;
     state = graph
         .add(state, arena.graph_tensor(sub.linear_b))
-        .map_err(bf("sub_linear_bias"))?;
+        .map_err(build_err("sub_linear_bias"))?;
     // scale_input: x *= sqrt(d_model) (NeMo FastConformer), metadata-driven.
     if config.scale_input {
         state = graph
             .scale(state, (d_model as f32).sqrt())
-            .map_err(bf("scale_input"))?;
+            .map_err(build_err("scale_input"))?;
     }
 
     // ----- conformer layers (shared nn/ block) -----

@@ -36,9 +36,7 @@ use crate::models::local_source_import::{
     read_source_json_file, validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_TOKENS_TXT: &str = "tokens.txt";
@@ -280,8 +278,12 @@ fn build_xasr_runtime_tensors(
         let target_dims = normalize_xasr_weight_dims(original, tensor.shape.as_slice());
         let force_f32 = xasr_tensor_is_f32(original, &target_dims);
         let data = safetensors.tensor_data(tensor)?;
-        let tensor_type =
-            quantized_tensor_type_for_xasr_tensor(original, &target_dims, force_f32, quantization);
+        let tensor_type = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
+            original,
+            &target_dims,
+            force_f32,
+            quantization,
+        );
         let write_tensor = match tensor_type {
             Some(qtype) => {
                 let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
@@ -359,26 +361,6 @@ fn xasr_tensor_is_f32(name: &str, dims: &[u64]) -> bool {
         || dims.len() != 2
 }
 
-fn quantized_tensor_type_for_xasr_tensor(
-    name: &str,
-    dims: &[u64],
-    force_f32: bool,
-    quantization: XasrZipformerQuantizationMode,
-) -> Option<GgufWriteTensorType> {
-    if force_f32 || quantization == XasrZipformerQuantizationMode::Fp16 {
-        return None;
-    }
-    if !name.ends_with(".weight") || dims.len() != 2 {
-        return None;
-    }
-    classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_xasr_zipformer_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
-}
-
 /// Runtime tensor name prefix for the xasr-zipformer acoustic encoder
 /// (`encoder.*`). Shared with `models::pack_quant_audit`'s encoder-floor
 /// rule -- the single source of truth for "which xasr-zipformer tensors are
@@ -388,23 +370,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["encoder."];
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
-        classify: classify_xasr_zipformer_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_xasr_zipformer_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 fn join_u32(values: &[u32]) -> String {
     values
@@ -586,7 +556,7 @@ mod tests {
             &[192]
         ));
         // a plain rank-2 projection weight is quantizable in q8 mode
-        let q = quantized_tensor_type_for_xasr_tensor(
+        let q = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
             "encoder.encoders.0.layers.0.feed_forward1.in_proj.weight",
             &[192, 384],
             false,

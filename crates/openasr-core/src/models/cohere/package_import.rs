@@ -12,12 +12,11 @@ use crate::models::cohere::runtime_contract;
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, compose_model_id,
     decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    read_source_json_file, tensor_element_count, validate_error, validate_output_pack_extension,
+    read_source_json_file, split_layer_index, tensor_element_count, validate_error,
+    validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrMetadataBuilder, OasrPackWriter, PackEnvelope};
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use super::tensor_names::{
     DEC_EMB_LN_BIAS, DEC_EMB_LN_WEIGHT, DEC_EMB_WEIGHT, DEC_HEAD_BIAS, DEC_HEAD_WEIGHT,
@@ -185,7 +184,7 @@ fn build_cohere_runtime_tensors(
             let data = safetensors.tensor_data(tensor)?;
             let target_dims =
                 normalize_cohere_weight_dims(&target_name, tensor.shape.as_slice(), target_dims)?;
-            let tensor_type = quantized_tensor_type_for_cohere_tensor(
+            let tensor_type = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
                 &target_name,
                 &target_dims,
                 force_f32,
@@ -498,26 +497,6 @@ fn should_reverse_cohere_tensor_dims(target_name: &str) -> bool {
     target_name.ends_with(".weight") || target_name.contains("pos_bias")
 }
 
-fn quantized_tensor_type_for_cohere_tensor(
-    name: &str,
-    dims: &[u64],
-    force_f32: bool,
-    quantization: CohereRuntimeQuantizationMode,
-) -> Option<GgufWriteTensorType> {
-    if force_f32 || quantization == CohereRuntimeQuantizationMode::Fp16 {
-        return None;
-    }
-    if !name.ends_with(".weight") || dims.len() != 2 {
-        return None;
-    }
-    classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_cohere_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
-}
-
 /// Runtime tensor name prefixes for the cohere-transcribe audio front end
 /// (`enc.pre.*`, `enc.proj`, `enc.blk.*`); the transformer decoder is `dec.*`.
 /// Shared with `models::pack_quant_audit`'s encoder-floor rule -- the single
@@ -527,23 +506,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["enc."];
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
-        classify: classify_cohere_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_cohere_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 #[derive(Debug, Clone)]
 struct CohereMetadataFields {
@@ -786,18 +753,6 @@ fn build_vocab_tokens(
         }
     }
     Ok(tokens)
-}
-
-fn split_layer_index(value: &str) -> Result<(usize, &str), LocalSourceImportError> {
-    let (layer_str, tail) = value
-        .split_once('.')
-        .ok_or_else(|| validate_error(format!("invalid layer tensor suffix '{value}'")))?;
-    let layer_idx = layer_str.parse::<usize>().map_err(|error| {
-        validate_error(format!(
-            "invalid numeric layer index in tensor suffix '{value}': {error}"
-        ))
-    })?;
-    Ok((layer_idx, tail))
 }
 
 fn validate_request(

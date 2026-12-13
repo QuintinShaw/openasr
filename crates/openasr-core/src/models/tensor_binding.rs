@@ -209,10 +209,10 @@ pub(crate) fn validate_tensor_binding<E>(
     Err(invalid(spec.tensor_name, dims, spec.reason.to_string()))
 }
 
-pub(crate) fn render_shape(shape: &[u64]) -> String {
+pub(crate) fn render_shape(shape: &[impl ToString]) -> String {
     let parts = shape
         .iter()
-        .map(u64::to_string)
+        .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ");
     format!("[{parts}]")

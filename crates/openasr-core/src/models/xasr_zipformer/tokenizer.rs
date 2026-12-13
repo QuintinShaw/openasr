@@ -66,10 +66,6 @@ impl XasrZipformerTokenizer {
         ))
     }
 
-    pub(crate) fn token(&self, id: u32) -> Option<&str> {
-        self.tokens.get(id as usize).map(String::as_str)
-    }
-
     /// Word timestamps from RNN-T emission alignment: each token's span runs
     /// from its emission frame to the next frame, mapped proportionally onto
     /// the clip duration. Emission instants are the real alignment a

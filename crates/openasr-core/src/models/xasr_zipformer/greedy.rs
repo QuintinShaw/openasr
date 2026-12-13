@@ -153,27 +153,6 @@ pub(crate) struct XasrGreedyDecodeResult {
     pub text: String,
 }
 
-pub(crate) fn greedy_decode_frames(
-    encoder_frames: &[f32],
-    frame_count: usize,
-    encoder_dim: usize,
-    decoder: &XasrDecoder,
-    joiner: &XasrJoiner,
-    tokenizer: &XasrZipformerTokenizer,
-    blank_id: u32,
-) -> Result<XasrGreedyDecodeResult, String> {
-    greedy_decode_frames_with_limit(
-        encoder_frames,
-        frame_count,
-        encoder_dim,
-        decoder,
-        joiner,
-        tokenizer,
-        blank_id,
-        DEFAULT_MAX_SYMBOLS_PER_FRAME,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn greedy_decode_frames_with_limit(
     encoder_frames: &[f32],

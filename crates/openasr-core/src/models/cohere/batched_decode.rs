@@ -58,7 +58,7 @@ pub(super) fn cohere_serve_batch_config_from_server_policy(
     ServeBatchConfig::from_policy::<CohereFamily>(policy)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct CohereServeBatchJob {
     pub runtime_cache_path: PathBuf,
     pub build_identity: crate::RuntimeBuildIdentity,
@@ -350,16 +350,8 @@ impl Seq2SeqServeBatchFamily for CohereFamily {
         job.reuse_mode
     }
 
-    fn initial_prompt_tokens(job: &Self::Job) -> &[u32] {
-        &job.decode_config.initial_prompt_tokens
-    }
-
-    fn vocab_size(job: &Self::Job) -> usize {
-        job.decode_config.vocab_size
-    }
-
-    fn max_generated_tokens(job: &Self::Job) -> usize {
-        job.decode_config.max_generated_tokens
+    fn decode_config(job: &Self::Job) -> &Seq2SeqGreedyDecodeConfig {
+        &job.decode_config
     }
 
     fn decoder_max_context(job: &Self::Job) -> usize {
@@ -372,6 +364,10 @@ impl Seq2SeqServeBatchFamily for CohereFamily {
 
     fn slot_job(slot: &Self::Slot) -> &Self::Job {
         &slot.job
+    }
+
+    fn into_job(slot: Self::Slot) -> Self::Job {
+        slot.job
     }
 
     fn slot_generated(slot: &Self::Slot) -> &[u32] {
@@ -589,20 +585,8 @@ impl CohereBatchSlot {
         } else {
             Vec::new()
         };
-        let segments = if words.is_empty() || text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: self.job.audio_duration_seconds.max(0.0),
-                text: text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words,
-            }]
-        };
+        let segments =
+            Segment::from_timed_words(&text, self.job.audio_duration_seconds.max(0.0), words);
         Ok(CohereDecoderGraphDecodeOutput {
             transcription: Transcription {
                 truncated_decodes: Vec::new(),

@@ -42,7 +42,7 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStopReason,
     build_seq2seq_greedy_stop_token_ids,
 };
-use crate::models::seq2seq_serve_batch::ServeBatchActiveRegistry;
+use crate::models::seq2seq_serve_batch::{ServeBatchActiveRegistry, ServeBatchReuseSignal};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::{
     OwnerAliveGuard, SERVE_BATCH_COLLECT_WINDOW, ServeBatchPolicy, serve_batch_bucket_width,
@@ -300,71 +300,9 @@ impl std::fmt::Debug for Qwen3AsrServeBatchEngineRegistry {
     }
 }
 
-struct QwenReuseState {
-    latest_attempt: Option<crate::models::native_execution_services::ExecutionCacheAttemptId>,
-    pending: bool,
-    closed: bool,
-}
-
-struct QwenReuseSignal {
-    state: Mutex<QwenReuseState>,
-    collector: Option<RuntimeReceiptCollector>,
-}
-
-impl QwenReuseSignal {
-    fn record(
-        &self,
-        attempt: Option<crate::models::native_execution_services::ExecutionCacheAttemptId>,
-    ) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if state.closed {
-            if let Some(collector) = self.collector.as_ref() {
-                collector.record_notification_coalesced();
-            }
-            return;
-        }
-        if state.pending
-            && let Some(collector) = self.collector.as_ref()
-        {
-            collector.record_notification_coalesced();
-        }
-        state.latest_attempt = attempt;
-        state.pending = true;
-    }
-
-    fn consume(
-        &self,
-    ) -> Option<Option<crate::models::native_execution_services::ExecutionCacheAttemptId>> {
-        let Ok(mut state) = self.state.lock() else {
-            return None;
-        };
-        if !state.pending {
-            return None;
-        }
-        state.pending = false;
-        Some(state.latest_attempt.take())
-    }
-
-    fn close_and_drop(&self) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        state.closed = true;
-        if state.pending {
-            state.pending = false;
-            state.latest_attempt.take();
-            if let Some(collector) = self.collector.as_ref() {
-                collector.record_notification_coalesced();
-            }
-        }
-    }
-}
-
 struct Qwen3AsrServeBatchEngine {
     sender: Mutex<Option<SyncSender<Qwen3AsrServeBatchEnvelope>>>,
-    reuse: Arc<QwenReuseSignal>,
+    reuse: Arc<ServeBatchReuseSignal>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     worker_thread_id: thread::ThreadId,
     config: Qwen3AsrServeBatchConfig,
@@ -598,14 +536,7 @@ impl Qwen3AsrServeBatchEngine {
     ) -> Result<Self, Qwen3AsrServeBatchError> {
         let (sender, receiver) = mpsc::sync_channel(config.queue_capacity);
         let receipt_collector = current_runtime_receipts();
-        let reuse = Arc::new(QwenReuseSignal {
-            state: Mutex::new(QwenReuseState {
-                latest_attempt: None,
-                pending: false,
-                closed: false,
-            }),
-            collector: receipt_collector.clone(),
-        });
+        let reuse = Arc::new(ServeBatchReuseSignal::new(receipt_collector.clone()));
         let worker_reuse = Arc::clone(&reuse);
         let owner_ready = Arc::new(AtomicBool::new(false));
         let worker_ready = Arc::clone(&owner_ready);
@@ -697,7 +628,7 @@ impl Drop for Qwen3AsrServeBatchEngine {
 fn qwen_owner_thread_loop(
     receiver: Receiver<Qwen3AsrServeBatchEnvelope>,
     config: Qwen3AsrServeBatchConfig,
-    reuse: Arc<QwenReuseSignal>,
+    reuse: Arc<ServeBatchReuseSignal>,
     ready: Arc<AtomicBool>,
     receipt_context: Option<ServeBatchReceiptContext>,
     receipt_owner: Option<RuntimeOwnerGuard>,
@@ -2584,20 +2515,7 @@ impl Qwen3AsrBatchSlot {
         } else {
             Vec::new()
         };
-        let segments = if words.is_empty() || text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: self.job.audio_duration_seconds,
-                text: text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words,
-            }]
-        };
+        let segments = Segment::from_timed_words(&text, self.job.audio_duration_seconds, words);
         Ok(GgmlAsrExecutionResult {
             transcription: Transcription {
                 truncated_decodes: Vec::new(),

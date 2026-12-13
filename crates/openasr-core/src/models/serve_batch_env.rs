@@ -893,6 +893,15 @@ mod tests {
     }
 
     #[test]
+    fn a_bucket_never_drops_an_admitted_slot() {
+        for limit in (0..=64).chain([usize::MAX]) {
+            for count in (0..=64).chain([usize::MAX / 2 + 2, usize::MAX]) {
+                assert!(serve_batch_bucket_width(count, limit) >= count);
+            }
+        }
+    }
+
+    #[test]
     fn serve_batch_compact_active_slots_preserves_order_and_pads_target_width() {
         let mut slots = vec![None, Some("a"), None, Some("b"), Some("c"), None];
 

@@ -17,8 +17,7 @@ use super::encoder_ops::{
 };
 use super::encoder_reference::{
     XasrZipformerLayerReferenceCaches, bypass_reference, downsample_streaming_reference,
-    encode_embed_reference, streaming_key_padding_mask, upsample_streaming_reference,
-    zipformer_layer_streaming_reference,
+    streaming_key_padding_mask, upsample_streaming_reference, zipformer_layer_streaming_reference,
 };
 use super::encoder_weights::{
     XasrConv2dWeights, XasrConvolutionModuleWeights, XasrEncoderEmbedWeights,
@@ -340,66 +339,6 @@ impl XasrZipformerEncoderGraph {
 
     pub(crate) fn backend(&self) -> XasrEncoderGraphBackend {
         self.backend
-    }
-
-    /// First production-facing slice: fbank -> encoder embed -> stack0.
-    ///
-    /// This intentionally stops before multiscale downsample/upsample. It gives
-    /// the future executor a stable input/output boundary while we land exact
-    /// GGML implementations for the Zipformer custom operators.
-    pub(crate) fn encode_stack0_from_features(
-        &self,
-        input: &XasrEncoderFeatureInput,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        if input.feature_dim != self.metadata.feature_dim {
-            return Err(XasrEncoderGraphError::Shape {
-                reason: format!(
-                    "feature_dim {} does not match metadata {}",
-                    input.feature_dim, self.metadata.feature_dim
-                ),
-            });
-        }
-        let embed = encode_embed_reference(
-            &self.weights.embed,
-            &input.rows,
-            input.frames,
-            input.feature_dim,
-            None,
-        )
-        .map_err(|reason| XasrEncoderGraphError::Reference {
-            stage: "encoder_embed",
-            reason,
-        })?;
-        self.encode_stack0_from_embed_rows(&embed.rows, embed.frames, embed.dim, input.frames)
-    }
-
-    /// Full pre-joiner encoder slice. Output rows stay in the Zipformer encoder
-    /// dimension (`max(encoder_dims)`, 768 for X-ASR); the Rust joiner owns the
-    /// later encoder projection to joiner dim.
-    pub(crate) fn encode_from_features(
-        &self,
-        input: &XasrEncoderFeatureInput,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        if input.feature_dim != self.metadata.feature_dim {
-            return Err(XasrEncoderGraphError::Shape {
-                reason: format!(
-                    "feature_dim {} does not match metadata {}",
-                    input.feature_dim, self.metadata.feature_dim
-                ),
-            });
-        }
-        let embed = encode_embed_reference(
-            &self.weights.embed,
-            &input.rows,
-            input.frames,
-            input.feature_dim,
-            None,
-        )
-        .map_err(|reason| XasrEncoderGraphError::Reference {
-            stage: "encoder_embed",
-            reason,
-        })?;
-        self.encode_from_embed_rows(&embed.rows, embed.frames, embed.dim, input.frames)
     }
 
     /// Drop the thread-affine ggml runners when streaming execution has moved to
@@ -2761,12 +2700,6 @@ struct XasrDeviceFullEncoderSession {
     layer_uploads: Vec<XasrZipformerLayerGraphUpload<'static>>,
     downsample_uploads: Vec<XasrDownsampleGraphBinding<'static>>,
     out_combiner_uploads: Vec<XasrOutCombinerGraphUpload<'static>>,
-}
-
-impl XasrDeviceFullEncoderSession {
-    fn builder(&mut self) -> &mut GgmlCpuGraphBuilder<'static> {
-        self.session.builder()
-    }
 }
 
 struct XasrDeviceEncoderCacheArena {

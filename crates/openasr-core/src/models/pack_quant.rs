@@ -5,10 +5,9 @@
 //! `TensorClass`/`TensorStorage` enum, a `force_f32` override flag, a rank
 //! check) and its own choice of which axis is `ne0` -- most families quantize
 //! along `dims[0]`, but a reversed-dim family (dolphin) uses the last axis
-//! instead. Only the truly family-agnostic tail -- 32/256 block-alignment
-//! gating and which K-quant rung a request selects -- lives here, so a
-//! per-family `Fp16`-mode short-circuit and eligibility check always run
-//! first at the call site.
+//! instead. Families with a common weight naming convention share the
+//! role classifier. Alignment and quantization policy operate on roles
+//! independently of tensor names.
 
 use crate::ggml_runtime::GgufWriteTensorType;
 
@@ -125,6 +124,21 @@ impl TensorQuantizationContract {
         }
     }
 
+    /// Importers can require an unquantized F32 payload even for a matrix
+    /// that would otherwise be eligible for the requested pack quantization.
+    pub(crate) fn import_write_type(
+        self,
+        name: &str,
+        dims: &[u64],
+        force_f32: bool,
+        quantization: PackQuant,
+    ) -> Option<GgufWriteTensorType> {
+        if force_f32 {
+            return None;
+        }
+        self.target_write_type(name, dims, quantization)
+    }
+
     /// Project one tensor through the inventory-owned semantic policy.
     /// Repack/requant tooling consumes this exact seam rather than rebuilding
     /// family-name eligibility rules beside the original importer.
@@ -151,6 +165,22 @@ impl TensorQuantizationContract {
 }
 
 impl TensorRole {
+    /// For families where only `.weight` tensors are candidates and all
+    /// non-encoder weights belong to the text decoder. The family owns
+    /// the prefixes and any additional storage restrictions.
+    pub(crate) fn weight_by_encoder_prefix(name: &str, encoder_prefixes: &[&str]) -> Self {
+        if !name.ends_with(".weight") {
+            Self::NonQuantizable
+        } else if encoder_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            Self::AcousticEncoderMatrix
+        } else {
+            Self::TextDecoderMatrix
+        }
+    }
+
     /// Every quantizable semantic role. Consumers which derive the set of
     /// producible storage rungs use this inventory instead of maintaining a
     /// second, incomplete role table.
@@ -196,11 +226,8 @@ pub(crate) fn classify_quant_tensor_role(
         QuantizedAxis::Last => dims.last(),
     }
     .copied()?;
-    // Every real call site already guards this (checked ahead of the family's
-    // own eligibility test), but the guard belongs on the policy itself: a
-    // caller-less consumer (e.g. the quant-floor audit deriving a declared
-    // tier's producible rungs) must get `None` for `Fp16`, not silently fall
-    // through to the block-quant arms below.
+    // Both importers and the quant-floor audit rely on Fp16 preserving
+    // the original unquantized storage.
     if quantization == PackQuant::Fp16 {
         return None;
     }
@@ -221,6 +248,57 @@ pub(crate) fn classify_quant_tensor_role(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weight_roles_require_exact_suffix_and_family_prefix() {
+        use TensorRole::{AcousticEncoderMatrix, NonQuantizable, TextDecoderMatrix};
+        let classify = |name| TensorRole::weight_by_encoder_prefix(name, &["enc.", "proj."]);
+        assert_eq!(classify("enc.0.weight"), AcousticEncoderMatrix);
+        assert_eq!(classify("proj.weight"), AcousticEncoderMatrix);
+        assert_eq!(classify("dec.enc.0.weight"), TextDecoderMatrix);
+        assert_eq!(classify("encoder.weight"), TextDecoderMatrix);
+        assert_eq!(classify("enc.norm.bias"), NonQuantizable);
+        assert_eq!(classify("enc.weight.scale"), NonQuantizable);
+        assert_eq!(classify(""), NonQuantizable);
+        assert_eq!(
+            TensorRole::weight_by_encoder_prefix("enc.weight", &[]),
+            TextDecoderMatrix
+        );
+    }
+
+    #[test]
+    fn import_override_takes_precedence_over_quantizable_storage() {
+        let policy = TensorQuantizationContract::SemanticRolesV1 {
+            model_architecture: "test",
+            classify: |name| TensorRole::weight_by_encoder_prefix(name, &["enc."]),
+            quantized_axis: QuantizedAxis::First,
+        };
+        let dims = &[256, 32];
+        assert_eq!(
+            policy.import_write_type("dec.weight", dims, true, PackQuant::Q4_K),
+            None
+        );
+        assert_eq!(
+            policy.import_write_type("enc.weight", dims, true, PackQuant::Q4_K),
+            None
+        );
+        assert_eq!(
+            policy.import_write_type("dec.weight", dims, false, PackQuant::Q4_K),
+            Some(GgufWriteTensorType::Q4_K)
+        );
+        assert_eq!(
+            policy.import_write_type("enc.weight", dims, false, PackQuant::Q4_K),
+            Some(GgufWriteTensorType::Q8_0)
+        );
+        assert_eq!(
+            policy.import_write_type("dec.weight", &[256], false, PackQuant::Q4_K),
+            None
+        );
+        assert_eq!(
+            policy.import_write_type("dec.weight", dims, false, PackQuant::Fp16),
+            None
+        );
+    }
 
     #[test]
     fn fp16_tier_never_produces_a_block_quant() {

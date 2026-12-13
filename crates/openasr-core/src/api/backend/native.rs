@@ -1979,6 +1979,100 @@ fn native_runtime_adapter_segments_speakers_in_decoder(
     adapter.is_some_and(|adapter| adapter.capabilities().supports_in_decoder_speakers)
 }
 
+// Exercise real-pack fixtures through production verification, reservation,
+// and decoder planning. Keep file I/O and verification outside the timer.
+#[cfg(test)]
+impl NativeBackend {
+    pub(crate) fn for_pack_test() -> Self {
+        use crate::models::native_execution_services::test_native_execution_services_with_receipts;
+        use crate::models::runtime_receipts::RuntimeReceiptCollector;
+        // A single MiMo JFK pass emits over 17k events. Give this test
+        // recorder space for the entire pass without changing production.
+        Self::new(test_native_execution_services_with_receipts(|scope| {
+            RuntimeReceiptCollector::new_for_test(scope, 32_768).expect("real-pack receipt window")
+        }))
+    }
+
+    pub(crate) fn transcribe_pack_fixture(
+        &self,
+        pack_path: PathBuf,
+        architecture: &str,
+        wav_path: PathBuf,
+        backend: GgmlAsrBackendPreference,
+    ) -> (String, std::time::Duration, f32) {
+        use crate::models::pack_verifier::{PackCandidate, PackVerifier};
+
+        let pack = PackVerifier
+            .verify_candidate(PackCandidate::new(&pack_path))
+            .expect("verify real test pack");
+        assert_eq!(pack.model_architecture(), architecture);
+        let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
+            &wav_path,
+            "transcription fixture",
+            "transcription fixture",
+        )
+        .expect("load wav fixture");
+        let seconds = samples.len() as f32 / 16_000.0;
+        let target = match backend {
+            GgmlAsrBackendPreference::CpuOnly => ExecutionTarget::Cpu,
+            GgmlAsrBackendPreference::Accelerated => ExecutionTarget::Accelerated,
+            GgmlAsrBackendPreference::Auto => ExecutionTarget::Auto,
+        };
+        let request = TranscriptionRequest::new(wav_path, crate::NATIVE_RUNTIME_MODEL_ID_AUTO)
+            .with_model_pack_path(Some(pack_path))
+            .with_prepared_samples(Some(Arc::new(samples)))
+            .with_execution_target(Some(target));
+        // Scope events like a receipt-enabled request. Keep live owners across
+        // calls without requiring the bounded ring to hold both decodes.
+        self.execution_services
+            .runtime_receipts()
+            .begin_request_event_window();
+        let started_at = std::time::Instant::now();
+        let result = native_transcribe::run_native_transcription_with_verified_pack(
+            request,
+            Arc::clone(&self.execution_services),
+            None,
+            Arc::new(pack),
+        )
+        .expect("transcribe real pack");
+        (result.text, started_at.elapsed(), seconds)
+    }
+
+    pub(crate) fn assert_fixture_actor_reused(
+        &self,
+        worker: &str,
+        first: &crate::models::runtime_receipts::RuntimeReceiptSnapshot,
+    ) {
+        use crate::models::runtime_receipts::RuntimeReceiptEvent;
+        let second = self.execution_services.runtime_receipts().snapshot();
+        assert!(
+            first.completeness.complete && second.completeness.complete,
+            "incomplete request receipts: {:?}, {:?}",
+            first.completeness,
+            second.completeness
+        );
+        assert_eq!(first.scope_id, second.scope_id);
+        let actor = self
+            .execution_services
+            .runtime_receipts()
+            .owner_descriptor("pinned-runtime-actor", None, Some(worker), None)
+            .expect("actor identity");
+        let mut owners = first.live_owners.iter().filter(|owner| {
+            owner.descriptor.component == actor.component && owner.descriptor.source == actor.source
+        });
+        let owner = owners
+            .next()
+            .unwrap_or_else(|| panic!("missing live {worker}"));
+        assert!(owners.next().is_none(), "ambiguous live {worker}");
+        assert!(
+            second.events.iter().any(|event| {
+                matches!(event, RuntimeReceiptEvent::OwnerReused { owner_id, .. } if *owner_id == owner.id)
+            }) && second.live_owners.iter().any(|live| live.id == owner.id),
+            "second transcription must reuse the original {worker}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

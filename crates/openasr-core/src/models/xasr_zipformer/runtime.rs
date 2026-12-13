@@ -149,10 +149,6 @@ impl XasrChunkedDecodeState {
         }
     }
 
-    pub(super) fn reset_for_runtime(&mut self, runtime: &XasrZipformerPreparedRuntime) {
-        *self = runtime.new_decode_state();
-    }
-
     pub(super) fn emitted_token_ids(&self) -> &[u32] {
         &self.emitted
     }
@@ -471,22 +467,6 @@ fn xasr_runtime_system_memory_quote(
 }
 
 impl XasrZipformerPreparedRuntime {
-    pub(super) fn load(
-        preflight: &GgufRuntimeSourcePreflight,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<Self, String> {
-        let profile = xasr_profile_start();
-        let reader =
-            build_runtime_tensor_reader_from_preflight(preflight).map_err(|e| e.to_string())?;
-        let runtime = Self::from_reader_metadata(&reader, &preflight.metadata, backend)?;
-        xasr_profile_log(
-            "runtime_load",
-            profile,
-            format_args!("pack={}", preflight.runtime_source.path().display()),
-        );
-        Ok(runtime)
-    }
-
     pub(super) fn from_reader_metadata(
         reader: &GgufTensorDataReader,
         gguf_metadata: &GgufMetadata,

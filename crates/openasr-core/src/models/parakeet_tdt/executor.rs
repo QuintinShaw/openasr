@@ -479,7 +479,7 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
         crate::models::ggml_asr_executor::GgmlAsrExecutionError,
     > {
-        use crate::api::backend::{Segment, Transcription};
+        use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::GgmlAsrExecutionResult;
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: crate::arch::PARAKEET_TDT_EXECUTOR_COMPONENT_ID,
@@ -504,30 +504,13 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         )
         .map_err(fail)?;
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
-        let segments = if output.text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: duration,
-                text: output.text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: output.words,
-            }]
-        };
         Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: output.text,
-                segments,
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
+            transcription: Transcription::segment_if_nonempty(
+                output.text,
+                duration,
+                output.words,
+                None,
+            ),
             carry_context: None,
             decode_truncation: None,
         })

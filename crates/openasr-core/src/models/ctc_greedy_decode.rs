@@ -168,10 +168,9 @@ impl IncrementalCtcGreedyDecoder {
         self.processed_frames
     }
 
-    pub(crate) fn finish<E>(
+    pub(crate) fn finish(
         mut self,
-        decode_text_token_ids: impl Fn(&[u32]) -> Result<String, E>,
-        map_err: impl Fn(E) -> CtcGreedyDecodeError,
+        decode_text_token_ids: impl Fn(&[u32]) -> Result<String, String>,
     ) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
         if self.processed_frames == 0 {
             return Err(CtcGreedyDecodeError::EmptyFrames);
@@ -188,7 +187,8 @@ impl IncrementalCtcGreedyDecoder {
             );
         }
 
-        let text = decode_text_token_ids(&self.token_ids).map_err(map_err)?;
+        let text = decode_text_token_ids(&self.token_ids)
+            .map_err(|reason| CtcGreedyDecodeError::DetokenizeFailed { reason })?;
         Ok(CtcGreedyDecodeResult {
             token_ids: self.token_ids,
             token_spans: self.token_spans,
@@ -233,20 +233,18 @@ impl IncrementalCtcGreedyDecoder {
 ///   anti-context, which the prefix beam does not represent), fall back to the
 ///   plain greedy path.
 #[cfg(test)]
-pub(crate) fn run_ctc_greedy_decode<E>(
+pub(crate) fn run_ctc_greedy_decode(
     config: CtcGreedyDecodeConfig,
     frame_logits: &[&[f32]],
-    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, E>,
-    map_err: impl Fn(E) -> CtcGreedyDecodeError,
+    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, String>,
 ) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
-    run_ctc_greedy_decode_with_progress(config, frame_logits, decode_text_token_ids, map_err, None)
+    run_ctc_greedy_decode_with_progress(config, frame_logits, decode_text_token_ids, None)
 }
 
-pub(crate) fn run_ctc_greedy_decode_with_progress<E>(
+pub(crate) fn run_ctc_greedy_decode_with_progress(
     config: CtcGreedyDecodeConfig,
     frame_logits: &[&[f32]],
-    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, E>,
-    map_err: impl Fn(E) -> CtcGreedyDecodeError,
+    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, String>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
     if config.blank_token_id as usize >= config.vocab_size {
@@ -264,7 +262,6 @@ pub(crate) fn run_ctc_greedy_decode_with_progress<E>(
             &graph,
             frame_logits,
             decode_text_token_ids,
-            map_err,
             decode_work_progress,
         );
     }
@@ -275,7 +272,7 @@ pub(crate) fn run_ctc_greedy_decode_with_progress<E>(
             observer.report(frame_index + 1, frame_logits.len());
         }
     }
-    decoder.finish(decode_text_token_ids, map_err)
+    decoder.finish(decode_text_token_ids)
 }
 
 fn push_ctc_token_run(
@@ -322,7 +319,7 @@ mod tests {
         row
     }
 
-    fn decode_ids(ids: &[u32]) -> Result<String, std::convert::Infallible> {
+    fn decode_ids(ids: &[u32]) -> Result<String, String> {
         Ok(ids
             .iter()
             .map(|id| id.to_string())
@@ -332,7 +329,7 @@ mod tests {
 
     fn run(rows: &[Vec<f32>]) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
         let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
-        run_ctc_greedy_decode(cfg(), &refs, decode_ids, |never| match never {})
+        run_ctc_greedy_decode(cfg(), &refs, decode_ids)
     }
 
     #[test]
@@ -350,14 +347,8 @@ mod tests {
             }
         });
 
-        let result = run_ctc_greedy_decode_with_progress(
-            cfg(),
-            &refs,
-            decode_ids,
-            |never| match never {},
-            Some(&observer),
-        )
-        .expect("ctc decode");
+        let result = run_ctc_greedy_decode_with_progress(cfg(), &refs, decode_ids, Some(&observer))
+            .expect("ctc decode");
 
         assert_eq!(result.token_ids, vec![1, 2]);
         assert_eq!(
@@ -455,7 +446,7 @@ mod tests {
         let row = frame(1);
         let refs: [&[f32]; 1] = [row.as_slice()];
         assert_eq!(
-            run_ctc_greedy_decode(bad, &refs, decode_ids, |never| match never {}),
+            run_ctc_greedy_decode(bad, &refs, decode_ids),
             Err(CtcGreedyDecodeError::BlankOutOfRange {
                 blank: 9,
                 vocab_size: VOCAB
@@ -469,7 +460,7 @@ mod tests {
         let short = vec![0.0f32; VOCAB - 1];
         let refs: [&[f32]; 2] = [good.as_slice(), short.as_slice()];
         assert_eq!(
-            run_ctc_greedy_decode(cfg(), &refs, decode_ids, |never| match never {}),
+            run_ctc_greedy_decode(cfg(), &refs, decode_ids),
             Err(CtcGreedyDecodeError::FrameWidthMismatch {
                 frame: 1,
                 got: VOCAB - 1,
@@ -492,12 +483,8 @@ mod tests {
     fn detokenize_error_is_propagated_fail_closed() {
         let row = frame(1);
         let refs: [&[f32]; 1] = [row.as_slice()];
-        let result = run_ctc_greedy_decode(
-            cfg(),
-            &refs,
-            |_ids| Err("tokenizer exploded".to_string()),
-            |reason| CtcGreedyDecodeError::DetokenizeFailed { reason },
-        );
+        let result =
+            run_ctc_greedy_decode(cfg(), &refs, |_ids| Err("tokenizer exploded".to_string()));
         assert_eq!(
             result,
             Err(CtcGreedyDecodeError::DetokenizeFailed {
@@ -525,7 +512,6 @@ mod tests {
             },
             &refs,
             decode_ids,
-            |never| match never {},
         )
         .unwrap();
 
@@ -544,8 +530,7 @@ mod tests {
             frame(BLANK),
         ];
         let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
-        let batch = run_ctc_greedy_decode(cfg(), &refs, decode_ids, |never| match never {})
-            .expect("batch ctc");
+        let batch = run_ctc_greedy_decode(cfg(), &refs, decode_ids).expect("batch ctc");
 
         let mut incremental = IncrementalCtcGreedyDecoder::new(cfg()).expect("decoder");
         incremental.append_frames(&refs[0..2]).expect("first chunk");
@@ -554,9 +539,7 @@ mod tests {
             .expect("second chunk");
         incremental.append_frames(&refs[5..]).expect("third chunk");
         assert_eq!(incremental.processed_frame_count(), refs.len());
-        let streamed = incremental
-            .finish(decode_ids, |never| match never {})
-            .expect("streaming ctc");
+        let streamed = incremental.finish(decode_ids).expect("streaming ctc");
 
         assert_eq!(streamed, batch);
         assert_eq!(streamed.token_ids, vec![1, 2, 3]);
@@ -586,9 +569,7 @@ mod tests {
         decoder.append_frame(&frame(2)).expect("new active run");
         assert_eq!(decoder.committed_token_ids(), &[1]);
 
-        let finished = decoder
-            .finish(decode_ids, |never| match never {})
-            .expect("finish");
+        let finished = decoder.finish(decode_ids).expect("finish");
         assert_eq!(finished.token_ids, vec![1, 2]);
     }
 
@@ -610,9 +591,7 @@ mod tests {
         let mut incremental = IncrementalCtcGreedyDecoder::new(config).expect("decoder");
         incremental.append_frame(refs[0]).expect("first");
         incremental.append_frame(refs[1]).expect("second");
-        let streamed = incremental
-            .finish(decode_ids, |never| match never {})
-            .expect("streaming ctc");
+        let streamed = incremental.finish(decode_ids).expect("streaming ctc");
 
         assert_eq!(streamed.token_ids, vec![2]);
     }

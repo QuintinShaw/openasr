@@ -127,8 +127,7 @@ fn upload_static(
     weight: &NamedTensor,
     step: &'static str,
 ) -> Result<(), SenseVoiceEncoderError> {
-    arena_upload_static_f32(arena, tensor, &weight.values, step)
-        .map_err(|source| SenseVoiceEncoderError::GraphBuildFailed { step, source })
+    arena_upload_static_f32(arena, tensor, &weight.values, step).map_err(bf(step))
 }
 
 fn upload_static_f16(
@@ -137,8 +136,7 @@ fn upload_static_f16(
     weight: &NamedTensor,
     step: &'static str,
 ) -> Result<(), SenseVoiceEncoderError> {
-    arena_upload_static_f16(arena, tensor, &weight.values, step, f32_to_f16_bits)
-        .map_err(|source| SenseVoiceEncoderError::GraphBuildFailed { step, source })
+    arena_upload_static_f16(arena, tensor, &weight.values, step, f32_to_f16_bits).map_err(bf(step))
 }
 
 /// Per-layer handles: bound linears (`attn.qkv/out`, `ffn.up/down`) +
@@ -245,19 +243,11 @@ impl SenseVoiceEncoderGraph {
             config.graph_size,
         );
         config.set_graph_node_capacity(graph_capacity);
-        let runner = GgmlCpuGraphRunner::new(config).map_err(|source| {
-            SenseVoiceEncoderError::GraphBuildFailed {
-                step: "runner_init",
-                source,
-            }
-        })?;
+        let runner = GgmlCpuGraphRunner::new(config).map_err(bf("runner_init"))?;
         let loaded_weights = Some(
             runner
                 .load_gguf_weight_context_from_preflight(runtime_preflight)
-                .map_err(|source| SenseVoiceEncoderError::GraphBuildFailed {
-                    step: "load_gguf_weight_context",
-                    source,
-                })?,
+                .map_err(bf("load_gguf_weight_context"))?,
         );
         let loaded = loaded_weights.as_ref();
         let prompt_embedding = loaded
@@ -282,10 +272,7 @@ impl SenseVoiceEncoderGraph {
             .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(
                 arena_tensor_capacity,
             ))
-            .map_err(|source| SenseVoiceEncoderError::GraphBuildFailed {
-                step: "static_tensor_arena",
-                source,
-            })?;
+            .map_err(bf("static_tensor_arena"))?;
 
         // ----- declare all arena tensors first (first upload freezes) -----
         let mut enc_handles = Vec::with_capacity(weights.enc_layers.len());
@@ -306,10 +293,7 @@ impl SenseVoiceEncoderGraph {
         let ctc_head_bias_t = alloc_static(&arena, &weights.ctc_head_bias, "ctc_head_b")?;
         let positional_inv_timescales_t = arena
             .new_tensor_2d_f32(1, positional_half, "sensevoice_positional_inv_timescales")
-            .map_err(|source| SenseVoiceEncoderError::GraphBuildFailed {
-                step: "positional_inv_timescales_alloc",
-                source,
-            })?;
+            .map_err(bf("positional_inv_timescales_alloc"))?;
 
         // ----- upload all arena values -----
         for (layer, handles) in weights.enc_layers.iter().zip(&enc_handles) {
@@ -358,10 +342,7 @@ impl SenseVoiceEncoderGraph {
                 &positional_inv_timescales,
                 "sensevoice_positional_inv_timescales",
             )
-            .map_err(|source| SenseVoiceEncoderError::GraphBuildFailed {
-                step: "positional_inv_timescales_upload",
-                source,
-            })?;
+            .map_err(bf("positional_inv_timescales_upload"))?;
 
         Ok(Self {
             metadata,
@@ -450,146 +431,7 @@ impl SenseVoiceEncoderGraph {
         lfr_features: &[f32],
         prompt_indices: &[usize],
     ) -> Result<SenseVoiceEncoderOutput, SenseVoiceEncoderError> {
-        let metadata = self.metadata;
-        if lfr_features.is_empty() || !lfr_features.len().is_multiple_of(metadata.feature_dim) {
-            return Err(SenseVoiceEncoderError::Shape {
-                reason: format!(
-                    "SenseVoice LFR payload {} is not a positive multiple of {}",
-                    lfr_features.len(),
-                    metadata.feature_dim
-                ),
-            });
-        }
-        let prompt_ids = prompt_indices
-            .iter()
-            .map(|&index| {
-                if index >= self.prompt_embedding_rows {
-                    return Err(SenseVoiceEncoderError::Shape {
-                        reason: format!(
-                            "SenseVoice prompt index {index} exceeds {} rows",
-                            self.prompt_embedding_rows
-                        ),
-                    });
-                }
-                i32::try_from(index).map_err(|_| SenseVoiceEncoderError::Shape {
-                    reason: format!("SenseVoice prompt index {index} exceeds i32"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let lfr_frames = lfr_features.len() / metadata.feature_dim;
-        let frames = prompt_ids.len().checked_add(lfr_frames).ok_or_else(|| {
-            SenseVoiceEncoderError::Shape {
-                reason: "SenseVoice encoder frame count overflowed".to_string(),
-            }
-        })?;
-        let positions = (1..=frames)
-            .map(|position| position as f32)
-            .collect::<Vec<_>>();
-
-        if self.reuse_enabled {
-            let shape = GgmlGraphShapeKey::new(lfr_frames, prompt_ids.len(), frames, 0);
-            let built = {
-                let (graph, reused) = self
-                    .same_shape
-                    .builder_for_shape(&mut self.runner, shape)
-                    .map_err(bf("same_shape_session"))?;
-                if reused {
-                    None
-                } else {
-                    let (lfr, prompt, position, logits) = compose_lfr_graph(
-                        graph,
-                        self.metadata,
-                        self.prompt_embedding,
-                        self.positional_inv_timescales,
-                        &self.arena,
-                        &self.enc_layers,
-                        &self.tp_layers,
-                        self.enc_after_norm_weight,
-                        self.enc_after_norm_bias,
-                        self.tp_norm_weight,
-                        self.tp_norm_bias,
-                        self.ctc_head_weight,
-                        self.ctc_head_bias,
-                        self.use_flash_attention,
-                        lfr_frames,
-                        prompt_ids.len(),
-                        frames,
-                    )?;
-                    graph.set_output(logits).map_err(bf("set_encoder_output"))?;
-                    graph
-                        .prepare_outputs_for_upload(&[logits])
-                        .map_err(bf("prepare_outputs"))?;
-                    Some(SenseVoiceReuseTensors {
-                        lfr,
-                        prompt,
-                        position,
-                        logits,
-                    })
-                }
-            };
-            if let Some(tensors) = built {
-                self.reuse_tensors = Some(tensors);
-            }
-            let graph = self
-                .same_shape
-                .builder_for_shape(&mut self.runner, shape)
-                .map_err(bf("same_shape_session"))?
-                .0;
-            let tensors = self
-                .reuse_tensors
-                .as_ref()
-                .expect("reuse tensors installed with the session");
-            graph
-                .set_f32_slice(tensors.lfr, lfr_features, "sensevoice_lfr")
-                .map_err(bf("upload_lfr"))?;
-            graph
-                .set_i32_slice(tensors.prompt, &prompt_ids, "sensevoice_prompt_ids")
-                .map_err(bf("upload_prompt_ids"))?;
-            graph
-                .set_f32_slice(tensors.position, &positions, "sensevoice_positions")
-                .map_err(bf("upload_positions"))?;
-            return read_sensevoice_encoder_logits(
-                graph,
-                tensors.logits,
-                metadata.vocab_size,
-                frames,
-            );
-        }
-
-        let mut graph = self.runner.start_graph();
-        let (lfr, prompt, position, logits) = compose_lfr_graph(
-            &mut graph,
-            self.metadata,
-            self.prompt_embedding,
-            self.positional_inv_timescales,
-            &self.arena,
-            &self.enc_layers,
-            &self.tp_layers,
-            self.enc_after_norm_weight,
-            self.enc_after_norm_bias,
-            self.tp_norm_weight,
-            self.tp_norm_bias,
-            self.ctc_head_weight,
-            self.ctc_head_bias,
-            self.use_flash_attention,
-            lfr_frames,
-            prompt_ids.len(),
-            frames,
-        )?;
-        graph.set_output(logits).map_err(bf("set_encoder_output"))?;
-        graph
-            .prepare_outputs_for_upload(&[logits])
-            .map_err(bf("prepare_outputs"))?;
-        graph
-            .set_f32_slice(lfr, lfr_features, "sensevoice_lfr")
-            .map_err(bf("upload_lfr"))?;
-        graph
-            .set_i32_slice(prompt, &prompt_ids, "sensevoice_prompt_ids")
-            .map_err(bf("upload_prompt_ids"))?;
-        graph
-            .set_f32_slice(position, &positions, "sensevoice_positions")
-            .map_err(bf("upload_positions"))?;
-        read_sensevoice_encoder_logits(&mut graph, logits, metadata.vocab_size, frames)
+        self.with_lfr_logits(lfr_features, prompt_indices, read_sensevoice_encoder_logits)
     }
 
     /// Same encoder graph as [`Self::encode_lfr_with_prompt`], but each logit
@@ -604,18 +446,49 @@ impl SenseVoiceEncoderGraph {
     where
         F: FnMut(usize, &[f32]) -> Result<(), SenseVoiceEncoderError>,
     {
-        self.encode_lfr_prompt_rows(lfr_features, prompt_indices, &mut visit)
+        self.with_lfr_logits(
+            lfr_features,
+            prompt_indices,
+            |graph, logits, vocab_size, frames| {
+                let mut visit_error = None;
+                let evidence = graph
+                    .compute_output_f32_rows_for_each(logits, vocab_size, frames, |index, row| {
+                        if let Err(error) = visit(index, row) {
+                            visit_error = Some(error);
+                            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                                reason: "sensevoice frame visitor failed",
+                            });
+                        }
+                        Ok(())
+                    })
+                    .map_err(|error| {
+                        visit_error.take().unwrap_or_else(|| {
+                            SenseVoiceEncoderError::GraphExecutionFailed {
+                                reason: error.to_string(),
+                            }
+                        })
+                    })?;
+                if let Some(error) = visit_error {
+                    return Err(error);
+                }
+                Ok(evidence)
+            },
+        )
     }
 
-    fn encode_lfr_prompt_rows<F>(
+    /// Fresh and reused graphs share input preparation. The reader determines
+    /// whether to copy all logits or consume one frame at a time.
+    fn with_lfr_logits<R>(
         &mut self,
         lfr_features: &[f32],
         prompt_indices: &[usize],
-        visit: &mut F,
-    ) -> Result<Option<Vec<GgmlSelectionEvidenceRef>>, SenseVoiceEncoderError>
-    where
-        F: FnMut(usize, &[f32]) -> Result<(), SenseVoiceEncoderError>,
-    {
+        read_logits: impl for<'a> FnOnce(
+            &mut GgmlCpuGraphBuilder<'a>,
+            GgmlCpuTensor<'a>,
+            usize,
+            usize,
+        ) -> Result<R, SenseVoiceEncoderError>,
+    ) -> Result<R, SenseVoiceEncoderError> {
         let metadata = self.metadata;
         if lfr_features.is_empty() || !lfr_features.len().is_multiple_of(metadata.feature_dim) {
             return Err(SenseVoiceEncoderError::Shape {
@@ -714,34 +587,7 @@ impl SenseVoiceEncoderGraph {
             graph
                 .set_f32_slice(tensors.position, &positions, "sensevoice_positions")
                 .map_err(bf("upload_positions"))?;
-            let logits = tensors.logits;
-            let mut visit_error = None;
-            let evidence = graph
-                .compute_output_f32_rows_for_each(
-                    logits,
-                    metadata.vocab_size,
-                    frames,
-                    |index, row| {
-                        if let Err(error) = visit(index, row) {
-                            visit_error = Some(error);
-                            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                                reason: "sensevoice frame visitor failed",
-                            });
-                        }
-                        Ok(())
-                    },
-                )
-                .map_err(|error| {
-                    visit_error.take().unwrap_or_else(|| {
-                        SenseVoiceEncoderError::GraphExecutionFailed {
-                            reason: error.to_string(),
-                        }
-                    })
-                })?;
-            if let Some(error) = visit_error {
-                return Err(error);
-            }
-            return Ok(evidence);
+            return read_logits(graph, tensors.logits, metadata.vocab_size, frames);
         }
 
         let mut graph = self.runner.start_graph();
@@ -777,28 +623,7 @@ impl SenseVoiceEncoderGraph {
         graph
             .set_f32_slice(position, &positions, "sensevoice_positions")
             .map_err(bf("upload_positions"))?;
-        let mut visit_error = None;
-        let evidence = graph
-            .compute_output_f32_rows_for_each(logits, metadata.vocab_size, frames, |index, row| {
-                if let Err(error) = visit(index, row) {
-                    visit_error = Some(error);
-                    return Err(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "sensevoice frame visitor failed",
-                    });
-                }
-                Ok(())
-            })
-            .map_err(|error| {
-                visit_error
-                    .take()
-                    .unwrap_or_else(|| SenseVoiceEncoderError::GraphExecutionFailed {
-                        reason: error.to_string(),
-                    })
-            })?;
-        if let Some(error) = visit_error {
-            return Err(error);
-        }
-        Ok(evidence)
+        read_logits(&mut graph, logits, metadata.vocab_size, frames)
     }
 
     pub(crate) fn release_transient_compute_memory(
@@ -1178,6 +1003,62 @@ mod tests {
             SRC.contains("encoder_same_shape_reuse_is_enabled()"),
             "SenseVoice encoder must take same-shape reuse from the shared helper"
         );
+    }
+
+    #[test]
+    #[ignore = "requires SENSEVOICE_PACK pointing to a local SenseVoice .oasr pack"]
+    fn prompt_rows_match_bulk_logits_and_preserve_visitor_errors() {
+        let pack =
+            std::path::PathBuf::from(std::env::var_os("SENSEVOICE_PACK").expect("SENSEVOICE_PACK"));
+        let preflight = load_runtime_source_metadata_and_tensor_index(&pack).expect("preflight");
+        let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
+        let metadata =
+            parse_sensevoice_execution_metadata(preflight.metadata.as_ref()).expect("metadata");
+        let weights = load_sensevoice_encoder_weights(&reader, &metadata).expect("weights");
+        let prompt = [3, 1, 2, 15];
+        let features: Vec<f32> = (0..metadata.feature_dim * 16)
+            .map(|n| ((n % 37) as f32 - 18.0) / 19.0)
+            .collect();
+        for reuse in [false, true] {
+            let mut graph = SenseVoiceEncoderGraph::new(
+                &weights,
+                metadata,
+                &preflight,
+                crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+                GgmlDecodeReuseMode::FreshGraph,
+            )
+            .expect("graph");
+            graph.reuse_enabled = reuse;
+            let bulk = graph
+                .encode_lfr_with_prompt(&features, &prompt)
+                .expect("bulk");
+            assert_eq!(bulk.frame_count, 16 + prompt.len());
+            assert!(bulk.logits.iter().all(|x| x.is_finite()));
+            let error = graph
+                .encode_lfr_with_prompt_for_each_frame(&features, &prompt, |index, _| {
+                    if index == 2 {
+                        return Err(SenseVoiceEncoderError::Shape {
+                            reason: "visitor sentinel".to_owned(),
+                        });
+                    }
+                    Ok(())
+                })
+                .expect_err("propagate the original visitor failure");
+            assert!(
+                matches!(error,SenseVoiceEncoderError::Shape {reason} if reason == "visitor sentinel")
+            );
+            let mut visited = 0;
+            graph
+                .encode_lfr_with_prompt_for_each_frame(&features, &prompt, |index, row| {
+                    assert_eq!(index, visited);
+                    let start = index * bulk.vocab_size;
+                    assert_eq!(row, &bulk.logits[start..start + bulk.vocab_size]);
+                    visited += 1;
+                    Ok(())
+                })
+                .expect("row output after visitor error");
+            assert_eq!(visited, bulk.frame_count);
+        }
     }
 
     /// Offline bring-up parity vs the PyTorch reference (ref.py oracle).

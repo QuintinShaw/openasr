@@ -773,6 +773,34 @@ pub struct Segment {
     pub words: Vec<WordTimestamp>,
 }
 
+impl Segment {
+    fn whole_clip(text: &str, duration: f32, words: Vec<WordTimestamp>) -> Self {
+        Self {
+            start: 0.0,
+            end: duration,
+            text: text.to_owned(),
+            speaker: None,
+            speaker_label: None,
+            speaker_person_id: None,
+            speaker_snapshot_label: None,
+            words,
+        }
+    }
+
+    /// A decoded word timeline needs both a transcript and timed words.
+    pub(crate) fn from_timed_words(
+        text: &str,
+        duration: f32,
+        words: Vec<WordTimestamp>,
+    ) -> Vec<Self> {
+        if words.is_empty() || text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Self::whole_clip(text, duration, words)]
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptionLongFormMetadata {
     pub chunk_count: usize,
@@ -999,6 +1027,39 @@ fn speaker_embedding_dimension_mismatch(expected: usize, actual: usize) -> Backe
 }
 
 impl Transcription {
+    /// Wrap a nonempty text in a single clip-length segment. Keep the
+    /// language on empty decodes and never synthesize word timings.
+    pub(crate) fn segment_if_nonempty(
+        text: String,
+        duration: f32,
+        words: Vec<WordTimestamp>,
+        language: Option<String>,
+    ) -> Self {
+        if text.is_empty() {
+            return Self {
+                text,
+                language,
+                ..Self::default()
+            };
+        }
+        Self::single_segment(text, duration, words, language)
+    }
+
+    /// Emit a single clip-length segment even when the decoder produced no text.
+    pub(crate) fn single_segment(
+        text: String,
+        duration: f32,
+        words: Vec<WordTimestamp>,
+        language: Option<String>,
+    ) -> Self {
+        Self {
+            segments: vec![Segment::whole_clip(&text, duration, words)],
+            text,
+            language,
+            ..Self::default()
+        }
+    }
+
     /// Whether any decode behind this transcript stopped short of its audio.
     pub fn is_truncated(&self) -> bool {
         !self.truncated_decodes.is_empty()
@@ -1391,6 +1452,70 @@ impl BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timed_words_require_text_and_anchors_without_trimming_either() {
+        let words = vec![WordTimestamp {
+            word: " 声".into(),
+            start: 0.15,
+            end: 0.5,
+            confidence: None,
+        }];
+        assert!(Segment::from_timed_words("声", 1.5, Vec::new()).is_empty());
+        assert!(Segment::from_timed_words("", 1.5, words.clone()).is_empty());
+        let segments = Segment::from_timed_words(" ", 1.5, words.clone());
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].text, " ");
+        assert_eq!(segments[0].words, words);
+        assert_eq!((segments[0].start, segments[0].end), (0.0, 1.5));
+    }
+
+    #[test]
+    fn single_segment_retains_an_empty_clip_and_the_supplied_end_time() {
+        let output = Transcription::single_segment(String::new(), -1.5, Vec::new(), None);
+        assert!(output.text.is_empty());
+        assert_eq!(output.segments.len(), 1);
+        let segment = &output.segments[0];
+        assert!(segment.text.is_empty());
+        assert!(segment.words.is_empty());
+        assert_eq!((segment.start, segment.end), (0.0, -1.5));
+    }
+
+    #[test]
+    fn nonempty_segment_uses_exact_text_and_preserves_supplied_metadata() {
+        let words = vec![WordTimestamp {
+            word: "声".into(),
+            start: 0.1,
+            end: 0.4,
+            confidence: Some(0.75),
+        }];
+        let empty = Transcription::segment_if_nonempty(
+            String::new(),
+            1.25,
+            words.clone(),
+            Some("zh".into()),
+        );
+        assert_eq!(
+            empty,
+            Transcription {
+                language: Some("zh".into()),
+                ..Default::default()
+            }
+        );
+        for text in ["  ", " 声 "] {
+            let output =
+                Transcription::segment_if_nonempty(text.to_owned(), 1.25, words.clone(), None);
+            assert_eq!(output.text, text);
+            assert_eq!(output.segments.len(), 1);
+            let segment = &output.segments[0];
+            assert_eq!(segment.text, text);
+            assert_eq!((segment.start, segment.end), (0.0, 1.25));
+            assert_eq!(segment.words, words);
+            assert!(segment.speaker.is_none());
+            assert!(output.language.is_none());
+            assert!(output.subtitle_cues.is_empty());
+        }
+    }
 
     fn transcription_with_truncation_provenance(provenance: Vec<&str>) -> Transcription {
         Transcription {

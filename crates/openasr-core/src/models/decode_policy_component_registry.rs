@@ -5,8 +5,7 @@ use thiserror::Error;
 use crate::PhraseBiasConfig;
 use crate::arch::OpenAsrArchitectureRegistry;
 use crate::models::ctc_greedy_decode::{
-    CtcGreedyDecodeConfig, CtcGreedyDecodeError, CtcGreedyDecodeResult,
-    run_ctc_greedy_decode_with_progress,
+    CtcGreedyDecodeConfig, CtcGreedyDecodeResult, run_ctc_greedy_decode_with_progress,
 };
 use crate::models::phrase_bias_decode::{
     PhraseBiasBuildError, PhraseBiasTokenEncoder, build_token_phrase_biases,
@@ -468,20 +467,22 @@ pub(crate) fn resolve_builtin_decode_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_builtin_seq2seq_decode_policy<E>(
+pub(crate) fn run_builtin_seq2seq_decode_policy(
     decode_policy_id: &str,
     config_input: &BuiltinSeq2SeqDecodePolicyConfigInput,
     token_source: &dyn BuiltinSeq2SeqDecodePolicyTokenSource,
     phrase_bias: Option<&PhraseBiasConfig>,
     step_executor: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, E>,
-    map_token_decoder_error_to_shared: fn(E) -> Seq2SeqGreedyDecodeError,
-    map_shared_error_to_family: fn(Seq2SeqGreedyDecodeError) -> E,
-    map_registry_error: fn(BuiltinDecodePolicyComponentRegistryError) -> E,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
-) -> Result<Seq2SeqGreedyDecodeResult, E> {
+) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
+    let map_registry_error = |error: BuiltinDecodePolicyComponentRegistryError| {
+        Seq2SeqGreedyDecodeError::DecoderStepFailed {
+            reason: error.to_string(),
+        }
+    };
     let descriptor = resolve_builtin_decode_policy(decode_policy_id).map_err(map_registry_error)?;
     let config = build_builtin_seq2seq_decode_policy_config(
         descriptor,
@@ -510,8 +511,6 @@ pub(crate) fn run_builtin_seq2seq_decode_policy<E>(
                 &config,
                 step_executor,
                 decode_text_token_ids,
-                map_token_decoder_error_to_shared,
-                map_shared_error_to_family,
                 &normalize_text,
                 &mut trace_token,
                 &mut on_topk,
@@ -529,6 +528,32 @@ pub(crate) fn run_builtin_seq2seq_decode_policy<E>(
     }
 }
 
+/// Batch and incremental CTC share the same blank token and policy checks.
+pub(crate) fn build_builtin_ctc_decode_policy_config(
+    decode_policy_id: &str,
+    vocab_size: usize,
+    phrase_bias: Option<&PhraseBiasConfig>,
+    phrase_bias_encoder: &dyn PhraseBiasTokenEncoder,
+) -> Result<CtcGreedyDecodeConfig, BuiltinDecodePolicyComponentRegistryError> {
+    let descriptor = resolve_builtin_decode_policy(decode_policy_id)?;
+    match descriptor.execution_kind {
+        BuiltinDecodePolicyExecutionKind::CtcGreedyV0 => Ok(CtcGreedyDecodeConfig {
+            blank_token_id: descriptor.ctc_blank_token_id.ok_or_else(|| {
+                BuiltinDecodePolicyComponentRegistryError::CtcBlankTokenIdMissing {
+                    decode_policy_id: decode_policy_id.to_string(),
+                }
+            })?,
+            vocab_size,
+            phrase_biases: registry_phrase_biases(descriptor, phrase_bias, phrase_bias_encoder)?,
+        }),
+        BuiltinDecodePolicyExecutionKind::Seq2SeqGreedyV0 => Err(
+            BuiltinDecodePolicyComponentRegistryError::Seq2SeqPolicyRoutedThroughCtc {
+                decode_policy_id: decode_policy_id.to_string(),
+            },
+        ),
+    }
+}
+
 /// Non-autoregressive CTC decode entry point (the `Ctc` shape's sibling of
 /// `run_builtin_seq2seq_decode_policy`). Resolves the policy descriptor, reads
 /// its `ctc_blank_token_id`, and runs the frame-argmax + collapse + detokenize.
@@ -536,56 +561,33 @@ pub(crate) fn run_builtin_seq2seq_decode_policy<E>(
 /// `decode_text_token_ids` maps the collapsed ids to text (its own error
 /// stringified by the family). Fails closed if the policy is not `CtcGreedyV0`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_builtin_ctc_decode_policy<E>(
+pub(crate) fn run_builtin_ctc_decode_policy(
     decode_policy_id: &str,
     frame_logits: &[&[f32]],
     vocab_size: usize,
     phrase_bias: Option<&PhraseBiasConfig>,
     phrase_bias_encoder: &dyn PhraseBiasTokenEncoder,
     decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, String>,
-    map_ctc_error_to_family: fn(CtcGreedyDecodeError) -> E,
-    map_registry_error: fn(BuiltinDecodePolicyComponentRegistryError) -> E,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     frame_compute: Option<&[crate::ggml_runtime::GgmlSelectionEvidenceRef]>,
-) -> Result<CtcGreedyDecodeResult, E> {
-    let descriptor = resolve_builtin_decode_policy(decode_policy_id).map_err(map_registry_error)?;
-    match descriptor.execution_kind {
-        BuiltinDecodePolicyExecutionKind::CtcGreedyV0 => {
-            let blank_token_id = descriptor.ctc_blank_token_id.ok_or_else(|| {
-                map_registry_error(
-                    BuiltinDecodePolicyComponentRegistryError::CtcBlankTokenIdMissing {
-                        decode_policy_id: decode_policy_id.to_string(),
-                    },
-                )
-            })?;
-            run_ctc_greedy_decode_with_progress(
-                CtcGreedyDecodeConfig {
-                    blank_token_id,
-                    vocab_size,
-                    phrase_biases: registry_phrase_biases(
-                        descriptor,
-                        phrase_bias,
-                        phrase_bias_encoder,
-                    )
-                    .map_err(map_registry_error)?,
-                },
-                frame_logits,
-                decode_text_token_ids,
-                |reason| CtcGreedyDecodeError::DetokenizeFailed { reason },
-                decode_work_progress,
-            )
-            .inspect(|result| {
-                record_ctc_collapsed_token_receipt(result, frame_logits, frame_compute);
-            })
-            .map_err(map_ctc_error_to_family)
-        }
-        // Fail closed: a seq2seq policy must never route through the CTC path.
-        BuiltinDecodePolicyExecutionKind::Seq2SeqGreedyV0 => Err(map_registry_error(
-            BuiltinDecodePolicyComponentRegistryError::Seq2SeqPolicyRoutedThroughCtc {
-                decode_policy_id: decode_policy_id.to_string(),
-            },
-        )),
-    }
+) -> Result<CtcGreedyDecodeResult, String> {
+    let config = build_builtin_ctc_decode_policy_config(
+        decode_policy_id,
+        vocab_size,
+        phrase_bias,
+        phrase_bias_encoder,
+    )
+    .map_err(|error| error.to_string())?;
+    run_ctc_greedy_decode_with_progress(
+        config,
+        frame_logits,
+        decode_text_token_ids,
+        decode_work_progress,
+    )
+    .inspect(|result| {
+        record_ctc_collapsed_token_receipt(result, frame_logits, frame_compute);
+    })
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn build_builtin_seq2seq_decode_policy_config(
@@ -1233,7 +1235,7 @@ mod tests {
             for token_id in token_ids {
                 out.push_str(token_table.get(token_id).copied().unwrap_or("?"));
             }
-            Ok::<String, String>(out)
+            Ok::<String, Seq2SeqGreedyDecodeError>(out)
         };
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: vec![42],
@@ -1255,9 +1257,6 @@ mod tests {
             None,
             &mut step_executor,
             &decode_text_token_ids,
-            |error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason: error },
-            |error| error.to_string(),
-            |error| error.to_string(),
             &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
             None,
             None,
@@ -1280,7 +1279,7 @@ mod tests {
             for token_id in token_ids {
                 out.push_str(token_table.get(token_id).copied().unwrap_or("?"));
             }
-            Ok::<String, String>(out)
+            Ok::<String, Seq2SeqGreedyDecodeError>(out)
         };
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: vec![42],
@@ -1302,9 +1301,6 @@ mod tests {
             None,
             &mut step_executor,
             &decode_text_token_ids,
-            |error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason: error },
-            |error| error.to_string(),
-            |error| error.to_string(),
             &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
             None,
             None,
@@ -1331,7 +1327,7 @@ mod tests {
             for token_id in token_ids {
                 out.push_str(token_table.get(token_id).copied().unwrap_or("?"));
             }
-            Ok::<String, String>(out)
+            Ok::<String, Seq2SeqGreedyDecodeError>(out)
         };
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: vec![42],
@@ -1354,9 +1350,6 @@ mod tests {
             None,
             &mut step_executor,
             &decode_text_token_ids,
-            |error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason: error },
-            |error| error.to_string(),
-            |error| error.to_string(),
             &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
             None,
             None,
@@ -1544,18 +1537,53 @@ mod tests {
         assert!(config.suppress_token_ids.is_empty());
     }
 
-    fn ctc_err_to_string(error: CtcGreedyDecodeError) -> String {
-        error.to_string()
-    }
-    fn registry_err_to_string(error: BuiltinDecodePolicyComponentRegistryError) -> String {
-        error.to_string()
-    }
-
     /// 1025-wide one-hot logit row peaking at `id` (parakeet vocab incl. blank=1024).
     fn ctc_frame(id: usize) -> Vec<f32> {
         let mut row = vec![0.0f32; 1025];
         row[id] = 10.0;
         row
+    }
+
+    #[test]
+    fn seq2seq_dispatch_reports_registry_failures_before_decoding() {
+        let ctc = crate::PARAKEET_CTC_DECODE_POLICY_ID;
+        for (policy, reason) in [
+            (
+                "unknown",
+                "unknown builtin decode policy 'unknown'".to_owned(),
+            ),
+            (
+                ctc,
+                format!(
+                    "builtin decode policy '{ctc}' is CTC (CtcGreedyV0) and cannot run through the seq2seq decode loop"
+                ),
+            ),
+        ] {
+            let error = run_builtin_seq2seq_decode_policy(
+                policy,
+                &BuiltinSeq2SeqDecodePolicyConfigInput {
+                    initial_prompt_tokens: vec![42],
+                    eot_token_id: 7,
+                    vocab_size: 16,
+                    max_generated_tokens: 8,
+                },
+                &(),
+                None,
+                &mut SyntheticStepExecutor {
+                    vocab_size: 16,
+                    sequence: Vec::new(),
+                },
+                &|_| panic!("invalid policy reached detokenization"),
+                &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                Seq2SeqGreedyDecodeError::DecoderStepFailed { reason }
+            );
+        }
     }
 
     #[test]
@@ -1572,14 +1600,29 @@ mod tests {
             None,
             &(),
             &detok,
-            ctc_err_to_string,
-            registry_err_to_string,
             None,
             None,
         )
         .expect("ctc decode");
         assert_eq!(result.token_ids, vec![5, 7]);
         assert_eq!(result.text, "5,7");
+    }
+
+    #[test]
+    fn ctc_dispatch_keeps_detokenizer_failure_context() {
+        let row = ctc_frame(5);
+        let error = run_builtin_ctc_decode_policy(
+            crate::PARAKEET_CTC_DECODE_POLICY_ID,
+            &[row.as_slice()],
+            1025,
+            None,
+            &(),
+            &|_| Err("invalid piece".to_owned()),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(error, "ctc greedy decode: detokenize failed: invalid piece");
     }
 
     #[test]
@@ -1594,8 +1637,6 @@ mod tests {
             None,
             &(),
             &detok,
-            ctc_err_to_string,
-            registry_err_to_string,
             None,
             None,
         )
@@ -1656,7 +1697,7 @@ mod tests {
             for token_id in token_ids {
                 out.push_str(token_table.get(token_id).copied().unwrap_or("?"));
             }
-            Ok::<String, String>(out)
+            Ok::<String, Seq2SeqGreedyDecodeError>(out)
         };
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: vec![42],
@@ -1690,9 +1731,6 @@ mod tests {
                 None,
                 &mut step_executor,
                 &decode_text_token_ids,
-                |error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason: error },
-                |error| error.to_string(),
-                |error| error.to_string(),
                 &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
                 None,
                 None,

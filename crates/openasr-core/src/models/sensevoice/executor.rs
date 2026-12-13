@@ -37,13 +37,10 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
     PinnedRuntimeActorCheckout,
 };
-use crate::models::ctc_greedy_decode::{
-    CtcGreedyDecodeConfig, CtcGreedyDecodeError, CtcGreedyDecodeResult, IncrementalCtcGreedyDecoder,
-};
+use crate::models::ctc_greedy_decode::{CtcGreedyDecodeResult, IncrementalCtcGreedyDecoder};
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
 use crate::models::decode_policy_component_registry::{
-    BuiltinDecodePolicyComponentRegistryError, resolve_builtin_decode_policy,
-    run_builtin_ctc_decode_policy,
+    build_builtin_ctc_decode_policy_config, run_builtin_ctc_decode_policy,
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionViewRequest, GgmlAsrStreamingExecutor,
@@ -109,13 +106,6 @@ fn sensevoice_streams_host_logits(frame_count: usize, vocab_size: usize) -> bool
         .saturating_mul(vocab_size)
         .saturating_mul(std::mem::size_of::<f32>())
         > STREAM_HOST_LOGITS_BYTES
-}
-
-fn ctc_err_to_string(error: CtcGreedyDecodeError) -> String {
-    error.to_string()
-}
-fn registry_err_to_string(error: BuiltinDecodePolicyComponentRegistryError) -> String {
-    error.to_string()
 }
 
 struct SenseVoicePreparedRuntime {
@@ -280,8 +270,6 @@ impl SenseVoicePreparedRuntime {
             phrase_bias,
             tokenizer,
             &detok,
-            ctc_err_to_string,
-            registry_err_to_string,
             decode_work_progress,
             output.frame_compute.as_deref(),
         )
@@ -293,21 +281,15 @@ impl SenseVoicePreparedRuntime {
         prompt_indices: &[usize],
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<CtcGreedyDecodeResult, String> {
-        let descriptor = resolve_builtin_decode_policy(crate::SENSEVOICE_DECODE_POLICY_ID)
-            .map_err(registry_err_to_string)?;
-        let blank_token_id = descriptor.ctc_blank_token_id.ok_or_else(|| {
-            registry_err_to_string(
-                BuiltinDecodePolicyComponentRegistryError::CtcBlankTokenIdMissing {
-                    decode_policy_id: crate::SENSEVOICE_DECODE_POLICY_ID.to_string(),
-                },
-            )
-        })?;
-        let mut decoder = IncrementalCtcGreedyDecoder::new(CtcGreedyDecodeConfig {
-            blank_token_id,
-            vocab_size: self.metadata.vocab_size,
-            phrase_biases: Vec::new(),
-        })
-        .map_err(ctc_err_to_string)?;
+        let config = build_builtin_ctc_decode_policy_config(
+            crate::SENSEVOICE_DECODE_POLICY_ID,
+            self.metadata.vocab_size,
+            None,
+            &(),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut decoder =
+            IncrementalCtcGreedyDecoder::new(config).map_err(|error| error.to_string())?;
         let lfr_frames = lfr_data.len() / self.metadata.feature_dim;
         let total_frames = prompt_indices.len().saturating_add(lfr_frames);
         let encode_result = self.graph.encode_lfr_with_prompt_for_each_frame(
@@ -333,11 +315,8 @@ impl SenseVoicePreparedRuntime {
         }
         let tokenizer = &self.tokenizer;
         decoder
-            .finish(
-                |ids| tokenizer.decode(ids),
-                |reason| CtcGreedyDecodeError::DetokenizeFailed { reason },
-            )
-            .map_err(ctc_err_to_string)
+            .finish(|ids| tokenizer.decode(ids))
+            .map_err(|error| error.to_string())
     }
 
     fn transcribe(
@@ -653,7 +632,7 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
         crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
         crate::models::ggml_asr_executor::GgmlAsrExecutionError,
     > {
-        use crate::api::backend::{Segment, Transcription};
+        use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::GgmlAsrExecutionResult;
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: crate::arch::SENSEVOICE_EXECUTOR_COMPONENT_ID,
@@ -675,32 +654,14 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
         )
         .map_err(fail)?;
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
-        let segments = if output.text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: duration,
-                text: output.text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                // No acoustic word timestamps for this architecture (dolphin
-                // precedent): never fabricate times.
-                words: Vec::new(),
-            }]
-        };
+        // This model has no acoustic word timestamps.
         Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: output.text,
-                segments,
-                longform: None,
-                language: output.language,
-                ..Default::default()
-            },
+            transcription: Transcription::segment_if_nonempty(
+                output.text,
+                duration,
+                Vec::new(),
+                output.language,
+            ),
             carry_context: None,
             decode_truncation: None,
         })

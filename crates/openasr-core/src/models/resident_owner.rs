@@ -143,7 +143,7 @@ impl ResidentKey {
             architecture: component.architecture(),
             component: component.spec().component(),
             variant: component.spec().variant(),
-            placement_variant: component.resolved_variant().placement(),
+            placement_variant: component.resolved_variant(),
             adapter_lora_fingerprint,
             partition,
             lane,

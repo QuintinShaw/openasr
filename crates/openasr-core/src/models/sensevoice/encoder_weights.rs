@@ -13,10 +13,7 @@
 #![allow(dead_code)]
 
 use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader, GgufTensorIndex};
-use crate::models::runtime_memory::{
-    ConstructionMemoryPlan, checked_sum, element_bytes, named_f32_tensor_quote_bytes,
-    tensor_f32_bytes,
-};
+use crate::models::runtime_memory::{ConstructionMemoryPlan, element_bytes, tensor_f32_bytes};
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 use super::runtime_contract::SenseVoiceExecutionMetadata;
@@ -103,44 +100,6 @@ pub(crate) struct SenseVoiceSystemMemoryPlan {
     pub(crate) cmvn_inv_stddev_bytes: u64,
 }
 
-fn named_tensor_lifetime_bytes(
-    tensor_index: &GgufTensorIndex,
-    name: &str,
-    retain_values: bool,
-) -> Result<(u64, u64), SystemMemoryOwnerError> {
-    Ok((
-        named_f32_tensor_quote_bytes(tensor_index, name, true, "sensevoice")?,
-        named_f32_tensor_quote_bytes(tensor_index, name, retain_values, "sensevoice")?,
-    ))
-}
-
-fn tensor_batch_lifetime_bytes<I, S>(
-    tensor_index: &GgufTensorIndex,
-    tensors: I,
-) -> Result<(u64, u64), SystemMemoryOwnerError>
-where
-    I: IntoIterator<Item = (S, bool)>,
-    S: AsRef<str>,
-{
-    let mut materialized = 0_u64;
-    let mut retained = 0_u64;
-    for (name, retain_values) in tensors {
-        let (tensor_materialized, tensor_retained) =
-            named_tensor_lifetime_bytes(tensor_index, name.as_ref(), retain_values)?;
-        materialized = checked_sum(
-            [materialized, tensor_materialized],
-            "sensevoice",
-            "materialized tensor batch",
-        )?;
-        retained = checked_sum(
-            [retained, tensor_retained],
-            "sensevoice",
-            "retained tensor batch",
-        )?;
-    }
-    Ok((materialized, retained))
-}
-
 /// Mirrors every named tensor materialized by `load_sensevoice_encoder_weights`.
 /// Four 2-D linears per SAN-M layer and the CTC head are mmap-bound after the
 /// f32 shape check; every other tensor remains host-resident until graph build.
@@ -162,38 +121,9 @@ pub(crate) fn plan_sensevoice_system_memory(
     )?;
     lifetime.retain(enc_descriptors, "encoder layer descriptor storage")?;
 
-    for (scope, count) in [("enc.blk", metadata.n_layers)] {
-        for layer in 0..count {
-            let prefix = format!("{scope}.{layer}");
-            let batch = [
-                ("attn.norm.weight", true),
-                ("attn.norm.bias", true),
-                ("attn.qkv.weight", false),
-                ("attn.qkv.bias", true),
-                ("attn.out.weight", false),
-                ("attn.out.bias", true),
-                ("attn.fsmn.weight", true),
-                ("ffn.norm.weight", true),
-                ("ffn.norm.bias", true),
-                ("ffn.up.weight", false),
-                ("ffn.up.bias", true),
-                ("ffn.down.weight", false),
-                ("ffn.down.bias", true),
-            ]
-            .map(|(suffix, retain_values)| (format!("{prefix}.{suffix}"), retain_values));
-            let (materialized, retained) = tensor_batch_lifetime_bytes(tensor_index, batch)?;
-            lifetime.materialize_then_retain(
-                materialized,
-                retained,
-                "encoder layer dequantization batch",
-            )?;
-        }
-    }
-
-    lifetime.retain(tp_descriptors, "transcription layer descriptor storage")?;
-    for layer in 0..metadata.tp_layers {
-        let prefix = format!("tp.blk.{layer}");
-        let batch = [
+    let layer_batch = |scope: &str, layer: usize| {
+        let prefix = format!("{scope}.{layer}");
+        [
             ("attn.norm.weight", true),
             ("attn.norm.bias", true),
             ("attn.qkv.weight", false),
@@ -208,11 +138,21 @@ pub(crate) fn plan_sensevoice_system_memory(
             ("ffn.down.weight", false),
             ("ffn.down.bias", true),
         ]
-        .map(|(suffix, retain_values)| (format!("{prefix}.{suffix}"), retain_values));
-        let (materialized, retained) = tensor_batch_lifetime_bytes(tensor_index, batch)?;
-        lifetime.materialize_then_retain(
-            materialized,
-            retained,
+        .map(|(suffix, keep)| (format!("{prefix}.{suffix}"), keep))
+    };
+    for layer in 0..metadata.n_layers {
+        lifetime.materialize_f32_batch(
+            tensor_index,
+            layer_batch("enc.blk", layer),
+            "encoder layer dequantization batch",
+        )?;
+    }
+
+    lifetime.retain(tp_descriptors, "transcription layer descriptor storage")?;
+    for layer in 0..metadata.tp_layers {
+        lifetime.materialize_f32_batch(
+            tensor_index,
+            layer_batch("tp.blk", layer),
             "transcription layer dequantization batch",
         )?;
     }
@@ -221,13 +161,9 @@ pub(crate) fn plan_sensevoice_system_memory(
     // payload is dropped before the prompt, CMVN and trailing norm tensors are
     // loaded, so those later resident tensors cannot inflate its transient
     // peak.
-    let (ctc_materialized, ctc_retained) = tensor_batch_lifetime_bytes(
+    lifetime.materialize_f32_batch(
         tensor_index,
         [("ctc.head.weight", false), ("ctc.head.bias", true)],
-    )?;
-    lifetime.materialize_then_retain(
-        ctc_materialized,
-        ctc_retained,
         "CTC head dequantization batch",
     )?;
     for name in [
@@ -239,8 +175,7 @@ pub(crate) fn plan_sensevoice_system_memory(
         "tp.norm.weight",
         "tp.norm.bias",
     ] {
-        let (materialized, retained) = named_tensor_lifetime_bytes(tensor_index, name, true)?;
-        lifetime.materialize_then_retain(materialized, retained, "retained tail tensor")?;
+        lifetime.materialize_f32_batch(tensor_index, [(name, true)], "retained tail tensor")?;
     }
 
     // The graph constructs exactly one handle Vec per SAN-M stage.
@@ -263,64 +198,6 @@ pub(crate) fn plan_sensevoice_system_memory(
         cmvn_neg_mean_bytes,
         cmvn_inv_stddev_bytes,
     })
-}
-
-pub(crate) fn retained_weights_system_memory_bytes(
-    weights: &SenseVoiceEncoderWeights,
-) -> Result<u64, String> {
-    let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-    bytes.add_vec(&weights.enc_layers, "sensevoice encoder layer descriptors")?;
-    bytes.add_vec(
-        &weights.tp_layers,
-        "sensevoice transcription layer descriptors",
-    )?;
-    for layer in weights.enc_layers.iter().chain(&weights.tp_layers) {
-        for tensor in sensevoice_layer_tensors(layer) {
-            add_named_tensor_retained(tensor, &mut bytes, "sensevoice layer tensor")?;
-        }
-    }
-    for tensor in [
-        &weights.enc_after_norm_weight,
-        &weights.enc_after_norm_bias,
-        &weights.tp_norm_weight,
-        &weights.tp_norm_bias,
-        &weights.ctc_head_weight,
-        &weights.ctc_head_bias,
-        &weights.prompt_embed,
-        &weights.cmvn_neg_mean,
-        &weights.cmvn_inv_stddev,
-    ] {
-        add_named_tensor_retained(tensor, &mut bytes, "sensevoice encoder tensor")?;
-    }
-    Ok(bytes.finish())
-}
-
-fn sensevoice_layer_tensors(layer: &SenseVoiceLayerWeights) -> [&NamedTensor; 13] {
-    [
-        &layer.attn_norm_weight,
-        &layer.attn_norm_bias,
-        &layer.attn_qkv_weight,
-        &layer.attn_qkv_bias,
-        &layer.attn_out_weight,
-        &layer.attn_out_bias,
-        &layer.attn_fsmn_weight,
-        &layer.ffn_norm_weight,
-        &layer.ffn_norm_bias,
-        &layer.ffn_up_weight,
-        &layer.ffn_up_bias,
-        &layer.ffn_down_weight,
-        &layer.ffn_down_bias,
-    ]
-}
-
-fn add_named_tensor_retained(
-    tensor: &NamedTensor,
-    bytes: &mut crate::models::system_memory_owner::SystemMemoryCapacity,
-    label: &str,
-) -> Result<(), String> {
-    bytes.add_string(&tensor.name, &format!("{label} name"))?;
-    bytes.add_vec(&tensor.dims, &format!("{label} dims"))?;
-    bytes.add_vec(&tensor.values, &format!("{label} values"))
 }
 
 fn load_named(

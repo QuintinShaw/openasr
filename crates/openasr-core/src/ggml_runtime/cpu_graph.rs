@@ -6881,6 +6881,24 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.new_tensor_checked(raw, "ggml_rope_ext")
     }
 
+    fn conv_stride(value: usize) -> Result<i32, GgmlCpuGraphError> {
+        i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "conv stride exceeds ggml int boundary",
+        })
+    }
+
+    fn conv_padding(value: usize) -> Result<i32, GgmlCpuGraphError> {
+        i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "conv padding exceeds ggml int boundary",
+        })
+    }
+
+    fn conv_dilation(value: usize) -> Result<i32, GgmlCpuGraphError> {
+        i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
+            reason: "conv dilation exceeds ggml int boundary",
+        })
+    }
+
     pub(crate) fn conv_1d(
         &self,
         kernel: GgmlCpuTensor<'a>,
@@ -6890,24 +6908,14 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         dilation: usize,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
         self.ensure_can_extend_graph("ggml_conv_1d")?;
-        let stride = i32::try_from(stride).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let padding = i32::try_from(padding).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv padding exceeds ggml int boundary",
-        })?;
-        let dilation =
-            i32::try_from(dilation).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
         let raw = unsafe {
             ffi::ggml_conv_1d(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                stride,
-                padding,
-                dilation,
+                Self::conv_stride(stride)?,
+                Self::conv_padding(padding)?,
+                Self::conv_dilation(dilation)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_1d")
@@ -7053,39 +7061,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             "ggml_conv_2d kernel",
         )?;
         self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "ggml_conv_2d data")?;
-        let stride0 = i32::try_from(stride0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let stride1 = i32::try_from(stride1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let padding0 =
-            i32::try_from(padding0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let padding1 =
-            i32::try_from(padding1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let dilation0 =
-            i32::try_from(dilation0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
-        let dilation1 =
-            i32::try_from(dilation1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
         let raw = unsafe {
             ffi::ggml_conv_2d(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                stride0,
-                stride1,
-                padding0,
-                padding1,
-                dilation0,
-                dilation1,
+                Self::conv_stride(stride0)?,
+                Self::conv_stride(stride1)?,
+                Self::conv_padding(padding0)?,
+                Self::conv_padding(padding1)?,
+                Self::conv_dilation(dilation0)?,
+                Self::conv_dilation(dilation1)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_2d")
@@ -7110,20 +7096,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             "ggml_conv_2d_direct kernel",
         )?;
         self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "ggml_conv_2d_direct data")?;
-        let int = |value: usize, reason| {
-            i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs { reason })
-        };
         let raw = unsafe {
             ffi::ggml_conv_2d_direct(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                int(stride0, "conv stride exceeds ggml int boundary")?,
-                int(stride1, "conv stride exceeds ggml int boundary")?,
-                int(padding0, "conv padding exceeds ggml int boundary")?,
-                int(padding1, "conv padding exceeds ggml int boundary")?,
-                int(dilation0, "conv dilation exceeds ggml int boundary")?,
-                int(dilation1, "conv dilation exceeds ggml int boundary")?,
+                Self::conv_stride(stride0)?,
+                Self::conv_stride(stride1)?,
+                Self::conv_padding(padding0)?,
+                Self::conv_padding(padding1)?,
+                Self::conv_dilation(dilation0)?,
+                Self::conv_dilation(dilation1)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_2d_direct")
@@ -7147,39 +7130,17 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             "ggml_conv_2d_dw_direct kernel",
         )?;
         self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "ggml_conv_2d_dw_direct data")?;
-        let stride0 = i32::try_from(stride0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let stride1 = i32::try_from(stride1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "conv stride exceeds ggml int boundary",
-        })?;
-        let padding0 =
-            i32::try_from(padding0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let padding1 =
-            i32::try_from(padding1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv padding exceeds ggml int boundary",
-            })?;
-        let dilation0 =
-            i32::try_from(dilation0).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
-        let dilation1 =
-            i32::try_from(dilation1).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-                reason: "conv dilation exceeds ggml int boundary",
-            })?;
         let raw = unsafe {
             ffi::ggml_conv_2d_dw_direct(
                 self.context.as_ptr(),
                 kernel.raw.as_ptr(),
                 data.raw.as_ptr(),
-                stride0,
-                stride1,
-                padding0,
-                padding1,
-                dilation0,
-                dilation1,
+                Self::conv_stride(stride0)?,
+                Self::conv_stride(stride1)?,
+                Self::conv_padding(padding0)?,
+                Self::conv_padding(padding1)?,
+                Self::conv_dilation(dilation0)?,
+                Self::conv_dilation(dilation1)?,
             )
         };
         self.new_tensor_checked(raw, "ggml_conv_2d_dw_direct")
@@ -19472,6 +19433,45 @@ mod tests {
             .collect();
         for (actual, expected) in output.into_iter().zip(expected) {
             assert!((actual - expected).abs() <= 1.0e-5);
+        }
+    }
+
+    #[test]
+    fn convolution_axes_reject_overflow_before_native_calls() {
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.backend = GgmlCpuGraphBackend::Cpu;
+        let mut runner = GgmlCpuGraphRunner::new(config).unwrap();
+        let graph = runner.start_graph();
+        let kernel = graph
+            .new_tensor_4d_typed(1, 1, 1, 1, ffi::GGML_TYPE_F16, "kernel")
+            .unwrap();
+        let input = graph.new_tensor_4d_f32(2, 2, 1, 1, "input").unwrap();
+        let reasons = [
+            "conv stride exceeds ggml int boundary",
+            "conv padding exceeds ggml int boundary",
+            "conv dilation exceeds ggml int boundary",
+        ];
+        for overflow in [i32::MAX as usize + 1, usize::MAX] {
+            for i in 0..6 {
+                let mut axes = [1, 1, 0, 0, 1, 1];
+                axes[i] = overflow;
+                let [s0, s1, p0, p1, d0, d1] = axes;
+                for result in [
+                    graph.conv_2d(kernel, input, s0, s1, p0, p1, d0, d1),
+                    graph.conv_2d_direct(kernel, input, s0, s1, p0, p1, d0, d1),
+                    graph.conv_2d_dw_direct(kernel, input, s0, s1, p0, p1, d0, d1),
+                ] {
+                    assert!(
+                        matches!(result,Err(GgmlCpuGraphError::UnsupportedInputs { reason }) if reason == reasons[i/2])
+                    );
+                }
+                if i % 2 == 0 {
+                    let result = graph.conv_1d(kernel, input, s0, p0, d0);
+                    assert!(
+                        matches!(result,Err(GgmlCpuGraphError::UnsupportedInputs { reason }) if reason == reasons[i/2])
+                    );
+                }
+            }
         }
     }
 

@@ -50,7 +50,9 @@ use crate::api::backend::{
     FailureCategory, SpeakerEmbeddingPayload, log_failure_context, log_request_context,
 };
 
-use super::{BackendError, Transcription, TranscriptionRequest};
+use super::{
+    BackendError, Transcription, TranscriptionRequest, decode_logits_consumers_for_options,
+};
 use crate::Segment;
 use crate::WordTimestamp;
 use crate::api::backend::{
@@ -401,12 +403,7 @@ fn run_dispatch_once_with_progress_and_policy(
             execution_context.native_execution_receipt(),
         );
     for (candidate_index, candidate) in candidates.iter().enumerate() {
-        let backend_preference = match candidate.placement {
-            ExecutionPlacement::CpuOnly => GgmlAsrBackendPreference::CpuOnly,
-            ExecutionPlacement::FullDevice | ExecutionPlacement::Hybrid => {
-                GgmlAsrBackendPreference::Accelerated
-            }
-        };
+        let backend_preference = super::coarse_backend_preference_for_candidate(candidate);
         let _activation_pack =
             crate::models::native_execution_services::install_candidate_activation_pack(
                 verified_pack.clone(),
@@ -1023,10 +1020,6 @@ struct SpeakerFinalizationContext {
     embedder: Option<Arc<dyn crate::diarize::embed::SpeakerEmbedder>>,
     plan: SpeakerPlan,
     scope_by_segment: Vec<Option<usize>>,
-    /// Retained for decode-path bookkeeping (`word_timestamps_forced_for_diarization`).
-    /// Word stripping after projection is decided from request keep-words policy.
-    #[allow(dead_code)]
-    strip_forced_word_timestamps: bool,
     /// Enrolled-person naming. Anonymous remote diarize leaves this off.
     name_enrolled: bool,
     /// Built from clustering centroids while the embedder is still live, then
@@ -1035,26 +1028,6 @@ struct SpeakerFinalizationContext {
 }
 
 impl SpeakerFinalizationContext {
-    fn new(
-        attribution: SpeakerAttribution,
-        embedder: Option<Arc<dyn crate::diarize::embed::SpeakerEmbedder>>,
-        plan: SpeakerPlan,
-        scope_by_segment: Vec<Option<usize>>,
-        strip_forced_word_timestamps: bool,
-        name_enrolled: bool,
-        speaker_embeddings: Option<SpeakerEmbeddingPayload>,
-    ) -> Self {
-        Self {
-            attribution,
-            embedder,
-            plan,
-            scope_by_segment,
-            strip_forced_word_timestamps,
-            name_enrolled,
-            speaker_embeddings,
-        }
-    }
-
     /// External Voice ID needs word anchors when a multi-speaker segment must
     /// be split for text ownership. Empty words or present-but-unreliable
     /// anchors both force FA / fail-closed; single-speaker identity alone does not.
@@ -2896,15 +2869,14 @@ fn run_native_transcription_impl(
                 prepared_audio,
                 emits_punctuation,
                 word_timestamp_source,
-                speaker_finalization: SpeakerFinalizationContext::new(
-                    speaker_turns,
-                    voice_id_embedder,
-                    speaker_plan,
-                    Vec::new(),
-                    strip_forced_word_timestamps,
-                    request.voice_id,
+                speaker_finalization: SpeakerFinalizationContext {
+                    attribution: speaker_turns,
+                    embedder: voice_id_embedder,
+                    plan: speaker_plan,
+                    scope_by_segment: Vec::new(),
+                    name_enrolled: request.voice_id,
                     speaker_embeddings,
-                ),
+                },
                 progress_backend: backend_class,
                 progress_segmenter: segmenter_kind,
             });
@@ -3266,15 +3238,14 @@ fn run_native_transcription_impl(
                     prepared_audio,
                     emits_punctuation,
                     word_timestamp_source,
-                    speaker_finalization: SpeakerFinalizationContext::new(
-                        speaker_turns,
-                        voice_id_embedder,
-                        speaker_plan,
-                        Vec::new(),
-                        strip_forced_word_timestamps,
-                        request.voice_id,
+                    speaker_finalization: SpeakerFinalizationContext {
+                        attribution: speaker_turns,
+                        embedder: voice_id_embedder,
+                        plan: speaker_plan,
+                        scope_by_segment: Vec::new(),
+                        name_enrolled: request.voice_id,
                         speaker_embeddings,
-                    ),
+                    },
                     progress_backend: backend_class,
                     progress_segmenter: segmenter_kind,
                 });
@@ -3291,15 +3262,14 @@ fn run_native_transcription_impl(
                 prepared_audio,
                 emits_punctuation,
                 word_timestamp_source,
-                speaker_finalization: SpeakerFinalizationContext::new(
-                    speaker_turns,
-                    voice_id_embedder,
-                    speaker_plan,
-                    speaker_scope_by_segment,
-                    strip_forced_word_timestamps,
-                    request.voice_id,
+                speaker_finalization: SpeakerFinalizationContext {
+                    attribution: speaker_turns,
+                    embedder: voice_id_embedder,
+                    plan: speaker_plan,
+                    scope_by_segment: speaker_scope_by_segment,
+                    name_enrolled: request.voice_id,
                     speaker_embeddings,
-                ),
+                },
                 progress_backend: backend_class,
                 progress_segmenter: segmenter_kind,
             });
@@ -3393,15 +3363,14 @@ fn run_native_transcription_impl(
         prepared_audio,
         emits_punctuation,
         word_timestamp_source,
-        speaker_finalization: SpeakerFinalizationContext::new(
-            speaker_turns,
-            voice_id_embedder,
-            speaker_plan,
-            Vec::new(),
-            strip_forced_word_timestamps,
-            request.voice_id,
+        speaker_finalization: SpeakerFinalizationContext {
+            attribution: speaker_turns,
+            embedder: voice_id_embedder,
+            plan: speaker_plan,
+            scope_by_segment: Vec::new(),
+            name_enrolled: request.voice_id,
             speaker_embeddings,
-        ),
+        },
         progress_backend: backend_class,
         progress_segmenter: segmenter_kind,
     })
@@ -4757,21 +4726,6 @@ fn execution_policy_error_to_backend(error: ExecutionPolicyError) -> BackendErro
             reason: format!("could not resolve an execution candidate: {other}"),
         },
     }
-}
-
-fn decode_logits_consumers_for_options(
-    adapter_id: &str,
-    options: &GgmlAsrExecutionOptions,
-) -> crate::ggml_runtime::GgmlDecodeLogitsConsumers {
-    crate::models::device_greedy_token::decode_logits_consumers_for_request(
-        adapter_id,
-        options
-            .phrase_bias
-            .as_ref()
-            .is_some_and(|bias| !bias.is_empty()),
-        options.word_timestamps,
-        crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some(),
-    )
 }
 
 fn resolved_runtime_for_family_preference(

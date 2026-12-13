@@ -29,24 +29,19 @@
 //! is for qwen (see `run_step_auto`'s doc comment for the CPU-vs-GPU
 //! eligibility rule).
 
-use thiserror::Error;
-
-use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlSelectionEvidenceRef, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
+use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
+use crate::models::qwen::audio_decoder::{
+    AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
-use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 use crate::models::qwen::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
-    Qwen3AsrLayerKvCacheState, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptEmbeddings, QwenDecoderTail,
-    QwenDecoderTailLoadError, QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
-    build_qwen3_prompt_embeddings_with_audio_positions,
-    compile_qwen_whole_decoder_graph_from_prepared_plan, load_qwen_decoder_tail_from_contract,
-    quoted_qwen_decoder_system_memory_bytes,
+    QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
+    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
+    load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
 };
+
 #[cfg(test)]
 use crate::models::qwen::{
-    Qwen3AsrLlmLayerAttentionProjection,
+    Qwen3AsrLlmLayerAttentionProjection, Qwen3AsrLlmWholeDecoderGraphExecutor,
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config,
     load_qwen_family_llm_layer_attention_projection_generic, qwen_decoder_graph_config,
 };
@@ -83,55 +78,20 @@ pub(crate) fn quoted_firered_llm_decoder_system_memory_bytes(
     quoted_qwen_decoder_system_memory_bytes(reader, &contract, backend)
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum FireRedLlmDecoderError {
-    #[error("firered-llm decoder tensor read failed: {reason}")]
-    TensorReadFailed { reason: String },
-    #[error("firered-llm decoder graph failed: {reason}")]
-    GraphFailed { reason: String },
-    #[error("firered-llm decoder token-embedding gather failed: {reason}")]
-    TokenEmbeddingFailed { reason: String },
-    #[error("firered-llm decoder prompt embedding failed: {reason}")]
-    PromptEmbeddingFailed { reason: String },
-    #[error("firered-llm decoder logits head failed: {reason}")]
-    LogitsHeadFailed { reason: String },
-    #[error("firered-llm decoder KV cache write failed: {reason}")]
-    KvCacheFailed { reason: String },
-    #[error("firered-llm decoder prefill produced no final hidden state")]
-    EmptyPrefillOutput,
-}
+pub(crate) type FireRedLlmDecoderRuntime = QwenAudioDecoder<FireRedLlmDecoderMetadata>;
 
-fn map_tail_load_error(error: QwenDecoderTailLoadError) -> FireRedLlmDecoderError {
-    match error {
-        QwenDecoderTailLoadError::TokenEmbedding(error) => {
-            FireRedLlmDecoderError::TokenEmbeddingFailed {
-                reason: error.to_string(),
-            }
-        }
-        other => FireRedLlmDecoderError::LogitsHeadFailed {
-            reason: other.to_string(),
-        },
+impl AudioDecoderMetadata for FireRedLlmDecoderMetadata {
+    const FAMILY: &'static str = "firered-llm";
+    const COMPONENT: &'static str = "firered-llm decoder";
+    const HOST_KV_LABEL: &'static str = "firered-llm.decoder.self-kv.host";
+
+    fn geometry(&self) -> QwenDecoderContractGeometry {
+        super::runtime_contract::firered_llm_qwen_decoder_geometry(self)
     }
-}
 
-/// The Qwen2 decoder-only stack for one loaded pack: layer weights + logits
-/// head + token embedding table, ready to prefill/decode against a fresh set
-/// of per-utterance KV caches (`new_kv_caches`).
-pub(crate) struct FireRedLlmDecoderRuntime {
-    whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
-    logits_head: Qwen3AsrLlmLogitsHead,
-    logits_runtime: Qwen3AsrLlmLogitsHeadRuntime,
-    token_embedding: MappedTokenEmbeddingTable,
-    metadata: FireRedLlmDecoderMetadata,
-}
-
-/// Prefill output for the shared greedy driver's step 0: the host logits row
-/// for the first generated token, or (on the fused Metal/GPU lane) a device
-/// argmax hint with no host row. Mirrors
-/// `moss_transcribe_diarize::llm_decoder::MossTdPrefillOutput`.
-pub(crate) struct FireRedLlmPrefillOutput {
-    pub(crate) logits: Vec<f32>,
-    pub(crate) greedy_token_hint: Option<u32>,
+    fn rope_theta(&self) -> f32 {
+        FIRERED_LLM_ROPE_THETA
+    }
 }
 
 impl FireRedLlmDecoderRuntime {
@@ -140,7 +100,7 @@ impl FireRedLlmDecoderRuntime {
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         metadata: FireRedLlmDecoderMetadata,
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    ) -> Result<Self, FireRedLlmDecoderError> {
+    ) -> Result<Self, AudioDecoderError> {
         Self::new_from_preflight_impl(
             preflight,
             metadata,
@@ -156,7 +116,7 @@ impl FireRedLlmDecoderRuntime {
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         metadata: FireRedLlmDecoderMetadata,
         resolved_runtime: ResolvedFamilyRuntimeInput,
-    ) -> Result<Self, FireRedLlmDecoderError> {
+    ) -> Result<Self, AudioDecoderError> {
         let backend = resolved_runtime.backend();
         Self::new_from_preflight_impl(preflight, metadata, backend, resolved_runtime)
     }
@@ -166,23 +126,28 @@ impl FireRedLlmDecoderRuntime {
         metadata: FireRedLlmDecoderMetadata,
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
         resolved_runtime: ResolvedFamilyRuntimeInput,
-    ) -> Result<Self, FireRedLlmDecoderError> {
+    ) -> Result<Self, AudioDecoderError> {
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
-                .map_err(|error| FireRedLlmDecoderError::TensorReadFailed {
-                    reason: error.to_string(),
+                .map_err(|error| {
+                    AudioDecoderError::TensorReadFailed(
+                        FireRedLlmDecoderMetadata::COMPONENT,
+                        error.to_string(),
+                    )
                 })?;
         // Bind the Qwen decoder contract exactly once for plan + tail + compile.
         let contract = firered_llm_qwen_decoder_contract(&metadata).map_err(|error| {
-            FireRedLlmDecoderError::TensorReadFailed {
-                reason: error.to_string(),
-            }
+            AudioDecoderError::TensorReadFailed(
+                FireRedLlmDecoderMetadata::COMPONENT,
+                error.to_string(),
+            )
         })?;
         let decoder_plan =
             QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-                FireRedLlmDecoderError::TensorReadFailed {
-                    reason: error.to_string(),
-                }
+                AudioDecoderError::TensorReadFailed(
+                    FireRedLlmDecoderMetadata::COMPONENT,
+                    error.to_string(),
+                )
             })?;
         let QwenDecoderTail {
             logits_head,
@@ -193,7 +158,7 @@ impl FireRedLlmDecoderRuntime {
             FIRERED_LLM_RMS_NORM_EPSILON,
             backend,
         )
-        .map_err(map_tail_load_error)?;
+        .map_err(Self::map_tail_load_error)?;
         let compile_request = QwenPreparedDecoderGraphCompileRequest {
             plan: &decoder_plan,
             preflight,
@@ -203,444 +168,20 @@ impl FireRedLlmDecoderRuntime {
             resolved_runtime,
         };
         let whole_decoder = compile_qwen_whole_decoder_graph_from_prepared_plan(compile_request)
-            .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                reason: error.to_string(),
+            .map_err(|error| {
+                AudioDecoderError::GraphFailed(
+                    FireRedLlmDecoderMetadata::COMPONENT,
+                    error.to_string(),
+                )
             })?;
-        let logits_runtime = logits_head.new_runtime(backend).map_err(|error| {
-            FireRedLlmDecoderError::LogitsHeadFailed {
-                reason: error.to_string(),
-            }
-        })?;
-        Ok(Self {
+        Self::from_graph(
             whole_decoder,
             logits_head,
-            logits_runtime,
             token_embedding,
             metadata,
-        })
-    }
-
-    /// `"<backend-kind>:<ggml backend name>"` for the Qwen2 decoder graph
-    /// (e.g. `Metal:Metal` or `Cpu:CPU`), for perf diagnostics -- surfaced
-    /// through the executor's `OPENASR_FIRERED_LLM_PROFILE` log line so a
-    /// maintainer can confirm which backend the 7B decoder actually ran on.
-    pub(crate) fn backend_label(&self) -> String {
-        self.whole_decoder.backend_label()
-    }
-
-    pub(crate) fn graph_lane(&self) -> (GgmlCpuGraphBackend, bool) {
-        self.whole_decoder.graph_lane()
-    }
-
-    pub(crate) fn take_compute_evidence(&mut self) -> Option<GgmlSelectionEvidenceRef> {
-        self.whole_decoder
-            .take_fused_compute_evidence()
-            .or_else(|| self.logits_runtime.take_compute_evidence())
-    }
-
-    pub(crate) fn uses_native_gqa(&self) -> bool {
-        self.whole_decoder.uses_native_gqa()
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self.whole_decoder.loaded_weight_binding_identity()
-    }
-
-    /// Exact post-build Rust container capacity retained by the resident
-    /// decoder actor. Native backend arenas are intentionally excluded: their
-    /// graph constructors own admission for the concrete device/lane.
-    pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        bytes.add(
-            self.whole_decoder.retained_system_memory_bytes()?,
-            "firered-llm decoder graph handles",
-        )?;
-        bytes.add(
-            self.logits_head.retained_system_memory_bytes()?,
-            "firered-llm logits head",
-        )?;
-        bytes.add(
-            self.token_embedding.retained_system_memory_bytes()?,
-            "firered-llm token embedding",
-        )?;
-        Ok(bytes.finish())
-    }
-
-    /// Releases the CPU per-token grow-to-fit step buffer this decoder's
-    /// runner accumulated over the just-finished decode session/slice.
-    /// `store_cached_decoder_runtime`'s caller MUST call this before storing
-    /// the decoder back into the cross-chunk cache, so the buffer stays
-    /// scoped to one session/slice instead of living on indefinitely with the
-    /// cached decoder. A no-op on Metal/GPU or when no CPU step ever ran.
-    pub(crate) fn release_session_scoped_buffers(&mut self) {
-        self.whole_decoder.release_session_scoped_buffers();
-    }
-
-    /// Host history is sized to the current invocation's exact logical bound.
-    /// The stable session reserve is carried separately into the reusable GPU
-    /// graph, so changing chunk length within one envelope neither inflates
-    /// host memory nor rebuilds the resident graph.
-    pub(crate) fn new_kv_caches(
-        &self,
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<Qwen3AsrHostKvCacheOwner, String> {
-        let host = self.whole_decoder.kv_cache_spec().host;
-        let mode = if self.whole_decoder.supports_graph_reuse() {
-            Qwen3AsrHostKvMode::ResidentOnly
-        } else {
-            Qwen3AsrHostKvMode::Materialized
-        };
-        Qwen3AsrHostKvCacheOwner::try_new(
-            "firered-llm.decoder.self-kv.host",
-            self.metadata.n_layers,
-            capacity,
-            self.metadata.n_kv_heads,
-            self.metadata.head_dim,
-            host,
-            mode,
+            backend,
         )
     }
-
-    pub(crate) fn gather_token_embedding(
-        &self,
-        token_id: u32,
-    ) -> Result<Vec<f32>, FireRedLlmDecoderError> {
-        self.token_embedding
-            .gather_rows(&[token_id])
-            .map_err(|error| FireRedLlmDecoderError::TokenEmbeddingFailed {
-                reason: error.to_string(),
-            })
-    }
-
-    /// Run the entire ChatML+speech prompt as one causal prefill, seeding
-    /// `layer_kv_caches` with every prompt token's K/V (unless the
-    /// graph-reuse path handles it, see below), and return the logits row
-    /// for the token immediately following the prompt (i.e. the first
-    /// generated token's distribution) -- mirrors `qwen::ggml_executor`'s
-    /// `write_prefill_step_outputs_and_compute_last_logits`.
-    ///
-    /// On a backend that supports persistent decode-graph reuse (Metal/
-    /// single-GPU), this runs the prompt through
-    /// `run_prefill_auto_last_hidden` instead of the bulk `run_prefill`
-    /// below: `decode_step` reuses that same persistent graph, and it can
-    /// only see a prompt token's K/V if the prompt flowed through it too
-    /// (see that method's doc comment) -- prefilling in bulk and decoding
-    /// via reuse would silently attend over an empty KV history for the
-    /// whole prompt span.
-    pub(crate) fn prefill(
-        &mut self,
-        prompt_embeddings: &Qwen3AsrPromptEmbeddings,
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<FireRedLlmPrefillOutput, FireRedLlmDecoderError> {
-        let token_count = prompt_embeddings.token_count;
-        if let Some(final_hidden) = self
-            .whole_decoder
-            .run_prefill_auto_last_hidden(
-                &prompt_embeddings.token_major_values,
-                token_count,
-                layer_kv_caches,
-                capacity,
-                FIRERED_LLM_ROPE_THETA,
-                control,
-            )
-            .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?
-        {
-            if let Some(token_id) = self
-                .whole_decoder
-                .fused_logits_top1_from_hidden(&final_hidden)
-                .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                    reason: error.to_string(),
-                })?
-            {
-                return Ok(FireRedLlmPrefillOutput {
-                    logits: Vec::new(),
-                    greedy_token_hint: Some(token_id),
-                });
-            }
-            let logits = self
-                .logits_runtime
-                .compute_logits_for_last_hidden(&self.logits_head, &final_hidden)
-                .map_err(|error| FireRedLlmDecoderError::LogitsHeadFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(FireRedLlmPrefillOutput {
-                logits,
-                greedy_token_hint: None,
-            });
-        }
-        let step = self
-            .whole_decoder
-            .run_prefill(
-                &prompt_embeddings.token_major_values,
-                token_count,
-                FIRERED_LLM_ROPE_THETA,
-            )
-            .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?;
-        let final_hidden = self.write_prefill_outputs(0, token_count, &step, layer_kv_caches)?;
-        let logits = self
-            .logits_runtime
-            .compute_logits_for_last_hidden(&self.logits_head, &final_hidden)
-            .map_err(|error| FireRedLlmDecoderError::LogitsHeadFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(FireRedLlmPrefillOutput {
-            logits,
-            greedy_token_hint: None,
-        })
-    }
-
-    /// Keep canonical token lookup and audio-row replacement on the selected
-    /// direct GPU backend. CPU/scheduler lanes lazily materialize the same
-    /// prompt through the existing host table and fall back to [`Self::prefill`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prefill_token_ids_with_audio(
-        &mut self,
-        token_ids: &[u32],
-        audio_rows: &[f32],
-        audio_positions: &[usize],
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<FireRedLlmPrefillOutput, FireRedLlmDecoderError> {
-        if let Some(final_hidden) = self
-            .whole_decoder
-            .run_token_prefill_auto_last_hidden(
-                token_ids,
-                audio_rows,
-                audio_positions,
-                layer_kv_caches,
-                capacity,
-                FIRERED_LLM_ROPE_THETA,
-                control,
-            )
-            .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?
-        {
-            if let Some(token_id) = self
-                .whole_decoder
-                .fused_logits_top1_from_hidden(&final_hidden)
-                .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                    reason: error.to_string(),
-                })?
-            {
-                return Ok(FireRedLlmPrefillOutput {
-                    logits: Vec::new(),
-                    greedy_token_hint: Some(token_id),
-                });
-            }
-            let logits = self
-                .logits_runtime
-                .compute_logits_for_last_hidden(&self.logits_head, &final_hidden)
-                .map_err(|error| FireRedLlmDecoderError::LogitsHeadFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(FireRedLlmPrefillOutput {
-                logits,
-                greedy_token_hint: None,
-            });
-        }
-        let token_rows = self
-            .token_embedding
-            .gather_rows(token_ids)
-            .map_err(|error| FireRedLlmDecoderError::TokenEmbeddingFailed {
-                reason: error.to_string(),
-            })?;
-        let prompt = build_qwen3_prompt_embeddings_with_audio_positions(
-            token_ids.len(),
-            audio_positions,
-            self.metadata.d_model,
-            token_rows,
-            audio_rows,
-        )
-        .map_err(|error| FireRedLlmDecoderError::PromptEmbeddingFailed {
-            reason: error.to_string(),
-        })?;
-        self.prefill(&prompt, layer_kv_caches, capacity, control)
-    }
-
-    /// Run one incremental decode step for `token_id` at `cache_position`
-    /// (the position this token's own K/V will occupy), updating
-    /// `layer_kv_caches`, and return the logits row for the NEXT token.
-    pub(crate) fn decode_step(
-        &mut self,
-        token_id: u32,
-        cache_position: usize,
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<Vec<f32>, FireRedLlmDecoderError> {
-        let device_step = self
-            .whole_decoder
-            .run_token_step_auto(
-                token_id,
-                cache_position,
-                layer_kv_caches,
-                capacity,
-                FIRERED_LLM_ROPE_THETA,
-            )
-            .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?;
-        let step = match device_step {
-            Some(step) => step,
-            None => {
-                let hidden = self.gather_token_embedding(token_id)?;
-                self.whole_decoder
-                    .run_step_auto(
-                        &hidden,
-                        cache_position,
-                        layer_kv_caches,
-                        capacity,
-                        FIRERED_LLM_ROPE_THETA,
-                    )
-                    .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                        reason: error.to_string(),
-                    })?
-            }
-        };
-        write_layer_kv(
-            cache_position,
-            1,
-            &step.layer_kv,
-            self.metadata.n_kv_heads * self.metadata.head_dim,
-            layer_kv_caches,
-        )?;
-        if let Some(logits) = step.fused_logits {
-            return Ok(logits);
-        }
-        self.logits_runtime
-            .compute_logits_for_last_hidden(&self.logits_head, &step.hidden)
-            .map_err(|error| FireRedLlmDecoderError::LogitsHeadFailed {
-                reason: error.to_string(),
-            })
-    }
-
-    /// On the resident Metal/GPU reuse graph, return the decoder's device-side
-    /// argmax directly. firered-llm's registered policy has no suppression or
-    /// phrase bias, so the shared greedy driver can safely consume this as a
-    /// validated `greedy_token_hint`; CPU and any non-reuse backend fall back
-    /// to the full host logits path above. Mirrors
-    /// `moss_transcribe_diarize::llm_decoder::decode_step_reused_top1`.
-    pub(crate) fn decode_step_reused_top1(
-        &mut self,
-        token_id: u32,
-        cache_position: usize,
-        layer_kv_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<Option<u32>, FireRedLlmDecoderError> {
-        if !self.whole_decoder.supports_device_token_embedding()
-            || !self.whole_decoder.supports_fused_top1()
-        {
-            return Ok(None);
-        }
-        if layer_kv_caches.is_empty() {
-            return Err(FireRedLlmDecoderError::KvCacheFailed {
-                reason: "firered-llm decoder has no layer KV caches".to_string(),
-            });
-        }
-        let step = self
-            .whole_decoder
-            .run_token_step_reused_batched_top1(
-                &[token_id],
-                &[cache_position],
-                FIRERED_LLM_ROPE_THETA,
-                capacity.resident_positions(),
-            )
-            .map_err(|error| FireRedLlmDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(Some(step.token_id))
-    }
-
-    fn write_prefill_outputs(
-        &self,
-        position_offset: usize,
-        token_count: usize,
-        step: &crate::models::qwen::Qwen3AsrLlmWholeStepOutput,
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-    ) -> Result<Vec<f32>, FireRedLlmDecoderError> {
-        let kv_row_width = self.metadata.n_kv_heads * self.metadata.head_dim;
-        write_layer_kv(
-            position_offset,
-            token_count,
-            &step.layer_kv,
-            kv_row_width,
-            layer_kv_caches,
-        )?;
-        let hidden_size = self.metadata.d_model;
-        let final_hidden_start = token_count
-            .checked_sub(1)
-            .and_then(|position| position.checked_mul(hidden_size))
-            .ok_or(FireRedLlmDecoderError::EmptyPrefillOutput)?;
-        let final_hidden_end = final_hidden_start
-            .checked_add(hidden_size)
-            .ok_or(FireRedLlmDecoderError::EmptyPrefillOutput)?;
-        step.hidden
-            .get(final_hidden_start..final_hidden_end)
-            .map(<[f32]>::to_vec)
-            .ok_or(FireRedLlmDecoderError::EmptyPrefillOutput)
-    }
-}
-
-/// Write `token_count` rows (starting at `position_offset`) of every layer's
-/// projected K/V into the corresponding host KV cache. Mirrors
-/// `qwen::ggml_executor::write_prefill_chunk_outputs`'s per-token,
-/// per-layer write loop (that function is private to `qwen::ggml_executor`,
-/// so this is a small parallel copy rather than a cross-module reuse --
-/// unlike the executor/loader machinery above, this is a ~15-line loop, not
-/// worth threading a new pub(crate) export through for).
-///
-/// `layer_kv` is empty whenever the step came from the persistent reuse
-/// graph (`run_step_auto`'s reused path): that graph's KV lives resident
-/// device-side and is never read back to the host (see
-/// `Qwen3AsrLlmWholeDecoderGraphExecutor::run_step_reused`'s doc comment), so
-/// there is nothing to write and this is a deliberate no-op -- not a
-/// mismatch -- exactly like `qwen::ggml_executor::run_llm_layers_with_kv`'s
-/// own (unconditional, non-validating) write loop over the same empty case.
-fn write_layer_kv(
-    position_offset: usize,
-    token_count: usize,
-    layer_kv: &[(Vec<f32>, Vec<f32>)],
-    kv_row_width: usize,
-    layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-) -> Result<(), FireRedLlmDecoderError> {
-    if layer_kv.is_empty() {
-        return Ok(());
-    }
-    if layer_kv.len() != layer_kv_caches.len() {
-        return Err(FireRedLlmDecoderError::KvCacheFailed {
-            reason: "layer-KV count mismatch".to_string(),
-        });
-    }
-    for token_position in 0..token_count {
-        let absolute_position = position_offset + token_position;
-        let row_start = token_position * kv_row_width;
-        let row_end = row_start + kv_row_width;
-        for (layer_index, (projected_k, projected_v)) in layer_kv.iter().enumerate() {
-            let key_row = projected_k.get(row_start..row_end).ok_or_else(|| {
-                FireRedLlmDecoderError::KvCacheFailed {
-                    reason: "K row out of bounds".to_string(),
-                }
-            })?;
-            let value_row = projected_v.get(row_start..row_end).ok_or_else(|| {
-                FireRedLlmDecoderError::KvCacheFailed {
-                    reason: "V row out of bounds".to_string(),
-                }
-            })?;
-            layer_kv_caches[layer_index]
-                .write(absolute_position, key_row, value_row)
-                .map_err(|reason| FireRedLlmDecoderError::KvCacheFailed { reason })?;
-        }
-    }
-    Ok(())
 }
 
 /// T5 (per-segment numeric parity against an independent PyTorch reference):

@@ -1,5 +1,6 @@
 use crate::ggml_runtime::GGML_TYPE_F32;
 use crate::ggml_runtime::GgufTensorDataReader;
+use crate::models::tensor_binding::render_shape;
 
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
 use super::tensor_names::{
@@ -568,7 +569,7 @@ fn load_matrix_weight_with_required_dim(
     if tensor.dims.len() != 2 {
         return Err(CohereEncoderWeightsError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: super::weights::render_shape_u64(&tensor.dims),
+            shape: render_shape(&tensor.dims),
             reason: "expected rank-2 matrix".to_string(),
         });
     }
@@ -582,7 +583,7 @@ fn load_matrix_weight_with_required_dim(
     }
     Err(CohereEncoderWeightsError::InvalidTensorShape {
         tensor_name: tensor_name.to_string(),
-        shape: super::weights::render_shape_u64(&tensor.dims),
+        shape: render_shape(&tensor.dims),
         reason: format!("expected one dimension to equal {required_dim}"),
     })
 }

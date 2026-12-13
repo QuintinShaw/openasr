@@ -4,6 +4,7 @@
 //! SwiGLU, RoPE, GQA, and tied input/output embeddings, rather than v1's
 //! LayerNorm, absolute positions, and independent output head.
 
+use crate::models::tensor_binding::render_shape;
 use std::collections::BTreeSet;
 
 use thiserror::Error;
@@ -781,15 +782,7 @@ fn invalid<T>(key: &'static str, reason: &str) -> Result<T, CohereV2RuntimeContr
         reason: reason.to_string(),
     })
 }
-fn render_shape(dims: &[u64]) -> String {
-    format!(
-        "[{}]",
-        dims.iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
+
 fn map_metadata_contract_error(e: MetadataContractError) -> CohereV2RuntimeContractError {
     match e {
         MetadataContractError::MissingRequiredKey { key } => {

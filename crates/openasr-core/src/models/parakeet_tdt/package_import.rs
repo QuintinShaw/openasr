@@ -18,19 +18,14 @@ use serde::Deserialize;
 
 use crate::VerifiedPack;
 use crate::arch::PARAKEET_TDT_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
 use crate::models::fastconformer::load_vocab_tokens;
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, decode_safetensors_payload_as_f16_bits,
-    decode_safetensors_payload_as_f32, encode_f16_bits_le, read_source_json_file, validate_error,
-    validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, encode_mapped_tensor, read_source_json_file,
+    validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY};
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use super::runtime_contract::{
     PARAKEET_TDT_BLANK_TOKEN_ID_KEY, PARAKEET_TDT_CONV_KERNEL_KEY, PARAKEET_TDT_DURATIONS_KEY,
@@ -172,48 +167,15 @@ fn build_parakeet_tdt_runtime_tensors(
             mapped.storage,
             quantization,
         );
-        let write_tensor = match tensor_type {
-            Some(qtype) => {
-                let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let quantized = quantize_f32_to_ggml_tensor_data(qtype, &target_dims, &values)
-                    .map_err(|error| {
-                        validate_error(format!(
-                            "parakeet-tdt quantization failed for '{}' -> '{}' ({qtype:?}): {error}",
-                            tensor.name, mapped.target_name
-                        ))
-                    })?;
-                GgufWriteTensor {
-                    name: mapped.target_name,
-                    dims: target_dims,
-                    tensor_type: qtype,
-                    data: quantized,
-                }
-            }
-            None if mapped.storage == TensorStorage::F32 => {
-                let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let mut bytes = Vec::with_capacity(values.len() * 4);
-                for value in values {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                GgufWriteTensor {
-                    name: mapped.target_name,
-                    dims: target_dims,
-                    tensor_type: GgufWriteTensorType::F32,
-                    data: bytes,
-                }
-            }
-            None => {
-                let bits =
-                    decode_safetensors_payload_as_f16_bits(&tensor.name, &tensor.dtype, data)?;
-                GgufWriteTensor {
-                    name: mapped.target_name,
-                    dims: target_dims,
-                    tensor_type: GgufWriteTensorType::F16,
-                    data: encode_f16_bits_le(bits),
-                }
-            }
-        };
-        out.push(write_tensor);
+        out.push(encode_mapped_tensor(
+            "parakeet-tdt",
+            tensor,
+            data,
+            mapped.target_name,
+            target_dims,
+            tensor_type,
+            mapped.storage == TensorStorage::F32,
+        )?);
     }
     Ok(out)
 }
@@ -357,19 +319,10 @@ fn quantized_tensor_type_for_tensor(
     storage: TensorStorage,
     quantization: ParakeetTdtQuantizationMode,
 ) -> Option<GgufWriteTensorType> {
-    if storage != TensorStorage::F16Quantizable || quantization == ParakeetTdtQuantizationMode::Fp16
-    {
+    if storage != TensorStorage::F16Quantizable {
         return None;
     }
-    if !name.ends_with(".weight") || dims.len() != 2 {
-        return None;
-    }
-    classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_parakeet_tdt_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
+    TENSOR_QUANTIZATION_CONTRACT.target_write_type(name, dims, quantization)
 }
 
 /// Runtime tensor name prefix for the parakeet-tdt conformer encoder
@@ -381,23 +334,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["enc."];
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: PARAKEET_TDT_GGML_ARCHITECTURE_ID,
-        classify: classify_parakeet_tdt_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_parakeet_tdt_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 fn parakeet_tdt_runtime_gguf_metadata(
     config: &ParakeetTdtConfigJson,

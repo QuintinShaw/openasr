@@ -6,7 +6,7 @@ use memmap2::Mmap;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, quantize_f32_to_ggml_tensor_data};
 use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale, filterbank};
 use crate::nn::half::{f16_bits_to_f32, f32_to_f16_bits};
 
@@ -174,16 +174,73 @@ pub(crate) fn build_kaldi_mel_filterbank_tensor(
         fmax: high_hz,
         mel_point_order: MelPointOrder::SpanTimesIndexFirst,
     });
-    let mut bytes = Vec::with_capacity(filters.len() * 4);
-    for value in &filters {
+    f32_tensor(tensor_name, vec![n_mels as u64, fft_bins as u64], &filters)
+}
+
+/// Preserve each f32 bit pattern in GGUF little-endian order.
+pub(crate) fn f32_tensor(
+    name: impl Into<String>,
+    dims: Vec<u64>,
+    values: &[f32],
+) -> GgufWriteTensor {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     GgufWriteTensor {
-        name: tensor_name.to_string(),
-        dims: vec![n_mels as u64, fft_bins as u64],
+        name: name.into(),
+        dims,
         tensor_type: GgufWriteTensorType::F32,
         data: bytes,
     }
+}
+
+/// Materialize a mapped tensor. The importer owns name, shape and storage
+/// policy. Conversion errors keep the checkpoint family and both names.
+pub(crate) fn encode_mapped_tensor(
+    family: &str,
+    source: &SafetensorsTensorHeader,
+    data: &[u8],
+    name: String,
+    dims: Vec<u64>,
+    quantized: Option<GgufWriteTensorType>,
+    force_f32: bool,
+) -> Result<GgufWriteTensor, LocalSourceImportError> {
+    let (tensor_type, data) = if let Some(qtype) = quantized {
+        let values = decode_safetensors_payload_as_f32(&source.name, &source.dtype, data)?;
+        let bytes = quantize_f32_to_ggml_tensor_data(qtype, &dims, &values).map_err(|error| {
+            validate_error(format!(
+                "{family} quantization failed for '{}' -> '{name}' ({qtype:?}): {error}",
+                source.name
+            ))
+        })?;
+        (qtype, bytes)
+    } else if force_f32 {
+        let values = decode_safetensors_payload_as_f32(&source.name, &source.dtype, data)?;
+        return Ok(f32_tensor(name, dims, &values));
+    } else {
+        let bits = decode_safetensors_payload_as_f16_bits(&source.name, &source.dtype, data)?;
+        (GgufWriteTensorType::F16, encode_f16_bits_le(bits))
+    };
+    Ok(GgufWriteTensor {
+        name,
+        dims,
+        tensor_type,
+        data,
+    })
+}
+
+/// Split a numeric layer prefix from the remaining checkpoint key.
+pub(crate) fn split_layer_index(value: &str) -> Result<(usize, &str), LocalSourceImportError> {
+    let (layer_str, tail) = value
+        .split_once('.')
+        .ok_or_else(|| validate_error(format!("invalid layer tensor suffix '{value}'")))?;
+    let layer_idx = layer_str.parse::<usize>().map_err(|error| {
+        validate_error(format!(
+            "invalid numeric layer index in tensor suffix '{value}': {error}"
+        ))
+    })?;
+    Ok((layer_idx, tail))
 }
 
 // --- Shared GPT-2 BPE source loading ----------------------------------------
@@ -353,7 +410,6 @@ pub(crate) struct SafetensorsFile {
     mmap: Mmap,
     data_offset_bytes: usize,
     header: SafetensorsHeader,
-    by_name: BTreeMap<String, SafetensorsTensorHeader>,
 }
 
 impl SafetensorsFile {
@@ -368,17 +424,12 @@ impl SafetensorsFile {
             source,
         })?;
         let (data_offset_bytes, header) = parse_safetensors_header(&path, &mmap)?;
-        let mut by_name = BTreeMap::new();
-        for tensor in &header.tensors {
-            by_name.insert(tensor.name.clone(), tensor.clone());
-        }
         Ok(Self {
             path,
             _file: file,
             mmap,
             data_offset_bytes,
             header,
-            by_name,
         })
     }
 
@@ -387,7 +438,31 @@ impl SafetensorsFile {
     }
 
     pub(crate) fn tensor(&self, name: &str) -> Option<&SafetensorsTensorHeader> {
-        self.by_name.get(name)
+        // The parser rejects duplicate keys and sorts the immutable header by name.
+        let tensors = &self.header.tensors;
+        tensors
+            .binary_search_by(|tensor| tensor.name.as_str().cmp(name))
+            .ok()
+            .map(|index| &tensors[index])
+    }
+
+    pub(crate) fn require_shape(
+        &self,
+        source: &str,
+        name: &str,
+    ) -> Result<&[u64], LocalSourceImportError> {
+        self.tensor(name)
+            .map(|tensor| tensor.shape.as_slice())
+            .ok_or_else(|| validate_error(format!("{source} source is missing tensor '{name}'")))
+    }
+
+    /// Count up to the first missing index. Validation beyond a gap is model-specific.
+    pub(crate) fn contiguous_layers(&self, prefix: &str, probe: &str) -> usize {
+        let mut count = 0;
+        while self.tensor(&format!("{prefix}.{count}.{probe}")).is_some() {
+            count += 1;
+        }
+        count
     }
 
     pub(crate) fn tensor_data(
@@ -853,6 +928,21 @@ mod tests {
     }
 
     #[test]
+    fn imported_f32_tensor_preserves_bit_patterns_and_layout() {
+        let bits = [0, 0x8000_0000, 1, 0x7f80_0000, 0xff80_0000, 0x7fc0_1234];
+        let tensor = super::f32_tensor("test", vec![3, 2], &bits.map(f32::from_bits));
+        assert_eq!(tensor.name, "test");
+        assert_eq!(tensor.dims, [3, 2]);
+        assert_eq!(tensor.tensor_type, GgufWriteTensorType::F32);
+        assert_eq!(
+            tensor.data,
+            bits.into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn decode_f32_payload_rejects_non_finite_values() {
         // A NaN F32 weight is a corrupt source, not a value to quantize: the
         // shared decoder fails closed instead of propagating it into a pack.
@@ -1201,6 +1291,39 @@ mod tests {
             SafetensorsFile::open(&path),
             "must include at least one tensor entry",
         );
+    }
+
+    #[test]
+    fn tensor_lookup_uses_the_validated_header_in_name_order() {
+        let dir = fixture_dir();
+        let path = fixture_path(&dir);
+        let header = br#"{
+            "z": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            "a": {"dtype": "F16", "shape": [1], "data_offsets": [4, 6]},
+            "aa": {"dtype": "F16", "shape": [1], "data_offsets": [6, 8]}
+        }"#;
+        write_raw_safetensors_file(&path, header, &[0, 1, 2, 3, 4, 5, 6, 7]);
+        let file = SafetensorsFile::open(&path).unwrap();
+        for (index, name) in ["a", "aa", "z"].into_iter().enumerate() {
+            let tensor = file.tensor(name).unwrap();
+            assert!(std::ptr::eq(tensor, &file.header().tensors[index]));
+            assert_eq!(tensor.name, name);
+        }
+        assert_eq!(
+            file.tensor_data(file.tensor("a").unwrap()).unwrap(),
+            &[4, 5]
+        );
+        assert_eq!(
+            file.tensor_data(file.tensor("aa").unwrap()).unwrap(),
+            &[6, 7]
+        );
+        assert_eq!(
+            file.tensor_data(file.tensor("z").unwrap()).unwrap(),
+            &[0, 1, 2, 3]
+        );
+        for absent in ["", "A", "ab", "zz"] {
+            assert!(file.tensor(absent).is_none());
+        }
     }
 
     #[test]

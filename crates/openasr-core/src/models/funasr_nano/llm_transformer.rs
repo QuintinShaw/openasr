@@ -9,18 +9,14 @@
 //! `moss_transcribe_diarize::llm_decoder`'s exact shape (both drive the same
 //! shared executor with a stock Qwen3-0.6B decoder).
 
-use thiserror::Error;
-
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
-use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
+use crate::models::qwen::audio_decoder::{
+    AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
+};
 use crate::models::qwen::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
-    Qwen3AsrLayerKvCacheState, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptEmbeddings, QwenDecoderTail,
-    QwenDecoderTailLoadError, QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
-    build_qwen3_prompt_embeddings_with_audio_positions,
-    compile_qwen_whole_decoder_graph_from_prepared_plan, load_qwen_decoder_tail_from_contract,
-    quoted_qwen_decoder_system_memory_bytes,
+    QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
+    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
+    load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
 };
 
 use super::runtime_contract::{
@@ -45,79 +41,40 @@ pub(crate) fn quoted_funasr_nano_decoder_system_memory_bytes(
     quoted_qwen_decoder_system_memory_bytes(reader, &contract, backend)
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum FunasrNanoDecoderError {
-    #[error("funasr-nano decoder tensor read failed: {reason}")]
-    TensorReadFailed { reason: String },
-    #[error("funasr-nano decoder graph failed: {reason}")]
-    GraphFailed { reason: String },
-    #[error("funasr-nano decoder token-embedding gather failed: {reason}")]
-    TokenEmbeddingFailed { reason: String },
-    #[error("funasr-nano decoder prompt embedding failed: {reason}")]
-    PromptEmbeddingFailed { reason: String },
-    #[error("funasr-nano decoder logits head failed: {reason}")]
-    LogitsHeadFailed { reason: String },
-    #[error("funasr-nano decoder KV cache write failed: {reason}")]
-    KvCacheFailed { reason: String },
-    #[error("funasr-nano decoder prefill produced no final hidden state")]
-    EmptyPrefillOutput,
-}
+pub(crate) type FunasrNanoDecoderRuntime = QwenAudioDecoder<FunasrNanoDecoderMetadata>;
 
-fn map_tail_load_error(error: QwenDecoderTailLoadError) -> FunasrNanoDecoderError {
-    match error {
-        QwenDecoderTailLoadError::TokenEmbedding(error) => {
-            FunasrNanoDecoderError::TokenEmbeddingFailed {
-                reason: error.to_string(),
-            }
-        }
-        other => FunasrNanoDecoderError::LogitsHeadFailed {
-            reason: other.to_string(),
-        },
+impl AudioDecoderMetadata for FunasrNanoDecoderMetadata {
+    const FAMILY: &'static str = "funasr-nano";
+    const COMPONENT: &'static str = "funasr-nano decoder";
+    const HOST_KV_LABEL: &'static str = "funasr-nano.decoder.self-kv.host";
+
+    fn geometry(&self) -> QwenDecoderContractGeometry {
+        super::runtime_contract::funasr_nano_qwen_decoder_geometry(self)
     }
-}
 
-pub(crate) struct FunasrNanoDecoderRuntime {
-    whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
-    logits_head: Qwen3AsrLlmLogitsHead,
-    logits_runtime: Qwen3AsrLlmLogitsHeadRuntime,
-    token_embedding: MappedTokenEmbeddingTable,
-    metadata: FunasrNanoDecoderMetadata,
-}
+    fn rope_theta(&self) -> f32 {
+        FUNASR_NANO_ROPE_THETA
+    }
 
-pub(crate) struct FunasrNanoPrefillOutput {
-    pub(crate) logits: Vec<f32>,
-    pub(crate) greedy_token_hint: Option<u32>,
+    fn kv_write_error(layer: usize, position: usize, reason: String) -> String {
+        format!("layer {layer} token {position} write failed: {reason}")
+    }
 }
 
 impl FunasrNanoDecoderRuntime {
-    pub(crate) fn graph_lane(&self) -> (crate::ggml_runtime::GgmlCpuGraphBackend, bool) {
-        self.whole_decoder.graph_lane()
-    }
-
-    pub(crate) fn take_compute_evidence(
-        &mut self,
-    ) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
-        self.whole_decoder
-            .take_fused_compute_evidence()
-            .or_else(|| self.logits_runtime.take_compute_evidence())
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self.whole_decoder.loaded_weight_binding_identity()
-    }
-
     pub(crate) fn new_from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         metadata: FunasrNanoDecoderMetadata,
         resolved_runtime: ResolvedFamilyRuntimeInput,
-    ) -> Result<Self, FunasrNanoDecoderError> {
+    ) -> Result<Self, AudioDecoderError> {
         let backend = resolved_runtime.backend();
         let reader =
             crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
-                .map_err(|error| FunasrNanoDecoderError::TensorReadFailed {
-                    reason: error.to_string(),
+                .map_err(|error| {
+                    AudioDecoderError::TensorReadFailed(
+                        FunasrNanoDecoderMetadata::COMPONENT,
+                        error.to_string(),
+                    )
                 })?;
         // Decoder fail-closed is admission-time
         // (`validate_funasr_nano_runtime_tensors_with_index`) plus known-name
@@ -131,14 +88,18 @@ impl FunasrNanoDecoderRuntime {
         // Bind the Qwen decoder contract exactly once: planner + tail + compile
         // all consume this value (no second geometry/options/names assembly).
         let contract = super::runtime_contract::funasr_nano_qwen_decoder_contract(&metadata)
-            .map_err(|error| FunasrNanoDecoderError::TensorReadFailed {
-                reason: error.to_string(),
+            .map_err(|error| {
+                AudioDecoderError::TensorReadFailed(
+                    FunasrNanoDecoderMetadata::COMPONENT,
+                    error.to_string(),
+                )
             })?;
         let decoder_plan =
             QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-                FunasrNanoDecoderError::TensorReadFailed {
-                    reason: error.to_string(),
-                }
+                AudioDecoderError::TensorReadFailed(
+                    FunasrNanoDecoderMetadata::COMPONENT,
+                    error.to_string(),
+                )
             })?;
         let QwenDecoderTail {
             logits_head,
@@ -149,7 +110,7 @@ impl FunasrNanoDecoderRuntime {
             FUNASR_NANO_RMS_NORM_EPSILON,
             backend,
         )
-        .map_err(map_tail_load_error)?;
+        .map_err(Self::map_tail_load_error)?;
         // Structural Prepared Graph Plan adoption: plan is host-owned metadata
         // built at prepare; the shared compile seam is the only backend
         // materialize path (same entry MOSS-TD uses). No performance claim is
@@ -164,378 +125,17 @@ impl FunasrNanoDecoderRuntime {
                 resolved_runtime,
             },
         )
-        .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-            reason: error.to_string(),
+        .map_err(|error| {
+            AudioDecoderError::GraphFailed(FunasrNanoDecoderMetadata::COMPONENT, error.to_string())
         })?;
-        let logits_runtime = logits_head.new_runtime(backend).map_err(|error| {
-            FunasrNanoDecoderError::LogitsHeadFailed {
-                reason: error.to_string(),
-            }
-        })?;
-        Ok(Self {
+        Self::from_graph(
             whole_decoder,
             logits_head,
-            logits_runtime,
             token_embedding,
             metadata,
-        })
-    }
-
-    /// Exact post-build Rust container capacity retained by this actor.
-    pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        bytes.add(
-            self.whole_decoder.retained_system_memory_bytes()?,
-            "funasr-nano decoder graph handles",
-        )?;
-        bytes.add(
-            self.logits_head.retained_system_memory_bytes()?,
-            "funasr-nano logits head",
-        )?;
-        bytes.add(
-            self.token_embedding.retained_system_memory_bytes()?,
-            "funasr-nano token embedding",
-        )?;
-        Ok(bytes.finish())
-    }
-
-    pub(crate) fn release_session_scoped_buffers(&mut self) {
-        self.whole_decoder.release_session_scoped_buffers();
-    }
-
-    /// Allocate only the exact logical host history. The stable resident span
-    /// is carried separately to the reusable GPU graph.
-    pub(crate) fn new_kv_caches(
-        &self,
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<Qwen3AsrHostKvCacheOwner, String> {
-        let host = self.whole_decoder.kv_cache_spec().host;
-        let mode = if self.whole_decoder.supports_graph_reuse() {
-            Qwen3AsrHostKvMode::ResidentOnly
-        } else {
-            Qwen3AsrHostKvMode::Materialized
-        };
-        Qwen3AsrHostKvCacheOwner::try_new(
-            "funasr-nano.decoder.self-kv.host",
-            self.metadata.n_layers,
-            capacity,
-            self.metadata.n_kv_heads,
-            self.metadata.head_dim,
-            host,
-            mode,
+            backend,
         )
     }
-
-    pub(crate) fn gather_token_embedding(
-        &self,
-        token_id: u32,
-    ) -> Result<Vec<f32>, FunasrNanoDecoderError> {
-        self.token_embedding
-            .gather_rows(&[token_id])
-            .map_err(|error| FunasrNanoDecoderError::TokenEmbeddingFailed {
-                reason: error.to_string(),
-            })
-    }
-
-    pub(crate) fn prefill(
-        &mut self,
-        prompt_embeddings: &Qwen3AsrPromptEmbeddings,
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<FunasrNanoPrefillOutput, FunasrNanoDecoderError> {
-        let token_count = prompt_embeddings.token_count;
-        if let Some(final_hidden) = self
-            .whole_decoder
-            .run_prefill_auto_last_hidden(
-                &prompt_embeddings.token_major_values,
-                token_count,
-                layer_kv_caches,
-                capacity,
-                FUNASR_NANO_ROPE_THETA,
-                control,
-            )
-            .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?
-        {
-            if let Some(token_id) = self
-                .whole_decoder
-                .fused_logits_top1_from_hidden(&final_hidden)
-                .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                    reason: error.to_string(),
-                })?
-            {
-                return Ok(FunasrNanoPrefillOutput {
-                    logits: Vec::new(),
-                    greedy_token_hint: Some(token_id),
-                });
-            }
-            let logits = self
-                .logits_runtime
-                .compute_logits_for_last_hidden(&self.logits_head, &final_hidden)
-                .map_err(|error| FunasrNanoDecoderError::LogitsHeadFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(FunasrNanoPrefillOutput {
-                logits,
-                greedy_token_hint: None,
-            });
-        }
-        let step = self
-            .whole_decoder
-            .run_prefill(
-                &prompt_embeddings.token_major_values,
-                token_count,
-                FUNASR_NANO_ROPE_THETA,
-            )
-            .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?;
-        let final_hidden = self.write_prefill_outputs(0, token_count, &step, layer_kv_caches)?;
-        let logits = self
-            .logits_runtime
-            .compute_logits_for_last_hidden(&self.logits_head, &final_hidden)
-            .map_err(|error| FunasrNanoDecoderError::LogitsHeadFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(FunasrNanoPrefillOutput {
-            logits,
-            greedy_token_hint: None,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prefill_token_ids_with_audio(
-        &mut self,
-        token_ids: &[u32],
-        audio_rows: &[f32],
-        audio_positions: &[usize],
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<FunasrNanoPrefillOutput, FunasrNanoDecoderError> {
-        if let Some(final_hidden) = self
-            .whole_decoder
-            .run_token_prefill_auto_last_hidden(
-                token_ids,
-                audio_rows,
-                audio_positions,
-                layer_kv_caches,
-                capacity,
-                FUNASR_NANO_ROPE_THETA,
-                control,
-            )
-            .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?
-        {
-            if let Some(token_id) = self
-                .whole_decoder
-                .fused_logits_top1_from_hidden(&final_hidden)
-                .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                    reason: error.to_string(),
-                })?
-            {
-                return Ok(FunasrNanoPrefillOutput {
-                    logits: Vec::new(),
-                    greedy_token_hint: Some(token_id),
-                });
-            }
-            let logits = self
-                .logits_runtime
-                .compute_logits_for_last_hidden(&self.logits_head, &final_hidden)
-                .map_err(|error| FunasrNanoDecoderError::LogitsHeadFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(FunasrNanoPrefillOutput {
-                logits,
-                greedy_token_hint: None,
-            });
-        }
-        let token_rows = self
-            .token_embedding
-            .gather_rows(token_ids)
-            .map_err(|error| FunasrNanoDecoderError::TokenEmbeddingFailed {
-                reason: error.to_string(),
-            })?;
-        let prompt = build_qwen3_prompt_embeddings_with_audio_positions(
-            token_ids.len(),
-            audio_positions,
-            self.metadata.d_model,
-            token_rows,
-            audio_rows,
-        )
-        .map_err(|error| FunasrNanoDecoderError::PromptEmbeddingFailed {
-            reason: error.to_string(),
-        })?;
-        self.prefill(&prompt, layer_kv_caches, capacity, control)
-    }
-
-    pub(crate) fn decode_step(
-        &mut self,
-        token_id: u32,
-        cache_position: usize,
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<Vec<f32>, FunasrNanoDecoderError> {
-        let device_step = self
-            .whole_decoder
-            .run_token_step_auto(
-                token_id,
-                cache_position,
-                layer_kv_caches,
-                capacity,
-                FUNASR_NANO_ROPE_THETA,
-            )
-            .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?;
-        let step = match device_step {
-            Some(step) => step,
-            None => {
-                let hidden = self.gather_token_embedding(token_id)?;
-                self.whole_decoder
-                    .run_step_auto(
-                        &hidden,
-                        cache_position,
-                        layer_kv_caches,
-                        capacity,
-                        FUNASR_NANO_ROPE_THETA,
-                    )
-                    .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                        reason: error.to_string(),
-                    })?
-            }
-        };
-        write_layer_kv(
-            cache_position,
-            1,
-            &step.layer_kv,
-            self.metadata.n_kv_heads * self.metadata.head_dim,
-            layer_kv_caches,
-        )?;
-        if let Some(logits) = step.fused_logits {
-            return Ok(logits);
-        }
-        self.logits_runtime
-            .compute_logits_for_last_hidden(&self.logits_head, &step.hidden)
-            .map_err(|error| FunasrNanoDecoderError::LogitsHeadFailed {
-                reason: error.to_string(),
-            })
-    }
-
-    /// On the resident Metal/GPU reuse graph, return the decoder's device-side
-    /// argmax directly. This family's registered policy has no suppression or
-    /// phrase bias, so the shared greedy driver can safely consume this as a
-    /// validated `greedy_token_hint`; CPU falls back to the full host logits
-    /// path.
-    pub(crate) fn decode_step_reused_top1(
-        &mut self,
-        token_id: u32,
-        cache_position: usize,
-        layer_kv_caches: &[Qwen3AsrLayerKvCacheState],
-        capacity: Qwen3AsrKvCacheCapacity,
-    ) -> Result<Option<u32>, FunasrNanoDecoderError> {
-        if !self.whole_decoder.supports_device_token_embedding()
-            || !self.whole_decoder.supports_fused_top1()
-        {
-            return Ok(None);
-        }
-        if layer_kv_caches.is_empty() {
-            return Err(FunasrNanoDecoderError::KvCacheFailed {
-                reason: "funasr-nano decoder has no layer KV caches".to_string(),
-            });
-        }
-        let step = self
-            .whole_decoder
-            .run_token_step_reused_batched_top1(
-                &[token_id],
-                &[cache_position],
-                FUNASR_NANO_ROPE_THETA,
-                capacity.resident_positions(),
-            )
-            .map_err(|error| FunasrNanoDecoderError::GraphFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(Some(step.token_id))
-    }
-
-    fn write_prefill_outputs(
-        &self,
-        position_offset: usize,
-        token_count: usize,
-        step: &crate::models::qwen::Qwen3AsrLlmWholeStepOutput,
-        layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-    ) -> Result<Vec<f32>, FunasrNanoDecoderError> {
-        let kv_row_width = self.metadata.n_kv_heads * self.metadata.head_dim;
-        write_layer_kv(
-            position_offset,
-            token_count,
-            &step.layer_kv,
-            kv_row_width,
-            layer_kv_caches,
-        )?;
-        let hidden_size = self.metadata.d_model;
-        let final_hidden_start = token_count
-            .checked_sub(1)
-            .and_then(|position| position.checked_mul(hidden_size))
-            .ok_or(FunasrNanoDecoderError::EmptyPrefillOutput)?;
-        let final_hidden_end = final_hidden_start
-            .checked_add(hidden_size)
-            .ok_or(FunasrNanoDecoderError::EmptyPrefillOutput)?;
-        step.hidden
-            .get(final_hidden_start..final_hidden_end)
-            .map(<[f32]>::to_vec)
-            .ok_or(FunasrNanoDecoderError::EmptyPrefillOutput)
-    }
-}
-
-/// `layer_kv` is empty whenever the step came from the persistent reuse graph
-/// (`run_step_auto`/`run_prefill_auto`'s reused path): that graph's KV lives
-/// resident device-side and is never read back to the host, so there is nothing
-/// to write and this is a deliberate no-op -- not a mismatch (mirrors
-/// `moss_transcribe_diarize::llm_decoder::write_layer_kv`).
-fn write_layer_kv(
-    position_offset: usize,
-    token_count: usize,
-    layer_kv: &[(Vec<f32>, Vec<f32>)],
-    kv_row_width: usize,
-    layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
-) -> Result<(), FunasrNanoDecoderError> {
-    if layer_kv.is_empty() {
-        return Ok(());
-    }
-    if layer_kv.len() != layer_kv_caches.len() {
-        return Err(FunasrNanoDecoderError::KvCacheFailed {
-            reason: "layer-KV count mismatch".to_string(),
-        });
-    }
-    for token_position in 0..token_count {
-        let absolute_position = position_offset + token_position;
-        let row_start = token_position * kv_row_width;
-        let row_end = row_start + kv_row_width;
-        for (layer_index, (projected_k, projected_v)) in layer_kv.iter().enumerate() {
-            let key_row = projected_k.get(row_start..row_end).ok_or_else(|| {
-                FunasrNanoDecoderError::KvCacheFailed {
-                    reason: "K row out of bounds".to_string(),
-                }
-            })?;
-            let value_row = projected_v.get(row_start..row_end).ok_or_else(|| {
-                FunasrNanoDecoderError::KvCacheFailed {
-                    reason: "V row out of bounds".to_string(),
-                }
-            })?;
-            layer_kv_caches[layer_index]
-                .write(absolute_position, key_row, value_row)
-                .map_err(|reason| FunasrNanoDecoderError::KvCacheFailed {
-                    reason: format!(
-                        "layer {layer_index} token {absolute_position} write failed: {reason}"
-                    ),
-                })?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -243,8 +243,7 @@ fn upload_static(
     weight: &NamedTensor,
     step: &'static str,
 ) -> Result<(), FunasrNanoEncoderError> {
-    arena_upload_static_f32(arena, tensor, &weight.values, step)
-        .map_err(|source| FunasrNanoEncoderError::GraphBuildFailed { step, source })
+    arena_upload_static_f32(arena, tensor, &weight.values, step).map_err(bf(step))
 }
 
 fn upload_static_f16(
@@ -253,8 +252,7 @@ fn upload_static_f16(
     weight: &NamedTensor,
     step: &'static str,
 ) -> Result<(), FunasrNanoEncoderError> {
-    arena_upload_static_f16(arena, tensor, &weight.values, step, f32_to_f16_bits)
-        .map_err(|source| FunasrNanoEncoderError::GraphBuildFailed { step, source })
+    arena_upload_static_f16(arena, tensor, &weight.values, step, f32_to_f16_bits).map_err(bf(step))
 }
 
 /// Per-layer handles: bound linears (`attn.qkv/out`, `ffn.up/down`) + arena
@@ -324,12 +322,7 @@ impl FunasrNanoEncoderGraph {
             config.graph_size,
         );
         config.set_graph_node_capacity(graph_capacity);
-        let runner = GgmlCpuGraphRunner::new(config).map_err(|source| {
-            FunasrNanoEncoderError::GraphBuildFailed {
-                step: "runner_init",
-                source,
-            }
-        })?;
+        let runner = GgmlCpuGraphRunner::new(config).map_err(bf("runner_init"))?;
         let loaded_weights = Some(
             runner
                 .load_gguf_weight_context_from_preflight(preflight)
@@ -343,10 +336,7 @@ impl FunasrNanoEncoderGraph {
             .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(
                 arena_tensor_capacity,
             ))
-            .map_err(|source| FunasrNanoEncoderError::GraphBuildFailed {
-                step: "static_tensor_arena",
-                source,
-            })?;
+            .map_err(bf("static_tensor_arena"))?;
 
         let mut enc_handles = Vec::with_capacity(weights.enc_layers.len());
         for layer in &weights.enc_layers {
@@ -531,10 +521,7 @@ impl FunasrNanoEncoderGraph {
     ) -> Result<(), FunasrNanoEncoderError> {
         self.runner
             .release_transient_scheduler_working_set()
-            .map_err(|source| FunasrNanoEncoderError::GraphBuildFailed {
-                step: "release_transient_scheduler_working_set",
-                source,
-            })
+            .map_err(bf("release_transient_scheduler_working_set"))
     }
 }
 

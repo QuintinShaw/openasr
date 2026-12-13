@@ -80,8 +80,8 @@ use crate::ggml_runtime::{
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, SafetensorsTensorHeader,
     decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    read_source_file_bytes, read_source_json_file, tensor_element_count, validate_error,
-    validate_output_pack_extension,
+    f32_tensor, read_source_file_bytes, read_source_json_file, tensor_element_count,
+    validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
     OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY,
@@ -353,19 +353,6 @@ fn open_safetensors_shard(source_root: &Path) -> Result<SafetensorsFile, LocalSo
 
 // --- shared tensor materialization helpers ---------------------------------
 
-fn f32_tensor(name: &str, dims: Vec<u64>, values: &[f32]) -> GgufWriteTensor {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for value in values {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    GgufWriteTensor {
-        name: name.to_string(),
-        dims,
-        tensor_type: GgufWriteTensorType::F32,
-        data: bytes,
-    }
-}
-
 fn f16_tensor_from_source(
     tensor: &SafetensorsTensorHeader,
     data: &[u8],
@@ -455,17 +442,7 @@ pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     };
 
 fn classify_moss_quant_tensor_role(target_name: &str) -> TensorRole {
-    if target_name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| target_name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if target_name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
+    TensorRole::weight_by_encoder_prefix(target_name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
 }
 
 fn maybe_quantized_linear_tensor(

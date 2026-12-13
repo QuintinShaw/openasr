@@ -25,11 +25,9 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
     PinnedRuntimeActorCheckout,
 };
-use crate::models::ctc_greedy_decode::{CtcGreedyDecodeError, CtcGreedyDecodeResult};
+use crate::models::ctc_greedy_decode::CtcGreedyDecodeResult;
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
-use crate::models::decode_policy_component_registry::{
-    BuiltinDecodePolicyComponentRegistryError, run_builtin_ctc_decode_policy,
-};
+use crate::models::decode_policy_component_registry::run_builtin_ctc_decode_policy;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionViewRequest, GgmlAsrStreamingExecutor,
     GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
@@ -80,13 +78,6 @@ impl LayerCountResolver for ParakeetLayerCountResolver {
             _ => None,
         }
     }
-}
-
-fn ctc_err_to_string(error: CtcGreedyDecodeError) -> String {
-    error.to_string()
-}
-fn registry_err_to_string(error: BuiltinDecodePolicyComponentRegistryError) -> String {
-    error.to_string()
 }
 
 struct ParakeetCtcPreparedRuntime {
@@ -414,8 +405,6 @@ fn decode_parakeet_ctc_result_with_progress(
         phrase_bias,
         tokenizer,
         &detok,
-        ctc_err_to_string,
-        registry_err_to_string,
         decode_work_progress,
         None,
     )
@@ -525,7 +514,7 @@ impl GgmlAsrViewExecutor for ParakeetCtcGgmlExecutor {
         crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
         crate::models::ggml_asr_executor::GgmlAsrExecutionError,
     > {
-        use crate::api::backend::{Segment, Transcription};
+        use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::{GgmlAsrExecutionError, GgmlAsrExecutionResult};
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: crate::arch::PARAKEET_CTC_EXECUTOR_COMPONENT_ID,
@@ -549,30 +538,13 @@ impl GgmlAsrViewExecutor for ParakeetCtcGgmlExecutor {
         )
         .map_err(fail)?;
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
-        let segments = if output.text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: duration,
-                text: output.text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: output.words,
-            }]
-        };
         Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: output.text,
-                segments,
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
+            transcription: Transcription::segment_if_nonempty(
+                output.text,
+                duration,
+                output.words,
+                None,
+            ),
             carry_context: None,
             decode_truncation: None,
         })

@@ -47,9 +47,7 @@ use crate::models::oasr_metadata::{
     OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY,
     TOKENIZER_GGML_TOKENS_KEY,
 };
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use super::runtime_contract::{
     FUNASR_NANO_ENCODER_LAYER_NORM_EPSILON, FUNASR_NANO_RMS_NORM_EPSILON, FUNASR_NANO_ROPE_THETA,
@@ -59,23 +57,11 @@ use super::tensor_names::AUDIO_ENCODER_TENSOR_NAME_PREFIXES;
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: FUNASR_NANO_GGML_ARCHITECTURE_ID,
-        classify: classify_funasr_nano_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_funasr_nano_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
 const SOURCE_META_JSON: &str = "funasr_nano_meta.json";
@@ -294,37 +280,26 @@ fn validate_funasr_nano_source(
         )));
     }
 
-    let shape_by_name: BTreeMap<&str, &[u64]> = safetensors
-        .header()
-        .tensors
-        .iter()
-        .map(|tensor| (tensor.name.as_str(), tensor.shape.as_slice()))
-        .collect();
-    if shape_by_name.len() != safetensors.header().tensors.len() {
-        return Err(validate_error(
-            "funasr-nano source safetensors carries duplicate tensor names",
-        ));
-    }
+    // SafetensorsFile rejects duplicate keys before parsing tensor shapes.
+    let shape = |name: &str| safetensors.require_shape("funasr-nano", name);
 
     // Two adaptor intermediates are not declared in the sidecar (they are
     // checkpoint facts, not runtime hparams): derive them from the shapes and
     // cross-check the paired tensor that must agree.
-    let adp_intermediate = require_shape(&shape_by_name, "adaptor.linear1.weight")?[0];
-    if require_shape(&shape_by_name, "adaptor.linear2.weight")?[1] != adp_intermediate {
+    let adp_intermediate = shape("adaptor.linear1.weight")?[0];
+    if shape("adaptor.linear2.weight")?[1] != adp_intermediate {
         return Err(validate_error(format!(
             "funasr-nano adaptor.linear2 input dim disagrees with adaptor.linear1 output dim {adp_intermediate}"
         )));
     }
-    let adp_ffn_intermediate = require_shape(&shape_by_name, "adaptor.blk.0.ffn.up.weight")?[0];
+    let adp_ffn_intermediate = shape("adaptor.blk.0.ffn.up.weight")?[0];
 
     let expected = expected_tensor_inventory(meta, adp_intermediate, adp_ffn_intermediate);
-    for (name, shape) in &expected {
-        let actual = shape_by_name.get(name.as_str()).ok_or_else(|| {
-            validate_error(format!("funasr-nano source is missing tensor '{name}'"))
-        })?;
-        if *actual != shape.as_slice() {
+    for (name, wanted) in &expected {
+        let actual = shape(name)?;
+        if actual != wanted.as_slice() {
             return Err(validate_error(format!(
-                "funasr-nano tensor '{name}' has shape {actual:?}, expected {shape:?}"
+                "funasr-nano tensor '{name}' has shape {actual:?}, expected {wanted:?}"
             )));
         }
     }
@@ -356,16 +331,6 @@ fn check_sidecar_float_near(
         )));
     }
     Ok(())
-}
-
-fn require_shape<'a>(
-    shape_by_name: &BTreeMap<&str, &'a [u64]>,
-    name: &str,
-) -> Result<&'a [u64], LocalSourceImportError> {
-    shape_by_name
-        .get(name)
-        .copied()
-        .ok_or_else(|| validate_error(format!("funasr-nano source is missing tensor '{name}'")))
 }
 
 /// The complete `.oasr` tensor inventory with expected torch-layout (`[out,
@@ -624,18 +589,7 @@ fn funasr_nano_tensor_storage(
     if funasr_nano_tensor_is_f32(name, dims.len()) {
         return FunasrNanoTensorStorage::F32;
     }
-    if quantization == FunasrNanoQuantizationMode::Fp16 {
-        return FunasrNanoTensorStorage::F16;
-    }
-    if !name.ends_with(".weight") || dims.len() != 2 {
-        return FunasrNanoTensorStorage::F16;
-    }
-    match classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_funasr_nano_quant_tensor_role(name),
-        QuantizedAxis::First,
-    ) {
+    match TENSOR_QUANTIZATION_CONTRACT.target_write_type(name, dims, quantization) {
         Some(qtype) => FunasrNanoTensorStorage::Quantized(qtype),
         // Unaligned matmul widths keep the (higher-precision) fp16-mode
         // representation, same fallback every other importer uses.

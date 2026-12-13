@@ -10,6 +10,7 @@ mod ggml_encoder_prelude;
 mod ggml_encoder_weights;
 mod ggml_executor;
 mod ggml_tensor_binding;
+mod ggml_weight;
 mod graph_config;
 mod greedy_decode;
 mod lid;

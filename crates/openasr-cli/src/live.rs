@@ -2583,34 +2583,7 @@ fn write_pcm16_mono_16khz_wav(mut writer: impl Write, samples: &[i16]) -> io::Re
 }
 
 fn timestamp_now() -> String {
-    match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(duration) => format_unix_millis(duration.as_secs(), duration.subsec_millis()),
-        Err(_) => "1970-01-01T00:00:00.000Z".to_string(),
-    }
-}
-
-fn format_unix_millis(seconds: u64, millis: u32) -> String {
-    let days = (seconds / 86_400) as i64;
-    let seconds_of_day = seconds % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    let second = seconds_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    let year = year + if month <= 2 { 1 } else { 0 };
-    (year, month as u32, day as u32)
+    openasr_core::stage_timing::now_iso8601()
 }
 
 #[cfg(test)]
@@ -4201,11 +4174,15 @@ mod tests {
 
     #[test]
     fn timestamp_formatter_uses_rfc3339_utc_shape() {
-        assert_eq!(format_unix_millis(0, 0), "1970-01-01T00:00:00.000Z");
-        assert_eq!(
-            format_unix_millis(1_766_793_600, 123),
-            "2025-12-27T00:00:00.123Z"
-        );
+        let stamp = timestamp_now();
+        assert_eq!(stamp.len(), 24);
+        for (c, template) in stamp.bytes().zip(b"0000-00-00T00:00:00.000Z") {
+            if *template == b'0' {
+                assert!(c.is_ascii_digit());
+            } else {
+                assert_eq!(c, *template);
+            }
+        }
     }
 
     #[test]

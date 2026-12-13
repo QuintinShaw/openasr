@@ -77,6 +77,7 @@ pub(super) struct ProductionSyntax {
     calls: BTreeSet<String>,
     methods: BTreeSet<String>,
     unsafe_impl_traits: BTreeSet<String>,
+    seq2seq_step_evidence: Vec<bool>,
     provider_name_parses: BTreeSet<String>,
     block_stack_none: bool,
     creates_request_output_pack: bool,
@@ -136,6 +137,17 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
                 && let Some(trait_name) = trait_path.segments.last()
             {
                 self.unsafe_impl_traits.insert(trait_name.ident.to_string());
+            }
+            if let Some((_, path, _)) = &node.trait_
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|part| part.ident == "Seq2SeqGreedyDecodeStepExecutor")
+            {
+                self.seq2seq_step_evidence.push(node.items.iter().any(|item| {
+                    matches!(item, syn::ImplItem::Fn(method)
+                        if method.sig.ident == "take_compute_evidence" && !is_test_only(&method.attrs))
+                }));
             }
             visit::visit_item_impl(self, node);
         }
@@ -1034,6 +1046,26 @@ fn decode_drivers_forward_request_scoped_work_progress() {
 }
 
 #[test]
+fn evidence_gate_checks_each_generic_step_impl_and_excludes_test_fixtures() {
+    let file: syn::File = syn::parse_quote! {
+        impl<M> crate::Seq2SeqGreedyDecodeStepExecutor for First<M> {
+            fn take_compute_evidence(&mut self) {}
+        }
+        impl Seq2SeqGreedyDecodeStepExecutor for Second {
+            #[cfg(test)]
+            fn take_compute_evidence(&mut self) {}
+        }
+        #[cfg(test)]
+        mod fixtures {
+            impl Seq2SeqGreedyDecodeStepExecutor for TestOnly {}
+        }
+    };
+    let mut syntax = ProductionSyntax::default();
+    syntax.visit_file(&file);
+    assert_eq!(syntax.seq2seq_step_evidence, [true, false]);
+}
+
+#[test]
 fn production_seq2seq_step_executors_mint_compute_evidence() {
     let root = models_root();
     let mut files = Vec::new();
@@ -1041,24 +1073,15 @@ fn production_seq2seq_step_executors_mint_compute_evidence() {
     for path in files {
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        if !source.contains("impl Seq2SeqGreedyDecodeStepExecutor for") {
+        if !source.contains("Seq2SeqGreedyDecodeStepExecutor") {
             continue;
         }
-        let production_impl = source.lines().any(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("impl Seq2SeqGreedyDecodeStepExecutor for")
-                && !trimmed.contains("Synthetic")
-                && !trimmed.contains("Recording")
-                && !trimmed.contains("FixedLogits")
-                && !trimmed.contains("Hinting")
-                && !trimmed.contains("Counting")
-                && !trimmed.contains("Publishing")
-        });
-        if !production_impl {
+        let evidence = ProductionSyntax::collect(&path).seq2seq_step_evidence;
+        if evidence.is_empty() {
             continue;
         }
         assert!(
-            source.contains("fn take_compute_evidence"),
+            evidence.into_iter().all(|minted| minted),
             "{} implements Seq2SeqGreedyDecodeStepExecutor without take_compute_evidence; GPU receipts fail closed without a minted selection witness",
             path.display()
         );

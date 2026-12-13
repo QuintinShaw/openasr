@@ -1,3 +1,4 @@
+use crate::models::tensor_binding::render_shape;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1091,15 +1092,6 @@ fn map_tensor_read_error(error: GgufTensorDataReadError) -> Qwen3AsrLlmLogitsHea
     Qwen3AsrLlmLogitsHeadError::TensorReadFailed {
         reason: error.to_string(),
     }
-}
-
-fn render_shape(shape: &[u64]) -> String {
-    let parts = shape
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
 }
 
 pub(crate) fn logits_head_ggml_enabled(backend: GgmlCpuGraphBackend) -> bool {

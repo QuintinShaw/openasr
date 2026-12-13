@@ -8,6 +8,7 @@
 //! wiring is validated as a whole and refactoring here risks silent numeric
 //! drift.
 
+use crate::models::tensor_binding::render_shape;
 use std::fmt;
 
 use thiserror::Error;
@@ -4885,102 +4886,13 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 self.kv_cache_spec,
             )?;
 
-            let mut session = self
-                .runner
-                .start_persistent_graph_session(qwen_llm_graph_context_bytes())?;
-            let graph = session.builder();
-            let hidden_tensor =
-                graph.new_tensor_2d_f32(dims.d_model, n_seq, "qwen_llm_reuse_hidden")?;
-            let row_indices =
-                graph.new_tensor_4d_i32(1, 1, n_seq, 1, "qwen_llm_reuse_row_index")?;
-            let positions = graph.new_tensor_1d_i32(n_seq, "qwen_llm_reuse_position")?;
-            let attention_mask =
-                graph.new_tensor_4d_f16(max_positions, 1, 1, n_seq, "qwen_llm_reuse_self_mask")?;
-            graph.set_input(hidden_tensor)?;
-            graph.set_input(row_indices)?;
-            graph.set_input(positions)?;
-            graph.set_input(attention_mask)?;
-            let resident_kv = resident_kv_arena.graph_tensors();
-            let stack = compose_llm_decoder_layer_stack(
-                graph,
-                self.layers.len(),
-                qwen_llm_stack_config(
-                    dims,
-                    rope,
-                    self.use_native_gqa,
-                    self.rms_norm_epsilon,
-                    1,
-                    n_seq,
-                    true,
-                    self.flash_attention_precision,
-                    self.kv_cache_spec,
-                    true,
-                ),
-                LlmDecoderStackInputs {
-                    state: hidden_tensor,
-                    row_indices,
-                    positions,
-                    attention_mask: Some(attention_mask),
-                    kv_span: max_positions,
-                    key_history_name: "qwen_llm_reuse_key_history",
-                    value_history_name: "qwen_llm_reuse_value_history",
-                },
-                Some(&resident_kv),
-                |layer_index| qwen_llm_layer_weights(&self.layers[layer_index], &self.arena),
-                |_step, source| source,
-            )?;
-            let state = stack.state;
-            #[cfg(test)]
-            let top1 = self
-                .fused_logits_head
-                .as_ref()
-                .filter(|_| self.supports_fused_top1())
-                .map(|logits_head| {
-                    build_fused_logits_top1(&self.arena, logits_head, graph, state, n_seq)
-                })
-                .transpose()?;
-            #[cfg(not(test))]
-            let top1: Option<GgmlCpuTensor<'_>> = None;
-            let fused_logits = if n_seq == 1 && top1.is_none() {
-                self.fused_logits_head
-                    .as_ref()
-                    .map(|head| build_fused_full_logits(&self.arena, head, graph, state, n_seq))
-                    .transpose()?
-            } else {
-                None
-            };
-            graph.set_output(state)?;
-            if let Some(top1) = top1 {
-                graph.set_output(top1)?;
-            }
-            if let Some(fused_logits) = fused_logits {
-                graph.set_output(fused_logits)?;
-            }
-            // Compact top1 stays test-only. Production ReusableGraph GPU
-            // fuses the full-vocab lm-head into this same compute so decode
-            // does not launch a second logits graph per token.
-            let mut prepared_outputs = vec![state];
-            if let Some(top1) = top1 {
-                prepared_outputs.push(top1);
-            }
-            if let Some(fused_logits) = fused_logits {
-                prepared_outputs.push(fused_logits);
-            }
-            graph.prepare_outputs_for_upload(&prepared_outputs)?;
-            self.reuse = Some(LlmReusableDecodeGraph::new(
-                session,
-                resident_kv_arena,
-                max_positions,
+            self.install_reused_graph(
                 n_seq,
-                Some(hidden_tensor),
-                None,
-                row_indices,
-                positions,
-                attention_mask,
-                state,
-                top1,
-                fused_logits,
-            ));
+                max_positions,
+                rope,
+                QwenReusableDecodeInputKind::Hidden,
+                resident_kv_arena,
+            )?;
         }
 
         let reuse = self.reuse.as_mut().expect("reuse graph built above");
@@ -5318,6 +5230,20 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             )?;
         }
 
+        self.install_reused_graph(n_seq, max_positions, rope, input_kind, resident_kv_arena)
+    }
+
+    // Both paths assemble the same decode graph. Callers retain their own
+    // policy for replacing the previous graph and seeding the KV arena.
+    fn install_reused_graph(
+        &mut self,
+        n_seq: usize,
+        max_positions: usize,
+        rope: GgmlRopeExtParams,
+        input_kind: QwenReusableDecodeInputKind,
+        resident_kv_arena: LlmResidentKvArena,
+    ) -> Result<(), GgmlCpuGraphError> {
+        let dims = self.dims;
         let mut session = self
             .runner
             .start_persistent_graph_session(qwen_llm_graph_context_bytes())?;
@@ -5405,6 +5331,8 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         if let Some(fused_logits) = fused_logits {
             graph.set_output(fused_logits)?;
         }
+        // Compact top1 stays test-only. The production graph can fuse the
+        // full-vocabulary head without a second graph launch per token.
         let mut prepared_outputs = vec![state];
         if let Some(top1) = top1 {
             prepared_outputs.push(top1);
@@ -7975,15 +7903,6 @@ fn map_tensor_read_error(error: GgufTensorDataReadError) -> Qwen3AsrLlmTransform
     }
 }
 
-fn render_shape(shape: &[u64]) -> String {
-    let parts = shape
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
-}
-
 /// Flash everywhere it is numerically trusted: single/double-query steps
 /// (VEC kernel), short KV spans (single K-tile), and CPU/Metal at every
 /// width. Discrete GPU (`GgmlCpuGraphBackend::Gpu`: CUDA/HIP/Vulkan) is
@@ -9948,7 +9867,9 @@ mod tests {
             .expect("qwen architecture metadata")
             .trim()
         {
-            crate::QWEN3_ASR_GGML_ARCHITECTURE_ID => {
+            // Match the GGUF field consumed by the runtime contract. The
+            // registry's adapter architecture ID is a different identifier.
+            crate::arch::hparams::QWEN3_ARCHITECTURE_VALUE => {
                 parse_qwen3_execution_metadata(metadata).expect("parse qwen metadata")
             }
             crate::models::qwen::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID => {

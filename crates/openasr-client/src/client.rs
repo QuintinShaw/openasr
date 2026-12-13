@@ -497,6 +497,20 @@ impl RemoteClient {
     }
 }
 
+fn validate_pcm16le_frame(bytes: &[u8]) -> Result<(), ClientError> {
+    if bytes.is_empty() {
+        return Err(ClientError::new(
+            "OpenASR remote realtime audio frame is empty.",
+        ));
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return Err(ClientError::new(
+            "OpenASR remote realtime audio frame must be PCM16LE bytes.",
+        ));
+    }
+    Ok(())
+}
+
 pub struct RealtimeSession {
     socket:
         tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
@@ -551,16 +565,7 @@ impl RealtimeSession {
     }
 
     pub async fn send_pcm16le(&mut self, bytes: &[u8]) -> Result<(), ClientError> {
-        if bytes.is_empty() {
-            return Err(ClientError::new(
-                "OpenASR remote realtime audio frame is empty.",
-            ));
-        }
-        if !bytes.len().is_multiple_of(2) {
-            return Err(ClientError::new(
-                "OpenASR remote realtime audio frame must be PCM16LE bytes.",
-            ));
-        }
+        validate_pcm16le_frame(bytes)?;
         self.socket
             .send(WsMessage::Binary(bytes.to_vec().into()))
             .await
@@ -621,16 +626,7 @@ pub struct RealtimeWorker {
 
 impl RealtimeWorker {
     pub fn try_send_pcm16le(&self, bytes: Vec<u8>) -> Result<(), ClientError> {
-        if bytes.is_empty() {
-            return Err(ClientError::new(
-                "OpenASR remote realtime audio frame is empty.",
-            ));
-        }
-        if !bytes.len().is_multiple_of(2) {
-            return Err(ClientError::new(
-                "OpenASR remote realtime audio frame must be PCM16LE bytes.",
-            ));
-        }
+        validate_pcm16le_frame(&bytes)?;
         self.sender
             .try_send(RealtimeOutbound::Binary(bytes))
             .map_err(|error| {
@@ -905,6 +901,34 @@ mod tests {
     use super::*;
     use crate::{ClientStatus, MemorySecretStore, credential_account};
     use std::sync::Arc;
+
+    #[test]
+    fn pcm16le_validation_precedes_queue_and_preserves_sample_bytes() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let worker = RealtimeWorker { sender };
+        worker.try_send_pcm16le(vec![0x80, 0xff]).unwrap();
+        for (frame, message) in [
+            (vec![], "OpenASR remote realtime audio frame is empty."),
+            (
+                vec![1, 2, 3],
+                "OpenASR remote realtime audio frame must be PCM16LE bytes.",
+            ),
+        ] {
+            assert_eq!(
+                worker.try_send_pcm16le(frame).unwrap_err().message(),
+                message
+            );
+        }
+        let full = worker.try_send_pcm16le(vec![0, 0]).unwrap_err();
+        assert!(
+            full.message()
+                .starts_with("Could not queue OpenASR remote realtime audio frame:")
+        );
+        assert!(
+            matches!(receiver.try_recv(), Ok(RealtimeOutbound::Binary(frame)) if frame == [0x80,0xff])
+        );
+        assert!(receiver.try_recv().is_err());
+    }
 
     #[test]
     fn host_rejects_urls() {

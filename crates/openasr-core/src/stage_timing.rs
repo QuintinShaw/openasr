@@ -171,6 +171,30 @@ mod tests {
     }
 
     #[test]
+    fn formats_unix_millis_as_utc_iso8601_at_fixed_instants() {
+        assert_eq!(
+            format_iso8601(Duration::new(0, 0)),
+            "1970-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            format_iso8601(Duration::new(1_700_000_000, 42_000_000)),
+            "2023-11-14T22:13:20.042Z"
+        );
+    }
+
+    #[test]
+    fn timestamp_formatter_uses_rfc3339_utc_shape_at_fixed_instants() {
+        assert_eq!(
+            format_iso8601(Duration::new(0, 0)),
+            "1970-01-01T00:00:00.000Z"
+        );
+        assert_eq!(
+            format_iso8601(Duration::new(1_766_793_600, 123_000_000)),
+            "2025-12-27T00:00:00.123Z"
+        );
+    }
+
+    #[test]
     fn now_iso8601_has_the_expected_length_and_terminators() {
         let rendered = now_iso8601();
         assert_eq!(rendered.len(), "2026-07-10T12:34:56.789Z".len());

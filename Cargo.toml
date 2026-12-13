@@ -39,11 +39,8 @@ ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroiz
 futures-util = "0.3"
 libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Registry"] }
-matrixmultiply = "0.3"
 memmap2 = "0.9"
-metal = "0.33"
 mime = "0.3"
-objc = "0.2"
 predicates = "3.1"
 rayon = "1.10"
 rcgen = "0.12"
@@ -78,7 +75,8 @@ rubato = "0.15"
 # libsqlite3 -- matches the rest of this workspace's "vendor the native deps"
 # posture (see ggml git submodule in openasr-core).
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
-rustls = "0.23.46"
+# The server and the pinned client both select ring explicitly.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "ring"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 getrandom = "0.3"
@@ -92,9 +90,8 @@ thiserror = "2.0"
 time = "0.3"
 tokio = { version = "1.53.3", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"
-tokio-rustls = "0.26"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect"] }
 toml = "1"
 tower = "0.5"
-unicode-general-category = "1.1"
 zip = { version = "9.1.2", default-features = false, features = ["deflate-flate2-zlib-rs"] }

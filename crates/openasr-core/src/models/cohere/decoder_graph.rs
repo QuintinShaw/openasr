@@ -13,10 +13,7 @@ use crate::{Segment, Transcription};
 use super::decoder_weights::{CohereDecoderLayerWeights, CohereTranscribeDecoderWeights};
 use super::encoder_graph::CohereTranscribeEncoderOutput;
 use super::graph_config::cohere_decoder_graph_config;
-use super::greedy_decode::{
-    CohereTranscribeGreedyDecodeError, CohereTranscribeGreedyDecodeResult,
-    run_cohere_transcribe_greedy_decode_loop,
-};
+use super::greedy_decode::{greedy_decode_message, run_cohere_transcribe_greedy_decode_loop};
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
 use super::tokenizer::CohereTranscribeTokenizer;
 use super::weights::{CohereMatrixLayout, CohereMatrixWeight, CohereVectorWeight};
@@ -29,8 +26,9 @@ use crate::models::device_greedy_token::{
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
-    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
+    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
+    Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::nn::decoder::{
@@ -95,6 +93,10 @@ pub(crate) enum CohereDecoderGraphError {
     GraphExecutionFailed { reason: String },
     #[error("cohere-transcribe decoder graph shape overflowed")]
     ShapeOverflow,
+}
+
+fn build_err(step: &'static str) -> impl FnOnce(GgmlCpuGraphError) -> CohereDecoderGraphError {
+    move |source| CohereDecoderGraphError::GraphBuildFailed { step, source }
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -178,7 +180,7 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
 ) -> Result<CohereDecoderGraphDecodeOutput, CohereDecoderGraphError> {
     let decode_text_token_ids = |token_ids: &[u32]| {
         tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-            CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed {
+            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                 reason: error.to_string(),
             }
         })
@@ -219,14 +221,14 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         unstable_decode_text,
     ) {
         Ok(output) => output,
-        Err(CohereTranscribeGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
             generated_tokens,
             generated_probabilities,
             ..
-        }) => CohereTranscribeGreedyDecodeResult {
+        }) => Seq2SeqGreedyDecodeResult {
             text: decode_text_token_ids(&generated_tokens).map_err(|error| {
                 CohereDecoderGraphError::InvalidInput {
-                    reason: error.to_string(),
+                    reason: greedy_decode_message(&error),
                 }
             })?,
             generated_tokens,
@@ -236,7 +238,7 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         },
         Err(error) => {
             return Err(CohereDecoderGraphError::InvalidInput {
-                reason: error.to_string(),
+                reason: greedy_decode_message(&error),
             });
         }
     };
@@ -303,7 +305,7 @@ fn cohere_plain_transcription_from_generated_tokens(
     generated_probabilities: &[f32],
     word_timestamps: bool,
     audio_duration_seconds: f32,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, CohereTranscribeGreedyDecodeError>,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
 ) -> Result<Transcription, CohereDecoderGraphError> {
     let words = if word_timestamps {
         seq2seq_word_timestamps_from_generated_tokens(
@@ -315,25 +317,12 @@ fn cohere_plain_transcription_from_generated_tokens(
             decode_text_token_ids,
         )
         .map_err(|error| CohereDecoderGraphError::InvalidInput {
-            reason: error.to_string(),
+            reason: greedy_decode_message(&error),
         })?
     } else {
         Vec::new()
     };
-    let segments = if words.is_empty() || text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Segment {
-            start: 0.0,
-            end: audio_duration_seconds.max(0.0),
-            text: text.clone(),
-            speaker: None,
-            speaker_label: None,
-            speaker_person_id: None,
-            speaker_snapshot_label: None,
-            words,
-        }]
-    };
+    let segments = Segment::from_timed_words(&text, audio_duration_seconds.max(0.0), words);
     Ok(Transcription {
         truncated_decodes: Vec::new(),
         unnamed_speakers: Vec::new(),
@@ -349,7 +338,7 @@ fn cohere_diarized_segments_from_generated_tokens(
     tokenizer: &CohereTranscribeTokenizer,
     generated_tokens: &[u32],
     audio_duration_seconds: f32,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, CohereTranscribeGreedyDecodeError>,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
 ) -> Result<Vec<Segment>, CohereDecoderGraphError> {
     let mut segments = Vec::new();
     let mut speaker: Option<String> = None;
@@ -420,7 +409,7 @@ fn cohere_diarized_segments_from_generated_tokens(
 fn flush_cohere_diarized_segment(
     segments: &mut Vec<Segment>,
     text_tokens: &mut Vec<u32>,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, CohereTranscribeGreedyDecodeError>,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     speaker: Option<String>,
     start: f32,
     end: f32,
@@ -430,7 +419,7 @@ fn flush_cohere_diarized_segment(
     }
     let text = decode_text_token_ids(text_tokens)
         .map_err(|error| CohereDecoderGraphError::InvalidInput {
-            reason: error.to_string(),
+            reason: greedy_decode_message(&error),
         })?
         .trim()
         .to_string();
@@ -849,20 +838,12 @@ impl CohereDecoderGraphRuntime {
                 .max(GgmlCpuGraphConfig::metadata_context_bytes(
                     config.graph_size,
                 ));
-        let runner = GgmlCpuGraphRunner::new(config).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "runner_init",
-                source,
-            }
-        })?;
+        let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
         let loaded_weights = runtime_preflight
             .map(|preflight| {
                 runner
                     .load_gguf_weight_context_from_preflight(preflight)
-                    .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                        step: "load_gguf_weight_context",
-                        source,
-                    })
+                    .map_err(build_err("load_gguf_weight_context"))
             })
             .transpose()?;
         let arena_state = build_cohere_decoder_arena_state(
@@ -1019,10 +1000,7 @@ fn build_cohere_decoder_arena_state(
         .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(
             arena_tensor_count,
         ))
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: "static_tensor_arena",
-            source,
-        })?;
+        .map_err(build_err("static_tensor_arena"))?;
     let token_embedding = decoder_embedding_tensor(
         loaded_weights,
         &arena,
@@ -1285,12 +1263,9 @@ fn build_cohere_decoder_arena_state(
     // upload, but its persistent cross/self-KV roots still live in this
     // arena and must be bound before graph code creates views of them.
     if loaded_weights.is_some() {
-        arena.allocate_backend_buffer().map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "allocate_decoder_state_arena",
-                source,
-            }
-        })?;
+        arena
+            .allocate_backend_buffer()
+            .map_err(build_err("allocate_decoder_state_arena"))?;
     }
 
     upload_embedding_to_arena(
@@ -1432,16 +1407,10 @@ impl CohereDecoderGraphRuntime {
                 encoder_output.frame_count,
                 "cohere_encoder_rows",
             )
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_2d(encoder_rows)",
-                source,
-            })?;
-        graph.set_input(encoder_rows).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(encoder_rows)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_new_tensor_2d(encoder_rows)"))?;
+        graph
+            .set_input(encoder_rows)
+            .map_err(build_err("ggml_set_input(encoder_rows)"))?;
 
         let mut output_root = None;
         for (layer, cross_runtime) in self.layers.iter().zip(&self.cross_layers) {
@@ -1461,18 +1430,12 @@ impl CohereDecoderGraphRuntime {
                 slot_index,
                 "ggml_view_2d(dec_cross_k_cache_slot)",
             )?;
-            let write_key = graph.cpy(key_rows, key_target).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_cpy(dec_cross_k_cache)",
-                    source,
-                }
-            })?;
-            graph.add_kv_write_root(write_key).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_build_forward_expand(dec_cross_k_cache)",
-                    source,
-                }
-            })?;
+            let write_key = graph
+                .cpy(key_rows, key_target)
+                .map_err(build_err("ggml_cpy(dec_cross_k_cache)"))?;
+            graph
+                .add_kv_write_root(write_key)
+                .map_err(build_err("ggml_build_forward_expand(dec_cross_k_cache)"))?;
 
             let value_rows = apply_linear_with_bias(
                 &graph,
@@ -1490,43 +1453,28 @@ impl CohereDecoderGraphRuntime {
                 slot_index,
                 "ggml_view_2d(dec_cross_v_cache_slot)",
             )?;
-            let write_value = graph.cpy(value_rows, value_target).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_cpy(dec_cross_v_cache)",
-                    source,
-                }
-            })?;
-            graph.add_kv_write_root(write_value).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_build_forward_expand(dec_cross_v_cache)",
-                    source,
-                }
-            })?;
+            let write_value = graph
+                .cpy(value_rows, value_target)
+                .map_err(build_err("ggml_cpy(dec_cross_v_cache)"))?;
+            graph
+                .add_kv_write_root(write_value)
+                .map_err(build_err("ggml_build_forward_expand(dec_cross_v_cache)"))?;
             output_root = Some(value_rows);
         }
 
         let output_root = output_root.ok_or(CohereDecoderGraphError::InvalidInput {
             reason: "decoder runtime has no layers".to_string(),
         })?;
-        graph.set_output(output_root).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_output(decoder_cross_cache)",
-                source,
-            }
-        })?;
+        graph
+            .set_output(output_root)
+            .map_err(build_err("ggml_set_output(decoder_cross_cache)"))?;
         graph
             .set_f32_slice(encoder_rows, &encoder_output.rows, "cohere_encoder_rows")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_f32_slice(encoder_rows)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_f32_slice(encoder_rows)"))?;
         graph
             .compute_output_f32(output_root, expected)
             .map(|_| ())
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_compute(decoder_cross_cache)",
-                source,
-            })?;
+            .map_err(build_err("ggml_compute(decoder_cross_cache)"))?;
         // Record the ACTUAL frame count this call just populated so the
         // cross-attention view in `compute_step_logits` / the persistent
         // reuse graph reads back exactly that many columns, not the (possibly
@@ -1621,45 +1569,27 @@ impl CohereDecoderGraphRuntime {
         let hidden = self.metadata.decoder_d_model;
         let token_ids_tensor = graph
             .new_tensor_1d_i32(token_count, "cohere_decoder_tokens")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_1d(tokens)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_1d(tokens)"))?;
         let position_ids_tensor = graph
             .new_tensor_1d_i32(token_count, "cohere_decoder_positions")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_1d(positions)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_1d(positions)"))?;
         let self_kv_row_indices = if token_count == 1 {
             let row_indices = graph
                 .new_tensor_1d_i32(1, "cohere_decoder_self_kv_row")
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_new_tensor_1d(self_kv_row)",
-                    source,
-                })?;
-            graph.set_input(row_indices).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_set_input(self_kv_row)",
-                    source,
-                }
-            })?;
+                .map_err(build_err("ggml_new_tensor_1d(self_kv_row)"))?;
+            graph
+                .set_input(row_indices)
+                .map_err(build_err("ggml_set_input(self_kv_row)"))?;
             Some(row_indices)
         } else {
             None
         };
-        graph.set_input(token_ids_tensor).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(tokens)",
-                source,
-            }
-        })?;
-        graph.set_input(position_ids_tensor).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(positions)",
-                source,
-            }
-        })?;
+        graph
+            .set_input(token_ids_tensor)
+            .map_err(build_err("ggml_set_input(tokens)"))?;
+        graph
+            .set_input(position_ids_tensor)
+            .map_err(build_err("ggml_set_input(positions)"))?;
 
         let mut uploads = Vec::new();
         uploads.push(DecoderUpload::I32(
@@ -1677,16 +1607,10 @@ impl CohereDecoderGraphRuntime {
         let self_attention_mask = if token_count > 1 {
             let mask = graph
                 .new_tensor_3d_f16(token_count, token_count, 1, "cohere_decoder_self_mask")
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_new_tensor_3d(self_mask)",
-                    source,
-                })?;
+                .map_err(build_err("ggml_new_tensor_3d(self_mask)"))?;
             graph
                 .set_input(mask)
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_set_input(self_mask)",
-                    source,
-                })?;
+                .map_err(build_err("ggml_set_input(self_mask)"))?;
             let bits = build_causal_mask_f16_bits(
                 token_count,
                 "cohere_decoder_self_mask",
@@ -1718,25 +1642,16 @@ impl CohereDecoderGraphRuntime {
 
         let token_state = graph
             .get_rows(self.token_embedding.as_graph_tensor(), token_ids_tensor)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_get_rows(token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_get_rows(token)"))?;
         let position_state = graph
             .get_rows(
                 self.positional_embedding.as_graph_tensor(),
                 position_ids_tensor,
             )
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_get_rows(position)",
-                source,
-            })?;
-        let mut state = graph.add(token_state, position_state).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_add(decoder_embedding)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_get_rows(position)"))?;
+        let mut state = graph
+            .add(token_state, position_state)
+            .map_err(build_err("ggml_add(decoder_embedding)"))?;
         state = apply_affine_norm(
             &graph,
             state,
@@ -1791,33 +1706,23 @@ impl CohereDecoderGraphRuntime {
         let last_state = view_last_token_state(&graph, state, hidden, token_count)?;
         let logits = graph
             .mul_mat(self.output_head_weight.as_graph_tensor(), last_state)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_mul_mat(output_head)",
-                source,
-            })?;
+            .map_err(build_err("ggml_mul_mat(output_head)"))?;
         let logits = graph
             .add(logits, self.output_head_bias.as_graph_tensor())
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_add(output_head_bias)",
-                source,
-            })?;
+            .map_err(build_err("ggml_add(output_head_bias)"))?;
         let top1 = if output_mode == DeviceGreedyStepOutputMode::DeviceTop1 {
-            Some(graph.top1_argmax_first_max(logits).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_argmax(top1)",
-                    source,
-                }
-            })?)
+            Some(
+                graph
+                    .top1_argmax_first_max(logits)
+                    .map_err(build_err("ggml_argmax(top1)"))?,
+            )
         } else {
             None
         };
         let output_root = top1.unwrap_or(logits);
-        graph.set_output(output_root).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_output(logits)",
-                source,
-            }
-        })?;
+        graph
+            .set_output(output_root)
+            .map_err(build_err("ggml_set_output(logits)"))?;
         let debug_prompt_step =
             std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_some() && position_offset == 0;
         // When the debug-token dump is enabled, the intermediate taps below must
@@ -1844,12 +1749,9 @@ impl CohereDecoderGraphRuntime {
                 debug.h0_after_ffn,
                 debug.final_state,
             ] {
-                graph.set_output(tap).map_err(|source| {
-                    CohereDecoderGraphError::GraphBuildFailed {
-                        step: "ggml_set_output(debug_tap)",
-                        source,
-                    }
-                })?;
+                graph
+                    .set_output(tap)
+                    .map_err(build_err("ggml_set_output(debug_tap)"))?;
             }
         }
         // Allocate the decode graph through the scheduler's gallocr for
@@ -1857,10 +1759,7 @@ impl CohereDecoderGraphRuntime {
         // the sibling firered/moonshine decoders.
         graph
             .prepare_outputs_for_upload(&[output_root])
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_prepare_outputs(logits)",
-                source,
-            })?;
+            .map_err(build_err("ggml_prepare_outputs(logits)"))?;
         for upload in uploads {
             upload.apply(&mut graph)?;
         }
@@ -1994,35 +1893,18 @@ impl CohereDecoderGraphRuntime {
 
         graph
             .set_i32_slice(token_tensor, &[token_id], "cohere_reuse_token")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(reuse_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(reuse_token)"))?;
         graph
             .set_i32_slice(row_index, &[position_i32], "cohere_reuse_row")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(reuse_row)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(reuse_row)"))?;
         graph
             .set_i32_slice(position_tensor, &[position_i32], "cohere_reuse_position")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(reuse_position)",
-                source,
-            })?;
-        let mask_bits =
-            build_fixed_kv_attention_mask_bits(max_positions, total_tokens).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "cohere_reuse_self_mask",
-                    source,
-                }
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(reuse_position)"))?;
+        let mask_bits = build_fixed_kv_attention_mask_bits(max_positions, total_tokens)
+            .map_err(build_err("cohere_reuse_self_mask"))?;
         graph
             .set_f16_bits_slice(attention_mask, &mask_bits, "cohere_reuse_self_mask")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_f16_bits_slice(reuse_mask)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_f16_bits_slice(reuse_mask)"))?;
 
         let output = compute_greedy_step_output_for_graph(
             graph,
@@ -2135,36 +2017,21 @@ impl CohereDecoderGraphRuntime {
 
         graph
             .set_i32_slice(token_tensor, &token_ids, "cohere_reuse_batch_token")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(reuse_batch_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(reuse_batch_token)"))?;
         graph
             .set_i32_slice(row_index, &positions, "cohere_reuse_batch_row")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(reuse_batch_row)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(reuse_batch_row)"))?;
         graph
             .set_i32_slice(position_tensor, &positions, "cohere_reuse_batch_position")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(reuse_batch_position)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(reuse_batch_position)"))?;
         let mask_bits = build_fixed_kv_attention_mask_bits_for_sequences(
             max_positions,
             total_tokens_by_sequence,
         )
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: "cohere_reuse_batch_self_mask",
-            source,
-        })?;
+        .map_err(build_err("cohere_reuse_batch_self_mask"))?;
         graph
             .set_f16_bits_slice(attention_mask, &mask_bits, "cohere_reuse_batch_self_mask")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_f16_bits_slice(reuse_batch_mask)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_f16_bits_slice(reuse_batch_mask)"))?;
 
         graph
             .compute_output_f32(logits, self.metadata.vocab_size * self.n_seq)
@@ -2221,71 +2088,38 @@ impl CohereDecoderGraphRuntime {
         let hidden = self.metadata.decoder_d_model;
         let token_ids_tensor = graph
             .new_tensor_1d_i32(output_tokens, "cohere_prefill_token")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_1d(prefill_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_1d(prefill_token)"))?;
         let position_tensor = graph
             .new_tensor_1d_i32(output_tokens, "cohere_prefill_position")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_1d(prefill_position)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_1d(prefill_position)"))?;
         let row_index_tensor = graph
             .new_tensor_4d_i32(token_count, 1, self.n_seq, 1, "cohere_prefill_row")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_4d(prefill_row)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_4d(prefill_row)"))?;
         let attention_mask = graph
             .new_tensor_3d_f16(token_count, token_count, 1, "cohere_prefill_self_mask")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_3d(prefill_mask)",
-                source,
-            })?;
-        graph.set_input(token_ids_tensor).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(prefill_token)",
-                source,
-            }
-        })?;
-        graph.set_input(position_tensor).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(prefill_position)",
-                source,
-            }
-        })?;
-        graph.set_input(row_index_tensor).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(prefill_row)",
-                source,
-            }
-        })?;
-        graph.set_input(attention_mask).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(prefill_mask)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_new_tensor_3d(prefill_mask)"))?;
+        graph
+            .set_input(token_ids_tensor)
+            .map_err(build_err("ggml_set_input(prefill_token)"))?;
+        graph
+            .set_input(position_tensor)
+            .map_err(build_err("ggml_set_input(prefill_position)"))?;
+        graph
+            .set_input(row_index_tensor)
+            .map_err(build_err("ggml_set_input(prefill_row)"))?;
+        graph
+            .set_input(attention_mask)
+            .map_err(build_err("ggml_set_input(prefill_mask)"))?;
 
         let token_state = graph
             .get_rows(self.token_embedding.as_graph_tensor(), token_ids_tensor)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_get_rows(prefill_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_get_rows(prefill_token)"))?;
         let position_state = graph
             .get_rows(self.positional_embedding.as_graph_tensor(), position_tensor)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_get_rows(prefill_position)",
-                source,
-            })?;
-        let mut state = graph.add(token_state, position_state).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_add(prefill_decoder_embedding)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_get_rows(prefill_position)"))?;
+        let mut state = graph
+            .add(token_state, position_state)
+            .map_err(build_err("ggml_add(prefill_decoder_embedding)"))?;
         state = apply_affine_norm(
             &graph,
             state,
@@ -2325,28 +2159,16 @@ impl CohereDecoderGraphRuntime {
             view_batched_last_token_state(&graph, state, hidden, token_count, self.n_seq)?;
         let logits = graph
             .mul_mat(self.output_head_weight.as_graph_tensor(), last_state)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_mul_mat(prefill_output_head)",
-                source,
-            })?;
+            .map_err(build_err("ggml_mul_mat(prefill_output_head)"))?;
         let bias = graph
             .repeat(self.output_head_bias.as_graph_tensor(), logits)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_repeat(prefill_output_head_bias)",
-                source,
-            })?;
-        let logits = graph.add(logits, bias).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_add(prefill_output_head_bias)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_repeat(prefill_output_head_bias)"))?;
+        let logits = graph
+            .add(logits, bias)
+            .map_err(build_err("ggml_add(prefill_output_head_bias)"))?;
         graph
             .set_output(logits)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_output(prefill_logits)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_output(prefill_logits)"))?;
         // Allocate the batched prefill graph through the scheduler's gallocr
         // before uploading inputs, same ordering as the single-step decoder
         // above and the sibling firered/moonshine decoders. `uploads` is always
@@ -2354,39 +2176,24 @@ impl CohereDecoderGraphRuntime {
         // debug_assert above), so there is nothing to defer past this point.
         graph
             .prepare_outputs_for_upload(&[logits])
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_prepare_outputs(prefill_logits)",
-                source,
-            })?;
+            .map_err(build_err("ggml_prepare_outputs(prefill_logits)"))?;
 
         graph
             .set_i32_slice(token_ids_tensor, &token_ids, "cohere_prefill_token")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(prefill_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(prefill_token)"))?;
         graph
             .set_i32_slice(position_tensor, &positions, "cohere_prefill_position")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(prefill_position)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(prefill_position)"))?;
         graph
             .set_i32_slice(row_index_tensor, &row_indices, "cohere_prefill_row")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_i32_slice(prefill_row)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_i32_slice(prefill_row)"))?;
         let mask_bits =
             build_causal_mask_f16_bits(token_count, "cohere_prefill_self_mask", |step, source| {
                 CohereDecoderGraphError::GraphBuildFailed { step, source }
             })?;
         graph
             .set_f16_bits_slice(attention_mask, &mask_bits, "cohere_prefill_self_mask")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_f16_bits_slice(prefill_mask)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_f16_bits_slice(prefill_mask)"))?;
 
         let output = graph
             .compute_output_f32(logits, self.metadata.vocab_size * self.n_seq)
@@ -2417,96 +2224,54 @@ impl CohereDecoderGraphRuntime {
         let mut session = self
             .runner
             .start_capacity_sized_persistent_graph_session()
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "cohere_reuse_session",
-                source,
-            })?;
+            .map_err(build_err("cohere_reuse_session"))?;
         let graph = session.builder();
         let token_id = graph
             .new_tensor_1d_i32(n_seq, "cohere_reuse_token")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_1d(reuse_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_1d(reuse_token)"))?;
         let row_index = if n_seq == 1 {
             graph
                 .new_tensor_1d_i32(1, "cohere_reuse_row")
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_new_tensor_1d(reuse_row)",
-                    source,
-                })?
+                .map_err(build_err("ggml_new_tensor_1d(reuse_row)"))?
         } else {
             graph
                 .new_tensor_4d_i32(1, 1, n_seq, 1, "cohere_reuse_row")
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_new_tensor_4d(reuse_row)",
-                    source,
-                })?
+                .map_err(build_err("ggml_new_tensor_4d(reuse_row)"))?
         };
         let position = graph
             .new_tensor_1d_i32(n_seq, "cohere_reuse_position")
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_new_tensor_1d(reuse_position)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_1d(reuse_position)"))?;
         let attention_mask = if n_seq == 1 {
             graph
                 .new_tensor_3d_f16(max_context, 1, 1, "cohere_reuse_self_mask")
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_new_tensor_3d(reuse_mask)",
-                    source,
-                })?
+                .map_err(build_err("ggml_new_tensor_3d(reuse_mask)"))?
         } else {
             graph
                 .new_tensor_4d_f16(max_context, 1, 1, n_seq, "cohere_reuse_self_mask")
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_new_tensor_4d(reuse_mask)",
-                    source,
-                })?
+                .map_err(build_err("ggml_new_tensor_4d(reuse_mask)"))?
         };
         graph
             .set_input(token_id)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(reuse_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_input(reuse_token)"))?;
         graph
             .set_input(row_index)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(reuse_row)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_input(reuse_row)"))?;
         graph
             .set_input(position)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(reuse_position)",
-                source,
-            })?;
-        graph.set_input(attention_mask).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_input(reuse_mask)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_set_input(reuse_position)"))?;
+        graph
+            .set_input(attention_mask)
+            .map_err(build_err("ggml_set_input(reuse_mask)"))?;
 
         let token_state = graph
             .get_rows(self.token_embedding.as_graph_tensor(), token_id)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_get_rows(reuse_token)",
-                source,
-            })?;
+            .map_err(build_err("ggml_get_rows(reuse_token)"))?;
         let position_state = graph
             .get_rows(self.positional_embedding.as_graph_tensor(), position)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_get_rows(reuse_position)",
-                source,
-            })?;
-        let mut state = graph.add(token_state, position_state).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_add(reuse_decoder_embedding)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_get_rows(reuse_position)"))?;
+        let mut state = graph
+            .add(token_state, position_state)
+            .map_err(build_err("ggml_add(reuse_decoder_embedding)"))?;
         state = apply_affine_norm(
             graph,
             state,
@@ -2549,55 +2314,36 @@ impl CohereDecoderGraphRuntime {
         };
         let logits = graph
             .mul_mat(self.output_head_weight.as_graph_tensor(), last_state)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_mul_mat(reuse_output_head)",
-                source,
-            })?;
+            .map_err(build_err("ggml_mul_mat(reuse_output_head)"))?;
         let output_head_bias = self.output_head_bias.as_graph_tensor();
         let logits = if n_seq == 1 {
-            graph.add(logits, output_head_bias).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_add(reuse_output_head_bias)",
-                    source,
-                }
-            })?
+            graph
+                .add(logits, output_head_bias)
+                .map_err(build_err("ggml_add(reuse_output_head_bias)"))?
         } else {
-            let bias = graph.repeat(output_head_bias, logits).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_repeat(reuse_output_head_bias)",
-                    source,
-                }
-            })?;
+            let bias = graph
+                .repeat(output_head_bias, logits)
+                .map_err(build_err("ggml_repeat(reuse_output_head_bias)"))?;
             graph
                 .add(logits, bias)
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_add(reuse_output_head_bias)",
-                    source,
-                })?
+                .map_err(build_err("ggml_add(reuse_output_head_bias)"))?
         };
         let top1 = if output_mode == DeviceGreedyStepOutputMode::DeviceTop1 {
-            Some(graph.top1_argmax_first_max(logits).map_err(|source| {
-                CohereDecoderGraphError::GraphBuildFailed {
-                    step: "ggml_argmax(reuse_top1)",
-                    source,
-                }
-            })?)
+            Some(
+                graph
+                    .top1_argmax_first_max(logits)
+                    .map_err(build_err("ggml_argmax(reuse_top1)"))?,
+            )
         } else {
             None
         };
         let output_root = top1.unwrap_or(logits);
-        graph.set_output(output_root).map_err(|source| {
-            CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_set_output(reuse_logits)",
-                source,
-            }
-        })?;
+        graph
+            .set_output(output_root)
+            .map_err(build_err("ggml_set_output(reuse_logits)"))?;
         graph
             .prepare_outputs_for_upload(&[output_root])
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_prepare_outputs(reuse_logits)",
-                source,
-            })?;
+            .map_err(build_err("ggml_prepare_outputs(reuse_logits)"))?;
 
         self.reuse = Some(
             Seq2SeqReusableDecodeGraph::new_with_borrowed_kv_arena_and_optional_top1(
@@ -2660,10 +2406,10 @@ impl<'a> DecoderUpload<'a> {
         match self {
             Self::I32(tensor, values, step) => graph
                 .set_i32_slice(tensor, &values, step)
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed { step, source }),
+                .map_err(build_err(step)),
             Self::F16Bits(tensor, values, step) => graph
                 .set_f16_bits_slice(tensor, &values, step)
-                .map_err(|source| CohereDecoderGraphError::GraphBuildFailed { step, source }),
+                .map_err(build_err(step)),
         }
     }
 }
@@ -3063,12 +2809,9 @@ fn new_vector_tensor_in_arena(
     len: usize,
     tensor_name: &'static str,
 ) -> Result<GgmlStaticTensor, CohereDecoderGraphError> {
-    arena.new_tensor_1d_f32(len, tensor_name).map_err(|source| {
-        CohereDecoderGraphError::GraphBuildFailed {
-            step: tensor_name,
-            source,
-        }
-    })
+    arena
+        .new_tensor_1d_f32(len, tensor_name)
+        .map_err(build_err(tensor_name))
 }
 
 fn loaded_decoder_tensor(
@@ -3114,10 +2857,7 @@ fn decoder_projection_tensor(
                 tensor_name,
             )
             .map(CohereDecoderWeightTensor::LoadedMatrixView)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: tensor_name,
-                source,
-            }),
+            .map_err(build_err(tensor_name)),
         None => new_projection_tensor_in_arena(arena, weight, tensor_name)
             .map(CohereDecoderWeightTensor::Static),
     }
@@ -3138,10 +2878,7 @@ fn decoder_embedding_tensor(
                 tensor_name,
             )
             .map(CohereDecoderWeightTensor::LoadedMatrixView)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: tensor_name,
-                source,
-            }),
+            .map_err(build_err(tensor_name)),
         None => new_embedding_tensor_in_arena(arena, weight, tensor_name)
             .map(CohereDecoderWeightTensor::Static),
     }
@@ -3157,17 +2894,11 @@ fn new_projection_tensor_in_arena(
     {
         return arena
             .new_matmul_weight_2d_typed(weight.cols, weight.rows, raw.ggml_type, tensor_name)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: tensor_name,
-                source,
-            });
+            .map_err(build_err(tensor_name));
     }
     arena
         .new_tensor_2d_f32(weight.cols, weight.rows, tensor_name)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: tensor_name,
-            source,
-        })
+        .map_err(build_err(tensor_name))
 }
 
 fn new_embedding_tensor_in_arena(
@@ -3180,17 +2911,11 @@ fn new_embedding_tensor_in_arena(
     {
         return arena
             .new_tensor_2d_typed(weight.cols, weight.rows, raw.ggml_type, tensor_name)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: tensor_name,
-                source,
-            });
+            .map_err(build_err(tensor_name));
     }
     arena
         .new_tensor_2d_f32(weight.cols, weight.rows, tensor_name)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: tensor_name,
-            source,
-        })
+        .map_err(build_err(tensor_name))
 }
 
 fn new_persistent_cross_cache_tensor_in_arena(
@@ -3205,10 +2930,7 @@ fn new_persistent_cross_cache_tensor_in_arena(
     } else {
         arena.new_tensor_3d_f32(hidden_size, frame_count, n_seq, tensor_name)
     };
-    result.map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-        step: tensor_name,
-        source,
-    })
+    result.map_err(build_err(tensor_name))
 }
 
 fn new_persistent_self_kv_tensor_in_arena(
@@ -3224,10 +2946,7 @@ fn new_persistent_self_kv_tensor_in_arena(
     } else {
         arena.new_tensor_4d_f16(head_dim, max_positions, attention_heads, n_seq, tensor_name)
     };
-    result.map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-        step: tensor_name,
-        source,
-    })
+    result.map_err(build_err(tensor_name))
 }
 
 fn upload_vector_to_arena(
@@ -3250,10 +2969,7 @@ fn upload_vector_to_arena(
     let values = vector_values_for_cpu(weight)?;
     arena
         .set_f32_slice(tensor, &values, tensor_name)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: tensor_name,
-            source,
-        })
+        .map_err(build_err(tensor_name))
 }
 
 fn vector_values_for_cpu(
@@ -3323,10 +3039,7 @@ fn upload_projection_to_arena(
     let values = projection_values_for_ggml(weight)?;
     arena
         .set_f32_slice(tensor, &values, tensor_name)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: tensor_name,
-            source,
-        })
+        .map_err(build_err(tensor_name))
 }
 
 fn upload_embedding_to_arena(
@@ -3343,17 +3056,11 @@ fn upload_embedding_to_arena(
     {
         return arena
             .set_bytes_slice(tensor, raw.bytes(), tensor_name)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: tensor_name,
-                source,
-            });
+            .map_err(build_err(tensor_name));
     }
     arena
         .set_f32_slice(tensor, &weight.values, tensor_name)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: tensor_name,
-            source,
-        })
+        .map_err(build_err(tensor_name))
 }
 
 fn upload_decoder_layer_to_arena(
@@ -3587,12 +3294,8 @@ fn apply_linear_with_bias<'a>(
     bias: crate::ggml_runtime::GgmlCpuTensor<'a>,
     step: &'static str,
 ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereDecoderGraphError> {
-    let projected = graph
-        .mul_mat(weight, input)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed { step, source })?;
-    graph
-        .add(projected, bias)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed { step, source })
+    let projected = graph.mul_mat(weight, input).map_err(build_err(step))?;
+    graph.add(projected, bias).map_err(build_err(step))
 }
 
 fn cross_cache_slot_target<'a>(
@@ -3623,7 +3326,7 @@ fn cross_cache_slot_target<'a>(
         .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
     graph
         .view_2d(cache, hidden_size, frame_count, row_stride, offset)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn view_last_token_state<'a>(
@@ -3632,13 +3335,9 @@ fn view_last_token_state<'a>(
     hidden: usize,
     prefix_len: usize,
 ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereDecoderGraphError> {
-    let contiguous_state =
-        graph
-            .cont(state)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_cont(last_token_state)",
-                source,
-            })?;
+    let contiguous_state = graph
+        .cont(state)
+        .map_err(build_err("ggml_cont(last_token_state)"))?;
     let row_stride = hidden
         .checked_mul(std::mem::size_of::<f32>())
         .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
@@ -3648,10 +3347,7 @@ fn view_last_token_state<'a>(
         .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
     graph
         .view_2d(contiguous_state, hidden, 1, row_stride, offset)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: "ggml_view_2d(last_token_state)",
-            source,
-        })
+        .map_err(build_err("ggml_view_2d(last_token_state)"))
 }
 
 fn view_batched_last_token_state<'a>(
@@ -3666,13 +3362,9 @@ fn view_batched_last_token_state<'a>(
             reason: "batched last-token view requires positive token_count and n_seq".to_string(),
         });
     }
-    let contiguous_state =
-        graph
-            .cont(state)
-            .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-                step: "ggml_cont(batched_last_token_state)",
-                source,
-            })?;
+    let contiguous_state = graph
+        .cont(state)
+        .map_err(build_err("ggml_cont(batched_last_token_state)"))?;
     let column_stride = hidden
         .checked_mul(token_count)
         .and_then(|value| value.checked_mul(std::mem::size_of::<f32>()))
@@ -3684,10 +3376,7 @@ fn view_batched_last_token_state<'a>(
         .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
     graph
         .view_2d(contiguous_state, hidden, n_seq, column_stride, offset)
-        .map_err(|source| CohereDecoderGraphError::GraphBuildFailed {
-            step: "ggml_view_2d(batched_last_token_state)",
-            source,
-        })
+        .map_err(build_err("ggml_view_2d(batched_last_token_state)"))
 }
 
 fn tokens_as_i32(tokens: &[u32]) -> Result<Vec<i32>, CohereDecoderGraphError> {
@@ -3928,7 +3617,7 @@ mod tests {
         let tokenizer = diarization_tokenizer();
         let decode_text_token_ids = |token_ids: &[u32]| {
             tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-                CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed {
+                Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                     reason: error.to_string(),
                 }
             })
@@ -3958,7 +3647,7 @@ mod tests {
         let tokenizer = diarization_tokenizer();
         let decode_text_token_ids = |token_ids: &[u32]| {
             tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-                CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed {
+                Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                     reason: error.to_string(),
                 }
             })

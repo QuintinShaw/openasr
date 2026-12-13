@@ -10,16 +10,15 @@ use crate::ggml_runtime::{
 };
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, compose_model_id, decode_safetensors_payload_as_f32,
-    read_source_json_file, tensor_element_count, validate_error, validate_output_pack_extension,
+    read_source_json_file, split_layer_index, tensor_element_count, validate_error,
+    validate_output_pack_extension,
 };
 use crate::models::moonshine::runtime_contract;
 use crate::models::oasr_metadata::{
     OasrPackWriter, PackEnvelope, insert_metadata,
     insert_metadata_string_array as insert_string_array, insert_metadata_u32 as insert_u32,
 };
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_TOKENIZER_JSON: &str = "tokenizer.json";
@@ -377,12 +376,7 @@ fn quantized_tensor_type_for_moonshine_tensor(
     }
     // The acoustic encoder is `enc.*`; `dec.*` (incl. the encoder cross-attention
     // mapped to `dec.blk.{i}.cross_*`) is the decoder side.
-    classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_moonshine_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
+    TENSOR_QUANTIZATION_CONTRACT.target_write_type(name, dims, quantization)
 }
 
 /// Runtime tensor name prefix for the moonshine acoustic encoder (`enc.*`).
@@ -393,23 +387,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["enc."];
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: MOONSHINE_GGML_ARCHITECTURE_ID,
-        classify: classify_moonshine_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_moonshine_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 #[derive(Debug, Clone)]
 struct MoonshineMetadataFields {
@@ -593,18 +575,6 @@ fn build_vocab_tokens(
         }
     }
     Ok(tokens)
-}
-
-fn split_layer_index(value: &str) -> Result<(usize, &str), LocalSourceImportError> {
-    let (layer_str, tail) = value
-        .split_once('.')
-        .ok_or_else(|| validate_error(format!("invalid layer tensor suffix '{value}'")))?;
-    let layer_idx = layer_str.parse::<usize>().map_err(|error| {
-        validate_error(format!(
-            "invalid numeric layer index in tensor suffix '{value}': {error}"
-        ))
-    })?;
-    Ok((layer_idx, tail))
 }
 
 fn validate_request(
