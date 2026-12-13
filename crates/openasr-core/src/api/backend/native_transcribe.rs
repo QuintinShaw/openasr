@@ -860,7 +860,8 @@ fn run_concurrent_slice_pipeline(pipeline: ConcurrentSlicePipeline) -> Result<()
                         // Carry-light: no cross-slice prompt carry in the
                         // concurrent path (that is the serial dependency this
                         // path trades away for overlap).
-                        let slice_options = request_options.clone();
+                        let mut slice_options = request_options.clone();
+                        slice_options.concurrent_slice_width = worker_count;
                         let chunk =
                             plan_audio.slice(item.slice.start_sample..item.slice.end_sample);
                         let outcome = run_dispatch_once_with_progress_and_policy(

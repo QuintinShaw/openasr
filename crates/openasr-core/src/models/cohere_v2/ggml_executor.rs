@@ -18,6 +18,8 @@ use crate::models::prepared_runtime_cache::{PreparedRuntimeCache, PreparedRuntim
 use crate::models::seq2seq_greedy_decode::*;
 use crate::{GgmlFamilyAdapterDescriptor, NativeAsrSession};
 
+mod batch;
+
 pub(crate) const EXECUTOR_ID: &str = "cohere-transcribe-v2.ggml.executor.v1";
 pub(crate) const ADAPTER_ID: &str = "cohere-transcribe-v2.ggml.v1";
 
@@ -25,6 +27,7 @@ pub(crate) const ADAPTER_ID: &str = "cohere-transcribe-v2.ggml.v1";
 pub(crate) struct CohereV2Executor {
     prepared: PreparedRuntimeCache<PreparedRuntime>,
     weight_owners: CohereV2WeightOwnerPool,
+    batch: batch::PendingSlices,
 }
 
 struct Decoder<'a> {
@@ -100,8 +103,7 @@ fn verbatim_decode_config(
 }
 
 fn transcribe(
-    cache: &PreparedRuntimeCache<PreparedRuntime>,
-    weight_owners: &CohereV2WeightOwnerPool,
+    executor: &CohereV2Executor,
     req: &GgmlAsrExecutionViewRequest<'_>,
 ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
     let fail = |reason: String| {
@@ -120,7 +122,7 @@ fn transcribe(
             lane.placement()
         )));
     }
-    let prepared = cache.get_or_try_insert_with(
+    let prepared = executor.prepared.get_or_try_insert_with(
         preflight.runtime_source(),
         PreparedRuntimeQuoteContext {
             model_architecture: req.selected_family.model_architecture,
@@ -160,7 +162,6 @@ fn transcribe(
     )
     .map_err(|e| fail(e.to_string()))?;
     let phrase_bias = req.request_options.phrase_bias.clone();
-    let owner = weight_owners.checkout(preflight, lane)?;
     let metadata = *metadata;
     let decode_policy_id = req.selected_family.decode_policy_id;
     let adapter_id = req.selected_family.adapter_id;
@@ -176,116 +177,129 @@ fn transcribe(
     let audio_duration_seconds =
         req.prepared_audio.samples_f32.len() as f32 / metadata.sample_rate_hz as f32;
 
-    // The actor is intentionally handed only this utterance's values. It owns
-    // the runner and loaded weights, while every graph, KV cache, decoder and
-    // evidence reference below is constructed and dropped for this call.
+    let input = SliceAudio { mel, state };
+    let decode = move |decoder: &mut dyn Seq2SeqGreedyDecodeStepExecutor| {
+        let result = run_builtin_seq2seq_decode_policy(
+            decode_policy_id,
+            &conf,
+            &prepared.tokenizer,
+            phrase_bias.as_ref(),
+            decoder,
+            &|ids| {
+                prepared.tokenizer.decode_text_token_ids(ids).map_err(|e| {
+                    Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+                        reason: e.to_string(),
+                    }
+                })
+            },
+            &control,
+            decode_work_progress.as_ref(),
+            unstable_decode_text.as_ref(),
+        )
+        .map_err(|e| {
+            GgmlAsrExecutionError::executor_failed(EXECUTOR_ID, adapter_id, e.to_string())
+        })?;
+        let text = result.text.trim().to_owned();
+        Ok(GgmlAsrExecutionResult {
+            transcription: Transcription::segment_if_nonempty(
+                text,
+                audio_duration_seconds,
+                Vec::new(),
+                language,
+            ),
+            carry_context: None,
+            decode_truncation: result.stop_reason.into_decode_truncation(None),
+        })
+    };
+    if req.request_options.concurrent_slice_width > 1
+        && let Some(context) =
+            crate::models::native_execution_services::current_native_execution_context()
+                .filter(|c| c.shares_execution_lane_with(c))
+    {
+        return executor.batch.execute(
+            req,
+            lane,
+            context,
+            metadata,
+            input,
+            &executor.weight_owners,
+            decode,
+        );
+    }
+
+    let owner = executor.weight_owners.checkout(preflight, lane)?;
     owner
         .call_mut_fallible(move |owner| {
-            transcribe_with_weight_owner(
-                owner,
-                mel,
-                metadata,
-                &prepared.tokenizer,
-                conf,
-                phrase_bias.as_ref(),
-                state,
-                decode_policy_id,
-                adapter_id,
-                language,
-                audio_duration_seconds,
-                control,
-                decode_work_progress,
-                unstable_decode_text,
-            )
+            let resident = input.state.cross_attention.resident_positions;
+            let encoded = input.encode(owner, metadata)?;
+            let cache = prepare_decoder(owner, &[encoded], metadata, resident)?;
+            decode(&mut Decoder {
+                runner: &mut owner.runner,
+                weights: &owner.weights,
+                cache,
+                evidence: None,
+            })
         })
-        .map_err(|error| fail(error.to_string()))?
+        .map_err(|e| fail(e.to_string()))?
 }
 
-#[allow(clippy::too_many_arguments)]
-fn transcribe_with_weight_owner(
-    owner: &mut CohereV2WeightOwner,
+struct SliceAudio {
     mel: frontend::CohereTranscribeMelFeatures,
-    metadata: super::runtime_contract::CohereV2ExecutionMetadata,
-    tokenizer: &crate::models::cohere::tokenizer::CohereTranscribeTokenizer,
-    conf: BuiltinSeq2SeqDecodePolicyConfigInput,
-    phrase_bias: Option<&crate::PhraseBiasConfig>,
     state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
-    decode_policy_id: &'static str,
-    adapter_id: &'static str,
-    language: Option<String>,
-    audio_duration_seconds: f32,
-    control: std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
-    unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
-) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-    let fail =
-        |reason: String| GgmlAsrExecutionError::executor_failed(EXECUTOR_ID, adapter_id, reason);
-    let graph_error =
-        |error| GgmlAsrExecutionError::from_ggml_cpu_graph_error(EXECUTOR_ID, adapter_id, error);
-    let CohereV2WeightOwner { runner, weights } = owner;
-    weights.record_receipt_reuse();
-    let encoded = graph::encode(
-        runner,
-        weights,
-        &mel.data,
-        mel.n_frames,
-        metadata.encoder_d_model,
-        metadata.encoder_layers,
-        metadata.fused_projections,
-    )
-    .map_err(graph_error)?;
-    if state.cross_attention.logical_positions != encoded.len() / metadata.decoder_d_model
-        || state.self_attention.resident_positions != graph::MAX_POSITIONS
-    {
-        return Err(fail(
-            "Cohere v2 decoded state and planned frame counts disagree".into(),
-        ));
+}
+
+fn graph_error(error: crate::ggml_runtime::GgmlCpuGraphError) -> GgmlAsrExecutionError {
+    GgmlAsrExecutionError::from_ggml_cpu_graph_error(EXECUTOR_ID, ADAPTER_ID, error)
+}
+
+impl SliceAudio {
+    fn encode(
+        self,
+        owner: &mut CohereV2WeightOwner,
+        metadata: super::runtime_contract::CohereV2ExecutionMetadata,
+    ) -> Result<Vec<f32>, GgmlAsrExecutionError> {
+        let Self { mel, state } = self;
+        let CohereV2WeightOwner { runner, weights } = owner;
+        weights.record_receipt_reuse();
+        let encoded = graph::encode(
+            runner,
+            weights,
+            &mel.data,
+            mel.n_frames,
+            metadata.encoder_d_model,
+            metadata.encoder_layers,
+            metadata.fused_projections,
+        )
+        .map_err(graph_error)?;
+        if state.cross_attention.logical_positions != encoded.len() / metadata.decoder_d_model
+            || state.self_attention.resident_positions != graph::MAX_POSITIONS
+        {
+            return Err(GgmlAsrExecutionError::executor_failed(
+                EXECUTOR_ID,
+                ADAPTER_ID,
+                "Cohere v2 decoded state and planned frame counts disagree",
+            ));
+        }
+        Ok(encoded)
     }
-    let cache = graph::AttentionCache::prepare(
-        runner,
-        weights,
-        &encoded,
+}
+
+fn prepare_decoder(
+    owner: &mut CohereV2WeightOwner,
+    encoded: &[Vec<f32>],
+    metadata: super::runtime_contract::CohereV2ExecutionMetadata,
+    resident: usize,
+) -> Result<graph::AttentionCache, GgmlAsrExecutionError> {
+    graph::AttentionCache::prepare(
+        &mut owner.runner,
+        &owner.weights,
+        encoded,
         metadata.decoder_layers,
-        state.cross_attention.resident_positions,
+        resident,
         metadata.fused_projections,
         metadata.fused_decoder_attention,
     )
-    .map_err(graph_error)?;
-    let mut decoder = Decoder {
-        runner,
-        weights,
-        cache,
-        evidence: None,
-    };
-    let result = run_builtin_seq2seq_decode_policy(
-        decode_policy_id,
-        &conf,
-        tokenizer,
-        phrase_bias,
-        &mut decoder,
-        &|ids| {
-            tokenizer.decode_text_token_ids(ids).map_err(|e| {
-                Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                    reason: e.to_string(),
-                }
-            })
-        },
-        &control,
-        decode_work_progress.as_ref(),
-        unstable_decode_text.as_ref(),
-    )
-    .map_err(|e| fail(e.to_string()))?;
-    let text = result.text.trim().to_owned();
-    Ok(GgmlAsrExecutionResult {
-        transcription: Transcription::segment_if_nonempty(
-            text,
-            audio_duration_seconds,
-            Vec::new(),
-            language,
-        ),
-        carry_context: None,
-        decode_truncation: result.stop_reason.into_decode_truncation(None),
-    })
+    .map_err(graph_error)
 }
 
 impl GgmlAsrViewExecutor for CohereV2Executor {
@@ -316,7 +330,7 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
         &self,
         req: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        transcribe(&self.prepared, &self.weight_owners, req)
+        transcribe(self, req)
     }
 }
 

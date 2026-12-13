@@ -660,6 +660,9 @@ pub struct GgmlAsrExecutionOptions {
     pub in_decoder_speakers: bool,
     pub longform: Option<LongFormOptions>,
     pub longform_chunk_count_hint: Option<usize>,
+    /// Number of independently admitted workers in this request's slice pool.
+    /// Zero outside a concurrent longform run.
+    pub(crate) concurrent_slice_width: usize,
     /// Auto-only performance hint set from the architecture descriptor when
     /// multi-chunk longform on Metal should use the CPU decoder. Explicit or
     /// provider-constrained accelerated requests must never set this field.
@@ -728,6 +731,7 @@ impl GgmlAsrExecutionOptions {
             in_decoder_speakers: false,
             longform,
             longform_chunk_count_hint: None,
+            concurrent_slice_width: 0,
             auto_prefer_cpu_decoder_for_multichunk_metal: false,
             serve_batch: crate::models::serve_batch_env::ServeBatchPolicy::serial(),
             runtime_build_identity: None,
