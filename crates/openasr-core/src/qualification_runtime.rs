@@ -353,16 +353,17 @@ pub fn execute_backend_qualification(
             "software Vulkan cannot populate a physical-device qualification cell".to_string(),
         ));
     }
-    let device_id = device
-        .device_id
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| {
-            QualificationRuntimeError::DevicePlacement(
-                "qualified GPU did not expose a stable physical device identity".to_string(),
-            )
-        })?
-        .to_string();
+    let device_id = qualification_device_id(
+        expected_provider,
+        device.device_id.as_deref(),
+        prepared.backend.manifest_sha256(),
+        || device.physical_memory_uuid(),
+    )
+    .ok_or_else(|| {
+        QualificationRuntimeError::DevicePlacement(
+            "qualified GPU did not expose a stable physical device identity".to_string(),
+        )
+    })?;
     let pci_vendor_id = device.pci_vendor_id.ok_or_else(|| {
         QualificationRuntimeError::DevicePlacement(
             "qualified GPU did not expose a PCI vendor identity".to_string(),
@@ -425,6 +426,30 @@ pub fn execute_backend_qualification(
     };
     evidence.validate_child_result(&evidence.preparation)?;
     Ok(evidence)
+}
+
+fn qualification_device_id(
+    provider: ExecutionProvider,
+    reported: Option<&str>,
+    manifest_sha256: &str,
+    read_memory_uuid: impl FnOnce() -> Option<[u8; 16]>,
+) -> Option<String> {
+    if let Some(id) = reported {
+        return (!id.trim().is_empty()).then(|| id.to_owned());
+    }
+    if provider != ExecutionProvider::Vulkan {
+        return None;
+    }
+    // Some Windows Vulkan drivers omit VK_EXT_pci_bus_info. The pinned
+    // backend only supplies a nonzero deviceUUID if it is unique in this
+    // instance. Scope its digest to the signed manifest, never expose the
+    // raw UUID or substitute the shared pipeline cache UUID for a device.
+    let uuid = read_memory_uuid().filter(|id| *id != [0; 16])?;
+    let digest = Sha256::new()
+        .chain_update(manifest_sha256)
+        .chain_update(uuid)
+        .finalize();
+    Some(format!("vulkan:sha256:{digest:x}"))
 }
 
 fn prepare_attested_backend_qualification(
@@ -1212,6 +1237,39 @@ fn verify_github_attestation(
 mod tests {
     use super::*;
     use crate::pull::InstalledBackendMaterializedFile;
+
+    #[test]
+    fn qualification_only_uses_a_memory_identity_for_vulkan_without_a_bus_id() {
+        use ExecutionProvider::{Cuda, Hip, Vulkan};
+        let no_query = || panic!("unexpected memory-domain query");
+        for provider in [Cuda, Hip, Vulkan] {
+            let pci = "0000:04:00.0";
+            assert_eq!(
+                qualification_device_id(provider, Some(pci), "a", no_query).as_deref(),
+                Some(pci)
+            );
+            assert_eq!(
+                qualification_device_id(provider, Some(" "), "a", no_query),
+                None
+            );
+        }
+        for provider in [Cuda, Hip] {
+            assert_eq!(qualification_device_id(provider, None, "a", no_query), None);
+        }
+        assert_eq!(qualification_device_id(Vulkan, None, "a", || None), None);
+        assert_eq!(
+            qualification_device_id(Vulkan, None, "a", || Some([0; 16])),
+            None
+        );
+        let identity = |key: &str, byte| {
+            qualification_device_id(Vulkan, None, key, || Some([byte; 16])).unwrap()
+        };
+        let first = identity("a", 1);
+        assert!(first.starts_with("vulkan:sha256:"));
+        assert_eq!(first, identity("a", 1));
+        assert_ne!(first, identity("a", 2));
+        assert_ne!(first, identity("b", 1));
+    }
 
     fn prepared_bundle(root: &Path, files: &[(&str, &[u8])]) -> PreparedQualificationArchive {
         let payload_root = root.join("payload");

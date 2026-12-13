@@ -196,6 +196,14 @@ impl GgmlBackendDevice {
         self.raw.as_ptr()
     }
 
+    pub(crate) fn physical_memory_uuid(&self) -> Option<[u8; 16]> {
+        // SAFETY: the device belongs to the process-resident ggml registry.
+        let memory =
+            unsafe { super::backend_memory::BackendMemoryAbi::from_device(self.raw.as_ptr()) }
+                .ok()?;
+        physical_memory_uuid(memory.domains().ok()?.into_iter().map(|domain| domain.id))
+    }
+
     /// Whether this device can execute a `mul_mat` whose weight operand has
     /// `weight_ggml_type` (f32 activations). This is the load-time correctness
     /// probe for the single-backend direct-run lane (design S3): that lane drops
@@ -1996,6 +2004,22 @@ pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
     devices
 }
 
+fn physical_memory_uuid(
+    domains: impl Iterator<Item = ffi::GgmlBackendMemoryDomainIdV1>,
+) -> Option<[u8; 16]> {
+    let mut ids = domains
+        .filter(|domain| {
+            matches!(
+                domain.kind,
+                ffi::GGML_BACKEND_MEMORY_DOMAIN_DEVICE_LOCAL
+                    | ffi::GGML_BACKEND_MEMORY_DOMAIN_UNIFIED
+            )
+        })
+        .map(|domain| domain.physical_device_uuid);
+    let first = ids.next()?;
+    (first != [0; 16] && ids.all(|id| id == first)).then_some(first)
+}
+
 /// Optional backend hardware fact queried through ggml's shared no-throw
 /// adapter. Older plugins remain ABI-safe and report zero/unknown.
 pub(crate) unsafe fn device_pci_vendor_id(device: NonNull<c_void>) -> Option<u32> {
@@ -2110,6 +2134,44 @@ unsafe fn cstr_lossy(value: *const c_char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_memory_identity_requires_one_consistent_nonzero_gpu_uuid() {
+        let local = ffi::GgmlBackendMemoryDomainIdV1 {
+            kind: ffi::GGML_BACKEND_MEMORY_DOMAIN_DEVICE_LOCAL,
+            heap_index: 0,
+            physical_device_uuid: [7; 16],
+        };
+        let unified = ffi::GgmlBackendMemoryDomainIdV1 {
+            kind: ffi::GGML_BACKEND_MEMORY_DOMAIN_UNIFIED,
+            heap_index: 1,
+            ..local
+        };
+        let host = ffi::GgmlBackendMemoryDomainIdV1 {
+            kind: ffi::GGML_BACKEND_MEMORY_DOMAIN_HOST_PINNED,
+            physical_device_uuid: [9; 16],
+            ..local
+        };
+        assert_eq!(
+            physical_memory_uuid([local, unified, host].into_iter()),
+            Some([7; 16])
+        );
+        assert_eq!(physical_memory_uuid([unified].into_iter()), Some([7; 16]));
+        assert_eq!(physical_memory_uuid([host].into_iter()), None);
+        assert_eq!(physical_memory_uuid(std::iter::empty()), None);
+        for id in [[0; 16], [8; 16]] {
+            let different = ffi::GgmlBackendMemoryDomainIdV1 {
+                physical_device_uuid: id,
+                ..unified
+            };
+            assert_eq!(physical_memory_uuid([local, different].into_iter()), None);
+        }
+        let missing = ffi::GgmlBackendMemoryDomainIdV1 {
+            physical_device_uuid: [0; 16],
+            ..local
+        };
+        assert_eq!(physical_memory_uuid([missing].into_iter()), None);
+    }
 
     #[test]
     fn bundled_backend_directory_prefers_exact_abi_scoped_bundle() {

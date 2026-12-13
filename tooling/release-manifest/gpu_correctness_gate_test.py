@@ -1907,6 +1907,62 @@ class GpuCorrectnessGateTests(unittest.TestCase):
             self.assertTrue(semantics["capture_generation_consumed"])
             GATE._require_trace_capture_policy(path, semantics, "enabled")
 
+            # The encoder/prefill path opts out in the native cgraph. Bind
+            # both ABI observations and the drop of that exact generation.
+            events = [event for event in events if not (
+                event.get("graph_instance") == 20
+                and event["event"] == "capture_executable_created"
+            )]
+            for event in events:
+                if event.get("graph_instance") == 20 and event["event"] == "capture_state_observed":
+                    event.update(graph_tracked=False, executable_present=False)
+                    del event["capture_enabled"]
+            events.append({
+                "schema": "openasr.ggml-graph-lifecycle.v1", "event": "dropped",
+                "graph_instance": 20, "graph_generation": 21, "sequence": sequence + 1,
+                "provider": "hip", "device": "HIP0",
+            })
+
+            def validate(rows):
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows), newline="")
+                summary = GATE.parse_trace_artifact(path)
+                GATE._require_trace_capture_policy(path, summary, "enabled")
+
+            validate(events)
+            # Bind output to the successful first compute. Starting a replay,
+            # then abandoning or poisoning it, cannot prove consumption.
+            for poison in (False, True):
+                partial = []
+                for event in events:
+                    if event.get("graph_instance") == 1 and event["sequence"] > 12:
+                        continue
+                    if "compute" in event:
+                        event = {**event, "compute": {
+                            **event["compute"], "compute_sequence": 1, "output_generation": 5,
+                        }}
+                    partial.append(event)
+                    if poison and event.get("sequence") == 12:
+                        partial.append({
+                            "schema": "openasr.ggml-graph-lifecycle.v1", "event": "poisoned",
+                            "graph_instance": 1, "graph_generation": 2, "sequence": 13,
+                            "provider": "hip", "device": "HIP0", "reason": "compute_failed",
+                        })
+                with self.subTest(poison=poison), self.assertRaises(GATE.MatrixError):
+                    validate(partial)
+            for phase in ("before_compute", "after_compute", "dropped"):
+                with self.subTest(missing=phase), self.assertRaises(GATE.MatrixError):
+                    validate([event for event in events if not (
+                        event.get("graph_instance") == 20
+                        and event.get("phase", event["event"]) == phase
+                    )])
+            for change in ({"event": "existing_graph_observed"}, {"scheduler_enabled": True}):
+                with self.subTest(change=change), self.assertRaises(GATE.MatrixError):
+                    validate([
+                        {**event, **change}
+                        if event.get("graph_instance") == 20 and event["event"] == "created"
+                        else event for event in events
+                    ])
+
     def test_capture_disabled_policy_requires_observed_native_disablement(self) -> None:
         events = [json.loads(line) for line in trace_content("hip", "HIP0", "reuse").splitlines()]
         events = [

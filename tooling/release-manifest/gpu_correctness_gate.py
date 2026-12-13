@@ -738,6 +738,7 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                 ):
                     raise MatrixError(f"{path} contains a duplicate or malformed graph attachment")
                 graph_states[key] = {
+                    "fresh_direct": kind == "created" and not event["scheduler_enabled"],
                     "prepare": prepare_generation,
                     "input": None,
                     "active_compute": None,
@@ -753,7 +754,8 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                     "last_capture_phase": None,
                     "capture_executable_present": False,
                     "capture_present_observed": False,
-                    "compute_captures": [],
+                    "active_replay": False,
+                    "replayed": False,
                     "poisoned": False,
                     "dropped": False,
                     "last_compute": 0,
@@ -887,7 +889,7 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                 if state["capture_before_pending"]:
                     state["capture_before_computes"].add(compute)
                     state["capture_before_pending"] = False
-                state["compute_captures"].append(state["capture"])
+                state["active_replay"] = state["capture"] is not None
             elif kind == "compute_completed":
                 compute = event.get("compute_sequence")
                 output = event.get("output_generation")
@@ -901,6 +903,7 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                 ):
                     raise MatrixError(f"{path} contains an unmatched compute completion")
                 state["active_compute"] = None
+                state["replayed"] |= state["active_replay"]
                 state["last_compute"] = compute
                 state["latest_output"] = output
                 state["completed"][compute] = output
@@ -1018,6 +1021,9 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         raise MatrixError(
             f"{path} has no single graph generation with a complete observed compute/read lifecycle"
         )
+    if any(state["active_compute"] is not None or state["capture_before_pending"]
+           for state in graph_states.values()):
+        raise MatrixError(f"{path} unfinished compute or unpaired capture observation")
     computed_states = [
         state for state in graph_states.values() if state["last_compute"] > 0
     ]
@@ -1030,6 +1036,16 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             raise MatrixError(
                 f"{path} does not contain one backend capture observation before and after every completed compute"
             )
+        # Capture is opt-in per graph. A one-shot graph reports native support
+        # and an untracked pair around its only compute. Never infer opt-out
+        # from missing events, a persistent graph or an incomplete lifetime.
+        if state["capture_supported"] and not state["graph_tracked"] and not (
+            state["fresh_direct"]
+            and state["dropped"]
+            and not state["poisoned"]
+            and set(state["completed"]) == {1}
+        ):
+            raise MatrixError(f"{path} untracked graph lacks a complete one-shot lifetime")
     capture_state_modes = {
         (state["capture_supported"], state["graph_tracked"], state["capture_enabled"])
         for state in computed_states
@@ -1059,8 +1075,7 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             state["capture"] is not None for state in graph_states.values()
         ),
         "capture_generation_consumed": any(
-            any(generation is not None for generation in state["compute_captures"])
-            for state in graph_states.values()
+            state["replayed"] and not state["poisoned"] for state in computed_states
         ),
         "output_read_bytes": {ref: value[1] for ref, value in output_reads.items()},
     }
@@ -1366,7 +1381,10 @@ def _require_trace_capture_policy(
             computed_graphs == 0
             or observed_graphs != computed_graphs
             or paired_computes == 0
-            or observed_modes != {(True, True, True)}
+            or observed_modes not in (
+                {(True, True, True)},
+                {(True, True, True), (True, False, None)},
+            )
             or not executable_present
             or not capture_observed
             or not capture_consumed

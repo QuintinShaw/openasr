@@ -126,7 +126,7 @@ The six final artifacts passed the publisher’s staging identity check with a 4
 | Metal | Yes | Yes | Yes | M1 Metal placement was observed. The six measured packs ran the holdout and long-form fixture. |
 | CUDA | Yes | Yes | Yes | Full and Nano Q8_0 and Q4_K completed the default whole-file path on physical Tesla T4 with full-device placement and zero normalized edits. Final-build FP16 coverage on this backend remains open. |
 | Vulkan | Yes | Yes | Yes | Full and Nano Q8_0 and Q4_K completed the default whole-file path on physical Tesla T4 with full-device placement and zero normalized edits. Final-build FP16 coverage on this backend remains open. |
-| HIP | No | No | No | The family inventory does not advertise HIP. Add the route and measure parity and placement before enabling it. |
+| HIP | Core only | JFK only | Placement | On a Windows Radeon RX 9060 XT, Full and Nano in FP16, Q8_0 and Q4_K matched the normalized JFK reference. All observed compute nodes ran on ROCm (3,281 for Full and 1,657 for Nano). This isolated test does not qualify a release package or other GPU targets. |
 
 On Windows Server 2025 x64 (AMD EPYC 9V45), an unsigned neutral archive built at `4dc064c5f` loaded its bundled CPU backend. Full and Nano in Q8_0 and Q4_K each matched the normalized JFK and 69.35 s references offline. All four long-form runs split at 32.2 s and 63.2 s. A second Windows runner used the same executable and a signed preview catalog. In four empty model stores, `openasr pull <model>` selected Q8_0 and `openasr pull <model>:q4` selected Q4_K. Each private Hugging Face download matched the catalog digest and produced the JFK reference offline. Windows GPU execution and FP16 remain unverified.
 

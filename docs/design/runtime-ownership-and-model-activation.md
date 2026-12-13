@@ -145,6 +145,14 @@ artifact hashes, and attestations before loading anything. Windows file handles
 deny write/delete sharing from the final rehash through provider execution;
 directory components reject symlinks, junctions, and reparse points.
 
+Hardware qualification requires both a physical device identity and a PCI
+vendor. Windows HIP resolves the adapter by its nonzero LUID through DXGI.
+When Vulkan omits the PCI bus address, the child may use a unique, nonzero
+physical device UUID from the backend memory domain. The receipt carries
+only a digest scoped to the signed manifest. The pipeline cache UUID
+identifies a capability target and cannot establish physical identity.
+Missing or conflicting hardware evidence still blocks qualification.
+
 GitHub CLI is currently part of the qualification-host trusted computing base
 for Sigstore bundle verification. The runner resolves `gh.exe` once to an
 absolute non-linked file, holds a deny-write/delete handle, records its version
