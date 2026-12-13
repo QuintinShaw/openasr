@@ -221,7 +221,7 @@ fn transcribe(
     if req.request_options.concurrent_slice_width > 1
         && let Some(context) =
             crate::models::native_execution_services::current_native_execution_context()
-                .filter(|c| c.shares_execution_lane_with(c))
+                .filter(|c| c.permits_shared_slices())
     {
         return executor
             .batch

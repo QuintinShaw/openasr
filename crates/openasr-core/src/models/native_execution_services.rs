@@ -686,6 +686,13 @@ pub(crate) struct NativeExecutionContext {
 }
 
 impl NativeExecutionContext {
+    /// Slice cohorts are minted once per pipeline. Without one, unrelated
+    /// requests could look identical even when they reuse a control object.
+    /// Receipt collectors require one graph per attempt.
+    pub(crate) fn permits_shared_slices(&self) -> bool {
+        self.activation_reservation_cohort.is_some() && self.receipt.is_none()
+    }
+
     /// Stable execution-lane equality for a shared worker/engine key. The
     /// request-local failure sink is intentionally excluded: two jobs may
     /// share an engine only when their scope, broker, backend and placement
@@ -3920,6 +3927,29 @@ mod tests {
         assert_eq!(
             second.runtime_receipts().snapshot().scope_id,
             second.scope_id()
+        );
+    }
+
+    #[test]
+    fn shared_slices_require_the_same_explicit_activation_cohort() {
+        let services = test_native_execution_services();
+        let candidate = cpu_candidate();
+        let capture = |cohort| {
+            let _parent = install_activation_reservation_context(cohort);
+            let _attempt = install_execution_candidate_attempt(
+                services.as_ref(),
+                &candidate,
+                ExecutionCandidateFailureSink::new(),
+            );
+            current_native_execution_context().unwrap()
+        };
+        assert!(!capture(None).permits_shared_slices());
+        let group = Some(ActivationReservationContext::mint());
+        let first = capture(group);
+        assert!(first.permits_shared_slices());
+        assert!(first.shares_execution_lane_with(&capture(group)));
+        assert!(
+            !first.shares_execution_lane_with(&capture(Some(ActivationReservationContext::mint())))
         );
     }
 
