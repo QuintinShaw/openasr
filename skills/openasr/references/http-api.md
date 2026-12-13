@@ -110,7 +110,7 @@ Behavior of each OpenAI `audio/transcriptions` request parameter:
 | `prompt` | Forwarded to the model; families without prompt support reject it with an explicit error instead of ignoring it. |
 | `response_format` | `json` (default), `text`, `srt`, `vtt`, `verbose_json` supported; `markdown` is an OpenASR extension. `diarized_json` is not supported (use the `diarize=true` extension field and read per-segment `speaker`). |
 | `timestamp_granularities[]` | `segment` (always present) and `word` supported; `word_aligned` is an OpenASR extension that requires the forced-aligner capability pack and fails closed when it is missing. Unlike OpenAI, `verbose_json` is not strictly required. |
-| `stream` (form field) | Rejected with a 400 and an actionable message. OpenAI SDK `stream=True` cannot work because the SSE protocol is OpenASR's, not `transcript.text.*` events -- see "Streaming" below. |
+| `stream` (form field) | `true` returns 400 with an actionable message. Explicit `false` is accepted. OpenAI SDK `stream=True` cannot work because the SSE protocol is OpenASR's, not `transcript.text.*` events -- see "Streaming" below. |
 | `temperature` | Accepted and ignored (decoding is deterministic greedy). |
 | `include[]` (`logprobs`) | Accepted and ignored; no logprobs in responses. |
 | `chunking_strategy` | Accepted and ignored; long-form segmentation is automatic and tunable via the OpenASR `segment_mode`/`vad_*` extension fields. |
@@ -190,10 +190,12 @@ Loopback needs no credential by default. To require one anyway:
 openasr apikey create --name "my-agent"   # plaintext shown exactly once
 ```
 
-Once any key exists, every request except `GET /health` needs
+On a manual loopback server started with keys, every request except `GET /health` needs
 `Authorization: Bearer oasr_sk_...` (the OpenAI SDK sends this automatically
 when the key is passed as `api_key`). `openasr apikey list` / `revoke`
-manage keys; revoking the last key returns to the key-free default.
+manage keys. A manually started server loads the keys at startup. Verify
+the running instance after changes and arrange an authorized restart if needed.
+The Desktop-managed daemon does not use these manual API keys. Keep keys out of logs and chat.
 
 API keys are a loopback-only convenience: binding to a non-loopback address
 always requires TLS + device pairing (`--tls-self-signed

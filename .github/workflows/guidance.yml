@@ -1,0 +1,27 @@
+name: Guidance contracts
+on:
+  pull_request:
+    paths:
+      - AGENTS.md
+      - docs/MODEL_ONBOARDING.md
+      - docs/design/model-*.md
+      - docs/format/OASR_PACKAGE_CONTRACT_V1.md
+      - skills/openasr/**
+      - crates/openasr-core/src/models/retired_guidance.txt
+      - crates/openasr-core/src/models/family_source_gates.rs
+      - tooling/check_guidance*.py
+      - .github/workflows/guidance.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  guidance:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s tooling -p check_guidance_test.py
+      - run: python3 tooling/check_guidance.py

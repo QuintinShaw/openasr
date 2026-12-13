@@ -504,29 +504,17 @@ fn retired_family_apis_cannot_return_to_agent_guidance() {
         .parent()
         .and_then(Path::parent)
         .expect("openasr-core lives under <repo>/crates");
-    let guidance = [
-        repo_root.join("AGENTS.md"),
-        repo_root.join("docs/MODEL_ONBOARDING.md"),
-        repo_root.join("docs/design/model-onboarding-contract.md"),
-        repo_root.join("docs/design/model-family-lifecycle.md"),
-    ];
-    let forbidden = [
-        "OpenAsrFamilyIntegrationDescriptor",
-        "GgmlAsrRuntimeSourcePreflight",
-        "FamilyDefinitionRegistry",
-        "GgmlFamilyRegistry",
-        "ggml_family_registry",
-        "BUILTIN_COMPONENT_DESCRIPTORS",
-        "_runtime_descriptor_v1",
-        "materialize_builtin_executor_component",
-        "shared_decode_driver",
-        "block_stack: None",
-    ];
+    let policy = include_str!("retired_guidance.txt").replace("\r\n", "\n");
+    let (guidance, forbidden) = policy
+        .trim()
+        .split_once("\n\n")
+        .expect("expected paths and retired symbols separated by a blank line");
     let mut violations = Vec::new();
-    for path in guidance {
+    for name in guidance.lines() {
+        let path = repo_root.join(name);
         let source = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        for symbol in forbidden {
+        for symbol in forbidden.lines() {
             if source.contains(symbol) {
                 violations.push(format!("{} contains {symbol}", path.display()));
             }

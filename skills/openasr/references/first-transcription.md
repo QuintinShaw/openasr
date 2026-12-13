@@ -2,7 +2,7 @@
 
 Use the same absolute executable path that printed this guide wherever an
 example says `openasr`. Use absolute input and output paths. Choose a new
-output file unless the user requested replacement. For offline-only tasks set
+output file unless the user requested replacement. Until network use is approved, set
 `OPENASR_OFFLINE=1` in the command environment for discovery and execution,
 including when the user has configured a remote catalog. A custom remote
 catalog needs a previously verified local cache for exact offline lookup.
@@ -30,8 +30,9 @@ catalog needs a previously verified local cache for exact offline lookup.
    - Offline only: report the missing pack and stop. If the user supplied
      the matching local pack, use it directly as above.
    - Download approved: run `openasr pull REF` for the agreed quant, then
-     list again. Exit 4 from transcription means the selected model is
-     missing. Return to inventory; do not retry with automatic consent.
+     list again. On exit 4 inspect the reported reason: the selected model
+     or a capability may be missing, or a license may require acceptance.
+     Recheck inventory and permissions. Never retry with automatic consent.
 4. Run once, substituting the installed reference and paths:
 
    ```sh

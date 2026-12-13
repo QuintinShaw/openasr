@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
-# Publish the public OpenASR model catalog projection to Cloudflare.
-#
-# This hosts only entries that have passed the public-listing gate
-# (`public: true`) on catalog.openasr.org. Staged/private entries remain committed
-# locally but are not exposed through the public catalog URL consumed by released
-# clients. Model WEIGHTS are unaffected — they stay on Hugging Face.
+# Sign the public catalog projection locally. Deployment requires a separate
+# authorized release workflow. Staged entries stay out of this projection.
 #
 #   publish_catalog.sh [--dry-run] [--summary-json path] [--summary-md path] [--strict-evidence]
 set -euo pipefail
@@ -246,7 +242,7 @@ fi
 
 # Sign + refresh the committed catalog artifacts. Signing stays LOCAL (the seed
 # never leaves this machine); deployment is handled by the deploy-catalog CI
-# workflow when the committed catalog.public.* is pushed (CLOUDFLARE_API_TOKEN).
+# workflow called by the release orchestrator after candidate validation.
 #
 # Sign the FULL catalog too so the bundled-signature gate stays green after a
 # regenerate; the public projection is what the binary embeds and Cloudflare serves.
@@ -268,5 +264,4 @@ python3 "$SCRIPT_DIR/check_catalog_consistency.py"
 write_summary "1"
 
 log "signed full + public catalog at epoch $CATALOG_EPOCH ($PUBLIC_COUNT public model(s))"
-log "next: commit model-registry/{catalog.json,catalog.signature.json,catalog.public.json,catalog.public.signature.json} and push"
-log "-> the deploy-catalog workflow then deploys the public catalog to https://$CATALOG_TARGET"
+log "review signed artifacts locally; commit, push and release require separate approval"

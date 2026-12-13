@@ -1,6 +1,9 @@
 # OpenASR workflows
 
-Use the executable selected during setup for every command. For offline tasks, add `--offline` to transcribe, align, and live, including when requesting a capability pack.
+Use the executable selected during setup for every command. Until explicitly approved, set `OPENASR_OFFLINE=1` for discovery and pass
+`--offline` for execution. Alignment, native subtitle export and diarization
+can trigger capability downloads. Identify missing packs and obtain consent
+before downloading. Obtain separate acceptance of any restricted license.
 
 ## Quick decision guide
 
@@ -14,11 +17,12 @@ Use the executable selected during setup for every command. For offline tasks, a
 ## Transcribing files
 
 ```bash
-openasr transcribe audio.wav --model whisper-small --format json
+openasr transcribe audio.wav --model whisper-small --offline --format json
 ```
 
 - Multiple inputs or a directory: pass several paths or a directory; supply
   `-o/--output <dir>` to write the requested formats per input. Use a fresh output directory.
+  Check for duplicate output names across input directories first.
   On partial failure keep completed files, report failed inputs, and retry
   only those inputs after correcting the cause. Add `--continue-on-error`
   when the user wants the remaining files processed; failures still give a
@@ -49,8 +53,9 @@ openasr align audio.wav --transcript script.txt --offline --format srt -o audio.
 ```
 
 Force-aligns a user-provided plain-text manuscript onto audio (no ASR).
-Requires the Qwen3-ForcedAligner pack; this command is consent to install it
-unless `--offline`. `--language` is optional (defaults to `en`); Japanese and
+Requires the Qwen3-ForcedAligner pack. Without `--offline` the CLI can
+install it automatically. A request to align audio does not authorize a download.
+`--language` is optional (defaults to `en`); Japanese and
 Korean fail closed by language tag (`ja`/`jp`/`ko`/`kr`) and by script
 (hiragana/katakana/hangul) even if the hint is `en`. `-f` accepts the same
 formats as `transcribe` (`json` default). Punctuation and casing stay in the
@@ -61,8 +66,8 @@ path as `transcribe`. Do not pass `--benchmark` — that flag is transcribe-only
 
 Common failure modes:
 
-- "model not installed" in a non-interactive shell: add `-y` (install) or
-  `--offline` (fail closed) depending on the user's intent -- do not assume.
+- Missing model or capability: keep offline mode, identify the exact pack
+  and ask for approval before installing. Never infer consent from a flag.
 - Unsupported audio container without `ffmpeg`: install `ffmpeg` or convert
   first (`ffmpeg -i in.mp4 -ac 1 -ar 16000 -c:a pcm_s16le out.wav`).
 - A partially-supported model/format combination returns an explicit error
@@ -87,6 +92,8 @@ events are provisional and revisions can replace earlier text. Plain text
 output prints finals and revisions. See `openasr live --help` for devices.
 
 ## Managing models
+
+Before removal, identify the installed pack and impact and obtain confirmation.
 
 ```bash
 openasr search              # browse the full catalog

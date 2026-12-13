@@ -19,7 +19,7 @@ user-facing *extension contract*; they are not the same check.
 bytes, never by extension:
 
 1. `GGUF` magic is accepted (the `.oasr` v1 payload is standard GGUF bytes).
-2. `OASR` magic is reserved for a future real container and is rejected today.
+2. `OASR` magic is a reserved probe result. Runtime validation rejects it.
 3. Any other/unknown magic fails closed.
 
 This reader is intentionally extension-agnostic so internal GGUF test fixtures
@@ -37,21 +37,15 @@ Public producers and consumers gate on the filename extension via
 
 ## OpenASR Metadata Keys (GGUF KV)
 
-OpenASR `.oasr` v1 packages carry these GGUF metadata keys (defined in
-`crates/openasr-core/src/models/oasr_metadata.rs`):
+The shared writer in `crates/openasr-core/src/models/oasr_metadata.rs`
+sets `openasr.package.version` to the string `"1"` and writes
+`general.architecture` for both routes.
 
-- `openasr.package.version`
-- `openasr.model.family`
-- `openasr.model.architecture`
-- `openasr.runtime.min_version`
-- `openasr.audio.frontend`
-- `openasr.decode.policy`
-
-Required value contract:
-
-- `openasr.package.version` must be string `"1"` (`OASR_PACKAGE_VERSION_V1`).
-- Other keys are string-typed OpenASR descriptors consumed by the loader and
-  runtime selection layers.
+ASR envelopes also carry `openasr.model.family`, `openasr.model.architecture`,
+`openasr.audio.frontend`, `openasr.decode.policy` and the tokenizer identity
+from the architecture descriptor. Auxiliary envelopes omit ASR-only fields.
+The current writer does not require an `openasr.runtime.min_version` key.
+Check catalog compatibility independently of the package envelope.
 
 Optional feature metadata:
 

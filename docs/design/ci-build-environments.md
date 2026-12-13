@@ -85,9 +85,8 @@ A failed rust-cache step is not a rollback trigger. Re-run the job.
 ## Forks and `packages:write`
 
 Image publish workflows need `packages: write` to push to
-`ghcr.io/quintinshaw/...`. Forks do not receive that permission on the
-canonical package namespace, so a fork PR that only touches
-`.github/ci/linux-*` will fail the publish job. That is expected. Routine
+`ghcr.io/quintinshaw/...`. The CPU image workflow runs on manual dispatch or pushes touching
+the specified build inputs. A fork pull request alone does not publish an image.
 The CPU build-image consumers (`ci.yml`, `family-regression.yml`,
 `public-hf-e2e.yml`, and `serve-batch-parity.yml`) only *pull* the
 already-published image; they do not publish it. `docker-smoke.yml` builds the

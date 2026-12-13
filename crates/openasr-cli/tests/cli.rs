@@ -482,6 +482,42 @@ fn offline_agent_discovery_and_file_transcription_do_not_contact_a_remote_catalo
 }
 
 #[test]
+fn offline_prevents_automatic_pull_across_flag_and_environment_sources() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = format!("https://{}/catalog.json", listener.local_addr().unwrap());
+    for (offline_env, yes_env) in [(false, false), (true, false), (false, true), (true, true)] {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = openasr_with_home(home.path());
+        command
+            .env("OPENASR_CATALOG_URL", &source)
+            .env("NO_PROXY", "*")
+            .arg("transcribe")
+            .arg(sample_wav_fixture_path())
+            .args(["--model", "whisper-small"]);
+        if offline_env {
+            command.env("OPENASR_OFFLINE", "1");
+        } else {
+            command.arg("--offline");
+        }
+        if yes_env {
+            command.env("OPENASR_ASSUME_YES", "1");
+        } else {
+            command.arg("--yes");
+        }
+        command
+            .timeout(std::time::Duration::from_secs(10))
+            .assert()
+            .code(4)
+            .stderr(predicate::str::contains("offline"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
 fn agent_show_reports_pull_requirements_before_consent() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("catalog.json");

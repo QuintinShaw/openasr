@@ -2946,6 +2946,11 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
 
 type MixedOutputs = (Vec<Vec<f32>>, Vec<Vec<i32>>);
 
+enum IndexReadback {
+    Independent,
+    GreedyInputs,
+}
+
 /// A graph output paired with proof minted only after the corresponding
 /// native compute completed and its output readback succeeded. Evidence is
 /// absent when no request-local graph lifecycle collector is installed.
@@ -8853,7 +8858,9 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
         i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
     ) -> Result<(Vec<Vec<f32>>, Vec<Vec<i32>>), GgmlCpuGraphError> {
-        Ok(self.compute_mixed_outputs(f32_outputs, i32_outputs)?.value)
+        Ok(self
+            .compute_mixed_outputs(f32_outputs, i32_outputs, IndexReadback::Independent)?
+            .value)
     }
 
     /// Bind each vocabulary row to the compute that produced it. The
@@ -8872,7 +8879,11 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             .ok_or(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "greedy block logit count overflow",
             })?;
-        let output = self.compute_mixed_outputs(&[(logits, length)], &[(inputs, count)])?;
+        let output = self.compute_mixed_outputs(
+            &[(logits, length)],
+            &[(inputs, count)],
+            IndexReadback::GreedyInputs,
+        )?;
         let ((mut rows, mut ids), evidence) = output.into_raw_parts();
         if self.lifecycle.is_some() && evidence.is_none() {
             return Err(
@@ -8893,6 +8904,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         &mut self,
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
         i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
+        index_readback: IndexReadback,
     ) -> Result<GgmlComputeOutput<MixedOutputs>, GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
         if f32_outputs.is_empty() && i32_outputs.is_empty() {
@@ -8991,7 +9003,13 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     output_nbytes,
                 )
             };
-            self.finish_output_read(status, output_nbytes)?;
+            // Greedy IDs are decoder inputs. Only the logits are a selection buffer.
+            match index_readback {
+                IndexReadback::Independent => {
+                    self.finish_output_read(status, output_nbytes)?;
+                }
+                IndexReadback::GreedyInputs => self.finish_readback_status(status)?,
+            }
             i32_results.push(values);
         }
 
@@ -20157,6 +20175,121 @@ mod tests {
             g.compute_output_f32(out, 12).unwrap(),
             [0., 0., 0., 0., 7., 9., 7., 9., 0., 0., 0., 0.]
         );
+    }
+
+    #[test]
+    fn greedy_block_binds_only_the_score_buffer_and_checks_the_ids() {
+        for width in [2, 1] {
+            reset_test_tensor_readback_count();
+            reset_test_compute_gate_attempt_count();
+            let collector = GgmlGraphLifecycleCollector::new();
+            let _guard = collector.install();
+            let mut runner =
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+            let mut g = runner.start_graph();
+            let scores = g.new_tensor_2d_f32(width, 2, "scores").unwrap();
+            g.set_input(scores).unwrap();
+            let ids = g.greedy_proposal_index(scores).unwrap();
+            g.set_output(scores).unwrap();
+            g.set_output(ids).unwrap();
+            g.prepare_outputs_for_upload(&[scores, ids]).unwrap();
+            let values = &[1.0, 3.0, 4.0, 0.0][..width * 2];
+            g.set_f32_slice(scores, values, "scores").unwrap();
+            let (rows, inputs) = g.compute_greedy_block(scores, ids, width, 2).unwrap();
+            let (actual, evidence) = rows.into_parts();
+            assert_eq!(actual, values);
+            assert_eq!(inputs, if width == 2 { [1, 0] } else { [0, 0] });
+            assert_eq!(test_tensor_readback_count(), 2);
+            assert_eq!(test_compute_gate_attempt_count(), 1);
+            let reads: Vec<_> = collector
+                .snapshot()
+                .events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    GgmlGraphLifecycleEventKind::OutputRead {
+                        bytes,
+                        compute_sequence,
+                        output_generation_consumed,
+                    } => Some((
+                        bytes,
+                        (
+                            e.graph_instance,
+                            e.graph_generation,
+                            compute_sequence,
+                            output_generation_consumed,
+                        ),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let witnesses = evidence.unwrap();
+            assert_eq!(witnesses.len(), 2);
+            assert_eq!(
+                reads,
+                [(
+                    std::mem::size_of_val(values) as u64,
+                    witnesses[0].compute_identity()
+                )]
+            );
+            for (index, row) in witnesses.iter().enumerate() {
+                assert_eq!(row.compute_identity(), reads[0].1);
+                assert_eq!((row.identity_tuple().4, row.identity_tuple().5), (index, 2));
+            }
+
+            install_test_tensor_readback_status_override(ffi::GGML_STATUS_EXECUTION_FAILED);
+            super::TEST_TENSOR_READBACK_STATUS_DELAY.with(|delay| delay.set(1));
+            assert!(matches!(
+                g.compute_greedy_block(scores, ids, width, 2),
+                Err(GgmlCpuGraphError::ExecutionFailed)
+            ));
+            assert!(collector.snapshot().events.iter().any(|e| matches!(
+                e.kind,
+                GgmlGraphLifecycleEventKind::Poisoned {
+                    reason: super::super::GgmlGraphPoisonReason::ReadbackFailed
+                }
+            )));
+            assert!(matches!(
+                g.compute_greedy_block(scores, ids, width, 2),
+                Err(GgmlCpuGraphError::GraphSessionPoisoned)
+            ));
+            assert_eq!(test_tensor_readback_count(), 4);
+            assert_eq!(test_compute_gate_attempt_count(), 2);
+        }
+    }
+
+    #[test]
+    fn independent_mixed_outputs_keep_their_readbacks() {
+        let collector = GgmlGraphLifecycleCollector::new();
+        let _guard = collector.install();
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut g = runner.start_graph();
+        let scores = g.new_tensor_2d_f32(2, 1, "scores").unwrap();
+        g.set_input(scores).unwrap();
+        let ids = g.top1_argmax_first_max(scores).unwrap();
+        g.set_output(scores).unwrap();
+        g.set_output(ids).unwrap();
+        g.prepare_outputs_for_upload(&[scores, ids]).unwrap();
+        g.set_f32_slice(scores, &[1.0, 2.0], "scores").unwrap();
+        let (values, indices) = g
+            .compute_outputs_f32_i32(&[(scores, 2)], &[(ids, 1)])
+            .unwrap();
+        assert_eq!(values, [vec![1.0, 2.0]]);
+        assert_eq!(indices, [vec![1]]);
+        assert_eq!(
+            g.compute_outputs_f32_i32(&[], &[(ids, 1)]).unwrap().1,
+            [vec![1]]
+        );
+        let bytes: Vec<_> = collector
+            .snapshot()
+            .events
+            .iter()
+            .filter_map(|e| match e.kind {
+                GgmlGraphLifecycleEventKind::OutputRead { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bytes, [8, 4, 4]);
     }
 
     #[test]

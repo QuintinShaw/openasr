@@ -640,7 +640,7 @@ impl NativeExecutionReceiptCollector {
         state.trace_process_id = Some(std::process::id());
     }
 
-    /// Opt into complete native graph events without storing vocabulary rows.
+    /// Opt into complete native graph events and token rankings without storing vocabulary rows.
     /// Call before execution; previously omitted operations are never rebuilt.
     pub fn enable_full_graph_trace(&self) {
         self.graph_lifecycle.enable_full_compute_trace();
@@ -789,38 +789,13 @@ impl NativeExecutionReceiptCollector {
         is_eot: bool,
         logits: &[f32],
     ) {
-        let capture_full_logits = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.capture_full_logits
-        };
+        let capture_full_logits = self.captures_full_logits();
         // SHA-256 of a full vocab row is a debug-artifact cost. Production
         // decode and bench-receipt (write_outputs) leave this off; enabling
         // `--logits-out` opts back into the hash.
         let logits_sha256 =
             (capture_full_logits && !logits.is_empty()).then(|| diagnostic_logits_sha256(logits));
-        let margin = if logits.len() < 2 {
-            None
-        } else {
-            let mut best = None;
-            let mut second = None;
-            for logit in logits.iter().copied().filter(|value| value.is_finite()) {
-                match best {
-                    None => best = Some(logit),
-                    Some(first) if logit > first => {
-                        second = best;
-                        best = Some(logit);
-                    }
-                    Some(first) if second.is_none_or(|value| logit > value) && logit != first => {
-                        second = Some(logit);
-                    }
-                    _ => {}
-                }
-            }
-            best.zip(second).map(|(first, second)| first - second)
-        };
+        let margin = top2_margin(logits);
         let step_index = {
             let mut state = self
                 .state
@@ -871,51 +846,10 @@ impl NativeExecutionReceiptCollector {
             }
             step_index
         };
-        if capture_full_logits && !logits.is_empty() {
-            let mut top = Vec::<(usize, f32)>::new();
-            for (token, logit) in logits.iter().copied().enumerate() {
-                if !logit.is_finite() {
-                    continue;
-                }
-                let insert_at = top
-                    .iter()
-                    .position(|(_, existing)| logit.total_cmp(existing).is_gt());
-                if let Some(insert_at) = insert_at {
-                    top.insert(insert_at, (token, logit));
-                } else if top.len() < MAX_TRACE_TOP_K {
-                    top.push((token, logit));
-                }
-                if top.len() > MAX_TRACE_TOP_K {
-                    top.truncate(MAX_TRACE_TOP_K);
-                }
-            }
-            let items = top
-                .iter()
-                .map(|(token, value)| serde_json::json!({"token_id": token, "value": value}))
-                .collect::<Vec<_>>();
-            self.record_trace_event(
-                serde_json::json!({
-                    "schema": "openasr.gpu-correctness-trace.v1",
-                    "event": "top_k",
-                    "step_index": step_index,
-                    "items": items,
-                    "top1_top2_margin": margin,
-                    "compute": compute,
-                })
-                .to_string(),
-            );
+        if self.graph_lifecycle.full_compute_trace_enabled() && !logits.is_empty() {
+            self.trace_top_k_event(step_index, compute, &trace_top_k(logits, false), margin);
         }
-        self.record_trace_event(
-            serde_json::json!({
-                "schema": "openasr.gpu-correctness-trace.v1",
-                "event": "token",
-                "step_index": step_index,
-                "token_id": token_id,
-                "is_eot": usize::from(is_eot),
-                "compute": compute,
-            })
-            .to_string(),
-        );
+        self.trace_token_event(step_index, compute, token_id, is_eot);
     }
 
     fn begin_decode_step_locked(
@@ -1028,6 +962,82 @@ impl NativeExecutionReceiptCollector {
             }
             compute
         };
+        self.trace_token_event(step_index, compute, token_id, is_eot);
+    }
+
+    pub fn record_top_k(&self, step_index: usize, logits: &[f32]) {
+        self.record_top_k_with_tie_order(step_index, logits, false);
+    }
+
+    pub(crate) fn record_top_k_last_max(&self, step_index: usize, logits: &[f32]) {
+        self.record_top_k_with_tie_order(step_index, logits, true);
+    }
+
+    fn record_top_k_with_tie_order(&self, step_index: usize, logits: &[f32], last_maximum: bool) {
+        let capture_full_logits = self.captures_full_logits();
+        let top = self
+            .graph_lifecycle
+            .full_compute_trace_enabled()
+            .then(|| trace_top_k(logits, last_maximum));
+        let margin = match &top {
+            Some(top) => top
+                .first()
+                .zip(top.get(1))
+                .map(|((_, first), (_, second))| first - second),
+            None => top2_margin(logits),
+        };
+        let hash = capture_full_logits.then(|| diagnostic_logits_sha256(logits));
+        let compute = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(margin) = margin {
+                state.top_k_margins.insert(step_index, margin);
+            }
+            if let Some(hash) = &hash {
+                state.logits_hashes.insert(step_index, hash.clone());
+            }
+            if (margin.is_some() || hash.is_some())
+                && let Some(existing) = state
+                    .token_steps
+                    .iter_mut()
+                    .find(|step| step.step_index == step_index)
+            {
+                if margin.is_some() {
+                    existing.top2_margin = margin;
+                }
+                if hash.is_some() {
+                    existing.logits_sha256 = hash;
+                }
+            }
+            let compute = match state.active_decode_step.as_mut() {
+                Some(active) if active.step_index == step_index && !active.top_k_recorded => {
+                    active.top_k_recorded = true;
+                    active.compute
+                }
+                _ => {
+                    state.trace_binding_invalid = true;
+                    None
+                }
+            };
+            if capture_full_logits {
+                capture_full_logits_step(&mut state, step_index, compute, logits);
+            }
+            compute
+        };
+        if let Some(top) = top {
+            self.trace_top_k_event(step_index, compute, &top, margin);
+        }
+    }
+
+    fn trace_token_event(
+        &self,
+        step_index: usize,
+        compute: Option<GgmlSelectionEvidenceRef>,
+        token_id: u32,
+        is_eot: bool,
+    ) {
         self.record_trace_event(
             serde_json::json!({
                 "schema": "openasr.gpu-correctness-trace.v1",
@@ -1041,136 +1051,13 @@ impl NativeExecutionReceiptCollector {
         );
     }
 
-    pub fn record_top_k(&self, step_index: usize, logits: &[f32]) {
-        self.record_top_k_with_tie_order(step_index, logits, false);
-    }
-
-    pub(crate) fn record_top_k_last_max(&self, step_index: usize, logits: &[f32]) {
-        self.record_top_k_with_tie_order(step_index, logits, true);
-    }
-
-    fn record_top_k_with_tie_order(&self, step_index: usize, logits: &[f32], last_maximum: bool) {
-        let capture_full_logits = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.capture_full_logits
-        };
-        // Same opt-in as `commit_decode_step`: bench-receipt / production
-        // decode leave SHA-256 and full-vocab top-k JSON off. X-ASR / CTC
-        // still need a cheap top2 margin for token_steps.
-        if !capture_full_logits {
-            let margin = if logits.len() < 2 {
-                None
-            } else {
-                let mut best = None;
-                let mut second = None;
-                for logit in logits.iter().copied().filter(|value| value.is_finite()) {
-                    match best {
-                        None => best = Some(logit),
-                        Some(first) if logit > first => {
-                            second = best;
-                            best = Some(logit);
-                        }
-                        Some(first) if last_maximum && logit == first => {
-                            second = Some(first);
-                        }
-                        Some(first)
-                            if second.is_none_or(|value| logit > value) && logit != first =>
-                        {
-                            second = Some(logit);
-                        }
-                        _ => {}
-                    }
-                }
-                best.zip(second).map(|(first, second)| first - second)
-            };
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(margin) = margin {
-                state.top_k_margins.insert(step_index, margin);
-                if let Some(existing) = state
-                    .token_steps
-                    .iter_mut()
-                    .find(|step| step.step_index == step_index)
-                {
-                    existing.top2_margin = Some(margin);
-                }
-            }
-            match state.active_decode_step.as_mut() {
-                Some(active) if active.step_index == step_index && !active.top_k_recorded => {
-                    active.top_k_recorded = true;
-                }
-                _ => {
-                    state.trace_binding_invalid = true;
-                }
-            }
-            return;
-        }
-        let logits_sha256 = diagnostic_logits_sha256(logits);
-        let mut top = Vec::<(usize, f32)>::new();
-        for (token_id, logit) in logits.iter().copied().enumerate() {
-            if !logit.is_finite() {
-                continue;
-            }
-            let insert_at = top.iter().position(|(_, existing)| {
-                let order = logit.total_cmp(existing);
-                order.is_gt() || (last_maximum && order.is_eq())
-            });
-            if let Some(insert_at) = insert_at {
-                top.insert(insert_at, (token_id, logit));
-            } else if top.len() < MAX_TRACE_TOP_K {
-                top.push((token_id, logit));
-            }
-            if top.len() > MAX_TRACE_TOP_K {
-                top.truncate(MAX_TRACE_TOP_K);
-            }
-        }
-        let margin = top
-            .first()
-            .zip(top.get(1))
-            .map(|((_, first), (_, second))| first - second);
-        let compute = {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(margin) = margin {
-                state.top_k_margins.insert(step_index, margin);
-                if let Some(existing) = state
-                    .token_steps
-                    .iter_mut()
-                    .find(|step| step.step_index == step_index)
-                {
-                    existing.top2_margin = Some(margin);
-                }
-            }
-            state
-                .logits_hashes
-                .insert(step_index, logits_sha256.clone());
-            if let Some(existing) = state
-                .token_steps
-                .iter_mut()
-                .find(|step| step.step_index == step_index)
-            {
-                existing.logits_sha256 = Some(logits_sha256.clone());
-            }
-            let compute = match state.active_decode_step.as_mut() {
-                Some(active) if active.step_index == step_index && !active.top_k_recorded => {
-                    active.top_k_recorded = true;
-                    active.compute
-                }
-                _ => {
-                    state.trace_binding_invalid = true;
-                    None
-                }
-            };
-            capture_full_logits_step(&mut state, step_index, compute, logits);
-            compute
-        };
+    fn trace_top_k_event(
+        &self,
+        step_index: usize,
+        compute: Option<GgmlSelectionEvidenceRef>,
+        top: &[(usize, f32)],
+        margin: Option<f32>,
+    ) {
         let items = top
             .iter()
             .map(|(token_id, value)| serde_json::json!({"token_id": token_id, "value": value}))
@@ -1365,6 +1252,47 @@ impl NativeExecutionReceiptCollector {
             completed: state.completed,
         }
     }
+}
+
+// A tie changes which token wins, never the gap between the two best tokens.
+fn top2_margin(logits: &[f32]) -> Option<f32> {
+    let mut best = f32::NEG_INFINITY;
+    let mut second = f32::NEG_INFINITY;
+    for logit in logits.iter().copied().filter(|value| value.is_finite()) {
+        if logit > best {
+            second = best;
+            best = logit;
+        } else if logit > second {
+            second = logit;
+        }
+    }
+    if second.is_finite() {
+        Some(best - second)
+    } else {
+        None
+    }
+}
+
+fn trace_top_k(logits: &[f32], last_maximum: bool) -> Vec<(usize, f32)> {
+    let mut top = Vec::<(usize, f32)>::new();
+    for (token_id, logit) in logits.iter().copied().enumerate() {
+        if !logit.is_finite() {
+            continue;
+        }
+        // The full-logits oracle treats both signs of zero as equal.
+        let insert_at = top
+            .iter()
+            .position(|&(_, existing)| logit > existing || (last_maximum && logit == existing));
+        if let Some(insert_at) = insert_at {
+            top.insert(insert_at, (token_id, logit));
+        } else if top.len() < MAX_TRACE_TOP_K {
+            top.push((token_id, logit));
+        }
+        if top.len() > MAX_TRACE_TOP_K {
+            top.truncate(MAX_TRACE_TOP_K);
+        }
+    }
+    top
 }
 
 fn capture_full_logits_step(
@@ -1994,6 +1922,107 @@ mod tests {
     }
 
     #[test]
+    fn trace_rank_treats_signed_zeros_as_ties_without_rewriting_scores() {
+        for row in [[-0.0_f32, 0.0], [0.0, -0.0]] {
+            for (last_max, expected) in [(false, [0, 1]), (true, [1, 0])] {
+                let ranked = trace_top_k(&row, last_max);
+                let scores = ranked
+                    .iter()
+                    .map(|(i, v)| (*i, v.to_bits()))
+                    .collect::<Vec<_>>();
+                assert_eq!(scores, expected.map(|i| (i, row[i].to_bits())));
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_margin_matches_sorted_scores_including_ties_and_nonfinite_entries() {
+        let values = [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            -2.0,
+            -0.0,
+            0.0,
+            1.0,
+            3.0,
+            f32::INFINITY,
+        ];
+        assert_eq!(top2_margin(&[]), None);
+        assert_eq!(top2_margin(&[1.0]), None);
+        assert_eq!(top2_margin(&[3.0, 3.0]), Some(0.0));
+        for a in values {
+            for b in values {
+                for c in values {
+                    let row = [a, b, c];
+                    let sorted = crate::ggml_runtime::diagnostic_top2(&row);
+                    assert_eq!(
+                        top2_margin(&row),
+                        sorted.and_then(|top| top.margin),
+                        "{row:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_graph_trace_binds_first_max_without_retaining_logits() {
+        assert_graph_trace_ranking(false, [1, 2, 0]);
+    }
+
+    #[test]
+    fn full_graph_trace_binds_last_max_without_retaining_logits() {
+        assert_graph_trace_ranking(true, [2, 1, 0]);
+    }
+
+    fn assert_graph_trace_ranking(last_max: bool, order: [u32; 3]) {
+        let receipt = NativeExecutionReceiptCollector::new();
+        receipt.enable_full_graph_trace();
+        receipt.begin_candidate_attempt();
+        let compute = GgmlSelectionEvidenceRef::from_parts_for_test(1, 2, 3, 4);
+        let logits = [1.0, 3.0, 3.0];
+        if last_max {
+            receipt.begin_decode_step(0, Some(compute));
+            receipt.record_top_k_last_max(0, &logits);
+            receipt.record_token(0, order[0], false);
+            receipt.finish_decode_step(0);
+        } else {
+            receipt.commit_decode_step(Some(compute), order[0], false, &logits);
+        }
+        receipt.finish_candidate_attempt(true);
+        let snapshot = receipt.snapshot();
+        assert!(!snapshot.trace.invalid_binding);
+        assert!(!snapshot.trace.overflowed);
+        assert_eq!(snapshot.token_steps.len(), 1);
+        let step = &snapshot.token_steps[0];
+        assert_eq!(step.token_id, order[0]);
+        assert_eq!(step.top2_margin, Some(0.0));
+        assert!(step.logits_sha256.is_none());
+        assert_eq!(snapshot.trace.full_logits_step_count, 0);
+        assert!(snapshot.trace.full_logits_jsonl.is_none());
+        let rankings = snapshot
+            .trace
+            .jsonl
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("JSON trace event"))
+            .filter(|event| event["event"] == "top_k")
+            .collect::<Vec<_>>();
+        assert_eq!(rankings.len(), 1);
+        let ranking = &rankings[0];
+        assert_eq!(ranking["compute"], serde_json::json!(compute));
+        assert_eq!(ranking["step_index"], 0);
+        assert_eq!(ranking["top1_top2_margin"], 0.0);
+        assert_eq!(
+            ranking["items"],
+            serde_json::json!([
+                {"token_id": order[0], "value": 3.0},
+                {"token_id": order[1], "value": 3.0},
+                {"token_id": order[2], "value": 1.0}
+            ])
+        );
+    }
+
+    #[test]
     fn record_top_k_skips_sha256_and_json_until_full_logits_trace() {
         let receipt = NativeExecutionReceiptCollector::new();
         assert!(
@@ -2009,7 +2038,7 @@ mod tests {
         let snapshot = receipt.snapshot();
         assert!(
             !snapshot.trace.jsonl.contains("\"event\":\"top_k\""),
-            "full-vocab top-k JSON is opt-in via enable_full_logits_trace"
+            "top-k JSON is opt-in via a graph or logits trace"
         );
         assert_eq!(snapshot.token_steps.len(), 1);
         assert_eq!(snapshot.token_steps[0].top2_margin, Some(0.0));
