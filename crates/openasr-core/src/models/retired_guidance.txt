@@ -1,0 +1,16 @@
+AGENTS.md
+docs/MODEL_ONBOARDING.md
+docs/design/model-onboarding-contract.md
+docs/design/model-family-lifecycle.md
+docs/format/OASR_PACKAGE_CONTRACT_V1.md
+
+OpenAsrFamilyIntegrationDescriptor
+GgmlAsrRuntimeSourcePreflight
+FamilyDefinitionRegistry
+GgmlFamilyRegistry
+ggml_family_registry
+BUILTIN_COMPONENT_DESCRIPTORS
+_runtime_descriptor_v1
+materialize_builtin_executor_component
+shared_decode_driver
+block_stack: None
