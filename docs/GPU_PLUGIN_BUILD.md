@@ -172,6 +172,37 @@ Activated Vulkan provider when a compatible signed pack and driver are
 available. This is not a bundled fallback and has not been separately verified
 against that specific old hardware.
 
+## Single-DLL experiments on Windows x64
+
+Use the existing MSVC v143 build environment with Ninja, Python 3.11+
+and the pinned ggml submodule. Choose CUDA 12.8.1 (nvcc 12.8.93) with `CUDA_PATH`
+or AMD HIP SDK 26.Q1 with `HIP_PATH` and its `bin` on PATH.
+Run from a clean checkout. Without `--build` the tool prints the physical
+targets and requires neither SDK. Each build needs a new output directory.
+
+```powershell
+python tooling/release-manifest/windows_shared_plugin.py cuda --build C:\oa\cuda-test
+python tooling/release-manifest/windows_shared_plugin.py hip --build C:\oa\hip-test
+```
+
+Each command builds one DLL under `x86_64-pc-windows-msvc/release/openasr-backend-packs/<provider>`
+in that directory. The CUDA build emits compressed native images for
+75, 80, 90 and 120. The 80 image is the candidate for both 86 and 89.
+There is no PTX fallback. Test with the matching 12.8 runtime.
+
+HIP uses generic RDNA 2 and RDNA 4 code. For the middle generation, the
+compiler launcher selects one generic target for 125 translation units
+and eight specific targets for 29 units with device or dispatch differences.
+The launcher removes unused targets before compilation and records its
+choices in `translation-units/`. Review that split again after ggml updates.
+
+These unsigned experiments leave the release matrix and catalogs unchanged.
+A successful build checks the requested layout and produces a file digest.
+Inspect the linked device images separately. A build does not qualify a device.
+Compare the installed plugin with the exact-target
+build on each physical GPU, checking native execution, transcripts, memory,
+and speed before considering a release change.
+
 ## Validation boundary
 
 The formal release publishes all 21 signed provider entries only as
