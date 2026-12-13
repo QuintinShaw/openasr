@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import shutil
@@ -12,7 +13,7 @@ import sys
 import time
 
 
-def targets(count: int) -> list[str]:
+def targets(layout: str) -> list[str]:
     matrix = Path(__file__).with_name("release_binaries_matrix.json")
     arches = [
         row["hip_gpu_target"]
@@ -21,16 +22,53 @@ def targets(count: int) -> list[str]:
     ]
     if len(arches) != 14 or len(set(arches)) != len(arches):
         raise ValueError("unexpected HIP matrix")
-    if count == len(arches):
+    if layout == "all":
         return arches
-    group = sorted(arch for arch in arches if arch.startswith("gfx110"))
-    if count not in (1, 2, 4) or len(group) != 4:
-        raise ValueError("unknown control group")
-    return group[:count]
+    families = ("gfx103", "gfx110", "gfx115", "gfx120")
+    groups = {
+        k: sorted(arch for arch in arches if arch.startswith(k)) for k in families
+    }
+    if [len(groups[k]) for k in families] != [4, 4, 4, 2]:
+        raise ValueError("unexpected HIP families")
+    groups.update(
+        {
+            "single": groups["gfx110"][:1],
+            "pair": groups["gfx110"][:2],
+            "early": groups["gfx103"] + groups["gfx110"],
+            "late": groups["gfx115"] + groups["gfx120"],
+        }
+    )
+    return groups[layout]
+
+
+def compressed_bundles(plugin: Path) -> int:
+    # Check the actual data section. A compiler option alone is not proof
+    # that the selected CMake path passed it to the device compiler.
+    with (
+        plugin.open("rb") as src,
+        mmap.mmap(src.fileno(), 0, access=mmap.ACCESS_READ) as data,
+    ):
+        pe = int.from_bytes(data[60:64], "little")
+        if data[pe : pe + 4] != b"PE\0\0":
+            raise ValueError("expected a PE image")
+        start = pe + 24 + int.from_bytes(data[pe + 20 : pe + 22], "little")
+        for i in range(int.from_bytes(data[pe + 6 : pe + 8], "little")):
+            header = start + 40 * i
+            if data[header : header + 8] != b".hip_fat":
+                continue
+            offset = int.from_bytes(data[header + 20 : header + 24], "little")
+            if data[offset : offset + 4] != b"CCOB":
+                raise ValueError("expected compressed offload bundles")
+            return int.from_bytes(data[offset + 4 : offset + 6], "little")
+    raise ValueError("missing HIP offload section")
 
 
 def main() -> None:
-    arches = targets(int(sys.argv[1]))
+    layout = sys.argv[1]
+    arches = targets(layout)
+    if os.environ.get("CXXFLAGS"):
+        raise ValueError("unexpected external C++ compiler flags")
+    os.environ["CXXFLAGS"] = "--offload-compress"
     os.environ["OPENASR_HIP_GPU_TARGETS"] = ";".join(arches)
     print("HIP targets", arches, flush=True)
     started = time.monotonic()
@@ -84,6 +122,9 @@ def main() -> None:
         "image": os.environ.get("ImageVersion"),
         "cpus": os.cpu_count(),
         "arches": arches,
+        "layout": layout,
+        "compression": os.environ["CXXFLAGS"],
+        "bundle_version": compressed_bundles(plugin),
         "build_seconds": elapsed,
         "dll_bytes": plugin.stat().st_size,
         "host_abi": manifest["host_abi"],

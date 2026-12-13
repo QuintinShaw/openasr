@@ -1,4 +1,4 @@
-name: Windows HIP single DLL measurements
+name: Windows HIP native offload compression
 
 on:
   push:
@@ -13,13 +13,14 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: HIP / ${{ matrix.count }} targets in one DLL
+    name: HIP / ${{ matrix.layout }} / compact
     runs-on: windows-2022
     timeout-minutes: 350
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        count: [14, 4, 2, 1]
+        layout: [all, gfx110, single, early, late, pair, gfx103, gfx115, gfx120]
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
@@ -72,15 +73,18 @@ jobs:
           $hipRoot = $clang.Directory.Parent.FullName
           & $clang.FullName --version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $flags = & $clang.FullName --help
+          if (-not ($flags -match '--offload-compress')) { throw "HIP offload compression unavailable" }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Add-Content $env:GITHUB_ENV "HIP_PATH=$hipRoot"
           Add-Content $env:GITHUB_PATH "$hipRoot\bin"
 
       - name: Compile one Windows plugin
-        run: python -u tooling/release-manifest/measure_hip_plugin.py ${{ matrix.count }}
+        run: python -u tooling/release-manifest/measure_hip_plugin.py ${{ matrix.layout }}
 
       - uses: actions/upload-artifact@v7
         with:
-          name: unsigned-hip-${{ matrix.count }}-targets
+          name: unsigned-hip-${{ matrix.layout }}-compact
           path: measurement/
           if-no-files-found: error
           retention-days: 1
