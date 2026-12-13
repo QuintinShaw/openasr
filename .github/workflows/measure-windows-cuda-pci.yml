@@ -1,0 +1,83 @@
+name: Windows CUDA PCI and native image controls
+
+on:
+  push:
+    branches: [experiment/windows-cuda-pci-controls]
+    paths:
+      - .github/workflows/measure-windows-cuda-pci.yml
+      - tooling/release-manifest/measure_cuda_control.py
+
+permissions:
+  contents: read
+
+jobs:
+  compile-probe:
+    if: github.repository == 'QuintinShaw/openasr'
+    name: CUDA ${{ matrix.cuda }} provider source
+    runs-on: windows-2022
+    timeout-minutes: 17
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ["12.6.3", "12.8.1"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: ./.github/actions/install-cuda-toolkit-windows
+        with:
+          cuda: ${{ matrix.cuda }}
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
+          use-github-cache: true
+      - name: Compile the provider translation unit before starting full builds
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $root = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $root) { throw "Visual Studio C++ tools are unavailable" }
+          $dev = Join-Path $root 'Common7\Tools\VsDevCmd.bat'
+          & $env:ComSpec /d /c "call ""$dev"" -no_logo -arch=amd64 -host_arch=amd64 && python -u tooling/release-manifest/measure_cuda_control.py ${{ matrix.cuda }}"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+  measure:
+    needs: compile-probe
+    name: Matched CUDA 12.8.1 ${{ matrix.layout }}
+    runs-on: windows-2022
+    timeout-minutes: 125
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [dedicated, shared]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare pinned tools
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          rustc --version
+          cmake --version
+          ninja --version
+      - uses: ./.github/actions/install-cuda-toolkit-windows
+        with:
+          cuda: "12.8.1"
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
+          use-github-cache: true
+      - name: Measure a native image set
+        run: python -u tooling/release-manifest/measure_cuda_control.py ${{ matrix.layout }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-cuda-control-${{ matrix.layout }}
+          path: control/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 10
