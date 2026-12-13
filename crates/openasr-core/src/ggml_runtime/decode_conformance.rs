@@ -22,8 +22,7 @@ use super::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
     GgmlGraphLifecycleCollector, GgmlGraphLifecycleSnapshot, GgmlGraphRebuildReason,
-    GgmlPersistentGraphSession, RequestBackendPreference, install_graph_lifecycle_collector,
-    install_request_backend_override,
+    GgmlPersistentGraphSession, RequestBackendPreference, install_request_backend_override,
 };
 use crate::device::execution_route::{ExecutionProvider, ResolvedExecutionRoute};
 
@@ -294,13 +293,21 @@ pub struct DiagnosticLayer1Report {
     pub graph_lifecycle: GgmlGraphLifecycleSnapshot,
 }
 
+/// Each diagnostic probe needs every upload and the native capture state on
+/// both sides of *each* compute. Ordinary receipts sample repeated execution.
+fn diagnostic_lifecycle() -> (GgmlGraphLifecycleCollector, super::GgmlGraphLifecycleGuard) {
+    let lifecycle = GgmlGraphLifecycleCollector::new();
+    lifecycle.enable_full_compute_trace();
+    let guard = lifecycle.install();
+    (lifecycle, guard)
+}
+
 /// Complete Layer-1 ARGMAX_FIRST semantic fixture on one exact final route.
 pub fn run_diagnostic_layer1_exact_route_probe(
     route: ResolvedExecutionRoute,
 ) -> Result<DiagnosticLayer1Report, GgmlCpuGraphError> {
     const FIRERED_VOCAB: usize = 7_832;
-    let lifecycle = GgmlGraphLifecycleCollector::new();
-    let _lifecycle_guard = install_graph_lifecycle_collector(Some(lifecycle.clone()));
+    let (lifecycle, _lifecycle_guard) = diagnostic_lifecycle();
     let _route_guard =
         install_request_backend_override(Some(RequestBackendPreference::Exact(route.clone())));
     let mut runner = GgmlCpuGraphRunner::new(exact_route_graph_config(&route))?;
@@ -430,8 +437,7 @@ pub fn run_diagnostic_layer1_exact_route_probe(
 pub fn run_diagnostic_layer2_exact_route_probe(
     route: ResolvedExecutionRoute,
 ) -> Result<DiagnosticLayer2Report, GgmlCpuGraphError> {
-    let lifecycle = GgmlGraphLifecycleCollector::new();
-    let _lifecycle_guard = install_graph_lifecycle_collector(Some(lifecycle.clone()));
+    let (lifecycle, _lifecycle_guard) = diagnostic_lifecycle();
     let _route_guard =
         install_request_backend_override(Some(RequestBackendPreference::Exact(route.clone())));
     let config = exact_route_graph_config(&route);
@@ -1317,8 +1323,7 @@ pub fn run_diagnostic_four_quadrant_exact_route_probe(
         });
     }
 
-    let lifecycle = GgmlGraphLifecycleCollector::new();
-    let _lifecycle_guard = install_graph_lifecycle_collector(Some(lifecycle.clone()));
+    let (lifecycle, _lifecycle_guard) = diagnostic_lifecycle();
     let _route_guard =
         install_request_backend_override(Some(RequestBackendPreference::Exact(route.clone())));
     let config = exact_route_graph_config(&route);
@@ -1496,7 +1501,7 @@ fn validate_lifecycle_identity(
 struct DiagnosticGraphLifecycleStats {
     scheduler_enabled: Option<bool>,
     prepare_generation: Option<u64>,
-    input_generations: BTreeSet<u64>,
+    latest_input_generation: Option<u64>,
     computes_started: Vec<(u64, Option<u64>, Option<u64>, Option<u64>)>,
     computes_completed: BTreeMap<u64, u64>,
     output_reads: Vec<(u64, u64)>,
@@ -1608,7 +1613,17 @@ fn summarize_lifecycle(
             super::GgmlGraphLifecycleEventKind::InputWrite {
                 input_generation, ..
             } => {
-                stats.input_generations.insert(*input_generation);
+                if *input_generation == 0
+                    || stats.active_compute.is_some()
+                    || stats
+                        .latest_input_generation
+                        .is_some_and(|previous| previous >= *input_generation)
+                {
+                    return Err(GgmlCpuGraphError::UnsupportedInputs {
+                        reason: "conformance input write is invalid or out of order",
+                    });
+                }
+                stats.latest_input_generation = Some(*input_generation);
             }
             super::GgmlGraphLifecycleEventKind::ComputeStarted {
                 compute_sequence,
@@ -1622,6 +1637,8 @@ fn summarize_lifecycle(
                         .computes_started
                         .iter()
                         .any(|(observed, ..)| observed == compute_sequence)
+                    || input_generation_consumed.is_none()
+                    || stats.latest_input_generation != *input_generation_consumed
                     || stats.capture_generation != *capture_executable_generation
                     || (stats.capture_supported.is_some() && !stats.capture_before_pending)
                 {
@@ -1634,9 +1651,7 @@ fn summarize_lifecycle(
                     stats.capture_before_pending = false;
                 }
                 stats.active_compute = Some(*compute_sequence);
-                if let Some(input) = *input_generation_consumed {
-                    stats.input_generations.insert(input);
-                }
+                stats.latest_input_generation = None;
                 stats.computes_started.push((
                     *compute_sequence,
                     *prepare_generation,
@@ -1834,7 +1849,6 @@ fn validate_computed_graph(
             return false;
         };
         if *prepare != stats.prepare_generation
-            || !stats.input_generations.contains(input)
             || !stats.output_reads.contains(&(*compute, *output))
         {
             return false;
@@ -2416,7 +2430,7 @@ mod tests {
                     ..
                 }
             )),
-            "Layer-2 input refresh is bound on compute_started, not a separate input_write event"
+            "Layer-2 binds every refresh to its uploaded input generation"
         );
         assert!(report.graph_lifecycle.events.iter().all(|event| !matches!(
             event.kind,
@@ -2427,6 +2441,26 @@ mod tests {
         assert!(
             validate_layer2_lifecycle(&report.graph_lifecycle, ExecutionProvider::Hip).is_err(),
             "a GPU route cannot pass Layer-2 without native capture observations"
+        );
+    }
+
+    #[test]
+    fn conformance_rejects_compute_without_its_input_upload() {
+        let mut report = run_diagnostic_layer2_exact_route_probe(ResolvedExecutionRoute::cpu())
+            .expect("CPU conformance");
+        let events = &mut report.graph_lifecycle.events;
+        let index = events
+            .iter()
+            .rposition(|event| {
+                matches!(
+                    event.kind,
+                    crate::GgmlGraphLifecycleEventKind::InputWrite { .. }
+                )
+            })
+            .expect("conformance must observe repeated input uploads");
+        events.remove(index);
+        assert!(
+            validate_layer2_lifecycle(&report.graph_lifecycle, ExecutionProvider::Cpu).is_err()
         );
     }
 
