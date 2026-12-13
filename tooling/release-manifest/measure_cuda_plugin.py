@@ -44,10 +44,17 @@ def targets(layout: str) -> list[str]:
     }[layout]
 
 
+def native_logs(release: Path) -> list[Path]:
+    # Cargo may separate the package name and fingerprint into two path components.
+    return [
+        p
+        for p in (release / "build").rglob(".ninja_log")
+        if p.parent.name == "openasr-ggml-build" and p.parent.parent.name == "out"
+    ]
+
+
 def compile_times(release: Path) -> list[dict]:
-    (log,) = (release / "build").glob(
-        "openasr-plugin-build-*/out/openasr-ggml-build/.ninja_log"
-    )
+    (log,) = native_logs(release)
     phases = []
     for line in log.read_text(encoding="utf-8").splitlines():
         if line.startswith("#"):
@@ -106,9 +113,7 @@ def main() -> None:
                     raise SystemExit(build.returncode)
                 break
             except subprocess.TimeoutExpired:
-                logs = (release / "build").glob(
-                    "openasr-plugin-build-*/out/openasr-ggml-build/.ninja_log"
-                )
+                logs = native_logs(release)
                 done = sum(len(log.read_bytes().splitlines()) - 1 for log in logs)
                 print(
                     f"{time.monotonic() - started:.0f}s, {done} Ninja outputs",

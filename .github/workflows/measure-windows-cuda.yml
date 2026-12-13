@@ -1,4 +1,4 @@
-name: Windows CUDA native and PTX cost comparison
+name: Windows CUDA matched native and PTX builds
 
 on:
   push:
@@ -13,9 +13,14 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: Compare four CUDA builds on one runner
+    name: CUDA / ${{ matrix.layout }} / cudaf
     runs-on: windows-2022
     timeout-minutes: 350
+    strategy:
+      max-parallel: 3
+      fail-fast: false
+      matrix:
+        layout: [shared, keep86, portable]
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
@@ -44,10 +49,72 @@ jobs:
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
+      - name: Compile ada86
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py ada86 size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-ada86-size
+          path: measurement/ada86/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile lean
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py lean size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-lean-size
+          path: measurement/lean/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile ada89
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py ada89 size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-ada89-size
+          path: measurement/ada89/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile adapair
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py adapair size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-adapair-size
+          path: measurement/adapair/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile keep86
+        if: matrix.layout == 'keep86'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py keep86 size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'keep86'
+        with:
+          name: unsigned-cuda-keep86-size
+          path: measurement/keep86/
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Compile genptx
+        if: matrix.layout == 'portable'
         run: python -u tooling/release-manifest/measure_cuda_plugin.py genptx virtual
 
       - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'portable'
         with:
           name: unsigned-cuda-genptx-virtual
           path: measurement/genptx/
@@ -55,9 +122,11 @@ jobs:
           retention-days: 1
 
       - name: Compile genreal
+        if: matrix.layout == 'portable'
         run: python -u tooling/release-manifest/measure_cuda_plugin.py genreal real
 
       - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'portable'
         with:
           name: unsigned-cuda-genreal-real
           path: measurement/genreal/
@@ -65,9 +134,11 @@ jobs:
           retention-days: 1
 
       - name: Compile twoptx
+        if: matrix.layout == 'portable'
         run: python -u tooling/release-manifest/measure_cuda_plugin.py twoptx virtual
 
       - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'portable'
         with:
           name: unsigned-cuda-twoptx-virtual
           path: measurement/twoptx/
@@ -75,9 +146,11 @@ jobs:
           retention-days: 1
 
       - name: Compile exactreal
+        if: matrix.layout == 'portable'
         run: python -u tooling/release-manifest/measure_cuda_plugin.py exactreal real
 
       - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'portable'
         with:
           name: unsigned-cuda-exactreal-real
           path: measurement/exactreal/
