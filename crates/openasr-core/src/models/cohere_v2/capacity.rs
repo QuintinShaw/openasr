@@ -21,10 +21,36 @@ pub(super) const STREAMS: &[GgmlAsrDecoderStateStreamContract] = &[
 ];
 const FAMILY: &str = "cohere-transcribe-v2";
 
-struct CacheShape {
-    model: CohereV2ExecutionMetadata,
-    max_frames: usize,
-    element_bytes: usize,
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct CacheShape {
+    pub(super) model: CohereV2ExecutionMetadata,
+    pub(super) max_frames: usize,
+    pub(super) element_bytes: usize,
+}
+
+impl CacheShape {
+    /// Choose the layout before admission. The final group can contain one
+    /// slice even when the worker pool is wider, so it must retain the same
+    /// element width as the request's quote.
+    pub(super) fn new(
+        model: CohereV2ExecutionMetadata,
+        max_frames: usize,
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        request: &crate::models::ggml_asr_executor::GgmlAsrExecutionOptions,
+    ) -> Self {
+        let half = backend == crate::ggml_runtime::GgmlCpuGraphBackend::Metal
+            || request.concurrent_slice_width > 1;
+        let element_bytes = if half {
+            size_of::<u16>()
+        } else {
+            size_of::<f32>()
+        };
+        Self {
+            model,
+            max_frames,
+            element_bytes,
+        }
+    }
 }
 
 impl DecoderStateTopology for CacheShape {
@@ -112,11 +138,7 @@ pub(super) fn plan(
     )
     .map_err(error)?;
     DecoderStatePlan::build(
-        &CacheShape {
-            model: m,
-            max_frames,
-            element_bytes: super::graph::kv_element_bytes(input.backend),
-        },
+        &CacheShape::new(m, max_frames, input.backend, input.request_options),
         input.invocation,
         input.envelope,
     )

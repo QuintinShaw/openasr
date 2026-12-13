@@ -404,6 +404,7 @@ pub(super) struct AttentionCache {
     _arena: GgmlStaticTensorArena,
     layers: Vec<LayerCache>,
     lanes: usize,
+    element_bytes: usize,
     cross_mask: Option<GgmlStaticTensor>,
     positions: usize,
     frames: usize,
@@ -411,24 +412,17 @@ pub(super) struct AttentionCache {
     fused_decoder_attention: bool,
 }
 
-pub(super) fn kv_element_bytes(backend: crate::ggml_runtime::GgmlCpuGraphBackend) -> usize {
-    if backend == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
-        size_of::<u16>()
-    } else {
-        size_of::<f32>()
-    }
-}
-
 impl AttentionCache {
     pub(super) fn prepare(
         runner: &mut GgmlCpuGraphRunner,
         weights: &GgmlLoadedWeightContext,
         encoded: &[Vec<f32>],
-        layers: usize,
-        resident_frames: usize,
-        fused: bool,
-        fused_decoder_attention: bool,
+        shape: super::capacity::CacheShape,
     ) -> Result<Self> {
+        let layers = shape.model.decoder_layers;
+        let resident_frames = shape.max_frames;
+        let fused = shape.model.fused_projections;
+        let fused_decoder_attention = shape.model.fused_decoder_attention;
         let lanes = encoded.len();
         let frames = encoded
             .iter()
@@ -457,7 +451,7 @@ impl AttentionCache {
                 4 * layers + usize::from(padding.is_some()),
             ),
         )?;
-        let bytes = kv_element_bytes(runner.backend_kind());
+        let bytes = shape.element_bytes;
         let tensor = if bytes == size_of::<u16>() {
             GgmlStaticTensorArena::new_tensor_3d_f16
         } else {
@@ -546,6 +540,7 @@ impl AttentionCache {
             _arena: arena,
             layers: cache,
             lanes,
+            element_bytes: bytes,
             cross_mask,
             positions: 0,
             frames,
@@ -566,11 +561,11 @@ fn self_prefix<'a>(
     updated: Tensor<'a>,
     total: usize,
     lanes: usize,
+    bytes: usize,
 ) -> Result<Tensor<'a>> {
     if lanes == 1 {
         g.reshape_3d(g.view_1d(updated, 512 * total, 0)?, 128, 4, total)
     } else {
-        let bytes = kv_element_bytes(g.backend_kind());
         g.view_4d(
             updated,
             128,
@@ -619,15 +614,12 @@ fn append_self_kv<'a>(
     projected: Tensor<'a>,
     previous: usize,
     count: usize,
+    bytes: usize,
     writes: &mut Vec<Tensor<'a>>,
 ) -> Result<Tensor<'a>> {
     const WIDTH: usize = 128 * 4;
     let store = store.as_graph_tensor();
-    let append = g.view_1d(
-        store,
-        WIDTH * count,
-        WIDTH * previous * kv_element_bytes(g.backend_kind()),
-    )?;
+    let append = g.view_1d(store, WIDTH * count, WIDTH * previous * bytes)?;
     let src = g.view_1d(g.cont(projected)?, WIDTH * count, 0)?;
     writes.push(g.cpy(src, append)?);
     let live = previous + count;
@@ -758,9 +750,17 @@ fn decoder_logits<'a>(
                 let src = g.reshape_2d(g.cont(projected)?, 512, n)?;
                 let updated = g.set_rows(rows, src, index)?;
                 writes.push(updated);
-                self_prefix(g, updated, total, cache.lanes)
+                self_prefix(g, updated, total, cache.lanes, cache.element_bytes)
             } else {
-                append_self_kv(g, store, projected, past, n, &mut writes)
+                append_self_kv(
+                    g,
+                    store,
+                    projected,
+                    past,
+                    n,
+                    cache.element_bytes,
+                    &mut writes,
+                )
             }
         };
         let k = write(layer.self_key, k)?;
@@ -1061,19 +1061,33 @@ mod tests {
 
     #[test]
     fn batched_self_attention_never_reads_or_overwrites_a_neighboring_lane() {
+        for bytes in [size_of::<u16>(), size_of::<f32>()] {
+            check_history(bytes);
+        }
+    }
+
+    fn check_history(bytes: usize) {
         const WIDTH: usize = 512;
         const N: usize = MAX_LANES;
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
         let mut arena = runner.start_state_tensor_arena(32 * 1024).unwrap();
-        let store = arena
-            .new_tensor_3d_f32(128, 4, MAX_POSITIONS * N, "history")
-            .unwrap();
+        let half = bytes == size_of::<u16>();
+        let store = if half {
+            arena.new_tensor_3d_f16(128, 4, MAX_POSITIONS * N, "history")
+        } else {
+            arena.new_tensor_3d_f32(128, 4, MAX_POSITIONS * N, "history")
+        }
+        .unwrap();
         arena.allocate_backend_buffer().unwrap();
         arena
-            .set_f32_slice(store, &vec![0.; WIDTH * MAX_POSITIONS * N], "history")
+            .set_bytes_slice(
+                store,
+                &vec![0; bytes * WIDTH * MAX_POSITIONS * N],
+                "history",
+            )
             .unwrap();
         let mut expected = vec![0.; WIDTH * MAX_POSITIONS * N];
-        for past in [0, 31, 32, MAX_POSITIONS - 1] {
+        for (attempt, past) in [0, 31, 32, MAX_POSITIONS - 1].into_iter().enumerate() {
             let mut g = runner.start_graph();
             let rows = g
                 .reshape_2d(store.as_graph_tensor(), WIDTH, MAX_POSITIONS * N)
@@ -1085,12 +1099,21 @@ mod tests {
             let updated = g.set_rows(rows, projected, index).unwrap();
             g.add_kv_write_root(updated).unwrap();
             let live = past + 1;
-            let readback = g.cont(self_prefix(&g, updated, live, N).unwrap()).unwrap();
+            let readback = g
+                .cont(self_prefix(&g, updated, live, N, bytes).unwrap())
+                .unwrap();
+            let readback = if half {
+                g.cast(readback, crate::ggml_runtime::GGML_TYPE_F32)
+                    .unwrap()
+            } else {
+                readback
+            };
             g.set_output(readback).unwrap();
             g.prepare_one_shot_outputs_for_upload(&[readback]).unwrap();
             let mut inputs = [0.; WIDTH * N];
             for (lane, row) in inputs.chunks_exact_mut(WIDTH).enumerate() {
-                row.fill((1 + lane * MAX_POSITIONS + past) as f32);
+                // Distinct lane/position values exactly representable in either layout.
+                row.fill((1 + attempt * N + lane) as f32);
                 let start = (lane * MAX_POSITIONS + past) * WIDTH;
                 expected[start..start + WIDTH].copy_from_slice(row);
             }
@@ -1123,7 +1146,16 @@ mod tests {
             let input = graph.new_tensor_3d_f32(128, 4, count, "projected").unwrap();
             graph.set_input(input).unwrap();
             let mut writes = Vec::new();
-            let live = append_self_kv(&graph, store, input, past, count, &mut writes).unwrap();
+            let live = append_self_kv(
+                &graph,
+                store,
+                input,
+                past,
+                count,
+                size_of::<f32>(),
+                &mut writes,
+            )
+            .unwrap();
             for write in writes {
                 graph.add_kv_write_root(write).unwrap();
             }

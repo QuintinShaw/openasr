@@ -178,7 +178,13 @@ fn transcribe(
     let audio_duration_seconds =
         req.prepared_audio.samples_f32.len() as f32 / metadata.sample_rate_hz as f32;
 
-    let input = SliceAudio { mel, state };
+    let shape = super::capacity::CacheShape::new(
+        metadata,
+        state.cross_attention.resident_positions,
+        lane.backend(),
+        &req.request_options,
+    );
+    let input = SliceAudio { mel, state, shape };
     let decode = move |decoder: &mut dyn Seq2SeqGreedyDecodeStepExecutor| {
         let result = run_builtin_seq2seq_decode_policy(
             decode_policy_id,
@@ -217,23 +223,16 @@ fn transcribe(
             crate::models::native_execution_services::current_native_execution_context()
                 .filter(|c| c.shares_execution_lane_with(c))
     {
-        return executor.batch.execute(
-            req,
-            lane,
-            context,
-            metadata,
-            input,
-            &executor.weight_owners,
-            decode,
-        );
+        return executor
+            .batch
+            .execute(req, lane, context, input, &executor.weight_owners, decode);
     }
 
     let owner = executor.weight_owners.checkout(preflight, lane)?;
     owner
         .call_mut_fallible(move |owner| {
-            let resident = input.state.cross_attention.resident_positions;
-            let encoded = input.encode(owner, metadata)?;
-            let cache = prepare_decoder(owner, &[encoded], metadata, resident)?;
+            let encoded = input.encode(owner)?;
+            let cache = prepare_decoder(owner, &[encoded], shape)?;
             decode(&mut Decoder {
                 runner: &mut owner.runner,
                 weights: &owner.weights,
@@ -245,6 +244,7 @@ fn transcribe(
 }
 
 struct SliceAudio {
+    shape: super::capacity::CacheShape,
     mel: frontend::CohereTranscribeMelFeatures,
     state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
 }
@@ -254,12 +254,9 @@ fn graph_error(error: crate::ggml_runtime::GgmlCpuGraphError) -> GgmlAsrExecutio
 }
 
 impl SliceAudio {
-    fn encode(
-        self,
-        owner: &mut CohereV2WeightOwner,
-        metadata: super::runtime_contract::CohereV2ExecutionMetadata,
-    ) -> Result<Vec<f32>, GgmlAsrExecutionError> {
-        let Self { mel, state } = self;
+    fn encode(self, owner: &mut CohereV2WeightOwner) -> Result<Vec<f32>, GgmlAsrExecutionError> {
+        let Self { mel, state, shape } = self;
+        let metadata = shape.model;
         let CohereV2WeightOwner { runner, weights } = owner;
         weights.record_receipt_reuse();
         let encoded = graph::encode(
@@ -288,19 +285,10 @@ impl SliceAudio {
 fn prepare_decoder(
     owner: &mut CohereV2WeightOwner,
     encoded: &[Vec<f32>],
-    metadata: super::runtime_contract::CohereV2ExecutionMetadata,
-    resident: usize,
+    shape: super::capacity::CacheShape,
 ) -> Result<graph::AttentionCache, GgmlAsrExecutionError> {
-    graph::AttentionCache::prepare(
-        &mut owner.runner,
-        &owner.weights,
-        encoded,
-        metadata.decoder_layers,
-        resident,
-        metadata.fused_projections,
-        metadata.fused_decoder_attention,
-    )
-    .map_err(graph_error)
+    graph::AttentionCache::prepare(&mut owner.runner, &owner.weights, encoded, shape)
+        .map_err(graph_error)
 }
 
 impl GgmlAsrViewExecutor for CohereV2Executor {

@@ -959,6 +959,30 @@ mod tests {
     }
 
     #[test]
+    fn cache_layout_tracks_the_admitted_pool_even_for_a_single_remaining_slice() {
+        use crate::ggml_runtime::GgmlCpuGraphBackend::{Cpu, Gpu, Metal};
+        use crate::models::cohere_v2::capacity::CacheShape;
+        use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
+
+        let model = parse_cohere_v2_execution_metadata(&metadata()).unwrap();
+        for backend in [Cpu, Gpu, Metal] {
+            for width in [0, 1, 2, 8] {
+                let options = GgmlAsrExecutionOptions {
+                    concurrent_slice_width: width,
+                    ..Default::default()
+                };
+                let layout = CacheShape::new(model, 257, backend, &options);
+                assert_eq!(layout.max_frames, 257);
+                let expected = match (backend, width) {
+                    (Cpu | Gpu, 0 | 1) => 4,
+                    _ => 2,
+                };
+                assert_eq!(layout.element_bytes, expected);
+            }
+        }
+    }
+
+    #[test]
     fn fused_projection_marker_selects_supported_layout_versions() {
         let legacy = parse_cohere_v2_execution_metadata(&metadata()).unwrap();
         assert_eq!(

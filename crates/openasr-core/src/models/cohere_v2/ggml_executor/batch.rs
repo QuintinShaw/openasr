@@ -1,6 +1,6 @@
 //! Join ready slices from a single longform request on the pinned weight owner.
 //! The first encoder is the admission window. Never wait to fill a batch.
-use super::super::runtime_contract::{CohereV2ExecutionMetadata, VOCAB_SIZE};
+use super::super::{capacity::CacheShape, runtime_contract::VOCAB_SIZE};
 use super::{
     ADAPTER_ID, CohereV2WeightOwner, CohereV2WeightOwnerPool, EXECUTOR_ID, SliceAudio, graph,
     graph_error, prepare_decoder,
@@ -28,8 +28,7 @@ struct Batch {
     lane: ExecutionLaneKey,
     control: Arc<TranscriptionControl>,
     context: NativeExecutionContext,
-    metadata: CohereV2ExecutionMetadata,
-    resident: usize,
+    shape: CacheShape,
     peers: Mutex<Option<Vec<Slice>>>,
 }
 
@@ -111,13 +110,11 @@ impl LocalDecoder {
 }
 
 impl PendingSlices {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute(
         &self,
         req: &GgmlAsrExecutionViewRequest<'_>,
         lane: ExecutionLaneKey,
         context: NativeExecutionContext,
-        metadata: CohereV2ExecutionMetadata,
         audio: SliceAudio,
         pool: &CohereV2WeightOwnerPool,
         decode: impl FnOnce(
@@ -125,13 +122,13 @@ impl PendingSlices {
         ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         let preflight = req.runtime_source_preflight();
+        let shape = audio.shape;
         let pack = PackContentKey::for_runtime_source(preflight.runtime_source());
         let control = &req.execution_context.control;
         let width = req
             .request_options
             .concurrent_slice_width
             .min(graph::MAX_LANES);
-        let resident = audio.state.cross_attention.resident_positions;
         let (mut local, port) = LocalDecoder::pair();
         let slice = Slice {
             audio,
@@ -149,8 +146,7 @@ impl PendingSlices {
             if batch.pack == pack
                 && batch.lane == lane
                 && Arc::ptr_eq(control, &batch.control)
-                && batch.metadata == metadata
-                && batch.resident == resident
+                && batch.shape == shape
                 && batch.context.shares_execution_lane_with(&context)
                 && let Some(peers) = batch
                     .peers
@@ -172,8 +168,7 @@ impl PendingSlices {
             lane: lane.clone(),
             control: Arc::clone(control),
             context,
-            metadata,
-            resident,
+            shape,
             peers: Mutex::new(Some(Vec::new())),
         });
         pending.push(Arc::downgrade(&batch));
@@ -194,7 +189,7 @@ impl Batch {
         owner: &mut CohereV2WeightOwner,
         first: Slice,
     ) -> Result<(), GgmlAsrExecutionError> {
-        let mut encoded = vec![first.audio.encode(owner, self.metadata)?];
+        let mut encoded = vec![first.audio.encode(owner)?];
         let peers = self
             .peers
             .lock()
@@ -205,7 +200,7 @@ impl Batch {
         let mut contexts = vec![first.context];
         for peer in peers {
             let _guard = install_native_execution_context(peer.context.clone());
-            encoded.push(peer.audio.encode(owner, self.metadata)?);
+            encoded.push(peer.audio.encode(owner)?);
             ports.push(peer.port);
             contexts.push(peer.context);
         }
@@ -213,7 +208,7 @@ impl Batch {
             .map_err(fail)?
             .ok_or_else(|| fail("empty shared decoder"))?;
         let _guard = install_native_execution_context(shared);
-        let mut cache = prepare_decoder(owner, &encoded, self.metadata, self.resident)?;
+        let mut cache = prepare_decoder(owner, &encoded, self.shape)?;
         drop(encoded);
         crate::stage_timing::log_detail_event(
             "native_transcribe",
