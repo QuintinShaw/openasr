@@ -156,28 +156,16 @@ impl ParakeetCtcEncoderGraph {
                 d_model,
                 metadata.vocab_size,
             )
-            .map_err(|source| ParakeetEncoderError::GraphBuildFailed {
-                step: "ctc_head_reshape",
-                source,
-            })?;
-        let mut logits = graph.mul_mat(head, stack.state).map_err(|source| {
-            ParakeetEncoderError::GraphBuildFailed {
-                step: "ctc_head_matmul",
-                source,
-            }
-        })?;
+            .map_err(fastconformer::graph::build_err("ctc_head_reshape"))?;
+        let mut logits = graph
+            .mul_mat(head, stack.state)
+            .map_err(fastconformer::graph::build_err("ctc_head_matmul"))?;
         logits = graph
             .add(logits, self.core.arena.graph_tensor(self.ctc_head_bias))
-            .map_err(|source| ParakeetEncoderError::GraphBuildFailed {
-                step: "ctc_head_bias",
-                source,
-            })?;
+            .map_err(fastconformer::graph::build_err("ctc_head_bias"))?;
         graph
             .set_output(logits)
-            .map_err(|source| ParakeetEncoderError::GraphBuildFailed {
-                step: "set_output_logits",
-                source,
-            })?;
+            .map_err(fastconformer::graph::build_err("set_output_logits"))?;
 
         // Peak-RSS lever: allocate the compute graph via the scheduler's gallocr
         // (liveness-based buffer REUSE) before uploading inputs, instead of the
@@ -185,10 +173,7 @@ impl ParakeetCtcEncoderGraph {
         // (RSS = sum over conformer layers). Collapses peak RSS to the working set.
         graph
             .prepare_outputs_for_upload(&[logits])
-            .map_err(|source| ParakeetEncoderError::GraphBuildFailed {
-                step: "prepare_outputs",
-                source,
-            })?;
+            .map_err(fastconformer::graph::build_err("prepare_outputs"))?;
         fastconformer::upload_graph_f32(&mut graph, stack.mel_t, &mel.data, "upload_mel")?;
         fastconformer::upload_graph_f32(
             &mut graph,

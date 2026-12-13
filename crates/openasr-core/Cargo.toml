@@ -64,7 +64,6 @@ sha2.workspace = true
 libc.workspace = true
 libopus_sys.workspace = true
 memmap2.workspace = true
-matrixmultiply.workspace = true
 rayon.workspace = true
 realfft.workspace = true
 reqwest.workspace = true
@@ -74,7 +73,6 @@ symphonia.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-unicode-general-category.workspace = true
 zip.workspace = true
 # Optional, feature-gated (`ts-export`) real dependency: lets a downstream
 # crate's dev-dependency edge (with the feature turned on) see the TS impls
@@ -99,10 +97,6 @@ sha2.workspace = true
 # Local pack admission hashes the complete mapping on its first use.
 [target.'cfg(all(target_arch = "aarch64", target_vendor = "apple"))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-metal.workspace = true
-objc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Probe whether a pull-lock's owning pid is still alive (Win32 OpenProcess), so a

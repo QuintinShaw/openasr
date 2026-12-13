@@ -1,4 +1,4 @@
-use thiserror::Error;
+use std::fmt;
 
 use crate::api::backend::{DecodeTruncation, DecodeTruncationReason};
 use crate::api::backend::{UnstableDecodeTextObserver, WorkProgressObserver};
@@ -160,35 +160,27 @@ pub(crate) struct Seq2SeqGreedyDecodeResult {
     pub stop_reason: Seq2SeqGreedyDecodeStopReason,
 }
 
-#[derive(Debug, Error, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Seq2SeqGreedyDecodeError {
-    #[error("seq2seq greedy decode requires at least one initial prompt token")]
     EmptyInitialPrompt,
-    #[error("seq2seq greedy decode requires vocab_size > 0")]
     EmptyVocab,
-    #[error("seq2seq greedy decode requires max_generated_tokens > 0")]
     EmptyMaxGeneratedTokens,
-    #[error("seq2seq greedy decode step {step_index} produced no logits")]
-    EmptyStepLogits { step_index: usize },
-    #[error(
-        "seq2seq greedy decode step {step_index} logits width mismatch: got {got}, expected vocab_size={expected}"
-    )]
+    EmptyStepLogits {
+        step_index: usize,
+    },
     StepLogitsVocabMismatch {
         step_index: usize,
         got: usize,
         expected: usize,
     },
-    #[error("seq2seq greedy decode step {step_index} logits contain non-finite values")]
-    NonFiniteStepLogits { step_index: usize },
-    #[error(
-        "seq2seq greedy decode step {step_index} selected token id {token_id} not in vocab_size={vocab_size}"
-    )]
+    NonFiniteStepLogits {
+        step_index: usize,
+    },
     SelectedTokenOutOfVocab {
         step_index: usize,
         token_id: u32,
         vocab_size: usize,
     },
-    #[error("seq2seq greedy decode reached max_generated_tokens={max_generated_tokens} before EOT")]
     EotNotReachedBeforeMaxTokens {
         max_generated_tokens: usize,
         generated_tokens: Vec<u32>,
@@ -196,10 +188,12 @@ pub(crate) enum Seq2SeqGreedyDecodeError {
         /// prefix keep its word confidence instead of discarding real scores.
         generated_probabilities: Vec<f32>,
     },
-    #[error("seq2seq greedy decode decoder step failed: {reason}")]
-    DecoderStepFailed { reason: String },
-    #[error("seq2seq greedy decode tokenizer decode failed: {reason}")]
-    TokenizerDecodeFailed { reason: String },
+    DecoderStepFailed {
+        reason: String,
+    },
+    TokenizerDecodeFailed {
+        reason: String,
+    },
     /// Cooperative cancel observed at a token-step boundary via the active
     /// [`crate::api::backend::TranscriptionControl`]. Distinct from a
     /// graph/compute failure so callers can map it to
@@ -207,9 +201,69 @@ pub(crate) enum Seq2SeqGreedyDecodeError {
     /// fail-closed refusal. Pause is intentionally NOT handled here -- pause
     /// still only blocks at the long-form slice boundary (L0) so a live
     /// decode does not hold GPU/CPU arenas mid-utterance.
-    #[error("seq2seq greedy decode canceled by transcription control")]
     Canceled,
 }
+
+impl Seq2SeqGreedyDecodeError {
+    /// Keep the family label at the presentation boundary. The decode loop
+    /// and the tokenizer pass the same structured error in both directions.
+    pub(crate) fn display_for(&self, model: &'static str) -> impl fmt::Display + '_ {
+        fmt::from_fn(move |f| {
+            write!(f, "{model} greedy decode ")?;
+            match self {
+                Self::EmptyInitialPrompt => {
+                    f.write_str("requires at least one initial prompt token")
+                }
+                Self::EmptyVocab => f.write_str("requires vocab_size > 0"),
+                Self::EmptyMaxGeneratedTokens => f.write_str("requires max_generated_tokens > 0"),
+                Self::EmptyStepLogits { step_index } => {
+                    write!(f, "step {step_index} produced no logits")
+                }
+                Self::StepLogitsVocabMismatch {
+                    step_index,
+                    got,
+                    expected,
+                } => write!(
+                    f,
+                    "step {step_index} logits width mismatch: got {got}, expected vocab_size={expected}"
+                ),
+                Self::NonFiniteStepLogits { step_index } => {
+                    write!(f, "step {step_index} logits contain non-finite values")
+                }
+                Self::SelectedTokenOutOfVocab {
+                    step_index,
+                    token_id,
+                    vocab_size,
+                } => write!(
+                    f,
+                    "step {step_index} selected token id {token_id} not in vocab_size={vocab_size}"
+                ),
+                Self::EotNotReachedBeforeMaxTokens {
+                    max_generated_tokens,
+                    ..
+                } => {
+                    write!(
+                        f,
+                        "reached max_generated_tokens={max_generated_tokens} before EOT"
+                    )
+                }
+                Self::DecoderStepFailed { reason } => write!(f, "decoder step failed: {reason}"),
+                Self::TokenizerDecodeFailed { reason } => {
+                    write!(f, "tokenizer decode failed: {reason}")
+                }
+                Self::Canceled => f.write_str("canceled by transcription control"),
+            }
+        })
+    }
+}
+
+impl fmt::Display for Seq2SeqGreedyDecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.display_for("seq2seq").fmt(f)
+    }
+}
+
+impl std::error::Error for Seq2SeqGreedyDecodeError {}
 
 pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
     fn decode_step_logits(
@@ -231,48 +285,24 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
     }
 }
 
-pub(crate) trait Seq2SeqGreedyTokenDecoder {
-    fn decode_text_token_ids(&self, token_ids: &[u32]) -> Result<String, Seq2SeqGreedyDecodeError>;
-}
-
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_seq2seq_greedy_decode_loop_with_adapter_v0<E>(
+pub(crate) fn run_seq2seq_greedy_decode_loop_with_adapter_v0(
     config: &Seq2SeqGreedyDecodeConfig,
     step_executor: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, E>,
-    map_token_decoder_error_to_shared: fn(E) -> Seq2SeqGreedyDecodeError,
-    map_shared_error_to_family: fn(Seq2SeqGreedyDecodeError) -> E,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     normalize_text: &dyn Fn(String) -> String,
     trace_token: &mut dyn FnMut(usize, u32, bool),
     on_topk: &mut dyn FnMut(usize, &[f32]),
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&WorkProgressObserver>,
     unstable_decode_text: Option<&UnstableDecodeTextObserver>,
-) -> Result<Seq2SeqGreedyDecodeResult, E> {
-    struct ClosureTokenDecoder<'a, E> {
-        decode_text_token_ids: &'a dyn Fn(&[u32]) -> Result<String, E>,
-        map_family_error_to_shared: fn(E) -> Seq2SeqGreedyDecodeError,
-    }
-
-    impl<E> Seq2SeqGreedyTokenDecoder for ClosureTokenDecoder<'_, E> {
-        fn decode_text_token_ids(
-            &self,
-            token_ids: &[u32],
-        ) -> Result<String, Seq2SeqGreedyDecodeError> {
-            (self.decode_text_token_ids)(token_ids).map_err(self.map_family_error_to_shared)
-        }
-    }
-
-    let token_decoder = ClosureTokenDecoder {
-        decode_text_token_ids,
-        map_family_error_to_shared: map_token_decoder_error_to_shared,
-    };
+) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
     let mut last_unstable = String::new();
     let mut on_generated_tokens = |tokens: &[u32]| {
         let Some(observer) = unstable_decode_text else {
             return;
         };
-        let Ok(raw) = (decode_text_token_ids)(tokens) else {
+        let Ok(raw) = decode_text_token_ids(tokens) else {
             return;
         };
         let text = normalize_text(raw);
@@ -291,19 +321,16 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_with_adapter_v0<E>(
     let output = run_seq2seq_greedy_decode_loop_v0(
         config,
         step_executor,
-        &token_decoder,
+        decode_text_token_ids,
         trace_token,
         on_topk,
         control,
         decode_work_progress,
         on_generated_tokens_ref,
-    )
-    .map_err(map_shared_error_to_family)?;
+    )?;
     Ok(Seq2SeqGreedyDecodeResult {
-        generated_tokens: output.generated_tokens,
-        generated_probabilities: output.generated_probabilities,
         text: normalize_text(output.text),
-        stop_reason: output.stop_reason,
+        ..output
     })
 }
 
@@ -321,7 +348,7 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_with_adapter_v0<E>(
 pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
     config: &Seq2SeqGreedyDecodeConfig,
     step_executor: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
-    token_decoder: &dyn Seq2SeqGreedyTokenDecoder,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     trace_token: &mut dyn FnMut(usize, u32, bool),
     on_topk: &mut dyn FnMut(usize, &[f32]),
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
@@ -435,7 +462,7 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         });
     };
 
-    let text = token_decoder.decode_text_token_ids(&generated)?;
+    let text = decode_text_token_ids(&generated)?;
     Ok(Seq2SeqGreedyDecodeResult {
         generated_tokens: generated,
         generated_probabilities,
@@ -736,18 +763,13 @@ mod tests {
         }
     }
 
-    struct SyntheticTokenDecoder {
+    fn synthetic_token_decoder(
         table: BTreeMap<u32, &'static str>,
-    }
-
-    impl Seq2SeqGreedyTokenDecoder for SyntheticTokenDecoder {
-        fn decode_text_token_ids(
-            &self,
-            token_ids: &[u32],
-        ) -> Result<String, Seq2SeqGreedyDecodeError> {
+    ) -> impl Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError> {
+        move |token_ids| {
             let mut out = String::new();
             for token_id in token_ids {
-                let Some(piece) = self.table.get(token_id) else {
+                let Some(piece) = table.get(token_id) else {
                     return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
@@ -765,9 +787,7 @@ mod tests {
             sequence: vec![1, 2, 7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "he"), (2, "llo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42, 43],
             eot_token_id: 7,
@@ -837,9 +857,7 @@ mod tests {
         let mut executor = RecordingStepExecutor {
             observations: Vec::new(),
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "a"), (2, "b"), (3, "c")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "a"), (2, "b"), (3, "c")]));
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
 
@@ -884,9 +902,7 @@ mod tests {
             sequence: vec![5; default_max_consecutive_ngram_repeats(1)],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(5, "gu")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(5, "gu")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,
@@ -926,9 +942,7 @@ mod tests {
             sequence: vec![1, 2, 7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "he"), (2, "llo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42, 43],
             eot_token_id: 7,
@@ -965,9 +979,7 @@ mod tests {
             sequence: vec![1, 2, 7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "he"), (2, "llo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42, 43],
             eot_token_id: 7,
@@ -1262,9 +1274,7 @@ mod tests {
             sequence: vec![1, 2],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "he"), (2, "llo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,
@@ -1327,9 +1337,7 @@ mod tests {
             sequence: vec![1, 9, 7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "he"), (2, "llo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42, 43],
             eot_token_id: 7,
@@ -1385,9 +1393,7 @@ mod tests {
                 vec![0.0, 0.0, 0.0, 0.0, 1.0],
             ],
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "hot"), (2, "word")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "hot"), (2, "word")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 4,
@@ -1437,9 +1443,7 @@ mod tests {
             }
         }
 
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "hot")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "hot")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 3,
@@ -1710,9 +1714,7 @@ mod tests {
             sequence: vec![5; 10],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(5, "gu")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(5, "gu")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,
@@ -1828,9 +1830,7 @@ mod tests {
                 step_sender: &step_sender,
                 continue_receiver: &continue_receiver,
             };
-            let token_decoder = SyntheticTokenDecoder {
-                table: BTreeMap::from([(1, "a")]),
-            };
+            let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "a")]));
             let config = Seq2SeqGreedyDecodeConfig {
                 initial_prompt_tokens: vec![42],
                 eot_token_id: 7,
@@ -1900,9 +1900,7 @@ mod tests {
             sequence: vec![1, 2, 7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "hel"), (2, "lo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "hel"), (2, "lo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,
@@ -1970,8 +1968,6 @@ mod tests {
             &config,
             &mut step_executor,
             &decode_text_token_ids,
-            |error| error,
-            |error| error,
             &|text| {
                 crate::models::decode_policy_component_registry::apply_seq2seq_text_postprocess(
                     crate::models::decode_policy_component_registry::BuiltinDecodePolicySeq2SeqTextPostprocessKind::FunAsrNanoStripControlMarkersV0,
@@ -2000,9 +1996,7 @@ mod tests {
             sequence: vec![1, 2, 7],
             logits_calls: 0,
         };
-        let token_decoder = SyntheticTokenDecoder {
-            table: BTreeMap::from([(1, "he"), (2, "llo")]),
-        };
+        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
         let config = Seq2SeqGreedyDecodeConfig {
             initial_prompt_tokens: vec![42],
             eot_token_id: 7,
@@ -2023,15 +2017,10 @@ mod tests {
                 .expect("unstable observations")
                 .push(text.to_string());
         });
-        let decode_text_token_ids =
-            |token_ids: &[u32]| token_decoder.decode_text_token_ids(token_ids);
-
         let output = run_seq2seq_greedy_decode_loop_with_adapter_v0(
             &config,
             &mut step_executor,
-            &decode_text_token_ids,
-            |error| error,
-            |error| error,
+            &token_decoder,
             &|text| text,
             &mut no_token_trace,
             &mut no_topk_trace,

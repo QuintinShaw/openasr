@@ -6,7 +6,7 @@
 //! characters, map `|` → space, drop the special tokens, collapse repeated
 //! spaces, and trim. The vocab is embedded in the pack as `tokenizer.ggml.tokens`.
 
-use std::collections::BTreeMap;
+use crate::models::token_table::TokenTable;
 
 use crate::api::backend::WordTimestamp;
 use crate::ggml_runtime::GgufMetadata;
@@ -18,44 +18,19 @@ use crate::models::phrase_bias_decode::{
 const WORD_DELIMITER: &str = "|";
 const SPECIAL_TOKENS: [&str; 4] = ["<pad>", "<s>", "</s>", "<unk>"];
 
-pub(crate) struct Wav2Vec2Tokenizer {
-    tokens: Vec<String>,
-    token_to_id: BTreeMap<String, u32>,
-}
+pub(crate) struct Wav2Vec2Tokenizer(TokenTable);
 
 impl Wav2Vec2Tokenizer {
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        bytes.add_vec(&self.tokens, "wav2vec2-ctc tokenizer token table")?;
-        for token in &self.tokens {
-            bytes.add_string(token, "wav2vec2-ctc tokenizer token text")?;
-        }
-        bytes.add_usize(
-            self.token_to_id
-                .len()
-                .checked_mul(std::mem::size_of::<(String, u32)>())
-                .ok_or_else(|| "wav2vec2-ctc tokenizer map bytes overflowed".to_string())?,
-            "wav2vec2-ctc tokenizer map entries",
-        )?;
-        for token in self.token_to_id.keys() {
-            bytes.add_string(token, "wav2vec2-ctc tokenizer map key")?;
-        }
-        Ok(bytes.finish())
+        self.0
+            .retained_system_memory_bytes()
+            .map_err(|reason| format!("wav2vec2-ctc tokenizer {reason}"))
     }
 
     pub(crate) fn from_metadata(metadata: &GgufMetadata) -> Result<Self, String> {
-        let tokens = metadata
-            .get_string_array("tokenizer.ggml.tokens")
-            .ok_or_else(|| "wav2vec2-ctc pack missing tokenizer.ggml.tokens".to_string())?
-            .to_vec();
-        if tokens.is_empty() {
-            return Err("wav2vec2-ctc tokenizer vocab is empty".to_string());
-        }
-        let token_to_id = build_token_to_id(&tokens)?;
-        Ok(Self {
-            tokens,
-            token_to_id,
-        })
+        TokenTable::from_metadata(metadata)
+            .map(Self)
+            .map_err(|reason| format!("wav2vec2-ctc {reason}"))
     }
 
     /// Character-CTC detokenize: ids are already blank-collapsed. Map each id to
@@ -64,10 +39,8 @@ impl Wav2Vec2Tokenizer {
     pub(crate) fn decode(&self, ids: &[u32]) -> Result<String, String> {
         let mut raw = String::new();
         for &id in ids {
-            let token = self.tokens.get(id as usize).ok_or_else(|| {
-                format!("token id {id} out of range (vocab {})", self.tokens.len())
-            })?;
-            if SPECIAL_TOKENS.contains(&token.as_str()) {
+            let token = self.0.token(id)?;
+            if SPECIAL_TOKENS.contains(&token) {
                 continue;
             }
             if token == WORD_DELIMITER {
@@ -101,14 +74,8 @@ impl Wav2Vec2Tokenizer {
         let mut current_probability_count = 0_usize;
 
         for span in token_spans {
-            let token = self.tokens.get(span.token_id as usize).ok_or_else(|| {
-                format!(
-                    "token id {} out of range (vocab {})",
-                    span.token_id,
-                    self.tokens.len()
-                )
-            })?;
-            if SPECIAL_TOKENS.contains(&token.as_str()) {
+            let token = self.0.token(span.token_id)?;
+            if SPECIAL_TOKENS.contains(&token) {
                 continue;
             }
             if token == WORD_DELIMITER {
@@ -148,22 +115,12 @@ impl PhraseBiasTokenEncoder for Wav2Vec2Tokenizer {
     fn encode_phrase_bias_tokens(&self, phrase: &str) -> Result<Option<Vec<u32>>, String> {
         encode_character_ctc_phrase_bias_tokens(
             phrase,
-            &self.token_to_id,
+            self.0.token_ids(),
             WORD_DELIMITER,
             true,
             "wav2vec2-ctc",
         )
     }
-}
-
-fn build_token_to_id(tokens: &[String]) -> Result<BTreeMap<String, u32>, String> {
-    let mut token_to_id = BTreeMap::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let token_id =
-            u32::try_from(index).map_err(|_| "wav2vec2-ctc token index exceeds u32".to_string())?;
-        token_to_id.entry(token.clone()).or_insert(token_id);
-    }
-    Ok(token_to_id)
 }
 
 fn push_word_timestamp(
@@ -205,13 +162,9 @@ mod tests {
             "<pad>", "<s>", "</s>", "<unk>", "|", "E", "T", "A", "O", "N", "I", "H", "S", "R", "D",
             "L", "U", "M", "W", "C", "F", "G", "Y", "P", "B", "V", "K", "'", "X", "J", "Q", "Z",
         ];
-        Wav2Vec2Tokenizer {
-            tokens: chars.iter().map(|s| s.to_string()).collect(),
-            token_to_id: build_token_to_id(
-                &chars.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            )
-            .unwrap(),
-        }
+        Wav2Vec2Tokenizer(
+            TokenTable::from_tokens(chars.iter().map(|s| s.to_string()).collect()).unwrap(),
+        )
     }
 
     #[test]

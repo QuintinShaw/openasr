@@ -1,12 +1,10 @@
 //! Host-local measurement harness for realtime session finalize latency
 //! (`session.close -> terminal final`). Ignored by default: it needs real
-//! `.oasr` packs and audio under the developer's `~/.openasr` / repo `tmp`.
+//! installed models under OPENASR_HOME and local audio fixtures.
 //!
-//! It faithfully replays the server's single-threaded worker ordering: push
-//! 20 ms frames, poll on the family cadence, then a 200 ms silence "grace tail"
-//! (frames that arrive after the user releases), then `finish()`, timing only
-//! the finalize decode. WS transport is sub-millisecond locally, so the
-//! `finish()` wall time is the server-side close->final cost we care about.
+//! Push 20 ms frames, poll every 300 ms of audio, then append a 200 ms
+//! silence tail. Only time the call to finish(). An extra poll after the tail
+//! may enable reuse, but the executor can still defer work until finish().
 
 #![cfg(test)]
 
@@ -14,13 +12,13 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::arch::OpenAsrArchitectureRegistry;
-use crate::models::ggml_asr_executor::GgmlAsrStreamingSessionRequest;
 use crate::models::pack_verifier::{PackCandidate, PackRoute, PackVerifier};
 use crate::models::runtime_selection_metadata::selection_metadata_from_gguf;
 use crate::{
-    GgmlAsrBackendPreference, GgmlAsrExecutionOptions, NativeAsrSession, NativeAsrSessionContext,
-    NativeAsrStreamingSessionConfig, RealtimeAudioFormat, RealtimeAudioFrame, RealtimeEvent,
-    RealtimeEventEnvelope, RealtimeTranscriptEvent,
+    ExecutionTarget, NativeAsrExecutor, NativeAsrHardwareTarget, NativeAsrRequestOptions,
+    NativeAsrSession, NativeAsrSessionContext, NativeAsrStreamingSessionConfig,
+    NativeBackendExecutor, NativeExecutionServices, RealtimeAudioFormat, RealtimeAudioFrame,
+    RealtimeEvent, RealtimeEventEnvelope, RealtimeTranscriptEvent,
 };
 
 const FRAME_MS: u64 = 20;
@@ -31,9 +29,20 @@ fn manifest_relative(path: &str) -> PathBuf {
 }
 
 fn home_pack(rel: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let path = PathBuf::from(home).join(".openasr/models").join(rel);
-    path.exists().then_some(path)
+    let home = crate::openasr_home().expect("resolve model home");
+    let (family, rest) = rel.split_once('/')?;
+    let (quant, _) = rest.split_once('/')?;
+    let store = crate::InstalledModelStore::read(&home).expect("read installed models");
+    if let Some(pack) = store
+        .packs()
+        .iter()
+        .find(|pack| pack.model_id == family && pack.quant == quant)
+    {
+        return Some(pack.path.clone());
+    }
+    // Keep standalone fixtures made before the content-addressed store.
+    let path = home.join("models").join(rel);
+    path.is_file().then_some(path)
 }
 
 fn load_wav(path: &Path) -> Vec<f32> {
@@ -76,7 +85,7 @@ fn terminal_final_text(events: &[RealtimeEventEnvelope]) -> Option<String> {
     text
 }
 
-fn build_request(pack: &Path) -> GgmlAsrStreamingSessionRequest {
+fn start_session(pack: &Path, partial_results: bool) -> Box<dyn NativeAsrSession> {
     // Verify and open the source exactly once. The request retains this
     // proof (including its open source generation) through dispatch; the
     // benchmark must not reconstruct a family from a path or re-run a second
@@ -111,48 +120,30 @@ fn build_request(pack: &Path) -> GgmlAsrStreamingSessionRequest {
         architecture.identity.model_architecture, selected_family.model_architecture,
         "architecture registry and adapter projection disagree"
     );
-    let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-        (GgmlAsrBackendPreference::CpuOnly).request_backend_override(),
-        crate::ggml_runtime::AutoGpuPolicy::AllBackends,
-    );
-    GgmlAsrStreamingSessionRequest {
-        execution_services:
-            crate::models::native_execution_services::test_native_execution_services(),
-        decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
-        verified_pack,
-        selected_family,
-        request_options: GgmlAsrExecutionOptions::default(),
-        configured_diarize: false,
-        backend_preference: GgmlAsrBackendPreference::CpuOnly,
-        resolved_runtime,
-        execution_lane: crate::models::native_execution_services::current_execution_lane_key(
-            resolved_runtime.backend(),
-        ),
-        final_text_processor: None,
-        session_context: NativeAsrSessionContext::new("rt_finalize_bench"),
-        session_config: NativeAsrStreamingSessionConfig::new()
-            .with_partial_results(true)
-            .into(),
-    }
+    // Use the same admission, candidate binding, and decoder setup as a
+    // production session, while keeping this latency bench CPU-only.
+    let adapter = crate::native_runtime_model_adapter_for_verified_pack(verified_pack)
+        .expect("verified benchmark model adapter");
+    let model_pack = adapter
+        .model_pack_ref("native-default")
+        .expect("verified model ref");
+    let services = NativeExecutionServices::for_local_process().expect("native services");
+    NativeAsrExecutor::start_streaming_session(
+        &NativeBackendExecutor::new(std::sync::Arc::new(services)),
+        &adapter,
+        &model_pack,
+        NativeAsrHardwareTarget::Cpu,
+        NativeAsrSessionContext::new("rt_finalize_bench"),
+        NativeAsrRequestOptions::new()
+            .with_execution_target(Some(ExecutionTarget::Cpu))
+            .with_partial_results(partial_results),
+        NativeAsrStreamingSessionConfig::new().with_partial_results(partial_results),
+    )
+    .expect("streaming session should start")
 }
 
-fn start_session(pack: &Path, partial_results: bool) -> Box<dyn NativeAsrSession> {
-    let mut request = build_request(pack);
-    request.session_config = NativeAsrStreamingSessionConfig::new()
-        .with_partial_results(partial_results)
-        .into();
-    request
-        .execution_services
-        .streaming_dispatch()
-        .start_streaming_session(&request)
-        .expect("streaming session should start")
-}
-
-/// Offline batch reference: a partials-OFF session decodes the full buffer
-/// once at finish (`decode_full_buffer`), which is byte-identical to the
-/// offline `execute()` path — the parity contract's "batch" side. It sees the
-/// SAME audio the streaming run does (speech + 200 ms grace tail), so the tail
-/// cannot be the source of a spurious mismatch.
+/// Use a session with partials disabled as the reference for the same speech
+/// and 200 ms silence tail. Do not include a different audio window.
 fn batch_reference(pack: &Path, samples: &[f32]) -> String {
     let mut session = start_session(pack, false);
     session.warm_up().expect("warm up");
@@ -172,7 +163,7 @@ fn batch_reference(pack: &Path, samples: &[f32]) -> String {
         seq += 1;
     }
     let events = session.finish().expect("finish");
-    terminal_final_text(&events).unwrap_or_default()
+    terminal_final_text(&events).expect("finish must return a final transcript")
 }
 
 struct RunOutcome {
@@ -182,13 +173,7 @@ struct RunOutcome {
 
 /// Replay one utterance with partials on + a 200 ms grace tail, timing finish().
 ///
-/// `poll_after_tail` models the difference that decides the reuse hit:
-/// - `false` (realistic dictation stop): the last partial poll runs during
-///   speech, then the grace-tail frames arrive with no poll, then close. The
-///   buffer grew after the last whole-buffer decode -> finalize MISSES the
-///   reuse cache and does a full re-decode.
-/// - `true` (reuse ceiling): a poll runs after the whole tail-inclusive buffer
-///   is present, so finalize HITS the cache and reuses that decode.
+/// With `poll_after_tail`, poll once more immediately before finish().
 fn run_utterance(
     pack: &Path,
     samples: &[f32],
@@ -227,7 +212,7 @@ fn run_utterance(
     let finalize_ms = started.elapsed().as_millis();
     RunOutcome {
         finalize_ms,
-        final_text: terminal_final_text(&events).unwrap_or_default(),
+        final_text: terminal_final_text(&events).expect("finish must return a final transcript"),
     }
 }
 
@@ -257,35 +242,26 @@ fn run_family_bench(descriptor_id: &str, pack: &Path, wav: &Path, iters: usize) 
     let batch = batch_reference(pack, &samples);
     eprintln!("[finalize-latency] {descriptor_id}: batch_reference={batch:?}");
 
-    // Realistic dictation stop: grace tail arrives after the last poll -> reuse
-    // MISSES, finalize does a full re-decode (parity with batch either way).
+    assert!(!batch.trim().is_empty(), "expected speech in the reference");
     let mut realistic_ms = Vec::with_capacity(iters);
-    // Reuse ceiling: a poll covers the whole tail-inclusive buffer before close
-    // -> finalize HITS the reuse cache and skips the redundant decode.
-    let mut ceiling_ms = Vec::with_capacity(iters);
+    let mut post_tail_ms = Vec::with_capacity(iters);
     for i in 0..iters {
         let realistic = run_utterance(pack, &samples, 300, false);
         assert_eq!(
             realistic.final_text, batch,
-            "iter {i}: realistic terminal final must equal offline batch (parity)"
+            "iter {i}: realistic terminal final must match the reference (parity)"
         );
         realistic_ms.push(realistic.finalize_ms);
 
-        let ceiling = run_utterance(pack, &samples, 300, true);
+        let post_tail = run_utterance(pack, &samples, 300, true);
         assert_eq!(
-            ceiling.final_text, batch,
-            "iter {i}: reuse-path terminal final must equal offline batch (parity)"
+            post_tail.final_text, batch,
+            "iter {i}: post-tail poll must match the reference (parity)"
         );
-        ceiling_ms.push(ceiling.finalize_ms);
+        post_tail_ms.push(post_tail.finalize_ms);
     }
-    summarize(
-        &format!("{descriptor_id} realistic-tail (reuse miss)"),
-        realistic_ms,
-    );
-    summarize(
-        &format!("{descriptor_id} poll-after-tail (reuse hit)"),
-        ceiling_ms,
-    );
+    summarize(&format!("{descriptor_id} realistic-tail"), realistic_ms);
+    summarize(&format!("{descriptor_id} poll-after-tail"), post_tail_ms);
 }
 
 #[test]

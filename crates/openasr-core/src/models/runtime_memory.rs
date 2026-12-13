@@ -67,6 +67,31 @@ impl ConstructionMemoryPlan {
         Ok(())
     }
 
+    /// Price one batch of named tensors before updating the plan. The flag
+    /// keeps the f32 values after graph binding. Names and shapes always stay.
+    pub(super) fn materialize_f32_batch<S: AsRef<str>>(
+        &mut self,
+        tensor_index: &GgufTensorIndex,
+        tensors: impl IntoIterator<Item = (S, bool)>,
+        label: &str,
+    ) -> Result<(), SystemMemoryOwnerError> {
+        let mut materialized = 0;
+        let mut retained = 0;
+        for (name, retain_values) in tensors {
+            let name = name.as_ref();
+            let full = named_f32_tensor_quote_bytes(tensor_index, name, true, self.family)?;
+            let kept =
+                named_f32_tensor_quote_bytes(tensor_index, name, retain_values, self.family)?;
+            materialized = checked_sum(
+                [materialized, full],
+                self.family,
+                "materialized tensor batch",
+            )?;
+            retained = checked_sum([retained, kept], self.family, "retained tensor batch")?;
+        }
+        self.materialize_then_retain(materialized, retained, label)
+    }
+
     pub(crate) const fn stable_bytes(self) -> u64 {
         self.stable_bytes
     }
@@ -213,6 +238,41 @@ mod tests {
     fn checked_sum_and_element_bytes_reject_overflow() {
         assert!(checked_sum([u64::MAX, 1], "test", "sum").is_err());
         assert!(element_bytes::<u64>(usize::MAX, "test", "elements").is_err());
+    }
+
+    #[test]
+    fn tensor_batch_retains_descriptors_and_rejects_partial_updates() {
+        let mut snapshot = GgufTensorIndex::empty_for_test("fixture".into()).to_snapshot();
+        snapshot
+            .tensors
+            .push(crate::ggml_runtime::GgufTensorMetadata {
+                name: "w".into(),
+                dims: vec![4, 2],
+                ggml_type: 0,
+                type_name: "F32".into(),
+                size_bytes: 32,
+                offset_bytes: 0,
+            });
+        let index = GgufTensorIndex::from_snapshot(snapshot).unwrap();
+        let mut plan = ConstructionMemoryPlan::new("test");
+        plan.materialize_f32_batch(&index, [("w", false)], "bound")
+            .unwrap();
+        let descriptor = 1 + 2 * std::mem::size_of::<usize>() as u64;
+        assert_eq!(plan.peak_bytes(), descriptor + 32);
+        assert_eq!(plan.stable_bytes(), descriptor);
+        let previous = plan;
+        let err = plan
+            .materialize_f32_batch(&index, [("w", true), ("absent", false)], "incomplete")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("test: required tensor 'absent' is missing")
+        );
+        assert_eq!(plan, previous);
+        plan.materialize_f32_batch(&index, [("w", true)], "host")
+            .unwrap();
+        assert_eq!(plan.stable_bytes(), 2 * descriptor + 32);
+        assert_eq!(plan.peak_bytes(), plan.stable_bytes());
     }
 
     #[test]

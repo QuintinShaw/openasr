@@ -65,42 +65,6 @@ pub(crate) enum MoonshineEncoderError {
     ShapeOverflow,
 }
 
-/// A 2-D linear weight: bound zero-copy from the mmap'd pack (native q8_0
-/// `[in,out]`) or, as a fallback, uploaded into the arena as f32. moonshine loads
-/// its bindable linears meta-only (no f32 materialized), so binding is mandatory
-/// and `Arena` is never constructed here — it is retained for parity with the
-/// wav2vec2/cohere `WeightSlot` pattern and a future non-mmap fallback.
-#[derive(Clone, Copy)]
-enum WeightSlot {
-    #[allow(dead_code)]
-    Arena(GgmlStaticTensor),
-    Loaded(GgmlLoadedTensor),
-}
-
-impl WeightSlot {
-    fn graph<'a>(self, arena: &GgmlStaticTensorArena) -> GgmlCpuTensor<'a> {
-        match self {
-            Self::Arena(handle) => arena.graph_tensor(handle),
-            Self::Loaded(tensor) => tensor.as_graph_tensor(),
-        }
-    }
-}
-
-fn bind_loaded(
-    loaded: Option<&GgmlLoadedWeightContext>,
-    name: &str,
-) -> Result<WeightSlot, MoonshineEncoderError> {
-    match loaded.and_then(|ctx| ctx.tensor(name)) {
-        Some(tensor) => Ok(WeightSlot::Loaded(tensor)),
-        None => Err(MoonshineEncoderError::GraphExecutionFailed {
-            reason: format!(
-                "2-D linear '{name}' could not be bound zero-copy from the runtime pack \
-                 (loaded weight context missing or tensor absent); host payload was meta-only"
-            ),
-        }),
-    }
-}
-
 #[derive(Default, Clone, Copy)]
 struct MoonshineEncoderLayerLora {
     attn_q: Option<LoraSlot>,
@@ -113,14 +77,14 @@ struct MoonshineEncoderLayerLora {
 
 struct MoonshineEncoderLayerRuntime {
     attn_norm: GgmlStaticTensor,
-    attn_q: WeightSlot,
-    attn_k: WeightSlot,
-    attn_v: WeightSlot,
-    attn_o: WeightSlot,
+    attn_q: GgmlLoadedTensor,
+    attn_k: GgmlLoadedTensor,
+    attn_v: GgmlLoadedTensor,
+    attn_o: GgmlLoadedTensor,
     ffn_norm: GgmlStaticTensor,
-    ffn_up: WeightSlot,
+    ffn_up: GgmlLoadedTensor,
     ffn_up_bias: GgmlStaticTensor,
-    ffn_down: WeightSlot,
+    ffn_down: GgmlLoadedTensor,
     ffn_down_bias: GgmlStaticTensor,
     lora: MoonshineEncoderLayerLora,
 }
@@ -137,13 +101,8 @@ fn new_lora_slot<'adapter>(
     let Some(target) = adapter.and_then(|adapter| adapter.target(base_tensor_name)) else {
         return Ok(None);
     };
-    let slot =
-        new_lora_slot_tensors(arena, target, "enc_lora_a", "enc_lora_b").map_err(|source| {
-            MoonshineEncoderError::GraphBuildFailed {
-                step: "enc_lora_alloc",
-                source,
-            }
-        })?;
+    let slot = new_lora_slot_tensors(arena, target, "enc_lora_a", "enc_lora_b")
+        .map_err(build_err("enc_lora_alloc"))?;
     pending_uploads.push((slot.a, target.a_values.as_slice(), "enc_lora_a"));
     pending_uploads.push((
         slot.b_scaled,
@@ -156,7 +115,7 @@ fn new_lora_slot<'adapter>(
 pub(crate) struct MoonshineEncoderGraphRuntime {
     metadata: MoonshineExecutionMetadata,
     runner: GgmlCpuGraphRunner,
-    // Owns the mmap'd pack backing every zero-copy WeightSlot::Loaded handle;
+    // Owns the mmap'd pack backing every zero-copy GgmlLoadedTensor handle;
     // must outlive `layers`. Kept even when None (f32-fallback path). The
     // unified GPU owner clones this into the decoder so both stages share one
     // DeviceCopied buffer instead of loading the whole pack twice.
@@ -267,7 +226,11 @@ impl MoonshineEncoderGraphRuntime {
             #[cfg(test)]
             RuntimeWeightSource::Synthetic => None,
         };
-        let loaded = loaded_weights.as_ref();
+        let bind_linear = |weight: &MoonshineWeight| {
+            weight
+                .bind_linear(loaded_weights.as_ref())
+                .map_err(|reason| MoonshineEncoderError::GraphExecutionFailed { reason })
+        };
         let lora_target_count = adapter
             .map(|adapter| {
                 weights
@@ -318,14 +281,14 @@ impl MoonshineEncoderGraphRuntime {
         for layer in &weights.layers {
             layers.push(MoonshineEncoderLayerRuntime {
                 attn_norm: new_vector(&arena, layer.attn_norm.len(), "enc_attn_norm")?,
-                attn_q: bind_loaded(loaded, &layer.attn_q.name)?,
-                attn_k: bind_loaded(loaded, &layer.attn_k.name)?,
-                attn_v: bind_loaded(loaded, &layer.attn_v.name)?,
-                attn_o: bind_loaded(loaded, &layer.attn_o.name)?,
+                attn_q: bind_linear(&layer.attn_q)?,
+                attn_k: bind_linear(&layer.attn_k)?,
+                attn_v: bind_linear(&layer.attn_v)?,
+                attn_o: bind_linear(&layer.attn_o)?,
                 ffn_norm: new_vector(&arena, layer.ffn_norm.len(), "enc_ffn_norm")?,
-                ffn_up: bind_loaded(loaded, &layer.ffn_up.name)?,
+                ffn_up: bind_linear(&layer.ffn_up)?,
                 ffn_up_bias: new_vector(&arena, layer.ffn_up_bias.len(), "enc_ffn_up_b")?,
-                ffn_down: bind_loaded(loaded, &layer.ffn_down.name)?,
+                ffn_down: bind_linear(&layer.ffn_down)?,
                 ffn_down_bias: new_vector(&arena, layer.ffn_down_bias.len(), "enc_ffn_down_b")?,
                 lora: MoonshineEncoderLayerLora {
                     attn_q: new_lora_slot(
@@ -407,7 +370,7 @@ impl MoonshineEncoderGraphRuntime {
         for (tensor, values, name) in pending_lora_uploads {
             arena
                 .set_f32_slice(tensor, values, name)
-                .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step: name, source })?;
+                .map_err(build_err(name))?;
         }
 
         Ok(Self {
@@ -758,7 +721,7 @@ fn rope_heads<'a>(
         .map_err(build_err("ggml_reshape_3d(rope)"))?;
     graph
         .rope_ext(reshaped, positions, params)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 /// Manual scaled dot-product attention over q,k,v laid out as [head_dim, seq, heads].
@@ -813,9 +776,7 @@ fn roped_to_attn<'a>(
     let permuted = graph
         .permute(roped, 0, 2, 1, 3)
         .map_err(build_err("ggml_permute(rope_attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step, source })
+    graph.cont(permuted).map_err(build_err(step))
 }
 
 /// Reshape a [d_model, tokens] projection into flash-attn layout [head_dim, tokens, heads].
@@ -833,9 +794,7 @@ fn reshape_heads_for_attn<'a>(
     let permuted = graph
         .permute(reshaped, 0, 2, 1, 3)
         .map_err(build_err("ggml_permute(attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step, source })
+    graph.cont(permuted).map_err(build_err(step))
 }
 
 /// `y = W@x`, optionally with the dynamic LoRA side branch
@@ -843,14 +802,14 @@ fn reshape_heads_for_attn<'a>(
 fn matmul<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     arena: &GgmlStaticTensorArena,
-    weight: WeightSlot,
+    weight: GgmlLoadedTensor,
     lora: Option<LoraSlot>,
     input: GgmlCpuTensor<'a>,
     step: &'static str,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineEncoderError> {
     let build_failed = |source| MoonshineEncoderError::GraphBuildFailed { step, source };
     let base = graph
-        .mul_mat(weight.graph(arena), input)
+        .mul_mat(weight.as_graph_tensor(), input)
         .map_err(build_failed)?;
     let Some(lora) = lora else {
         return Ok(base);
@@ -874,9 +833,7 @@ fn apply_weighted_norm<'a>(
     let normed = graph
         .norm(input, MOONSHINE_LAYER_NORM_EPSILON)
         .map_err(build_err("ggml_norm(weighted_ln)"))?;
-    graph
-        .mul(normed, weight)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step, source })
+    graph.mul(normed, weight).map_err(build_err(step))
 }
 
 /// Add a per-channel conv bias. After conv_1d the data is [out_len, out_ch]; the bias
@@ -915,9 +872,7 @@ fn new_vector(
     len: usize,
     name: &'static str,
 ) -> Result<GgmlStaticTensor, MoonshineEncoderError> {
-    arena
-        .new_tensor_1d_f32(len, name)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step: name, source })
+    arena.new_tensor_1d_f32(len, name).map_err(build_err(name))
 }
 
 /// Conv kernels must be F16 because ggml's im2col conv path asserts a half-precision kernel.
@@ -929,7 +884,7 @@ fn new_conv_kernel_f16(
     match weight.dims.as_slice() {
         [ne0, ne1, ne2] => arena
             .new_tensor_3d_typed(*ne0, *ne1, *ne2, GGML_TYPE_F16, name)
-            .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step: name, source }),
+            .map_err(build_err(name)),
         _ => Err(MoonshineEncoderError::InvalidFeatures {
             reason: format!(
                 "unsupported conv kernel rank for '{}': {:?}",
@@ -947,7 +902,7 @@ fn upload(
 ) -> Result<(), MoonshineEncoderError> {
     arena
         .set_f32_slice(tensor, &weight.values, name)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step: name, source })
+        .map_err(build_err(name))
 }
 
 fn upload_f16(
@@ -959,7 +914,7 @@ fn upload_f16(
     let bits: Vec<u16> = weight.values.iter().copied().map(f32_to_f16_bits).collect();
     arena
         .set_f16_bits_slice(tensor, &bits, name)
-        .map_err(|source| MoonshineEncoderError::GraphBuildFailed { step: name, source })
+        .map_err(build_err(name))
 }
 
 fn upload_layer(
@@ -968,7 +923,7 @@ fn upload_layer(
     layer: &MoonshineEncoderLayerWeights,
 ) -> Result<(), MoonshineEncoderError> {
     // The 2-D linears (attn_q/k/v/o, ffn_up/down) are bound zero-copy from the
-    // mmap'd pack (WeightSlot::Loaded) and carry no host payload — only the
+    // mmap'd pack (GgmlLoadedTensor) and carry no host payload — only the
     // arena-resident norms + biases are uploaded here.
     upload(arena, runtime.attn_norm, &layer.attn_norm, "enc_attn_norm")?;
     upload(arena, runtime.ffn_norm, &layer.ffn_norm, "enc_ffn_norm")?;

@@ -6513,53 +6513,13 @@ pub(crate) fn prepare_backend_runtime_objects_locked(
         connections: pull_connections_from_env(),
         factory: &factory,
     };
-    let mut dependency_dirs = BTreeSet::new();
-    let mut verified_files = Vec::new();
-    let mut saw_runtime = false;
-    for file in &resolved.files {
-        match file.role {
-            CatalogBackendFileRole::Runtime | CatalogBackendFileRole::Archive => {
-                saw_runtime = true;
-                let object = ensure_backend_content_object(
-                    &mut client,
-                    file,
-                    home,
-                    &mut progress,
-                    Some(&parallel),
-                    &PullOptions::default(),
-                )?;
-                let payload = backend_content_object_dir(home, file).join("payload");
-                for materialized in &object.files {
-                    let relative = Path::new(&materialized.relative_path);
-                    let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-                    dependency_dirs.insert(payload.join(parent));
-                    verified_files.push(PreparedBackendRuntimeFile {
-                        path: payload.join(relative),
-                        size_bytes: materialized.size_bytes,
-                        sha256: materialized.sha256.clone(),
-                    });
-                }
-            }
-            CatalogBackendFileRole::Plugin => {}
-            CatalogBackendFileRole::Unknown => {
-                return Err(PullError::InvalidTarget {
-                    field: "backend.files.role",
-                    reason: "unknown backend file role".to_string(),
-                });
-            }
-        }
-    }
-    if !saw_runtime {
-        return Err(PullError::InvalidTarget {
-            field: "backend.files",
-            reason: "provider discovery requires a signed shared runtime".to_string(),
-        });
-    }
-    verified_files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(PreparedBackendRuntimeObjects {
-        dependency_dirs: dependency_dirs.into_iter().collect(),
-        files: verified_files,
-    })
+    prepare_backend_runtime_objects_with_client(
+        resolved,
+        home,
+        &mut client,
+        &mut progress,
+        Some(&parallel),
+    )
 }
 
 pub(crate) fn prepare_backend_runtime_objects_from_local_path(
@@ -6588,7 +6548,7 @@ pub(crate) fn prepare_backend_runtime_objects_from_local_path(
         }
     }
     let mut client = LocalFileClient { files_by_url };
-    prepare_backend_runtime_objects_with_client(resolved, home, &mut client, &mut progress)
+    prepare_backend_runtime_objects_with_client(resolved, home, &mut client, &mut progress, None)
 }
 
 fn prepare_backend_runtime_objects_with_client<C: DownloadClient>(
@@ -6596,6 +6556,7 @@ fn prepare_backend_runtime_objects_with_client<C: DownloadClient>(
     home: &Path,
     client: &mut C,
     progress: &mut impl FnMut(PullProgress),
+    parallel: Option<&ParallelDownloadConfig>,
 ) -> Result<PreparedBackendRuntimeObjects, PullError> {
     let mut dependency_dirs = BTreeSet::new();
     let mut verified_files = Vec::new();
@@ -6609,7 +6570,7 @@ fn prepare_backend_runtime_objects_with_client<C: DownloadClient>(
                     file,
                     home,
                     progress,
-                    None,
+                    parallel,
                     &PullOptions::default(),
                 )?;
                 let payload = backend_content_object_dir(home, file).join("payload");

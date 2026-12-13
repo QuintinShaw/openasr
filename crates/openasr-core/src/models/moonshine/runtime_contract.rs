@@ -1,3 +1,4 @@
+use crate::models::tensor_binding::render_shape;
 use thiserror::Error;
 
 use crate::models::oasr_metadata::{TOKENIZER_GGML_TOKENS_KEY, required_metadata_string_array};
@@ -453,15 +454,6 @@ fn invalid_tensor_shape(
         shape: render_shape(shape),
         reason,
     }
-}
-
-fn render_shape(shape: &[u64]) -> String {
-    let parts = shape
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
 }
 
 pub(crate) fn validate_runtime_pack_contract(

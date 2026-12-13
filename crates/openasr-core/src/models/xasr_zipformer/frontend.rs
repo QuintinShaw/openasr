@@ -28,7 +28,6 @@ use crate::models::audio_frontend::{
 };
 
 pub(crate) const XASR_SAMPLE_RATE_HZ: u32 = 16_000;
-pub(crate) const XASR_CHANNELS: u16 = 1;
 /// Trailing silence appended exactly once at final flush (0.8 s, the tail
 /// padding sherpa-onnx zipformer recipes feed before `InputFinished`). The
 /// streaming zipformer needs right acoustic context to emit trailing tokens --

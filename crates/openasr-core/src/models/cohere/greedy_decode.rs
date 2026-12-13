@@ -1,216 +1,37 @@
-use thiserror::Error;
-
 use crate::PhraseBiasConfig;
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, BuiltinSeq2SeqDecodePolicyTokenSource,
     run_builtin_seq2seq_decode_policy,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
 };
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CohereTranscribeGreedyDecodeResult {
-    pub generated_tokens: Vec<u32>,
-    /// Per-token softmax probability, parallel to `generated_tokens`.
-    pub generated_probabilities: Vec<f32>,
-    pub text: String,
-    /// How the shared driver ended this decode. Carried out of the wrapper
-    /// so the executor can tell "the model finished" from "we cut it off",
-    /// which is the difference between a transcript that covers its audio and
-    /// one that silently stops partway.
-    pub stop_reason: Seq2SeqGreedyDecodeStopReason,
-}
-
-#[derive(Debug, Error, Clone, PartialEq)]
-pub(crate) enum CohereTranscribeGreedyDecodeError {
-    #[error("cohere-transcribe greedy decode requires at least one initial prompt token")]
-    EmptyInitialPrompt,
-    #[error("cohere-transcribe greedy decode requires vocab_size > 0")]
-    EmptyVocab,
-    #[error("cohere-transcribe greedy decode requires max_generated_tokens > 0")]
-    EmptyMaxGeneratedTokens,
-    #[error("cohere-transcribe greedy decode step {step_index} produced no logits")]
-    EmptyStepLogits { step_index: usize },
-    #[error(
-        "cohere-transcribe greedy decode step {step_index} logits width mismatch: got {got}, expected vocab_size={expected}"
-    )]
-    StepLogitsVocabMismatch {
-        step_index: usize,
-        got: usize,
-        expected: usize,
-    },
-    #[error("cohere-transcribe greedy decode step {step_index} logits contain non-finite values")]
-    NonFiniteStepLogits { step_index: usize },
-    #[error(
-        "cohere-transcribe greedy decode step {step_index} selected token id {token_id} not in vocab_size={vocab_size}"
-    )]
-    SelectedTokenOutOfVocab {
-        step_index: usize,
-        token_id: u32,
-        vocab_size: usize,
-    },
-    #[error(
-        "cohere-transcribe greedy decode reached max_generated_tokens={max_generated_tokens} before EOT"
-    )]
-    EotNotReachedBeforeMaxTokens {
-        max_generated_tokens: usize,
-        generated_tokens: Vec<u32>,
-        /// Parallel to `generated_tokens` (see the shared variant).
-        generated_probabilities: Vec<f32>,
-    },
-    #[error("cohere-transcribe greedy decode decoder step failed: {reason}")]
-    DecoderStepFailed { reason: String },
-    #[error("cohere-transcribe greedy decode tokenizer decode failed: {reason}")]
-    TokenizerDecodeFailed { reason: String },
-    #[error("cohere-transcribe greedy decode canceled by transcription control")]
-    Canceled,
-}
 
 pub(crate) fn run_cohere_transcribe_greedy_decode_loop(
     config: &BuiltinSeq2SeqDecodePolicyConfigInput,
     token_source: &dyn BuiltinSeq2SeqDecodePolicyTokenSource,
     phrase_bias: Option<&PhraseBiasConfig>,
     step_executor: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, CohereTranscribeGreedyDecodeError>,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
-) -> Result<CohereTranscribeGreedyDecodeResult, CohereTranscribeGreedyDecodeError> {
-    let output = run_builtin_seq2seq_decode_policy(
+) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
+    run_builtin_seq2seq_decode_policy(
         crate::COHERE_TRANSCRIBE_DECODE_POLICY_ID,
         config,
         token_source,
         phrase_bias,
         step_executor,
         decode_text_token_ids,
-        map_cohere_error_to_shared,
-        map_shared_error,
-        map_registry_error,
         control,
         decode_work_progress,
         unstable_decode_text,
-    )?;
-    Ok(CohereTranscribeGreedyDecodeResult {
-        generated_tokens: output.generated_tokens,
-        generated_probabilities: output.generated_probabilities,
-        text: output.text,
-        stop_reason: output.stop_reason,
-    })
+    )
 }
 
-fn map_cohere_error_to_shared(
-    error: CohereTranscribeGreedyDecodeError,
-) -> Seq2SeqGreedyDecodeError {
-    match error {
-        CohereTranscribeGreedyDecodeError::EmptyInitialPrompt => {
-            Seq2SeqGreedyDecodeError::EmptyInitialPrompt
-        }
-        CohereTranscribeGreedyDecodeError::EmptyVocab => Seq2SeqGreedyDecodeError::EmptyVocab,
-        CohereTranscribeGreedyDecodeError::EmptyMaxGeneratedTokens => {
-            Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens
-        }
-        CohereTranscribeGreedyDecodeError::EmptyStepLogits { step_index } => {
-            Seq2SeqGreedyDecodeError::EmptyStepLogits { step_index }
-        }
-        CohereTranscribeGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        } => Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        },
-        CohereTranscribeGreedyDecodeError::NonFiniteStepLogits { step_index } => {
-            Seq2SeqGreedyDecodeError::NonFiniteStepLogits { step_index }
-        }
-        CohereTranscribeGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        } => Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        },
-        CohereTranscribeGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        } => Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        },
-        CohereTranscribeGreedyDecodeError::DecoderStepFailed { reason } => {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed { reason }
-        }
-        CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed { reason } => {
-            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason }
-        }
-        CohereTranscribeGreedyDecodeError::Canceled => Seq2SeqGreedyDecodeError::Canceled,
-    }
-}
-
-fn map_shared_error(error: Seq2SeqGreedyDecodeError) -> CohereTranscribeGreedyDecodeError {
-    match error {
-        Seq2SeqGreedyDecodeError::EmptyInitialPrompt => {
-            CohereTranscribeGreedyDecodeError::EmptyInitialPrompt
-        }
-        Seq2SeqGreedyDecodeError::EmptyVocab => CohereTranscribeGreedyDecodeError::EmptyVocab,
-        Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens => {
-            CohereTranscribeGreedyDecodeError::EmptyMaxGeneratedTokens
-        }
-        Seq2SeqGreedyDecodeError::EmptyStepLogits { step_index } => {
-            CohereTranscribeGreedyDecodeError::EmptyStepLogits { step_index }
-        }
-        Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        } => CohereTranscribeGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        },
-        Seq2SeqGreedyDecodeError::NonFiniteStepLogits { step_index } => {
-            CohereTranscribeGreedyDecodeError::NonFiniteStepLogits { step_index }
-        }
-        Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        } => CohereTranscribeGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        },
-        Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        } => CohereTranscribeGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        },
-        Seq2SeqGreedyDecodeError::DecoderStepFailed { reason } => {
-            CohereTranscribeGreedyDecodeError::DecoderStepFailed { reason }
-        }
-        Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason } => {
-            CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed { reason }
-        }
-        Seq2SeqGreedyDecodeError::Canceled => CohereTranscribeGreedyDecodeError::Canceled,
-    }
-}
-
-fn map_registry_error(
-    error: crate::models::decode_policy_component_registry::BuiltinDecodePolicyComponentRegistryError,
-) -> CohereTranscribeGreedyDecodeError {
-    CohereTranscribeGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
-    }
+pub(super) fn greedy_decode_message(error: &Seq2SeqGreedyDecodeError) -> String {
+    error.display_for("cohere-transcribe").to_string()
 }
 
 #[cfg(test)]
@@ -220,6 +41,7 @@ mod tests {
     use super::*;
     use crate::models::seq2seq_greedy_decode::{
         Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
+        Seq2SeqGreedyDecodeStopReason,
     };
 
     struct SyntheticStepExecutor {
@@ -261,6 +83,17 @@ mod tests {
     }
 
     #[test]
+    fn tokenizer_error_keeps_the_family_label_and_original_reason() {
+        let error = Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+            reason: "seq2seq token 17".to_owned(),
+        };
+        assert_eq!(
+            greedy_decode_message(&error),
+            "cohere-transcribe greedy decode tokenizer decode failed: seq2seq token 17"
+        );
+    }
+
+    #[test]
     fn greedy_decode_turns_token_sequence_into_text() {
         let mut step_executor = SyntheticStepExecutor {
             vocab_size: 16,
@@ -272,7 +105,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -316,7 +149,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -345,7 +178,7 @@ mod tests {
 
         assert!(matches!(
             error,
-            CohereTranscribeGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
+            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
         ));
     }
 
@@ -364,7 +197,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(CohereTranscribeGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };

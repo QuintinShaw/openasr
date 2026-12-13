@@ -68,6 +68,76 @@ impl GgmlAsrStreamingTranscriptUpdate {
     }
 }
 
+/// CTC and incremental decoding share revision order and duplicate suppression.
+/// The driver owns the audio window, segment boundaries and ID generation.
+pub(super) struct TranscriptRevisions {
+    pub(super) utterance_id: String,
+    pub(super) segment_id: String,
+    next_revision: u64,
+    pub(super) last_text: Option<String>,
+    pub(super) final_emitted: bool,
+}
+
+impl TranscriptRevisions {
+    pub(super) fn new(utterance_id: String, segment_id: String, next_revision: u64) -> Self {
+        Self {
+            utterance_id,
+            segment_id,
+            next_revision,
+            last_text: None,
+            final_emitted: false,
+        }
+    }
+
+    pub(super) fn reset_utterance(&mut self) {
+        self.last_text = None;
+        self.final_emitted = false;
+    }
+
+    pub(super) fn update(&mut self, text: String, start_ms: u64, end_ms: u64) -> TranscriptUpdate {
+        let revision = self.next_revision;
+        self.next_revision = self.next_revision.saturating_add(1);
+        TranscriptUpdate::new(
+            self.utterance_id.clone(),
+            self.segment_id.clone(),
+            revision,
+            text,
+            start_ms,
+            end_ms,
+        )
+    }
+
+    pub(super) fn emit(
+        &mut self,
+        buffer: &super::ggml_streaming_audio::GgmlStreamingAudioBuffer,
+        raw_text: &str,
+        final_update: bool,
+    ) -> Option<GgmlAsrStreamingTranscriptUpdate> {
+        let text = raw_text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        if !final_update && self.last_text.as_deref() == Some(text) {
+            return None;
+        }
+        let text = text.to_owned();
+        self.last_text = Some(text.clone());
+        if final_update {
+            self.final_emitted = true;
+        }
+        let start_ms = buffer.start_ms().unwrap_or(0);
+        let end_ms = buffer
+            .end_ms()
+            .unwrap_or_else(|| start_ms.saturating_add(buffer.duration_ms()));
+        let update = self.update(text, start_ms, end_ms);
+        Some(if final_update {
+            GgmlAsrStreamingTranscriptUpdate::final_(update)
+        } else {
+            GgmlAsrStreamingTranscriptUpdate::partial(update)
+        })
+    }
+}
+
 pub(crate) trait GgmlAsrStreamingTranscriptDriver: Send {
     fn push_audio(
         &mut self,

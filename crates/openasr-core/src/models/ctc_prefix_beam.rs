@@ -303,13 +303,12 @@ impl Beam {
 /// spans, frame count, detokenized text) so every downstream consumer -- word
 /// timestamps, per-word confidence, streaming -- is unchanged.
 #[cfg(test)]
-pub(crate) fn run_ctc_prefix_beam_decode<E>(
+pub(crate) fn run_ctc_prefix_beam_decode(
     blank_token_id: u32,
     vocab_size: usize,
     graph: &CtcContextGraph,
     frame_logits: &[&[f32]],
-    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, E>,
-    map_err: impl Fn(E) -> CtcGreedyDecodeError,
+    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, String>,
 ) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
     run_ctc_prefix_beam_decode_with_progress(
         blank_token_id,
@@ -317,18 +316,16 @@ pub(crate) fn run_ctc_prefix_beam_decode<E>(
         graph,
         frame_logits,
         decode_text_token_ids,
-        map_err,
         None,
     )
 }
 
-pub(crate) fn run_ctc_prefix_beam_decode_with_progress<E>(
+pub(crate) fn run_ctc_prefix_beam_decode_with_progress(
     blank_token_id: u32,
     vocab_size: usize,
     graph: &CtcContextGraph,
     frame_logits: &[&[f32]],
-    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, E>,
-    map_err: impl Fn(E) -> CtcGreedyDecodeError,
+    decode_text_token_ids: impl Fn(&[u32]) -> Result<String, String>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
     if frame_logits.is_empty() {
@@ -458,7 +455,8 @@ pub(crate) fn run_ctc_prefix_beam_decode_with_progress<E>(
         });
     }
 
-    let text = decode_text_token_ids(&token_ids).map_err(map_err)?;
+    let text = decode_text_token_ids(&token_ids)
+        .map_err(|reason| CtcGreedyDecodeError::DetokenizeFailed { reason })?;
     Ok(CtcGreedyDecodeResult {
         token_ids,
         token_spans,
@@ -666,7 +664,7 @@ mod tests {
         row
     }
 
-    fn decode_ids(ids: &[u32]) -> Result<String, std::convert::Infallible> {
+    fn decode_ids(ids: &[u32]) -> Result<String, String> {
         Ok(ids
             .iter()
             .map(|id| id.to_string())
@@ -679,7 +677,7 @@ mod tests {
         rows: &[Vec<f32>],
     ) -> Result<CtcGreedyDecodeResult, CtcGreedyDecodeError> {
         let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
-        run_ctc_prefix_beam_decode(BLANK, VOCAB, g, &refs, decode_ids, |never| match never {})
+        run_ctc_prefix_beam_decode(BLANK, VOCAB, g, &refs, decode_ids)
     }
 
     /// Un-biased greedy decode (the baseline every hotword flip is measured
@@ -695,7 +693,6 @@ mod tests {
             },
             &refs,
             decode_ids,
-            |never| match never {},
         )
         .unwrap()
         .token_ids
@@ -947,7 +944,7 @@ mod tests {
         let short = vec![0.0f32; VOCAB - 1];
         let refs: [&[f32]; 2] = [good.as_slice(), short.as_slice()];
         assert_eq!(
-            run_ctc_prefix_beam_decode(BLANK, VOCAB, &g, &refs, decode_ids, |never| match never {}),
+            run_ctc_prefix_beam_decode(BLANK, VOCAB, &g, &refs, decode_ids),
             Err(CtcGreedyDecodeError::FrameWidthMismatch {
                 frame: 1,
                 got: VOCAB - 1,
@@ -961,14 +958,9 @@ mod tests {
         let g = graph(&[(vec![4], 5.0)]);
         let row = frame(1, 12.0);
         let refs: [&[f32]; 1] = [row.as_slice()];
-        let result = run_ctc_prefix_beam_decode(
-            BLANK,
-            VOCAB,
-            &g,
-            &refs,
-            |_ids| Err("tokenizer exploded".to_string()),
-            |reason| CtcGreedyDecodeError::DetokenizeFailed { reason },
-        );
+        let result = run_ctc_prefix_beam_decode(BLANK, VOCAB, &g, &refs, |_ids| {
+            Err("tokenizer exploded".to_string())
+        });
         assert_eq!(
             result,
             Err(CtcGreedyDecodeError::DetokenizeFailed {

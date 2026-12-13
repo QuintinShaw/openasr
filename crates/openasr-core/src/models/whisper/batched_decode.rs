@@ -65,7 +65,7 @@ pub(super) fn whisper_serve_batch_config_from_server_policy(
     ServeBatchConfig::from_policy::<WhisperFamily>(policy)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct WhisperServeBatchJob {
     pub runtime_cache_path: PathBuf,
     /// The same already-open, already-validated source the submitting
@@ -570,16 +570,8 @@ impl Seq2SeqServeBatchFamily for WhisperFamily {
         ))
     }
 
-    fn initial_prompt_tokens(job: &Self::Job) -> &[u32] {
-        &job.decode_config.initial_prompt_tokens
-    }
-
-    fn vocab_size(job: &Self::Job) -> usize {
-        job.decode_config.vocab_size
-    }
-
-    fn max_generated_tokens(job: &Self::Job) -> usize {
-        job.decode_config.max_generated_tokens
+    fn decode_config(job: &Self::Job) -> &Seq2SeqGreedyDecodeConfig {
+        &job.decode_config
     }
 
     fn decoder_max_context(job: &Self::Job) -> usize {
@@ -592,6 +584,10 @@ impl Seq2SeqServeBatchFamily for WhisperFamily {
 
     fn slot_job(slot: &Self::Slot) -> &Self::Job {
         &slot.job
+    }
+
+    fn into_job(slot: Self::Slot) -> Self::Job {
+        slot.job
     }
 
     fn slot_generated(slot: &Self::Slot) -> &[u32] {
@@ -891,20 +887,7 @@ fn finish_whisper_serve_batch_output(
     } else {
         Vec::new()
     };
-    let segments = if words.is_empty() || text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Segment {
-            start: 0.0,
-            end: audio_duration_seconds.max(0.0),
-            text: text.clone(),
-            speaker: None,
-            speaker_label: None,
-            speaker_person_id: None,
-            speaker_snapshot_label: None,
-            words,
-        }]
-    };
+    let segments = Segment::from_timed_words(&text, audio_duration_seconds.max(0.0), words);
     let carry_prompt_token_ids = carry_prompt_seed_token_ids.and_then(|seed| {
         build_longform_token_history_carry(
             true,

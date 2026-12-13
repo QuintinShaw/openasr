@@ -20,22 +20,6 @@ pub(crate) enum ResidentPartition {
     DeviceOwning,
 }
 
-/// The owner boundary required by a resident component.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ResidentOwner {
-    HostScope,
-    DeviceLane,
-}
-
-impl ResidentPartition {
-    pub(crate) const fn required_owner(self) -> ResidentOwner {
-        match self {
-            Self::HostNeutral => ResidentOwner::HostScope,
-            Self::DeviceOwning => ResidentOwner::DeviceLane,
-        }
-    }
-}
-
 /// Backend-neutral representation alternatives declared by a component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ResidentRepresentation {
@@ -428,42 +412,6 @@ impl ResidentSessionEnvelope {
     }
 }
 
-/// The topology variant resolved by the descriptor from the execution shape.
-/// Representation alternatives remain unresolved until a backend reports the
-/// actual host-import or device-copy outcome.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct ResidentResolvedVariant {
-    placement: ResidentPlacementVariant,
-}
-
-impl ResidentResolvedVariant {
-    pub(crate) const fn placement(self) -> ResidentPlacementVariant {
-        self.placement
-    }
-
-    fn for_placement(
-        placement: crate::device::execution_policy::ExecutionPlacement,
-        declared: &[ResidentPlacementVariant],
-    ) -> Result<Self, ResidentTopologyError> {
-        let resolved = match placement {
-            crate::device::execution_policy::ExecutionPlacement::Hybrid => {
-                ResidentPlacementVariant::Split
-            }
-            crate::device::execution_policy::ExecutionPlacement::CpuOnly
-            | crate::device::execution_policy::ExecutionPlacement::FullDevice => {
-                ResidentPlacementVariant::Unified
-            }
-        };
-        if declared.contains(&resolved) {
-            Ok(Self {
-                placement: resolved,
-            })
-        } else {
-            Err(ResidentTopologyError::PlacementVariantUnavailable { resolved })
-        }
-    }
-}
-
 /// A proof-bearing component token emitted only by the descriptor-owned builder.
 /// Owner keys accept this token instead of arbitrary component/path strings.
 #[derive(Debug)]
@@ -471,12 +419,11 @@ pub(crate) struct VerifiedResidentComponent<'a> {
     architecture: &'static str,
     spec: &'static ResidentComponentSpec,
     verified_pack: &'a VerifiedPack,
-    preflight: &'a GgufRuntimeSourcePreflight,
-    candidate: &'a ExecutionCandidate,
-    intent: &'a ExecutionIntent,
-    resolved_variant: ResidentResolvedVariant,
-    session: ResidentSessionEnvelope,
-    component_session: Option<SessionFootprintSpec>,
+    /// The topology variant resolved by the descriptor from the execution shape.
+    /// Representation alternatives remain unresolved until a backend reports the
+    /// actual host-import or device-copy outcome.
+    resolved_variant: ResidentPlacementVariant,
+    session: &'a ResidentSessionEnvelope,
 }
 
 impl<'a> VerifiedResidentComponent<'a> {
@@ -493,43 +440,23 @@ impl<'a> VerifiedResidentComponent<'a> {
     }
 
     pub(crate) fn preflight(&self) -> &'a GgufRuntimeSourcePreflight {
-        self.preflight
+        self.verified_pack.preflight()
     }
 
-    pub(crate) fn candidate(&self) -> &'a ExecutionCandidate {
-        self.candidate
-    }
-
-    pub(crate) fn intent(&self) -> &'a ExecutionIntent {
-        self.intent
-    }
-
-    pub(crate) const fn resolved_variant(&self) -> ResidentResolvedVariant {
+    pub(crate) const fn resolved_variant(&self) -> ResidentPlacementVariant {
         self.resolved_variant
     }
 
     pub(crate) const fn session(&self) -> ResidentSessionEnvelope {
-        self.session
+        *self.session
     }
 
     pub(crate) fn dependencies(&self) -> &'static [&'static str] {
         self.spec.dependencies()
     }
 
-    pub(crate) const fn component_session(&self) -> Option<SessionFootprintSpec> {
-        self.component_session
-    }
-}
-
-/// One component in a built topology, retaining its proof-bearing token and
-/// the descriptor-resolved unified/split variant.
-pub(crate) struct ResidentTopologyComponent<'a> {
-    verified: VerifiedResidentComponent<'a>,
-}
-
-impl<'a> ResidentTopologyComponent<'a> {
-    pub(crate) fn verified(&self) -> &VerifiedResidentComponent<'a> {
-        &self.verified
+    pub(crate) fn component_session(&self) -> Option<SessionFootprintSpec> {
+        self.spec.session()
     }
 }
 
@@ -537,9 +464,8 @@ impl<'a> ResidentTopologyComponent<'a> {
 /// are present; the later backend adapter consumes the proof-bearing components.
 pub(crate) struct ResidentTopology<'a> {
     architecture: &'static str,
-    components: Vec<ResidentTopologyComponent<'a>>,
+    components: Vec<VerifiedResidentComponent<'a>>,
     dependency_order: Vec<&'static str>,
-    session: ResidentSessionEnvelope,
 }
 
 impl<'a> ResidentTopology<'a> {
@@ -547,16 +473,12 @@ impl<'a> ResidentTopology<'a> {
         self.architecture
     }
 
-    pub(crate) fn components(&self) -> &[ResidentTopologyComponent<'a>] {
+    pub(crate) fn components(&self) -> &[VerifiedResidentComponent<'a>] {
         &self.components
     }
 
     pub(crate) fn dependency_order(&self) -> &[&'static str] {
         &self.dependency_order
-    }
-
-    pub(crate) const fn session(&self) -> ResidentSessionEnvelope {
-        self.session
     }
 }
 
@@ -696,7 +618,6 @@ impl ResidentFootprintFacet {
             .map_err(ResidentTopologyError::InvalidFacet)?;
         inputs.session.validate()?;
         validate_proof_preflight_identity(inputs.verified_pack, inputs.preflight)?;
-        let verified_preflight = inputs.verified_pack.preflight();
 
         let resolved_variant = {
             let exact_backend_preference =
@@ -726,25 +647,20 @@ impl ResidentFootprintFacet {
                         | crate::device::execution_policy::ExecutionPlacement::FullDevice
                 )
             };
-            ResidentResolvedVariant {
-                placement: if unified {
-                    ResidentPlacementVariant::Unified
-                } else {
-                    ResidentPlacementVariant::Split
-                },
+            if unified {
+                ResidentPlacementVariant::Unified
+            } else {
+                ResidentPlacementVariant::Split
             }
         };
         let active_specs: Vec<&'static ResidentComponentSpec> = self
             .components
             .iter()
-            .filter(|spec| {
-                spec.placement_variants
-                    .contains(&resolved_variant.placement())
-            })
+            .filter(|spec| spec.placement_variants.contains(&resolved_variant))
             .collect();
         if active_specs.is_empty() {
             return Err(ResidentTopologyError::PlacementVariantUnavailable {
-                resolved: resolved_variant.placement(),
+                resolved: resolved_variant,
             });
         }
         let dependency_order = resolve_dependency_order(&active_specs)?;
@@ -755,25 +671,18 @@ impl ResidentFootprintFacet {
             {
                 validate_session_envelope_for_component(inputs.session, component_session)?;
             }
-            components.push(ResidentTopologyComponent {
-                verified: VerifiedResidentComponent {
-                    architecture: architecture.as_str(),
-                    spec,
-                    verified_pack: inputs.verified_pack,
-                    preflight: verified_preflight,
-                    candidate: inputs.candidate,
-                    intent: inputs.intent,
-                    resolved_variant,
-                    session: *inputs.session,
-                    component_session: spec.session(),
-                },
+            components.push(VerifiedResidentComponent {
+                architecture: architecture.as_str(),
+                spec,
+                verified_pack: inputs.verified_pack,
+                resolved_variant,
+                session: inputs.session,
             });
         }
         Ok(ResidentTopology {
             architecture: architecture.as_str(),
             components,
             dependency_order,
-            session: *inputs.session,
         })
     }
 }
@@ -1216,22 +1125,14 @@ mod tests {
             )
             .expect("descriptor topology");
         assert_eq!(
-            topology.components()[0]
-                .verified()
-                .resolved_variant()
-                .placement(),
+            topology.components()[0].resolved_variant(),
             ResidentPlacementVariant::Split
         );
         assert_eq!(
             topology.dependency_order(),
             &["model-binding", "execution-state", "decoder-state"]
         );
-        assert!(
-            topology.components()[2]
-                .verified()
-                .component_session()
-                .is_some()
-        );
+        assert!(topology.components()[2].component_session().is_some());
         let firered_split = FIRERED_LLM_RESIDENT_FOOTPRINT
             .build_topology(
                 ResidentArchitectureId::from_descriptor("firered-llm-conformer-adapter-qwen2"),
@@ -1241,7 +1142,7 @@ mod tests {
         let split_components: Vec<_> = firered_split
             .components()
             .iter()
-            .map(|component| component.verified().spec().component())
+            .map(|component| component.spec().component())
             .collect();
         assert_eq!(
             split_components,
@@ -1256,7 +1157,7 @@ mod tests {
                 .components()
                 .iter()
                 .map(|component| {
-                    let spec = component.verified().spec();
+                    let spec = component.spec();
                     (
                         spec.component(),
                         spec.lifetime(),
@@ -1285,7 +1186,7 @@ mod tests {
         let cpu_components: Vec<_> = firered_cpu
             .components()
             .iter()
-            .map(|component| component.verified().spec().component())
+            .map(|component| component.spec().component())
             .collect();
         assert_eq!(
             cpu_components,
@@ -1326,7 +1227,7 @@ mod tests {
         let gpu_components: Vec<_> = firered_gpu
             .components()
             .iter()
-            .map(|component| component.verified().spec().component())
+            .map(|component| component.spec().component())
             .collect();
         assert_eq!(gpu_components, vec!["unified-runtime", "unified-pool"]);
         assert_eq!(
@@ -1338,7 +1239,7 @@ mod tests {
                 .components()
                 .iter()
                 .map(|component| {
-                    let spec = component.verified().spec();
+                    let spec = component.spec();
                     (
                         spec.component(),
                         spec.lifetime(),
@@ -1351,7 +1252,7 @@ mod tests {
                 ("unified-pool", ResidentLifetime::ExecutionScope, 1),
             ]
         );
-        let component = topology.components()[0].verified();
+        let component = &topology.components()[0];
         let identity = component
             .preflight()
             .runtime_source()

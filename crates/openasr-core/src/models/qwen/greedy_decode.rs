@@ -1,213 +1,44 @@
-use thiserror::Error;
-
 use crate::PhraseBiasConfig;
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, BuiltinSeq2SeqDecodePolicyTokenSource,
     run_builtin_seq2seq_decode_policy,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
 };
-
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Qwen3AsrGreedyDecodeResult {
-    pub generated_tokens: Vec<u32>,
-    /// Per-token softmax probability, parallel to `generated_tokens`.
-    pub generated_probabilities: Vec<f32>,
-    pub text: String,
-    /// How the shared driver ended this decode. Carried out of the wrapper
-    /// so the executor can tell "the model finished" from "we cut it off",
-    /// which is the difference between a transcript that covers its audio and
-    /// one that silently stops partway.
-    pub stop_reason: Seq2SeqGreedyDecodeStopReason,
-}
-
-#[derive(Debug, Error, Clone, PartialEq)]
-pub(crate) enum Qwen3AsrGreedyDecodeError {
-    #[error("qwen3-asr greedy decode requires at least one initial prompt token")]
-    EmptyInitialPrompt,
-    #[error("qwen3-asr greedy decode requires vocab_size > 0")]
-    EmptyVocab,
-    #[error("qwen3-asr greedy decode requires max_generated_tokens > 0")]
-    EmptyMaxGeneratedTokens,
-    #[error("qwen3-asr greedy decode step {step_index} produced no logits")]
-    EmptyStepLogits { step_index: usize },
-    #[error(
-        "qwen3-asr greedy decode step {step_index} logits width mismatch: got {got}, expected vocab_size={expected}"
-    )]
-    StepLogitsVocabMismatch {
-        step_index: usize,
-        got: usize,
-        expected: usize,
-    },
-    #[error("qwen3-asr greedy decode step {step_index} logits contain non-finite values")]
-    NonFiniteStepLogits { step_index: usize },
-    #[error(
-        "qwen3-asr greedy decode step {step_index} selected token id {token_id} not in vocab_size={vocab_size}"
-    )]
-    SelectedTokenOutOfVocab {
-        step_index: usize,
-        token_id: u32,
-        vocab_size: usize,
-    },
-    #[error(
-        "qwen3-asr greedy decode reached max_generated_tokens={max_generated_tokens} before EOT; generated_tokens={generated_tokens:?}"
-    )]
-    EotNotReachedBeforeMaxTokens {
-        max_generated_tokens: usize,
-        generated_tokens: Vec<u32>,
-        /// Parallel to `generated_tokens` (see the shared variant).
-        generated_probabilities: Vec<f32>,
-    },
-    #[error("qwen3-asr greedy decode decoder step failed: {reason}")]
-    DecoderStepFailed { reason: String },
-    #[error("qwen3-asr greedy decode tokenizer decode failed: {reason}")]
-    TokenizerDecodeFailed { reason: String },
-    #[error("qwen3-asr greedy decode canceled by transcription control")]
-    Canceled,
-}
 
 pub(crate) fn run_qwen3_greedy_decode_loop(
     config: &BuiltinSeq2SeqDecodePolicyConfigInput,
     token_source: &dyn BuiltinSeq2SeqDecodePolicyTokenSource,
     phrase_bias: Option<&PhraseBiasConfig>,
     step_executor: &mut dyn Seq2SeqGreedyDecodeStepExecutor,
-    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Qwen3AsrGreedyDecodeError>,
+    decode_text_token_ids: &dyn Fn(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
     control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
-) -> Result<Qwen3AsrGreedyDecodeResult, Qwen3AsrGreedyDecodeError> {
-    let output = run_builtin_seq2seq_decode_policy(
+) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
+    run_builtin_seq2seq_decode_policy(
         crate::QWEN3_ASR_DECODE_POLICY_ID,
         config,
         token_source,
         phrase_bias,
         step_executor,
         decode_text_token_ids,
-        map_qwen_error_to_shared,
-        map_shared_error,
-        map_registry_error,
         control,
         decode_work_progress,
         unstable_decode_text,
-    )?;
-    Ok(Qwen3AsrGreedyDecodeResult {
-        generated_tokens: output.generated_tokens,
-        generated_probabilities: output.generated_probabilities,
-        text: output.text,
-        stop_reason: output.stop_reason,
-    })
+    )
 }
 
-fn map_qwen_error_to_shared(error: Qwen3AsrGreedyDecodeError) -> Seq2SeqGreedyDecodeError {
-    match error {
-        Qwen3AsrGreedyDecodeError::EmptyInitialPrompt => {
-            Seq2SeqGreedyDecodeError::EmptyInitialPrompt
-        }
-        Qwen3AsrGreedyDecodeError::EmptyVocab => Seq2SeqGreedyDecodeError::EmptyVocab,
-        Qwen3AsrGreedyDecodeError::EmptyMaxGeneratedTokens => {
-            Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens
-        }
-        Qwen3AsrGreedyDecodeError::EmptyStepLogits { step_index } => {
-            Seq2SeqGreedyDecodeError::EmptyStepLogits { step_index }
-        }
-        Qwen3AsrGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        } => Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        },
-        Qwen3AsrGreedyDecodeError::NonFiniteStepLogits { step_index } => {
-            Seq2SeqGreedyDecodeError::NonFiniteStepLogits { step_index }
-        }
-        Qwen3AsrGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        } => Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        },
-        Qwen3AsrGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        } => Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        },
-        Qwen3AsrGreedyDecodeError::DecoderStepFailed { reason } => {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed { reason }
-        }
-        Qwen3AsrGreedyDecodeError::TokenizerDecodeFailed { reason } => {
-            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason }
-        }
-        Qwen3AsrGreedyDecodeError::Canceled => Seq2SeqGreedyDecodeError::Canceled,
-    }
-}
-
-fn map_shared_error(error: Seq2SeqGreedyDecodeError) -> Qwen3AsrGreedyDecodeError {
-    match error {
-        Seq2SeqGreedyDecodeError::EmptyInitialPrompt => {
-            Qwen3AsrGreedyDecodeError::EmptyInitialPrompt
-        }
-        Seq2SeqGreedyDecodeError::EmptyVocab => Qwen3AsrGreedyDecodeError::EmptyVocab,
-        Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens => {
-            Qwen3AsrGreedyDecodeError::EmptyMaxGeneratedTokens
-        }
-        Seq2SeqGreedyDecodeError::EmptyStepLogits { step_index } => {
-            Qwen3AsrGreedyDecodeError::EmptyStepLogits { step_index }
-        }
-        Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        } => Qwen3AsrGreedyDecodeError::StepLogitsVocabMismatch {
-            step_index,
-            got,
-            expected,
-        },
-        Seq2SeqGreedyDecodeError::NonFiniteStepLogits { step_index } => {
-            Qwen3AsrGreedyDecodeError::NonFiniteStepLogits { step_index }
-        }
-        Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        } => Qwen3AsrGreedyDecodeError::SelectedTokenOutOfVocab {
-            step_index,
-            token_id,
-            vocab_size,
-        },
-        Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        } => Qwen3AsrGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            generated_tokens,
-            generated_probabilities,
-        },
-        Seq2SeqGreedyDecodeError::DecoderStepFailed { reason } => {
-            Qwen3AsrGreedyDecodeError::DecoderStepFailed { reason }
-        }
-        Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason } => {
-            Qwen3AsrGreedyDecodeError::TokenizerDecodeFailed { reason }
-        }
-        Seq2SeqGreedyDecodeError::Canceled => Qwen3AsrGreedyDecodeError::Canceled,
-    }
-}
-
-fn map_registry_error(
-    error: crate::models::decode_policy_component_registry::BuiltinDecodePolicyComponentRegistryError,
-) -> Qwen3AsrGreedyDecodeError {
-    Qwen3AsrGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
+pub(super) fn greedy_decode_message(error: &Seq2SeqGreedyDecodeError) -> String {
+    let message = error.display_for("qwen3-asr");
+    if let Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+        generated_tokens, ..
+    } = error
+    {
+        format!("{message}; generated_tokens={generated_tokens:?}")
+    } else {
+        message.to_string()
     }
 }
 
@@ -218,6 +49,7 @@ mod tests {
     use super::*;
     use crate::models::seq2seq_greedy_decode::{
         Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
+        Seq2SeqGreedyDecodeStopReason,
     };
 
     struct SyntheticStepExecutor {
@@ -275,6 +107,19 @@ mod tests {
     }
 
     #[test]
+    fn truncation_message_keeps_qwen_generated_tokens() {
+        let error = Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+            max_generated_tokens: 2,
+            generated_tokens: vec![5, 9],
+            generated_probabilities: vec![0.4, 0.5],
+        };
+        assert_eq!(
+            greedy_decode_message(&error),
+            "qwen3-asr greedy decode reached max_generated_tokens=2 before EOT; generated_tokens=[5, 9]"
+        );
+    }
+
+    #[test]
     fn greedy_decode_turns_token_sequence_into_text() {
         let mut step_executor = SyntheticStepExecutor {
             vocab_size: 16,
@@ -285,7 +130,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(Qwen3AsrGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -331,7 +176,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(Qwen3AsrGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -372,7 +217,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(Qwen3AsrGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };
@@ -400,7 +245,7 @@ mod tests {
         .expect_err("no EOT should fail closed");
         assert!(matches!(
             error,
-            Qwen3AsrGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
+            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
         ));
     }
 
@@ -419,7 +264,7 @@ mod tests {
             let mut out = String::new();
             for token_id in token_ids {
                 let Some(piece) = token_table.get(token_id) else {
-                    return Err(Qwen3AsrGreedyDecodeError::TokenizerDecodeFailed {
+                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                         reason: format!("token {token_id} missing from synthetic decoder table"),
                     });
                 };

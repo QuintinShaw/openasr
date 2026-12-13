@@ -1491,7 +1491,7 @@ pub(crate) fn run_firered_aed_decoder_greedy_with_runtime(
         decode_text(token_ids)
             .map_err(|reason| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason })
     };
-    let decode = match run_builtin_seq2seq_decode_policy::<Seq2SeqGreedyDecodeError>(
+    let decode = match run_builtin_seq2seq_decode_policy(
         crate::arch::FIRERED_AED_DECODE_POLICY_ID,
         &config,
         // firered has no special tokens and no phrase bias (supports_phrase_bias
@@ -1501,11 +1501,6 @@ pub(crate) fn run_firered_aed_decoder_greedy_with_runtime(
         None,
         runtime,
         &decode_text_token_ids,
-        |error| error,
-        |error| error,
-        |error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-            reason: error.to_string(),
-        },
         control,
         decode_work_progress,
         unstable_decode_text,

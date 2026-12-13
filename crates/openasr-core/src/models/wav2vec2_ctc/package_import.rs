@@ -24,9 +24,7 @@ use crate::models::local_source_import::{
     read_source_json_file, validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 use crate::nn::half::f32_to_f16_bits;
 use crate::nn::wav2vec2::fold_pos_conv_weight_norm;
 
@@ -391,7 +389,7 @@ fn make_write_tensor(
     force_f32: bool,
     quantization: Wav2Vec2CtcQuantizationMode,
 ) -> Result<GgufWriteTensor, LocalSourceImportError> {
-    let tensor_type = quantized_tensor_type_for_wav2vec2_tensor(
+    let tensor_type = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
         &target_name,
         &target_dims,
         force_f32,
@@ -547,28 +545,6 @@ fn should_reverse_wav2vec2_tensor_dims(target_name: &str) -> bool {
     target_name.ends_with(".weight")
 }
 
-fn quantized_tensor_type_for_wav2vec2_tensor(
-    name: &str,
-    dims: &[u64],
-    force_f32: bool,
-    quantization: Wav2Vec2CtcQuantizationMode,
-) -> Option<GgufWriteTensorType> {
-    if force_f32 || quantization == Wav2Vec2CtcQuantizationMode::Fp16 {
-        return None;
-    }
-    // Only quantize 2-D linear `.weight` tensors (convs stay f16, handled by the
-    // None branch). The feature-extractor convs are rank 3 so excluded here.
-    if !name.ends_with(".weight") || dims.len() != 2 {
-        return None;
-    }
-    classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_wav2vec2_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
-}
-
 /// Runtime tensor name prefix for the wav2vec2-ctc backbone (`enc.*`). Shared
 /// with `models::pack_quant_audit`'s encoder-floor rule -- the single source
 /// of truth for "which wav2vec2-ctc tensors are audio-encoder".
@@ -577,23 +553,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["enc."];
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-        classify: classify_wav2vec2_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_wav2vec2_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 fn wav2vec2_runtime_gguf_metadata(
     config: &Wav2Vec2ConfigJson,

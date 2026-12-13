@@ -10,6 +10,7 @@
 //! token rows in that orientation, so one `Theta(V*D)` transpose is required
 //! for correct random access rather than pretending zero-copy is possible.
 
+use crate::models::tensor_binding::render_shape;
 use thiserror::Error;
 
 use crate::ggml_runtime::{
@@ -471,15 +472,6 @@ fn map_tensor_read_error(error: GgufTensorDataReadError) -> MappedTokenEmbedding
     MappedTokenEmbeddingError::TensorReadFailed {
         reason: error.to_string(),
     }
-}
-
-fn render_shape(shape: &[u64]) -> String {
-    let parts = shape
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
 }
 
 #[cfg(test)]

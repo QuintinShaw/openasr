@@ -1051,32 +1051,36 @@ impl RuntimeReceiptCollector {
     /// prove coverage and return [`LeaseReceiptShadow::Incomparable`]. Event
     /// ring truncation does not invalidate the live owner table.
     pub fn reconcile_live_leases(&self, broker: &DeviceMemoryBrokerSet) -> LeaseReceiptShadow {
-        let before = self.snapshot();
+        // Reconciliation needs authoritative live state only. Copying the
+        // entire event history twice holds the receipt lock during each copy.
+        let live = || {
+            let state = self.lock_state();
+            (
+                self.availability_for_state(&state),
+                state.live_owners.values().cloned().collect::<Vec<_>>(),
+                state.live_state_complete,
+                state.live_state_reason,
+            )
+        };
+        let before = live();
         let ledger_before = broker.ledger_snapshot_for_scope_by_placement(self.scope_id);
-        let snapshot = self.snapshot();
+        let after = live();
         let ledger = broker.ledger_snapshot_for_scope_by_placement(self.scope_id);
-        if before.availability != snapshot.availability
-            || before.live_owners != snapshot.live_owners
-            || before.completeness.live_state_complete != snapshot.completeness.live_state_complete
-            || before.completeness.live_state_reason != snapshot.completeness.live_state_reason
-            || ledger_before != ledger
-        {
+        if before != after || ledger_before != ledger {
             return LeaseReceiptShadow::Incomparable {
                 reason: LeaseReceiptShadowIncomparable::SnapshotChanged,
             };
         }
-        if !matches!(snapshot.availability, RuntimeReceiptAvailability::Available) {
+        let (availability, owners, complete, reason) = after;
+        if !matches!(availability, RuntimeReceiptAvailability::Available) {
             return LeaseReceiptShadow::Incomparable {
                 reason: LeaseReceiptShadowIncomparable::ReceiptsUnavailable,
             };
         }
-        if !snapshot.completeness.live_state_complete {
+        if !complete {
             return LeaseReceiptShadow::Incomparable {
                 reason: LeaseReceiptShadowIncomparable::ReceiptsIncomplete(
-                    snapshot
-                        .completeness
-                        .live_state_reason
-                        .unwrap_or(ReceiptCompletenessReason::InvalidLifecycle),
+                    reason.unwrap_or(ReceiptCompletenessReason::InvalidLifecycle),
                 ),
             };
         }
@@ -1085,7 +1089,7 @@ impl RuntimeReceiptCollector {
             (RuntimeOwnerPlacement, SafeMemoryDomainProjection),
             ReceiptDomainBytes,
         >::new();
-        for owner in &snapshot.live_owners {
+        for owner in &owners {
             if matches!(owner.descriptor.placement, RuntimeOwnerPlacement::Unknown) {
                 return LeaseReceiptShadow::Incomparable {
                     reason: LeaseReceiptShadowIncomparable::OwnerPlacementUnknown,

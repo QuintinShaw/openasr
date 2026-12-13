@@ -11,8 +11,8 @@ use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelSca
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, compose_model_id,
     decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    read_source_file_bytes, read_source_json_file, tensor_element_count, validate_error,
-    validate_output_pack_extension,
+    f32_tensor, read_source_file_bytes, read_source_json_file, split_layer_index,
+    tensor_element_count, validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
     OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY,
@@ -193,16 +193,15 @@ pub(super) fn build_qwen_runtime_tensors(
 ) -> Result<Vec<GgufWriteTensor>, LocalSourceImportError> {
     let mut out = Vec::new();
     // Synthesize frontend tensors as runtime contract inputs.
-    let mel_filters = slaney_mel_filterbank(n_mels, n_fft, sample_rate_hz, 0.0, 8_000.0)?;
     out.push(f32_tensor(
         AUDIO_MEL_FILTERS,
         vec![n_mels as u64, (n_fft / 2 + 1) as u64],
-        mel_filters,
+        &slaney_mel_filterbank(n_mels, n_fft, sample_rate_hz, 0.0, 8_000.0)?,
     ));
     out.push(f32_tensor(
         AUDIO_MEL_WINDOW,
         vec![win_length as u64],
-        hann_window(win_length),
+        &hann_window(win_length),
     ));
 
     let mut seen = BTreeSet::new();
@@ -282,7 +281,7 @@ pub(super) fn build_qwen_runtime_tensors(
                             effective_dims
                         )));
                     }
-                    f32_tensor(&mapped_name, effective_dims, values)
+                    f32_tensor(&mapped_name, effective_dims, &values)
                 }
                 None => {
                     let bits =
@@ -662,18 +661,6 @@ pub(super) fn discover_safetensor_files(
     Ok(files)
 }
 
-fn split_layer_index(value: &str) -> Result<(usize, &str), LocalSourceImportError> {
-    let (layer_str, tail) = value
-        .split_once('.')
-        .ok_or_else(|| validate_error(format!("invalid layer tensor suffix '{value}'")))?;
-    let layer_idx = layer_str.parse::<usize>().map_err(|error| {
-        validate_error(format!(
-            "invalid numeric layer index in tensor suffix '{value}': {error}"
-        ))
-    })?;
-    Ok((layer_idx, tail))
-}
-
 fn is_qwen_f32_tensor(name: &str, rank: usize) -> bool {
     rank <= 1 || name.ends_with(".bias") || name.contains("norm")
 }
@@ -737,19 +724,6 @@ pub(crate) fn qwen_tensor_role(name: &str) -> TensorRole {
         TensorRole::TextDecoderMatrix
     } else {
         TensorRole::NonQuantizable
-    }
-}
-
-fn f32_tensor(name: &str, dims: Vec<u64>, values: Vec<f32>) -> GgufWriteTensor {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for value in values {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    GgufWriteTensor {
-        name: name.to_string(),
-        dims,
-        tensor_type: GgufWriteTensorType::F32,
-        data: bytes,
     }
 }
 

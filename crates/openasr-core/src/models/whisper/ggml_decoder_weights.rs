@@ -1,16 +1,8 @@
-use thiserror::Error;
-
-use crate::{GgufTensorDataReadError, GgufTensorDataReader};
-
-use super::ggml_encoder_weights::{WhisperMaterializedTensor, WhisperMaterializedTensorPayload};
 use super::ggml_tensor_binding::{
-    WhisperGgufDecoderLayerTensorBindings, WhisperGgufTensorBinding, WhisperGgufTensorBindings,
+    WhisperGgufDecoderLayerTensorBindings, WhisperGgufTensorBindings,
 };
-
-const GGML_TYPE_F32: i32 = 0;
-const GGML_TYPE_F16: i32 = 1;
-const GGML_TYPE_Q8_0: i32 = 8;
-const GGML_TYPE_Q4_K: i32 = 12;
+use super::ggml_weight::{WeightLoadError, WhisperMaterializedTensor, materialize_binding};
+use crate::GgufTensorDataReader;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WhisperDecoderLayerWeightBundle {
@@ -60,57 +52,13 @@ impl WhisperDecoderWeightBundle {
     }
 }
 
-#[derive(Debug, Error)]
-pub(crate) enum WhisperDecoderWeightMaterializationError {
-    #[error("whisper decoder binding invariant failed: {reason}")]
-    BindingInvariant { reason: String },
-    #[error(
-        "whisper decoder tensor '{tensor_name}' for slot '{slot}' changed type between binding and materialization: expected={expected_type} ({expected_type_name}), actual={actual_type} ({actual_type_name})"
-    )]
-    BindingTypeMismatch {
-        slot: String,
-        tensor_name: String,
-        expected_type: i32,
-        expected_type_name: String,
-        actual_type: i32,
-        actual_type_name: String,
-    },
-    #[error(
-        "whisper decoder tensor '{tensor_name}' for slot '{slot}' changed shape between binding and materialization: expected={expected_shape:?}, actual={actual_shape:?}"
-    )]
-    BindingShapeMismatch {
-        slot: String,
-        tensor_name: String,
-        expected_shape: Vec<u64>,
-        actual_shape: Vec<u64>,
-    },
-    #[error(
-        "whisper decoder tensor '{tensor_name}' for slot '{slot}' has unsupported type {ggml_type} ({type_name}); supported types are f32/f16/q8_0/q4_k"
-    )]
-    UnsupportedTensorType {
-        slot: String,
-        tensor_name: String,
-        ggml_type: i32,
-        type_name: String,
-    },
-    #[error(
-        "whisper decoder tensor materialization read failed for slot '{slot}' ('{tensor_name}'): {source}"
-    )]
-    TensorRead {
-        slot: String,
-        tensor_name: String,
-        #[source]
-        source: Box<GgufTensorDataReadError>,
-    },
-}
-
-pub(crate) fn materialize_whisper_decoder_weight_bundle(
+pub(super) fn materialize_whisper_decoder_weight_bundle(
     bindings: &WhisperGgufTensorBindings,
     reader: &GgufTensorDataReader,
-) -> Result<WhisperDecoderWeightBundle, WhisperDecoderWeightMaterializationError> {
+) -> Result<WhisperDecoderWeightBundle, WeightLoadError> {
     let decoder = bindings.decoder();
     if decoder.layers.len() != decoder.n_text_layer {
-        return Err(WhisperDecoderWeightMaterializationError::BindingInvariant {
+        return Err(WeightLoadError::BindingInvariant {
             reason: format!(
                 "decoder layer count mismatch: expected {}, got {}",
                 decoder.n_text_layer,
@@ -149,7 +97,7 @@ pub(crate) fn materialize_whisper_decoder_weight_bundle(
 fn materialize_layer(
     layer: &WhisperGgufDecoderLayerTensorBindings,
     reader: &GgufTensorDataReader,
-) -> Result<WhisperDecoderLayerWeightBundle, WhisperDecoderWeightMaterializationError> {
+) -> Result<WhisperDecoderLayerWeightBundle, WeightLoadError> {
     Ok(WhisperDecoderLayerWeightBundle {
         layer_idx: layer.layer_idx,
         self_attn_layer_norm_weight: materialize_binding(
@@ -185,107 +133,13 @@ fn materialize_layer(
     })
 }
 
-fn materialize_binding(
-    binding: &WhisperGgufTensorBinding,
-    reader: &GgufTensorDataReader,
-) -> Result<WhisperMaterializedTensor, WhisperDecoderWeightMaterializationError> {
-    let slot = binding.slot.label();
-    let tensor_name = binding.resolved_name.clone();
-    if let Some(reader_metadata) = reader.tensor_index().get(&tensor_name) {
-        if reader_metadata.ggml_type != binding.metadata.ggml_type {
-            return Err(
-                WhisperDecoderWeightMaterializationError::BindingTypeMismatch {
-                    slot,
-                    tensor_name,
-                    expected_type: binding.metadata.ggml_type,
-                    expected_type_name: binding.metadata.type_name.clone(),
-                    actual_type: reader_metadata.ggml_type,
-                    actual_type_name: reader_metadata.type_name.clone(),
-                },
-            );
-        }
-        if reader_metadata.dims != binding.metadata.dims {
-            return Err(
-                WhisperDecoderWeightMaterializationError::BindingShapeMismatch {
-                    slot,
-                    tensor_name,
-                    expected_shape: binding.metadata.dims.clone(),
-                    actual_shape: reader_metadata.dims.clone(),
-                },
-            );
-        }
-    }
-
-    let num_elements = binding
-        .metadata
-        .num_elements()
-        .ok_or_else(
-            || WhisperDecoderWeightMaterializationError::BindingInvariant {
-                reason: format!(
-                    "tensor '{}' element count overflow for dims {:?}",
-                    binding.resolved_name, binding.metadata.dims
-                ),
-            },
-        )
-        .and_then(|value| {
-            usize::try_from(value).map_err(|_| {
-                WhisperDecoderWeightMaterializationError::BindingInvariant {
-                    reason: format!(
-                        "tensor '{}' element count {value} does not fit usize",
-                        binding.resolved_name
-                    ),
-                }
-            })
-        })?;
-
-    let payload = match binding.metadata.ggml_type {
-        GGML_TYPE_F32 => reader
-            .host_tensor_f32_copy_by_name(&binding.resolved_name, &binding.metadata.dims)
-            .map(WhisperMaterializedTensorPayload::F32),
-        GGML_TYPE_F16 => reader
-            .host_tensor_f16_bits_copy_by_name(&binding.resolved_name, &binding.metadata.dims)
-            .map(WhisperMaterializedTensorPayload::F16Bits),
-        GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K => reader
-            .host_tensor_bytes_copy_by_name(&binding.resolved_name)
-            .map(|bytes| WhisperMaterializedTensorPayload::Quantized {
-                ggml_type: binding.metadata.ggml_type,
-                bytes,
-            }),
-        _ => {
-            return Err(
-                WhisperDecoderWeightMaterializationError::UnsupportedTensorType {
-                    slot,
-                    tensor_name,
-                    ggml_type: binding.metadata.ggml_type,
-                    type_name: binding.metadata.type_name.clone(),
-                },
-            );
-        }
-    }
-    .map_err(
-        |source| WhisperDecoderWeightMaterializationError::TensorRead {
-            slot,
-            tensor_name,
-            source: Box::new(source),
-        },
-    )?;
-
-    Ok(WhisperMaterializedTensor {
-        slot: binding.slot.clone(),
-        tensor_name: binding.resolved_name.clone(),
-        source_ggml_type: binding.metadata.ggml_type,
-        source_dims: binding.metadata.dims.clone(),
-        dims: binding.metadata.dims.clone(),
-        num_elements,
-        payload,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::NamedTempFile;
 
+    use super::super::ggml_weight::WhisperMaterializedTensorPayload;
     use super::*;
+    use crate::GgufTensorDataReadError;
     use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
     use crate::{GgufTensorDataReader, read_gguf_tensor_index};
 
@@ -327,7 +181,7 @@ mod tests {
             .expect_err("missing tensor must fail closed");
         assert!(matches!(
             error,
-            WhisperDecoderWeightMaterializationError::TensorRead {
+            WeightLoadError::TensorRead {
                 source,
                 ..
             } if matches!(source.as_ref(), GgufTensorDataReadError::TensorNotFound { .. })
@@ -351,7 +205,7 @@ mod tests {
             .expect_err("shape mismatch must fail closed");
         assert!(matches!(
             error,
-            WhisperDecoderWeightMaterializationError::BindingShapeMismatch { .. }
+            WeightLoadError::BindingShapeMismatch { .. }
         ));
     }
 

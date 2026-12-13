@@ -8,7 +8,7 @@
 //! [`llm_transformer`] prefill/decode, driven through the ONE shared greedy
 //! decode loop (`models::decode_policy_component_registry::
 //! run_builtin_seq2seq_decode_policy`) via a
-//! [`Seq2SeqGreedyDecodeStepExecutor`] impl below -- never a hand-rolled
+//! `Seq2SeqGreedyDecodeStepExecutor` shared with Qwen audio decoders -- never a hand-rolled
 //! argmax loop (the repo's `model-integration-shared-driver` invariant, see
 //! `AGENTS.md`).
 
@@ -27,7 +27,7 @@ use thiserror::Error;
 
 use crate::NativeAsrError;
 use crate::NativeAsrSession;
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::Transcription;
 use crate::arch::{FIRERED_LLM_DECODE_POLICY_ID, firered_llm_unified_runtime_enabled};
 #[cfg(test)]
 use crate::device::execution_policy::ExecutionPlacement;
@@ -41,8 +41,7 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
 };
 use crate::models::decode_policy_component_registry::{
-    BuiltinDecodePolicyComponentRegistryError, BuiltinSeq2SeqDecodePolicyConfigInput,
-    run_builtin_seq2seq_decode_policy,
+    BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
 use crate::models::firered_aed::encoder_graph::{
     FireRedEncoderGraphRuntime, start_firered_component_receipt,
@@ -60,16 +59,12 @@ use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
 use crate::models::qwen::{
-    Qwen3AsrDecodePrompt, Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity,
-    Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-    qwen_llm_effective_native_gqa_capability,
+    Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrPromptTokenInput, qwen_llm_effective_native_gqa_capability,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
-use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-};
+use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
@@ -533,98 +528,6 @@ impl Default for FireRedLlmGgmlExecutor {
     }
 }
 
-/// Drives `FireRedLlmDecoderRuntime` through the shared greedy loop: the
-/// first step (index 0, no generated tokens yet) consumes the pre-built
-/// prompt embeddings via one prefill pass; every step after that embeds the
-/// last generated token and runs one incremental decode step. Mirrors
-/// `qwen::ggml_executor::Qwen3AsrPrefillOnlyGreedyStepExecutor`'s shape.
-struct FireRedLlmGreedyStepExecutor<'a> {
-    decoder: &'a mut FireRedLlmDecoderRuntime,
-    layer_kv_caches: Qwen3AsrHostKvCacheOwner,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
-    prompt_input: Option<Qwen3AsrPromptTokenInput>,
-    cache_prompt_tokens: usize,
-    /// Explicit cancel/pause/resume control for this decode -- never a
-    /// thread-local. See [`crate::RequestExecutionContext`].
-    control: Arc<crate::api::backend::TranscriptionControl>,
-}
-
-impl Seq2SeqGreedyDecodeStepExecutor for FireRedLlmGreedyStepExecutor<'_> {
-    fn decode_step_logits(
-        &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        if let Some(prompt_input) = self.prompt_input.take() {
-            self.cache_prompt_tokens = prompt_input.token_ids.len();
-            let prefill = self
-                .decoder
-                .prefill_token_ids_with_audio(
-                    &prompt_input.token_ids,
-                    &prompt_input.audio_rows,
-                    &prompt_input.audio_positions,
-                    &mut self.layer_kv_caches,
-                    self.kv_capacity,
-                    &self.control,
-                )
-                .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: prefill.logits,
-                greedy_token_hint: prefill.greedy_token_hint,
-            });
-        }
-        let last_token = input.generated_tokens.last().copied().ok_or_else(|| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "firered-llm generated token history is unexpectedly empty".to_string(),
-            }
-        })?;
-        let cache_position = self
-            .cache_prompt_tokens
-            .checked_add(input.generated_tokens.len())
-            .and_then(|total| total.checked_sub(1))
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "firered-llm decode cache position underflowed".to_string(),
-            })?;
-        if let Some(token_id) = self
-            .decoder
-            .decode_step_reused_top1(
-                last_token,
-                cache_position,
-                &self.layer_kv_caches,
-                self.kv_capacity,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?
-        {
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: Vec::new(),
-                greedy_token_hint: Some(token_id),
-            });
-        }
-        let logits = self
-            .decoder
-            .decode_step(
-                last_token,
-                cache_position,
-                &mut self.layer_kv_caches,
-                self.kv_capacity,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-            logits,
-            greedy_token_hint: None,
-        })
-    }
-
-    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
-        self.decoder.take_compute_evidence()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn run_firered_llm_decode_with_runtime(
     decoder: &mut FireRedLlmDecoderRuntime,
@@ -656,17 +559,9 @@ fn run_firered_llm_decode_with_runtime(
         audio_rows: speech_rows,
         audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
     };
-    let layer_kv_caches = decoder
-        .new_kv_caches(kv_capacity)
+    let mut step_executor = decoder
+        .greedy_steps(prompt_input, kv_capacity, Arc::clone(&control))
         .map_err(|reason| FireRedLlmExecutorError::DecoderFailed { reason })?;
-    let mut step_executor = FireRedLlmGreedyStepExecutor {
-        decoder,
-        layer_kv_caches,
-        kv_capacity,
-        prompt_input: Some(prompt_input),
-        cache_prompt_tokens: 0,
-        control: Arc::clone(&control),
-    };
     let decode_result = run_builtin_seq2seq_decode_policy(
         FIRERED_LLM_DECODE_POLICY_ID,
         &config,
@@ -680,9 +575,6 @@ fn run_firered_llm_decode_with_runtime(
                 }
             })
         },
-        |error: Seq2SeqGreedyDecodeError| error,
-        |error: Seq2SeqGreedyDecodeError| error,
-        map_registry_error,
         &control,
         decode_work_progress.as_ref(),
         unstable_decode_text.as_ref(),
@@ -1204,24 +1096,8 @@ impl FireRedLlmGgmlExecutor {
         };
 
         let text = result.text.trim().to_string();
-        let transcription = Transcription {
-            truncated_decodes: Vec::new(),
-            unnamed_speakers: Vec::new(),
-            segments: vec![Segment {
-                start: 0.0,
-                end: audio_duration_seconds.max(0.0),
-                text: text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: Vec::new(),
-            }],
-            text,
-            longform: None,
-            language: None,
-            ..Default::default()
-        };
+        let transcription =
+            Transcription::single_segment(text, audio_duration_seconds.max(0.0), Vec::new(), None);
         Ok(GgmlAsrExecutionResult {
             transcription,
             carry_context: None,
@@ -1230,14 +1106,6 @@ impl FireRedLlmGgmlExecutor {
             // `DecodeTruncation::transcript_covers_up_to_seconds`.
             decode_truncation: result.stop_reason.into_decode_truncation(None),
         })
-    }
-}
-
-fn map_registry_error(
-    error: BuiltinDecodePolicyComponentRegistryError,
-) -> Seq2SeqGreedyDecodeError {
-    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
     }
 }
 
@@ -1312,11 +1180,8 @@ impl GgmlAsrStreamingExecutor for FireRedLlmGgmlExecutor {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::time::Instant;
 
-    use crate::arch::builtin_adapter_descriptor;
     use crate::models::ggml_asr_executor::GgmlAsrBackendPreference;
-    use crate::models::ggml_asr_executor::GgmlAsrPreparedAudioView;
 
     use super::*;
 
@@ -1560,72 +1425,21 @@ mod tests {
     }
 
     fn transcribe_with_dev_pack(wav_path: PathBuf) -> Option<(String, std::time::Duration, f32)> {
-        let pack_path = dev_pack_path()?;
-        transcribe_with_pack(pack_path, wav_path, GgmlAsrBackendPreference::CpuOnly)
+        transcribe_with_dev_pack_backend(wav_path, GgmlAsrBackendPreference::CpuOnly)
     }
 
-    fn transcribe_with_pack(
-        pack_path: PathBuf,
+    fn transcribe_with_dev_pack_backend(
         wav_path: PathBuf,
-        backend_preference: GgmlAsrBackendPreference,
+        backend: GgmlAsrBackendPreference,
     ) -> Option<(String, std::time::Duration, f32)> {
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return None;
-        }
-        let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-            wav_path,
-            "firered-llm e2e test",
-            "firered-llm e2e test",
+        Some(
+            crate::NativeBackend::for_pack_test().transcribe_pack_fixture(
+                dev_pack_path()?,
+                crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
+                wav_path,
+                backend,
+            ),
         )
-        .expect("load wav fixture");
-        let audio_duration_seconds = samples.len() as f32 / 16_000.0;
-        let runtime_source_preflight =
-            crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index(
-                &pack_path,
-            )
-            .expect("firered-llm test runtime must pass preflight");
-
-        let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-            backend_preference.request_backend_override(),
-            crate::arch::family_auto_gpu_policy_for_model_architecture(
-                crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
-            ),
-        );
-        let request = GgmlAsrExecutionViewRequest {
-            execution_services:
-                crate::models::native_execution_services::test_native_execution_services(),
-            decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
-            verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                runtime_source_preflight,
-                crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
-            ),
-            selected_family: builtin_adapter_descriptor(
-                crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
-            ),
-            prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(samples),
-            request_options: Default::default(),
-            backend_preference,
-            resolved_runtime,
-            execution_context: std::sync::Arc::new(crate::RequestExecutionContext::uncancellable(
-                "test fixture",
-            )),
-        };
-        // Bypasses the dispatch, so the request-level backend preference
-        // must still be installed here for the few remaining thread-local
-        // readers unrelated to this family's own resolution (dispatch
-        // normally does this too).
-        let _backend_guard = crate::ggml_runtime::install_request_backend_override(
-            request.backend_preference.request_backend_override(),
-        );
-
-        let executor = FireRedLlmGgmlExecutor::default();
-        let started_at = Instant::now();
-        let result = executor
-            .execute_view(&request)
-            .expect("firered-llm transcribe");
-        let elapsed = started_at.elapsed();
-        Some((result.transcription.text, elapsed, audio_duration_seconds))
     }
 
     /// M1 CPU-vs-Metal RTF + peak-RSS AB harness for the FireRedASR2-LLM 7B
@@ -1664,11 +1478,13 @@ mod tests {
             .map(PathBuf::from)
             .unwrap_or_else(|_| zh_wav_path());
 
-        let Some((text, elapsed, audio_duration_seconds)) =
-            transcribe_with_pack(pack_path, clip, backend)
-        else {
-            return;
-        };
+        let (text, elapsed, audio_duration_seconds) = crate::NativeBackend::for_pack_test()
+            .transcribe_pack_fixture(
+                pack_path,
+                crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
+                clip,
+                backend,
+            );
         let rtf = elapsed.as_secs_f32() / audio_duration_seconds.max(0.001);
         let peak_rss_mb = crate::metrics::peak_rss_bytes()
             .map(|bytes| bytes as f64 / 1.0e6)
@@ -1758,12 +1574,22 @@ mod tests {
                 golden_diff_end_to_end_transcribe_matches_reference_decode_on_jfk_wav for why \
                 CpuOnly is the deterministic reference backend here"]
     fn resident_decoder_cache_reuse_across_consecutive_calls_stays_byte_identical() {
-        let Some((first_text, _, _)) = transcribe_with_dev_pack(jfk_wav_path()) else {
+        let Some(pack_path) = dev_pack_path() else {
             return;
         };
-        let Some((second_text, _, _)) = transcribe_with_dev_pack(jfk_wav_path()) else {
-            return;
+        let backend = crate::NativeBackend::for_pack_test();
+        let transcribe = || {
+            backend.transcribe_pack_fixture(
+                pack_path.clone(),
+                crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
+                jfk_wav_path(),
+                GgmlAsrBackendPreference::CpuOnly,
+            )
         };
+        let (first_text, _, _) = transcribe();
+        let first = backend.execution_services().runtime_receipts().snapshot();
+        let (second_text, _, _) = transcribe();
+        backend.assert_fixture_actor_reused("openasr-firered-llm-decoder-owner", &first);
         assert_eq!(first_text, GOLDEN_JFK_TEXT);
         assert_eq!(
             second_text, GOLDEN_JFK_TEXT,

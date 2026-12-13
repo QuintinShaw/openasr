@@ -1,6 +1,9 @@
+use crate::models::tensor_binding::render_shape;
 use thiserror::Error;
 
-use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
+use crate::ggml_runtime::{
+    GgmlLoadedTensor, GgmlLoadedWeightContext, GgufTensorDataReadError, GgufTensorDataReader,
+};
 
 use super::runtime_contract::MoonshineExecutionMetadata;
 
@@ -15,6 +18,23 @@ pub(crate) struct MoonshineWeight {
 impl MoonshineWeight {
     pub(crate) fn len(&self) -> usize {
         self.values.len()
+    }
+
+    /// Linear weights carry metadata only. The graph must retain the loaded
+    /// context for the lifetime of every handle returned here.
+    pub(super) fn bind_linear(
+        &self,
+        loaded: Option<&GgmlLoadedWeightContext>,
+    ) -> Result<GgmlLoadedTensor, String> {
+        loaded
+            .and_then(|ctx| ctx.tensor(&self.name))
+            .ok_or_else(|| {
+                format!(
+                    "2-D linear '{}' could not be bound zero-copy from the runtime pack \
+                 (loaded weight context missing or tensor absent); host payload was meta-only",
+                    self.name
+                )
+            })
     }
 
     fn add_retained_system_memory(
@@ -468,11 +488,23 @@ fn map_read_error(error: GgufTensorDataReadError) -> MoonshineWeightLoadError {
     }
 }
 
-fn render_shape(shape: &[u64]) -> String {
-    let parts = shape
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_linear_cannot_fall_back_to_host_values_without_a_loaded_context() {
+        for values in [Vec::new(), vec![1.0]] {
+            let weight = MoonshineWeight {
+                name: "attn_q".to_owned(),
+                dims: vec![1, 1],
+                values,
+            };
+            assert_eq!(
+                weight.bind_linear(None).unwrap_err(),
+                "2-D linear 'attn_q' could not be bound zero-copy from the runtime pack \
+                 (loaded weight context missing or tensor absent); host payload was meta-only"
+            );
+        }
+    }
 }

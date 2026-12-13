@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::NativeAsrSession;
 use crate::PhraseBiasConfig;
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::Transcription;
 use crate::arch::DOLPHIN_GGML_ADAPTER_ID;
 use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
@@ -1009,33 +1009,14 @@ impl GgmlAsrViewExecutor for DolphinGgmlExecutor {
 
         let duration = request.prepared_audio.samples_f32.len() as f32
             / request.prepared_audio.sample_rate_hz.max(1) as f32;
-        let segments = if output.text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: duration,
-                text: output.text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: Vec::new(),
-            }]
-        };
+        // Expose the language selected by the prefix for SpecifyOnly requests.
         Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: output.text,
-                segments,
-                longform: None,
-                // Surface the region/language the prefix actually selected (the
-                // model does not detect it, but the selection is a genuine input);
-                // the transcribe layer prefers this per the SpecifyOnly mode.
-                language: Some(output.resolved_language),
-                ..Default::default()
-            },
+            transcription: Transcription::segment_if_nonempty(
+                output.text,
+                duration,
+                Vec::new(),
+                Some(output.resolved_language),
+            ),
             carry_context: None,
             decode_truncation: None,
         })

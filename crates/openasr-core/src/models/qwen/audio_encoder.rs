@@ -102,6 +102,10 @@ pub(crate) enum Qwen3AsrAudioEncoderError {
     ShapeOverflow,
 }
 
+fn build_err(step: &'static str) -> impl FnOnce(GgmlCpuGraphError) -> Qwen3AsrAudioEncoderError {
+    move |source| Qwen3AsrAudioEncoderError::GraphBuildFailed { step, source }
+}
+
 #[derive(Debug, Clone)]
 struct F32Tensor {
     name: String,
@@ -283,12 +287,7 @@ impl Qwen3AsrAudioEncoderRuntime {
         // See `qwen_audio_encoder_runtime_graph_config` for the `EncoderPrelude`
         // threading tier and the right-sized metadata-context rationale.
         let config = qwen_audio_encoder_runtime_graph_config(backend);
-        let runner = GgmlCpuGraphRunner::new(config).map_err(|source| {
-            Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                step: "runner_init",
-                source,
-            }
-        })?;
+        let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
         // goals 7+8 Step 1: bind the encoder's 2D projection weights zero-copy from
         // the mmap'd pack (native q8/f16) instead of dequantizing them to f32. The
         // loader (1b) does not materialize f32 for these — `loaded` is the only
@@ -297,10 +296,7 @@ impl Qwen3AsrAudioEncoderRuntime {
         let loaded = Some(
             runner
                 .load_gguf_weight_context_from_preflight(preflight)
-                .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                    step: "loaded_weight_context",
-                    source,
-                })?,
+                .map_err(build_err("loaded_weight_context"))?,
         );
         Ok(Self {
             runner,
@@ -363,10 +359,7 @@ impl Qwen3AsrAudioEncoderRuntime {
         let mut arena = self
             .runner
             .start_static_tensor_arena(qwen_audio_encoder_arena_context_bytes(weights))
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                step: "static_tensor_arena",
-                source,
-            })?;
+            .map_err(build_err("static_tensor_arena"))?;
         let resident =
             build_qwen_audio_resident_weights(&mut arena, weights, loaded, metadata.audio_d_model)?;
 
@@ -390,10 +383,7 @@ impl Qwen3AsrAudioEncoderRuntime {
     ) -> Result<(), Qwen3AsrAudioEncoderError> {
         self.runner
             .release_transient_scheduler_working_set()
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                step: "release_transient_scheduler_working_set",
-                source,
-            })
+            .map_err(build_err("release_transient_scheduler_working_set"))
     }
 }
 
@@ -421,33 +411,21 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
             chunked_mel.num_chunks,
             "qwen_audio_mel",
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_new_tensor_4d(mel)",
-            source,
-        })?;
+        .map_err(build_err("ggml_new_tensor_4d(mel)"))?;
     let position_tensor = graph
         .new_tensor_2d_f32(1, chunked_mel.chunk_output_frames, "audio_positions")
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_new_tensor_2d(positions)",
-            source,
-        })?;
+        .map_err(build_err("ggml_new_tensor_2d(positions)"))?;
     let mask_tensor = graph
         .new_tensor_2d_f32(
             chunked_mel.row_count,
             chunked_mel.row_count,
             "audio_attention_mask",
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_new_tensor_2d(mask)",
-            source,
-        })?;
+        .map_err(build_err("ggml_new_tensor_2d(mask)"))?;
     for tensor in [mel, position_tensor, mask_tensor] {
         graph
             .set_input(tensor)
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                step: "ggml_set_input(audio_input)",
-                source,
-            })?;
+            .map_err(build_err("ggml_set_input(audio_input)"))?;
     }
     let positional_tensor = build_sinusoidal_position_encoding_graph(
         graph,
@@ -457,10 +435,7 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
         chunked_mel.chunk_output_frames,
         SinusoidalChannelLayout::HalfSplit,
     )
-    .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-        step: "ggml_audio_position_encoding",
-        source,
-    })?;
+    .map_err(build_err("ggml_audio_position_encoding"))?;
 
     let conv1_weight = resident.conv1_weight;
     let conv1_bias = resident.conv1_bias;
@@ -552,18 +527,12 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
         map_graph_error,
     )?;
 
-    state = graph.permute(state, 2, 0, 1, 3).map_err(|source| {
-        Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_permute(conv_front)",
-            source,
-        }
-    })?;
+    state = graph
+        .permute(state, 2, 0, 1, 3)
+        .map_err(build_err("ggml_permute(conv_front)"))?;
     state = graph
         .cont(state)
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_cont(conv_front)",
-            source,
-        })?;
+        .map_err(build_err("ggml_cont(conv_front)"))?;
     state = graph
         .reshape_3d(
             state,
@@ -571,37 +540,22 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
             chunked_mel.chunk_output_frames,
             chunked_mel.num_chunks,
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_reshape_3d(conv_front)",
-            source,
-        })?;
-    state = graph.mul_mat(conv_out_weight, state).map_err(|source| {
-        Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_mul_mat(conv_out)",
-            source,
-        }
-    })?;
+        .map_err(build_err("ggml_reshape_3d(conv_front)"))?;
+    state = graph
+        .mul_mat(conv_out_weight, state)
+        .map_err(build_err("ggml_mul_mat(conv_out)"))?;
     if let Some(conv_out_bias) = conv_out_bias {
-        state = graph.add(state, conv_out_bias).map_err(|source| {
-            Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                step: "ggml_add(conv_out_bias)",
-                source,
-            }
-        })?;
+        state = graph
+            .add(state, conv_out_bias)
+            .map_err(build_err("ggml_add(conv_out_bias)"))?;
     }
 
-    state = graph.add(state, positional_tensor).map_err(|source| {
-        Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_add(audio_positional)",
-            source,
-        }
-    })?;
+    state = graph
+        .add(state, positional_tensor)
+        .map_err(build_err("ggml_add(audio_positional)"))?;
     state = graph
         .reshape_2d(state, metadata.audio_d_model, chunked_mel.row_count)
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_reshape_2d(audio_sequence)",
-            source,
-        })?;
+        .map_err(build_err("ggml_reshape_2d(audio_sequence)"))?;
 
     let head_dim = metadata.audio_d_model / metadata.audio_heads;
     state = compose_transformer_encoder_layer_stack(
@@ -617,63 +571,35 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
 
     state = graph
         .norm(state, QWEN3_AUDIO_LAYER_NORM_EPSILON)
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_norm(audio_ln_post)",
-            source,
-        })?;
-    state = graph.mul(state, ln_post_weight).map_err(|source| {
-        Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_mul(audio_ln_post_weight)",
-            source,
-        }
-    })?;
-    state = graph.add(state, ln_post_bias).map_err(|source| {
-        Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_add(audio_ln_post_bias)",
-            source,
-        }
-    })?;
+        .map_err(build_err("ggml_norm(audio_ln_post)"))?;
+    state = graph
+        .mul(state, ln_post_weight)
+        .map_err(build_err("ggml_mul(audio_ln_post_weight)"))?;
+    state = graph
+        .add(state, ln_post_bias)
+        .map_err(build_err("ggml_add(audio_ln_post_bias)"))?;
     state = graph
         .add(
-            graph.mul_mat(proj1_weight, state).map_err(|source| {
-                Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                    step: "ggml_mul_mat(audio_proj1)",
-                    source,
-                }
-            })?,
+            graph
+                .mul_mat(proj1_weight, state)
+                .map_err(build_err("ggml_mul_mat(audio_proj1)"))?,
             proj1_bias,
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_add(audio_proj1_bias)",
-            source,
-        })?;
-    state =
-        graph
-            .gelu_erf(state)
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                step: "ggml_gelu(audio_proj1)",
-                source,
-            })?;
+        .map_err(build_err("ggml_add(audio_proj1_bias)"))?;
+    state = graph
+        .gelu_erf(state)
+        .map_err(build_err("ggml_gelu(audio_proj1)"))?;
     state = graph
         .add(
-            graph.mul_mat(proj2_weight, state).map_err(|source| {
-                Qwen3AsrAudioEncoderError::GraphBuildFailed {
-                    step: "ggml_mul_mat(audio_proj2)",
-                    source,
-                }
-            })?,
+            graph
+                .mul_mat(proj2_weight, state)
+                .map_err(build_err("ggml_mul_mat(audio_proj2)"))?,
             proj2_bias,
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_add(audio_proj2_bias)",
-            source,
-        })?;
+        .map_err(build_err("ggml_add(audio_proj2_bias)"))?;
     graph
         .set_output(state)
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_set_output(audio_encoder_out)",
-            source,
-        })?;
+        .map_err(build_err("ggml_set_output(audio_encoder_out)"))?;
 
     // Peak-RSS lever: allocate the audio-encoder compute graph via the scheduler's
     // gallocr (liveness-based buffer REUSE) before uploading inputs/weights, so the
@@ -681,10 +607,7 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
     // getting its own buffer (alloc_ctx_tensors). The full graph is built above.
     graph
         .prepare_outputs_for_upload(&[state])
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "ggml_prepare_outputs(audio_encoder_out)",
-            source,
-        })?;
+        .map_err(build_err("ggml_prepare_outputs(audio_encoder_out)"))?;
 
     // Only the genuine per-call inputs are uploaded here; every weight already
     // resides in the arena's WEIGHTS-usage buffer (uploaded once in
@@ -1189,7 +1112,7 @@ impl<'w> QwenAudioArenaBuilder<'w> {
         }
         let handle = arena
             .new_tensor_1d_f32(tensor.dims[0] as usize, step)
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed { step, source })?;
+            .map_err(build_err(step))?;
         self.uploads.push((handle, &tensor.values, step));
         Ok(arena.graph_tensor(handle))
     }
@@ -1216,7 +1139,7 @@ impl<'w> QwenAudioArenaBuilder<'w> {
                 tensor.dims[3] as usize,
                 step,
             )
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed { step, source })?;
+            .map_err(build_err(step))?;
         self.uploads.push((handle, &tensor.values, step));
         Ok(arena.graph_tensor(handle))
     }
@@ -1253,7 +1176,7 @@ impl<'w> QwenAudioArenaBuilder<'w> {
         }
         let handle = arena
             .new_tensor_2d_f32(tensor.dims[0] as usize, tensor.dims[1] as usize, step)
-            .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed { step, source })?;
+            .map_err(build_err(step))?;
         self.uploads.push((handle, &tensor.values, step));
         Ok(arena.graph_tensor(handle))
     }
@@ -1294,10 +1217,7 @@ fn build_qwen_audio_resident_weights<'a>(
             audio_d_model / 2,
             "qwen_audio_position_inverse_timescales",
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "qwen_audio_position_inverse_timescales",
-            source,
-        })?;
+        .map_err(build_err("qwen_audio_position_inverse_timescales"))?;
 
     let conv1_weight = builder.arena_4d(arena, &weights.conv1_weight, "conv1_weight")?;
     let conv1_bias = builder.arena_1d(arena, &weights.conv1_bias, "conv1_bias")?;
@@ -1339,10 +1259,7 @@ fn build_qwen_audio_resident_weights<'a>(
             &half_split_position_inverse_timescales(audio_d_model),
             "qwen_audio_position_inverse_timescales",
         )
-        .map_err(|source| Qwen3AsrAudioEncoderError::GraphBuildFailed {
-            step: "upload_qwen_audio_position_inverse_timescales",
-            source,
-        })?;
+        .map_err(build_err("upload_qwen_audio_position_inverse_timescales"))?;
 
     Ok(QwenAudioResidentTensors {
         positional_inverse_timescales: arena.graph_tensor(positional_inverse_timescales),

@@ -1,3 +1,4 @@
+pub(crate) mod audio_decoder;
 mod audio_encoder;
 mod batched_decode;
 pub(crate) mod capacity;

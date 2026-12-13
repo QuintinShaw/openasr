@@ -1988,8 +1988,7 @@ fn resolve_resident_topology_plan(
         components: topology
             .components()
             .iter()
-            .map(|component| {
-                let verified = component.verified();
+            .map(|verified| {
                 let spec = verified.spec();
                 DefaultModelResidentComponentPlan {
                     component: spec.component(),
@@ -1999,7 +1998,7 @@ fn resolve_resident_topology_plan(
                     dependencies: spec.dependencies().to_vec(),
                     representations: spec.representations().to_vec(),
                     checkout: spec.checkout(),
-                    placement: verified.resolved_variant().placement(),
+                    placement: verified.resolved_variant(),
                 }
             })
             .collect(),
@@ -2973,25 +2972,28 @@ impl Eq for NativeExecutionServices {}
 
 #[cfg(test)]
 pub(crate) fn test_native_execution_services() -> Arc<NativeExecutionServices> {
-    Arc::new(
-        NativeExecutionServices::new_with_broker(
-            Arc::new(DefaultExecutionPolicyResolver),
-            Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default())),
-        )
-        .expect("builtin native execution services must construct for tests"),
-    )
+    test_native_execution_services_with_receipts(RuntimeReceiptCollector::new)
 }
 
 #[cfg(test)]
 pub(crate) fn test_native_execution_services_with_entropy_failure() -> Arc<NativeExecutionServices>
 {
+    test_native_execution_services_with_receipts(
+        RuntimeReceiptCollector::new_with_entropy_failure_for_test,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_native_execution_services_with_receipts(
+    factory: impl FnOnce(NativeExecutionScopeId) -> RuntimeReceiptCollector,
+) -> Arc<NativeExecutionServices> {
     Arc::new(
         NativeExecutionServices::new_with_broker_and_receipt_factory(
             Arc::new(DefaultExecutionPolicyResolver),
             Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default())),
-            RuntimeReceiptCollector::new_with_entropy_failure_for_test,
+            factory,
         )
-        .expect("receipt entropy failure must not block service construction"),
+        .expect("builtin native execution services must construct for tests"),
     )
 }
 

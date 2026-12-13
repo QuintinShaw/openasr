@@ -6,7 +6,7 @@ use std::path::Path;
 
 use crate::NativeAsrSession;
 use crate::PhraseBiasConfig;
-use crate::api::backend::{Segment, Transcription, WordTimestamp};
+use crate::api::backend::{Transcription, WordTimestamp};
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReader};
 use crate::models::frame_sync_streaming_driver::FrameSyncStreamingTranscriptDriver;
@@ -217,30 +217,13 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
         )
         .map_err(fail)?;
         let duration = pcm_duration_seconds(&request.prepared_audio.samples_f32);
-        let segments = if output.text.is_empty() {
-            Vec::new()
-        } else {
-            vec![Segment {
-                start: 0.0,
-                end: duration,
-                text: output.text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: output.words,
-            }]
-        };
         Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: output.text,
-                segments,
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
+            transcription: Transcription::segment_if_nonempty(
+                output.text,
+                duration,
+                output.words,
+                None,
+            ),
             carry_context: None,
             decode_truncation: None,
         })

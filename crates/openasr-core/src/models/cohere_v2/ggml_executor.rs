@@ -3,7 +3,7 @@ use super::{
     prepared_runtime::PreparedRuntime,
     weight_owner::{CohereV2WeightOwner, CohereV2WeightOwnerPool},
 };
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::Transcription;
 use crate::ggml_runtime::{GgmlCpuGraphRunner, GgmlLoadedWeightContext};
 use crate::models::cohere::frontend;
 use crate::models::decode_policy_component_registry::{
@@ -270,38 +270,19 @@ fn transcribe_with_weight_owner(
                 }
             })
         },
-        |e| e,
-        |e| e,
-        |e| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-            reason: e.to_string(),
-        },
         &control,
         decode_work_progress.as_ref(),
         unstable_decode_text.as_ref(),
     )
     .map_err(|e| fail(e.to_string()))?;
     let text = result.text.trim().to_owned();
-    let segments = if text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Segment {
-            start: 0.0,
-            end: audio_duration_seconds,
-            text: text.clone(),
-            speaker: None,
-            speaker_label: None,
-            speaker_person_id: None,
-            speaker_snapshot_label: None,
-            words: Vec::new(),
-        }]
-    };
     Ok(GgmlAsrExecutionResult {
-        transcription: Transcription {
+        transcription: Transcription::segment_if_nonempty(
             text,
+            audio_duration_seconds,
+            Vec::new(),
             language,
-            segments,
-            ..Transcription::default()
-        },
+        ),
         carry_context: None,
         decode_truncation: result.stop_reason.into_decode_truncation(None),
     })

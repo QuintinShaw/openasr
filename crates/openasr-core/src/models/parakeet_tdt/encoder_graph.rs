@@ -110,32 +110,27 @@ impl ParakeetTdtEncoderGraph {
             },
         )?;
 
-        let device_decoder = if backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
-            None
-        } else {
-            let loaded =
-                core.loaded_weights
-                    .as_ref()
-                    .ok_or_else(|| {
-                        ParakeetTdtEncoderError::Shape {
+        let device_decoder =
+            if backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
+                None
+            } else {
+                let loaded = core.loaded_weights.as_ref().ok_or_else(|| {
+                    ParakeetTdtEncoderError::Shape {
                     reason:
                         "accelerated predictor/joint requires the verified loaded-weight context"
                             .to_string(),
                 }
-                    })?;
-            Some(
-                ParakeetTdtDeviceDecoder::new(
-                    &mut core.runner,
-                    loaded,
-                    metadata,
-                    resident_predictor_state,
+                })?;
+                Some(
+                    ParakeetTdtDeviceDecoder::new(
+                        &mut core.runner,
+                        loaded,
+                        metadata,
+                        resident_predictor_state,
+                    )
+                    .map_err(fastconformer::graph::build_err("device_predictor_joint"))?,
                 )
-                .map_err(|source| ParakeetTdtEncoderError::GraphBuildFailed {
-                    step: "device_predictor_joint",
-                    source,
-                })?,
-            )
-        };
+            };
 
         Ok(Self {
             metadata,
@@ -190,35 +185,20 @@ impl ParakeetTdtEncoderGraph {
                 d_model,
                 metadata.joint_hidden,
             )
-            .map_err(|source| ParakeetTdtEncoderError::GraphBuildFailed {
-                step: "enc_proj_reshape",
-                source,
-            })?;
-        let mut features = graph.mul_mat(proj, stack.state).map_err(|source| {
-            ParakeetTdtEncoderError::GraphBuildFailed {
-                step: "enc_proj_matmul",
-                source,
-            }
-        })?;
+            .map_err(fastconformer::graph::build_err("enc_proj_reshape"))?;
+        let mut features = graph
+            .mul_mat(proj, stack.state)
+            .map_err(fastconformer::graph::build_err("enc_proj_matmul"))?;
         features = graph
             .add(features, self.core.arena.graph_tensor(self.enc_proj_bias))
-            .map_err(|source| ParakeetTdtEncoderError::GraphBuildFailed {
-                step: "enc_proj_bias",
-                source,
-            })?;
+            .map_err(fastconformer::graph::build_err("enc_proj_bias"))?;
         graph
             .set_output(features)
-            .map_err(|source| ParakeetTdtEncoderError::GraphBuildFailed {
-                step: "set_output_features",
-                source,
-            })?;
+            .map_err(fastconformer::graph::build_err("set_output_features"))?;
 
         graph
             .prepare_outputs_for_upload(&[features])
-            .map_err(|source| ParakeetTdtEncoderError::GraphBuildFailed {
-                step: "prepare_outputs",
-                source,
-            })?;
+            .map_err(fastconformer::graph::build_err("prepare_outputs"))?;
         fastconformer::upload_graph_f32(&mut graph, stack.mel_t, &mel.data, "upload_mel")?;
         fastconformer::upload_graph_f32(
             &mut graph,

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::NativeAsrSession;
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::Transcription;
 use crate::arch::FIRERED_AED_GGML_ADAPTER_ID;
 use crate::device::execution_policy::ExecutionPlacement;
 #[cfg(test)]
@@ -937,24 +937,8 @@ impl FireRedAedGgmlExecutor {
         let audio_duration_seconds =
             samples.len() as f32 / request.prepared_audio.sample_rate_hz.max(1) as f32;
         let text = decode.text.trim().to_string();
-        let transcription = Transcription {
-            truncated_decodes: Vec::new(),
-            unnamed_speakers: Vec::new(),
-            segments: vec![Segment {
-                start: 0.0,
-                end: audio_duration_seconds.max(0.0),
-                text: text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: Vec::new(),
-            }],
-            text,
-            longform: None,
-            language: None,
-            ..Default::default()
-        };
+        let transcription =
+            Transcription::single_segment(text, audio_duration_seconds.max(0.0), Vec::new(), None);
         Ok(GgmlAsrExecutionResult {
             transcription,
             carry_context: None,

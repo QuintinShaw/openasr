@@ -65,6 +65,10 @@ pub(crate) enum CohereTranscribeEncoderError {
     ShapeOverflow,
 }
 
+fn build_err(step: &'static str) -> impl FnOnce(GgmlCpuGraphError) -> CohereTranscribeEncoderError {
+    move |source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }
+}
+
 struct CohereEncoderPreludeRuntime {
     pre_conv0_weight: CohereEncoderWeightTensor,
     pre_conv0_bias: CohereEncoderWeightTensor,
@@ -268,12 +272,7 @@ impl CohereTranscribeEncoderGraphRuntime {
                 .max(GgmlCpuGraphConfig::metadata_context_bytes(
                     config.graph_size,
                 ));
-        let runner = GgmlCpuGraphRunner::new(config).map_err(|source| {
-            CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "runner_init",
-                source,
-            }
-        })?;
+        let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
         let runner_ms = runner_start.elapsed().as_secs_f64() * 1000.0;
         let (loaded_weights, fully_loaded) = match runtime_source {
             RuntimeWeightSource::Verified {
@@ -283,10 +282,7 @@ impl CohereTranscribeEncoderGraphRuntime {
                 Some(
                     runner
                         .load_gguf_weight_context_from_preflight(preflight)
-                        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                            step: "load_gguf_weight_context",
-                            source,
-                        })?,
+                        .map_err(build_err("load_gguf_weight_context"))?,
                 ),
                 fully_loaded,
             ),
@@ -304,10 +300,7 @@ impl CohereTranscribeEncoderGraphRuntime {
             .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(
                 arena_tensor_count,
             ))
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "static_tensor_arena",
-                source,
-            })?;
+            .map_err(build_err("static_tensor_arena"))?;
         let arena_ms = arena_start.elapsed().as_secs_f64() * 1000.0;
 
         let relative_position_inv = arena
@@ -316,10 +309,7 @@ impl CohereTranscribeEncoderGraphRuntime {
                 metadata.encoder_d_model / 2,
                 "cohere_relative_position_inverse_timescales",
             )
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "relative_position_inverse_timescales",
-                source,
-            })?;
+            .map_err(build_err("relative_position_inverse_timescales"))?;
 
         let prelude_decl_start = Instant::now();
         let prelude = CohereEncoderPreludeRuntime {
@@ -885,28 +875,16 @@ impl CohereTranscribeEncoderGraphRuntime {
         let mut graph = self.runner.start_graph();
         let mel = graph
             .new_tensor_2d_f32(metadata.n_mels, mel_features.n_frames, "cohere_mel")
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_new_tensor_2d(mel)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_2d(mel)"))?;
         let position = graph
             .new_tensor_2d_f32(1, relative_position_count, "cohere_relative_positions")
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_new_tensor_2d(relative_positions)",
-                source,
-            })?;
+            .map_err(build_err("ggml_new_tensor_2d(relative_positions)"))?;
         graph
             .set_input(mel)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_set_input(mel)",
-                source,
-            })?;
-        graph.set_input(position).map_err(|source| {
-            CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_set_input(relative_positions)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_set_input(mel)"))?;
+        graph
+            .set_input(position)
+            .map_err(build_err("ggml_set_input(relative_positions)"))?;
         let pos_enc = build_sinusoidal_position_encoding_graph(
             &graph,
             self.arena
@@ -916,10 +894,7 @@ impl CohereTranscribeEncoderGraphRuntime {
             relative_position_count,
             SinusoidalChannelLayout::Interleaved,
         )
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-            step: "ggml_relative_position_encoding",
-            source,
-        })?;
+        .map_err(build_err("ggml_relative_position_encoding"))?;
 
         let map_graph_error =
             |step, source| CohereTranscribeEncoderError::GraphBuildFailed { step, source };
@@ -977,10 +952,7 @@ impl CohereTranscribeEncoderGraphRuntime {
 
         let mut state_4d = graph
             .reshape_4d(mel, metadata.n_mels, mel_features.n_frames, 1, 1)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_reshape_4d(mel)",
-                source,
-            })?;
+            .map_err(build_err("ggml_reshape_4d(mel)"))?;
         state_4d = apply_conv_2d_bias_activation(
             &graph,
             self.prelude.pre_conv0_weight.as_graph_tensor(),
@@ -1059,37 +1031,21 @@ impl CohereTranscribeEncoderGraphRuntime {
             .checked_mul(subsampled_freq)
             .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
 
-        let mut state = graph.permute(state_4d, 0, 2, 1, 3).map_err(|source| {
-            CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_permute(pre_flatten)",
-                source,
-            }
-        })?;
-        state =
-            graph
-                .cont(state)
-                .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                    step: "ggml_cont(pre_flatten)",
-                    source,
-                })?;
+        let mut state = graph
+            .permute(state_4d, 0, 2, 1, 3)
+            .map_err(build_err("ggml_permute(pre_flatten)"))?;
+        state = graph
+            .cont(state)
+            .map_err(build_err("ggml_cont(pre_flatten)"))?;
         state = graph
             .reshape_2d(state, flattened_width, subsampled_frames)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_reshape_2d(pre_flatten)",
-                source,
-            })?;
+            .map_err(build_err("ggml_reshape_2d(pre_flatten)"))?;
         state = graph
             .mul_mat(self.prelude.pre_out_weight.as_graph_tensor(), state)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_mul_mat(pre_out)",
-                source,
-            })?;
+            .map_err(build_err("ggml_mul_mat(pre_out)"))?;
         state = graph
             .add(state, self.prelude.pre_out_bias.as_graph_tensor())
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_add(pre_out_bias)",
-                source,
-            })?;
+            .map_err(build_err("ggml_add(pre_out_bias)"))?;
         let pre_subsample_state = state;
 
         let capture_debug = std::env::var_os(COHERE_DEBUG_ENCODER_ENV).is_some();
@@ -1107,22 +1063,13 @@ impl CohereTranscribeEncoderGraphRuntime {
         let pre_projection_state = state;
         state = graph
             .mul_mat(self.prelude.enc_proj_weight.as_graph_tensor(), state)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_mul_mat(enc_proj)",
-                source,
-            })?;
+            .map_err(build_err("ggml_mul_mat(enc_proj)"))?;
         state = graph
             .add(state, self.prelude.enc_proj_bias.as_graph_tensor())
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_add(enc_proj_bias)",
-                source,
-            })?;
-        graph.set_output(state).map_err(|source| {
-            CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "ggml_set_output(enc_out)",
-                source,
-            }
-        })?;
+            .map_err(build_err("ggml_add(enc_proj_bias)"))?;
+        graph
+            .set_output(state)
+            .map_err(build_err("ggml_set_output(enc_out)"))?;
 
         // Peak-RSS lever: allocate the compute graph via the scheduler's gallocr
         // (liveness-based buffer REUSE) before uploading inputs, collapsing the
@@ -1132,10 +1079,7 @@ impl CohereTranscribeEncoderGraphRuntime {
         if !capture_debug {
             graph
                 .prepare_outputs_for_upload(&[state])
-                .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                    step: "ggml_prepare_outputs(enc_out)",
-                    source,
-                })?;
+                .map_err(build_err("ggml_prepare_outputs(enc_out)"))?;
         }
 
         upload_f32(&mut graph, mel, &mel_features.data, "cohere_mel")?;
@@ -1261,10 +1205,7 @@ impl CohereTranscribeEncoderGraphRuntime {
     ) -> Result<(), CohereTranscribeEncoderError> {
         self.runner
             .release_transient_scheduler_working_set()
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                step: "release_transient_scheduler_working_set",
-                source,
-            })
+            .map_err(build_err("release_transient_scheduler_working_set"))
     }
 }
 
@@ -1594,9 +1535,7 @@ fn new_static_tensor_1d_from_len(
     len: usize,
     step: &'static str,
 ) -> Result<GgmlStaticTensor, CohereTranscribeEncoderError> {
-    arena
-        .new_tensor_1d_f32(len, step)
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+    arena.new_tensor_1d_f32(len, step).map_err(build_err(step))
 }
 
 fn required_loaded_encoder_tensor(
@@ -1653,10 +1592,7 @@ fn new_encoder_projection_weight(
                 return arena
                     .reshape_loaded_tensor(tensor, &[weight.cols, weight.rows], step)
                     .map(CohereEncoderWeightTensor::LoadedView)
-                    .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed {
-                        step,
-                        source,
-                    });
+                    .map_err(build_err(step));
             }
             return Ok(CohereEncoderWeightTensor::Loaded(tensor));
         }
@@ -1729,7 +1665,7 @@ fn new_encoder_tensor_weight(
                 step,
             )
             .map(CohereEncoderWeightTensor::LoadedView)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source });
+            .map_err(build_err(step));
     }
     let tensor = match kind {
         CohereEncoderStaticTensorKind::F32Rank2Or3 => {
@@ -1756,10 +1692,10 @@ fn new_static_tensor_2d_or_3d_from_dims(
     match dims {
         [ne0, ne1] => arena
             .new_tensor_2d_f32(*ne0, *ne1, step)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }),
+            .map_err(build_err(step)),
         [ne0, ne1, ne2] => arena
             .new_tensor_3d_f32(*ne0, *ne1, *ne2, step)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }),
+            .map_err(build_err(step)),
         _ => Err(CohereTranscribeEncoderError::InvalidTensorShape {
             tensor_name: step.to_string(),
             shape: format!("{dims:?}"),
@@ -1779,10 +1715,10 @@ fn new_static_tensor_2d_or_3d_from_weight(
         return match weight.dims.as_slice() {
             [ne0, ne1] => arena
                 .new_tensor_2d_typed(*ne0, *ne1, raw.ggml_type, step)
-                .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }),
+                .map_err(build_err(step)),
             [ne0, ne1, ne2] => arena
                 .new_tensor_3d_typed(*ne0, *ne1, *ne2, raw.ggml_type, step)
-                .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }),
+                .map_err(build_err(step)),
             _ => new_static_tensor_2d_or_3d_from_dims(arena, &weight.dims, step),
         };
     }
@@ -1810,7 +1746,7 @@ fn new_static_tensor_4d_from_dims(
             crate::ggml_runtime::GGML_TYPE_F32,
             step,
         )
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn new_static_tensor_4d_f16_from_dims(
@@ -1827,7 +1763,7 @@ fn new_static_tensor_4d_f16_from_dims(
     }
     arena
         .new_tensor_4d_typed(dims[0], dims[1], dims[2], dims[3], GGML_TYPE_F16, step)
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn new_static_tensor_2d_or_3d_f16_from_dims(
@@ -1838,10 +1774,10 @@ fn new_static_tensor_2d_or_3d_f16_from_dims(
     match dims {
         [ne0, ne1] => arena
             .new_tensor_2d_f16(*ne0, *ne1, step)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }),
+            .map_err(build_err(step)),
         [ne0, ne1, ne2] => arena
             .new_tensor_3d_f16(*ne0, *ne1, *ne2, step)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source }),
+            .map_err(build_err(step)),
         _ => Err(CohereTranscribeEncoderError::InvalidTensorShape {
             tensor_name: step.to_string(),
             shape: format!("{dims:?}"),
@@ -1860,11 +1796,11 @@ fn new_static_projection_tensor(
     {
         return arena
             .new_matmul_weight_2d_typed(weight.cols, weight.rows, raw.ggml_type, step)
-            .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source });
+            .map_err(build_err(step));
     }
     arena
         .new_tensor_2d_f32(weight.cols, weight.rows, step)
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn upload_static_f32(
@@ -1875,7 +1811,7 @@ fn upload_static_f32(
 ) -> Result<(), CohereTranscribeEncoderError> {
     arena
         .set_f32_slice(tensor, values, step)
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn upload_encoder_static_f32(
@@ -1939,7 +1875,7 @@ fn upload_static_f16_from_f32(
         .collect::<Vec<_>>();
     arena
         .set_f16_bits_slice(tensor, &bits, step)
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn upload_static_f16_from_weight(
@@ -2235,7 +2171,7 @@ fn upload_f32<'a>(
 ) -> Result<(), CohereTranscribeEncoderError> {
     graph
         .set_f32_slice(tensor, values, step)
-        .map_err(|source| CohereTranscribeEncoderError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn transpose_matrix(

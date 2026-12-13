@@ -33,14 +33,14 @@ getrandom.workspace = true
 mime.workspace = true
 openasr-core.workspace = true
 rcgen.workspace = true
-rustls.workspace = true
+rustls = { workspace = true, features = ["logging", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
+tokio-rustls = { workspace = true, features = ["logging", "tls12"] }
 tokio-stream.workspace = true
 
 [dev-dependencies]

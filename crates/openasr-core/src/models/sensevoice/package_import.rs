@@ -23,18 +23,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::VerifiedPack;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteValue};
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, decode_safetensors_payload_as_f16_bits,
-    decode_safetensors_payload_as_f32, encode_f16_bits_le, validate_error,
+    LocalSourceImportError, SafetensorsFile, encode_mapped_tensor, f32_tensor, validate_error,
     validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
-};
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use crate::arch::SENSEVOICE_GGML_ARCHITECTURE_ID;
 
@@ -131,19 +126,6 @@ pub fn convert_local_sensevoice_source_to_runtime_pack(
         tensor_count,
         vocab_size: vocab_tokens.len(),
     })
-}
-
-fn f32_tensor(name: &str, dims: Vec<u64>, values: &[f32]) -> GgufWriteTensor {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for value in values {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    GgufWriteTensor {
-        name: name.to_string(),
-        dims,
-        tensor_type: GgufWriteTensorType::F32,
-        data: bytes,
-    }
 }
 
 /// Parse the two `<LearnRateCoef> 0 [ ... ]` vectors out of the kaldi-nnet text
@@ -333,34 +315,21 @@ fn derive_and_validate_hparams(
     n_heads: usize,
     vocab_pieces: usize,
 ) -> Result<SenseVoiceDerivedHparams, LocalSourceImportError> {
-    let mut shape_by_name: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for tensor in &safetensors.header().tensors {
-        shape_by_name.insert(tensor.name.as_str(), tensor.shape.as_slice());
-    }
-    let shape = |name: &str| -> Result<&[u64], LocalSourceImportError> {
-        shape_by_name
-            .get(name)
-            .copied()
-            .ok_or_else(|| validate_error(format!("sensevoice source is missing tensor '{name}'")))
-    };
+    let shape = |name: &str| safetensors.require_shape("sensevoice", name);
 
     // Layer counts by scanning contiguous indices (fail-closed on gaps).
-    let count_layers = |prefix: &str| -> usize {
-        let mut count = 0usize;
-        while shape_by_name
-            .contains_key(format!("{prefix}.{count}.self_attn.linear_q_k_v.weight").as_str())
-        {
-            count += 1;
-        }
-        count
-    };
-    if !shape_by_name.contains_key("encoder.encoders0.0.self_attn.linear_q_k_v.weight") {
+    if safetensors
+        .tensor("encoder.encoders0.0.self_attn.linear_q_k_v.weight")
+        .is_none()
+    {
         return Err(validate_error(
             "sensevoice source is missing the encoders0 input layer".to_string(),
         ));
     }
-    let inner_layers = count_layers("encoder.encoders");
-    let tp_layers = count_layers("encoder.tp_encoders");
+    let inner_layers =
+        safetensors.contiguous_layers("encoder.encoders", "self_attn.linear_q_k_v.weight");
+    let tp_layers =
+        safetensors.contiguous_layers("encoder.tp_encoders", "self_attn.linear_q_k_v.weight");
     let n_layers = inner_layers + 1; // encoders0 + encoders
 
     let qkv0 = shape("encoder.encoders0.0.self_attn.linear_q_k_v.weight")?;
@@ -444,54 +413,21 @@ fn build_sensevoice_runtime_tensors(
         }
         let target_dims = normalize_sensevoice_weight_dims(tensor.shape.as_slice());
         let data = safetensors.tensor_data(tensor)?;
-        let tensor_type = quantized_tensor_type_for_sensevoice_tensor(
+        let tensor_type = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
             &target_name,
             &target_dims,
             force_f32,
             quantization,
         );
-        let write_tensor = match tensor_type {
-            Some(qtype) => {
-                let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let quantized = quantize_f32_to_ggml_tensor_data(qtype, &target_dims, &values)
-                    .map_err(|error| {
-                        validate_error(format!(
-                            "sensevoice quantization failed for '{}' -> '{target_name}' ({qtype:?}): {error}",
-                            tensor.name
-                        ))
-                    })?;
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: qtype,
-                    data: quantized,
-                }
-            }
-            None if force_f32 => {
-                let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let mut bytes = Vec::with_capacity(values.len() * 4);
-                for value in values {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: GgufWriteTensorType::F32,
-                    data: bytes,
-                }
-            }
-            None => {
-                let bits =
-                    decode_safetensors_payload_as_f16_bits(&tensor.name, &tensor.dtype, data)?;
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: GgufWriteTensorType::F16,
-                    data: encode_f16_bits_le(bits),
-                }
-            }
-        };
-        out.push(write_tensor);
+        out.push(encode_mapped_tensor(
+            "sensevoice",
+            tensor,
+            data,
+            target_name,
+            target_dims,
+            tensor_type,
+            force_f32,
+        )?);
     }
     Ok(out)
 }
@@ -578,26 +514,6 @@ fn normalize_sensevoice_weight_dims(source_shape: &[u64]) -> Vec<u64> {
     }
 }
 
-fn quantized_tensor_type_for_sensevoice_tensor(
-    name: &str,
-    dims: &[u64],
-    force_f32: bool,
-    quantization: SenseVoiceQuantizationMode,
-) -> Option<GgufWriteTensorType> {
-    if force_f32 || quantization == SenseVoiceQuantizationMode::Fp16 {
-        return None;
-    }
-    if !name.ends_with(".weight") || dims.len() != 2 {
-        return None;
-    }
-    classify_quant_tensor_role(
-        dims,
-        quantization,
-        classify_sensevoice_quant_tensor_role(name),
-        QuantizedAxis::First,
-    )
-}
-
 /// Runtime tensor name prefixes for the SenseVoice SAN-M encoder (`enc.*`)
 /// and two-pass encoder (`tp.*`). Shared with `models::pack_quant_audit`'s
 /// encoder-floor rule -- the single source of truth for "which SenseVoice
@@ -607,23 +523,11 @@ pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["enc.", "tp."];
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: SENSEVOICE_GGML_ARCHITECTURE_ID,
-        classify: classify_sensevoice_quant_tensor_role,
+        classify: |name| {
+            TensorRole::weight_by_encoder_prefix(name, AUDIO_ENCODER_TENSOR_NAME_PREFIXES)
+        },
         quantized_axis: QuantizedAxis::First,
     };
-
-fn classify_sensevoice_quant_tensor_role(name: &str) -> TensorRole {
-    if name.ends_with(".weight")
-        && AUDIO_ENCODER_TENSOR_NAME_PREFIXES
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-    {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 fn sensevoice_runtime_gguf_metadata(
     hparams: &SenseVoiceDerivedHparams,
@@ -659,6 +563,7 @@ fn sensevoice_runtime_gguf_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ggml_runtime::GgufWriteTensorType;
 
     #[test]
     fn remaps_layer_zero_and_inner_layers_to_contiguous_blocks() {
@@ -701,7 +606,7 @@ mod tests {
     fn quantizes_only_eligible_projections() {
         // 512-wide projection: q8_0 under Q8_0, q4_k under Q4_K.
         assert_eq!(
-            quantized_tensor_type_for_sensevoice_tensor(
+            TENSOR_QUANTIZATION_CONTRACT.import_write_type(
                 "enc.blk.1.attn.qkv.weight",
                 &[512, 1536],
                 false,
@@ -710,7 +615,7 @@ mod tests {
             Some(GgufWriteTensorType::Q8_0)
         );
         assert_eq!(
-            quantized_tensor_type_for_sensevoice_tensor(
+            TENSOR_QUANTIZATION_CONTRACT.import_write_type(
                 "ctc.head.weight",
                 &[512, 25055],
                 false,
@@ -720,7 +625,7 @@ mod tests {
         );
         // Layer 0's qkv input is 560 (not 32-aligned): stays f16.
         assert_eq!(
-            quantized_tensor_type_for_sensevoice_tensor(
+            TENSOR_QUANTIZATION_CONTRACT.import_write_type(
                 "enc.blk.0.attn.qkv.weight",
                 &[560, 1536],
                 false,
@@ -730,7 +635,7 @@ mod tests {
         );
         // Norms / fsmn / embed are force_f32 and never quantize.
         assert_eq!(
-            quantized_tensor_type_for_sensevoice_tensor(
+            TENSOR_QUANTIZATION_CONTRACT.import_write_type(
                 "enc.blk.1.attn.fsmn.weight",
                 &[11, 1, 512],
                 true,

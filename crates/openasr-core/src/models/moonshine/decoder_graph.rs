@@ -21,7 +21,7 @@ use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
     Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason, Seq2SeqGreedyTokenDecoder,
+    Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::nn::decoder::{
@@ -102,7 +102,6 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
 ) -> Result<MoonshineDecodeOutput, MoonshineDecoderGraphError> {
     runtime.populate_cross_attention_cache(encoder_output)?;
     let mut step_executor = MoonshineDecoderStepExecutor { runtime };
-    let token_decoder = MoonshineGreedyTokenDecoder { tokenizer };
 
     let prompt_tokens = vec![metadata.bos_token_id];
     let max_generated_tokens = metadata
@@ -150,19 +149,20 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
         vocab_size: metadata.vocab_size,
         max_generated_tokens,
     };
-    let decode_text_token_ids = |token_ids: &[u32]| token_decoder.decode_text_token_ids(token_ids);
-    let decode = match run_builtin_seq2seq_decode_policy::<Seq2SeqGreedyDecodeError>(
+    let decode_text_token_ids = |token_ids: &[u32]| {
+        tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
+            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+                reason: error.to_string(),
+            }
+        })
+    };
+    let decode = match run_builtin_seq2seq_decode_policy(
         crate::MOONSHINE_DECODE_POLICY_ID,
         &config,
         tokenizer,
         phrase_bias,
         &mut step_executor,
         &decode_text_token_ids,
-        |error| error,
-        |error| error,
-        |error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-            reason: error.to_string(),
-        },
         control,
         decode_work_progress,
         unstable_decode_text,
@@ -173,11 +173,11 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
             generated_probabilities,
             ..
         }) => Seq2SeqGreedyDecodeResult {
-            text: token_decoder
-                .decode_text_token_ids(&generated_tokens)
-                .map_err(|error| MoonshineDecoderGraphError::InvalidInput {
+            text: decode_text_token_ids(&generated_tokens).map_err(|error| {
+                MoonshineDecoderGraphError::InvalidInput {
                     reason: error.to_string(),
-                })?,
+                }
+            })?,
             generated_tokens,
             generated_probabilities,
             stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
@@ -204,7 +204,7 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
             0.0,
             audio_duration_seconds,
             BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
-            &|token_ids| token_decoder.decode_text_token_ids(token_ids),
+            &decode_text_token_ids,
         )
         .map_err(|error| MoonshineDecoderGraphError::InvalidInput {
             reason: error.to_string(),
@@ -212,20 +212,7 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
     } else {
         Vec::new()
     };
-    let segments = if words.is_empty() || text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Segment {
-            start: 0.0,
-            end: audio_duration_seconds.max(0.0),
-            text: text.clone(),
-            speaker: None,
-            speaker_label: None,
-            speaker_person_id: None,
-            speaker_snapshot_label: None,
-            words,
-        }]
-    };
+    let segments = Segment::from_timed_words(&text, audio_duration_seconds.max(0.0), words);
 
     Ok(MoonshineDecodeOutput {
         transcription: Transcription {
@@ -242,60 +229,11 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
     })
 }
 
-struct MoonshineGreedyTokenDecoder<'a> {
-    tokenizer: &'a MoonshineTokenizer,
-}
-
-impl Seq2SeqGreedyTokenDecoder for MoonshineGreedyTokenDecoder<'_> {
-    fn decode_text_token_ids(&self, token_ids: &[u32]) -> Result<String, Seq2SeqGreedyDecodeError> {
-        self.tokenizer
-            .decode_text_token_ids(token_ids)
-            .map_err(|error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                reason: error.to_string(),
-            })
-    }
-}
-
 /// moonshine has no whisper-style special control tokens (no stop tokens beyond
 /// `<eos>`, no suppression list), so the decode-policy token source is the empty
 /// default over the tokenizer, which supplies phrase-bias encoding via the
 /// [`PhraseBiasTokenEncoder`] supertrait it already implements.
 impl BuiltinSeq2SeqDecodePolicyTokenSource for MoonshineTokenizer {}
-
-/// A 2-D linear: bound zero-copy from the mmap'd pack (native q8_0 `[in,out]`)
-/// or, as a fallback, an arena-resident f32 tensor. moonshine loads its bindable
-/// linears meta-only, so binding is mandatory and `Arena` is never constructed —
-/// retained for parity with the wav2vec2/cohere pattern + a future non-mmap path.
-#[derive(Clone, Copy)]
-enum WeightSlot {
-    #[allow(dead_code)]
-    Arena(GgmlStaticTensor),
-    Loaded(GgmlLoadedTensor),
-}
-
-impl WeightSlot {
-    fn graph<'a>(self, arena: &GgmlStaticTensorArena) -> GgmlCpuTensor<'a> {
-        match self {
-            Self::Arena(handle) => arena.graph_tensor(handle),
-            Self::Loaded(tensor) => tensor.as_graph_tensor(),
-        }
-    }
-}
-
-fn bind_loaded(
-    loaded: Option<&GgmlLoadedWeightContext>,
-    name: &str,
-) -> Result<WeightSlot, MoonshineDecoderGraphError> {
-    match loaded.and_then(|ctx| ctx.tensor(name)) {
-        Some(tensor) => Ok(WeightSlot::Loaded(tensor)),
-        None => Err(MoonshineDecoderGraphError::GraphExecutionFailed {
-            reason: format!(
-                "2-D linear '{name}' could not be bound zero-copy from the runtime pack \
-                 (loaded weight context missing or tensor absent); host payload was meta-only"
-            ),
-        }),
-    }
-}
 
 #[derive(Default, Clone, Copy)]
 struct MoonshineDecoderLayerLora {
@@ -313,19 +251,19 @@ struct MoonshineDecoderLayerLora {
 
 struct MoonshineDecoderLayerRuntime {
     attn_norm: GgmlStaticTensor,
-    attn_q: WeightSlot,
-    attn_k: WeightSlot,
-    attn_v: WeightSlot,
-    attn_o: WeightSlot,
+    attn_q: GgmlLoadedTensor,
+    attn_k: GgmlLoadedTensor,
+    attn_v: GgmlLoadedTensor,
+    attn_o: GgmlLoadedTensor,
     cross_norm: GgmlStaticTensor,
-    cross_q: WeightSlot,
-    cross_k: WeightSlot,
-    cross_v: WeightSlot,
-    cross_o: WeightSlot,
+    cross_q: GgmlLoadedTensor,
+    cross_k: GgmlLoadedTensor,
+    cross_v: GgmlLoadedTensor,
+    cross_o: GgmlLoadedTensor,
     ffn_norm: GgmlStaticTensor,
-    ffn_up: WeightSlot,
+    ffn_up: GgmlLoadedTensor,
     ffn_up_bias: GgmlStaticTensor,
-    ffn_down: WeightSlot,
+    ffn_down: GgmlLoadedTensor,
     ffn_down_bias: GgmlStaticTensor,
     lora: MoonshineDecoderLayerLora,
 }
@@ -341,13 +279,8 @@ fn new_lora_slot<'adapter>(
     let Some(target) = adapter.and_then(|adapter| adapter.target(base_tensor_name)) else {
         return Ok(None);
     };
-    let slot =
-        new_lora_slot_tensors(arena, target, "dec_lora_a", "dec_lora_b").map_err(|source| {
-            MoonshineDecoderGraphError::GraphBuildFailed {
-                step: "dec_lora_alloc",
-                source,
-            }
-        })?;
+    let slot = new_lora_slot_tensors(arena, target, "dec_lora_a", "dec_lora_b")
+        .map_err(build_err("dec_lora_alloc"))?;
     pending_uploads.push((slot.a, target.a_values.as_slice(), "dec_lora_a"));
     pending_uploads.push((
         slot.b_scaled,
@@ -370,7 +303,7 @@ pub(crate) struct MoonshineDecoderGraphRuntime {
     // and dropped first.
     reuse: Option<Seq2SeqReusableDecodeGraph>,
     resident_kv: Option<LlmResidentKvArena>,
-    // Owns the mmap'd pack backing every zero-copy WeightSlot::Loaded handle.
+    // Owns the mmap'd pack backing every zero-copy GgmlLoadedTensor handle.
     #[allow(dead_code)]
     loaded_weights: Option<GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
@@ -728,7 +661,11 @@ impl MoonshineDecoderGraphRuntime {
             #[cfg(test)]
             RuntimeWeightSource::Synthetic => None,
         };
-        let loaded = loaded_weights.as_ref();
+        let bind_linear = |weight: &MoonshineWeight| {
+            weight
+                .bind_linear(loaded_weights.as_ref())
+                .map_err(|reason| MoonshineDecoderGraphError::GraphExecutionFailed { reason })
+        };
         let lora_target_count = adapter
             .map(|adapter| {
                 decoder_weights
@@ -841,19 +778,19 @@ impl MoonshineDecoderGraphRuntime {
             };
             layers.push(MoonshineDecoderLayerRuntime {
                 attn_norm: new_vector(&arena, layer.attn_norm.len(), "dec_attn_norm")?,
-                attn_q: bind_loaded(loaded, &layer.attn_q.name)?,
-                attn_k: bind_loaded(loaded, &layer.attn_k.name)?,
-                attn_v: bind_loaded(loaded, &layer.attn_v.name)?,
-                attn_o: bind_loaded(loaded, &layer.attn_o.name)?,
+                attn_q: bind_linear(&layer.attn_q)?,
+                attn_k: bind_linear(&layer.attn_k)?,
+                attn_v: bind_linear(&layer.attn_v)?,
+                attn_o: bind_linear(&layer.attn_o)?,
                 cross_norm: new_vector(&arena, layer.cross_norm.len(), "dec_cross_norm")?,
-                cross_q: bind_loaded(loaded, &layer.cross_q.name)?,
-                cross_k: bind_loaded(loaded, &layer.cross_k.name)?,
-                cross_v: bind_loaded(loaded, &layer.cross_v.name)?,
-                cross_o: bind_loaded(loaded, &layer.cross_o.name)?,
+                cross_q: bind_linear(&layer.cross_q)?,
+                cross_k: bind_linear(&layer.cross_k)?,
+                cross_v: bind_linear(&layer.cross_v)?,
+                cross_o: bind_linear(&layer.cross_o)?,
                 ffn_norm: new_vector(&arena, layer.ffn_norm.len(), "dec_ffn_norm")?,
-                ffn_up: bind_loaded(loaded, &layer.ffn_up.name)?,
+                ffn_up: bind_linear(&layer.ffn_up)?,
                 ffn_up_bias: new_vector(&arena, layer.ffn_up_bias.len(), "dec_ffn_up_b")?,
-                ffn_down: bind_loaded(loaded, &layer.ffn_down.name)?,
+                ffn_down: bind_linear(&layer.ffn_down)?,
                 ffn_down_bias: new_vector(&arena, layer.ffn_down_bias.len(), "dec_ffn_down_b")?,
                 lora,
             });
@@ -889,10 +826,7 @@ impl MoonshineDecoderGraphRuntime {
         for (tensor, values, name) in pending_lora_uploads {
             arena
                 .set_f32_slice(tensor, values, name)
-                .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed {
-                    step: name,
-                    source,
-                })?;
+                .map_err(build_err(name))?;
         }
 
         Ok(Self {
@@ -1057,7 +991,7 @@ impl MoonshineDecoderGraphRuntime {
             let key = matmul(
                 &graph,
                 &self.arena,
-                layer.cross_k_proj(),
+                layer.cross_k,
                 layer.lora.cross_k,
                 enc,
                 "ggml_mul_mat(cross_k)",
@@ -1065,7 +999,7 @@ impl MoonshineDecoderGraphRuntime {
             let value = matmul(
                 &graph,
                 &self.arena,
-                layer.cross_v_proj(),
+                layer.cross_v,
                 layer.lora.cross_v,
                 enc,
                 "ggml_mul_mat(cross_v)",
@@ -1473,7 +1407,7 @@ impl MoonshineDecoderGraphRuntime {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let cross = &self.cross_layers[layer_idx];
             let (self_k, self_v) = resident_layers[layer_idx];
-            state = run_prefill_decoder_layer(
+            state = run_resident_decoder_layer(
                 &mut graph,
                 &self.arena,
                 state,
@@ -1484,7 +1418,7 @@ impl MoonshineDecoderGraphRuntime {
                 row_index_tensor,
                 positions_tensor,
                 attention_mask,
-                token_count,
+                ResidentPass::Prefill { token_count },
                 frame_count,
                 d_model,
                 heads,
@@ -1606,7 +1540,7 @@ impl MoonshineDecoderGraphRuntime {
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let cross = &self.cross_layers[layer_idx];
             let (self_k, self_v) = resident_layers[layer_idx];
-            state = run_incremental_decoder_layer(
+            state = run_resident_decoder_layer(
                 graph,
                 &self.arena,
                 state,
@@ -1617,13 +1551,13 @@ impl MoonshineDecoderGraphRuntime {
                 row_index,
                 position,
                 attention_mask,
+                ResidentPass::Step { max_context },
                 frame_count,
                 d_model,
                 heads,
                 head_dim,
                 self.metadata.decoder_ffn_dim,
                 self.metadata.rotary_dim,
-                max_context,
                 self.metadata.decoder_max_context,
                 resident_max_context,
                 self.metadata.rope_theta,
@@ -1841,170 +1775,32 @@ fn map_device_top1_token(
     })
 }
 
-impl MoonshineDecoderLayerRuntime {
-    fn cross_k_proj(&self) -> WeightSlot {
-        self.cross_k
+/// A prompt sees its own tokens. Each subsequent query sees the logical
+/// KV window, which need not match the capacity of the resident allocation.
+#[derive(Clone, Copy)]
+enum ResidentPass {
+    Prefill { token_count: usize },
+    Step { max_context: usize },
+}
+
+impl ResidentPass {
+    fn lengths(self) -> (usize, usize) {
+        match self {
+            Self::Prefill { token_count } => (token_count, token_count),
+            Self::Step { max_context } => (1, max_context),
+        }
     }
-    fn cross_v_proj(&self) -> WeightSlot {
-        self.cross_v
+
+    fn label(self, step: &'static str, prefill: &'static str) -> &'static str {
+        match self {
+            Self::Prefill { .. } => prefill,
+            Self::Step { .. } => step,
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_incremental_decoder_layer<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    arena: &GgmlStaticTensorArena,
-    state: GgmlCpuTensor<'a>,
-    layer: &MoonshineDecoderLayerRuntime,
-    cross: &MoonshineCrossLayerRuntime,
-    self_k_cache: GgmlCpuTensor<'a>,
-    self_v_cache: GgmlCpuTensor<'a>,
-    row_index: GgmlCpuTensor<'a>,
-    position: GgmlCpuTensor<'a>,
-    self_mask: GgmlCpuTensor<'a>,
-    frame_count: usize,
-    d_model: usize,
-    heads: usize,
-    head_dim: usize,
-    ffn_dim: usize,
-    rotary_dim: usize,
-    logical_max_context: usize,
-    rope_max_context: usize,
-    resident_max_context: usize,
-    rope_theta: f32,
-    n_seq: usize,
-) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
-    let scale = 1.0 / (head_dim as f32).sqrt();
-
-    // --- Self-attention (single token, resident incremental KV) ---
-    let attn_input = state;
-    let normed = apply_weighted_norm(
-        graph,
-        state,
-        arena.graph_tensor(layer.attn_norm),
-        "dec_attn_norm",
-    )?;
-    let q = matmul(
-        graph,
-        arena,
-        layer.attn_q,
-        layer.lora.attn_q,
-        normed,
-        "dec_q",
-    )?;
-    let k = matmul(
-        graph,
-        arena,
-        layer.attn_k,
-        layer.lora.attn_k,
-        normed,
-        "dec_k",
-    )?;
-    let v = matmul(
-        graph,
-        arena,
-        layer.attn_v,
-        layer.lora.attn_v,
-        normed,
-        "dec_v",
-    )?;
-
-    let q = rope_incremental_heads_for_attn(
-        graph,
-        q,
-        head_dim,
-        heads,
-        position,
-        rotary_dim,
-        rope_max_context,
-        rope_theta,
-        n_seq,
-        "dec_q_rope",
-    )?;
-    let k = rope_incremental_heads_for_attn(
-        graph,
-        k,
-        head_dim,
-        heads,
-        position,
-        rotary_dim,
-        rope_max_context,
-        rope_theta,
-        n_seq,
-        "dec_k_rope",
-    )?;
-    let v = reshape_incremental_for_attn(graph, v, head_dim, heads, n_seq, "dec_v_attn")?;
-    let k = graph
-        .set_kv_rows(self_k_cache, k, row_index)
-        .map_err(build_err("ggml_set_rows(dec_self_k_cache)"))?;
-    let v = graph
-        .set_kv_rows(self_v_cache, v, row_index)
-        .map_err(build_err("ggml_set_rows(dec_self_v_cache)"))?;
-    let k = view_self_kv_prefix(
-        graph,
-        k,
-        head_dim,
-        logical_max_context,
-        heads,
-        resident_max_context,
-        n_seq,
-        "dec_self_k_view",
-    )?;
-    let v = view_self_kv_prefix(
-        graph,
-        v,
-        head_dim,
-        logical_max_context,
-        heads,
-        resident_max_context,
-        n_seq,
-        "dec_self_v_view",
-    )?;
-
-    let context = scaled_dot_product_attention(
-        graph,
-        q,
-        k,
-        v,
-        Some(self_mask),
-        scale,
-        head_dim,
-        1,
-        heads,
-        d_model,
-        n_seq,
-        "dec_self",
-    )?;
-    let attn = matmul(
-        graph,
-        arena,
-        layer.attn_o,
-        layer.lora.attn_o,
-        context,
-        "dec_self_o",
-    )?;
-    let state = graph
-        .add(attn_input, attn)
-        .map_err(build_err("dec_self_residual"))?;
-
-    run_cross_attention_and_ffn(
-        graph,
-        arena,
-        state,
-        layer,
-        cross,
-        1,
-        frame_count,
-        d_model,
-        heads,
-        head_dim,
-        ffn_dim,
-        n_seq,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_prefill_decoder_layer<'a>(
+fn run_resident_decoder_layer<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     arena: &GgmlStaticTensorArena,
     state: GgmlCpuTensor<'a>,
@@ -2015,7 +1811,7 @@ fn run_prefill_decoder_layer<'a>(
     row_index: GgmlCpuTensor<'a>,
     positions: GgmlCpuTensor<'a>,
     self_mask: GgmlCpuTensor<'a>,
-    token_count: usize,
+    pass: ResidentPass,
     frame_count: usize,
     d_model: usize,
     heads: usize,
@@ -2029,13 +1825,13 @@ fn run_prefill_decoder_layer<'a>(
 ) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
     let scale = 1.0 / (head_dim as f32).sqrt();
 
-    // --- Self-attention (whole prompt, resident self-KV seed) ---
+    let (token_count, visible_tokens) = pass.lengths();
     let attn_input = state;
     let normed = apply_weighted_norm(
         graph,
         state,
         arena.graph_tensor(layer.attn_norm),
-        "prefill_dec_attn_norm",
+        pass.label("dec_attn_norm", "prefill_dec_attn_norm"),
     )?;
     let q = matmul(
         graph,
@@ -2043,7 +1839,7 @@ fn run_prefill_decoder_layer<'a>(
         layer.attn_q,
         layer.lora.attn_q,
         normed,
-        "prefill_dec_q",
+        pass.label("dec_q", "prefill_dec_q"),
     )?;
     let k = matmul(
         graph,
@@ -2051,7 +1847,7 @@ fn run_prefill_decoder_layer<'a>(
         layer.attn_k,
         layer.lora.attn_k,
         normed,
-        "prefill_dec_k",
+        pass.label("dec_k", "prefill_dec_k"),
     )?;
     let v = matmul(
         graph,
@@ -2059,34 +1855,34 @@ fn run_prefill_decoder_layer<'a>(
         layer.attn_v,
         layer.lora.attn_v,
         normed,
-        "prefill_dec_v",
+        pass.label("dec_v", "prefill_dec_v"),
     )?;
 
-    let q = rope_heads_for_attn_with_n_seq(
+    let q = rope_resident_heads_for_attn(
         graph,
         q,
         head_dim,
         heads,
-        token_count,
+        pass,
         positions,
         rotary_dim,
         rope_max_context,
         rope_theta,
         n_seq,
-        "prefill_dec_q_rope",
+        pass.label("dec_q_rope", "prefill_dec_q_rope"),
     )?;
-    let k = rope_heads_for_attn_with_n_seq(
+    let k = rope_resident_heads_for_attn(
         graph,
         k,
         head_dim,
         heads,
-        token_count,
+        pass,
         positions,
         rotary_dim,
         rope_max_context,
         rope_theta,
         n_seq,
-        "prefill_dec_k_rope",
+        pass.label("dec_k_rope", "prefill_dec_k_rope"),
     )?;
     let v = reshape_for_attn_with_n_seq(
         graph,
@@ -2095,33 +1891,39 @@ fn run_prefill_decoder_layer<'a>(
         heads,
         token_count,
         n_seq,
-        "prefill_dec_v_attn",
+        pass.label("dec_v_attn", "prefill_dec_v_attn"),
     )?;
     let k = graph
         .set_kv_rows(self_k_cache, k, row_index)
-        .map_err(build_err("ggml_set_rows(prefill_dec_self_k_cache)"))?;
+        .map_err(build_err(pass.label(
+            "ggml_set_rows(dec_self_k_cache)",
+            "ggml_set_rows(prefill_dec_self_k_cache)",
+        )))?;
     let v = graph
         .set_kv_rows(self_v_cache, v, row_index)
-        .map_err(build_err("ggml_set_rows(prefill_dec_self_v_cache)"))?;
+        .map_err(build_err(pass.label(
+            "ggml_set_rows(dec_self_v_cache)",
+            "ggml_set_rows(prefill_dec_self_v_cache)",
+        )))?;
     let k = view_self_kv_prefix(
         graph,
         k,
         head_dim,
-        token_count,
+        visible_tokens,
         heads,
         resident_max_context,
         n_seq,
-        "prefill_dec_self_k_view",
+        pass.label("dec_self_k_view", "prefill_dec_self_k_view"),
     )?;
     let v = view_self_kv_prefix(
         graph,
         v,
         head_dim,
-        token_count,
+        visible_tokens,
         heads,
         resident_max_context,
         n_seq,
-        "prefill_dec_self_v_view",
+        pass.label("dec_self_v_view", "prefill_dec_self_v_view"),
     )?;
 
     let context = scaled_dot_product_attention(
@@ -2136,7 +1938,7 @@ fn run_prefill_decoder_layer<'a>(
         heads,
         d_model,
         n_seq,
-        "prefill_dec_self",
+        pass.label("dec_self", "prefill_dec_self"),
     )?;
     let attn = matmul(
         graph,
@@ -2144,11 +1946,11 @@ fn run_prefill_decoder_layer<'a>(
         layer.attn_o,
         layer.lora.attn_o,
         context,
-        "prefill_dec_self_o",
+        pass.label("dec_self_o", "prefill_dec_self_o"),
     )?;
-    let state = graph
-        .add(attn_input, attn)
-        .map_err(build_err("prefill_dec_self_residual"))?;
+    let state = graph.add(attn_input, attn).map_err(build_err(
+        pass.label("dec_self_residual", "prefill_dec_self_residual"),
+    ))?;
 
     run_cross_attention_and_ffn(
         graph,
@@ -2537,7 +2339,7 @@ fn rope_heads<'a>(
         .map_err(build_err("rope_params"))?;
     graph
         .rope_ext(reshaped, positions, params)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn roped_for_attn<'a>(
@@ -2548,17 +2350,16 @@ fn roped_for_attn<'a>(
     let permuted = graph
         .permute(roped, 0, 2, 1, 3)
         .map_err(build_err("ggml_permute(rope_attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+    graph.cont(permuted).map_err(build_err(step))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rope_incremental_heads_for_attn<'a>(
+fn rope_resident_heads_for_attn<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     projection: GgmlCpuTensor<'a>,
     head_dim: usize,
     heads: usize,
+    pass: ResidentPass,
     positions: GgmlCpuTensor<'a>,
     rotary_dim: usize,
     max_context: usize,
@@ -2566,61 +2367,7 @@ fn rope_incremental_heads_for_attn<'a>(
     n_seq: usize,
     step: &'static str,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
-    let roped = rope_heads(
-        graph,
-        projection,
-        head_dim,
-        heads,
-        n_seq,
-        positions,
-        rotary_dim,
-        max_context,
-        rope_theta,
-        step,
-    )?;
-    if n_seq == 1 {
-        return roped_for_attn(graph, roped, step);
-    }
-    let roped = graph
-        .reshape_4d(roped, head_dim, heads, 1, n_seq)
-        .map_err(build_err("ggml_reshape_4d(rope_batch_attn)"))?;
-    let permuted = graph
-        .permute(roped, 0, 2, 1, 3)
-        .map_err(build_err("ggml_permute(rope_batch_attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rope_heads_for_attn_with_n_seq<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    projection: GgmlCpuTensor<'a>,
-    head_dim: usize,
-    heads: usize,
-    token_count: usize,
-    positions: GgmlCpuTensor<'a>,
-    rotary_dim: usize,
-    max_context: usize,
-    rope_theta: f32,
-    n_seq: usize,
-    step: &'static str,
-) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
-    if n_seq == 1 {
-        let roped = rope_heads(
-            graph,
-            projection,
-            head_dim,
-            heads,
-            token_count,
-            positions,
-            rotary_dim,
-            max_context,
-            rope_theta,
-            step,
-        )?;
-        return roped_for_attn(graph, roped, step);
-    }
+    let (token_count, _) = pass.lengths();
     let output_tokens = token_count
         .checked_mul(n_seq)
         .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
@@ -2636,15 +2383,22 @@ fn rope_heads_for_attn_with_n_seq<'a>(
         rope_theta,
         step,
     )?;
+    if n_seq == 1 {
+        return roped_for_attn(graph, roped, step);
+    }
     let roped = graph
         .reshape_4d(roped, head_dim, heads, token_count, n_seq)
-        .map_err(build_err("ggml_reshape_4d(rope_prefill_attn)"))?;
+        .map_err(build_err(pass.label(
+            "ggml_reshape_4d(rope_batch_attn)",
+            "ggml_reshape_4d(rope_prefill_attn)",
+        )))?;
     let permuted = graph
         .permute(roped, 0, 2, 1, 3)
-        .map_err(build_err("ggml_permute(rope_prefill_attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(pass.label(
+            "ggml_permute(rope_batch_attn)",
+            "ggml_permute(rope_prefill_attn)",
+        )))?;
+    graph.cont(permuted).map_err(build_err(step))
 }
 
 fn reshape_for_attn<'a>(
@@ -2661,31 +2415,7 @@ fn reshape_for_attn<'a>(
     let permuted = graph
         .permute(reshaped, 0, 2, 1, 3)
         .map_err(build_err("ggml_permute(attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
-}
-
-fn reshape_incremental_for_attn<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    projection: GgmlCpuTensor<'a>,
-    head_dim: usize,
-    heads: usize,
-    n_seq: usize,
-    step: &'static str,
-) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
-    if n_seq == 1 {
-        return reshape_for_attn(graph, projection, head_dim, heads, 1, step);
-    }
-    let reshaped = graph
-        .reshape_4d(projection, head_dim, heads, 1, n_seq)
-        .map_err(build_err("ggml_reshape_4d(batch_attn)"))?;
-    let permuted = graph
-        .permute(reshaped, 0, 2, 1, 3)
-        .map_err(build_err("ggml_permute(batch_attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+    graph.cont(permuted).map_err(build_err(step))
 }
 
 fn reshape_for_attn_with_n_seq<'a>(
@@ -2700,18 +2430,21 @@ fn reshape_for_attn_with_n_seq<'a>(
     if n_seq == 1 {
         return reshape_for_attn(graph, projection, head_dim, heads, token_count, step);
     }
-    if token_count == 1 {
-        return reshape_incremental_for_attn(graph, projection, head_dim, heads, n_seq, step);
-    }
+    let (reshape, permute) = if token_count == 1 {
+        ("ggml_reshape_4d(batch_attn)", "ggml_permute(batch_attn)")
+    } else {
+        (
+            "ggml_reshape_4d(prefill_attn)",
+            "ggml_permute(prefill_attn)",
+        )
+    };
     let reshaped = graph
         .reshape_4d(projection, head_dim, heads, token_count, n_seq)
-        .map_err(build_err("ggml_reshape_4d(prefill_attn)"))?;
+        .map_err(build_err(reshape))?;
     let permuted = graph
         .permute(reshaped, 0, 2, 1, 3)
-        .map_err(build_err("ggml_permute(prefill_attn)"))?;
-    graph
-        .cont(permuted)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(permute))?;
+    graph.cont(permuted).map_err(build_err(step))
 }
 
 /// View a cross cache as attention K/V heads [head_dim, frame, heads, n_seq].
@@ -2757,11 +2490,11 @@ fn view_cross_kv<'a>(
                 nb3,
                 0,
             )
-            .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source });
+            .map_err(build_err(step));
     }
     graph
         .view_3d(tensor, head_dim, frame_count, heads, nb1, nb2, 0)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 /// View the resident self cache prefix as attention K/V heads
@@ -2817,11 +2550,11 @@ fn view_self_kv_prefix<'a>(
                 nb3,
                 0,
             )
-            .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source });
+            .map_err(build_err(step));
     }
     graph
         .view_3d(tensor, head_dim, token_count, heads, nb1, nb2, 0)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn cross_cache_slot_target<'a>(
@@ -2852,7 +2585,7 @@ fn cross_cache_slot_target<'a>(
             .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
         return graph
             .view_2d(cache, d_model, frame_count, row_stride, 0)
-            .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source });
+            .map_err(build_err(step));
     }
     let element_size = std::mem::size_of::<f32>();
     let row_stride = d_model
@@ -2867,7 +2600,7 @@ fn cross_cache_slot_target<'a>(
         .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
     graph
         .view_2d(cache, d_model, frame_count, row_stride, offset)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+        .map_err(build_err(step))
 }
 
 fn view_last_token<'a>(
@@ -2930,14 +2663,14 @@ fn view_batched_last_token<'a>(
 fn matmul<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     arena: &GgmlStaticTensorArena,
-    weight: WeightSlot,
+    weight: GgmlLoadedTensor,
     lora: Option<LoraSlot>,
     input: GgmlCpuTensor<'a>,
     step: &'static str,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
     let build_failed = |source| MoonshineDecoderGraphError::GraphBuildFailed { step, source };
     let base = graph
-        .mul_mat(weight.graph(arena), input)
+        .mul_mat(weight.as_graph_tensor(), input)
         .map_err(build_failed)?;
     let Some(lora) = lora else {
         return Ok(base);
@@ -2960,9 +2693,7 @@ fn apply_weighted_norm<'a>(
     let normed = graph
         .norm(input, MOONSHINE_LAYER_NORM_EPSILON)
         .map_err(build_err("ggml_norm(weighted_ln)"))?;
-    graph
-        .mul(normed, weight)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step, source })
+    graph.mul(normed, weight).map_err(build_err(step))
 }
 
 fn build_causal_mask_f16_bits(
@@ -3025,9 +2756,7 @@ fn new_vector(
     len: usize,
     name: &'static str,
 ) -> Result<GgmlStaticTensor, MoonshineDecoderGraphError> {
-    arena
-        .new_tensor_1d_f32(len, name)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step: name, source })
+    arena.new_tensor_1d_f32(len, name).map_err(build_err(name))
 }
 
 fn new_matrix(
@@ -3037,7 +2766,7 @@ fn new_matrix(
 ) -> Result<GgmlStaticTensor, MoonshineDecoderGraphError> {
     arena
         .new_tensor_2d_f32(weight.dims[0], weight.dims[1], name)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step: name, source })
+        .map_err(build_err(name))
 }
 
 fn new_cross_cache(
@@ -3050,11 +2779,11 @@ fn new_cross_cache(
     if n_seq > 1 {
         return arena
             .new_tensor_3d_f32(d_model, frame_count, n_seq, name)
-            .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step: name, source });
+            .map_err(build_err(name));
     }
     arena
         .new_tensor_2d_f32(d_model, frame_count, name)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step: name, source })
+        .map_err(build_err(name))
 }
 
 fn upload(
@@ -3065,7 +2794,7 @@ fn upload(
 ) -> Result<(), MoonshineDecoderGraphError> {
     arena
         .set_f32_slice(tensor, &weight.values, name)
-        .map_err(|source| MoonshineDecoderGraphError::GraphBuildFailed { step: name, source })
+        .map_err(build_err(name))
 }
 
 fn upload_layer(
@@ -3074,7 +2803,7 @@ fn upload_layer(
     layer: &MoonshineDecoderLayerWeights,
 ) -> Result<(), MoonshineDecoderGraphError> {
     // The 2-D linears (self/cross attn q/k/v/o, ffn up/down) are bound zero-copy
-    // from the mmap'd pack (WeightSlot::Loaded, meta-only host) — only the
+    // from the mmap'd pack (GgmlLoadedTensor, meta-only host) — only the
     // arena-resident norms + biases are uploaded here.
     upload(arena, runtime.attn_norm, &layer.attn_norm, "dec_attn_norm")?;
     upload(

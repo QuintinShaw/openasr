@@ -23,14 +23,11 @@ use crate::models::ggml_asr_executor::{
 use crate::models::ggml_streaming_audio::{FrameTimelineError, GgmlStreamingAudioBuffer};
 use crate::models::ggml_streaming_session::{
     GgmlAsrStreamingTranscriptDriver, GgmlAsrStreamingTranscriptSession,
-    GgmlAsrStreamingTranscriptUpdate,
+    GgmlAsrStreamingTranscriptUpdate, TranscriptRevisions,
 };
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
 use crate::models::streaming_partial_cadence::PartialDecodeCadence;
-use crate::{
-    NativeAsrSession, RealtimeAudioFrame, StreamingPartialGranularity, TranscriptUpdate,
-    Transcription,
-};
+use crate::{NativeAsrSession, RealtimeAudioFrame, StreamingPartialGranularity, Transcription};
 
 // Whisper-Streaming best practice: a PARTIAL re-decodes the whole current segment
 // with full context, not a tiny sliding window — a small window loses context and
@@ -483,8 +480,6 @@ struct FinalizeReuse {
 pub(crate) struct IncrementalStreamingTranscriptDriver {
     executor_id: &'static str,
     adapter_id: &'static str,
-    utterance_id: String,
-    segment_id: String,
     utterance_id_prefix: String,
     segment_id_prefix: String,
     utterance_index: u64,
@@ -497,9 +492,7 @@ pub(crate) struct IncrementalStreamingTranscriptDriver {
     cadence: PartialDecodeCadence,
     partial_floor_ms: u64,
     first_partial_audio_ms: u64,
-    last_text: Option<String>,
-    next_revision: u64,
-    final_emitted: bool,
+    revisions: TranscriptRevisions,
     /// Safety ceiling on the per-tick PARTIAL decode span (ms). Sentence cuts and
     /// the force-trim normally keep the current segment well below this; the FINAL
     /// still decodes the whole (drained) buffer.
@@ -544,8 +537,6 @@ impl IncrementalStreamingTranscriptDriver {
         let mut driver = Self {
             executor_id,
             adapter_id,
-            utterance_id: utterance_id.into(),
-            segment_id: segment_id.into(),
             utterance_id_prefix: String::new(),
             segment_id_prefix: String::new(),
             utterance_index: 1,
@@ -556,9 +547,11 @@ impl IncrementalStreamingTranscriptDriver {
             cadence: PartialDecodeCadence::every_frame(),
             partial_floor_ms: 0,
             first_partial_audio_ms: 0,
-            last_text: None,
-            next_revision: first_revision,
-            final_emitted: false,
+            revisions: TranscriptRevisions::new(
+                utterance_id.into(),
+                segment_id.into(),
+                first_revision,
+            ),
             window_ms: 0,
             prompt_context: String::new(),
             partial_prompt_tail_words: None,
@@ -568,8 +561,8 @@ impl IncrementalStreamingTranscriptDriver {
             finalize_reuse_hits: 0,
             finalize_reuse_misses: 0,
         };
-        driver.utterance_id_prefix = driver.utterance_id.clone();
-        driver.segment_id_prefix = driver.segment_id.clone();
+        driver.utterance_id_prefix = driver.revisions.utterance_id.clone();
+        driver.segment_id_prefix = driver.revisions.segment_id.clone();
         driver
     }
 
@@ -666,7 +659,7 @@ impl IncrementalStreamingTranscriptDriver {
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
         if !self.partial_results
-            || self.final_emitted
+            || self.revisions.final_emitted
             || self.buffer.is_empty()
             || self.buffer_below_minimum_encodable_samples()
         {
@@ -685,15 +678,15 @@ impl IncrementalStreamingTranscriptDriver {
 
     fn reset_current_utterance(&mut self) {
         self.buffer.clear();
-        self.last_text = None;
-        self.final_emitted = false;
+        self.revisions.reset_utterance();
         self.cadence = self.new_cadence();
         self.prompt_context.clear();
         self.finalize_reuse = None;
         self.utterance_index = self.utterance_index.saturating_add(1);
-        self.utterance_id = format!("{}_{:06}", self.utterance_id_prefix, self.utterance_index);
+        self.revisions.utterance_id =
+            format!("{}_{:06}", self.utterance_id_prefix, self.utterance_index);
         self.segment_index = self.segment_index.saturating_add(1);
-        self.segment_id = format!("{}_{:06}", self.segment_id_prefix, self.segment_index);
+        self.revisions.segment_id = format!("{}_{:06}", self.segment_id_prefix, self.segment_index);
     }
 
     /// Emit a settled sentence as a finalized caption segment with its own
@@ -709,22 +702,13 @@ impl IncrementalStreamingTranscriptDriver {
         if text.is_empty() {
             return None;
         }
-        let revision = self.next_revision;
-        self.next_revision = self.next_revision.saturating_add(1);
-        let text = text.to_string();
-        let update = TranscriptUpdate::new(
-            self.utterance_id.clone(),
-            self.segment_id.clone(),
-            revision,
-            text.clone(),
-            start_ms,
-            end_ms,
-        );
+        let text = text.to_owned();
+        let update = self.revisions.update(text.clone(), start_ms, end_ms);
         // The finalized sentence becomes the decode prompt context for continuity.
         self.prompt_context = text;
-        self.last_text = None;
+        self.revisions.last_text = None;
         self.segment_index = self.segment_index.saturating_add(1);
-        self.segment_id = format!("{}_{:06}", self.segment_id_prefix, self.segment_index);
+        self.revisions.segment_id = format!("{}_{:06}", self.segment_id_prefix, self.segment_index);
         Some(GgmlAsrStreamingTranscriptUpdate::final_(update))
     }
 
@@ -878,7 +862,10 @@ impl IncrementalStreamingTranscriptDriver {
         // The remaining text (post-cut prefix + still-unstable tail) is the live
         // partial for the current segment.
         let partial_text: String = chars[segment_start_char..].iter().collect();
-        if let Some(update) = self.emit_update(partial_text.trim(), false) {
+        if let Some(update) = self
+            .revisions
+            .emit(&self.buffer, partial_text.trim(), false)
+        {
             emitted.push(update);
         }
         Ok(emitted)
@@ -893,46 +880,8 @@ impl IncrementalStreamingTranscriptDriver {
     /// nothing was ever shown for the still-open segment, in which case
     /// there is nothing to snapshot and finishing is a true no-op.
     fn emit_terminal_snapshot(&mut self) -> Option<GgmlAsrStreamingTranscriptUpdate> {
-        let text = self.last_text.clone()?;
-        self.emit_update(&text, true)
-    }
-
-    fn emit_update(
-        &mut self,
-        raw_text: &str,
-        final_update: bool,
-    ) -> Option<GgmlAsrStreamingTranscriptUpdate> {
-        let text = raw_text.trim().to_string();
-        if text.is_empty() {
-            return None;
-        }
-        if !final_update && self.last_text.as_deref() == Some(text.as_str()) {
-            return None;
-        }
-        let revision = self.next_revision;
-        self.next_revision = self.next_revision.saturating_add(1);
-        self.last_text = Some(text.clone());
-        if final_update {
-            self.final_emitted = true;
-        }
-        let start_ms = self.buffer.start_ms().unwrap_or(0);
-        let end_ms = self
-            .buffer
-            .end_ms()
-            .unwrap_or_else(|| start_ms.saturating_add(self.buffer.duration_ms()));
-        let update = TranscriptUpdate::new(
-            self.utterance_id.clone(),
-            self.segment_id.clone(),
-            revision,
-            text,
-            start_ms,
-            end_ms,
-        );
-        Some(if final_update {
-            GgmlAsrStreamingTranscriptUpdate::final_(update)
-        } else {
-            GgmlAsrStreamingTranscriptUpdate::partial(update)
-        })
+        let text = self.revisions.last_text.clone()?;
+        self.revisions.emit(&self.buffer, &text, true)
     }
 }
 
@@ -965,7 +914,7 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
     fn finish_updates(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
-        if self.final_emitted {
+        if self.revisions.final_emitted {
             return Ok(Vec::new());
         }
         // Nothing left to decode: whatever was already
@@ -1027,7 +976,11 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
             MAX_COMMITTED_OVERLAP_TRIM_CHARS,
         )
         .to_string();
-        Ok(self.emit_update(&text, true).into_iter().collect())
+        Ok(self
+            .revisions
+            .emit(&self.buffer, &text, true)
+            .into_iter()
+            .collect())
     }
 }
 
@@ -1147,7 +1100,7 @@ mod tests {
             vec![16_000]
         );
         assert_eq!(driver.buffer.sample_count(), 0);
-        assert!(driver.last_text.is_none());
+        assert!(driver.revisions.last_text.is_none());
     }
 
     /// A windowed driver whose decode returns one word per 20 ms of the audio it is
@@ -1704,7 +1657,7 @@ mod tests {
             "the last shown partial must be promoted to a terminal FINAL, not dropped"
         );
         assert_eq!(text_of(&final_[0]), ("w0 w1 w2 w3", 1, true));
-        assert!(driver.final_emitted);
+        assert!(driver.revisions.final_emitted);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -1722,11 +1675,11 @@ mod tests {
         let mut driver = counting_windowed_driver(30_000, Arc::new(AtomicUsize::new(0)))
             .with_minimum_encodable_samples(2_000);
         driver.push_audio(vframe(1, 0)).unwrap();
-        assert!(driver.last_text.is_none());
+        assert!(driver.revisions.last_text.is_none());
 
         let final_ = driver.finish_updates().unwrap();
         assert!(final_.is_empty());
-        assert!(!driver.final_emitted);
+        assert!(!driver.revisions.final_emitted);
     }
 
     #[test]
@@ -1759,8 +1712,8 @@ mod tests {
             1,
             "must not attempt a decode below the floor"
         );
-        assert_eq!(driver.last_text.as_deref(), Some("w0 w1 w2 w3"));
-        assert!(!driver.final_emitted);
+        assert_eq!(driver.revisions.last_text.as_deref(), Some("w0 w1 w2 w3"));
+        assert!(!driver.revisions.final_emitted);
     }
 
     /// Regression test for the streaming backend-override bypass: `transcribe`

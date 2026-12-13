@@ -47,7 +47,7 @@ use super::runtime_contract::{
     parse_decoder_metadata, parse_encoder_metadata, parse_projector_metadata,
 };
 use super::tokenizer::GraniteSpeechTokenizer;
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::Transcription;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlDecodeReuseMode, GgufRuntimeSourcePreflight,
 };
@@ -56,8 +56,7 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
 };
 use crate::models::decode_policy_component_registry::{
-    BuiltinDecodePolicyComponentRegistryError, BuiltinSeq2SeqDecodePolicyConfigInput,
-    run_builtin_seq2seq_decode_policy,
+    BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
 use crate::models::device_greedy_token::{
     DeviceGreedyStepOutputMode, device_greedy_step_output_mode_for_resolved_runtime,
@@ -445,14 +444,6 @@ fn ensure_audio_within_capacity(sample_count: usize) -> Result<(), GraniteSpeech
     Ok(())
 }
 
-fn map_registry_error(
-    error: BuiltinDecodePolicyComponentRegistryError,
-) -> Seq2SeqGreedyDecodeError {
-    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
-    }
-}
-
 const GRANITE_SPEECH_RUNTIME_MAX_IDLE_ENTRIES: usize = 4;
 const GRANITE_SPEECH_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
 
@@ -705,9 +696,6 @@ impl GraniteSpeechGgmlExecutor {
                         None,
                         &mut step_executor,
                         &decode_text_token_ids,
-                        |error: Seq2SeqGreedyDecodeError| error,
-                        |error: Seq2SeqGreedyDecodeError| error,
-                        map_registry_error,
                         &control,
                         decode_work_progress.as_ref(),
                         unstable_decode_text.as_ref(),
@@ -725,24 +713,12 @@ impl GraniteSpeechGgmlExecutor {
         let audio_duration_seconds = request.prepared_audio.samples_f32.len() as f32
             / request.prepared_audio.sample_rate_hz.max(1) as f32;
         Ok(GgmlAsrExecutionResult {
-            transcription: Transcription {
-                truncated_decodes: Vec::new(),
-                unnamed_speakers: Vec::new(),
-                text: result.text.clone(),
-                segments: vec![Segment {
-                    start: 0.0,
-                    end: audio_duration_seconds,
-                    text: result.text,
-                    speaker: None,
-                    speaker_label: None,
-                    speaker_person_id: None,
-                    speaker_snapshot_label: None,
-                    words: Vec::new(),
-                }],
-                longform: None,
-                language: None,
-                ..Default::default()
-            },
+            transcription: Transcription::single_segment(
+                result.text,
+                audio_duration_seconds,
+                Vec::new(),
+                None,
+            ),
             carry_context: None,
             // No intra-decode timestamps -- the single segment spans the whole
             // buffer -- so the cut point has no honest second to name, same as

@@ -5,8 +5,8 @@
 //! splice ([`decode_prompt`] + `qwen::build_qwen3_prompt_embeddings_with_audio_splice`)
 //! -> Qwen3-0.6B [`llm_transformer`] prefill/decode, driven through the ONE
 //! shared greedy decode loop (`models::decode_policy_component_registry::
-//! run_builtin_seq2seq_decode_policy`) via a [`Seq2SeqGreedyDecodeStepExecutor`]
-//! impl below -- never a hand-rolled argmax loop (the repo's
+//! run_builtin_seq2seq_decode_policy`) via a `Seq2SeqGreedyDecodeStepExecutor`
+//! shared with Qwen audio decoders -- never a hand-rolled argmax loop (the repo's
 //! `model-integration-shared-driver` invariant, see `AGENTS.md`).
 
 #![allow(dead_code)]
@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::NativeAsrError;
 use crate::NativeAsrSession;
-use crate::api::backend::{Segment, Transcription};
+use crate::api::backend::Transcription;
 use crate::arch::FUNASR_NANO_DECODE_POLICY_ID;
 use crate::device::execution_policy::ExecutionPlacement;
 #[cfg(test)]
@@ -30,8 +30,7 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
 };
 use crate::models::decode_policy_component_registry::{
-    BuiltinDecodePolicyComponentRegistryError, BuiltinSeq2SeqDecodePolicyConfigInput,
-    run_builtin_seq2seq_decode_policy,
+    BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -44,16 +43,12 @@ use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
 use crate::models::qwen::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput,
+    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::sensevoice::encoder_graph::build_sensevoice_encoder_input;
 use crate::models::sensevoice::frontend::{SenseVoiceFbankFrontend, apply_lfr};
-use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-};
+use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner,
@@ -390,96 +385,6 @@ impl Default for FunasrNanoGgmlExecutor {
                 ),
             )),
         }
-    }
-}
-
-/// Drives `FunasrNanoDecoderRuntime` through the shared greedy loop: step 0
-/// consumes the pre-built (audio-spliced) prompt embeddings via one prefill
-/// pass; every later step embeds the last generated token and decodes
-/// incrementally (device-side top-1 on the Metal reuse graph, full host logits
-/// on CPU). Mirrors `moss_transcribe_diarize::executor::MossTdGreedyStepExecutor`.
-struct FunasrNanoGreedyStepExecutor<'a> {
-    decoder: &'a mut FunasrNanoDecoderRuntime,
-    layer_kv_caches: Qwen3AsrHostKvCacheOwner,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
-    prompt_input: Option<Qwen3AsrPromptTokenInput>,
-    cache_prompt_tokens: usize,
-    control: Arc<crate::api::backend::TranscriptionControl>,
-}
-
-impl Seq2SeqGreedyDecodeStepExecutor for FunasrNanoGreedyStepExecutor<'_> {
-    fn decode_step_logits(
-        &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        if let Some(prompt_input) = self.prompt_input.take() {
-            self.cache_prompt_tokens = prompt_input.token_ids.len();
-            let prefill = self
-                .decoder
-                .prefill_token_ids_with_audio(
-                    &prompt_input.token_ids,
-                    &prompt_input.audio_rows,
-                    &prompt_input.audio_positions,
-                    &mut self.layer_kv_caches,
-                    self.kv_capacity,
-                    &self.control,
-                )
-                .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: prefill.logits,
-                greedy_token_hint: prefill.greedy_token_hint,
-            });
-        }
-        let last_token = input.generated_tokens.last().copied().ok_or_else(|| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "funasr-nano generated token history is unexpectedly empty".to_string(),
-            }
-        })?;
-        let cache_position = self
-            .cache_prompt_tokens
-            .checked_add(input.generated_tokens.len())
-            .and_then(|total| total.checked_sub(1))
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "funasr-nano decode cache position underflowed".to_string(),
-            })?;
-        if let Some(token_id) = self
-            .decoder
-            .decode_step_reused_top1(
-                last_token,
-                cache_position,
-                &self.layer_kv_caches,
-                self.kv_capacity,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?
-        {
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: Vec::new(),
-                greedy_token_hint: Some(token_id),
-            });
-        }
-        let logits = self
-            .decoder
-            .decode_step(
-                last_token,
-                cache_position,
-                &mut self.layer_kv_caches,
-                self.kv_capacity,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-            logits,
-            greedy_token_hint: None,
-        })
-    }
-
-    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
-        self.decoder.take_compute_evidence()
     }
 }
 
@@ -886,24 +791,8 @@ impl FunasrNanoGgmlExecutor {
         let decode_truncation = result.stop_reason.into_decode_truncation(None);
 
         let text = result.text.trim().to_string();
-        let transcription = Transcription {
-            truncated_decodes: Vec::new(),
-            unnamed_speakers: Vec::new(),
-            segments: vec![Segment {
-                start: 0.0,
-                end: audio_duration_seconds.max(0.0),
-                text: text.clone(),
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words: Vec::new(),
-            }],
-            text,
-            longform: None,
-            language: None,
-            ..Default::default()
-        };
+        let transcription =
+            Transcription::single_segment(text, audio_duration_seconds.max(0.0), Vec::new(), None);
         Ok(GgmlAsrExecutionResult {
             transcription,
             carry_context: None,
@@ -935,17 +824,9 @@ fn decode_with_decoder(
         audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
     };
 
-    let layer_kv_caches = decoder
-        .new_kv_caches(kv_capacity)
+    let mut step_executor = decoder
+        .greedy_steps(prompt_input, kv_capacity, Arc::clone(control))
         .map_err(|reason| FunasrNanoExecutorError::DecoderFailed { reason })?;
-    let mut step_executor = FunasrNanoGreedyStepExecutor {
-        decoder,
-        layer_kv_caches,
-        kv_capacity,
-        prompt_input: Some(prompt_input),
-        cache_prompt_tokens: 0,
-        control: Arc::clone(control),
-    };
     let config = BuiltinSeq2SeqDecodePolicyConfigInput {
         initial_prompt_tokens: decode_prompt.token_ids.clone(),
         eot_token_id: tokenizer.chatml_im_end_token_id,
@@ -965,9 +846,6 @@ fn decode_with_decoder(
                 }
             })
         },
-        |error: Seq2SeqGreedyDecodeError| error,
-        |error: Seq2SeqGreedyDecodeError| error,
-        map_registry_error,
         control,
         decode_work_progress,
         unstable_decode_text,
@@ -976,14 +854,6 @@ fn decode_with_decoder(
         reason: error.to_string(),
     })?;
     Ok(result)
-}
-
-fn map_registry_error(
-    error: BuiltinDecodePolicyComponentRegistryError,
-) -> Seq2SeqGreedyDecodeError {
-    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
-    }
 }
 
 impl GgmlAsrViewExecutor for FunasrNanoGgmlExecutor {

@@ -3,7 +3,7 @@
 //! frame spans (the model's own alignment output — not a uniform
 //! approximation).
 
-use std::collections::BTreeMap;
+use crate::models::token_table::TokenTable;
 
 use crate::api::backend::WordTimestamp;
 use crate::ggml_runtime::GgufMetadata;
@@ -17,44 +17,19 @@ use crate::models::spm_decoder::{SpmDecoderConfig, decode_spm_pieces};
 
 use super::greedy::ParakeetTdtEmittedToken;
 
-pub(crate) struct ParakeetTdtTokenizer {
-    tokens: Vec<String>,
-    token_to_id: BTreeMap<String, u32>,
-}
+pub(crate) struct ParakeetTdtTokenizer(TokenTable);
 
 impl ParakeetTdtTokenizer {
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        bytes.add_vec(&self.tokens, "parakeet-tdt tokenizer token table")?;
-        for token in &self.tokens {
-            bytes.add_string(token, "parakeet-tdt tokenizer token text")?;
-        }
-        bytes.add_usize(
-            self.token_to_id
-                .len()
-                .checked_mul(std::mem::size_of::<(String, u32)>())
-                .ok_or_else(|| "parakeet-tdt tokenizer map bytes overflowed".to_string())?,
-            "parakeet-tdt tokenizer map entries",
-        )?;
-        for token in self.token_to_id.keys() {
-            bytes.add_string(token, "parakeet-tdt tokenizer map key")?;
-        }
-        Ok(bytes.finish())
+        self.0
+            .retained_system_memory_bytes()
+            .map_err(|reason| format!("parakeet-tdt tokenizer {reason}"))
     }
 
     pub(crate) fn from_metadata(metadata: &GgufMetadata) -> Result<Self, String> {
-        let tokens = metadata
-            .get_string_array("tokenizer.ggml.tokens")
-            .ok_or_else(|| "parakeet-tdt pack missing tokenizer.ggml.tokens".to_string())?
-            .to_vec();
-        if tokens.is_empty() {
-            return Err("parakeet-tdt tokenizer vocab is empty".to_string());
-        }
-        let token_to_id = build_token_to_id(&tokens)?;
-        Ok(Self {
-            tokens,
-            token_to_id,
-        })
+        TokenTable::from_metadata(metadata)
+            .map(Self)
+            .map_err(|reason| format!("parakeet-tdt {reason}"))
     }
 
     /// SentencePiece detokenize: concatenate pieces, turn the `▁` word marker
@@ -62,10 +37,8 @@ impl ParakeetTdtTokenizer {
     pub(crate) fn decode(&self, ids: &[u32]) -> Result<String, String> {
         let mut pieces = Vec::with_capacity(ids.len());
         for &id in ids {
-            let token = self.tokens.get(id as usize).ok_or_else(|| {
-                format!("token id {id} out of range (vocab {})", self.tokens.len())
-            })?;
-            pieces.push(token.as_str());
+            let token = self.0.token(id)?;
+            pieces.push(token);
         }
         Ok(decode_spm_pieces(pieces, SpmDecoderConfig::PLAIN_UNIGRAM))
     }
@@ -83,13 +56,7 @@ impl ParakeetTdtTokenizer {
         }
         let mut timed = Vec::with_capacity(emitted.len());
         for token in emitted {
-            let piece = self.tokens.get(token.token_id as usize).ok_or_else(|| {
-                format!(
-                    "token id {} out of range (vocab {})",
-                    token.token_id,
-                    self.tokens.len()
-                )
-            })?;
+            let piece = self.0.token(token.token_id)?;
             let start_seconds = frame_to_seconds(token.start_frame, frame_count, duration_seconds);
             let end_seconds =
                 frame_to_seconds(token.end_frame, frame_count, duration_seconds).max(start_seconds);
@@ -106,18 +73,8 @@ impl ParakeetTdtTokenizer {
 
 impl PhraseBiasTokenEncoder for ParakeetTdtTokenizer {
     fn encode_phrase_bias_tokens(&self, phrase: &str) -> Result<Option<Vec<u32>>, String> {
-        encode_sentencepiece_phrase_bias_tokens(phrase, &self.token_to_id, "parakeet-tdt")
+        encode_sentencepiece_phrase_bias_tokens(phrase, self.0.token_ids(), "parakeet-tdt")
     }
-}
-
-fn build_token_to_id(tokens: &[String]) -> Result<BTreeMap<String, u32>, String> {
-    let mut token_to_id = BTreeMap::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let token_id =
-            u32::try_from(index).map_err(|_| "parakeet-tdt token index exceeds u32".to_string())?;
-        token_to_id.entry(token.clone()).or_insert(token_id);
-    }
-    Ok(token_to_id)
 }
 
 #[cfg(test)]
@@ -129,10 +86,7 @@ mod tests {
             .iter()
             .map(|token| token.to_string())
             .collect::<Vec<_>>();
-        ParakeetTdtTokenizer {
-            token_to_id: build_token_to_id(&tokens).unwrap(),
-            tokens,
-        }
+        ParakeetTdtTokenizer(TokenTable::from_tokens(tokens).unwrap())
     }
 
     #[test]

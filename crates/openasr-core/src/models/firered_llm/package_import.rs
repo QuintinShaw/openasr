@@ -12,9 +12,7 @@
 //!     tensors): `model.pth.tar`'s `model_state_dict`, normalized to F32
 //!     safetensors by `pt_to_safetensors.py` (same tool the `firered_aed`
 //!     importer's source uses). Maps 1:1 onto
-//!     `firered_aed::package_import`'s encoder branch (this importer's
-//!     encoder tensor map is a direct trim of that function down to its
-//!     encoder cases -- no decoder exists in this family).
+//!     the shared FireRed encoder naming and layout rules.
 //!  2. **cmvn.txt**: `firered_llm_cmvn_ark_to_txt.py`'s output (a Kaldi
 //!     text-matrix rendering of the upstream binary `cmvn.ark`), parsed with
 //!     the same accumulator formula `firered_aed::package_import` uses.
@@ -68,12 +66,13 @@ use crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID;
 use crate::ggml_runtime::{
     GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
 };
+use crate::models::firered_import::{TensorClass, map_firered_encoder_tensor_name};
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, build_kaldi_mel_filterbank_tensor,
     decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    load_gpt2_bpe_merges, load_gpt2_bpe_vocab_tokens, pad_gpt2_bpe_vocab_tokens,
-    parse_kaldi_cmvn_stats, read_source_json_file, tensor_element_count, validate_error,
-    validate_output_pack_extension,
+    encode_mapped_tensor, f32_tensor, load_gpt2_bpe_merges, load_gpt2_bpe_vocab_tokens,
+    pad_gpt2_bpe_vocab_tokens, parse_kaldi_cmvn_stats, read_source_json_file, tensor_element_count,
+    validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
 use crate::models::pack_quant::{
@@ -309,105 +308,7 @@ fn validate_request(request: &FireRedLlmImportRequest) -> Result<(), LocalSource
     validate_output_pack_extension(&request.output_root)
 }
 
-fn f32_tensor(name: &str, dims: Vec<u64>, values: &[f32]) -> GgufWriteTensor {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for value in values {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    GgufWriteTensor {
-        name: name.to_string(),
-        dims,
-        tensor_type: GgufWriteTensorType::F32,
-        data: bytes,
-    }
-}
-
 // --- encoder + adapter branch ----------------------------------------------
-
-/// Mirrors `firered_aed::package_import::TensorClass`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TensorClass {
-    F32Vector,
-    PosBiasFlatten,
-    Linear,
-    PointwiseConvSqueeze,
-    ConvKernel,
-    F16Table,
-}
-
-/// A direct trim of `firered_aed::package_import::map_firered_tensor_name`
-/// down to its `encoder.*` branch (this family has no decoder). Kept as an
-/// independent copy rather than a shared helper: the two families' encoder
-/// weights are NOT the same data (see this module's doc comment), so sharing
-/// the map function would be sharing incidental naming code, not shared
-/// architecture ownership -- and `firered_aed::package_import`'s function is
-/// private to that module.
-fn map_firered_encoder_tensor_name(source_name: &str) -> Option<(String, TensorClass)> {
-    use TensorClass::*;
-    match source_name {
-        "encoder.input_preprocessor.conv.0.weight" => {
-            return Some(("enc.subsample.conv1.weight".into(), ConvKernel));
-        }
-        "encoder.input_preprocessor.conv.0.bias" => {
-            return Some(("enc.subsample.conv1.bias".into(), F32Vector));
-        }
-        "encoder.input_preprocessor.conv.2.weight" => {
-            return Some(("enc.subsample.conv2.weight".into(), ConvKernel));
-        }
-        "encoder.input_preprocessor.conv.2.bias" => {
-            return Some(("enc.subsample.conv2.bias".into(), F32Vector));
-        }
-        "encoder.input_preprocessor.out.weight" => {
-            return Some(("enc.subsample.out.weight".into(), Linear));
-        }
-        "encoder.input_preprocessor.out.bias" => {
-            return Some(("enc.subsample.out.bias".into(), F32Vector));
-        }
-        "encoder.positional_encoding.pe" => return Some(("enc.pos_enc.pe".into(), F16Table)),
-        _ => {}
-    }
-    let rest = source_name.strip_prefix("encoder.layer_stack.")?;
-    let (layer, tail) = rest.split_once('.')?;
-    let layer: usize = layer.parse().ok()?;
-    let (suffix, class) = match tail {
-        "ffn1.net.0.weight" => ("ffn1.norm.weight", F32Vector),
-        "ffn1.net.0.bias" => ("ffn1.norm.bias", F32Vector),
-        "ffn1.net.1.weight" => ("ffn1.up.weight", Linear),
-        "ffn1.net.1.bias" => ("ffn1.up.bias", F32Vector),
-        "ffn1.net.4.weight" => ("ffn1.down.weight", Linear),
-        "ffn1.net.4.bias" => ("ffn1.down.bias", F32Vector),
-        "ffn2.net.0.weight" => ("ffn2.norm.weight", F32Vector),
-        "ffn2.net.0.bias" => ("ffn2.norm.bias", F32Vector),
-        "ffn2.net.1.weight" => ("ffn2.up.weight", Linear),
-        "ffn2.net.1.bias" => ("ffn2.up.bias", F32Vector),
-        "ffn2.net.4.weight" => ("ffn2.down.weight", Linear),
-        "ffn2.net.4.bias" => ("ffn2.down.bias", F32Vector),
-        "mhsa.layer_norm_q.weight" => ("attn.norm_q.weight", F32Vector),
-        "mhsa.layer_norm_q.bias" => ("attn.norm_q.bias", F32Vector),
-        "mhsa.layer_norm_k.weight" => ("attn.norm_k.weight", F32Vector),
-        "mhsa.layer_norm_k.bias" => ("attn.norm_k.bias", F32Vector),
-        "mhsa.layer_norm_v.weight" => ("attn.norm_v.weight", F32Vector),
-        "mhsa.layer_norm_v.bias" => ("attn.norm_v.bias", F32Vector),
-        "mhsa.w_qs.weight" => ("attn.q.weight", Linear),
-        "mhsa.w_ks.weight" => ("attn.k.weight", Linear),
-        "mhsa.w_vs.weight" => ("attn.v.weight", Linear),
-        "mhsa.fc.weight" => ("attn.out.weight", Linear),
-        "mhsa.linear_pos.weight" => ("attn.pos.weight", Linear),
-        "mhsa.pos_bias_u" => ("attn.pos_bias_u", PosBiasFlatten),
-        "mhsa.pos_bias_v" => ("attn.pos_bias_v", PosBiasFlatten),
-        "conv.pre_layer_norm.weight" => ("conv.norm.weight", F32Vector),
-        "conv.pre_layer_norm.bias" => ("conv.norm.bias", F32Vector),
-        "conv.pointwise_conv1.weight" => ("conv.pw1.weight", PointwiseConvSqueeze),
-        "conv.depthwise_conv.weight" => ("conv.dw.weight", ConvKernel),
-        "conv.batch_norm.weight" => ("conv.ln.weight", F32Vector),
-        "conv.batch_norm.bias" => ("conv.ln.bias", F32Vector),
-        "conv.pointwise_conv2.weight" => ("conv.pw2.weight", PointwiseConvSqueeze),
-        "layer_norm.weight" => ("out_norm.weight", F32Vector),
-        "layer_norm.bias" => ("out_norm.bias", F32Vector),
-        _ => return None,
-    };
-    Some((format!("enc.blk.{layer}.{suffix}"), class))
-}
 
 fn map_adapter_tensor_name(source_name: &str) -> Option<(String, TensorClass)> {
     use TensorClass::*;
@@ -424,48 +325,7 @@ fn target_dims_for_class(
     source_shape: &[u64],
     class: TensorClass,
 ) -> Result<Vec<u64>, LocalSourceImportError> {
-    match class {
-        TensorClass::F32Vector => {
-            if source_shape.len() != 1 {
-                return Err(validate_error(format!(
-                    "firered-llm f32-vector tensor must be rank 1, got {source_shape:?}"
-                )));
-            }
-            Ok(source_shape.to_vec())
-        }
-        TensorClass::PosBiasFlatten => {
-            if source_shape.len() != 2 {
-                return Err(validate_error(format!(
-                    "firered-llm rel-pos bias must be rank 2, got {source_shape:?}"
-                )));
-            }
-            Ok(vec![source_shape[0] * source_shape[1]])
-        }
-        TensorClass::Linear => {
-            if source_shape.len() != 2 {
-                return Err(validate_error(format!(
-                    "firered-llm linear weight must be rank 2, got {source_shape:?}"
-                )));
-            }
-            Ok(vec![source_shape[1], source_shape[0]])
-        }
-        TensorClass::PointwiseConvSqueeze => match source_shape {
-            [out, input, 1] => Ok(vec![*input, *out]),
-            _ => Err(validate_error(format!(
-                "firered-llm pointwise conv must be [out, in, 1], got {source_shape:?}"
-            ))),
-        },
-        TensorClass::ConvKernel | TensorClass::F16Table => {
-            if source_shape.len() < 2 {
-                return Err(validate_error(format!(
-                    "firered-llm conv/table tensor must be rank >= 2, got {source_shape:?}"
-                )));
-            }
-            let mut dims = source_shape.to_vec();
-            dims.reverse();
-            Ok(dims)
-        }
-    }
+    crate::models::firered_import::target_dims("firered-llm", source_shape, class)
 }
 
 fn quantized_tensor_type_for_encoder_adapter_tensor(
@@ -560,56 +420,21 @@ fn build_encoder_adapter_runtime_tensors(
         }
         let target_dims = target_dims_for_class(tensor.shape.as_slice(), class)?;
         let data = safetensors.tensor_data(tensor)?;
-        let write_tensor = match quantized_tensor_type_for_encoder_adapter_tensor(
+        let tensor_type = quantized_tensor_type_for_encoder_adapter_tensor(
             &target_name,
             class,
             &target_dims,
             quantization,
-        ) {
-            Some(qtype) => {
-                let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let quantized = quantize_f32_to_ggml_tensor_data(qtype, &target_dims, &values)
-                    .map_err(|error| {
-                        validate_error(format!(
-                            "firered-llm quantization failed for '{}' -> '{target_name}' ({qtype:?}): {error}",
-                            tensor.name
-                        ))
-                    })?;
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: qtype,
-                    data: quantized,
-                }
-            }
-            None => match class {
-                TensorClass::F32Vector | TensorClass::PosBiasFlatten => {
-                    let values =
-                        decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                    let mut bytes = Vec::with_capacity(values.len() * 4);
-                    for value in values {
-                        bytes.extend_from_slice(&value.to_le_bytes());
-                    }
-                    GgufWriteTensor {
-                        name: target_name,
-                        dims: target_dims,
-                        tensor_type: GgufWriteTensorType::F32,
-                        data: bytes,
-                    }
-                }
-                _ => {
-                    let bits =
-                        decode_safetensors_payload_as_f16_bits(&tensor.name, &tensor.dtype, data)?;
-                    GgufWriteTensor {
-                        name: target_name,
-                        dims: target_dims,
-                        tensor_type: GgufWriteTensorType::F16,
-                        data: encode_f16_bits_le(bits),
-                    }
-                }
-            },
-        };
-        out.push(write_tensor);
+        );
+        out.push(encode_mapped_tensor(
+            "firered-llm",
+            tensor,
+            data,
+            target_name,
+            target_dims,
+            tensor_type,
+            matches!(class, TensorClass::F32Vector | TensorClass::PosBiasFlatten),
+        )?);
     }
     if out.is_empty() {
         return Err(validate_error(
@@ -623,25 +448,9 @@ fn derive_and_validate_encoder_hparams(
     safetensors: &SafetensorsFile,
     cmvn_dim: usize,
 ) -> Result<FireRedLlmEncoderHparams, LocalSourceImportError> {
-    let mut shape_by_name: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for tensor in &safetensors.header().tensors {
-        shape_by_name.insert(tensor.name.as_str(), tensor.shape.as_slice());
-    }
-    let shape = |name: &str| -> Result<&[u64], LocalSourceImportError> {
-        shape_by_name
-            .get(name)
-            .copied()
-            .ok_or_else(|| validate_error(format!("firered-llm source is missing tensor '{name}'")))
-    };
+    let shape = |name: &str| safetensors.require_shape("firered-llm", name);
 
-    let count_layers = |prefix: &str, probe: &str| -> usize {
-        let mut count = 0usize;
-        while shape_by_name.contains_key(format!("{prefix}.{count}.{probe}").as_str()) {
-            count += 1;
-        }
-        count
-    };
-    let n_layers = count_layers("encoder.layer_stack", "mhsa.w_qs.weight");
+    let n_layers = safetensors.contiguous_layers("encoder.layer_stack", "mhsa.w_qs.weight");
     if n_layers == 0 {
         return Err(validate_error(
             "firered-llm source has no 'encoder.layer_stack.N.*' tensors",
@@ -754,16 +563,7 @@ fn derive_and_validate_adapter_hparams(
     safetensors: &SafetensorsFile,
     encoder_d_model: usize,
 ) -> Result<FireRedLlmAdapterHparams, LocalSourceImportError> {
-    let mut shape_by_name: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for tensor in &safetensors.header().tensors {
-        shape_by_name.insert(tensor.name.as_str(), tensor.shape.as_slice());
-    }
-    let shape = |name: &str| -> Result<&[u64], LocalSourceImportError> {
-        shape_by_name
-            .get(name)
-            .copied()
-            .ok_or_else(|| validate_error(format!("firered-llm source is missing tensor '{name}'")))
-    };
+    let shape = |name: &str| safetensors.require_shape("firered-llm", name);
     let linear1 = shape("encoder_projector.linear1.weight")?;
     let linear2 = shape("encoder_projector.linear2.weight")?;
     if linear1.len() != 2 || linear2.len() != 2 {
@@ -968,25 +768,8 @@ fn derive_and_validate_decoder_hparams(
     config: &Qwen2ConfigJson,
     adapter_hparams: FireRedLlmAdapterHparams,
 ) -> Result<FireRedLlmDecoderHparams, LocalSourceImportError> {
-    let mut shape_by_name: BTreeMap<&str, &[u64]> = BTreeMap::new();
-    for tensor in &safetensors.header().tensors {
-        shape_by_name.insert(tensor.name.as_str(), tensor.shape.as_slice());
-    }
-    let shape = |name: &str| -> Result<&[u64], LocalSourceImportError> {
-        shape_by_name.get(name).copied().ok_or_else(|| {
-            validate_error(format!(
-                "firered-llm merged-Qwen2 source is missing tensor '{name}'"
-            ))
-        })
-    };
-    let count_layers = |probe: &str| -> usize {
-        let mut count = 0usize;
-        while shape_by_name.contains_key(format!("model.layers.{count}.{probe}").as_str()) {
-            count += 1;
-        }
-        count
-    };
-    let n_layers = count_layers("self_attn.q_proj.weight");
+    let shape = |name: &str| safetensors.require_shape("firered-llm merged-Qwen2", name);
+    let n_layers = safetensors.contiguous_layers("model.layers", "self_attn.q_proj.weight");
     if n_layers == 0 {
         return Err(validate_error(
             "firered-llm merged-Qwen2 source has no 'model.layers.N.*' tensors",

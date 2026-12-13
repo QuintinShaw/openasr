@@ -5,7 +5,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use crate::models::token_table::TokenTable;
 
 use crate::ggml_runtime::GgufMetadata;
 use crate::models::phrase_bias_decode::{
@@ -14,44 +14,19 @@ use crate::models::phrase_bias_decode::{
 use crate::models::sentencepiece_word_timestamps::WORD_START_MARKER;
 use crate::models::spm_decoder::{SpmDecoderConfig, decode_spm_pieces};
 
-pub(crate) struct SenseVoiceTokenizer {
-    tokens: Vec<String>,
-    token_to_id: BTreeMap<String, u32>,
-}
+pub(crate) struct SenseVoiceTokenizer(TokenTable);
 
 impl SenseVoiceTokenizer {
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        bytes.add_vec(&self.tokens, "sensevoice tokenizer token table")?;
-        for token in &self.tokens {
-            bytes.add_string(token, "sensevoice tokenizer token text")?;
-        }
-        bytes.add_usize(
-            self.token_to_id
-                .len()
-                .checked_mul(std::mem::size_of::<(String, u32)>())
-                .ok_or_else(|| "sensevoice tokenizer map bytes overflowed".to_string())?,
-            "sensevoice tokenizer map entries",
-        )?;
-        for token in self.token_to_id.keys() {
-            bytes.add_string(token, "sensevoice tokenizer map key")?;
-        }
-        Ok(bytes.finish())
+        self.0
+            .retained_system_memory_bytes()
+            .map_err(|reason| format!("sensevoice tokenizer {reason}"))
     }
 
     pub(crate) fn from_metadata(metadata: &GgufMetadata) -> Result<Self, String> {
-        let tokens = metadata
-            .get_string_array("tokenizer.ggml.tokens")
-            .ok_or_else(|| "sensevoice pack missing tokenizer.ggml.tokens".to_string())?
-            .to_vec();
-        if tokens.is_empty() {
-            return Err("sensevoice tokenizer vocab is empty".to_string());
-        }
-        let token_to_id = build_token_to_id(&tokens)?;
-        Ok(Self {
-            tokens,
-            token_to_id,
-        })
+        TokenTable::from_metadata(metadata)
+            .map(Self)
+            .map_err(|reason| format!("sensevoice {reason}"))
     }
 
     /// SentencePiece detokenize: concatenate token pieces, turn the `▁` word
@@ -61,10 +36,8 @@ impl SenseVoiceTokenizer {
     pub(crate) fn decode(&self, ids: &[u32]) -> Result<String, String> {
         let mut pieces = Vec::with_capacity(ids.len());
         for &id in ids {
-            let token = self.tokens.get(id as usize).ok_or_else(|| {
-                format!("token id {id} out of range (vocab {})", self.tokens.len())
-            })?;
-            pieces.push(token.as_str());
+            let token = self.0.token(id)?;
+            pieces.push(token);
         }
         Ok(decode_spm_pieces(pieces, SpmDecoderConfig::PLAIN_UNIGRAM))
     }
@@ -72,7 +45,7 @@ impl SenseVoiceTokenizer {
 
 impl PhraseBiasTokenEncoder for SenseVoiceTokenizer {
     fn encode_phrase_bias_tokens(&self, phrase: &str) -> Result<Option<Vec<u32>>, String> {
-        encode_sentencepiece_phrase_bias_tokens(phrase, &self.token_to_id, "sensevoice")
+        encode_sentencepiece_phrase_bias_tokens(phrase, self.0.token_ids(), "sensevoice")
     }
 
     fn encode_phrase_bias_variants(&self, phrase: &str) -> Result<Option<Vec<Vec<u32>>>, String> {
@@ -92,25 +65,15 @@ impl PhraseBiasTokenEncoder for SenseVoiceTokenizer {
         if let Some((&first, rest)) = primary.split_first()
             && !rest.is_empty()
             && self
-                .tokens
-                .get(first as usize)
-                .is_some_and(|piece| piece.chars().eq(std::iter::once(WORD_START_MARKER)))
+                .0
+                .token(first)
+                .is_ok_and(|piece| piece.chars().eq(std::iter::once(WORD_START_MARKER)))
             && !variants.contains(&rest.to_vec())
         {
             variants.push(rest.to_vec());
         }
         Ok(Some(variants))
     }
-}
-
-fn build_token_to_id(tokens: &[String]) -> Result<BTreeMap<String, u32>, String> {
-    let mut token_to_id = BTreeMap::new();
-    for (index, token) in tokens.iter().enumerate() {
-        let token_id =
-            u32::try_from(index).map_err(|_| "sensevoice token index exceeds u32".to_string())?;
-        token_to_id.entry(token.clone()).or_insert(token_id);
-    }
-    Ok(token_to_id)
 }
 
 #[cfg(test)]
@@ -123,10 +86,7 @@ mod tests {
             .iter()
             .map(|t| t.to_string())
             .collect();
-        let tokenizer = SenseVoiceTokenizer {
-            token_to_id: build_token_to_id(&tokens).unwrap(),
-            tokens,
-        };
+        let tokenizer = SenseVoiceTokenizer(TokenTable::from_tokens(tokens).unwrap());
         assert_eq!(tokenizer.decode(&[1, 2]).unwrap(), "the tribal");
         assert_eq!(tokenizer.decode(&[3, 4]).unwrap(), "开饭");
         assert_eq!(tokenizer.decode(&[5, 3]).unwrap(), "<|zh|>开");
@@ -143,10 +103,7 @@ mod tests {
             .iter()
             .map(|t| t.to_string())
             .collect();
-        let tokenizer = SenseVoiceTokenizer {
-            token_to_id: build_token_to_id(&tokens).unwrap(),
-            tokens,
-        };
+        let tokenizer = SenseVoiceTokenizer(TokenTable::from_tokens(tokens).unwrap());
         let primary = tokenizer
             .encode_phrase_bias_tokens("\u{5201}\u{5929}\u{5bb8}")
             .unwrap()
@@ -169,10 +126,7 @@ mod tests {
             .iter()
             .map(|t| t.to_string())
             .collect();
-        let tokenizer = SenseVoiceTokenizer {
-            token_to_id: build_token_to_id(&tokens).unwrap(),
-            tokens,
-        };
+        let tokenizer = SenseVoiceTokenizer(TokenTable::from_tokens(tokens).unwrap());
         let variants = tokenizer
             .encode_phrase_bias_variants("openasr")
             .unwrap()

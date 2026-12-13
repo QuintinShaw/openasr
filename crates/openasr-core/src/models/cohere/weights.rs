@@ -1,3 +1,4 @@
+use crate::models::tensor_binding::render_shape;
 use thiserror::Error;
 
 use crate::ggml_runtime::{
@@ -136,7 +137,7 @@ pub(crate) fn load_flattened_matrix_vector_weight(
     if tensor.dims.as_slice() != expected_dims {
         return Err(CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_u64(&tensor.dims),
+            shape: render_shape(&tensor.dims),
             reason: format!("expected exact GGUF dims {expected_dims:?}"),
         });
     }
@@ -144,7 +145,7 @@ pub(crate) fn load_flattened_matrix_vector_weight(
         .checked_mul(expected_gguf_dims[1])
         .ok_or_else(|| CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_u64(&tensor.dims),
+            shape: render_shape(&tensor.dims),
             reason: "flattened matrix element count overflowed".to_string(),
         })?;
     let values = reader
@@ -256,7 +257,7 @@ fn load_matrix_weight_with_square_layout(
     if tensor.dims.len() != 2 {
         return Err(CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_u64(&tensor.dims),
+            shape: render_shape(&tensor.dims),
             reason: "expected rank-2 matrix".to_string(),
         });
     }
@@ -279,7 +280,7 @@ fn load_matrix_weight_with_square_layout(
     } else {
         return Err(CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_u64(&tensor.dims),
+            shape: render_shape(&tensor.dims),
             reason: format!("expected [{rows} x {cols}] or [{cols} x {rows}]"),
         });
     };
@@ -339,7 +340,7 @@ pub(crate) fn load_tensor_weight_with_rank_for_runtime_expected_type(
     if actual_dims.len() != rank {
         return Err(CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_usize(&actual_dims),
+            shape: render_shape(&actual_dims),
             reason: format!("expected rank-{rank} tensor"),
         });
     }
@@ -393,7 +394,7 @@ fn load_tensor_weight_with_required_dims_and_ranks_impl(
     if !accepted_ranks.contains(&actual_dims.len()) {
         return Err(CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_usize(&actual_dims),
+            shape: render_shape(&actual_dims),
             reason: format!("expected tensor rank in {accepted_ranks:?}"),
         });
     }
@@ -401,7 +402,7 @@ fn load_tensor_weight_with_required_dims_and_ranks_impl(
         if !actual_dims.iter().any(|value| value == required_dim) {
             return Err(CohereWeightLoadError::InvalidTensorShape {
                 tensor_name: tensor_name.to_string(),
-                shape: render_shape_usize(&actual_dims),
+                shape: render_shape(&actual_dims),
                 reason: format!("expected one dimension to equal {required_dim}"),
             });
         }
@@ -426,7 +427,7 @@ pub(crate) fn load_tensor_weight_with_required_dims_and_ranks_for_runtime_expect
     if !accepted_ranks.contains(&actual_dims.len()) {
         return Err(CohereWeightLoadError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
-            shape: render_shape_usize(&actual_dims),
+            shape: render_shape(&actual_dims),
             reason: format!("expected tensor rank in {accepted_ranks:?}"),
         });
     }
@@ -434,7 +435,7 @@ pub(crate) fn load_tensor_weight_with_required_dims_and_ranks_for_runtime_expect
         if !actual_dims.iter().any(|value| value == required_dim) {
             return Err(CohereWeightLoadError::InvalidTensorShape {
                 tensor_name: tensor_name.to_string(),
-                shape: render_shape_usize(&actual_dims),
+                shape: render_shape(&actual_dims),
                 reason: format!("expected one dimension to equal {required_dim}"),
             });
         }
@@ -554,7 +555,7 @@ fn dims_as_usize(dims: &[u64], tensor_name: &str) -> Result<Vec<usize>, CohereWe
         .map(|value| {
             usize::try_from(*value).map_err(|_| CohereWeightLoadError::InvalidTensorShape {
                 tensor_name: tensor_name.to_string(),
-                shape: render_shape_u64(dims),
+                shape: render_shape(dims),
                 reason: "tensor dimension does not fit usize".to_string(),
             })
         })
@@ -574,22 +575,4 @@ fn map_tensor_read_error(error: GgufTensorDataReadError) -> CohereWeightLoadErro
     CohereWeightLoadError::TensorReadFailed {
         reason: error.to_string(),
     }
-}
-
-pub(crate) fn render_shape_u64(shape: &[u64]) -> String {
-    let parts = shape
-        .iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
-}
-
-pub(crate) fn render_shape_usize(shape: &[usize]) -> String {
-    let parts = shape
-        .iter()
-        .map(usize::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("[{parts}]")
 }

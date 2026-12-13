@@ -105,8 +105,7 @@ use super::ggml_decoder_graph::{
     run_whisper_decoder_reused_incremental_step_ggml_v0,
 };
 use super::ggml_decoder_weights::{
-    WhisperDecoderWeightBundle, WhisperDecoderWeightMaterializationError,
-    materialize_whisper_decoder_weight_bundle,
+    WhisperDecoderWeightBundle, materialize_whisper_decoder_weight_bundle,
 };
 use super::ggml_encoder_graph::{
     WhisperEncoderGraphInputShape, WhisperEncoderGraphMetadata, WhisperEncoderGraphPlan,
@@ -121,14 +120,15 @@ use super::ggml_encoder_prelude::{
     build_whisper_encoder_prelude_plan,
 };
 use super::ggml_encoder_weights::{
-    WhisperEncoderWeightBundle, WhisperEncoderWeightMaterializationError,
-    WhisperMaterializedTensor, WhisperMaterializedTensorPayload,
-    materialize_whisper_encoder_weight_bundle,
+    WhisperEncoderWeightBundle, materialize_whisper_encoder_weight_bundle,
 };
 use super::ggml_tensor_binding::{
     WhisperGgufDecoderLayerTensorBindings, WhisperGgufDecoderTensorBindings,
     WhisperGgufTensorBinding, WhisperGgufTensorBindingContext, WhisperGgufTensorBindingError,
     WhisperGgufTensorBindings, bind_whisper_gguf_tensors,
+};
+use super::ggml_weight::{
+    WeightLoadError, WhisperMaterializedTensor, WhisperMaterializedTensorPayload,
 };
 use super::graph_config::{
     WhisperDecoderPlacementPolicy, whisper_decoder_graph_config, whisper_encoder_graph_config,
@@ -142,9 +142,7 @@ use super::runtime_contract::{WhisperGgmlExecutionMetadata, validate_whisper_exe
 use super::tokenizer::WhisperPrefixSpec;
 use super::{
     WHISPER_LONGFORM_PROMPT_TOKEN_TAIL_LIMIT,
-    greedy_decode::{
-        WhisperGreedyDecodeError, WhisperGreedyDecodeResult, run_whisper_greedy_decode_loop,
-    },
+    greedy_decode::{greedy_decode_message, run_whisper_greedy_decode_loop},
     prompt::{
         WhisperPromptError,
         build_whisper_initial_prompt_tokens as build_whisper_initial_prompt_tokens_shared,
@@ -158,8 +156,9 @@ use crate::models::decode_token_history::{
     build_longform_token_history_carry, context_window_budget,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
-    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
+    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
+    Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::{
     Seq2SeqTokenTime, seq2seq_word_timestamps_from_generated_tokens,
@@ -5989,7 +5988,7 @@ impl WhisperGreedyDecodeStepRunnerAdapter<'_> {
     fn plan_for_token_count(
         &mut self,
         token_count: usize,
-    ) -> Result<WhisperDecoderStepPlanLookup, WhisperGreedyDecodeError> {
+    ) -> Result<WhisperDecoderStepPlanLookup, Seq2SeqGreedyDecodeError> {
         // Without decoder KV cache, token_count grows each step, so most plans are single-use.
         // This cache still avoids rebuild churn for repeated prefixes (e.g., retries/replays).
         if let Some(plan) = self.plan_by_token_count.get(&token_count) {
@@ -6007,7 +6006,7 @@ impl WhisperGreedyDecodeStepRunnerAdapter<'_> {
             self.plan_cache_base.input_shape(token_count),
         )
         .map_err(map_decoder_graph_plan_error)
-        .map_err(|error| WhisperGreedyDecodeError::DecoderStepFailed {
+        .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
             reason: error.to_string(),
         })?;
         let plan = Arc::new(plan);
@@ -6087,7 +6086,7 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                     self.decode_loop_start,
                 );
                 return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: error.to_string(),
+                    reason: greedy_decode_message(&error),
                 });
             }
         };
@@ -6449,7 +6448,7 @@ fn run_whisper_decode_loop(
     };
     let decode_text_token_ids = |token_ids: &[u32]| {
         tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
-            WhisperGreedyDecodeError::TokenizerDecodeFailed {
+            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
                 reason: error.to_string(),
             }
         })
@@ -6500,7 +6499,7 @@ fn run_whisper_decode_loop(
         // decode run. The "degraded" trace tag (distinct from both "ok" and
         // "err") keeps this outcome visible rather than silently folding it
         // into a normal completion.
-        Err(WhisperGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
             generated_tokens,
             generated_probabilities,
             max_generated_tokens,
@@ -6526,7 +6525,7 @@ fn run_whisper_decode_loop(
                 .map_err(|error| {
                     decorate_decoder_boundary_error(error, &prelude_summary, &encoder_summary)
                 })?;
-            WhisperGreedyDecodeResult {
+            Seq2SeqGreedyDecodeResult {
                 text,
                 generated_tokens,
                 generated_probabilities,
@@ -6580,20 +6579,7 @@ fn run_whisper_decode_loop(
             },
         )?,
     };
-    let segments = if words.is_empty() || text.is_empty() {
-        Vec::new()
-    } else {
-        vec![Segment {
-            start: 0.0,
-            end: audio_duration_seconds.max(0.0),
-            text: text.clone(),
-            speaker: None,
-            speaker_label: None,
-            speaker_person_id: None,
-            speaker_snapshot_label: None,
-            words,
-        }]
-    };
+    let segments = Segment::from_timed_words(&text, audio_duration_seconds.max(0.0), words);
     let carry_prompt_token_ids =
         build_whisper_carry_prompt_token_ids(tokenizer, request_options, &decode.generated_tokens)?;
     Ok(WhisperExecutionOutput {
@@ -6609,9 +6595,9 @@ fn whisper_encoder_prelude_cpu_graph_config(backend: GgmlCpuGraphBackend) -> Ggm
     whisper_encoder_prelude_graph_config(backend)
 }
 
-fn map_greedy_decode_error(error: WhisperGreedyDecodeError) -> WhisperGgmlExecutorError {
+fn map_greedy_decode_error(error: Seq2SeqGreedyDecodeError) -> WhisperGgmlExecutorError {
     match error {
-        WhisperGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+        Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
             max_generated_tokens,
             ..
         } => WhisperGgmlExecutorError::DecoderNoEotBeforeMaxTokens {
@@ -6619,22 +6605,22 @@ fn map_greedy_decode_error(error: WhisperGreedyDecodeError) -> WhisperGgmlExecut
         },
         // Keep the stable cancel marker in the reason string so
         // `dispatch_error_to_backend` can rewrite to TranscriptionCanceled.
-        WhisperGreedyDecodeError::Canceled => WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
-            reason: WhisperGreedyDecodeError::Canceled.to_string(),
+        Seq2SeqGreedyDecodeError::Canceled => WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
+            reason: greedy_decode_message(&Seq2SeqGreedyDecodeError::Canceled),
         },
-        WhisperGreedyDecodeError::TokenizerDecodeFailed { .. }
-        | WhisperGreedyDecodeError::SelectedTokenOutOfVocab { .. }
-        | WhisperGreedyDecodeError::EmptyInitialPrompt
-        | WhisperGreedyDecodeError::EmptyVocab
-        | WhisperGreedyDecodeError::EmptyMaxGeneratedTokens
-        | WhisperGreedyDecodeError::EmptyStepLogits { .. }
-        | WhisperGreedyDecodeError::StepLogitsVocabMismatch { .. }
-        | WhisperGreedyDecodeError::NonFiniteStepLogits { .. } => {
+        Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { .. }
+        | Seq2SeqGreedyDecodeError::SelectedTokenOutOfVocab { .. }
+        | Seq2SeqGreedyDecodeError::EmptyInitialPrompt
+        | Seq2SeqGreedyDecodeError::EmptyVocab
+        | Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens
+        | Seq2SeqGreedyDecodeError::EmptyStepLogits { .. }
+        | Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch { .. }
+        | Seq2SeqGreedyDecodeError::NonFiniteStepLogits { .. } => {
             WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
-                reason: error.to_string(),
+                reason: greedy_decode_message(&error),
             }
         }
-        WhisperGreedyDecodeError::DecoderStepFailed { reason } => {
+        Seq2SeqGreedyDecodeError::DecoderStepFailed { reason } => {
             if reason.contains("decoder weights are missing") {
                 WhisperGgmlExecutorError::DecoderWeightsMissing { reason }
             } else if reason.contains("decoder graph is unsupported")
@@ -6864,47 +6850,42 @@ fn map_decoder_graph_execution_error(
     }
 }
 
-fn map_decoder_weight_materialization_error(
-    error: WhisperDecoderWeightMaterializationError,
-) -> WhisperGgmlExecutorError {
+fn map_decoder_weight_materialization_error(error: WeightLoadError) -> WhisperGgmlExecutorError {
     match error {
-        WhisperDecoderWeightMaterializationError::BindingInvariant { reason } => {
+        WeightLoadError::BindingInvariant { reason } => {
             WhisperGgmlExecutorError::DecoderWeightsMissing { reason }
         }
-        WhisperDecoderWeightMaterializationError::BindingTypeMismatch {
+        WeightLoadError::BindingTypeMismatch {
             tensor_name,
             expected_type,
             actual_type,
-            ..
         } => WhisperGgmlExecutorError::InvalidRequiredTensor {
             name: tensor_name,
             reason: format!(
                 "decoder materialization type mismatch: expected ggml_type={expected_type}, actual={actual_type}"
             ),
         },
-        WhisperDecoderWeightMaterializationError::BindingShapeMismatch {
+        WeightLoadError::BindingShapeMismatch {
             tensor_name,
             expected_shape,
             actual_shape,
-            ..
         } => WhisperGgmlExecutorError::InvalidRequiredTensor {
             name: tensor_name,
             reason: format!(
                 "decoder materialization shape mismatch: expected={expected_shape:?}, actual={actual_shape:?}"
             ),
         },
-        WhisperDecoderWeightMaterializationError::UnsupportedTensorType {
+        WeightLoadError::UnsupportedTensorType {
             tensor_name,
             ggml_type,
             type_name,
-            ..
         } => WhisperGgmlExecutorError::InvalidRequiredTensor {
             name: tensor_name,
             reason: format!(
                 "decoder materialization has unsupported ggml type {ggml_type} ({type_name})"
             ),
         },
-        WhisperDecoderWeightMaterializationError::TensorRead {
+        WeightLoadError::TensorRead {
             slot,
             tensor_name,
             source,
@@ -6916,45 +6897,40 @@ fn map_decoder_weight_materialization_error(
     }
 }
 
-fn map_encoder_weight_materialization_error(
-    error: WhisperEncoderWeightMaterializationError,
-) -> WhisperGgmlExecutorError {
+fn map_encoder_weight_materialization_error(error: WeightLoadError) -> WhisperGgmlExecutorError {
     match error {
-        WhisperEncoderWeightMaterializationError::BindingInvariant { reason } => {
+        WeightLoadError::BindingInvariant { reason } => {
             WhisperGgmlExecutorError::EncoderGraphBindingUnsupported { reason }
         }
-        WhisperEncoderWeightMaterializationError::BindingTypeMismatch {
+        WeightLoadError::BindingTypeMismatch {
             tensor_name,
             expected_type,
             actual_type,
-            ..
         } => WhisperGgmlExecutorError::InvalidRequiredTensor {
             name: tensor_name,
             reason: format!(
                 "materialization type mismatch: expected ggml_type={expected_type}, actual={actual_type}"
             ),
         },
-        WhisperEncoderWeightMaterializationError::BindingShapeMismatch {
+        WeightLoadError::BindingShapeMismatch {
             tensor_name,
             expected_shape,
             actual_shape,
-            ..
         } => WhisperGgmlExecutorError::InvalidRequiredTensor {
             name: tensor_name,
             reason: format!(
                 "materialization shape mismatch: expected={expected_shape:?}, actual={actual_shape:?}"
             ),
         },
-        WhisperEncoderWeightMaterializationError::UnsupportedTensorType {
+        WeightLoadError::UnsupportedTensorType {
             tensor_name,
             ggml_type,
             type_name,
-            ..
         } => WhisperGgmlExecutorError::InvalidRequiredTensor {
             name: tensor_name,
             reason: format!("unsupported materialized ggml tensor type {ggml_type} ({type_name})"),
         },
-        WhisperEncoderWeightMaterializationError::TensorRead {
+        WeightLoadError::TensorRead {
             slot,
             tensor_name,
             source,

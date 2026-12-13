@@ -35,8 +35,7 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
 };
 use crate::models::decode_policy_component_registry::{
-    BuiltinDecodePolicyComponentRegistryError, BuiltinSeq2SeqDecodePolicyConfigInput,
-    run_builtin_seq2seq_decode_policy,
+    BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -907,9 +906,6 @@ fn run_moss_td_decoder_with_runtime(
                 }
             })
         },
-        |error: Seq2SeqGreedyDecodeError| error,
-        |error: Seq2SeqGreedyDecodeError| error,
-        map_registry_error,
         &control,
         decode_work_progress.as_ref(),
         unstable_decode_text.as_ref(),
@@ -1615,14 +1611,6 @@ impl MossTdGgmlExecutor {
             carry_context: None,
             decode_truncation,
         })
-    }
-}
-
-fn map_registry_error(
-    error: BuiltinDecodePolicyComponentRegistryError,
-) -> Seq2SeqGreedyDecodeError {
-    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
     }
 }
 
