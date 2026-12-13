@@ -1,4 +1,4 @@
-name: Windows HIP RDNA2 translation unit costs
+name: Windows HIP per-source native code selection
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: HIP / RDNA2 cold builds on one runner
+    name: HIP / per-source selection / compact
     runs-on: windows-2022
     timeout-minutes: 350
     env:
@@ -74,52 +74,12 @@ jobs:
           Add-Content $env:GITHUB_ENV "HIP_PATH=$hipRoot"
           Add-Content $env:GITHUB_PATH "$hipRoot\bin"
 
-      - name: Compile rdna2a
-        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2a
+      - name: Compile adaptive
+        run: python -u tooling/release-manifest/measure_hip_plugin.py adaptive
 
       - uses: actions/upload-artifact@v7
         with:
-          name: unsigned-hip-rdna2a-compact
-          path: measurement/rdna2a/
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Compile rdna2b
-        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2b
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: unsigned-hip-rdna2b-compact
-          path: measurement/rdna2b/
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Compile rdna2pair
-        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2pair
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: unsigned-hip-rdna2pair-compact
-          path: measurement/rdna2pair/
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Compile rdna2once
-        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2once
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: unsigned-hip-rdna2once-compact
-          path: measurement/rdna2once/
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Compile rdna2plain
-        run: python -u tooling/release-manifest/measure_hip_plugin.py rdna2plain
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: unsigned-hip-rdna2plain-compact
-          path: measurement/rdna2plain/
+          name: unsigned-hip-adaptive-compact
+          path: measurement/adaptive/
           if-no-files-found: error
           retention-days: 1

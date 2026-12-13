@@ -23,6 +23,11 @@ def targets(layout: str) -> list[str]:
     if len(arches) != 14 or len(set(arches)) != len(arches):
         raise ValueError("unexpected HIP matrix")
     generic = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
+    if layout == "adaptive":
+        gfx11 = sorted(a for a in arches if a.startswith(("gfx110", "gfx115")))
+        if len(gfx11) != 8:
+            raise ValueError("unexpected GFX11 matrix")
+        return generic + gfx11
     if layout in ("rdna2plain", "rdna2once"):
         return generic[:1]
     early = sorted(arch for arch in arches if arch.startswith("gfx103"))
@@ -177,7 +182,7 @@ def profile(release: Path) -> dict:
 
 
 def generic_flags(layout: str, macros: dict[str, list[str]]) -> str:
-    if layout != "rdna2once":
+    if layout not in ("rdna2once", "adaptive"):
         return ""
     if "#define __gfx10_3_generic__ 1" not in macros["gfx10-3-generic"]:
         raise ValueError("unsupported generic compiler macro")
@@ -192,6 +197,56 @@ def generic_flags(layout: str, macros: dict[str, list[str]]) -> str:
     return " -include" + header.as_posix()
 
 
+def compile_targets(arches: list[str], name: str) -> list[str]:
+    # These kernels or their host dispatch distinguish RDNA 3 and 3.5. Never
+    # depend on loader precedence between a generic and a specific code object.
+    separate = name.startswith("mmq") or name in {
+        "mmvq.cu",
+        "mmf.cu",
+        "ggml-cuda.cu",
+        "fusion.cu",
+        "gated-delta-net-mma.cu",
+    }
+    if separate:
+        return [a for a in arches if a != "gfx11-generic"]
+    return [a for a in arches if a.endswith("-generic")]
+
+
+def launch(args: list[str]) -> int:
+    units = [Path(x).name for x in args if x.lower().endswith(".cu")]
+    if not units:
+        return subprocess.run(args).returncode
+    (unit,) = units
+    arches = targets("adaptive")
+    used = compile_targets(arches, unit)
+    drop = [a for a in arches if a not in used]
+    base = Path(os.environ["MEASURE_HIP_RECORDS"])
+    with (base / (unit + ".json")).open("x", encoding="utf-8") as out:
+        json.dump({"source": unit, "targets": used}, out)
+    return subprocess.run([*args, *("--no-offload-arch=" + a for a in drop)]).returncode
+
+
+def verify_profiles(layout: str, release: Path, plugin: Path) -> dict:
+    result = profile(release)
+    if layout != "adaptive":
+        return result
+    units = Path(os.environ["MEASURE_HIP_RECORDS"])
+    enabled = [json.loads(p.read_bytes()) for p in sorted(units.glob("*.cu.json"))]
+    if len(enabled) != 154 or not any(len(r["targets"]) == 10 for r in enabled):
+        raise ValueError(f"per-file compiler launcher missing: {len(enabled)}")
+    images = bundle_digests(plugin)
+    recorded = [x for row in result["tasks"] for x in row["bundles"]]
+    if sorted(images) != sorted(recorded) or len(images) != 145:
+        raise ValueError("device objects do not map to the 145 linked bundles")
+    result["translation_units"] = enabled
+    print(
+        "Architecture lists applied before code generation",
+        len(enabled),
+        sum(len(x["targets"]) for x in enabled),
+    )
+    return result
+
+
 def main() -> None:
     layout = sys.argv[1]
     arches = targets(layout)
@@ -203,6 +258,17 @@ def main() -> None:
     macros = device_macros(arches)
     os.environ["CXXFLAGS"] += generic_flags(layout, macros)
     os.environ["CMAKE_EXPORT_COMPILE_COMMANDS"] = "ON"
+    if layout == "adaptive":
+        records = Path("target/translation-units").resolve()
+        records.mkdir()
+        os.environ["MEASURE_HIP_RECORDS"] = str(records)
+        os.environ["CMAKE_CXX_COMPILER_LAUNCHER"] = ";".join(
+            [
+                Path(sys.executable).as_posix(),
+                Path(__file__).resolve().as_posix(),
+                "--launch",
+            ]
+        )
     started = time.monotonic()
     command = [
         "cargo",
@@ -257,8 +323,8 @@ def main() -> None:
         "layout": layout,
         "device_macros": macros,
         "compression": "--offload-compress",
-        "rdna2_mapping": layout == "rdna2once",
-        "profile": profile(release),
+        "rdna2_mapping": layout in ("rdna2once", "adaptive"),
+        "profile": verify_profiles(layout, release, plugin),
         "bundle_version": compressed_bundles(plugin),
         "build_seconds": elapsed,
         "dll_bytes": plugin.stat().st_size,
@@ -283,5 +349,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--launch"]:
+        raise SystemExit(launch(sys.argv[2:]))
     main()
     Path("target").rename("cold-" + sys.argv[1])
