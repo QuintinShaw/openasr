@@ -203,6 +203,39 @@ Compare the installed plugin with the exact-target
 build on each physical GPU, checking native execution, transcripts, memory,
 and speed before considering a release change.
 
+### Matched CUDA control on Windows
+
+For an RTX 3060, run the shared CUDA command above and build its single-target
+control in a separate empty path with the same checkout and CUDA 12.8.1 SDK.
+
+```powershell
+python tooling/release-manifest/windows_shared_plugin.py cuda --cuda-control 86 --build C:\oa\cuda-86
+```
+
+The control selects one target from the checked plugin matrix. Both builds
+use native images, size compression and the same manifest checks. Use the
+same runtime, neutral host, weights and audio. Disable PTX JIT and alternate
+which plugin runs first. Measure the first request and reuse separately.
+
+In the [diagnostic build](https://github.com/QuintinShaw/openasr/actions/runs/49128243468)
+the shared DLL was 118,273,536 bytes and the sm_86 control was 40,444,928 bytes.
+On one Windows 11 RTX 3060 (12 GB, driver 610.47), four paired runs per case
+used the 11-second JFK clip. Each reuse run measured three requests after one
+warmup. The table compares median request RTF for shared versus dedicated.
+Positive values mean slower transcription.
+
+| Model | First request | Reuse |
+| --- | ---: | ---: |
+| Whisper Tiny Q4 | +2.38% | -6.30% |
+| Cohere Transcribe 2 Q4 | +2.24% | +3.60% |
+| Cohere Transcribe 2 Nano Q4 | +5.74% | +2.34% |
+| Cohere Transcribe 2 Nano Q8 | +5.35% | +2.23% |
+
+All 64 GPU receipts showed CUDA computation and matched the normalized
+reference. Both Nano first requests exceeded the 5% review threshold
+by a small margin (108 ms and 105 ms extra time, respectively). These
+unsigned diagnostics leave release qualification and activation unchanged.
+
 ## Validation boundary
 
 The formal release publishes all 21 signed provider entries only as
