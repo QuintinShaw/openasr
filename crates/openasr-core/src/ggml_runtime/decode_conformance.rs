@@ -404,6 +404,7 @@ pub fn run_diagnostic_layer1_exact_route_probe(
     drop(runner);
     let graph_lifecycle = lifecycle.snapshot();
     validate_lifecycle_route(&graph_lifecycle, &route)?;
+    summarize_lifecycle(&graph_lifecycle, route.provider)?;
     if results
         .iter()
         .any(|case| case.actual_tokens != case.expected_tokens)
