@@ -13,7 +13,7 @@ HERE = Path(__file__).resolve()
 ROOT = HERE.parents[2]
 MATRIX = HERE.with_name("release_binaries_matrix.json")
 GGML = ROOT / "crates/openasr-core/third_party/openasr-ggml"
-SCREENED_GGML = "6dbfd661df06cadc529fa0c53cd17974cccbec28"
+SCREENED_GGML = "e2dac9c408abe4fd1ad06ee0c93447824289cfc1"
 # A new operator needs review before it can share generic device code.
 HIP_SOURCES = "92f245f259eadaa8baf6493ef198a40a3fd67206ceee9415953bb939631bf2b7"
 GENERIC = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
