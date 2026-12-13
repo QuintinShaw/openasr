@@ -61,20 +61,6 @@ const CPU_AND_FULL_DEVICE_EXECUTION: ExecutionCapabilities = ExecutionCapabiliti
         AcceleratedPlacementCapabilities::FULL_DEVICE,
     );
 
-const COHERE_V2_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(true)
-    .with_provider(
-        ExecutionProvider::Metal,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Cuda,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Vulkan,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    );
-
 const MOONSHINE_EXECUTION_CAPABILITIES: ExecutionCapabilities = ExecutionCapabilities::new(true)
     .with_provider(
         ExecutionProvider::Metal,
@@ -1833,7 +1819,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                     crate::models::cohere_v2::CohereV2Executor,
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: COHERE_V2_EXECUTION,
+            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
             phrase_bias: OpenAsrPhraseBiasStrategy::Always,
             supports_translation_task: false,
             supports_source_language_hint: true,
@@ -3435,37 +3421,22 @@ mod tests {
     }
 
     #[test]
+    fn cohere_v2_uses_the_same_full_device_routes_as_other_single_stage_families() {
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        let descriptor = registry
+            .find_by_model_architecture(COHERE_V2_GGML_ARCHITECTURE_ID)
+            .expect("Cohere v2 must be registered");
+        assert_eq!(
+            descriptor.execution_contract.execution_capabilities,
+            CPU_AND_FULL_DEVICE_EXECUTION
+        );
+    }
+
+    #[test]
     fn builtin_accelerated_routes_match_declared_neural_topologies() {
         for descriptor in OpenAsrArchitectureRegistry::with_builtins().descriptors() {
             let capabilities = descriptor.execution_contract.execution_capabilities;
             assert!(capabilities.supports_cpu());
-            if descriptor.identity.model_architecture == COHERE_V2_GGML_ARCHITECTURE_ID {
-                // Cohere v2 uses full-device execution for its enabled GPU providers.
-                for provider in [
-                    ExecutionProvider::Metal,
-                    ExecutionProvider::Cuda,
-                    ExecutionProvider::Hip,
-                    ExecutionProvider::Vulkan,
-                ] {
-                    assert_eq!(
-                        capabilities.supports(
-                            provider,
-                            crate::device::execution_policy::ExecutionPlacement::FullDevice
-                        ),
-                        matches!(
-                            provider,
-                            ExecutionProvider::Metal
-                                | ExecutionProvider::Cuda
-                                | ExecutionProvider::Vulkan
-                        )
-                    );
-                    assert!(!capabilities.supports(
-                        provider,
-                        crate::device::execution_policy::ExecutionPlacement::Hybrid
-                    ));
-                }
-                continue;
-            }
             for provider in [
                 ExecutionProvider::Metal,
                 ExecutionProvider::Cuda,

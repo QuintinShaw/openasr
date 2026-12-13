@@ -234,6 +234,15 @@
               }
             },
             {
+              "provider": "hip",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
               "provider": "metal",
               "full_device": true,
               "hybrid": false,
