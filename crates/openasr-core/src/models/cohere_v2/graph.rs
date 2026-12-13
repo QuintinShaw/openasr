@@ -377,6 +377,7 @@ struct LayerCache {
 
 // Both official generation_config.json files specify max_length=512, including the prompt.
 pub(super) const MAX_POSITIONS: usize = 512;
+pub(super) const MAX_LANES: usize = 8;
 
 type StepLogits = (
     Vec<f32>,
@@ -432,7 +433,7 @@ impl AttentionCache {
             .map(|slice| slice.len() / 1024)
             .max()
             .unwrap_or(0);
-        if !(1..=8).contains(&lanes)
+        if !(1..=MAX_LANES).contains(&lanes)
             || frames > resident_frames
             || encoded
                 .iter()
@@ -845,9 +846,14 @@ fn decode_incremental(
     );
     let g = step.builder();
     g.set_i32_slice(ids, tokens, "cohere_v2_token_ids")?;
-    g.set_i32_slice(positions, &[past as i32; 8][..lanes], "cohere_v2_positions")?;
+    g.set_i32_slice(
+        positions,
+        &[past as i32; MAX_LANES][..lanes],
+        "cohere_v2_positions",
+    )?;
     if lanes > 1 {
-        let rows_in_batch = std::array::from_fn::<_, 8, _>(|i| (past + i * MAX_POSITIONS) as i32);
+        let rows_in_batch =
+            std::array::from_fn::<_, MAX_LANES, _>(|i| (past + i * MAX_POSITIONS) as i32);
         g.set_i32_slice(rows, &rows_in_batch[..lanes], "cohere_v2_rows")?;
     }
     let mut causal = vec![f32::NEG_INFINITY; span];

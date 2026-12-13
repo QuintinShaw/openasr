@@ -1193,6 +1193,11 @@ pub trait GgmlAsrExecutor: Send + Sync {
 /// enter the native registry without implementing this view contract.
 pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
     fn executor_id(&self) -> &'static str;
+    /// An opt-in bound for slices that share one set of resident weights.
+    /// Independent executors retain the ordinary per-worker capacity gate.
+    fn shared_slice_limit(&self, _family: &GgmlFamilyAdapterDescriptor) -> Option<usize> {
+        None
+    }
     fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
         GgmlAdapterBindingStrategy::Unsupported
     }
@@ -1585,6 +1590,13 @@ impl GgmlAsrExecutionDispatch {
                 self.executors_by_capability
                     .get(capability_label(descriptor.execution_capability))
             })
+    }
+
+    pub(crate) fn shared_slice_limit(&self, family: &GgmlFamilyAdapterDescriptor) -> Option<usize> {
+        match self.executor_for(family)? {
+            GgmlAsrExecutorSlot::SharedView(executor) => executor.shared_slice_limit(family),
+            GgmlAsrExecutorSlot::OwnedCompatibility(_) => None,
+        }
     }
 
     /// Invoke the selected executor's family-owned planner. Dispatch only

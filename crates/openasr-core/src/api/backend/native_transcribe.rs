@@ -474,11 +474,8 @@ fn run_dispatch_once_with_progress_and_policy(
     })
 }
 
-/// Upper bound on concurrent long-audio slice workers. Kept at 2: that still
-/// fills encode/decode GPU bubbles on a single discrete GPU without keeping
-/// four resident decoder runtimes + KV caches, which is what pushed HIP
-/// longform peak RSS above the v0.1.36 packaged host. Extra width remains
-/// available via `OPENASR_SLICE_PIPELINE_WIDTH` (clamped to this max).
+/// Independent decoders each retain a full runtime. Only executors that
+/// explicitly share the weight binding may accept wider slice batches.
 const SLICE_PIPELINE_MAX_WIDTH: usize = 2;
 
 /// Memory head-room the concurrent slice pipeline always leaves free when
@@ -491,45 +488,20 @@ const SLICE_PIPELINE_MEMORY_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 /// unrealistically small number and over-admits workers.
 const SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR: u64 = 256 * 1024 * 1024;
 
-/// Explicit slice-pipeline width override from `OPENASR_SLICE_PIPELINE_WIDTH`.
-///
-/// `None` when the variable is unset or unparseable -- the carry-gated default
-/// in [`slice_pipeline_requested_width`] then decides. A parsed value is
-/// clamped to `1..=`[`SLICE_PIPELINE_MAX_WIDTH`], so "0" and "1" both mean an
-/// explicit serial pin. The override wins in both directions: it can force the
-/// concurrent path onto a carry-active run (accepting the carry-light quality
-/// cost) and force serial onto a carry-disabled run.
 fn slice_pipeline_explicit_width() -> Option<usize> {
     std::env::var("OPENASR_SLICE_PIPELINE_WIDTH")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .map(|value| value.clamp(1, SLICE_PIPELINE_MAX_WIDTH))
 }
 
-/// Requested concurrent slice-pipeline width for one run, gated on that run's
-/// normalized effective prompt-carry state ([`longform_prompt_carry_mode`],
-/// which already folds the request option and the family's decode policy
-/// together -- deliberately not a per-family list). The provider gate in
-/// [`effective_slice_pipeline_width`] then keeps the automatic concurrent path
-/// on independently addressable discrete-GPU lanes; CPU and unified-memory
-/// Metal already saturate their shared compute/memory domain inside one decode
-/// and default to serial slices.
-///
-/// - Carry `Disabled`: the serial loop threads no cross-slice prompt anyway,
-///   so the carry-light concurrent path is transcript-equivalent (proven
-///   byte-identical by `concurrent_slice_pipeline_equivalence`). Default to
-///   one worker so peak RSS stays at a single decoder+KV; extra width is
-///   opt-in through `OPENASR_SLICE_PIPELINE_WIDTH` (clamped to
-///   [`SLICE_PIPELINE_MAX_WIDTH`]).
-/// - Carry active (`Text` / `TokenHistory`): the concurrent path would drop
-///   the carry and change the transcript (the short-audio audit measured
-///   whole-clause deletions), so the default stays 1 -- the byte-identical
-///   serial + prompt-carry path. Only an explicit
-///   `OPENASR_SLICE_PIPELINE_WIDTH>=2` overrides that, and the run then
-///   records the dropped carry in its provenance.
-fn slice_pipeline_requested_width(carry_prompt_mode: LongformPromptCarryMode) -> usize {
+/// Serial decoding preserves request-level carry. As before, forcing width
+/// above one explicitly accepts independent slices and records dropped carry.
+fn slice_pipeline_requested_width(
+    carry_prompt_mode: LongformPromptCarryMode,
+    shared_limit: Option<usize>,
+) -> usize {
     if let Some(explicit) = slice_pipeline_explicit_width() {
-        return explicit;
+        return explicit.clamp(1, shared_limit.unwrap_or(SLICE_PIPELINE_MAX_WIDTH).max(1));
     }
     match carry_prompt_mode {
         LongformPromptCarryMode::Disabled
@@ -618,6 +590,7 @@ fn effective_slice_pipeline_width(
     slices: &[crate::longform::AudioSlice],
     runtime_preflight: &GgufRuntimeSourcePreflight,
     execution_plan: &ExecutionPlan,
+    shared_limit: Option<usize>,
 ) -> usize {
     let requested_width = if slice_pipeline_explicit_width().is_some() {
         requested_width
@@ -636,11 +609,32 @@ fn effective_slice_pipeline_width(
     if requested_width <= 1 || slices.len() <= 1 {
         return 1;
     }
+    let pack = slice_pipeline_per_worker_bytes(runtime_preflight);
+    let host = crate::host::host_available_memory_bytes();
+    if shared_limit.is_some() {
+        // The owner is charged once. Limit tentative parallelism with the
+        // smaller observation, never add host and unified device memory.
+        // Physical admission still owns the exact fresh quote and can refuse.
+        let device = execution_plan
+            .candidates()
+            .first()
+            .and_then(|c| c.device.memory)
+            .and_then(|m| m.normalized().ok())
+            .map(|m| m.free_bytes);
+        let available = host.into_iter().chain(device).min().unwrap_or(0);
+        return slice_pipeline_capped_width(
+            requested_width,
+            slices.len(),
+            Some(available),
+            SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR,
+            SLICE_PIPELINE_MEMORY_RESERVE_BYTES.saturating_add(pack),
+        );
+    }
     slice_pipeline_capped_width(
         requested_width,
         slices.len(),
-        crate::host::host_available_memory_bytes(),
-        slice_pipeline_per_worker_bytes(runtime_preflight),
+        host,
+        pack,
         SLICE_PIPELINE_MEMORY_RESERVE_BYTES,
     )
 }
@@ -2945,11 +2939,13 @@ fn run_native_transcription_impl(
             // concurrent up to the capacity gate, a carry-active run stays on
             // the byte-identical serial + prompt-carry path in the `else`
             // below unless `OPENASR_SLICE_PIPELINE_WIDTH` overrides.
+            let shared_limit = dispatch.shared_slice_limit(&selected_family);
             let pipeline_width = effective_slice_pipeline_width(
-                slice_pipeline_requested_width(carry_prompt_mode),
+                slice_pipeline_requested_width(carry_prompt_mode, shared_limit),
                 &plan.slices,
                 runtime_preflight,
                 &execution_plan,
+                shared_limit,
             );
             if pipeline_width > 1 {
                 let carry_note = if carry_prompt_mode == LongformPromptCarryMode::Disabled {
@@ -9804,13 +9800,13 @@ mod tests {
         // Default is serial so longform peak RSS stays at one decoder+KV.
         // Concurrent width is opt-in via OPENASR_SLICE_PIPELINE_WIDTH.
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
             1,
             "carry-disabled run defaults to serial"
         );
         assert_eq!(
             slice_pipeline_capped_width(
-                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
                 8,
                 Some(64 << 30),
                 1 << 20,
@@ -9820,7 +9816,7 @@ mod tests {
         );
         assert_eq!(
             slice_pipeline_capped_width(
-                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+                slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
                 8,
                 Some(1_200 << 20),
                 1 << 30,
@@ -9831,12 +9827,12 @@ mod tests {
         // Carry active: the concurrent path would drop the carry, so the
         // default stays on the byte-identical serial + prompt-carry path.
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Text),
+            slice_pipeline_requested_width(LongformPromptCarryMode::Text, None),
             1,
             "text-carry run defaults to serial"
         );
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory),
+            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
             1,
             "token-history-carry run defaults to serial"
         );
@@ -9859,7 +9855,11 @@ mod tests {
                 LongformPromptCarryMode::TokenHistory,
             ] {
                 assert_eq!(
-                    slice_pipeline_requested_width(carry_mode),
+                    slice_pipeline_requested_width(carry_mode, Some(8)),
+                    value.parse::<usize>().unwrap().clamp(1, 8),
+                );
+                assert_eq!(
+                    slice_pipeline_requested_width(carry_mode, None),
                     expected,
                     "OPENASR_SLICE_PIPELINE_WIDTH={value} carry={carry_mode:?}"
                 );
@@ -9871,11 +9871,11 @@ mod tests {
             std::env::set_var("OPENASR_SLICE_PIPELINE_WIDTH", "junk");
         }
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled),
+            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
             1,
         );
         assert_eq!(
-            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory),
+            slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
             1,
         );
         unsafe {

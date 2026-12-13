@@ -314,6 +314,10 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
         self.prepared.clear();
         self.weight_owners.clear();
     }
+    fn shared_slice_limit(&self, _family: &GgmlFamilyAdapterDescriptor) -> Option<usize> {
+        Some(graph::MAX_LANES)
+    }
+
     fn supports_phrase_bias(&self) -> bool {
         true
     }

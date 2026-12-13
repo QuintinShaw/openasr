@@ -96,7 +96,10 @@ impl PendingSlices {
         let preflight = req.runtime_source_preflight();
         let pack = PackContentKey::for_runtime_source(preflight.runtime_source());
         let control = &req.execution_context.control;
-        let width = req.request_options.concurrent_slice_width.min(8);
+        let width = req
+            .request_options
+            .concurrent_slice_width
+            .min(graph::MAX_LANES);
         let resident = audio.state.cross_attention.resident_positions;
         let (input, tokens) = sync_channel(1);
         let (logits, output) = sync_channel(1);

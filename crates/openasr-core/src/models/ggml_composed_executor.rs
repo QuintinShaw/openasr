@@ -40,6 +40,12 @@ impl ComposedGgmlAsrExecutor {
 }
 
 impl GgmlAsrViewExecutor for ComposedGgmlAsrExecutor {
+    fn shared_slice_limit(&self, family: &GgmlFamilyAdapterDescriptor) -> Option<usize> {
+        self.executors_by_model_architecture
+            .get(family.model_architecture)?
+            .shared_slice_limit(family)
+    }
+
     fn executor_id(&self) -> &'static str {
         COMPOSED_EXECUTOR_ID
     }
