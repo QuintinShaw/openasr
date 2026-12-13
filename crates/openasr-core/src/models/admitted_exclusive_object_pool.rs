@@ -24,6 +24,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 
 use super::native_execution_services::stage_execution_cache_commit;
@@ -177,6 +178,7 @@ where
     pub(crate) fn checkout_or_try_build<E, A, Q, F, M>(
         &self,
         key: K,
+        cancel: Option<&AtomicBool>,
         quote: Q,
         build: F,
         map_internal_failure: M,
@@ -190,6 +192,11 @@ where
         let mut build = Some(build);
 
         loop {
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                return Err(map_internal_failure(
+                    "transcription canceled while waiting for a runtime owner".into(),
+                ));
+            }
             let mut state =
                 self.inner.state.lock().map_err(|_| {
                     map_internal_failure("exclusive owner pool lock poisoned".into())
@@ -225,23 +232,23 @@ where
                 });
             }
 
-            if state.entries.get(&key).is_some_and(|entry| entry.building) {
-                state = self.inner.build_finished.wait(state).map_err(|_| {
-                    map_internal_failure("exclusive owner pool build wait poisoned".into())
-                })?;
-                drop(state);
-                continue;
-            }
-
             let entry = state
                 .entries
                 .get_mut(&key)
                 .expect("entry was inserted above");
-            if entry.instances >= self.inner.limits.max_instances_per_key {
-                state = self.inner.build_finished.wait(state).map_err(|_| {
-                    map_internal_failure("exclusive owner pool permit wait poisoned".into())
-                })?;
-                drop(state);
+            if entry.building || entry.instances >= self.inner.limits.max_instances_per_key {
+                // A cancellation does not wake the pool's condition variable.
+                // Bound the wait only for jobs with a live cancellation source.
+                let wake = &self.inner.build_finished;
+                let poisoned = || map_internal_failure("exclusive owner pool wait poisoned".into());
+                if cancel.is_some() {
+                    drop(
+                        wake.wait_timeout(state, std::time::Duration::from_millis(25))
+                            .map_err(|_| poisoned())?,
+                    );
+                } else {
+                    drop(wake.wait(state).map_err(|_| poisoned())?);
+                }
                 continue;
             }
             entry.instances += 1;
@@ -661,6 +668,7 @@ mod tests {
     {
         pool.checkout_or_try_build(
             key,
+            None,
             || Ok((bytes, ())),
             |()| {
                 let value = builds.fetch_add(1, Ordering::SeqCst) + 1;
@@ -686,6 +694,7 @@ mod tests {
             first_pool
                 .checkout_or_try_build(
                     "same",
+                    None,
                     || Ok::<_, String>((32, ())),
                     |()| {
                         first_builds.fetch_add(1, Ordering::SeqCst);
@@ -714,6 +723,7 @@ mod tests {
             let checkout = second_pool
                 .checkout_or_try_build(
                     "same",
+                    None,
                     || Ok::<_, String>((32, ())),
                     |()| {
                         second_builds.fetch_add(1, Ordering::SeqCst);
@@ -740,6 +750,46 @@ mod tests {
         assert_eq!(maximum_active_builders.load(Ordering::SeqCst), 1);
         assert_eq!(builds.load(Ordering::SeqCst), 2);
         assert_eq!(pool.usage_for_test().0, builds.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn canceled_waiter_leaves_an_exclusive_owner_available_to_its_holder() {
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(1, 1024, 1));
+        let builds = AtomicUsize::new(0);
+        let first = checkout(&pool, "same", 32, &builds).expect("initial checkout");
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&flag);
+        let waiting_pool = pool.clone();
+        let (started, ready) = mpsc::sync_channel(0);
+        let (tx, rx) = mpsc::channel();
+        let waiting = thread::spawn(move || {
+            started.send(()).unwrap();
+            let result = waiting_pool.checkout_or_try_build(
+                "same",
+                Some(&cancel),
+                || Ok::<_, String>((32, ())),
+                |()| panic!("a canceled waiter must never build"),
+                |reason| reason,
+            );
+            tx.send(result.err()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        flag.store(true, Ordering::Release);
+        let error = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter exits without a return notification");
+        assert!(error.is_some_and(|e| e.contains("canceled")));
+        waiting.join().unwrap();
+        assert_eq!(**first, 1);
+        drop(first);
+        let next = checkout(&pool, "same", 32, &builds).unwrap();
+        assert_eq!(**next, 1);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -786,6 +836,7 @@ mod tests {
             AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(1, 64, 1));
         let failed = pool.checkout_or_try_build(
             "key",
+            None,
             || Ok::<_, String>((32, ())),
             |()| Err::<SystemMemoryOwner<usize>, _>("failed".to_string()),
             |reason| reason,
@@ -793,6 +844,7 @@ mod tests {
         assert!(matches!(failed, Err(ref reason) if reason == "failed"));
         let panicked = pool.checkout_or_try_build(
             "key",
+            None,
             || Ok::<_, String>((32, ())),
             |()| -> Result<SystemMemoryOwner<usize>, String> { panic!("boom") },
             |reason| reason,
