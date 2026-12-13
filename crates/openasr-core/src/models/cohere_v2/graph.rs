@@ -381,7 +381,11 @@ struct LayerCache {
 pub(super) const MAX_POSITIONS: usize = 512;
 pub(super) const MAX_LANES: usize = 8;
 
-type StepLogits = (
+pub(super) type BatchLogits = (
+    Vec<f32>,
+    Option<Vec<crate::ggml_runtime::GgmlSelectionEvidenceRef>>,
+);
+pub(super) type StepLogits = (
     Vec<f32>,
     Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
 );
@@ -823,6 +827,19 @@ fn decode_incremental(
     tokens: &[i32],
     past: usize,
 ) -> Result<crate::ggml_runtime::GgmlComputeOutput<Vec<f32>>> {
+    let step = prepare_incremental(runner, weights, cache, tokens, past)?;
+    let logits = step.logits;
+    step.builder()
+        .compute_output_f32_with_evidence(logits, VOCAB_SIZE)
+}
+
+fn prepare_incremental<'a>(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    cache: &'a mut AttentionCache,
+    tokens: &[i32],
+    past: usize,
+) -> Result<&'a mut Seq2SeqReusableDecodeGraph> {
     let lanes = cache.lanes;
     let span = (past + 1).next_multiple_of(32);
     if cache
@@ -866,12 +883,7 @@ fn decode_incremental(
     }
     let step = cache.step.as_mut().expect("incremental graph prepared");
     let rows = step.row_index;
-    let (ids, positions, mask, logits) = (
-        step.token_id,
-        step.position,
-        step.attention_mask,
-        step.logits,
-    );
+    let (ids, positions, mask) = (step.token_id, step.position, step.attention_mask);
     let g = step.builder();
     g.set_i32_slice(ids, tokens, "cohere_v2_token_ids")?;
     g.set_i32_slice(
@@ -885,7 +897,7 @@ fn decode_incremental(
     let mut causal = vec![f32::NEG_INFINITY; span];
     causal[..=past].fill(0.0);
     g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
-    g.compute_output_f32_with_evidence(logits, VOCAB_SIZE * lanes)
+    Ok(step)
 }
 
 /// One input per independent slice. Host policies retain their own token
@@ -895,7 +907,7 @@ pub(super) fn decode_batch(
     weights: &GgmlLoadedWeightContext,
     cache: &mut AttentionCache,
     tokens: &[i32],
-) -> Result<Vec<f32>> {
+) -> Result<BatchLogits> {
     if cache.positions >= MAX_POSITIONS
         || tokens.len() != cache.lanes
         || tokens.iter().any(|id| !(0..VOCAB_SIZE as i32).contains(id))
@@ -904,15 +916,13 @@ pub(super) fn decode_batch(
             reason: "invalid Cohere v2 decoder batch",
         });
     }
-    let (values, evidence) =
-        decode_incremental(runner, weights, cache, tokens, cache.positions)?.into_parts();
-    if evidence.is_some() {
-        return Err(Error::UnsupportedInputs {
-            reason: "Cohere v2 cannot share per-slice selection evidence",
-        });
-    }
+    let step = prepare_incremental(runner, weights, cache, tokens, cache.positions)?;
+    let logits = step.logits;
+    let output =
+        step.builder()
+            .compute_output_f32_rows_with_evidence(logits, VOCAB_SIZE, tokens.len())?;
     cache.positions += 1;
-    Ok(values)
+    Ok(output.into_parts())
 }
 
 /// Metal proposes subsequent inputs in the same submit. The host decode

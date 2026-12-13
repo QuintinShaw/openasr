@@ -40,12 +40,13 @@ struct Slice {
 
 struct Port {
     input: Receiver<Vec<i32>>,
-    output: SyncSender<Vec<f32>>,
+    output: SyncSender<graph::StepLogits>,
 }
 
 struct LocalDecoder {
     input: SyncSender<Vec<i32>>,
-    output: Receiver<Vec<f32>>,
+    output: Receiver<graph::StepLogits>,
+    evidence: Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
 }
 
 fn fail(message: impl ToString) -> GgmlAsrExecutionError {
@@ -55,6 +56,10 @@ fn fail(message: impl ToString) -> GgmlAsrExecutionError {
 impl Seq2SeqGreedyDecodeStepExecutor for LocalDecoder {
     fn needs_token_probabilities(&self) -> bool {
         false
+    }
+
+    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
+        self.evidence.take()
     }
 
     fn decode_step_logits(
@@ -71,8 +76,10 @@ impl Seq2SeqGreedyDecodeStepExecutor for LocalDecoder {
         self.input
             .send(tokens.iter().map(|&t| t as i32).collect())
             .map_err(|_| lost())?;
+        let (logits, evidence) = self.output.recv().map_err(|_| lost())?;
+        self.evidence = evidence;
         Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-            logits: self.output.recv().map_err(|_| lost())?,
+            logits,
             greedy_token_hint: None,
         })
     }
@@ -83,7 +90,11 @@ impl LocalDecoder {
         let (input, tokens) = sync_channel(1);
         let (logits, output) = sync_channel(1);
         (
-            Self { input, output },
+            Self {
+                input,
+                output,
+                evidence: None,
+            },
             Port {
                 input: tokens,
                 output: logits,
@@ -217,13 +228,9 @@ impl Batch {
         if ports.len() == 1 {
             let port = &ports[0];
             while let Ok(tokens) = port.input.recv() {
-                let (logits, evidence) =
-                    graph::decode(&mut owner.runner, &owner.weights, &mut cache, &tokens)
-                        .map_err(graph_error)?;
-                if evidence.is_some() {
-                    return Err(fail("per-slice evidence is not shareable"));
-                }
-                if port.output.send(logits).is_err() {
+                let row = graph::decode(&mut owner.runner, &owner.weights, &mut cache, &tokens)
+                    .map_err(graph_error)?;
+                if port.output.send(row).is_err() {
                     break;
                 }
             }
@@ -238,7 +245,7 @@ impl Batch {
 
 fn drive_batch(
     ports: &[Port],
-    mut step: impl FnMut(&[i32]) -> Result<Vec<f32>, GgmlAsrExecutionError>,
+    mut step: impl FnMut(&[i32]) -> Result<graph::BatchLogits, GgmlAsrExecutionError>,
 ) -> Result<(), GgmlAsrExecutionError> {
     let mut column = vec![0; ports.len()];
     loop {
@@ -249,24 +256,33 @@ fn drive_batch(
         if n == 0 || inputs.iter().flatten().any(|ids| ids.len() != n) {
             return Err(fail("incompatible decoder input lengths"));
         }
-        let mut logits = Vec::new();
+        let mut output = (Vec::new(), None);
         for i in 0..n {
             // Closed ports stay closed. Their padding can only affect their own KV.
             for (token, ids) in column.iter_mut().zip(&inputs) {
                 *token = ids.as_ref().map_or(0, |ids| ids[i]);
             }
-            logits = step(&column)?;
+            output = step(&column)?;
         }
-        if logits.len() != ports.len() * VOCAB_SIZE {
-            return Err(fail("invalid shared decoder logits"));
+        let (logits, evidence) = output;
+        if logits.len() != ports.len() * VOCAB_SIZE
+            || evidence
+                .as_ref()
+                .is_some_and(|rows| rows.len() != ports.len())
+        {
+            return Err(fail("invalid shared decoder output"));
         }
-        for ((port, ids), row) in ports
+        // Index by physical row, including closed ports. Compacting the
+        // witnesses would assign the next live slice its neighbor's proof.
+        for (lane, ((port, ids), row)) in ports
             .iter()
             .zip(&inputs)
             .zip(logits.chunks_exact(VOCAB_SIZE))
+            .enumerate()
         {
             if ids.is_some() {
-                let _ = port.output.send(row.to_vec());
+                let witness = evidence.as_ref().map(|rows| rows[lane]);
+                let _ = port.output.send((row.to_vec(), witness));
             }
         }
     }
@@ -285,28 +301,78 @@ mod tests {
             let mut columns = Vec::new();
             drive_batch(&[pa, pb], |tokens| {
                 columns.push(tokens.to_vec());
-                Ok(tokens
-                    .iter()
-                    .flat_map(|&id| std::iter::repeat_n(id as f32, VOCAB_SIZE))
-                    .collect())
+                Ok((
+                    tokens
+                        .iter()
+                        .flat_map(|&id| std::iter::repeat_n(id as f32, VOCAB_SIZE))
+                        .collect(),
+                    None,
+                ))
             })
             .unwrap();
             columns
         });
         a.input.send(vec![3, 4]).unwrap();
         b.input.send(vec![7, 9]).unwrap();
-        assert_eq!(a.output.recv().unwrap(), vec![4.0; VOCAB_SIZE]);
-        assert_eq!(b.output.recv().unwrap(), vec![9.0; VOCAB_SIZE]);
+        assert_eq!(a.output.recv().unwrap(), (vec![4.0; VOCAB_SIZE], None));
+        assert_eq!(b.output.recv().unwrap(), (vec![9.0; VOCAB_SIZE], None));
         drop(a);
         b.input.send(vec![11]).unwrap();
-        assert_eq!(b.output.recv().unwrap(), vec![11.0; VOCAB_SIZE]);
+        assert_eq!(b.output.recv().unwrap(), (vec![11.0; VOCAB_SIZE], None));
         drop(b);
         assert_eq!(worker.join().unwrap(), [[3, 7], [4, 9], [0, 11]]);
     }
 
     #[test]
+    fn a_closed_neighbor_cannot_steal_the_live_rows_compute_witness() {
+        use crate::ggml_runtime::{
+            GgmlCpuGraphConfig, GgmlCpuGraphRunner, GgmlGraphLifecycleCollector,
+        };
+
+        let (first, pa) = LocalDecoder::pair();
+        let (mut live, pb) = LocalDecoder::pair();
+        drop(first);
+        let worker = std::thread::spawn(move || {
+            let collector = GgmlGraphLifecycleCollector::new();
+            let _guard = collector.install();
+            let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+            drive_batch(&[pa, pb], |tokens| {
+                assert_eq!(tokens, &[0, 9]);
+                let mut g = runner.start_graph();
+                let input = g.new_tensor_2d_f32(VOCAB_SIZE, 2, "rows").unwrap();
+                g.set_input(input).unwrap();
+                let logits = g.add(input, input).unwrap();
+                g.set_output(logits).unwrap();
+                g.prepare_one_shot_outputs_for_upload(&[logits]).unwrap();
+                let mut values = vec![0.; 2 * VOCAB_SIZE];
+                values[VOCAB_SIZE..].fill(4.);
+                g.set_f32_slice(input, &values, "rows").unwrap();
+                Ok(
+                    g.compute_output_f32_rows_with_evidence(logits, VOCAB_SIZE, 2)
+                        .unwrap()
+                        .into_parts(),
+                )
+            })
+            .unwrap();
+        });
+        let output = live
+            .decode_step_logits(Seq2SeqGreedyDecodeStepInput {
+                initial_prompt_tokens: &[9],
+                generated_tokens: &[],
+                step_index: 0,
+            })
+            .unwrap();
+        assert_eq!(output.logits, vec![8.; VOCAB_SIZE]);
+        let (_, _, _, _, index, count) = live.take_compute_evidence().unwrap().identity_tuple();
+        assert_eq!((index, count), (1, 2));
+        assert!(live.take_compute_evidence().is_none());
+        drop(live);
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn invalid_input_or_failed_graph_closes_every_peer_before_sending_rows() {
-        for case in 0..4 {
+        for case in 0..5 {
             let (a, pa) = LocalDecoder::pair();
             let (b, pb) = LocalDecoder::pair();
             a.input.send(vec![1]).unwrap();
@@ -319,7 +385,8 @@ mod tests {
                 .unwrap();
             let result = drive_batch(&[pa, pb], |_| match case {
                 2 => Err(fail("failed graph")),
-                3 => Ok(vec![0.0; VOCAB_SIZE]),
+                3 => Ok((vec![0.0; VOCAB_SIZE], None)),
+                4 => Ok((vec![0.0; VOCAB_SIZE * 2], Some(vec![]))),
                 _ => panic!("invalid inputs reached graph"),
             });
             assert!(result.is_err());
