@@ -1,4 +1,4 @@
-name: Windows CUDA object handoff
+name: Windows CUDA native split build
 
 on:
   push:
@@ -14,15 +14,18 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: CUDA sample on worker ${{ matrix.part }}
+    name: CUDA build on worker ${{ matrix.part }}
     runs-on: windows-2022
-    timeout-minutes: 10
+    timeout-minutes: 62
     strategy:
       matrix:
-        part: [0, 1]
+        include:
+          - {part: 0, peer: 1}
+          - {part: 1, peer: 0}
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
+      PREFLIGHT: cuda-preflight-${{ github.run_attempt }}-${{ matrix.peer }}
       HANDOFF: cuda-coff-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v7
@@ -34,6 +37,8 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake --version
           ninja --version
           python --version
@@ -59,6 +64,27 @@ jobs:
           exit /b %errorlevel%
           "@ | Set-Content -Path run-probe.cmd -Encoding ascii
 
+      - name: Check the full compile and link plans
+        shell: cmd
+        run: call run-probe.cmd configure
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cuda-preflight-${{ github.run_attempt }}-${{ matrix.part }}
+          path: ready.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Wait for the matching compiler plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tooling/release-manifest/measure_cuda_plugin.py wait PREFLIGHT
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.PREFLIGHT }}
+          path: peer
+
       - name: Compile the assigned units
         shell: cmd
         run: call run-probe.cmd ${{ matrix.part }}
@@ -76,23 +102,7 @@ jobs:
         if: matrix.part == 1
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: pwsh
-        run: |
-          $endpoint = "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/artifacts?name=$env:HANDOFF"
-          $stop = [DateTime]::UtcNow.AddSeconds(150)
-          do {
-            $info = gh api $endpoint | ConvertFrom-Json
-            if ($LASTEXITCODE) { throw 'artifact metadata unavailable' }
-            if ($info.total_count -eq 1) {
-              $item = $info.artifacts[0]
-              if ($item.expired -or $item.name -ne $env:HANDOFF -or $item.workflow_run.head_sha -ne $env:GITHUB_SHA) { throw 'wrong object provenance' }
-              Write-Host "Handoff $($item.id) $($item.digest) $($item.size_in_bytes) bytes"
-              exit 0
-            }
-            if ($info.total_count -gt 1) { throw 'ambiguous handoff' }
-            Start-Sleep -Seconds 5
-          } while ([DateTime]::UtcNow -lt $stop)
-          throw 'handoff timed out'
+        run: python tooling/release-manifest/measure_cuda_plugin.py wait HANDOFF
 
       - uses: actions/download-artifact@v8
         if: matrix.part == 1
@@ -100,7 +110,7 @@ jobs:
           name: ${{ env.HANDOFF }}
           path: incoming
 
-      - name: Check the transfer and the combined library
+      - name: Check the transfer and the linked plugin
         if: matrix.part == 1
         shell: cmd
         run: call run-probe.cmd join
@@ -108,7 +118,19 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: matrix.part == 1
         with:
-          name: cuda-handoff-sample-${{ github.run_attempt }}
+          name: cuda-handoff-full-${{ github.run_attempt }}
           path: report/
           if-no-files-found: error
+          retention-days: 1
+
+      - name: Preserve only measured objects if the link check fails
+        if: failure() && matrix.part == 1
+        uses: actions/upload-artifact@v7
+        with:
+          name: cuda-recovery-${{ github.run_attempt }}
+          path: |
+            local/result.json
+            target/release/build/**/openasr-ggml-build/**/*.cu.obj
+          if-no-files-found: ignore
+          compression-level: 1
           retention-days: 1
