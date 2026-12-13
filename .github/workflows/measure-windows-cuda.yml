@@ -1,4 +1,4 @@
-name: Windows CUDA coverage by compute capability
+name: Windows CUDA shared native code and one PTX fallback
 
 on:
   push:
@@ -13,16 +13,14 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: CUDA / ${{ matrix.layout }} / ${{ matrix.mode }}
+    name: CUDA / ${{ matrix.layout }} / size
     runs-on: windows-2022
     timeout-minutes: 350
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        include:
-          - { layout: share89, mode: compact, cuda: "12.6.3" }
-          - { layout: major, mode: default, cuda: "12.8.1" }
+        layout: [shared, keep86]
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
@@ -46,17 +44,67 @@ jobs:
       - name: Install the Windows release toolkit
         uses: ./.github/actions/install-cuda-toolkit-windows
         with:
-          cuda: ${{ matrix.cuda }}
+          cuda: "12.8.1"
           method: network
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
-      - name: Compile one Windows plugin
-        run: python -u tooling/release-manifest/measure_cuda_plugin.py ${{ matrix.layout }} ${{ matrix.mode }}
+      - name: Compile ada86
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py ada86 size
 
       - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
         with:
-          name: unsigned-cuda-${{ matrix.layout }}-${{ matrix.mode }}
-          path: measurement/
+          name: unsigned-cuda-ada86-size
+          path: measurement/ada86/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile lean
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py lean size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-lean-size
+          path: measurement/lean/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile ada89
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py ada89 size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-ada89-size
+          path: measurement/ada89/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile adapair
+        if: matrix.layout == 'shared'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py adapair size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'shared'
+        with:
+          name: unsigned-cuda-adapair-size
+          path: measurement/adapair/
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Compile keep86
+        if: matrix.layout == 'keep86'
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py keep86 size
+
+      - uses: actions/upload-artifact@v7
+        if: matrix.layout == 'keep86'
+        with:
+          name: unsigned-cuda-keep86-size
+          path: measurement/keep86/
           if-no-files-found: error
           retention-days: 1

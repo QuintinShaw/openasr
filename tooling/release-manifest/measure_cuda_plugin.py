@@ -24,6 +24,11 @@ def targets(layout: str) -> list[str]:
     standard = arches[:-1]
     pair = ["86", "89"]
     return {
+        "ada86": ["86"],
+        "ada89": ["89"],
+        "adapair": pair,
+        "lean": [arch for arch in arches if arch not in pair],
+        "keep86": [arch for arch in arches if arch != "89"],
         "all": arches,
         "standard": standard,
         "share89": [arch for arch in standard if arch != "89"],
@@ -35,21 +40,43 @@ def targets(layout: str) -> list[str]:
     }[layout]
 
 
+def compile_times(release: Path) -> list[dict]:
+    (log,) = (release / "build").glob(
+        "openasr-plugin-build-*/out/openasr-ggml-build/.ninja_log"
+    )
+    phases = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        if line.startswith("#"):
+            continue
+        start, end, _, item, _ = line.split("\t")
+        if item.endswith((".cu.obj", ".cu.o")):
+            phases.append(
+                {"file": Path(item).name, "start_ms": int(start), "end_ms": int(end)}
+            )
+    print(len(phases), "CUDA source files")
+    return phases
+
+
 def main() -> None:
     layout, mode = sys.argv[1:]
     arches = targets(layout)
     nvcc = subprocess.check_output(["nvcc", "--version"], text=True).strip()
-    expected = "12.8" if "120" in arches else "12.6"
+    expected = "12.8" if "120" in arches or mode == "size" else "12.6"
     if f"release {expected}," not in nvcc:
         raise ValueError(f"expected CUDA {expected}, got {nvcc}")
     if os.environ.get("NVCC_PREPEND_FLAGS") or os.environ.get("NVCC_APPEND_FLAGS"):
         raise ValueError("unexpected external compiler override")
-    if mode == "compact" and expected == "12.6":
+    requested = list(arches)
+    if mode == "size":
+        os.environ["NVCC_PREPEND_FLAGS"] = "--compress-mode=size"
+        # Keep native code per selected CC and one portable fallback.
+        requested = [arches[0]] + [a + "-real" for a in arches[1:]]
+    elif mode == "compact" and expected == "12.6":
         os.environ["NVCC_PREPEND_FLAGS"] = "-Xfatbin=-compress-all"
     elif mode != "default":
         raise ValueError("unknown compiler option")
     print(nvcc, mode, flush=True)
-    os.environ["OPENASR_CUDA_GPU_TARGETS"] = ";".join(arches)
+    os.environ["OPENASR_CUDA_GPU_TARGETS"] = ";".join(requested)
     print("CUDA targets", arches, flush=True)
     started = time.monotonic()
     command = [
@@ -81,7 +108,7 @@ def main() -> None:
     elapsed = time.monotonic() - started
     pack = release / "openasr-backend-packs/cuda"
     manifest = json.loads((pack / "openasr-backend-build-v1.json").read_bytes())
-    if manifest["backend_targets"]["cuda"] != ["sm_" + arch for arch in arches]:
+    if manifest["backend_targets"]["cuda"] != ["sm_" + arch for arch in requested]:
         raise ValueError("compiled target list differs from request")
     plugin = pack / "ggml-cuda.dll"
     with plugin.open("rb") as src:
@@ -102,6 +129,8 @@ def main() -> None:
         "image": os.environ.get("ImageVersion"),
         "cpus": os.cpu_count(),
         "arches": arches,
+        "cmake_targets": requested,
+        "profile": compile_times(release),
         "nvcc": nvcc,
         "layout": layout,
         "mode": mode,
@@ -115,8 +144,8 @@ def main() -> None:
         while block := src.read(1024 * 1024):
             digest.update(block)
         result["sha256"] = digest.hexdigest()
-    output = Path("measurement")
-    output.mkdir()
+    output = Path("measurement") / layout
+    output.mkdir(parents=True)
     shutil.copyfile(plugin, output / plugin.name)
     inspector = shutil.which("cuobjdump")
     if inspector:
@@ -140,3 +169,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    Path("target").rename("cold-" + sys.argv[1])
