@@ -24,6 +24,10 @@ def targets(layout: str) -> list[str]:
     standard = arches[:-1]
     pair = ["86", "89"]
     return {
+        "genptx": [arch for arch in arches if arch not in pair],
+        "genreal": [arch for arch in arches if arch not in pair],
+        "twoptx": arches[:2],
+        "exactreal": arches,
         "ada86": ["86"],
         "ada89": ["89"],
         "adapair": pair,
@@ -61,13 +65,18 @@ def main() -> None:
     layout, mode = sys.argv[1:]
     arches = targets(layout)
     nvcc = subprocess.check_output(["nvcc", "--version"], text=True).strip()
-    expected = "12.8" if "120" in arches or mode == "size" else "12.6"
+    expected = (
+        "12.8" if "120" in arches or mode in ("real", "virtual", "size") else "12.6"
+    )
     if f"release {expected}," not in nvcc:
         raise ValueError(f"expected CUDA {expected}, got {nvcc}")
     if os.environ.get("NVCC_PREPEND_FLAGS") or os.environ.get("NVCC_APPEND_FLAGS"):
         raise ValueError("unexpected external compiler override")
     requested = list(arches)
-    if mode == "size":
+    if mode in ("real", "virtual"):
+        os.environ["NVCC_PREPEND_FLAGS"] = "--compress-mode=size"
+        requested = [arch + "-" + mode for arch in arches]
+    elif mode == "size":
         os.environ["NVCC_PREPEND_FLAGS"] = "--compress-mode=size"
         # Keep native code per selected CC and one portable fallback.
         requested = [arches[0]] + [a + "-real" for a in arches[1:]]

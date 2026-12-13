@@ -1,4 +1,4 @@
-name: Windows CUDA shared native code and one PTX fallback
+name: Windows CUDA native and PTX cost comparison
 
 on:
   push:
@@ -13,14 +13,9 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: CUDA / ${{ matrix.layout }} / size
+    name: Compare four CUDA builds on one runner
     runs-on: windows-2022
     timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      max-parallel: 2
-      matrix:
-        layout: [shared, keep86]
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
@@ -49,62 +44,42 @@ jobs:
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
-      - name: Compile ada86
-        if: matrix.layout == 'shared'
-        run: python -u tooling/release-manifest/measure_cuda_plugin.py ada86 size
+      - name: Compile genptx
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py genptx virtual
 
       - uses: actions/upload-artifact@v7
-        if: matrix.layout == 'shared'
         with:
-          name: unsigned-cuda-ada86-size
-          path: measurement/ada86/
+          name: unsigned-cuda-genptx-virtual
+          path: measurement/genptx/
           if-no-files-found: error
           retention-days: 1
 
-      - name: Compile lean
-        if: matrix.layout == 'shared'
-        run: python -u tooling/release-manifest/measure_cuda_plugin.py lean size
+      - name: Compile genreal
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py genreal real
 
       - uses: actions/upload-artifact@v7
-        if: matrix.layout == 'shared'
         with:
-          name: unsigned-cuda-lean-size
-          path: measurement/lean/
+          name: unsigned-cuda-genreal-real
+          path: measurement/genreal/
           if-no-files-found: error
           retention-days: 1
 
-      - name: Compile ada89
-        if: matrix.layout == 'shared'
-        run: python -u tooling/release-manifest/measure_cuda_plugin.py ada89 size
+      - name: Compile twoptx
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py twoptx virtual
 
       - uses: actions/upload-artifact@v7
-        if: matrix.layout == 'shared'
         with:
-          name: unsigned-cuda-ada89-size
-          path: measurement/ada89/
+          name: unsigned-cuda-twoptx-virtual
+          path: measurement/twoptx/
           if-no-files-found: error
           retention-days: 1
 
-      - name: Compile adapair
-        if: matrix.layout == 'shared'
-        run: python -u tooling/release-manifest/measure_cuda_plugin.py adapair size
+      - name: Compile exactreal
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py exactreal real
 
       - uses: actions/upload-artifact@v7
-        if: matrix.layout == 'shared'
         with:
-          name: unsigned-cuda-adapair-size
-          path: measurement/adapair/
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Compile keep86
-        if: matrix.layout == 'keep86'
-        run: python -u tooling/release-manifest/measure_cuda_plugin.py keep86 size
-
-      - uses: actions/upload-artifact@v7
-        if: matrix.layout == 'keep86'
-        with:
-          name: unsigned-cuda-keep86-size
-          path: measurement/keep86/
+          name: unsigned-cuda-exactreal-real
+          path: measurement/exactreal/
           if-no-files-found: error
           retention-days: 1
