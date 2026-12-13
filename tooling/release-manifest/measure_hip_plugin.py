@@ -23,6 +23,15 @@ def targets(layout: str) -> list[str]:
     if len(arches) != 14 or len(set(arches)) != len(arches):
         raise ValueError("unexpected HIP matrix")
     generic = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
+    if layout in ("rdna2plain", "rdna2once"):
+        return generic[:1]
+    early = sorted(arch for arch in arches if arch.startswith("gfx103"))
+    if early != ["gfx1030", "gfx1031", "gfx1032", "gfx1035"]:
+        raise ValueError("unexpected RDNA2 targets")
+    if layout in ("rdna2a", "rdna2b", "rdna2pair"):
+        return {"rdna2a": early[:1], "rdna2b": early[1:2], "rdna2pair": early[:2]}[
+            layout
+        ]
     if layout == "generic":
         return generic
     if layout == "mixed":
@@ -114,6 +123,75 @@ def device_macros(arches: list[str]) -> dict[str, list[str]]:
     return records
 
 
+def bundle_digests(path: Path) -> list[str]:
+    # Map a compiler-produced COFF section to the linked PE without executing it.
+    data = path.read_bytes()
+    hashes = []
+    index = 0
+    while (index := data.find(b"CCOB", index)) >= 0:
+        ver = int.from_bytes(data[index + 4 : index + 6], "little")
+        codec = int.from_bytes(data[index + 6 : index + 8], "little")
+        if ver in (2, 3) and codec in (0, 1):
+            width = 4 if ver == 2 else 8
+            n = int.from_bytes(data[index + 8 : index + 8 + width], "little")
+            if 16 + 2 * width < n <= len(data) - index:
+                hashes.append(hashlib.sha256(data[index : index + n]).hexdigest())
+                index += n
+                continue
+        index += 4
+    return hashes
+
+
+def profile(release: Path) -> dict:
+    (log,) = (release / "build").glob(
+        "openasr-plugin-build-*/out/openasr-ggml-build/.ninja_log"
+    )
+    phases = []
+    for line in log.read_text(encoding="utf-8").splitlines():
+        if line.startswith("#"):
+            continue
+        start, end, _, item, _ = line.split("\t")
+        out = log.parent / item
+        rel = item.replace("\\", "/")
+        if not rel.endswith((".cu.obj", ".cu.o")):
+            continue
+        phases.append(
+            {
+                "file": out.name,
+                "start_ms": int(start),
+                "end_ms": int(end),
+                "size": out.stat().st_size,
+                "bundles": bundle_digests(out),
+            }
+        )
+    print(
+        len(phases),
+        "CUDA source files",
+        sum(len(row["bundles"]) for row in phases),
+        "offload bundles",
+    )
+    return {
+        "tasks": phases,
+        "ninja_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
+    }
+
+
+def generic_flags(layout: str, macros: dict[str, list[str]]) -> str:
+    if layout != "rdna2once":
+        return ""
+    if "#define __gfx10_3_generic__ 1" not in macros["gfx10-3-generic"]:
+        raise ValueError("unsupported generic compiler macro")
+    # ggml currently recognizes RDNA2 by individual processor macros only.
+    header = Path("target/rdna2.h").resolve()
+    header.write_text(
+        "#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx10_3_generic__)\n#define RDNA2 1\n#endif\n",
+        encoding="ascii",
+    )
+    if " " in str(header):
+        raise ValueError("unsupported path with spaces")
+    return " -include" + header.as_posix()
+
+
 def main() -> None:
     layout = sys.argv[1]
     arches = targets(layout)
@@ -123,6 +201,8 @@ def main() -> None:
     os.environ["OPENASR_HIP_GPU_TARGETS"] = ";".join(arches)
     print("HIP targets", arches, flush=True)
     macros = device_macros(arches)
+    os.environ["CXXFLAGS"] += generic_flags(layout, macros)
+    os.environ["CMAKE_EXPORT_COMPILE_COMMANDS"] = "ON"
     started = time.monotonic()
     command = [
         "cargo",
@@ -176,7 +256,9 @@ def main() -> None:
         "arches": arches,
         "layout": layout,
         "device_macros": macros,
-        "compression": os.environ["CXXFLAGS"],
+        "compression": "--offload-compress",
+        "rdna2_mapping": layout == "rdna2once",
+        "profile": profile(release),
         "bundle_version": compressed_bundles(plugin),
         "build_seconds": elapsed,
         "dll_bytes": plugin.stat().st_size,
@@ -187,8 +269,8 @@ def main() -> None:
         while block := src.read(1024 * 1024):
             digest.update(block)
         result["sha256"] = digest.hexdigest()
-    output = Path("measurement")
-    output.mkdir()
+    output = Path("measurement") / layout
+    output.mkdir(parents=True)
     shutil.copyfile(plugin, output / plugin.name)
     for name in ("openasr-backend-host-abi-v1.json", "openasr-backend-build-v1.json"):
         shutil.copyfile(pack / name, output / name)
@@ -202,3 +284,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    Path("target").rename("cold-" + sys.argv[1])
