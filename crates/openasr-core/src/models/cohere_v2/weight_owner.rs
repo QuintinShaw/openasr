@@ -21,7 +21,9 @@ use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::system_memory_owner::SystemMemoryOwner;
 
 const COHERE_V2_WEIGHT_OWNER_MAX_IDLE_ENTRIES: usize = 2;
-const COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY: usize = 2;
+// Each owner binds a full pack on the selected device. Slice workers can
+// prepare audio concurrently, but must not duplicate the pack on that lane.
+const COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY: usize = 1;
 
 type CohereV2WeightOwnerKey = (PackContentKey, ExecutionLaneKey);
 type CohereV2WeightOwnerActor =
