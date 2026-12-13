@@ -1,4 +1,4 @@
-name: Windows CUDA kernel shortlist
+name: Windows CUDA native family candidate
 
 on:
   push:
@@ -13,9 +13,9 @@ permissions:
 jobs:
   native:
     if: github.repository == 'QuintinShaw/openasr'
-    name: Three kernels, three code layouts
+    name: Four native architectures in one DLL
     runs-on: windows-2022
-    timeout-minutes: 12
+    timeout-minutes: 115
     env:
       OPENASR_GGML_NATIVE: "0"
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: msvc-v143
@@ -28,7 +28,10 @@ jobs:
       - name: Prepare build tools
         shell: pwsh
         run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y }
+          rustc --version
           cmake --version
           ninja --version
           python --version
@@ -41,22 +44,12 @@ jobs:
           sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "nvml_dev"]'
           use-github-cache: true
 
-      - name: Compile three representative source files
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%I in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%I"
-          if not defined VSPATH exit /b 1
-          call "%VSPATH%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
-          if errorlevel 1 exit /b 1
-          where cl
-          where nvcc
-          python -u tooling/release-manifest/measure_cuda_plugin.py
+      - name: Build one measured candidate
+        run: python -u tooling/release-manifest/measure_cuda_plugin.py family real
 
-      - name: Save measured objects
-        if: always()
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
-          name: cuda-kernel-probes
-          path: measurement/
-          if-no-files-found: warn
+          name: unsigned-cuda-family-real
+          path: measurement/family/
+          if-no-files-found: error
           retention-days: 1
