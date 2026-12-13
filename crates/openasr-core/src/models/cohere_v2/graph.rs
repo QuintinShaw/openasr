@@ -526,7 +526,10 @@ impl AttentionCache {
             g.add_kv_write_root(write_k)?;
             g.add_kv_write_root(write_v)?;
         }
-        g.prepare_side_effects_for_upload()?;
+        // The write roots already retain the cross KV. Reuse temporary
+        // projections after each layer's copies instead of reserving their
+        // combined size for the lifetime of the entire batch.
+        g.prepare_one_shot_outputs_for_upload(&[])?;
         if lanes == 1 {
             g.set_f32_slice(audio, &encoded[0], "cohere_v2_context")?;
         } else {
