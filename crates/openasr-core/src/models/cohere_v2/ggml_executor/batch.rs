@@ -1,6 +1,6 @@
 //! Join ready slices from a single longform request on the pinned weight owner.
 //! The first encoder is the admission window. Never wait to fill a batch.
-use super::super::runtime_contract::CohereV2ExecutionMetadata;
+use super::super::runtime_contract::{CohereV2ExecutionMetadata, VOCAB_SIZE};
 use super::{
     ADAPTER_ID, CohereV2WeightOwner, CohereV2WeightOwnerPool, EXECUTOR_ID, SliceAudio, graph,
     graph_error, prepare_decoder,
@@ -79,6 +79,37 @@ impl Seq2SeqGreedyDecodeStepExecutor for LocalDecoder {
     }
 }
 
+impl LocalDecoder {
+    fn pair() -> (Self, Port) {
+        let (input, tokens) = sync_channel(1);
+        let (logits, output) = sync_channel(1);
+        (
+            Self { input, output },
+            Port {
+                input: tokens,
+                output: logits,
+            },
+        )
+    }
+
+    // The actor may still be decoding a peer when this slice ends. Close
+    // our port before joining, including when a caller's observer unwinds.
+    // Only then can the checkout return or the attempt roll back.
+    fn with_owner<T, E>(
+        mut self,
+        decode: impl FnOnce(&mut Self) -> Result<T, E>,
+        join: impl FnOnce() -> Result<(), E>,
+    ) -> Result<T, E> {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&mut self)));
+        drop(self);
+        let owner_result = join();
+        match result {
+            Ok(decoded) => owner_result.and(decoded),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+}
+
 impl PendingSlices {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn execute(
@@ -101,16 +132,11 @@ impl PendingSlices {
             .concurrent_slice_width
             .min(graph::MAX_LANES);
         let resident = audio.state.cross_attention.resident_positions;
-        let (input, tokens) = sync_channel(1);
-        let (logits, output) = sync_channel(1);
-        let mut local = LocalDecoder { input, output };
+        let (mut local, port) = LocalDecoder::pair();
         let slice = Slice {
             audio,
             context: context.clone(),
-            port: Port {
-                input: tokens,
-                output: logits,
-            },
+            port,
         };
 
         let mut pending = self
@@ -158,12 +184,7 @@ impl PendingSlices {
             batch.run(owner, first)
         })
         .map_err(fail)?;
-        let result = decode(&mut local);
-        // End of stream is per-slice. Close the input before joining, including
-        // on cancellation, so the actor can finish any remaining slices.
-        drop(local);
-        task.join().map_err(fail)??;
-        result
+        local.with_owner(|decoder| decode(decoder), || task.join().map_err(fail)?)
     }
 }
 
@@ -213,31 +234,122 @@ impl Batch {
             }
             return Ok(());
         }
-        loop {
-            let inputs: Vec<_> = ports.iter().map(|p| p.input.recv().ok()).collect();
-            let Some(n) = inputs.iter().flatten().next().map(Vec::len) else {
-                return Ok(());
-            };
-            if n == 0 || inputs.iter().flatten().any(|ids| ids.len() != n) {
-                return Err(fail("incompatible decoder input lengths"));
+        drive_batch(&ports, |column| {
+            graph::decode_batch(&mut owner.runner, &owner.weights, &mut cache, column)
+                .map_err(graph_error)
+        })
+    }
+}
+
+fn drive_batch(
+    ports: &[Port],
+    mut step: impl FnMut(&[i32]) -> Result<Vec<f32>, GgmlAsrExecutionError>,
+) -> Result<(), GgmlAsrExecutionError> {
+    let mut column = vec![0; ports.len()];
+    loop {
+        let inputs: Vec<_> = ports.iter().map(|p| p.input.recv().ok()).collect();
+        let Some(n) = inputs.iter().flatten().next().map(Vec::len) else {
+            return Ok(());
+        };
+        if n == 0 || inputs.iter().flatten().any(|ids| ids.len() != n) {
+            return Err(fail("incompatible decoder input lengths"));
+        }
+        let mut logits = Vec::new();
+        for i in 0..n {
+            // Closed ports stay closed. Their padding can only affect their own KV.
+            for (token, ids) in column.iter_mut().zip(&inputs) {
+                *token = ids.as_ref().map_or(0, |ids| ids[i]);
             }
-            let mut logits = Vec::new();
-            for i in 0..n {
-                // A closed port is never reused. Its padding writes only to
-                // the finished lane and no logits are sent to that caller.
-                let column: Vec<_> = inputs
-                    .iter()
-                    .map(|ids| ids.as_ref().map_or(0, |ids| ids[i]))
-                    .collect();
-                logits =
-                    graph::decode_batch(&mut owner.runner, &owner.weights, &mut cache, &column)
-                        .map_err(graph_error)?;
-            }
-            for ((port, ids), row) in ports.iter().zip(&inputs).zip(logits.chunks_exact(16384)) {
-                if ids.is_some() {
-                    let _ = port.output.send(row.to_vec());
-                }
+            logits = step(&column)?;
+        }
+        if logits.len() != ports.len() * VOCAB_SIZE {
+            return Err(fail("invalid shared decoder logits"));
+        }
+        for ((port, ids), row) in ports
+            .iter()
+            .zip(&inputs)
+            .zip(logits.chunks_exact(VOCAB_SIZE))
+        {
+            if ids.is_some() {
+                let _ = port.output.send(row.to_vec());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::TryRecvError;
+
+    #[test]
+    fn batch_keeps_prompts_and_finished_lanes_separate() {
+        let (a, pa) = LocalDecoder::pair();
+        let (b, pb) = LocalDecoder::pair();
+        let worker = std::thread::spawn(move || {
+            let mut columns = Vec::new();
+            drive_batch(&[pa, pb], |tokens| {
+                columns.push(tokens.to_vec());
+                Ok(tokens
+                    .iter()
+                    .flat_map(|&id| std::iter::repeat_n(id as f32, VOCAB_SIZE))
+                    .collect())
+            })
+            .unwrap();
+            columns
+        });
+        a.input.send(vec![3, 4]).unwrap();
+        b.input.send(vec![7, 9]).unwrap();
+        assert_eq!(a.output.recv().unwrap(), vec![4.0; VOCAB_SIZE]);
+        assert_eq!(b.output.recv().unwrap(), vec![9.0; VOCAB_SIZE]);
+        drop(a);
+        b.input.send(vec![11]).unwrap();
+        assert_eq!(b.output.recv().unwrap(), vec![11.0; VOCAB_SIZE]);
+        drop(b);
+        assert_eq!(worker.join().unwrap(), [[3, 7], [4, 9], [0, 11]]);
+    }
+
+    #[test]
+    fn invalid_input_or_failed_graph_closes_every_peer_before_sending_rows() {
+        for case in 0..4 {
+            let (a, pa) = LocalDecoder::pair();
+            let (b, pb) = LocalDecoder::pair();
+            a.input.send(vec![1]).unwrap();
+            b.input
+                .send(match case {
+                    0 => vec![],
+                    1 => vec![1, 2],
+                    _ => vec![1],
+                })
+                .unwrap();
+            let result = drive_batch(&[pa, pb], |_| match case {
+                2 => Err(fail("failed graph")),
+                3 => Ok(vec![0.0; VOCAB_SIZE]),
+                _ => panic!("invalid inputs reached graph"),
+            });
+            assert!(result.is_err());
+            for output in [a.output, b.output] {
+                assert_eq!(output.try_recv(), Err(TryRecvError::Disconnected));
+            }
+        }
+    }
+
+    #[test]
+    fn leader_unwind_closes_its_port_and_finishes_the_owner_before_resuming() {
+        let (caller, port) = LocalDecoder::pair();
+        let joined = std::cell::Cell::new(false);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _: Result<(), &str> = caller.with_owner(
+                |_| panic!("observer"),
+                || {
+                    assert_eq!(port.input.try_recv(), Err(TryRecvError::Disconnected));
+                    joined.set(true);
+                    Err("actor failed too")
+                },
+            );
+        }))
+        .unwrap_err();
+        assert!(joined.get());
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"observer"));
     }
 }

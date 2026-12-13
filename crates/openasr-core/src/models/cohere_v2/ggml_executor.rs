@@ -1,6 +1,7 @@
 use super::{
     graph,
     prepared_runtime::PreparedRuntime,
+    runtime_contract::VOCAB_SIZE,
     weight_owner::{CohereV2WeightOwner, CohereV2WeightOwnerPool},
 };
 use crate::api::backend::Transcription;
@@ -80,7 +81,7 @@ fn verbatim_decode_config(
     }
     let lookup = |s: &str| {
         token_id(s)
-            .filter(|&id| id < 16384)
+            .filter(|&id| id < VOCAB_SIZE as u32)
             .ok_or_else(|| format!("missing or out-of-range Cohere v2 prompt token '{s}'"))
     };
     let prompt = [
@@ -96,7 +97,7 @@ fn verbatim_decode_config(
     .collect::<Result<Vec<_>, _>>()?;
     Ok(BuiltinSeq2SeqDecodePolicyConfigInput {
         eot_token_id: lookup("<|endoftext|>")?,
-        vocab_size: 16384,
+        vocab_size: VOCAB_SIZE,
         max_generated_tokens: graph::MAX_POSITIONS - prompt.len(),
         initial_prompt_tokens: prompt,
     })

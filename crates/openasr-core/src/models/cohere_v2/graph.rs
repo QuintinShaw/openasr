@@ -7,6 +7,8 @@ use crate::ggml_runtime::{
 use crate::nn::decoder::Seq2SeqReusableDecodeGraph;
 use crate::nn::norm::{RmsNormSteps, apply_rms_norm};
 
+use super::runtime_contract::VOCAB_SIZE;
+
 type Result<T> = std::result::Result<T, Error>;
 const EPS: f32 = 2.441_406_3e-10;
 
@@ -651,7 +653,7 @@ pub(super) fn decode(
             .collect::<Vec<_>>();
         g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
     }
-    let output = g.compute_output_f32_with_evidence(logits, 16384)?;
+    let output = g.compute_output_f32_with_evidence(logits, VOCAB_SIZE)?;
     cache.positions = total;
     Ok(output.into_parts())
 }
@@ -862,7 +864,7 @@ fn decode_incremental(
     let mut causal = vec![f32::NEG_INFINITY; span];
     causal[..=past].fill(0.0);
     g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
-    g.compute_output_f32_with_evidence(logits, 16384 * lanes)
+    g.compute_output_f32_with_evidence(logits, VOCAB_SIZE * lanes)
 }
 
 /// One input per independent slice. Host policies retain their own token
@@ -875,7 +877,7 @@ pub(super) fn decode_batch(
 ) -> Result<Vec<f32>> {
     if cache.positions >= MAX_POSITIONS
         || tokens.len() != cache.lanes
-        || tokens.iter().any(|id| !(0..16384).contains(id))
+        || tokens.iter().any(|id| !(0..VOCAB_SIZE as i32).contains(id))
     {
         return Err(Error::UnsupportedInputs {
             reason: "invalid Cohere v2 decoder batch",
@@ -977,15 +979,20 @@ fn decode_block(
         )?;
         g.set_f32_slice(block.masks[i], &mask, "cohere_v2_causal")?;
     }
-    let (rows, inputs) = g.compute_greedy_block(block.logits, block.used_tokens, 16384, count)?;
-    if inputs.first() != Some(&token) || inputs.iter().any(|&id| !(0..16384).contains(&id)) {
+    let (rows, inputs) =
+        g.compute_greedy_block(block.logits, block.used_tokens, VOCAB_SIZE, count)?;
+    if inputs.first() != Some(&token)
+        || inputs
+            .iter()
+            .any(|&id| !(0..VOCAB_SIZE as i32).contains(&id))
+    {
         return Err(Error::UnsupportedInputs {
             reason: "greedy block produced an invalid decoder input",
         });
     }
     let (values, witnesses) = rows.into_parts();
     let mut witnesses = witnesses.unwrap_or_default().into_iter();
-    for (row, id) in values.chunks_exact(16384).zip(inputs) {
+    for (row, id) in values.chunks_exact(VOCAB_SIZE).zip(inputs) {
         cache
             .pending
             .push_back((id, (row.to_vec(), witnesses.next())));

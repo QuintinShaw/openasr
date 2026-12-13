@@ -63,6 +63,7 @@ const MAX_HEADS: usize = 1_024;
 const MAX_FFN_DIM: usize = 262_144;
 const MAX_MELS: usize = 4_096;
 const MAX_CONTEXT: usize = 1_048_576;
+pub(super) const VOCAB_SIZE: usize = 16_384;
 const MAX_SUBSAMPLING_CHANNELS: usize = 16_384;
 
 // Verified against both official checkpoint tokenizers:
@@ -290,7 +291,7 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
         && encoder_ffn_dim == 2304
         && decoder_layers == 4;
     if !(full || nano)
-        || vocab_size != 16_384
+        || vocab_size != VOCAB_SIZE
         || encoder_conv_kernel != 9
         || encoder_subsampling_channels != 256
         || encoder_subsampling_factor != 8
