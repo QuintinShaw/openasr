@@ -649,6 +649,14 @@ executable are not time-evicted. Quantized-weight padding memset uses the
 per-thread stream rather than a blocking legacy-stream `cudaMemset`, which
 is illegal while another stream is capturing.
 
+Full diagnostic traces check the native capture flag and backend state
+before and after each direct one-shot compute. A fresh graph with capture
+disallowed must report an untracked pair, complete exactly one compute
+and be dropped in the same trace. This exception requires another graph
+to complete a verified executable replay. Missing observations, a repeated
+sequence or an abandoned replay cannot establish that proof. Ordinary
+transcription skips these additional one-shot probes.
+
 For HIP, `CaptureCompatibility` must describe the current capture-on lane. A
 compact or reusable output plan remains unsupported until production-shape
 persistent input/output and KV evidence passes with capture enabled. If the

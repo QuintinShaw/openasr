@@ -53,6 +53,9 @@ struct ArtifactSelectionEvidenceRef {
 
 #[derive(Default)]
 struct ArtifactCaptureLifecycleState {
+    fresh_direct: bool,
+    dropped: bool,
+    poisoned: bool,
     capture_supported: Option<bool>,
     graph_tracked: Option<bool>,
     capture_enabled: Option<bool>,
@@ -63,8 +66,24 @@ struct ArtifactCaptureLifecycleState {
     capture_before_computes: BTreeSet<u64>,
     capture_after_computes: BTreeSet<u64>,
     last_capture_phase: Option<openasr_core::GgmlCaptureObservationPhase>,
-    computed: bool,
-    active_compute: Option<u64>,
+    last_started: u64,
+    // A replay is evidence only once this same compute completes.
+    active_compute: Option<(u64, bool)>,
+}
+
+impl ArtifactCaptureLifecycleState {
+    fn is_observed_one_shot(&self) -> bool {
+        self.fresh_direct
+            && self.dropped
+            && !self.poisoned
+            && self.last_started == 1
+            && self.capture_supported == Some(true)
+            && self.graph_tracked == Some(false)
+            && !self.capture_before_pending
+            && self.capture_before_computes.len() == 1
+            && self.capture_before_computes.contains(&1)
+            && self.capture_after_computes == self.capture_before_computes
+    }
 }
 
 fn validate_artifact_capture_lifecycle(
@@ -78,10 +97,16 @@ fn validate_artifact_capture_lifecycle(
         &event.kind,
         Kind::Created { .. } | Kind::ExistingGraphObserved { .. }
     ) {
-        if states
-            .insert(key, ArtifactCaptureLifecycleState::default())
-            .is_some()
-        {
+        let state = ArtifactCaptureLifecycleState {
+            fresh_direct: matches!(
+                event.kind,
+                Kind::Created {
+                    scheduler_enabled: false
+                }
+            ),
+            ..Default::default()
+        };
+        if states.insert(key, state).is_some() {
             bail!("runtime trace attaches one graph generation more than once");
         }
         return Ok(());
@@ -89,6 +114,9 @@ fn validate_artifact_capture_lifecycle(
     let state = states
         .get_mut(&key)
         .ok_or_else(|| anyhow::anyhow!("runtime lifecycle event precedes graph attachment"))?;
+    if state.dropped || (state.poisoned && !matches!(event.kind, Kind::Dropped)) {
+        bail!("runtime trace uses a dropped or poisoned graph");
+    }
     match &event.kind {
         Kind::CaptureStateObserved {
             phase,
@@ -97,7 +125,8 @@ fn validate_artifact_capture_lifecycle(
             capture_enabled,
             executable_present,
         } => {
-            if (*graph_tracked && (!*capture_supported || capture_enabled.is_none()))
+            if (state.last_started > 0 && state.capture_supported.is_none())
+                || (*graph_tracked && (!*capture_supported || capture_enabled.is_none()))
                 || (!*graph_tracked && capture_enabled.is_some())
                 || (*executable_present && (!*graph_tracked || *capture_enabled != Some(true)))
                 || state
@@ -121,7 +150,7 @@ fn validate_artifact_capture_lifecycle(
                     state.capture_before_pending = true;
                 }
                 openasr_core::GgmlCaptureObservationPhase::AfterCompute => {
-                    let compute_sequence = state.active_compute.ok_or_else(|| {
+                    let (compute_sequence, _) = state.active_compute.ok_or_else(|| {
                         anyhow::anyhow!("runtime capture-after observation has no active compute")
                     })?;
                     if !state.capture_before_computes.contains(&compute_sequence)
@@ -182,7 +211,7 @@ fn validate_artifact_capture_lifecycle(
             capture_executable_generation,
             ..
         } => {
-            if *compute_sequence == 0
+            if *compute_sequence <= state.last_started
                 || state.active_compute.is_some()
                 || (state.capture_supported.is_some() && !state.capture_before_pending)
                 || *capture_executable_generation != state.capture_generation
@@ -191,28 +220,37 @@ fn validate_artifact_capture_lifecycle(
                     "runtime compute did not consume a capture generation observed in this trace"
                 );
             }
-            state.capture_generation_consumed |= capture_executable_generation.is_some();
             if state.capture_before_pending {
                 state.capture_before_computes.insert(*compute_sequence);
                 state.capture_before_pending = false;
             }
-            state.computed = true;
-            state.active_compute = Some(*compute_sequence);
+            state.last_started = *compute_sequence;
+            state.active_compute =
+                Some((*compute_sequence, capture_executable_generation.is_some()));
         }
         Kind::ComputeCompleted {
             compute_sequence, ..
         } => {
-            if state.active_compute != Some(*compute_sequence)
+            let Some((started, replay)) = state.active_compute.take() else {
+                bail!("runtime trace contains an unmatched compute completion");
+            };
+            if started != *compute_sequence
                 || (state.capture_supported.is_some()
                     && !state.capture_after_computes.contains(compute_sequence))
             {
                 bail!("runtime trace contains an unmatched compute completion");
             }
+            state.capture_generation_consumed |= replay;
+        }
+        Kind::Poisoned { .. } => {
+            state.poisoned = true;
             state.active_compute = None;
         }
-        Kind::Poisoned { .. } => state.active_compute = None,
-        Kind::Dropped if state.active_compute.is_some() => {
-            bail!("runtime trace drops a graph during an active compute");
+        Kind::Dropped => {
+            if state.active_compute.is_some() {
+                bail!("runtime trace drops a graph during an active compute");
+            }
+            state.dropped = true;
         }
         _ => {}
     }
@@ -1532,12 +1570,19 @@ fn validate_strict_runtime_trace(jsonl: &str) -> Result<()> {
             bail!("runtime trace lacks required lifecycle event {required}");
         }
     }
+    if capture_states
+        .values()
+        .any(|state| state.active_compute.is_some() || state.capture_before_pending)
+    {
+        bail!("runtime trace ends with an unfinished compute or unpaired capture observation");
+    }
     let computed_capture_states = capture_states
         .values()
-        .filter(|state| state.computed)
+        .filter(|state| state.last_started > 0)
         .collect::<Vec<_>>();
     let observed_capture_modes = computed_capture_states
         .iter()
+        .filter(|state| !state.is_observed_one_shot())
         .filter_map(|state| {
             state.capture_supported.map(|capture_supported| {
                 (
@@ -1567,7 +1612,16 @@ fn validate_strict_runtime_trace(jsonl: &str) -> Result<()> {
         .any(|state| state.capture_enabled == Some(true) && state.executable_present);
     let capture_generation_consumed = computed_capture_states
         .iter()
-        .any(|state| state.capture_generation_consumed);
+        .any(|state| !state.poisoned && state.capture_generation_consumed);
+    // One-shot encoder/prefill graphs opt out in ggml. A complete untracked
+    // pair may accompany a proven replay, never stand in for one.
+    if computed_capture_states.iter().any(|state| {
+        state.capture_supported == Some(true)
+            && state.graph_tracked == Some(false)
+            && (!state.is_observed_one_shot() || !capture_generation_consumed)
+    }) {
+        bail!("runtime trace lacks paired one-shot observations and a tracked replay");
+    }
     if capture_executable_observed && !capture_generation_consumed {
         bail!(
             "runtime trace observes enabled native capture without a compute that consumed its executable generation"
@@ -2368,6 +2422,17 @@ mod tests {
             "{\"schema\":\"openasr.gpu-correctness-trace.v1\",\"event\":\"top_k\",\"step_index\":0,\"items\":[{\"token_id\":1,\"value\":2.0},{\"token_id\":2,\"value\":1.0}],\"top1_top2_margin\":1.0,\"compute\":{\"graph_instance\":1,\"graph_generation\":2,\"compute_sequence\":2,\"output_generation\":5,\"output_index\":0,\"output_count\":1}}\n"
         );
         validate_strict_runtime_trace(warm).expect("warm native capture observation accepted");
+        let mut states = BTreeMap::new();
+        for line in warm.lines().skip(1).take(5) {
+            let event = serde_json::from_str(line).unwrap();
+            validate_artifact_capture_lifecycle(&mut states, &event).unwrap();
+        }
+        assert!(!states[&(1, 2)].capture_generation_consumed);
+        let poison = serde_json::from_str(
+            r#"{"schema":"openasr.ggml-graph-lifecycle.v1","sequence":6,"provider":"hip","device":"HIP0","graph_instance":1,"graph_generation":2,"event":"poisoned","reason":"compute_failed"}"#,
+        ).unwrap();
+        validate_artifact_capture_lifecycle(&mut states, &poison).unwrap();
+        assert!(!states[&(1, 2)].capture_generation_consumed);
         let missing = warm.replace(
             "{\"schema\":\"openasr.ggml-graph-lifecycle.v1\",\"sequence\":4,\"provider\":\"hip\",\"device\":\"HIP0\",\"graph_instance\":1,\"graph_generation\":2,\"event\":\"capture_executable_observed\",\"capture_executable_generation\":10,\"last_change\":\"instantiated\"}\n",
             "",
@@ -2403,6 +2468,72 @@ mod tests {
         );
         validate_strict_runtime_trace(&one_shot_capture_graph)
             .expect("one-shot graph may create capture while another graph proves consumption");
+
+        let mut one_shot = String::new();
+        for line in one_shot_capture_graph.lines() {
+            let mut event: serde_json::Value = serde_json::from_str(line).unwrap();
+            if event["graph_instance"] == 20 {
+                if event["event"] == "capture_executable_created" {
+                    continue;
+                }
+                if event["event"] == "capture_state_observed" {
+                    event["graph_tracked"] = false.into();
+                    event["executable_present"] = false.into();
+                    event.as_object_mut().unwrap().remove("capture_enabled");
+                }
+            }
+            one_shot.push_str(&event.to_string());
+            one_shot.push('\n');
+        }
+        assert!(
+            validate_strict_runtime_trace(&one_shot).is_err(),
+            "live graph"
+        );
+        one_shot.push_str(concat!(
+            r#"{"schema":"openasr.ggml-graph-lifecycle.v1","sequence":18,"provider":"hip","device":"HIP0","graph_instance":20,"graph_generation":21,"event":"dropped"}"#,
+            "\n"
+        ));
+        validate_strict_runtime_trace(&one_shot).expect("paired one-shot and proven replay");
+        // An unobserved first compute cannot be hidden by repeating its
+        // sequence number or starting observation on a later compute.
+        let rows = one_shot
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        for second in [1, 2] {
+            let mut repeated = String::new();
+            for mut row in rows.clone() {
+                if row["sequence"] == 12 {
+                    for (index, original) in [(12, 13), (13, 16)] {
+                        let mut unobserved = rows
+                            .iter()
+                            .find(|e| e["sequence"] == original)
+                            .unwrap()
+                            .clone();
+                        unobserved["sequence"] = index.into();
+                        repeated.push_str(&format!("{unobserved}\n"));
+                    }
+                }
+                if let Some(sequence @ 12..) = row["sequence"].as_u64() {
+                    row["sequence"] = (sequence + 2).into();
+                    if row.get("compute_sequence").is_some() {
+                        row["compute_sequence"] = second.into();
+                    }
+                }
+                repeated.push_str(&format!("{row}\n"));
+            }
+            assert!(validate_strict_runtime_trace(&repeated).is_err());
+        }
+        for missing in [12, 14] {
+            let partial = one_shot
+                .lines()
+                .filter(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap()["sequence"] != missing
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(validate_strict_runtime_trace(&partial).is_err());
+        }
     }
 
     #[test]

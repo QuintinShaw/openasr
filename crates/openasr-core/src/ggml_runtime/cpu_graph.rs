@@ -43,7 +43,6 @@ use super::{
 // Persistent-only CUDA/HIP capture is an internal cgraph flag.
 unsafe extern "C" {
     fn ggml_graph_set_capture_allowed(cgraph: *mut c_void, allowed: bool);
-    #[cfg(test)]
     fn ggml_graph_capture_allowed(cgraph: *mut c_void) -> bool;
 }
 use crate::device::execution_policy::{ExecutionCandidateFailure, ExecutionPlacement};
@@ -2260,6 +2259,59 @@ impl GgmlGraphLifecycleState {
             && (self.skip_further_native_capture || self.capture_is_settled_unsupported())
     }
 
+    fn observe_one_shot_capture(
+        &mut self,
+        observation: super::backend_graph_lifecycle::NativeGraphLifecycleObservation,
+        phase: GgmlNativeGraphObservationPhase,
+        capture_allowed: bool,
+    ) -> Result<(), super::backend_graph_lifecycle::BackendGraphLifecycleError> {
+        use super::backend_graph_lifecycle::BackendGraphLifecycleError;
+
+        // A paired untracked observation is positive evidence only when the
+        // native graph itself opted out. Persistent graphs must still become
+        // tracked after compute, even if they are invoked only once.
+        if capture_allowed
+            || observation.graph_tracked
+            || observation.capture_enabled
+            || observation.executable_generation.is_some()
+            || self.compute_sequence
+                != u64::from(phase == GgmlNativeGraphObservationPhase::AfterCompute)
+        {
+            return Err(BackendGraphLifecycleError::CapturePolicyDrift);
+        }
+        self.record_capture_state(
+            phase,
+            GgmlNativeCaptureState {
+                capture_supported: observation.capture_supported,
+                graph_tracked: observation.graph_tracked,
+                capture_enabled: None,
+                executable_present: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn record_capture_state(
+        &self,
+        phase: GgmlNativeGraphObservationPhase,
+        state: GgmlNativeCaptureState,
+    ) {
+        self.record(super::GgmlGraphLifecycleEventKind::CaptureStateObserved {
+            phase: match phase {
+                GgmlNativeGraphObservationPhase::BeforeCompute => {
+                    super::GgmlCaptureObservationPhase::BeforeCompute
+                }
+                GgmlNativeGraphObservationPhase::AfterCompute => {
+                    super::GgmlCaptureObservationPhase::AfterCompute
+                }
+            },
+            capture_supported: state.capture_supported,
+            graph_tracked: state.graph_tracked,
+            capture_enabled: state.capture_enabled,
+            executable_present: state.executable_present,
+        });
+    }
+
     fn observe_native_capture(
         &mut self,
         observation: super::backend_graph_lifecycle::NativeGraphLifecycleObservation,
@@ -2348,20 +2400,7 @@ impl GgmlGraphLifecycleState {
             (None, None) => None,
         };
 
-        self.record(super::GgmlGraphLifecycleEventKind::CaptureStateObserved {
-            phase: match phase {
-                GgmlNativeGraphObservationPhase::BeforeCompute => {
-                    super::GgmlCaptureObservationPhase::BeforeCompute
-                }
-                GgmlNativeGraphObservationPhase::AfterCompute => {
-                    super::GgmlCaptureObservationPhase::AfterCompute
-                }
-            },
-            capture_supported: next_state.capture_supported,
-            graph_tracked: next_state.graph_tracked,
-            capture_enabled: next_state.capture_enabled,
-            executable_present: next_state.executable_present,
-        });
+        self.record_capture_state(phase, next_state);
         self.capture_state = Some(next_state);
         if let Some((capture_executable_generation, change, existed_before_compute)) =
             executable_event
@@ -8112,11 +8151,14 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         if self.lifecycle.is_none() || self.scheduler.is_some() {
             return Ok(());
         }
-        // One-shot `start_graph` builders opt out of CUDA/HIP capture. HIP
-        // still reports capture_supported; requiring tracking after compute
-        // would fail-close every encoder/prefill graph we intentionally left
-        // uninstantiated.
-        if !self.native_capture_allowed {
+        // Probe one-shot graphs only for full diagnostic traces. Never add a
+        // capture or FFI round trip to ordinary encoder/prefill computation.
+        if !self.native_capture_allowed
+            && !self
+                .lifecycle
+                .as_ref()
+                .is_some_and(|state| state.collector.full_compute_trace_enabled())
+        {
             return Ok(());
         }
         if self
@@ -8146,10 +8188,20 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 addrs.borrow_mut().insert(backend_addr);
             });
         }
-        self.lifecycle
+        let lifecycle = self
+            .lifecycle
             .as_mut()
-            .expect("lifecycle presence checked before native observation")
-            .observe_native_capture(observation, phase)
+            .expect("lifecycle presence checked before native observation");
+        if !self.native_capture_allowed {
+            if !observation.capture_supported {
+                return Ok(());
+            }
+            // SAFETY: this is the same live graph passed to the backend
+            // observer above, before or immediately after synchronous compute.
+            let allowed = unsafe { ggml_graph_capture_allowed(graph.as_ptr()) };
+            return lifecycle.observe_one_shot_capture(observation, phase, allowed);
+        }
+        lifecycle.observe_native_capture(observation, phase)
     }
 
     fn fail_native_graph_lifecycle(
@@ -13426,6 +13478,41 @@ mod tests {
                 GgmlNativeGraphObservationPhase::AfterCompute,
             ),
             Err(BackendGraphLifecycleError::GraphNotTrackedAfterCompute)
+        );
+    }
+
+    #[test]
+    fn native_one_shot_capture_requires_a_single_untracked_opted_out_compute() {
+        use GgmlNativeGraphObservationPhase::{AfterCompute, BeforeCompute};
+        let collector = GgmlGraphLifecycleCollector::new();
+        let mut state = test_graph_lifecycle_state(collector.clone());
+        let untracked = || native_capture_observation(true, false, false, None, None);
+        assert!(
+            state
+                .observe_one_shot_capture(untracked(), BeforeCompute, true)
+                .is_err()
+        );
+        assert!(
+            state
+                .observe_one_shot_capture(
+                    native_capture_observation(true, true, false, None, None),
+                    BeforeCompute,
+                    false
+                )
+                .is_err()
+        );
+        state
+            .observe_one_shot_capture(untracked(), BeforeCompute, false)
+            .unwrap();
+        let sequence = state.compute_started();
+        state
+            .observe_one_shot_capture(untracked(), AfterCompute, false)
+            .unwrap();
+        state.compute_completed(sequence, false);
+        assert!(
+            state
+                .observe_one_shot_capture(untracked(), BeforeCompute, false)
+                .is_err()
         );
     }
 
