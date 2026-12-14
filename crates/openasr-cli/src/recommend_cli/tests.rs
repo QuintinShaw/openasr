@@ -97,6 +97,15 @@ fn profile() -> Profile {
 }
 
 #[test]
+fn a_cached_choice_uses_the_same_executable_and_device_key_as_calibration() {
+    let (devices, key) = profile::measured_inventory().expect("local inventory");
+    assert_eq!(
+        key,
+        profile::fingerprint(&devices).expect("calibration key")
+    );
+}
+
+#[test]
 fn windows_need_available_memory_and_enough_files_for_a_measured_gain() {
     let devices = [device(ExecutionProvider::Cpu, 0, None)];
     let p = profile();

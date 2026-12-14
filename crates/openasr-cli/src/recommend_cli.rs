@@ -110,8 +110,8 @@ pub(crate) fn preference(
     }
     let home = openasr_home().ok()?;
     let data = Profile::read(&home, &run.model_source.model_id)?;
-    let devices = device_inventory();
-    if !data.matches(&profile::fingerprint(&devices).ok()?, devices.len()) {
+    let (devices, key) = profile::measured_inventory()?;
+    if !data.matches(&key, devices.len()) {
         return None;
     }
     let catalog = catalog(&home).ok()?;

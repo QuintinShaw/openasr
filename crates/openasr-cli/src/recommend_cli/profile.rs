@@ -63,9 +63,33 @@ fn now() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
-pub(super) fn fingerprint(devices: &[EnumeratedComputeDevice]) -> Result<String> {
+fn hash_executable() -> Result<Sha256> {
     let mut key = Sha256::new();
     std::io::copy(&mut fs::File::open(env::current_exe()?)?, &mut key)?;
+    Ok(key)
+}
+
+pub(super) fn fingerprint(devices: &[EnumeratedComputeDevice]) -> Result<String> {
+    finish_fingerprint(hash_executable()?, devices)
+}
+
+// A cache hit needs both a fresh inventory and a full hash of this executable.
+// Keep device discovery on the calling thread. The worker reads only the
+// executable, and must finish before any saved choice can be applied.
+pub(super) fn measured_inventory() -> Option<(Vec<EnumeratedComputeDevice>, String)> {
+    std::thread::scope(|scope| {
+        let reader = std::thread::Builder::new().spawn_scoped(scope, hash_executable);
+        let devices = device_inventory();
+        let key = match reader {
+            Ok(worker) => worker.join().ok()?.ok()?,
+            Err(_) => hash_executable().ok()?,
+        };
+        let fingerprint = finish_fingerprint(key, &devices).ok()?;
+        Some((devices, fingerprint))
+    })
+}
+
+fn finish_fingerprint(mut key: Sha256, devices: &[EnumeratedComputeDevice]) -> Result<String> {
     #[cfg(target_os = "linux")]
     if devices
         .iter()
