@@ -20,6 +20,7 @@ pub(super) struct Trial {
     pub device: usize,
     pub placement: ExecutionPlacement,
     pub first_seconds: f64,
+    pub probe_seconds: f64,
     pub serial_rtf: f64,
     pub serial_samples: u8,
     pub serial_peak_rss_bytes: Option<u64>,
@@ -123,6 +124,8 @@ impl Trial {
     fn valid(&self, count: usize) -> bool {
         self.device < count
             && positive(self.first_seconds)
+            && positive(self.probe_seconds)
+            && self.probe_seconds <= openasr_core::NativeBackendBatch::MAX_CLIP_SECONDS
             && positive(self.serial_rtf)
             && matches!(self.serial_samples, 1 | 3)
             && self.serial_peak_rss_bytes != Some(0)
@@ -267,7 +270,9 @@ impl Profile {
             && (self.complete || self.trials.len() == 1)
             && self.trials.len() <= MAX_DEVICES
             && self.trials.iter().enumerate().all(|(i, t)| {
-                t.valid(count) && self.trials[..i].iter().all(|prev| prev.device != t.device)
+                t.valid(count)
+                    && self.trials[0].probe_seconds == t.probe_seconds
+                    && self.trials[..i].iter().all(|prev| prev.device != t.device)
             })
     }
 
@@ -299,12 +304,36 @@ impl Profile {
     pub fn best(
         &self,
         files: usize,
+        audio_seconds: Option<f64>,
+        jobs: Option<u8>,
         budget: Option<u64>,
         devices: &[EnumeratedComputeDevice],
     ) -> Option<Choice> {
+        let probe = self.trials.first()?.probe_seconds;
+        // A folder stays lazy. Never read ahead to estimate its total duration.
+        let seconds = audio_seconds
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(probe * files as f64);
+        let limit = jobs.map_or(files, |n| files.min(usize::from(n)));
+        let include_startup = self
+            .trials
+            .iter()
+            .any(|t| devices.get(t.device).is_some_and(discrete));
         self.trials
             .iter()
-            .filter_map(|t| t.choose_available(files, budget, devices))
-            .reduce(|a, b| if b.rtf < a.rtf * 0.95 { b } else { a })
+            .filter_map(|t| {
+                let choice = t.choose_available(limit, budget, devices)?;
+                // Discrete GPU initialization can dominate a short invocation.
+                // On unified memory, first-run timing was less predictive than warm RTF.
+                let setup = if include_startup {
+                    (t.first_seconds - t.serial_rtf * probe).max(0.0)
+                } else {
+                    0.0
+                };
+                let elapsed = setup + choice.rtf * seconds;
+                Some((choice, elapsed))
+            })
+            .reduce(|a, b| if b.1 < a.1 * 0.95 { b } else { a })
+            .map(|(choice, _)| choice)
     }
 }

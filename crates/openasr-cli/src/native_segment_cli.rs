@@ -53,6 +53,7 @@ pub(super) fn transcribe_many(
             prepared_run,
             options,
             files.len(),
+            None,
         ),
         punctuate: options.punctuate,
         output_dir,

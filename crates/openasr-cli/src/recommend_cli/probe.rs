@@ -184,6 +184,7 @@ pub(super) fn measure(
             device: index,
             placement,
             first_seconds,
+            probe_seconds: audio_seconds,
             serial_dedicated_commit_bytes: dedicated(),
             serial_rtf: runs[runs.len() / 2],
             serial_samples: runs.len() as u8,

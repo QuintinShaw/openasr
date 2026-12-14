@@ -45,6 +45,7 @@ fn trial() -> Trial {
         device: 0,
         placement: ExecutionPlacement::CpuOnly,
         first_seconds: 1.5,
+        probe_seconds: 11.0,
         serial_samples: 3,
         serial_rtf: 0.10,
         serial_peak_rss_bytes: Some(500),
@@ -87,7 +88,7 @@ fn profile() -> Profile {
 fn windows_need_available_memory_and_enough_files_for_a_measured_gain() {
     let devices = [device(ExecutionProvider::Cpu, 0, None)];
     let p = profile();
-    let choose = |n, bytes| p.best(n, bytes, &devices).map(|c| c.jobs);
+    let choose = |n, bytes| p.best(n, None, None, bytes, &devices).map(|c| c.jobs);
     assert_eq!(choose(8, Some(600)), Some(8));
     assert_eq!(choose(7, Some(600)), Some(4));
     assert_eq!(choose(8, Some(580)), Some(4));
@@ -158,11 +159,53 @@ fn dedicated_memory_is_separate_and_ambiguous_device_ids_are_rejected() {
     p.trials[0].placement = ExecutionPlacement::FullDevice;
     p.trials[0].serial_rtf = 0.02;
     p.trials[0].serial_dedicated_commit_bytes = Some(850);
-    assert_eq!(p.best(1, Some(1000), &devices).unwrap().device, 0);
+    assert_eq!(
+        p.best(1, None, None, Some(1000), &devices).unwrap().device,
+        0
+    );
     devices[0].memory.as_mut().unwrap().free_bytes = 800;
-    assert_eq!(p.best(1, Some(1000), &devices).unwrap().device, 1);
+    assert_eq!(
+        p.best(1, None, None, Some(1000), &devices).unwrap().device,
+        1
+    );
     devices[0].memory = None;
-    assert_eq!(p.best(1, Some(1000), &devices).unwrap().device, 1);
+    assert_eq!(
+        p.best(1, None, None, Some(1000), &devices).unwrap().device,
+        1
+    );
+}
+
+#[test]
+fn discrete_startup_is_paid_once_even_when_the_user_limits_jobs() {
+    let devices = [
+        device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0")),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    let mut gpu = trial();
+    gpu.placement = ExecutionPlacement::FullDevice;
+    gpu.serial_dedicated_commit_bytes = Some(400);
+    gpu.first_seconds = 2.0;
+    gpu.serial_rtf = 0.02;
+    gpu.windows.clear();
+    let mut cpu = trial();
+    cpu.device = 1;
+    cpu.windows.clear();
+    let mut p = profile();
+    p.trials = vec![gpu, cpu];
+    let pick = |n, seconds, jobs| {
+        p.best(n, seconds, jobs, Some(1000), &devices)
+            .unwrap()
+            .device
+    };
+    assert_eq!(pick(1, None, None), 1);
+    assert_eq!(pick(1, Some(2.0), None), 1);
+    assert_eq!(pick(1, Some(28.0), None), 0);
+    assert_eq!(pick(8, None, Some(1)), 0);
+    assert_eq!(pick(8, Some(6.0), Some(2)), 1);
+    p.trials[0].probe_seconds = 0.0;
+    assert!(!p.matches("key", devices.len()));
+    p.trials[0].probe_seconds = 18.0;
+    assert!(!p.matches("key", devices.len()));
 }
 
 #[test]

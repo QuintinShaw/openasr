@@ -1597,8 +1597,13 @@ fn transcribe(
     print_audio_input_notes(prepared.original());
     print_audio_preparation_notes(&prepared);
 
-    let preference =
-        recommend_cli::preference(native_execution_services, &prepared_run, &options, 1);
+    let preference = recommend_cli::preference(
+        native_execution_services,
+        &prepared_run,
+        &options,
+        1,
+        prepared.duration_seconds(),
+    );
     let request = TranscriptionRequest::new(prepared.path(), prepared_run.model_source.model_id)
         .with_file_preference(preference)
         .with_source(openasr_core::RequestSource::CliTranscribe)

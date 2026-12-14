@@ -74,8 +74,10 @@ pub(crate) fn preference(
     run: &crate::PreparedBackendRun,
     options: &crate::TranscribeCommandOptions<'_>,
     files: usize,
+    audio_seconds: Option<f64>,
 ) -> Option<Arc<FileExecutionPreference>> {
     if run.backend_kind != BackendKind::Native
+        || audio_seconds.is_some_and(|s| s > openasr_core::NativeBackendBatch::MAX_CLIP_SECONDS)
         || options.model_pack.is_some()
         || options
             .language
@@ -116,9 +118,10 @@ pub(crate) fn preference(
     {
         return None;
     }
-    let max = options.jobs.map_or(files, |n| files.min(usize::from(n)));
     let selected = data.best(
-        max,
+        files,
+        audio_seconds,
+        options.jobs,
         budget(
             host_quant_recommendation_profile().memory_budget_bytes,
             host_available_memory_bytes(),
@@ -264,6 +267,7 @@ struct Candidate<'a> {
     #[serde(flatten)]
     estimate: forecast::Estimate,
     first_seconds: Option<f64>,
+    probe_seconds: Option<f64>,
     warm_samples: Option<u8>,
     device_comparison_complete: Option<bool>,
     jobs: u8,
@@ -282,6 +286,9 @@ impl Candidate<'_> {
             self.provider,
             self.size_bytes / 1_048_576
         );
+        if let (Some(first), Some(length)) = (self.first_seconds, self.probe_seconds) {
+            println!("  First decode {first:.2} s for a {length:.1} s recording");
+        }
         if let Some(rtf) = self.estimate.rtf {
             println!("  Warm RTF {rtf:.4} ({})", self.estimate.rtf_source);
         }
@@ -553,7 +560,7 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
     let mut candidates = Vec::new();
     for p in &packs {
         let profile = samples.get(&p.runtime_id);
-        let best = profile.and_then(|v| v.best(1, memory, &devices));
+        let best = profile.and_then(|v| v.best(1, None, None, memory, &devices));
         for (order, &(index, placement)) in p.routes.iter().enumerate() {
             let device = &devices[index];
             let t = profile.and_then(|d| {
@@ -586,6 +593,7 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
                 provider: device.provider.as_str(),
                 estimate,
                 first_seconds: t.map(|v| v.first_seconds),
+                probe_seconds: t.map(|v| v.probe_seconds),
                 warm_samples: t.map(|v| v.serial_samples),
                 device_comparison_complete: profile.map(|p| p.complete),
                 jobs,
@@ -602,6 +610,14 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
     let recommendation = candidates
         .first()
         .filter(|c| c.estimate.fits_memory == Some(true) && (calibrated.is_none() || c.rank.0));
+    let eight_files = recommendation.and_then(|lead| {
+        let model = format!("{}:{}", lead.model_id, canonical_quant_tag(lead.quant));
+        let profile = samples.get(&model).filter(|p| p.complete)?;
+        let best = profile.best(8, None, None, memory, &devices)?;
+        candidates.iter().find(|c| {
+            c.pull == lead.pull && c.device == best.device && c.estimate.fits_memory == Some(true)
+        })
+    });
     if args.json {
         let hardware = devices.iter().enumerate().map(|(i,d)|serde_json::json!({
             "device": i, "provider":d.provider.as_str(),"description":d.description,
@@ -612,11 +628,17 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
             serde_json::json!({
                 "schema_version":1,"calibrated":calibrated,"host_total_bytes":host_total_memory_bytes(),"host_available_bytes":free,
                 "host_budget_bytes":memory,"devices":hardware,"recommendation":recommendation,
-                "candidates":candidates,
+                "eight_similar_files":eight_files, "candidates":candidates,
             })
         );
     } else if let Some(lead) = recommendation {
         lead.print();
+        if let Some(batch) = eight_files.filter(|b| b.device != lead.device) {
+            println!(
+                "  For eight similar recordings, Auto prefers {} with up to {} at a time.",
+                batch.provider, batch.jobs
+            );
+        }
     } else {
         println!("No reliable fit for current available memory.");
     }
