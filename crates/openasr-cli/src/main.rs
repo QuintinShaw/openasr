@@ -431,6 +431,7 @@ async fn run() -> Result<()> {
             adapter,
             output,
             continue_on_error,
+            jobs,
             benchmark,
             yes,
             offline,
@@ -454,6 +455,7 @@ async fn run() -> Result<()> {
                     adapter: adapter.as_deref(),
                     output: output.as_deref(),
                     continue_on_error,
+                    jobs,
                     benchmark,
                     longform,
                     phrase_bias,
@@ -1509,6 +1511,13 @@ fn transcribe(
         .into());
     }
 
+    if options.jobs.is_some() && !per_file_output {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "--jobs requires multiple inputs or an input directory.".to_string(),
+        )
+        .into());
+    }
     if options.benchmark {
         if per_file_output || files.len() != 1 {
             return Err(consent::CliExit::new(

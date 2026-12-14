@@ -48,6 +48,7 @@ pub(super) fn transcribe_many(
         None
     };
     let context = BatchRunContext {
+        punctuate: options.punctuate,
         output_dir,
         formats: options.formats,
         model_id: &prepared_run.model_source.model_id,
@@ -73,16 +74,11 @@ pub(super) fn transcribe_many(
 
     let mut outputs = Vec::new();
     let mut failures = Vec::new();
-    for file in files {
-        match transcribe_batch_item(
-            native_execution_services,
-            native_batch_dispatch.as_mut(),
-            file,
-            &context,
-        ) {
+    let mut publish = |file: &Path, result: Result<openasr_core::Transcription>| -> Result<()> {
+        match result.and_then(|transcription| write_batch_item(&transcription, file, &context)) {
             Ok(output) => outputs.push(output),
             Err(error) if options.continue_on_error => failures.push(BatchFailure {
-                input_path: file.clone(),
+                input_path: file.to_owned(),
                 error: error.to_string(),
             }),
             Err(error) => {
@@ -93,6 +89,82 @@ pub(super) fn transcribe_many(
                 );
             }
         }
+        Ok(())
+    };
+    let width = if native_batch_dispatch.is_some()
+        && !context.diarize
+        && context.longform.is_none()
+        && !context
+            .formats
+            .iter()
+            .any(|f| matches!(f, ResponseFormat::Srt | ResponseFormat::Vtt))
+    {
+        usize::from(options.jobs.unwrap_or(1)).clamp(1, openasr_core::NativeBackendBatch::MAX_FILES)
+    } else {
+        1
+    };
+    let mut remaining = files;
+    while !remaining.is_empty() {
+        // Hold the prepared audio and any backing temporary files through
+        // the final write. Stop prefetch at a long clip or preparation error.
+        let mut ready = Vec::with_capacity(width);
+        let mut failure = None;
+        for file in remaining.iter().take(width) {
+            match prepare_batch_item(file, &context) {
+                Ok(input) => {
+                    let short = width > 1
+                        && input.duration_seconds().is_some_and(|seconds| {
+                            seconds > 0.0
+                                && seconds <= openasr_core::NativeBackendBatch::MAX_CLIP_SECONDS
+                        });
+                    ready.push(input);
+                    if !short {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        let (window, tail) = remaining.split_at(ready.len());
+        let inputs = window
+            .iter()
+            .zip(&ready)
+            .map(|(file, prepared)| batch_item_transcription_request(file, &context, prepared));
+        match context.backend_kind {
+            BackendKind::Native => {
+                let native = native_batch_dispatch
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("native batch dispatch was not prepared"))?;
+                configure_native_cpu_inference_threads();
+                let results = native
+                    .backend
+                    .transcribe_batch_items(&mut native.batch, inputs.collect());
+                for (file, result) in window.iter().zip(results) {
+                    publish(file, result.map_err(Into::into))?;
+                }
+            }
+            BackendKind::Mock => {
+                for (file, request) in window.iter().zip(inputs) {
+                    publish(
+                        file,
+                        transcribe_with_backend(
+                            native_execution_services,
+                            BackendKind::Mock,
+                            request,
+                        ),
+                    )?;
+                }
+            }
+        }
+        remaining = if let Some(error) = failure {
+            publish(&tail[0], Err(error))?;
+            &tail[1..]
+        } else {
+            tail
+        };
     }
 
     // Show the directory the user actually gave when it was a single directory;
@@ -132,12 +204,10 @@ pub(super) fn transcribe_many(
     Ok(())
 }
 
-fn transcribe_batch_item(
-    native_execution_services: &Arc<NativeExecutionServices>,
-    native_batch_dispatch: Option<&mut NativeBatchDispatch>,
+fn prepare_batch_item(
     input_path: &Path,
     context: &BatchRunContext<'_>,
-) -> Result<BatchOutput> {
+) -> Result<openasr_core::PreparedAudioInput> {
     let prepared = openasr_core::prepare_audio_input(
         input_path,
         &audio_preparation_options(
@@ -148,25 +218,16 @@ fn transcribe_batch_item(
     )?;
     print_audio_input_notes(prepared.original());
     print_audio_preparation_notes(&prepared);
-    let request = batch_item_transcription_request(input_path, context, &prepared);
-    let transcription = match context.backend_kind {
-        BackendKind::Mock => {
-            transcribe_with_backend(native_execution_services, BackendKind::Mock, request)?
-        }
-        BackendKind::Native => {
-            let native_batch_dispatch = native_batch_dispatch.ok_or_else(|| {
-                anyhow!(
-                    "native batch dispatch was not prepared; the request was rejected rather than falling back to a path-based model load"
-                )
-            })?;
-            configure_native_cpu_inference_threads();
-            native_batch_dispatch
-                .backend
-                .transcribe_batch_item(&mut native_batch_dispatch.batch, request)?
-        }
-    };
+    Ok(prepared)
+}
+
+fn write_batch_item(
+    transcription: &openasr_core::Transcription,
+    input_path: &Path,
+    context: &BatchRunContext<'_>,
+) -> Result<BatchOutput> {
     let written = write_rendered_formats(
-        &transcription,
+        transcription,
         context.formats,
         input_path,
         Some(context.output_dir),
@@ -182,7 +243,7 @@ fn transcribe_batch_item(
 }
 
 /// Builds one batch item's [`TranscriptionRequest`]. Split out from
-/// [`transcribe_batch_item`] so the `RequestSource` wiring is unit-testable
+/// [`transcribe_many`] so the `RequestSource` wiring is unit-testable
 /// without a real model pack (`prepared_run.backend_kind`'s decode path is not
 /// exercised here).
 fn batch_item_transcription_request(
@@ -199,6 +260,12 @@ fn batch_item_transcription_request(
         .with_language(context.language.clone())
         .with_task(context.task)
         .with_longform(context.longform.clone())
+        .with_punctuation(context.punctuate)
+        .with_source_audio_format(
+            prepared.original().sample_rate_hz,
+            prepared.original().channels,
+        )
+        .with_source_container(prepared.original().extension.clone())
         .with_display_file_name(
             input_path
                 .file_name()
@@ -1950,6 +2017,7 @@ mod tests {
         let prepared = sample_prepared_audio();
         let output_dir = PathBuf::from("/tmp/openasr-test-output");
         let context = BatchRunContext {
+            punctuate: false,
             output_dir: &output_dir,
             formats: &[ResponseFormat::Text],
             model_id: "whisper-small",
@@ -1967,6 +2035,7 @@ mod tests {
         let request =
             batch_item_transcription_request(&sample_wav_fixture_path(), &context, &prepared);
         assert_eq!(request.source, openasr_core::RequestSource::CliTranscribe);
+        assert!(!request.punctuate, "batch must honor --no-punctuate");
         assert!(
             !request.needs_subtitle_export,
             "text-only batch must not force subtitle-precision timeline"
@@ -1979,6 +2048,7 @@ mod tests {
         let output_dir = PathBuf::from("/tmp/openasr-test-output");
         for format in [ResponseFormat::Srt, ResponseFormat::Vtt] {
             let context = BatchRunContext {
+                punctuate: true,
                 output_dir: &output_dir,
                 formats: &[format],
                 model_id: "whisper-small",
@@ -1995,6 +2065,7 @@ mod tests {
             };
             let request =
                 batch_item_transcription_request(&sample_wav_fixture_path(), &context, &prepared);
+            assert!(request.punctuate);
             assert!(
                 request.needs_subtitle_export,
                 "{format:?} batch must match single-file needs_subtitle_export"

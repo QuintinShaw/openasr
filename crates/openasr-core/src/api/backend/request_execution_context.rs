@@ -218,6 +218,21 @@ impl PartialEq for RequestExecutionContext {
 }
 
 impl RequestExecutionContext {
+    /// An offline file window must not combine independently controlled or
+    /// observed work, even if a caller did not supply a request ID.
+    pub(super) fn is_unobserved_offline(&mut self) -> bool {
+        self.request_id.is_none()
+            && self.request_attempt_id.is_none()
+            && Arc::get_mut(&mut self.control).is_some()
+            && !self.control.has_cancel_source()
+            && !self.control.is_paused()
+            && !self.is_canceled()
+            && self.decode_work_progress.is_none()
+            && self.unstable_decode_text.is_none()
+            && self.native_execution_receipt.is_none()
+            && self.native_execution_lane.is_none()
+    }
+
     /// Build a context for a request that registered `request_id` and
     /// `control` with the server's in-session control registry.
     pub fn new(request_id: Option<String>, control: Arc<TranscriptionControl>) -> Self {
