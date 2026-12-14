@@ -34,7 +34,13 @@ pub(super) fn isolated(
     sha: &str,
     secondary_cpu: bool,
 ) -> Result<Option<Trial>> {
+    // A timed-out child cannot drop its own temporary recording. Keep the
+    // enclosing directory alive in the parent until the child has exited.
+    let scratch = tempfile::tempdir()?;
     let mut child = Command::new(std::env::current_exe()?)
+        .env("TMPDIR", scratch.path())
+        .env("TEMP", scratch.path())
+        .env("TMP", scratch.path())
         .args([
             "recommend",
             "--model",

@@ -542,7 +542,9 @@ fn rank_candidates<'a>(
                     .find(|t| t.device == index && t.placement == placement)
             });
             let estimate = forecast.estimate(p.quant, index, device, t, memory);
-            let batch = t.and_then(|sample| sample.choose_available(p.limit, limits, devices));
+            let batch = t
+                .filter(|_| order == 0 || profile.is_some_and(|p| p.complete))
+                .and_then(|sample| sample.choose_available(p.limit, limits, devices));
             let jobs = batch.map_or(1, |choice| choice.jobs);
             let rank = (
                 calibrated == Some(p.runtime_id.as_str()),
@@ -594,27 +596,31 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
         free,
     );
     let packs = candidates(services, &catalog, &installed, &devices, &args, memory)?;
-    let key = if args.calibrate || home.join("calibration").is_dir() {
-        profile::fingerprint(&devices)?
-    } else {
-        String::new()
-    };
-    let calibrated = if args.calibrate {
+    let (key, calibrated) = if args.calibrate {
+        let key = profile::fingerprint(&devices)?;
         let id = calibrate(services, &home, &args, &packs, &devices, &key, memory)?;
         if args.probe_device.is_some() {
             return Ok(());
         }
-        Some(id)
+        (Some(key), Some(id))
     } else {
-        None
+        // Reference-only recommendations still work without a stable
+        // fingerprint. Never consult local measurements in that case.
+        let key = if home.join("calibration").is_dir() {
+            profile::fingerprint(&devices).ok()
+        } else {
+            None
+        };
+        (key, None)
     };
     let mut forecast = forecast::Forecast::load();
     let mut samples = std::collections::HashMap::new();
     for local in &installed {
         let id = format!("{}:{}", local.model_id, canonical_quant_tag(&local.quant));
-        if let Some(data) = Profile::read(&home, &id)
+        if let Some(key) = key.as_deref()
+            && let Some(data) = Profile::read(&home, &id)
             && data.pack_sha256 == local.sha256
-            && data.matches(&key, devices.len())
+            && data.matches(key, devices.len())
             && let Some(model) = catalog.models.iter().find(|m| {
                 eligible(m)
                     && m.id == local.model_id
