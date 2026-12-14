@@ -9,7 +9,7 @@ use std::{
         mpsc::{self, Receiver, Sender, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -844,6 +844,8 @@ fn directory_is_case_insensitive(directory: &Path) -> bool {
 
     #[cfg(not(target_os = "windows"))]
     {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|value| value.as_nanos())
