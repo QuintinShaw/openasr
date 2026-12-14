@@ -41,7 +41,7 @@ RTF is processing seconds per audio second. An RTF of 0.2 means about 2 seconds 
 
 A `measured` value comes from a local probe of the same pack. An `estimated` rate uses CPU interpolation or local measurements on other packs. A `reference` value comes from a short-audio run on the reference machine. `catalog` uses pack metadata where a provider-specific result is missing. `unknown` means there is no usable value.
 
-The host budget takes the lower of the existing host recommendation budget and 90% of current available RAM when both are known. The host comparison covers the greater of pack size and peak RSS. A discrete GPU also needs space within 90% of its reported available memory for the larger of the reference process peak for this pack and the local broker observation. Keep host and GPU figures separate. Adding Metal allocation size to process RSS can double-count unified memory. The broker is sampled every 10 ms. It excludes pending allocations and driver or library memory outside the broker. Both sampling and reference hardware limit the accuracy of these figures. Actual execution still checks resource admission.
+The host budget takes the lower of the existing host recommendation budget and 90% of current available RAM when both are known. The host comparison uses the maximum of pack size, peak RSS and any known lower bound on host reservations. A discrete GPU also needs space within 90% of its reported available memory for the larger of the reference process peak for this pack and the local broker observation. Keep host and GPU figures separate. Adding Metal allocation size to process RSS can double-count unified memory. The broker is sampled every 10 ms. It excludes pending allocations and driver or library memory outside the broker. Both sampling and reference hardware limit the accuracy of these figures. Actual execution still checks resource admission.
 
 ## What changes after calibration
 
@@ -69,13 +69,15 @@ The CLI stores the pack ID and digest, a timestamp, a fingerprint and numerical 
 
 ## Forecast method
 
-The [reference table](../../crates/openasr-cli/src/recommend_cli/short-audio.tsv) keys every observation by provider or CPU platform and the exact catalog pack SHA-256. Linux CPU points use 2, 4 and 8 available logical processors where all three are present. The `linux` group is the eight-processor reference. Between adjacent points, interpolate log RTF against log processor count. Outside the range, use the nearest endpoint. Keep the largest observed RSS. CPU count alone cannot identify the machine's compute or memory speed.
+The [reference table](../../crates/openasr-cli/src/recommend_cli/short-audio.tsv) keys every observation by provider or CPU platform and the exact catalog pack SHA-256. Linux CPU points use 2, 4 and 8 available logical processors where all three are present. The `linux` group is the eight-processor reference. Between adjacent points, interpolate log RTF against log processor count. Outside the range, use the nearest endpoint. Keep the largest observed RSS and the largest recorded host reservation across these CPU points. CPU count alone cannot identify the machine's compute or memory speed.
 
 For each local device, take the median of the ratios of measured warm RTF to the matching reference. Multiply a different pack's reference RTF by the square root of that ratio. This gives equal weight in log space to the original reference and a full adjustment. It reduces the influence of a model whose speed scales differently. Exact local measurements take precedence. Memory uses the observed peak directly. The comparisons below measure transfer error separately from scheduling.
 
+The optional last column records a lower bound when a runtime reservation fails even though the measured RSS would fit. On a 3 GiB Linux host, Qwen3 ASR 1.7B Q4_K needed 175,038,464 bytes on top of 2,913,212,901 bytes already committed for its first file. The 3,088,251,365 byte minimum rules out that recommendation on this host. The same pack finished eight files at 4 GiB. Keep this bound separate from RSS and apply it only to the matching platform and pack digest.
+
 ## Reproducing the reference table
 
-The 2026-12-14 snapshot covers 29 models and 78 packs (27 FP16, 27 Q8_0 and 24 Q4_K). Each pack has nine reference points. The 702 rows summarize 759 fresh processes across several development builds using ggml `a7ddcaa1`. The CLI with the completed table was checked separately. A measurement on a forced diagnostic route does not enable that route for Auto. On the M1 the normal policy exposed 78 CPU choices and 74 Metal choices. The FP16 and Q8_0 variants of Moonshine Tiny and xASR zh-en remained CPU-only in that inventory.
+The 2026-12-14 snapshot covers 29 models and 78 packs (27 FP16, 27 Q8_0 and 24 Q4_K). Each pack has nine reference points. The 702 rows summarize 731 fresh processes across several development builds using ggml `a7ddcaa1`. The refresh replaced 355 observations. Four M1 entries kept their previous references because the repeat ran under memory pressure. A measurement on a forced diagnostic route does not enable that route for Auto. On the M1 the normal policy exposed 78 CPU choices and 74 Metal choices. The FP16 and Q8_0 variants of Moonshine Tiny and xASR zh-en remained CPU-only in that inventory.
 
 | Group | Reference machine | Memory counter |
 | --- | --- | --- |
@@ -96,18 +98,18 @@ Check the actual device and exclude retries or truncation. Require identical, no
 
 ## Forecast errors on other workloads
 
-### Cross-family check after refreshing the Whisper references
+### Cross-family check on five logical CPUs
 
-A separate Linux process per pack ran on five logical CPUs, between the four- and eight-CPU reference points. This check used 20 packs from all 15 families. For each, time four copies of the reference clip and then the four English FLEURS recordings in [table order](../model-audits/cohere-transcribe-v2-holdout.tsv). For Dolphin use the Mandarin reference and four Mandarin FLEURS recordings instead. Compute speech RTF over the last four files and peak RSS over the whole process. The five-CPU run supplies no reference rows.
+On one Linux worker, use a fresh process for each of the 78 packs from all 15 ASR families. Pin the process to five logical CPUs, between the four- and eight-CPU reference points. Time four copies of the reference clip followed by the four English recordings in [table order](../model-audits/cohere-transcribe-v2-holdout.tsv). For Dolphin use the Mandarin reference and four Mandarin recordings instead. Measure speech RTF across the last four files and peak RSS across the entire process. Exclude this worker's results from the reference table.
 
 | Estimate | Targets | Median absolute percentage error | p90 |
 | --- | ---: | ---: | ---: |
-| Reference RTF | 20 | 14.1% | 23.2% |
-| RTF estimated from one other pack | 380 ordered pairs | 13.0% | 23.1% |
-| Same pack's local RTF | 20 | 4.9% | 15.5% |
-| Reference peak RSS | 20 | 0.2% | 3.8% |
+| Reference RTF | 78 | 10.66% | 21.33% |
+| RTF estimated from one other pack | 6,006 ordered pairs | 10.16% | 21.92% |
+| Same pack's local RTF | 78 | 8.15% | 14.15% |
+| Reference peak RSS | 78 | 0.29% | 2.18% |
 
-The ten CPU packs listed below were joined by Whisper Base and Large v3 in FP16, Whisper Medium, Granite Speech 4.1 2B, MOSS Transcribe Diarize, FireRed2 LLM and MiMo v2.5 ASR in Q4_K, and Dolphin Small, FireRed AED L v2 and Cohere Transcribe 03-2026 in Q8_0. The 380 pairs reuse measurements. Applying the full speed ratio increased p90 error to 28.2%. The largest RSS underestimate was 16.4%, so a forecast cannot authorize an allocation. These are short recordings on one Linux worker.
+The pairs reuse observations. Applying the full speed ratio from a different pack raised p90 error to 27.36%. With the earlier table from `0aaaa8c8`, the same runs had median and p90 RSS errors of 2.57% and 84.18%. The older numbers include weight copies that the new runtimes can avoid. After refreshing the references, the largest RSS underestimate on this workload was 3.68%. These short CPU recordings cannot establish peak memory on another host or for long audio. Keep runtime admission in place.
 
 ### Earlier device comparisons
 

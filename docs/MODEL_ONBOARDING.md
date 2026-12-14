@@ -449,11 +449,11 @@ did before it was caught.
   different file lengths can reuse a binding. Only declare `SharedDecoder`
   after verifying a single weight owner, independent rows, cancellation and
   group limits. Server concurrency has a separate contract.
-- Run the [offline memory comparison](design/offline-memory.md) on each
-  target backend and quantization. Include mixed durations, a second
-  window and a serial tail. Record peak host and device memory, actual
-  file and decoder widths, RTF, text differences and truncation in the
-  [family audit](model-audits/TEMPLATE.md).
+- Record a baseline for the [offline memory comparison](design/offline-memory.md)
+  in the [family audit](model-audits/TEMPLATE.md). For a fix, replay the
+  failing case with the same pack, backend, inputs and file limit. Reuse
+  measurements for unchanged paths. Expand coverage for a new execution
+  path or an unresolved difference. State which cases ran on hardware.
 - Per-family byte-identity of a **cache hit vs a fresh build** is proved by that
   family's own dev-pack e2e test (`resident_*_cache_reuse_across_consecutive_calls_stays_byte_identical`),
   which the static K2 gate backstops.

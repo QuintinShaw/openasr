@@ -39,6 +39,14 @@ The estimate uses the tighter available budget for RAM and device memory. On uni
 
 With `OPENASR_TIMING=1`, compare the ceiling in `stage=offline_window`, files dispatched in `stage=file_window`, and actual decoder rows in `stage=cohere_v2_decode_batch`. A window of eight files can still have a decoder width of one. Measure throughput separately.
 
+### Verification on the 2026-12-14 catalog
+
+The 78 public ASR packs used three policies. The trace showed 35 pooled, 37 capacity-keyed and six shared-decoder packs. Only the six Cohere Transcribe 2 and Nano packs combined decoder rows. A larger file window alone does not imply a throughput gain.
+
+On Linux CPU, 41 packs spanning all 15 families ran 17 files each with a limit of eight, leaving a one-file tail. The 1,015 actor checkouts used one thread ID per worker stage within each process. All 697 outputs matched the runs before adding the checkout trace. This checks reuse across windows, including the tail. It does not establish constant workspace size.
+
+For the long-recording check, compare the same input and chunk limit with the source at `0aaaa8c8`. All 78 packs matched the baseline JSON at each of the two chunk limits (one and two). Changing the limit changed the transcript for 35 packs on both builds. Keep the chunk limit fixed when comparing revisions.
+
 ## Masked attention rows
 
 The original Cohere Transcribe decoder can reuse a fixed-size attention graph across tokens. The last block may include unwritten positions. Masking a score cannot make a NaN in its key or value finite. When the planner enables graph reuse, the decoder initializes each self-attention key and value once per arena, before prefill. All sequence slots share the same 64 KiB source block for checked uploads. Cancellation during initialization discards that arena. A fresh graph only reads its written prefix.

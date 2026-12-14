@@ -8,6 +8,7 @@ use std::collections::HashMap;
 struct Reference {
     rtf: f64,
     rss: u64,
+    host_reservation: u64,
     dedicated: Option<u64>,
     interpolated: bool,
 }
@@ -49,6 +50,10 @@ fn linux_cpu(threads: usize, low: Reference, mid: Reference, high: Reference) ->
     Reference {
         rtf: a.rtf * (b.rtf / a.rtf).powf(fraction),
         rss: low.rss.max(mid.rss).max(high.rss),
+        host_reservation: low
+            .host_reservation
+            .max(mid.host_reservation)
+            .max(high.host_reservation),
         dedicated: None,
         interpolated: fraction > 0.0 && fraction < 1.0,
     }
@@ -73,10 +78,14 @@ pub(super) struct Limits<'a> {
 }
 
 impl Limits<'_> {
-    fn reference_bytes(self, device: &EnumeratedComputeDevice) -> Option<u64> {
+    fn reference(&self, device: &EnumeratedComputeDevice) -> Option<&Reference> {
         self.forecast
             .rows
-            .get(&(platform(device.provider), self.digest))?
+            .get(&(platform(device.provider), self.digest))
+    }
+
+    fn reference_bytes(self, device: &EnumeratedComputeDevice) -> Option<u64> {
+        self.reference(device)?
             .dedicated
             .filter(|_| discrete(device))
     }
@@ -87,10 +96,12 @@ impl Limits<'_> {
         peak: Option<u64>,
         committed: Option<u64>,
     ) -> Option<bool> {
+        // A reserved arena can exceed resident memory before its pages are touched.
+        let reservation = self.reference(device).map_or(0, |r| r.host_reservation);
         let host_ok = self
             .host
             .zip(peak)
-            .map(|(free, peak)| peak.max(self.pack_bytes) <= free);
+            .map(|(free, peak)| peak.max(self.pack_bytes).max(reservation) <= free);
         let gpu_ok = if discrete(device) {
             dedicated_budget(device)
                 .zip(self.reference_bytes(device).max(committed))
@@ -144,14 +155,16 @@ impl Forecast {
                 Reference {
                     rtf,
                     rss,
+                    host_reservation: fields
+                        .next()
+                        .map_or(0, |n| n.parse().expect("host reservation bytes")),
                     dedicated: gpu.parse().ok(),
                     interpolated: false,
                 },
             );
         }
-        if cfg!(target_os = "linux")
-            && let Ok(threads) = std::thread::available_parallelism()
-        {
+        if cfg!(target_os = "linux") {
+            let threads = std::thread::available_parallelism().map_or(8, usize::from);
             for sha in cpu_packs {
                 if let (Some(&low), Some(&mid), Some(&high)) = (
                     result.rows.get(&("linux-2", sha)),
@@ -160,7 +173,7 @@ impl Forecast {
                 ) {
                     result
                         .rows
-                        .insert(("linux", sha), linux_cpu(threads.get(), low, mid, high));
+                        .insert(("linux", sha), linux_cpu(threads, low, mid, high));
                 }
             }
         }
@@ -246,6 +259,7 @@ mod tests {
         let profile = |rtf, rss| Reference {
             rtf,
             rss,
+            host_reservation: rss * 2,
             dedicated: None,
             interpolated: false,
         };
@@ -260,6 +274,7 @@ mod tests {
         for n in 1usize..=12 {
             let sample = point(n);
             assert_eq!(sample.rss, 30);
+            assert_eq!(sample.host_reservation, 60);
             assert_eq!(sample.interpolated, matches!(n, 3 | 5..=7));
             assert!((sample.rtf - 0.8 / n.clamp(2, 8) as f64).abs() < 1e-10);
         }
