@@ -154,7 +154,7 @@ thread_local! {
     /// Explicit outer activation cohort shared by every nested reservation
     /// during staged materialization. It takes precedence over the inner cache
     /// journal attempt id and propagates through worker contexts.
-    static CURRENT_ACTIVATION_RESERVATION_COHORT: Cell<Option<MemoryReservationCohortId>> = const {
+    static CURRENT_ACTIVATION_RESERVATION_COHORT: Cell<Option<ActivationReservationContext>> = const {
         Cell::new(None)
     };
     /// Strict receipt collection is opt-in and follows the concrete request
@@ -681,7 +681,7 @@ pub(crate) struct NativeExecutionContext {
     observation_sink: Option<ExecutionObservationSink>,
     failure_sink: Option<ExecutionCandidateFailureSink>,
     cache_attempt_id: Option<ExecutionCacheAttemptId>,
-    activation_reservation_cohort: Option<MemoryReservationCohortId>,
+    activation_reservation_cohort: Option<ActivationReservationContext>,
     execution_telemetry: Option<GgmlExecutionTelemetryCollector>,
     receipt: Option<NativeExecutionReceiptCollector>,
 }
@@ -793,7 +793,7 @@ pub(crate) struct NativeExecutionContextGuard {
     previous_observation_sink: Option<ExecutionObservationSink>,
     previous_failure_sink: Option<ExecutionCandidateFailureSink>,
     previous_cache_attempt_id: Option<ExecutionCacheAttemptId>,
-    previous_activation_reservation_cohort: Option<MemoryReservationCohortId>,
+    previous_activation_reservation_cohort: Option<ActivationReservationContext>,
     execution_telemetry: GgmlExecutionTelemetryGuard,
     _graph_lifecycle: GgmlGraphLifecycleGuard,
     previous_receipt: Option<NativeExecutionReceiptCollector>,
@@ -945,7 +945,7 @@ pub(crate) fn current_native_execution_context() -> Option<NativeExecutionContex
         observation_sink: current_execution_observation_sink(),
         failure_sink: current_execution_candidate_failure_sink(),
         cache_attempt_id: current_execution_cache_attempt_id(),
-        activation_reservation_cohort: current_activation_reservation_cohort_id(),
+        activation_reservation_cohort: current_activation_reservation_context(),
         execution_telemetry: current_execution_telemetry_collector(),
         receipt: current_execution_receipt_collector(),
     })
@@ -1218,18 +1218,26 @@ pub(crate) fn current_execution_cache_attempt_id() -> Option<ExecutionCacheAttem
 /// enter the provisional domain gate held by their own candidate without
 /// weakening exclusion between independent candidates.
 pub(crate) fn current_memory_reservation_cohort_id() -> Option<MemoryReservationCohortId> {
-    current_activation_reservation_cohort_id().or_else(|| {
-        current_execution_cache_attempt_id()
-            .map(|attempt| MemoryReservationCohortId::new(attempt.0))
-    })
+    current_activation_reservation_context()
+        .map(|context| context.cohort_id)
+        .or_else(|| {
+            current_execution_cache_attempt_id()
+                .map(|attempt| MemoryReservationCohortId::new(attempt.0))
+        })
 }
 
-fn current_activation_reservation_cohort_id() -> Option<MemoryReservationCohortId> {
+/// An offline pipeline can overlap preparation and independent stages. Its
+/// workers must not each load another copy of a busy stage's weights.
+pub(super) fn in_offline_batch() -> bool {
+    current_activation_reservation_context().is_some_and(|context| context.offline_batch)
+}
+
+fn current_activation_reservation_context() -> Option<ActivationReservationContext> {
     CURRENT_ACTIVATION_RESERVATION_COHORT.with(Cell::get)
 }
 
 pub(crate) struct ActivationReservationContextGuard {
-    previous: Option<MemoryReservationCohortId>,
+    previous: Option<ActivationReservationContext>,
 }
 
 impl Drop for ActivationReservationContextGuard {
@@ -1241,8 +1249,7 @@ impl Drop for ActivationReservationContextGuard {
 pub(crate) fn install_activation_reservation_context(
     context: Option<ActivationReservationContext>,
 ) -> ActivationReservationContextGuard {
-    let previous = CURRENT_ACTIVATION_RESERVATION_COHORT
-        .with(|current| current.replace(context.map(|context| context.cohort_id)));
+    let previous = CURRENT_ACTIVATION_RESERVATION_COHORT.with(|current| current.replace(context));
     ActivationReservationContextGuard { previous }
 }
 
@@ -1442,7 +1449,7 @@ pub(crate) fn install_native_execution_services(
         observation_sink: current_execution_observation_sink(),
         failure_sink: current_execution_candidate_failure_sink(),
         cache_attempt_id: current_execution_cache_attempt_id(),
-        activation_reservation_cohort: current_activation_reservation_cohort_id(),
+        activation_reservation_cohort: current_activation_reservation_context(),
         execution_telemetry: current_execution_telemetry_collector(),
         receipt: current_execution_receipt_collector(),
     })
@@ -1493,7 +1500,7 @@ pub(crate) fn install_execution_candidate_attempt(
         observation_sink: current_execution_observation_sink(),
         failure_sink: Some(failure_sink),
         cache_attempt_id: current_execution_cache_attempt_id(),
-        activation_reservation_cohort: current_activation_reservation_cohort_id(),
+        activation_reservation_cohort: current_activation_reservation_context(),
         execution_telemetry: current_execution_telemetry_collector(),
         receipt: current_execution_receipt_collector(),
     })
@@ -1704,13 +1711,12 @@ fn observed_placement_violation(
     })
 }
 
-/// Broker-backed reservation for one candidate activation. Quote is obtained
-/// separately; this token is the atomic `try_reserve*` result.
 /// Opaque identity shared by an outer activation reservation and every
 /// nested owner allocation performed while materializing that candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivationReservationContext {
     cohort_id: MemoryReservationCohortId,
+    offline_batch: bool,
 }
 
 impl ActivationReservationContext {
@@ -1720,10 +1726,12 @@ impl ActivationReservationContext {
     pub(crate) fn mint() -> Self {
         Self {
             cohort_id: MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0),
+            offline_batch: true,
         }
     }
 }
 
+/// Broker-backed reservation for one candidate activation.
 pub struct BrokerActivationReservation {
     batch: Option<HostActivationForecast>,
     envelope: Option<MappingEnvelopeHandle>,
@@ -1738,7 +1746,10 @@ impl BrokerActivationReservation {
         Ok(Self {
             batch: Some(HostActivationForecast::new(batch)?),
             envelope: None,
-            context: ActivationReservationContext { cohort_id },
+            context: ActivationReservationContext {
+                cohort_id,
+                offline_batch: false,
+            },
         })
     }
 
@@ -1749,7 +1760,10 @@ impl BrokerActivationReservation {
         Self {
             batch: None,
             envelope: Some(envelope),
-            context: ActivationReservationContext { cohort_id },
+            context: ActivationReservationContext {
+                cohort_id,
+                offline_batch: false,
+            },
         }
     }
 
@@ -3788,7 +3802,9 @@ mod tests {
         let candidate = cpu_candidate();
         let parent = ActivationReservationContext::mint();
         let parent_id = parent.cohort_id;
-        let _guard = install_activation_reservation_context(Some(parent));
+        assert!(!in_offline_batch());
+        let guard = install_activation_reservation_context(Some(parent));
+        assert!(in_offline_batch());
         let outcome = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
             assert_eq!(
                 current_memory_reservation_cohort_id().expect("attempt cohort"),
@@ -3801,6 +3817,7 @@ mod tests {
             let context = current_native_execution_context().expect("attempt context");
             let worker = std::thread::spawn(move || {
                 let _guard = install_native_execution_context(context);
+                assert!(in_offline_batch());
                 current_memory_reservation_cohort_id().expect("worker cohort")
             })
             .join()
@@ -3808,6 +3825,8 @@ mod tests {
             assert_eq!(worker, parent_id);
             Ok::<_, ()>(())
         });
+        drop(guard);
+        assert!(!in_offline_batch());
         assert!(outcome.result.is_ok());
         assert!(outcome.candidate_failure.is_none());
     }
@@ -4174,6 +4193,52 @@ mod tests {
             .is_none()
         );
         assert!(exact_lane_memory_sample_from_device_infos(&lane, &[vulkan, cuda0]).is_none());
+    }
+
+    #[test]
+    fn offline_candidate_cannot_wait_on_its_own_uncommitted_return() {
+        use super::super::admitted_exclusive_object_pool::{
+            AdmittedExclusiveObjectPool, AdmittedExclusiveObjectPoolLimits,
+        };
+        use super::super::system_memory_owner::SystemMemoryOwner;
+
+        let services = test_native_execution_services();
+        let candidate = cpu_candidate();
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(2, 1024, 2));
+        let _guard =
+            install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+        let checkout = |value| {
+            pool.checkout_or_try_build(
+                "same",
+                None,
+                || Ok::<_, String>((16, ())),
+                |()| {
+                    Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                        value, 16,
+                    ))
+                },
+                |reason| reason,
+            )
+        };
+
+        let failed = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
+            let first = checkout(1)?;
+            drop(first);
+            assert_eq!(pool.usage_for_test(), (0, 0));
+            checkout(2).map(drop)
+        });
+        assert!(failed.result.unwrap_err().contains("already holds"));
+        assert_eq!(pool.usage_for_test(), (0, 0));
+
+        let retry = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
+            let next = checkout(3)?;
+            assert_eq!(**next, 3);
+            Ok::<_, String>(())
+        });
+        retry.result.unwrap();
+        assert_eq!(pool.usage_for_test(), (1, 16));
+        assert_eq!(**checkout(4).unwrap(), 3);
     }
 
     #[test]
