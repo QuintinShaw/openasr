@@ -37,6 +37,8 @@ pub(crate) struct Options {
     json: bool,
     #[arg(hide = true, long, requires_all = ["model","json","calibrate"])]
     probe_device: Option<usize>,
+    #[arg(hide = true, long, requires = "probe_device")]
+    probe_restart: bool,
 }
 
 fn device_inventory() -> Vec<EnumeratedComputeDevice> {
@@ -54,6 +56,13 @@ fn budget(total_budget: Option<u64>, free: Option<u64>) -> Option<u64> {
 fn discrete(device: &EnumeratedComputeDevice) -> bool {
     device.ggml_kind == openasr_core::GgmlBackendKind::Gpu
         && device.provider != ExecutionProvider::Metal
+}
+
+fn repeat_start(device: &EnumeratedComputeDevice, route_count: usize) -> bool {
+    cfg!(windows)
+        && route_count > 1
+        && device.provider == ExecutionProvider::Vulkan
+        && discrete(device)
 }
 
 fn dedicated_budget(device: &EnumeratedComputeDevice) -> Option<u64> {
@@ -274,6 +283,7 @@ struct Candidate<'a> {
     #[serde(flatten)]
     estimate: forecast::Estimate,
     first_seconds: Option<f64>,
+    restart_seconds: Option<f64>,
     probe_seconds: Option<f64>,
     warm_samples: Option<u8>,
     device_comparison_complete: Option<bool>,
@@ -295,6 +305,9 @@ impl Candidate<'_> {
         );
         if let (Some(first), Some(length)) = (self.first_seconds, self.probe_seconds) {
             println!("  First decode {first:.2} s for a {length:.1} s recording");
+        }
+        if let Some(restart) = self.restart_seconds {
+            println!("  First decode in a second process {restart:.2} s");
         }
         if let Some(rtf) = self.estimate.rtf {
             println!("  Warm RTF {rtf:.4} ({})", self.estimate.rtf_source);
@@ -372,7 +385,15 @@ fn calibrate(
             .iter()
             .find(|&&(i, _)| i == device)
             .context("Device is outside this model's Auto policy")?;
-        let t = probe::measure(services, pack, devices, device, placement, fixture)?;
+        let t = probe::measure(
+            services,
+            pack,
+            devices,
+            device,
+            placement,
+            fixture,
+            args.probe_restart,
+        )?;
         ensure!(
             openasr_core::device::execution_policy::file_device_fingerprint(devices)
                 == openasr_core::device::execution_policy::file_device_fingerprint(
@@ -402,12 +423,15 @@ fn calibrate(
             pack.quant.pull, device.provider, fixture.0
         );
         let secondary_cpu = device.provider == ExecutionProvider::Cpu && !trials.is_empty();
+        // Windows Vulkan can pay a large one-off startup cost. Compare
+        // subsequent commands using a separate process on the same route.
         let observation = probe::isolated(
             &pack.quant.pull,
             index,
             key,
             &pack.quant.sha256,
             secondary_cpu,
+            repeat_start(device, pack.routes.len()),
         )
         .with_context(|| {
             format!(
@@ -568,6 +592,7 @@ fn rank_candidates<'a>(
                 provider: device.provider.as_str(),
                 estimate,
                 first_seconds: t.map(|v| v.first_seconds),
+                restart_seconds: t.and_then(|v| v.restart_seconds),
                 probe_seconds: t.map(|v| v.probe_seconds),
                 warm_samples: t.map(|v| v.serial_samples),
                 device_comparison_complete: profile.map(|p| p.complete),

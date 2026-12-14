@@ -7,6 +7,7 @@ use openasr_core::{
     RequestAttemptId, RequestExecutionContext, RequestSource, Transcription, TranscriptionRequest,
     peak_rss_bytes,
 };
+use sha2::{Digest, Sha256};
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -27,13 +28,65 @@ pub(super) fn fixture(model: &CatalogModel) -> Result<(&'static str, &'static [u
     }
 }
 
+// The digest compares the public fixture across the two children. It is
+// discarded before the numerical observations are saved.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Reading {
+    device: usize,
+    placement: ExecutionPlacement,
+    text_digest: [u8; 32],
+    seconds: f64,
+    rss: Option<u64>,
+    dedicated: Option<u64>,
+    trial: Option<Trial>,
+}
+
 pub(super) fn isolated(
     pull: &str,
     device: usize,
     key: &str,
     sha: &str,
     secondary_cpu: bool,
+    repeat_start: bool,
 ) -> Result<Option<Trial>> {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(if secondary_cpu { 25 } else { 75 });
+    let Some(first) = read_once(pull, device, key, sha, deadline, false)? else {
+        return Ok(None);
+    };
+    let mut trial = first.trial.context("Missing timing samples")?;
+    ensure!(
+        trial.device == device && trial.placement == first.placement,
+        "Probe route changed"
+    );
+    // Leave the first observation intact when another process might exceed
+    // the remaining per-device budget. Never extend the original deadline.
+    if repeat_start && start.elapsed() < deadline.saturating_duration_since(Instant::now()) {
+        let Some(next) = read_once(pull, device, key, sha, deadline, true)? else {
+            return Ok(None);
+        };
+        ensure!(
+            next.trial.is_none()
+                && next.placement == trial.placement
+                && next.text_digest == first.text_digest,
+            "Inconsistent restart probe"
+        );
+        trial.restart_seconds = Some(next.seconds);
+        trial.serial_peak_rss_bytes = trial.serial_peak_rss_bytes.max(next.rss);
+        trial.serial_dedicated_commit_bytes =
+            trial.serial_dedicated_commit_bytes.max(next.dedicated);
+    }
+    Ok(Some(trial))
+}
+
+fn read_once(
+    pull: &str,
+    device: usize,
+    key: &str,
+    sha: &str,
+    deadline: Instant,
+    restart: bool,
+) -> Result<Option<Reading>> {
     // A timed-out child cannot drop its own temporary recording. Keep the
     // enclosing directory alive in the parent until the child has exited.
     let scratch = tempfile::tempdir()?;
@@ -50,11 +103,10 @@ pub(super) fn isolated(
             "--probe-device",
         ])
         .arg(device.to_string())
+        .args(restart.then_some("--probe-restart"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
-    // A slow CPU comparison must not hold an otherwise usable GPU hostage.
-    let deadline = Instant::now() + Duration::from_secs(if secondary_cpu { 25 } else { 75 });
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -73,7 +125,7 @@ pub(super) fn isolated(
         }
     }
     let output = child.wait_with_output()?;
-    let (child_key, child_sha, trial): (String, String, Trial) =
+    let (child_key, child_sha, trial): (String, String, Reading) =
         serde_json::from_slice(&output.stdout).context("Invalid local probe result")?;
     ensure!(
         child_key == key && child_sha == sha && trial.device == device,
@@ -97,7 +149,8 @@ pub(super) fn measure(
     index: usize,
     placement: ExecutionPlacement,
     fixture: (&str, &[u8]),
-) -> Result<Trial> {
+    restart: bool,
+) -> Result<Reading> {
     let pack = candidate.installed.context("No installed model")?;
     crate::native_segment_cli::configure_native_cpu_inference_threads();
     let backend = NativeBackend::new(Arc::clone(services));
@@ -174,6 +227,18 @@ pub(super) fn measure(
             );
         }
 
+        let reading = |trial| Reading {
+            device: index,
+            placement,
+            text_digest: Sha256::digest(expected.as_bytes()).into(),
+            seconds: first_seconds,
+            rss: peak_rss_bytes(),
+            dedicated: dedicated(),
+            trial,
+        };
+        if restart {
+            return Ok(reading(None));
+        }
         let mut runs = Vec::with_capacity(3);
         for _ in 0..3 {
             let start = Instant::now();
@@ -190,6 +255,7 @@ pub(super) fn measure(
             device: index,
             placement,
             first_seconds,
+            restart_seconds: None,
             probe_seconds: audio_seconds,
             serial_dedicated_commit_bytes: dedicated(),
             serial_rtf: runs[runs.len() / 2],
@@ -199,7 +265,7 @@ pub(super) fn measure(
         };
         let unit = trial.serial_rtf * audio_seconds;
         if candidate.limit < 2 || start.elapsed().as_secs_f64() + 4.0 * unit > 20.0 {
-            return Ok(trial);
+            return Ok(reading(Some(trial)));
         }
         // A homogeneous replay can hide errors between lanes and overstate
         // speed on clips with different lengths. Check an interleaved second
@@ -214,7 +280,7 @@ pub(super) fn measure(
                 let clock = Instant::now();
                 let result = backend.transcribe_batch_item(&mut batch, request(&path))?;
                 let Ok(text) = checked_text(result) else {
-                    return Ok(trial);
+                    return Ok(reading(Some(trial)));
                 };
                 (path, text, length, clock.elapsed().as_secs_f64())
             } else {
@@ -246,7 +312,7 @@ pub(super) fn measure(
                         .enumerate()
                         .any(|(i, text)| text != if alternate(i) { &other_text } else { &expected })
                 {
-                    return Ok(trial);
+                    return Ok(reading(Some(trial)));
                 }
                 let audio_span =
                     pairs * (audio_seconds + if mixed { other_length } else { audio_seconds });
@@ -274,7 +340,7 @@ pub(super) fn measure(
                 dedicated_commit_bytes: committed,
             });
         }
-        Ok(trial)
+        Ok(reading(Some(trial)))
     })
 }
 

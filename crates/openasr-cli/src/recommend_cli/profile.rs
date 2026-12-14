@@ -20,6 +20,7 @@ pub(super) struct Trial {
     pub device: usize,
     pub placement: ExecutionPlacement,
     pub first_seconds: f64,
+    pub restart_seconds: Option<f64>,
     pub probe_seconds: f64,
     pub serial_rtf: f64,
     pub serial_samples: u8,
@@ -124,6 +125,7 @@ impl Trial {
     fn valid(&self, count: usize) -> bool {
         self.device < count
             && positive(self.first_seconds)
+            && self.restart_seconds.is_none_or(positive)
             && positive(self.probe_seconds)
             && self.probe_seconds <= openasr_core::NativeBackendBatch::MAX_CLIP_SECONDS
             && positive(self.serial_rtf)
@@ -287,15 +289,14 @@ impl Profile {
         }
         self.trials.iter().enumerate().all(|(i, t)| {
             let route = (t.device, t.placement);
-            devices
-                .get(t.device)
-                .is_some_and(|d| probe::target(devices, d).is_ok())
-                && if self.complete {
-                    routes.get(i) == Some(&route)
-                } else {
-                    routes.contains(&route)
-                }
-                && t.windows.iter().all(|w| usize::from(w.jobs) <= limit)
+            devices.get(t.device).is_some_and(|d| {
+                probe::target(devices, d).is_ok()
+                    && (t.restart_seconds.is_none() || repeat_start(d, routes.len()))
+            }) && if self.complete {
+                routes.get(i) == Some(&route)
+            } else {
+                routes.contains(&route)
+            } && t.windows.iter().all(|w| usize::from(w.jobs) <= limit)
         })
     }
 
@@ -329,7 +330,7 @@ impl Profile {
                 // Discrete GPU initialization can dominate a short invocation.
                 // On unified memory, first-run timing was less predictive than warm RTF.
                 let setup = if include_startup {
-                    (t.first_seconds - t.serial_rtf * probe).max(0.0)
+                    (t.restart_seconds.unwrap_or(t.first_seconds) - t.serial_rtf * probe).max(0.0)
                 } else {
                     0.0
                 };

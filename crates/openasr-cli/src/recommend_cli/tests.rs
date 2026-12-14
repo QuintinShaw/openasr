@@ -45,6 +45,7 @@ fn trial() -> Trial {
         device: 0,
         placement: ExecutionPlacement::CpuOnly,
         first_seconds: 1.5,
+        restart_seconds: None,
         probe_seconds: 11.0,
         serial_samples: 3,
         serial_rtf: 0.10,
@@ -225,6 +226,46 @@ fn discrete_startup_is_paid_once_even_when_the_user_limits_jobs() {
     p.trials[0].probe_seconds = 0.0;
     assert!(!p.matches("key", devices.len()));
     p.trials[0].probe_seconds = 18.0;
+    assert!(!p.matches("key", devices.len()));
+}
+
+#[test]
+fn vulkan_restart_timing_changes_only_startup_and_respects_current_memory() {
+    let devices = [
+        device(ExecutionProvider::Vulkan, 0, Some("0000:03:00.0")),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    let mut gpu = trial();
+    gpu.placement = ExecutionPlacement::FullDevice;
+    gpu.serial_dedicated_commit_bytes = Some(400);
+    gpu.first_seconds = 7.38;
+    gpu.serial_rtf = 0.030;
+    gpu.windows.clear();
+    let mut cpu = trial();
+    cpu.device = 1;
+    cpu.first_seconds = 0.93;
+    cpu.serial_rtf = 0.043;
+    cpu.windows.clear();
+    let mut p = profile();
+    p.trials = vec![gpu, cpu];
+    let pick = |p: &Profile| p.best(8, None, None, limits(Some(1000)), &devices).unwrap();
+    assert_eq!(pick(&p).device, 1);
+    p.trials[0].restart_seconds = Some(0.91);
+    assert_eq!(pick(&p).device, 0);
+    assert_eq!(pick(&p).rtf, 0.030);
+    assert_eq!(p.trials[0].first_seconds, 7.38);
+    let routes = [
+        (0, ExecutionPlacement::FullDevice),
+        (1, ExecutionPlacement::CpuOnly),
+    ];
+    assert_eq!(p.follows_policy(&devices, &routes, 8), cfg!(windows));
+    assert!(!repeat_start(&devices[0], 1));
+    assert!(!repeat_start(&devices[1], 2));
+    p.trials[0].serial_dedicated_commit_bytes = Some(950);
+    assert_eq!(pick(&p).device, 1);
+    p.trials[1].restart_seconds = Some(0.05);
+    assert!(!p.follows_policy(&devices, &routes, 8));
+    p.trials[0].restart_seconds = Some(0.0);
     assert!(!p.matches("key", devices.len()));
 }
 
