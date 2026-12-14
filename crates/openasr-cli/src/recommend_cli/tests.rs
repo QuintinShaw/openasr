@@ -586,6 +586,9 @@ fn short_audio_references_are_unique_public_pack_measurements() {
         })
         .flat_map(|m| m.quants.iter().map(|q| q.sha256.as_str()))
         .collect();
+    let groups = [
+        "macos", "windows", "linux", "linux-2", "linux-4", "metal", "hip", "vulkan", "cuda",
+    ];
     let mut seen = std::collections::HashSet::new();
     for line in include_str!("short-audio.tsv")
         .lines()
@@ -595,18 +598,7 @@ fn short_audio_references_are_unique_public_pack_measurements() {
         let [group, digest, rate, peak, dedicated] = fields.as_slice() else {
             panic!("bad reference row: {line}");
         };
-        assert!(matches!(
-            *group,
-            "macos"
-                | "windows"
-                | "linux"
-                | "linux-2"
-                | "linux-4"
-                | "metal"
-                | "hip"
-                | "vulkan"
-                | "cuda"
-        ));
+        assert!(groups.contains(group));
         assert!(
             seen.insert((*group, *digest)) && packs.contains(digest),
             "{line}"
@@ -619,7 +611,9 @@ fn short_audio_references_are_unique_public_pack_measurements() {
             assert_eq!(*dedicated, "-");
         }
     }
-    assert!(!seen.is_empty());
+    for group in groups {
+        assert!(seen.iter().any(|(key, _)| *key == group), "missing {group}");
+    }
     for &(platform, digest) in &seen {
         if matches!(platform, "linux-2" | "linux-4") {
             for key in ["linux", "linux-2", "linux-4"] {
