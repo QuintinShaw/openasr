@@ -4663,6 +4663,9 @@ impl GgmlStaticTensorArena {
         // SAFETY: the tensor metadata lives in this arena for the whole call.
         let bytes = unsafe { ffi::ggml_nbytes(tensor.raw.as_ptr()) };
         for offset in (0..bytes).step_by(ZERO.len()) {
+            if crate::ggml_runtime::thread_job_cancel_requested() {
+                return Err(GgmlCpuGraphError::Aborted);
+            }
             let count = ZERO.len().min(bytes - offset);
             self.set_bytes_slice_with_offset(tensor, offset, &ZERO[..count], tensor_name)?;
         }
@@ -21385,7 +21388,9 @@ mod tests {
 
     #[test]
     fn zero_tensor_bytes_includes_the_tail_without_touching_other_state() {
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
         let mut arena = runner
             .start_static_tensor_arena(GgmlCpuGraphConfig::default().context_bytes)
             .unwrap();
@@ -21398,6 +21403,18 @@ mod tests {
         arena
             .set_f16_bits_slice(other, &[0x3c00; 8], "adjacent")
             .unwrap();
+        let canceled = Arc::new(AtomicBool::new(true));
+        let previous = crate::ggml_runtime::arm_thread_job_cancel_flag(Some(Arc::clone(&canceled)));
+        let result = arena.zero_tensor_bytes(tensor, "padded");
+        assert!(crate::ggml_runtime::disarm_thread_job_cancel_flag_if_current(&canceled, previous));
+        assert!(matches!(result, Err(GgmlCpuGraphError::Aborted)));
+        assert!(
+            arena
+                .read_f16_bits_slice(tensor, elements)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0x7e00)
+        );
         arena.zero_tensor_bytes(tensor, "padded").unwrap();
         assert!(
             arena
