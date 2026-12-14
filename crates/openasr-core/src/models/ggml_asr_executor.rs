@@ -497,10 +497,10 @@ fn offline_invocation_envelope_samples(
             .longform
             .as_ref()
             .map(|o| o.max_chunk_seconds)
-    } else if request_options.concurrent_slice_width > 1 {
-        // Files in one decoder group need a common upper bound for the KV
-        // allocation. The logical invocation still carries each file's exact
-        // sample count, so shorter rows retain their own attention masks.
+    } else if request_options.concurrent_slice_width != 0 {
+        // A capacity-keyed actor needs a stable KV allocation across files
+        // even with one worker. The logical invocation and mask still use
+        // the exact sample count of this clip.
         Some(crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS)
     } else {
         None
@@ -656,8 +656,8 @@ pub struct GgmlAsrExecutionOptions {
     pub in_decoder_speakers: bool,
     pub longform: Option<LongFormOptions>,
     pub longform_chunk_count_hint: Option<usize>,
-    /// Width for concurrent slices or a common file decoder envelope.
-    /// Independent file workers with request-local state leave this at zero.
+    /// Zero leaves capacity request-local. One reserves a stable envelope
+    /// without concurrency. Larger widths can also enable concurrent decodes.
     pub(crate) concurrent_slice_width: usize,
     /// Auto-only performance hint set from the architecture descriptor when
     /// multi-chunk longform on Metal should use the CPU decoder. Explicit or
@@ -1217,6 +1217,7 @@ impl OfflineBatching {
     pub(crate) fn file_decoder_width(self, files: usize) -> usize {
         match self {
             Self::Serial | Self::Pooled => 0,
+            Self::SharedDecoder { .. } if files <= 1 => 0,
             Self::CapacityKeyed | Self::SharedDecoder { .. } => files.min(self.file_limit()),
         }
     }
@@ -1924,6 +1925,8 @@ mod tests {
         assert_eq!(joint(0).file_limit(), 1);
         assert_eq!(joint(4).shared_slice_limit(), Some(4));
         assert_eq!(joint(4).file_decoder_width(8), 4);
+        assert_eq!(joint(4).file_decoder_width(1), 0);
+        assert_eq!(OfflineBatching::CapacityKeyed.file_decoder_width(1), 1);
         assert_eq!(
             joint(usize::MAX).file_limit(),
             crate::NativeBackendBatch::MAX_FILES
@@ -1934,20 +1937,23 @@ mod tests {
     fn file_batch_envelope_is_stable_for_different_clip_lengths() {
         let rate = NonZeroU32::new(16_000).unwrap();
         let serial = GgmlAsrExecutionOptions::default();
-        let parallel = GgmlAsrExecutionOptions {
-            concurrent_slice_width: 8,
-            ..GgmlAsrExecutionOptions::default()
-        };
         let limit = (crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS * 16_000.0) as usize;
         for samples in [16000, 159_999, limit] {
             assert_eq!(
                 offline_invocation_envelope_samples(&serial, rate, samples).unwrap(),
                 samples
             );
-            assert_eq!(
-                offline_invocation_envelope_samples(&parallel, rate, samples).unwrap(),
-                limit
-            );
+            for width in [1, 2, 8] {
+                let batch = GgmlAsrExecutionOptions {
+                    concurrent_slice_width: OfflineBatching::CapacityKeyed
+                        .file_decoder_width(width),
+                    ..GgmlAsrExecutionOptions::default()
+                };
+                assert_eq!(
+                    offline_invocation_envelope_samples(&batch, rate, samples).unwrap(),
+                    limit
+                );
+            }
         }
     }
 

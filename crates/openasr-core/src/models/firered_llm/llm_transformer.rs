@@ -470,11 +470,9 @@ mod parity_tests {
 
     #[test]
     #[ignore = "manual direct-GPU numeric regression: set OPENASR_FIRERED_LLM_PACK and \
-                OPENASR_GGML_BACKEND=cuda|vulkan"]
+                OPENASR_GGML_BACKEND=metal|cuda|hip|vulkan"]
     fn direct_gpu_resident_prefill_128_tokens_remains_finite() {
-        let Some(pack_path) = dev_pack_path() else {
-            return;
-        };
+        let pack_path = dev_pack_path().expect("set OPENASR_FIRERED_LLM_PACK to a real pack");
         let runtime_source =
             crate::validate_ggml_runtime_source_path(&pack_path).expect("runtime source");
         let preflight = crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source(
@@ -492,11 +490,12 @@ mod parity_tests {
             firered_llm_qwen_decoder_contract(&decoder_metadata).expect("decoder contract");
         let plan = QwenWholeDecoderPlan::for_qwen_family(&reader, &contract)
             .expect("decoder materialization plan");
-        let backend = crate::ggml_runtime::GgmlCpuGraphBackend::Gpu;
         let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
             Some(crate::ggml_runtime::RequestBackendPreference::Accelerated),
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
         );
+        let backend = resolved_runtime.backend();
+        assert_ne!(backend, crate::ggml_runtime::GgmlCpuGraphBackend::Cpu);
         let mut graph_config = qwen_decoder_graph_config(backend);
         graph_config.backend = backend;
         graph_config.use_scheduler = false;

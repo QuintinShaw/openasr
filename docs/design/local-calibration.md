@@ -96,7 +96,22 @@ Check the actual device and exclude retries or truncation. Require identical, no
 
 ## Forecast errors on other workloads
 
-The CPU comparison used Q8_0 for `whisper-tiny`, `moonshine-tiny`, `sensevoice-small`, `xasr-zh-en`, `qwen3-asr-0.6b`, `parakeet-tdt-0.6b-v3`, `funasr-nano` and `cohere-transcribe-2.0-nano`, plus Q4_K for Cohere Transcribe 2 and Nano. The EPYC subset used the first five Q8_0 packs and Nano Q4_K. The GPU comparison added `firered-aed-l-v2:q8`.
+### Cross-family check after refreshing the Whisper references
+
+A separate Linux process per pack ran on five logical CPUs, between the four- and eight-CPU reference points. This check used 20 packs from all 15 families. For each, time four copies of the reference clip and then the four English FLEURS recordings in [table order](../model-audits/cohere-transcribe-v2-holdout.tsv). For Dolphin use the Mandarin reference and four Mandarin FLEURS recordings instead. Compute speech RTF over the last four files and peak RSS over the whole process. The five-CPU run supplies no reference rows.
+
+| Estimate | Targets | Median absolute percentage error | p90 |
+| --- | ---: | ---: | ---: |
+| Reference RTF | 20 | 14.1% | 23.2% |
+| RTF estimated from one other pack | 380 ordered pairs | 13.0% | 23.1% |
+| Same pack's local RTF | 20 | 4.9% | 15.5% |
+| Reference peak RSS | 20 | 0.2% | 3.8% |
+
+The ten CPU packs listed below were joined by Whisper Base and Large v3 in FP16, Whisper Medium, Granite Speech 4.1 2B, MOSS Transcribe Diarize, FireRed2 LLM and MiMo v2.5 ASR in Q4_K, and Dolphin Small, FireRed AED L v2 and Cohere Transcribe 03-2026 in Q8_0. The 380 pairs reuse measurements. Applying the full speed ratio increased p90 error to 28.2%. The largest RSS underestimate was 16.4%, so a forecast cannot authorize an allocation. These are short recordings on one Linux worker.
+
+### Earlier device comparisons
+
+The following experiments used the reference table before the weight-mapping changes. The CPU comparison used Q8_0 for `whisper-tiny`, `moonshine-tiny`, `sensevoice-small`, `xasr-zh-en`, `qwen3-asr-0.6b`, `parakeet-tdt-0.6b-v3`, `funasr-nano` and `cohere-transcribe-2.0-nano`, plus Q4_K for Cohere Transcribe 2 and Nano. The EPYC subset used the first five Q8_0 packs and Nano Q4_K. The GPU comparison added `firered-aed-l-v2:q8`.
 
 After four JFK copies, time the four English [FLEURS clips](../model-audits/cohere-transcribe-v2-holdout.tsv) in table order. Divide their total elapsed time by their total duration. The table gives median / 90th-percentile absolute percentage error against this rate. Use the nearest rank for p90. Each target contributes one reference prediction and one prediction based on its own local JFK timing. The middle column covers every ordered pair of different packs, using one to estimate the other. Ten packs produce 90 such pairs. These pairs reuse observations.
 

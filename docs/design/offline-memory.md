@@ -18,7 +18,7 @@ Whisper keeps compatible FP16 and quantized tensor ranges in the verified source
 
 ## How a file window is sized
 
-The CLI can submit up to eight short recordings from one command. Core pins the prepared audio, checks that the open pack generation and request options match, and asks the selected executor for its offline policy. The windows preserve file order. A file worker cannot also run a parallel slice pipeline.
+A CLI command or one call to `NativeBackend::transcribe_batch_items` can span multiple windows of up to eight short recordings each. Core pins the prepared audio, checks that the open pack generation and request options match, and asks the selected executor for its offline policy. The windows preserve file order. A file worker cannot also run a parallel slice pipeline.
 
 | Executor policy | Decoder memory | File execution |
 | --- | --- | --- |
@@ -27,7 +27,7 @@ The CLI can submit up to eight short recordings from one command. Core pins the 
 | CapacityKeyed | Stable short-clip envelope | Different lengths can reuse an actor whose key includes decoder capacity |
 | SharedDecoder | Common shape and independent rows | Only this policy can count one weight binding for a whole group |
 
-A stable envelope bounds allocation. Each recording keeps its own sample count and attention mask. Using the same ceiling across windows avoids retaining several weight owners for different maximum durations. New built-ins use pooled execution by default. [The onboarding checks](../MODEL_ONBOARDING.md#ci-gate-k2--every-ggml-executor-family-is-checked) cover the actor pool and capacity-sensitive keys.
+A stable envelope bounds allocation. Each recording keeps its own sample count and attention mask. The same ceiling applies to serial files, partial windows and an explicit `--segment-mode off`. Active long-form processing uses its configured chunk limit. Subtitle and speaker requests retain serial execution. When forced alignment is necessary, Core unloads idle ASR owners before starting the aligner to leave room for its weights. The next file can need a fresh ASR binding. New built-ins use pooled execution by default. [The onboarding checks](../MODEL_ONBOARDING.md#ci-gate-k2--every-ggml-executor-family-is-checked) cover the actor pool and capacity-sensitive keys.
 
 The window estimate leaves 512 MiB free and budgets at least 256 MiB per worker. The pooled policies charge at least the mapped pack size per worker because different actor keys may need separate bindings. A shared decoder charges the pack once unless the same service has an idle owner for that content and execution lane. A cache hit at planning time grants no permission to allocate. If the owner is gone at checkout, admission runs again.
 

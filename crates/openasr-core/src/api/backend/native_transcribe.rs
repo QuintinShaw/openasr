@@ -1179,10 +1179,11 @@ pub(super) fn run_native_transcription_with_intent(
     execution_services: Arc<NativeExecutionServices>,
     execution_intent: Option<ExecutionIntent>,
 ) -> Result<Transcription, BackendError> {
-    run_native_transcription_fallible(request, &execution_services, execution_intent).inspect_err(
-        |error| {
-            log_failure_context(classify_backend_error_for_failure_log(error), None);
-        },
+    run_native_transcription_with_input(
+        request,
+        &execution_services,
+        execution_intent,
+        NativeRuntimePackInput::CandidatePath,
     )
 }
 
@@ -1192,23 +1193,40 @@ pub(super) fn run_native_transcription_with_verified_pack(
     execution_intent: Option<ExecutionIntent>,
     verified_pack: Arc<crate::models::pack_verifier::VerifiedPack>,
 ) -> Result<Transcription, BackendError> {
-    run_native_transcription_fallible_with_input(
+    run_native_transcription_with_input(
         request,
         &execution_services,
         execution_intent,
         NativeRuntimePackInput::Verified(verified_pack),
+    )
+}
+
+pub(super) fn run_native_transcription_with_input(
+    request: TranscriptionRequest,
+    execution_services: &Arc<NativeExecutionServices>,
+    execution_intent: Option<ExecutionIntent>,
+    input: NativeRuntimePackInput,
+) -> Result<Transcription, BackendError> {
+    run_native_transcription_fallible_with_input(
+        request,
+        execution_services,
+        execution_intent,
+        input,
     )
     .inspect_err(|error| {
         log_failure_context(classify_backend_error_for_failure_log(error), None);
     })
 }
 
-enum NativeRuntimePackInput {
+pub(super) enum NativeRuntimePackInput {
     /// Untrusted ingress used by the direct `TranscriptionBackend` interface.
     CandidatePath,
     /// Exact open generation already proven while resolving the product
     /// `NativeRuntimeModelAdapter`.
-    Verified(Arc<crate::models::pack_verifier::VerifiedPack>),
+    Verified(Arc<VerifiedPack>),
+    /// A command-scoped proof from NativeBackendBatch. Serial requests and
+    /// partial windows must be able to reuse the same capacity-keyed actor.
+    BatchFile(Arc<VerifiedPack>),
 }
 
 /// Coarse [`FailureCategory`] bucket for a final `BackendError`. Candidate
@@ -1247,6 +1265,7 @@ fn classify_backend_error_for_failure_log(error: &BackendError) -> FailureCatego
     }
 }
 
+#[cfg(test)]
 fn run_native_transcription_fallible(
     request: TranscriptionRequest,
     execution_services: &Arc<NativeExecutionServices>,
@@ -2381,6 +2400,8 @@ fn run_native_transcription_impl(
         .model_pack_path
         .as_deref()
         .ok_or(BackendError::NativeModelPackPathRequired)?;
+    let batch_file = matches!(&runtime_pack_input, NativeRuntimePackInput::BatchFile(_))
+        && super::offline_file_request(&request);
     let verified_pack = match runtime_pack_input {
         NativeRuntimePackInput::CandidatePath => {
             let runtime_source =
@@ -2396,7 +2417,8 @@ fn run_native_transcription_impl(
                     })?,
             )
         }
-        NativeRuntimePackInput::Verified(verified_pack) => {
+        NativeRuntimePackInput::Verified(verified_pack)
+        | NativeRuntimePackInput::BatchFile(verified_pack) => {
             if verified_pack.preflight().runtime_source().path() != model_pack_path {
                 return Err(BackendError::NativeFailClosed {
                     reason: format!(
@@ -2737,7 +2759,9 @@ fn run_native_transcription_impl(
         request.phrase_bias.clone(),
         execution_longform,
     );
-    if let Some(width) = crate::models::native_execution_services::current_file_batch_width() {
+    if batch_file && crate::NativeBackendBatch::short_sample_count(prepared_audio.len()) {
+        let width =
+            crate::models::native_execution_services::current_file_batch_width().unwrap_or(1);
         request_options.concurrent_slice_width = dispatch
             .offline_batching(&selected_family, None)
             .file_decoder_width(width);
@@ -10059,10 +10083,18 @@ mod tests {
             bounded_offline_window(joint(false), 2, u64::MAX, Some(u64::MAX)),
             1
         );
-        assert_eq!(
-            bounded_offline_window(joint(true), 99, gib, Some(u64::MAX)),
-            8
-        );
+        for mode in [
+            OfflineBatching::Pooled,
+            OfflineBatching::CapacityKeyed,
+            joint(true),
+        ] {
+            for count in [9, 17, 99] {
+                assert_eq!(
+                    bounded_offline_window(mode, count, gib, Some(u64::MAX)),
+                    crate::NativeBackendBatch::MAX_FILES
+                );
+            }
+        }
         assert_eq!(bounded_offline_window(joint(true), 8, gib, None), 1);
         assert_eq!(
             bounded_offline_window(OfflineBatching::Pooled, 8, 1, Some(gib)),
