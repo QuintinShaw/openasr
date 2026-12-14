@@ -1274,7 +1274,7 @@ impl GraniteSpeechDecodeSession {
                     )
                     .map_err(map_ggml("reuse_v_cont"))?;
                 graph
-                    .mul_mat(v_t, probs)
+                    .mul_mat_grouped_values(v_t, probs)
                     .map_err(map_ggml("reuse_attended"))?
             };
             hidden = granite_post_attention(

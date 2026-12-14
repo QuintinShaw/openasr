@@ -8,6 +8,14 @@ The checkout belongs to its execution attempt through commit or rollback. Re-ent
 
 A single owner can serialize model work while the audio pipeline overlaps other stages. [Cohere Transcribe 2](../model-audits/cohere-transcribe-v2.md) can also execute multiple decoder rows at once. Additional activations, KV rows, audio, scratch space and driver state can all increase the process peak.
 
+### Verify what the weights occupy
+
+With `OPENASR_TIMING=1`, a new pack-wide ggml context reports `stage=weight_binding`. A `DeviceCopied` binding has a backend allocation. A `HostImported` binding refers to an open mapping. Two stages can have different thread-affine contexts and still use the same pages. On a broker-managed host import, check `stage=weight_residency` for the incremental mapping charge. A second live use of that mapping adds zero. An unsuccessful import can release its reservation and fall back to a copy. Check the resulting binding as well as the reservation.
+
+These events do not count session buffers, tensor conversions, driver storage or every model-specific arena. Compare them with process and device peaks for the same inputs. Independent requests, streaming sessions and server concurrency retain their own limits. Setting the server session limit to eight does not make a decoder process eight rows together.
+
+Whisper keeps compatible FP16 and quantized tensor ranges in the verified source mapping. A prepared runtime that retains such ranges also keys on the open file identity. Typed FP16 views require native little-endian layout and alignment. Conversions and transposes that need storage use owned buffers and their own memory estimate. Models can use the same reader and ownership checks without depending on Whisper.
+
 ## How a file window is sized
 
 The CLI can submit up to eight short recordings from one command. Core pins the prepared audio, checks that the open pack generation and request options match, and asks the selected executor for its offline policy. The windows preserve file order. A file worker cannot also run a parallel slice pipeline.

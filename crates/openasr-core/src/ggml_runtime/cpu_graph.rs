@@ -207,6 +207,7 @@ pub(crate) struct GgmlBackendCapabilities {
     vulkan: bool,
     f16_lhs_f32_rhs_mul_mat_requires_f32_precision: bool,
     multi_query_prefill_width_multiple: usize,
+    prefer_strided_gqa: bool,
     /// Native `GGML_OP_ARGMAX_FIRST` declaration from
     /// `ggml_backend_dev_supports_op`. This is not compact-output
     /// authorization: production `NativeFirstMaxToken` still requires the
@@ -222,6 +223,7 @@ impl GgmlBackendCapabilities {
                 vulkan: false,
                 f16_lhs_f32_rhs_mul_mat_requires_f32_precision: false,
                 multi_query_prefill_width_multiple: 1,
+                prefer_strided_gqa: false,
                 native_argmax_first_op: false,
             };
         }
@@ -245,6 +247,8 @@ impl GgmlBackendCapabilities {
             // unknown provider remains conservative through
             // `known_discrete_gpu == false` at the family policy layer.
             multi_query_prefill_width_multiple: if is_hip { 2 } else { 1 },
+            // Small pointer-batched GEMMs can take seconds on Windows ROCm.
+            prefer_strided_gqa: cfg!(target_os = "windows") && is_hip,
             // Provider spelling never declares ARGMAX_FIRST. Live
             // `supports_op` is applied through
             // [`Self::with_native_argmax_first_op`] at the shared runtime
@@ -4085,6 +4089,14 @@ impl GgmlLoadedWeightContext {
             tensor_raw = unsafe { ffi::ggml_get_next_tensor(context.raw.as_ptr(), raw.as_ptr()) };
         }
         drop(gguf_ctx);
+        crate::stage_timing::log_detail_event(
+            "ggml_runtime",
+            format_args!(
+                "stage=weight_binding kind={:?} pack_bytes={}",
+                materialization.kind(),
+                source.byte_len()
+            ),
+        );
         Ok(Self {
             inner: Rc::new(GgmlLoadedWeightContextInner {
                 materialization,
@@ -5407,6 +5419,33 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         rhs: GgmlCpuTensor<'a>,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
         self.mul_mat_impl(lhs, rhs, false)
+    }
+
+    /// Multiply contiguous F32 values by the masked probabilities of one token.
+    /// The query heads for each KV head occupy adjacent blocks. View them as
+    /// columns so each KV head gets a strided product without duplicating KV.
+    pub(crate) fn mul_mat_grouped_values(
+        &self,
+        values: GgmlCpuTensor<'a>,
+        probabilities: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        if !self.backend_capabilities.prefer_strided_gqa
+            || self.tensor_type(values) != ffi::GGML_TYPE_F32
+            || self.tensor_type(probabilities) != ffi::GGML_TYPE_F32
+        {
+            return self.mul_mat(values, probabilities);
+        }
+        let [span, rows, kv_heads, a] = self.tensor_shape_4d(values)?;
+        let [_, queries, heads, b] = self.tensor_shape_4d(probabilities)?;
+        // Even spans already admit the vector kernel. Keep prefill unchanged:
+        // a different GEMM layout there can perturb quantized decoder logits.
+        if queries != 1 || span.is_multiple_of(2) || heads == kv_heads || a != 1 || b != 1 {
+            return self.mul_mat(values, probabilities);
+        }
+        self.ensure_can_mul_mat(values, probabilities)?;
+        let grouped = self.reshape_3d(probabilities, span, heads / kv_heads, kv_heads)?;
+        let product = self.mul_mat(values, grouped)?;
+        self.reshape_3d(product, rows, 1, heads)
     }
 
     pub(crate) fn mul_mat_with_precision(
@@ -12868,7 +12907,15 @@ fn maybe_allocate_weight_buffer_from_host_ptr(
                     crate::models::native_execution_services::current_memory_reservation_cohort_id(
                     ),
                 ) {
-                    Ok((handle, _incremental)) => Some(handle),
+                    Ok((handle, incremental)) => {
+                        crate::stage_timing::log_detail_event(
+                            "ggml_runtime",
+                            format_args!(
+                                "stage=weight_residency pack_bytes={requested_bytes} incremental_bytes={incremental}"
+                            ),
+                        );
+                        Some(handle)
+                    }
                     Err(source) => {
                         // Residency is the only SystemMemory-safe path for a large
                         // pack host-import. Falling back to allocate_weights would
@@ -18831,6 +18878,138 @@ mod tests {
             .expect("set_output should succeed before allocation");
 
         let _ = output_tensor;
+    }
+
+    #[test]
+    fn grouped_attention_keeps_every_token_in_its_query_head() {
+        for name in ["HIP0", "ROCm0", "CUDA0", "Vulkan0", "unknown"] {
+            let capabilities =
+                GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, name);
+            assert_eq!(
+                capabilities.prefer_strided_gqa,
+                cfg!(target_os = "windows") && matches!(name, "HIP0" | "ROCm0")
+            );
+        }
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).expect("CPU graph");
+        // Execute both layouts on CPU with exactly representable, distinct
+        // values for every head. Include both sides of the single-token cliff.
+        for (width, queries, kv, heads) in [
+            (345, 1, 4, 16),
+            (346, 1, 4, 16),
+            (347, 1, 4, 16),
+            (7, 1, 2, 6),
+            (3, 1, 2, 2),
+            (7, 5, 2, 6),
+            (8, 6, 2, 8),
+            (3, 2, 2, 2),
+        ] {
+            let mut compute = |grouped| {
+                let mut graph = runner.start_graph();
+                graph.backend_capabilities.prefer_strided_gqa = grouped;
+                let left = graph.new_tensor_3d_f32(width, 3, kv, "kv").expect("kv");
+                let right = graph
+                    .new_tensor_3d_f32(width, queries, heads, "q")
+                    .expect("q");
+                graph.set_input(left).expect("kv input");
+                graph.set_input(right).expect("q input");
+                let out = graph
+                    .mul_mat_grouped_values(left, right)
+                    .expect("attention");
+                assert_eq!(
+                    graph.tensor_shape_4d(out).expect("shape"),
+                    [3, queries, heads, 1]
+                );
+                graph.set_output(out).expect("output");
+                let values = |size: usize, period: usize| {
+                    (0..size)
+                        .map(|i| (i % period) as f32 - 5.0)
+                        .collect::<Vec<_>>()
+                };
+                graph
+                    .set_f32_slice(left, &values(width * 3 * kv, 13), "kv")
+                    .expect("upload kv");
+                graph
+                    .set_f32_slice(right, &values(width * queries * heads, 17), "q")
+                    .expect("upload q");
+                graph
+                    .compute_output_f32(out, 3 * queries * heads)
+                    .expect("product")
+            };
+            assert_eq!(
+                compute(false),
+                compute(true),
+                "width={width}, queries={queries}"
+            );
+        }
+        let mut graph = runner.start_graph();
+        graph.backend_capabilities.prefer_strided_gqa = true;
+        let kv = graph.new_tensor_3d_f32(7, 3, 2, "kv").unwrap();
+        let q = graph.new_tensor_3d_f32(7, 1, 3, "q").unwrap();
+        assert!(graph.mul_mat_grouped_values(kv, q).is_err());
+    }
+
+    #[test]
+    fn grouped_attention_keeps_causal_and_unwritten_rows_masked() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).expect("CPU graph");
+        // Query counts and fixed KV spans on either side of the HIP regression.
+        for (span, queries) in [(90, 90), (147, 147), (345, 1), (346, 1), (402, 1)] {
+            let mut compute = |fold: bool| {
+                let mut graph = runner.start_graph();
+                graph.backend_capabilities.prefer_strided_gqa = fold;
+                let k = graph.new_tensor_3d_f32(4, span, 2, "k").expect("keys");
+                let q = graph
+                    .new_tensor_3d_f32(4, queries, 8, "q")
+                    .expect("queries");
+                let v = graph.new_tensor_3d_f32(span, 4, 2, "v").expect("values");
+                let mask = graph
+                    .new_tensor_2d_f32(span, queries, "mask")
+                    .expect("mask");
+                for tensor in [k, q, v, mask] {
+                    graph.set_input(tensor).expect("input");
+                }
+                let scores = graph.mul_mat(k, q).expect("scores");
+                let probs = graph
+                    .soft_max_ext(scores, Some(mask), 0.5, 0.0)
+                    .expect("mask scores");
+                let out = graph
+                    .mul_mat_grouped_values(v, probs)
+                    .expect("weighted values");
+                graph.set_output(out).expect("output");
+                let data = |count: usize| {
+                    (0..count)
+                        .map(|i| (i % 23) as f32 / 23.0)
+                        .collect::<Vec<_>>()
+                };
+                graph.set_f32_slice(k, &data(8 * span), "k").expect("keys");
+                graph
+                    .set_f32_slice(q, &data(32 * queries), "q")
+                    .expect("queries");
+                let visible = if queries == 1 { 91 } else { span };
+                let mut values = data(8 * span);
+                for row in values.chunks_mut(span) {
+                    row[visible..].fill(1000.0);
+                }
+                graph.set_f32_slice(v, &values, "v").expect("values");
+                let mut bias = vec![f32::NEG_INFINITY; span * queries];
+                for (i, row) in bias.chunks_mut(span).enumerate() {
+                    row[..visible - queries + i + 1].fill(0.0);
+                }
+                graph.set_f32_slice(mask, &bias, "mask").expect("bias");
+                graph
+                    .compute_output_f32(out, 32 * queries)
+                    .expect("context")
+            };
+            let reference = compute(false);
+            let folded = compute(true);
+            for (&a, &b) in reference.iter().zip(&folded) {
+                assert!(
+                    (0.0..=1.0).contains(&b) && (a - b).abs() < 1e-5,
+                    "span={span} queries={queries} {a} vs {b}"
+                );
+            }
+        }
     }
 
     #[test]
