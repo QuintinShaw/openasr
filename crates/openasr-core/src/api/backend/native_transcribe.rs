@@ -2937,14 +2937,9 @@ fn run_native_transcription_impl(
             // de-duplication, so final identity matching never guesses a slice
             // from its timestamp.
             let mut speaker_scope_count = 0usize;
-            // P1 long-audio slice pipeline: decode K slices concurrently to
-            // overlap the encode/decode GPU bubbles (the admission-concurrency
-            // win, applied to one file's slices). The default is gated on this
-            // run's effective prompt-carry state (see
-            // `slice_pipeline_requested_width`): a carry-disabled run goes
-            // concurrent up to the capacity gate, a carry-active run stays on
-            // the byte-identical serial + prompt-carry path in the `else`
-            // below unless `OPENASR_SLICE_PIPELINE_WIDTH` overrides.
+            // Keep the serial default, including cross-slice prompt carry.
+            // Only an explicit width can opt into independent slices. The
+            // executor and available memory bound that request.
             let shared_limit = dispatch.shared_slice_limit(&selected_family);
             let pipeline_width = effective_slice_pipeline_width(
                 slice_pipeline_requested_width(carry_prompt_mode, shared_limit),

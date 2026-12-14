@@ -586,8 +586,7 @@ mod tests {
             },
             || panic!("a canceled request must not allocate"),
         )
-        .err()
-        .expect("canceled");
+        .expect_err("canceled");
         assert_eq!(count, 1);
         assert!(err.reason.contains("canceled"));
         assert_eq!(
