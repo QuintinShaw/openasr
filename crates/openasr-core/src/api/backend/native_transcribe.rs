@@ -506,6 +506,9 @@ fn slice_pipeline_requested_width(
     carry_prompt_mode: LongformPromptCarryMode,
     shared_limit: Option<usize>,
 ) -> usize {
+    if crate::models::native_execution_services::current_file_batch_width().is_some() {
+        return 1;
+    }
     if let Some(explicit) = slice_pipeline_explicit_width() {
         return explicit.clamp(1, shared_limit.unwrap_or(SLICE_PIPELINE_MAX_WIDTH).max(1));
     }
@@ -615,33 +618,79 @@ fn effective_slice_pipeline_width(
     if requested_width <= 1 || slices.len() <= 1 {
         return 1;
     }
-    let pack = slice_pipeline_per_worker_bytes(runtime_preflight);
-    let host = crate::host::host_available_memory_bytes();
     if shared_limit.is_some() {
-        // The owner is charged once. Limit tentative parallelism with the
-        // smaller observation, never add host and unified device memory.
-        // Physical admission still owns the exact fresh quote and can refuse.
-        let device = execution_plan
-            .candidates()
-            .first()
-            .and_then(|c| c.device.memory)
-            .and_then(|m| m.normalized().ok())
-            .map(|m| m.free_bytes);
-        let available = host.into_iter().chain(device).min().unwrap_or(0);
-        return slice_pipeline_capped_width(
-            requested_width,
-            slices.len(),
-            Some(available),
-            SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR,
-            SLICE_PIPELINE_MEMORY_RESERVE_BYTES.saturating_add(pack),
+        return shared_pipeline_capacity(
+            requested_width.min(slices.len()),
+            runtime_preflight,
+            execution_plan,
         );
     }
+    let pack = slice_pipeline_per_worker_bytes(runtime_preflight);
+    let host = crate::host::host_available_memory_bytes();
     slice_pipeline_capped_width(
         requested_width,
         slices.len(),
         host,
         pack,
         SLICE_PIPELINE_MEMORY_RESERVE_BYTES,
+    )
+}
+
+/// Resolve the same verified pack and candidate policy as a single request.
+/// A missing observation or unsupported executor cannot increase concurrency.
+pub(super) fn file_batch_width(
+    services: &NativeExecutionServices,
+    request: &TranscriptionRequest,
+    pack: &VerifiedPack,
+    requested: usize,
+) -> Result<usize, BackendError> {
+    if requested <= 1 || slice_pipeline_explicit_width().is_some_and(|n| n > 1) {
+        return Ok(1);
+    }
+    let preflight = pack.preflight();
+    let family = validate_runtime_source_and_select_adapter(
+        normalize_and_validate_model_id(request)?,
+        pack,
+        &selection_metadata_from_gguf(&preflight.metadata),
+    )?;
+    let Some(limit) = services.offline_dispatch().shared_slice_limit(&family) else {
+        return Ok(1);
+    };
+    let plan = resolve_native_execution_plan(
+        services,
+        &family,
+        request_execution_intent(request.execution_target.clone()),
+    )?;
+    Ok(shared_pipeline_capacity(
+        requested.min(limit),
+        preflight,
+        &plan,
+    ))
+}
+
+fn shared_pipeline_capacity(
+    requested: usize,
+    preflight: &GgufRuntimeSourcePreflight,
+    plan: &ExecutionPlan,
+) -> usize {
+    // Charge the pack once, then budget per-lane state. Never add host and
+    // unified device memory. Physical admission still requires a fresh quote.
+    let device = plan
+        .candidates()
+        .first()
+        .and_then(|c| c.device.memory)
+        .and_then(|m| m.normalized().ok())
+        .map(|m| m.free_bytes);
+    let Some(host) = crate::host::host_available_memory_bytes() else {
+        return 1;
+    };
+    slice_pipeline_capped_width(
+        requested,
+        requested,
+        Some(device.map_or(host, |bytes| host.min(bytes))),
+        SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR,
+        SLICE_PIPELINE_MEMORY_RESERVE_BYTES
+            .saturating_add(slice_pipeline_per_worker_bytes(preflight)),
     )
 }
 
@@ -1612,7 +1661,7 @@ fn punctuate_transcription_segments_with_actor(
 /// and a WAV loaded here enter the same representation; every later consumer
 /// receives a cheap range view, so a second reference can never trigger a
 /// whole-recording clone.
-fn resolve_prepared_audio_samples(
+pub(super) fn resolve_prepared_audio_samples(
     input_path: &Path,
     prepared_samples: Option<Arc<Vec<f32>>>,
 ) -> Result<PcmBuffer, crate::NativeAsrError> {
@@ -2633,6 +2682,9 @@ fn run_native_transcription_impl(
         request.phrase_bias.clone(),
         execution_longform,
     );
+    if let Some(width) = crate::models::native_execution_services::current_file_batch_width() {
+        request_options.concurrent_slice_width = width;
+    }
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
     request_options.serve_batch = crate::models::serve_batch_env::ServeBatchPolicy {
@@ -9894,6 +9946,26 @@ mod tests {
             1,
             "token-history-carry run defaults to serial"
         );
+    }
+
+    #[test]
+    fn file_worker_never_nests_a_slice_pipeline() {
+        use crate::models::native_execution_services::{
+            current_file_batch_width, install_activation_reservation_context,
+        };
+        assert_eq!(current_file_batch_width(), None);
+        let guard = install_activation_reservation_context(Some(
+            crate::ActivationReservationContext::files(8),
+        ));
+        assert_eq!(current_file_batch_width(), Some(8));
+        for mode in [
+            LongformPromptCarryMode::Disabled,
+            LongformPromptCarryMode::Text,
+        ] {
+            assert_eq!(slice_pipeline_requested_width(mode, Some(8)), 1);
+        }
+        drop(guard);
+        assert_eq!(current_file_batch_width(), None);
     }
 
     #[test]

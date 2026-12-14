@@ -2300,6 +2300,77 @@ fn transcribe_multiple_files_write_per_file_outputs() {
 }
 
 #[test]
+fn transcribe_jobs_is_bounded_and_only_valid_for_batches() {
+    let input = sample_wav_fixture_path();
+    for jobs in ["0", "9"] {
+        openasr()
+            .arg("transcribe")
+            .arg(&input)
+            .arg(&input)
+            .args(["--jobs", jobs, "--backend", "mock"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("--jobs"));
+    }
+    openasr()
+        .arg("transcribe")
+        .arg(input)
+        .args([
+            "--jobs",
+            "2",
+            "--backend",
+            "mock",
+            "--model",
+            "whisper-tiny",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--jobs requires multiple"));
+}
+
+#[test]
+fn transcribe_jobs_keeps_ordered_error_and_existing_output_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.wav");
+    let missing = dir.path().join("missing.wav");
+    let last = dir.path().join("last.wav");
+    for path in [&first, &last] {
+        std::fs::copy(sample_wav_fixture_path(), path).unwrap();
+    }
+    for keep_going in [false, true] {
+        let out = tempfile::tempdir().unwrap();
+        let previous = out.path().join("missing.wav.txt");
+        std::fs::write(&previous, "existing output").unwrap();
+        let mut command = openasr();
+        command
+            .arg("transcribe")
+            .arg(&first)
+            .arg(&missing)
+            .arg(&last)
+            .arg("--output")
+            .arg(out.path())
+            .args([
+                "--jobs",
+                "8",
+                "--backend",
+                "mock",
+                "--model",
+                "whisper-large-v3-turbo",
+            ]);
+        if keep_going {
+            command.arg("--continue-on-error");
+        }
+        command.assert().failure();
+        assert!(out.path().join("first.wav.txt").is_file());
+        assert_eq!(
+            std::fs::read_to_string(previous).unwrap(),
+            "existing output"
+        );
+        assert_eq!(out.path().join("last.wav.txt").exists(), keep_going);
+    }
+}
+
+#[test]
 fn transcribe_multiple_inputs_require_output_dir() {
     let input = sample_wav_fixture_path();
     openasr()

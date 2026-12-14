@@ -1229,7 +1229,7 @@ pub(crate) fn current_memory_reservation_cohort_id() -> Option<MemoryReservation
 /// An offline pipeline can overlap preparation and independent stages. Its
 /// workers must not each load another copy of a busy stage's weights.
 pub(super) fn in_offline_batch() -> bool {
-    current_activation_reservation_context().is_some_and(|context| context.offline_batch)
+    current_activation_reservation_context().is_some_and(|context| context.offline_batch.is_some())
 }
 
 fn current_activation_reservation_context() -> Option<ActivationReservationContext> {
@@ -1716,7 +1716,22 @@ fn observed_placement_violation(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivationReservationContext {
     cohort_id: MemoryReservationCohortId,
-    offline_batch: bool,
+    offline_batch: Option<OfflineBatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfflineBatch {
+    Slices,
+    Files(usize),
+}
+
+/// File workers consume the command's concurrency budget. Do not also
+/// pipeline slices within each file or drop the file's own prompt carry.
+pub(crate) fn current_file_batch_width() -> Option<usize> {
+    match current_activation_reservation_context()?.offline_batch? {
+        OfflineBatch::Files(width) => Some(width),
+        OfflineBatch::Slices => None,
+    }
 }
 
 impl ActivationReservationContext {
@@ -1726,7 +1741,14 @@ impl ActivationReservationContext {
     pub(crate) fn mint() -> Self {
         Self {
             cohort_id: MemoryReservationCohortId::new(ExecutionCacheAttemptId::next().0),
-            offline_batch: true,
+            offline_batch: Some(OfflineBatch::Slices),
+        }
+    }
+
+    pub(crate) fn files(width: usize) -> Self {
+        Self {
+            offline_batch: Some(OfflineBatch::Files(width)),
+            ..Self::mint()
         }
     }
 }
@@ -1748,7 +1770,7 @@ impl BrokerActivationReservation {
             envelope: None,
             context: ActivationReservationContext {
                 cohort_id,
-                offline_batch: false,
+                offline_batch: None,
             },
         })
     }
@@ -1762,7 +1784,7 @@ impl BrokerActivationReservation {
             envelope: Some(envelope),
             context: ActivationReservationContext {
                 cohort_id,
-                offline_batch: false,
+                offline_batch: None,
             },
         }
     }

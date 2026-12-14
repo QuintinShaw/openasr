@@ -492,31 +492,27 @@ fn offline_invocation_envelope_samples(
     sample_rate_hz: NonZeroU32,
     actual_samples: usize,
 ) -> Result<usize, GgmlAsrDecoderStatePlanningError> {
-    let configured_samples = if request_options.longform_mode_enabled() {
+    let seconds = if request_options.longform_mode_enabled() {
         request_options
             .longform
             .as_ref()
-            .map(|options| {
-                crate::longform::executor_window_limit_samples(
-                    options.max_chunk_seconds,
-                    sample_rate_hz,
-                )
-                .map_err(|error| {
-                    GgmlAsrDecoderStatePlanningError::InvalidEnvelopeDuration {
-                        value: match error {
-                            crate::longform::ExecutorWindowLimitError::InvalidDuration {
-                                value,
-                            } => value,
-                        },
-                    }
-                })
-            })
-            .transpose()?
-            .unwrap_or(actual_samples)
+            .map(|o| o.max_chunk_seconds)
+    } else if request_options.concurrent_slice_width > 1 {
+        // Files in one decoder group need a common upper bound for the KV
+        // allocation. The logical invocation still carries each file's exact
+        // sample count, so shorter rows retain their own attention masks.
+        Some(crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS)
     } else {
-        actual_samples
+        None
     };
-    Ok(configured_samples)
+    let Some(seconds) = seconds else {
+        return Ok(actual_samples);
+    };
+    crate::longform::executor_window_limit_samples(seconds, sample_rate_hz).map_err(
+        |crate::longform::ExecutorWindowLimitError::InvalidDuration { value }| {
+            GgmlAsrDecoderStatePlanningError::InvalidEnvelopeDuration { value }
+        },
+    )
 }
 
 pub(crate) type GgmlAsrDecoderStatePlanner = for<'a> fn(
@@ -1849,6 +1845,27 @@ mod tests {
     use crate::arch::{
         QWEN3_ASR_GGML_ADAPTER_ID, WHISPER_GGML_ADAPTER_ID, builtin_adapter_descriptor,
     };
+
+    #[test]
+    fn file_batch_envelope_is_stable_for_different_clip_lengths() {
+        let rate = NonZeroU32::new(16_000).unwrap();
+        let serial = GgmlAsrExecutionOptions::default();
+        let parallel = GgmlAsrExecutionOptions {
+            concurrent_slice_width: 8,
+            ..GgmlAsrExecutionOptions::default()
+        };
+        let limit = (crate::arch::DEFAULT_ENCODER_CHUNK_SECONDS * 16_000.0) as usize;
+        for samples in [16000, 159_999, limit] {
+            assert_eq!(
+                offline_invocation_envelope_samples(&serial, rate, samples).unwrap(),
+                samples
+            );
+            assert_eq!(
+                offline_invocation_envelope_samples(&parallel, rate, samples).unwrap(),
+                limit
+            );
+        }
+    }
 
     #[test]
     fn offline_envelope_maps_longform_oracle_errors() {
