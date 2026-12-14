@@ -756,7 +756,16 @@ fn discover_bundled_cpu_modules()
         });
         match file.provider.as_str() {
             "cpu" => provider_paths.push(path_to_utf8_cstring("bundled-cpu", &path)?),
-            "host" => {}
+            "host" => {
+                #[cfg(windows)]
+                verify_imported_host(&executable_directory, &file.filename, &path, &bytes)
+                    .map_err(|error| {
+                        BackendPluginActivationError::BundledDirectory(format!(
+                            "cannot verify imported host '{}': {error}",
+                            file.filename
+                        ))
+                    })?;
+            }
             _ => {
                 return Err(BackendPluginActivationError::BundledDirectory(
                     "bundled backend manifest contains an unknown provider".to_string(),
@@ -783,6 +792,54 @@ fn discover_bundled_cpu_modules()
         paths: provider_paths,
         host_abi_fingerprint: current_abi.fingerprint,
     }))
+}
+
+// CPU plugins can live under an ABI-specific Cargo directory, but Windows
+// resolves the host imports before this code runs. A valid staged copy cannot
+// attest to an older DLL loaded beside the executable.
+#[cfg(windows)]
+fn verify_imported_host(
+    executable_directory: &Path,
+    filename: &str,
+    verified_path: &Path,
+    verified_bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+
+    let name: Vec<_> = filename.encode_utf16().chain([0]).collect();
+    // SAFETY: the manifest admits only the two statically imported host names.
+    // Both imports live for the lifetime of the executable. The borrowed handle
+    // is never freed and the UTF-16 buffer stays live for the entire call.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u16; 32_768];
+    // SAFETY: the handle above is valid and the capacity is in UTF-16 units.
+    let len = unsafe { GetModuleFileNameW(module, buffer.as_mut_ptr(), buffer.len() as u32) };
+    if len == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if len as usize >= buffer.len() {
+        return Err(std::io::Error::other("truncated imported DLL path"));
+    }
+    let path = std::ffi::OsString::from_wide(&buffer[..len as usize]);
+    let imported = std::fs::canonicalize(path)?;
+    if imported.parent() != Some(executable_directory) {
+        return Err(std::io::Error::other(
+            "host DLL outside executable directory",
+        ));
+    }
+    if imported != verified_path
+        && (std::fs::metadata(&imported)?.len() != verified_bytes.len() as u64
+            || std::fs::read(&imported)? != verified_bytes)
+    {
+        return Err(std::io::Error::other(
+            "host DLL differs from verified bundle",
+        ));
+    }
+    Ok(())
 }
 
 fn load_bundled_cpu_module() -> Result<(), BackendPluginActivationError> {
@@ -2241,6 +2298,29 @@ mod tests {
         let mut malformed_hash = valid_bundled_manifest();
         malformed_hash.files[0].sha256 = "A".repeat(64);
         assert!(validate_bundled_backend_manifest(&malformed_hash).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bundled_host_verification_checks_each_import_against_the_scoped_copy() {
+        if !ggml_backend_dl_build_enabled() {
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let dir = std::fs::canonicalize(exe.parent().unwrap()).unwrap();
+        let scoped = bundled_backend_directory_for_host(&dir, &BackendHostAbi::current());
+        assert_ne!(
+            dir, scoped,
+            "Cargo tests need the ABI-scoped staging layout"
+        );
+        for name in ["ggml-base.dll", "ggml.dll"] {
+            let copy = scoped.join(name);
+            let mut bytes = std::fs::read(&copy).unwrap();
+            verify_imported_host(&dir, name, &copy, &bytes).unwrap();
+            assert!(verify_imported_host(&scoped, name, &copy, &bytes).is_err());
+            bytes[0] ^= 1;
+            assert!(verify_imported_host(&dir, name, &copy, &bytes).is_err());
+        }
     }
 
     #[cfg(windows)]
