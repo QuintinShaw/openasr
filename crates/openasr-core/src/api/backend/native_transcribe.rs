@@ -34,6 +34,7 @@ use crate::models::decode_policy_component_registry::{
     BuiltinDecodePolicyLongformProfile, BuiltinDecodePolicyLongformPromptCarryMode,
     resolve_builtin_decode_policy_for_architecture,
 };
+use crate::models::ggml_asr_executor::OfflineBatching;
 use crate::models::ggml_family_adapter::GgmlFamilyAdapterSelectionError;
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
 #[cfg(test)]
@@ -480,19 +481,14 @@ fn run_dispatch_once_with_progress_and_policy(
     })
 }
 
-/// Independent decoders each retain a full runtime. Only executors that
-/// explicitly share the weight binding may accept wider slice batches.
+/// Only executors with a shared decoder accept wider longform slice batches.
 const SLICE_PIPELINE_MAX_WIDTH: usize = 2;
 
-/// Memory head-room the concurrent slice pipeline always leaves free when
-/// deciding how many workers fit, so it never claims the last of available
-/// memory and pushes the host into swap thrash.
-const SLICE_PIPELINE_MEMORY_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Leave headroom for the OS and other work when sizing files or slices.
+const OFFLINE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Floor for the per-worker memory estimate when the runtime pack size cannot be
-/// stat'd, so the capacity gate never divides available memory by an
-/// unrealistically small number and over-admits workers.
-const SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR: u64 = 256 * 1024 * 1024;
+/// Minimum per-lane budget for activations and private state.
+const OFFLINE_MIN_LANE_BYTES: u64 = 256 * 1024 * 1024;
 
 fn slice_pipeline_explicit_width() -> Option<usize> {
     std::env::var("OPENASR_SLICE_PIPELINE_WIDTH")
@@ -519,59 +515,29 @@ fn slice_pipeline_requested_width(
     }
 }
 
-/// Pure capacity gate for the concurrent slice pipeline: how many workers may
-/// run at once given `available_bytes` of head-room and a conservative
-/// `per_worker_bytes` estimate. Returns >= 1 and never exceeds `requested_width`
-/// or `decode_slice_count`. When nothing fits it falls back to 1 (serial), never
-/// 0 -- the gate can only ever reduce concurrency, so it cannot OOM the host.
-fn slice_pipeline_capped_width(
+/// Bound an offline window by its owner contract and the live memory
+/// estimate. One job still goes through normal allocation and admission.
+fn offline_capped_width(
     requested_width: usize,
-    decode_slice_count: usize,
+    limit: usize,
     available_bytes: Option<u64>,
     per_worker_bytes: u64,
     reserve_bytes: u64,
 ) -> usize {
-    let ceiling = requested_width.min(decode_slice_count);
-    if ceiling <= 1 {
-        return 1;
-    }
-    // No memory probe on this host: honor the requested width rather than
-    // silently disabling it, matching the serve-batch VRAM-cap precedent
-    // (`serve_batch_vram_capped_max_batch` returns the request unchanged when no
-    // memory sample is available). The reserve plus the conservative per-worker
-    // estimate still bound the real risk.
+    let ceiling = requested_width.min(limit);
     let Some(available) = available_bytes else {
-        return ceiling;
+        return 1;
     };
-    if per_worker_bytes == 0 {
-        return ceiling;
-    }
-    let usable = available.saturating_sub(reserve_bytes);
-    let fits = (usable / per_worker_bytes).min(ceiling as u64) as usize;
-    fits.max(1)
+    let fits = available
+        .saturating_sub(reserve_bytes)
+        .checked_div(per_worker_bytes)
+        .unwrap_or(0);
+    (fits.min(ceiling as u64) as usize).max(1)
 }
 
-/// Conservative per-worker memory estimate for the capacity gate: one runtime
-/// pack's on-disk size (with a floor). The mmapped weights are actually shared
-/// across workers, so charging each worker a whole pack over-estimates the true
-/// marginal cost (KV cache + compute buffers) and errs toward fewer workers --
-/// the safe direction for an OOM gate.
-fn slice_pipeline_per_worker_bytes(runtime_preflight: &GgufRuntimeSourcePreflight) -> u64 {
-    // Size the exact mapped generation already proven by preflight. Re-stating
-    // the display path could observe a replacement and would also add a system
-    // call to every request for information the pinned source already owns.
-    let pack_bytes = runtime_preflight.runtime_source.byte_len();
-    pack_bytes.max(SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR)
-}
-
-/// Automatic slice concurrency is only enabled for independently addressable
-/// discrete-GPU providers. CPU workers compete for the same cores, while ggml
-/// Metal already uses command-buffer concurrency and every extra slice creates
-/// another large runtime in the same unified-memory domain. On both routes the
-/// observed result is higher RSS without a latency win, and cold candidates can
-/// also make each other fall back. CUDA/HIP/Vulkan retain the bubble-filling
-/// path. An explicit `OPENASR_SLICE_PIPELINE_WIDTH` remains an operator escape
-/// hatch and bypasses this default provider cap.
+/// CPU and Metal share host resources. Only discrete devices can use a
+/// wider default if the carry policy permits one. Explicit widths remain
+/// subject to the same memory and ownership limits on every provider.
 fn slice_pipeline_default_provider_width(
     requested_width: usize,
     provider: crate::ExecutionProvider,
@@ -587,19 +553,13 @@ fn slice_pipeline_default_provider_width(
     }
 }
 
-/// Concurrent-width decision wired to the live host: caps `requested_width` by
-/// swap-aware available memory ([`crate::host::host_available_memory_bytes`], the
-/// capacity source) against the conservative per-worker estimate, and by the
-/// slice count. Returns 1 (serial) whenever concurrency is not worth it or does
-/// not fit. `slices.len()` is an upper bound on decodable slices (some may be
-/// suppressed as silent at run time); the gate only ever caps downward, so the
-/// bound is safe.
+/// A silent slice may be suppressed later. The plan length is an upper bound.
 fn effective_slice_pipeline_width(
     requested_width: usize,
     slices: &[crate::longform::AudioSlice],
     runtime_preflight: &GgufRuntimeSourcePreflight,
     execution_plan: &ExecutionPlan,
-    shared_limit: Option<usize>,
+    batching: OfflineBatching,
 ) -> usize {
     let requested_width = if slice_pipeline_explicit_width().is_some() {
         requested_width
@@ -618,21 +578,11 @@ fn effective_slice_pipeline_width(
     if requested_width <= 1 || slices.len() <= 1 {
         return 1;
     }
-    if shared_limit.is_some() {
-        return shared_pipeline_capacity(
-            requested_width.min(slices.len()),
-            runtime_preflight,
-            execution_plan,
-        );
-    }
-    let pack = slice_pipeline_per_worker_bytes(runtime_preflight);
-    let host = crate::host::host_available_memory_bytes();
-    slice_pipeline_capped_width(
-        requested_width,
-        slices.len(),
-        host,
-        pack,
-        SLICE_PIPELINE_MEMORY_RESERVE_BYTES,
+    offline_capacity(
+        requested_width.min(slices.len()),
+        runtime_preflight,
+        execution_plan,
+        batching,
     )
 }
 
@@ -667,15 +617,12 @@ pub(super) fn file_batch_width(
         pack,
         &selection_metadata_from_gguf(&preflight.metadata),
     )?;
-    let Some(limit) = services.offline_dispatch().shared_slice_limit(&family) else {
-        return Ok(1);
-    };
     let mut plan = resolve_native_execution_plan(
         services,
         &family,
         request_execution_intent(request.execution_target.clone()),
     )?;
-    let mut width = requested.min(limit);
+    let mut width = requested;
     if let Some(hint) = request.execution_context.file_preference.as_ref() {
         let matched = accepts_file_calibration(
             request,
@@ -688,32 +635,111 @@ pub(super) fn file_batch_width(
             width = width.min(usize::from(jobs).max(1));
         }
     }
-    Ok(shared_pipeline_capacity(width, preflight, &plan))
+    let batching = offline_batching(services, &family, preflight, &plan);
+    Ok(offline_capacity(width, preflight, &plan, batching))
 }
 
-fn shared_pipeline_capacity(
+fn offline_batching(
+    services: &NativeExecutionServices,
+    family: &GgmlFamilyAdapterDescriptor,
+    preflight: &GgufRuntimeSourcePreflight,
+    plan: &ExecutionPlan,
+) -> OfflineBatching {
+    let key = plan
+        .candidates()
+        .first()
+        .and_then(|candidate| offline_weight_key(services, preflight, candidate));
+    services
+        .offline_dispatch()
+        .offline_batching(family, key.as_ref())
+}
+
+fn offline_weight_key(
+    services: &NativeExecutionServices,
+    preflight: &GgufRuntimeSourcePreflight,
+    candidate: &ExecutionCandidate,
+) -> Option<crate::models::ggml_asr_executor::OfflineWeightKey> {
+    let lane = candidate_execution_lane(candidate)?;
+    // Planning precedes candidate entry. Match checkout's service scope
+    // even when this thread is currently serving a different client.
+    let _scope = crate::models::native_execution_services::install_native_execution_scope(
+        services.scope_id(),
+    );
+    let pack = crate::models::runtime_cache_coordinator::PackContentKey::for_runtime_source(
+        preflight.runtime_source(),
+    );
+    Some((pack, lane))
+}
+
+fn offline_capacity(
     requested: usize,
     preflight: &GgufRuntimeSourcePreflight,
     plan: &ExecutionPlan,
+    batching: OfflineBatching,
 ) -> usize {
-    // Charge the pack once, then budget per-lane state. Never add host and
-    // unified device memory. Physical admission still requires a fresh quote.
-    let device = plan
-        .candidates()
-        .first()
-        .and_then(|c| c.device.memory)
-        .and_then(|m| m.normalized().ok())
-        .map(|m| m.free_bytes);
-    let Some(host) = crate::host::host_available_memory_bytes() else {
+    let Some(first) = plan.candidates().first() else {
         return 1;
     };
-    slice_pipeline_capped_width(
+    let device = first
+        .device
+        .memory
+        .and_then(|m| m.normalized().ok())
+        .map(|m| m.free_bytes);
+    let host = crate::host::host_available_memory_bytes();
+    let available = offline_available_bytes(first.device.route.provider, host, device);
+    // Use the verified mapping. A fresh stat could see a different generation.
+    let pack = preflight.runtime_source.byte_len();
+    let width = bounded_offline_window(batching, requested, pack, available);
+    crate::stage_timing::log_detail_event(
+        "native_transcribe",
+        format_args!(
+            "stage=offline_window mode={batching:?} requested={requested} capacity={width} host_bytes={host:?} available_bytes={available:?} pack_bytes={pack}"
+        ),
+    );
+    width
+}
+
+/// Physical budgets overlap on unified memory. Dedicated routes need a
+/// measurement of both domains. Unknown capacity never raises concurrency.
+fn offline_available_bytes(
+    provider: ExecutionProvider,
+    host: Option<u64>,
+    device: Option<u64>,
+) -> Option<u64> {
+    let host = host?;
+    match provider {
+        ExecutionProvider::Cpu | ExecutionProvider::Metal => Some(host.min(device.unwrap_or(host))),
+        ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan => {
+            Some(host.min(device?))
+        }
+        ExecutionProvider::Accelerator | ExecutionProvider::Unknown => None,
+    }
+}
+
+fn bounded_offline_window(
+    batching: OfflineBatching,
+    requested: usize,
+    pack_bytes: u64,
+    available: Option<u64>,
+) -> usize {
+    let pack = pack_bytes.max(OFFLINE_MIN_LANE_BYTES);
+    // Reuse only applies to equivalent actor keys. Different capacities or
+    // placements can still need independent actors. Only a shared decoder
+    // guarantees one binding. The allocator always rechecks the actual quote.
+    let (per_worker, reserve) = match batching {
+        OfflineBatching::Serial => return 1,
+        OfflineBatching::Pooled | OfflineBatching::CapacityKeyed => (pack, OFFLINE_RESERVE_BYTES),
+        OfflineBatching::SharedDecoder { resident, .. } => (
+            OFFLINE_MIN_LANE_BYTES,
+            OFFLINE_RESERVE_BYTES.saturating_add(if resident { 0 } else { pack }),
+        ),
+    };
+    offline_capped_width(
         requested,
-        requested,
-        Some(device.map_or(host, |bytes| host.min(bytes))),
-        SLICE_PIPELINE_PER_WORKER_BYTES_FLOOR,
-        SLICE_PIPELINE_MEMORY_RESERVE_BYTES
-            .saturating_add(slice_pipeline_per_worker_bytes(preflight)),
+        batching.file_limit(),
+        available,
+        per_worker,
+        reserve,
     )
 }
 
@@ -2712,7 +2738,9 @@ fn run_native_transcription_impl(
         execution_longform,
     );
     if let Some(width) = crate::models::native_execution_services::current_file_batch_width() {
-        request_options.concurrent_slice_width = width;
+        request_options.concurrent_slice_width = dispatch
+            .offline_batching(&selected_family, None)
+            .file_decoder_width(width);
     }
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
@@ -3021,14 +3049,26 @@ fn run_native_transcription_impl(
             // Keep the serial default, including cross-slice prompt carry.
             // Only an explicit width can opt into independent slices. The
             // executor and available memory bound that request.
-            let shared_limit = dispatch.shared_slice_limit(&selected_family);
-            let pipeline_width = effective_slice_pipeline_width(
-                slice_pipeline_requested_width(carry_prompt_mode, shared_limit),
-                &plan.slices,
-                runtime_preflight,
-                &execution_plan,
-                shared_limit,
-            );
+            let pipeline_width = if plan.slices.len() > 1 {
+                let batching = offline_batching(
+                    execution_services,
+                    &selected_family,
+                    runtime_preflight,
+                    &execution_plan,
+                );
+                effective_slice_pipeline_width(
+                    slice_pipeline_requested_width(
+                        carry_prompt_mode,
+                        batching.shared_slice_limit(),
+                    ),
+                    &plan.slices,
+                    runtime_preflight,
+                    &execution_plan,
+                    batching,
+                )
+            } else {
+                1
+            };
             if pipeline_width > 1 {
                 let carry_note = if carry_prompt_mode == LongformPromptCarryMode::Disabled {
                     "carry=disabled"
@@ -9914,33 +9954,119 @@ mod tests {
     fn capacity_gate_caps_by_slice_count_and_never_returns_zero() {
         // Plenty of memory: width is bounded only by the slice count.
         assert_eq!(
-            slice_pipeline_capped_width(4, 2, Some(64 << 30), 1 << 20, 0),
+            offline_capped_width(4, 2, Some(64 << 30), 1 << 20, 0),
             2,
             "cannot run more workers than there are slices"
         );
         // Tight memory: only one worker fits, and the gate floors at 1 (serial),
-        // never 0 -- it can only reduce concurrency, so it cannot OOM.
+        // never 0. Serial allocation is still subject to admission.
         assert_eq!(
-            slice_pipeline_capped_width(4, 8, Some(1_200 << 20), 1 << 30, 512 << 20),
+            offline_capped_width(4, 8, Some(1_200 << 20), 1 << 30, 512 << 20),
             1,
             "one worker's worth of head-room -> serial, never zero"
         );
         // Enough memory for exactly three workers.
         assert_eq!(
-            slice_pipeline_capped_width(4, 8, Some((3 << 30) + (512 << 20)), 1 << 30, 512 << 20),
+            offline_capped_width(4, 8, Some((3 << 30) + (512 << 20)), 1 << 30, 512 << 20),
             3
         );
-        // No memory probe: honor the explicit opt-in (serve-batch precedent).
-        assert_eq!(
-            slice_pipeline_capped_width(3, 8, None, 1 << 30, 512 << 20),
-            3
-        );
-        // A zero per-worker estimate cannot divide; fall back to the ceiling.
-        assert_eq!(slice_pipeline_capped_width(3, 8, Some(1 << 30), 0, 0), 3);
+        // An unavailable probe or invalid estimate cannot justify more workers.
+        assert_eq!(offline_capped_width(3, 8, None, 1 << 30, 512 << 20), 1);
+        assert_eq!(offline_capped_width(3, 8, Some(1 << 30), 0, 0), 1);
         // A width-1 request is always serial regardless of memory.
+        assert_eq!(offline_capped_width(1, 8, Some(64 << 30), 1 << 20, 0), 1);
+    }
+
+    #[test]
+    fn offline_window_matches_checkout_scope_device_and_placement() {
+        use crate::models::native_execution_services::install_native_execution_scope;
+        use crate::models::runtime_cache_coordinator::PackContentKey;
+        let dir = tempfile::tempdir().unwrap();
+        let pack = tiny_whisper_preflight(dir.path());
+        let services = native_execution_services_for_test();
+        let other = native_execution_services_for_test();
+        let first = policy_test_candidate(
+            ExecutionProvider::Vulkan,
+            "gpu0",
+            ExecutionPlacement::FullDevice,
+        );
+        let _ambient = install_native_execution_scope(other.scope_id());
+        let planned = offline_weight_key(&services, &pack, &first).unwrap();
+        let current = || PackContentKey::for_runtime_source(pack.runtime_source());
+        assert_ne!(planned.0, current());
+        assert_eq!(current().execution_scope_id, Some(other.scope_id()));
+        {
+            let _inside = install_native_execution_scope(services.scope_id());
+            assert_eq!(planned.0, current());
+            assert_ne!(planned.0, PackContentKey::new("other-content"));
+        }
+        for (id, placement) in [
+            ("gpu1", ExecutionPlacement::FullDevice),
+            ("gpu0", ExecutionPlacement::Hybrid),
+        ] {
+            let changed = policy_test_candidate(ExecutionProvider::Vulkan, id, placement);
+            assert_ne!(
+                planned,
+                offline_weight_key(&services, &pack, &changed).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn offline_windows_require_all_relevant_memory_domains() {
+        use ExecutionProvider::*;
+        for provider in [Cpu, Metal, Cuda, Vulkan, Hip] {
+            assert_eq!(offline_available_bytes(provider, None, Some(8)), None);
+            assert_eq!(offline_available_bytes(provider, Some(5), Some(7)), Some(5));
+            assert_eq!(offline_available_bytes(provider, Some(7), Some(5)), Some(5));
+        }
+        for provider in [Cpu, Metal] {
+            assert_eq!(offline_available_bytes(provider, Some(5), None), Some(5));
+        }
+        for provider in [Cuda, Vulkan, Hip, Accelerator, Unknown] {
+            assert_eq!(offline_available_bytes(provider, Some(5), None), None);
+        }
+    }
+
+    #[test]
+    fn offline_windows_respect_the_ownership_budget() {
+        let gib = 1_u64 << 30;
+        let headroom = OFFLINE_RESERVE_BYTES;
+        let joint = |resident| OfflineBatching::SharedDecoder { lanes: 8, resident };
+        for (mode, available, expected) in [
+            (OfflineBatching::Serial, 10 * gib, 1),
+            (OfflineBatching::Pooled, 2 * gib - 1, 1),
+            (OfflineBatching::Pooled, 2 * gib, 2),
+            (OfflineBatching::Pooled, 10 * gib, 8),
+            (OfflineBatching::CapacityKeyed, 10 * gib, 8),
+            (joint(false), 0, 1),
+            (joint(false), 2 * gib, 4),
+            (joint(false), 3 * gib, 8),
+            (joint(true), 0, 1),
+            (joint(true), 2 * gib, 8),
+        ] {
+            assert_eq!(
+                bounded_offline_window(mode, 8, gib, Some(available + headroom)),
+                expected,
+                "{mode:?}, {available} usable bytes"
+            );
+        }
         assert_eq!(
-            slice_pipeline_capped_width(1, 8, Some(64 << 30), 1 << 20, 0),
+            bounded_offline_window(OfflineBatching::Pooled, 8, u64::MAX, Some(0)),
             1
+        );
+        assert_eq!(
+            bounded_offline_window(joint(false), 2, u64::MAX, Some(u64::MAX)),
+            1
+        );
+        assert_eq!(
+            bounded_offline_window(joint(true), 99, gib, Some(u64::MAX)),
+            8
+        );
+        assert_eq!(bounded_offline_window(joint(true), 8, gib, None), 1);
+        assert_eq!(
+            bounded_offline_window(OfflineBatching::Pooled, 8, 1, Some(gib)),
+            2
         );
     }
 
@@ -9978,7 +10104,7 @@ mod tests {
             "carry-disabled run defaults to serial"
         );
         assert_eq!(
-            slice_pipeline_capped_width(
+            offline_capped_width(
                 slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
                 8,
                 Some(64 << 30),
@@ -9988,7 +10114,7 @@ mod tests {
             1,
         );
         assert_eq!(
-            slice_pipeline_capped_width(
+            offline_capped_width(
                 slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
                 8,
                 Some(1_200 << 20),

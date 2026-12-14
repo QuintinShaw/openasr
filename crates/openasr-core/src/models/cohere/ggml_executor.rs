@@ -48,7 +48,7 @@ use crate::models::device_greedy_token::DeviceGreedyStepOutputMode;
 use crate::models::ggml_asr_executor::{
     GgmlAsrCarryContext, GgmlAsrExecutionError, GgmlAsrExecutionResult,
     GgmlAsrExecutionViewRequest, GgmlAsrPreparedAudioView, GgmlAsrStreamingExecutor,
-    GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
+    GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor, OfflineBatching, OfflineWeightKey,
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ, build_seq2seq_streaming_session,
@@ -1202,6 +1202,14 @@ impl CohereTranscribeGgmlExecutor {
 }
 
 impl GgmlAsrViewExecutor for CohereTranscribeGgmlExecutor {
+    fn offline_batching(
+        &self,
+        _family: &crate::GgmlFamilyAdapterDescriptor,
+        _weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        OfflineBatching::CapacityKeyed
+    }
+
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         CohereTranscribeGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
     }

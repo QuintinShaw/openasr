@@ -764,6 +764,10 @@ where
         )
     }
 
+    pub(crate) fn has_idle(&self, key: &K) -> bool {
+        self.pool.has_idle(key)
+    }
+
     pub(crate) fn clear(&self) {
         self.pool.clear();
     }

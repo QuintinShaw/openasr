@@ -191,6 +191,102 @@ fn unified_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
 }
 
 #[test]
+fn loaded_f16_views_require_a_matching_cpu_or_direct_metal_route_and_float_pack() {
+    use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+    use WhisperLoadedF16WeightMode::{ArenaCopy, LoadedView};
+    let cpu = GgmlCpuGraphConfig {
+        backend: GgmlCpuGraphBackend::Cpu,
+        use_scheduler: true,
+        ..GgmlCpuGraphConfig::conservative_default()
+    };
+    let metal = GgmlCpuGraphConfig {
+        backend: GgmlCpuGraphBackend::Metal,
+        use_scheduler: false,
+        ..cpu
+    };
+    let metal_pref = exactly_addressable_preference(ExecutionProvider::Metal);
+    let cpu_pref = RequestBackendPreference::CpuOnly;
+    let float = [GGML_TYPE_F16, GGML_TYPE_F32];
+    for (config, preference, placement) in [
+        (cpu, &cpu_pref, ExecutionPlacement::CpuOnly),
+        (metal, &metal_pref, ExecutionPlacement::FullDevice),
+    ] {
+        let mode = |pref, place, enc, dec, types: &[i32], disable| {
+            whisper_loaded_f16_weight_mode(
+                config.backend,
+                pref,
+                place,
+                enc,
+                dec,
+                types.iter().copied(),
+                disable,
+            )
+        };
+        let pref = Some(preference);
+        let place = Some(placement);
+        assert_eq!(mode(pref, place, config, config, &float, None), LoadedView);
+        for types in [
+            &[][..],
+            &[GGML_TYPE_F32],
+            &[GGML_TYPE_F16, GGML_TYPE_Q8_0],
+            &[GGML_TYPE_F16, -1],
+        ] {
+            assert_eq!(mode(pref, place, config, config, types, None), ArenaCopy);
+        }
+        let other = if config.backend == cpu.backend {
+            metal
+        } else {
+            cpu
+        };
+        assert_eq!(mode(pref, place, other, config, &float, None), ArenaCopy);
+        assert_eq!(mode(pref, place, config, other, &float, None), ArenaCopy);
+        assert_eq!(mode(None, place, config, config, &float, None), ArenaCopy);
+        assert_eq!(
+            mode(
+                pref,
+                Some(ExecutionPlacement::Hybrid),
+                config,
+                config,
+                &float,
+                None
+            ),
+            ArenaCopy
+        );
+        let wrong = if config.backend == cpu.backend {
+            &metal_pref
+        } else {
+            &cpu_pref
+        };
+        assert_eq!(
+            mode(Some(wrong), place, config, config, &float, None),
+            ArenaCopy
+        );
+    }
+    let scheduled = GgmlCpuGraphConfig {
+        use_scheduler: true,
+        ..metal
+    };
+    for (encoder, decoder, disable) in [
+        (scheduled, metal, None),
+        (metal, scheduled, None),
+        (metal, metal, Some("1")),
+    ] {
+        assert_eq!(
+            whisper_loaded_f16_weight_mode(
+                metal.backend,
+                Some(&metal_pref),
+                Some(ExecutionPlacement::FullDevice),
+                encoder,
+                decoder,
+                float.into_iter(),
+                disable,
+            ),
+            ArenaCopy
+        );
+    }
+}
+
+#[test]
 fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
     let direct_gpu = GgmlCpuGraphConfig {
         backend: GgmlCpuGraphBackend::Gpu,
@@ -204,24 +300,28 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
     ] {
         let preference = exactly_addressable_preference(provider);
         assert_eq!(
-            whisper_gpu_loaded_f16_weight_mode_with_override(
+            whisper_loaded_f16_weight_mode(
                 GgmlCpuGraphBackend::Gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
                 direct_gpu,
+                direct_gpu,
+                std::iter::empty(),
                 None,
             ),
-            WhisperGpuLoadedF16WeightMode::LoadedView
+            WhisperLoadedF16WeightMode::LoadedView
         );
         assert_eq!(
-            whisper_gpu_loaded_f16_weight_mode_with_override(
+            whisper_loaded_f16_weight_mode(
                 GgmlCpuGraphBackend::Gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
                 direct_gpu,
+                direct_gpu,
+                std::iter::empty(),
                 Some("1"),
             ),
-            WhisperGpuLoadedF16WeightMode::ArenaCopy
+            WhisperLoadedF16WeightMode::ArenaCopy
         );
     }
     for provider in [
@@ -232,14 +332,16 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
     ] {
         let preference = exactly_addressable_preference(provider);
         assert_eq!(
-            whisper_gpu_loaded_f16_weight_mode_with_override(
+            whisper_loaded_f16_weight_mode(
                 GgmlCpuGraphBackend::Gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
                 direct_gpu,
+                direct_gpu,
+                std::iter::empty(),
                 None,
             ),
-            WhisperGpuLoadedF16WeightMode::ArenaCopy
+            WhisperLoadedF16WeightMode::ArenaCopy
         );
     }
     let scheduled_gpu = GgmlCpuGraphConfig {
@@ -247,24 +349,28 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
         ..direct_gpu
     };
     assert_eq!(
-        whisper_gpu_loaded_f16_weight_mode_with_override(
+        whisper_loaded_f16_weight_mode(
             GgmlCpuGraphBackend::Gpu,
             Some(&exactly_addressable_preference(ExecutionProvider::Cuda)),
             Some(ExecutionPlacement::FullDevice),
             scheduled_gpu,
+            direct_gpu,
+            std::iter::empty(),
             None,
         ),
-        WhisperGpuLoadedF16WeightMode::ArenaCopy
+        WhisperLoadedF16WeightMode::ArenaCopy
     );
     assert_eq!(
-        whisper_gpu_loaded_f16_weight_mode_with_override(
+        whisper_loaded_f16_weight_mode(
             GgmlCpuGraphBackend::Gpu,
             Some(&exactly_addressable_preference(ExecutionProvider::Vulkan)),
             Some(ExecutionPlacement::Hybrid),
             direct_gpu,
+            direct_gpu,
+            std::iter::empty(),
             None,
         ),
-        WhisperGpuLoadedF16WeightMode::ArenaCopy
+        WhisperLoadedF16WeightMode::ArenaCopy
     );
 }
 
@@ -298,7 +404,7 @@ fn same_retained_graph_serves_full_logits_and_native_first_max_plans() {
         self_attention_positions: 448,
         cross_attention_positions: 1500,
     };
-    let weight_mode = WhisperGpuLoadedF16WeightMode::ArenaCopy;
+    let weight_mode = WhisperLoadedF16WeightMode::ArenaCopy;
     // Production checkout does not take output_plan: the retained decoder
     // graph always materializes complete logits, so both plans share one owner.
     let decoder_key = |_plan: GgmlDecodeOutputPlan| -> WhisperDecoderPersistentSessionKey {
@@ -1125,7 +1231,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         Arc::clone(&prepared_owner),
         Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
         GgmlCpuGraphBackend::Cpu,
-        WhisperGpuLoadedF16WeightMode::ArenaCopy,
+        WhisperLoadedF16WeightMode::ArenaCopy,
     )
     .expect("checkout first encoder actor");
     let first_actor_output = run_whisper_encoder_prelude_actor(
@@ -1155,7 +1261,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         Arc::clone(&prepared_owner),
         Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
         GgmlCpuGraphBackend::Cpu,
-        WhisperGpuLoadedF16WeightMode::ArenaCopy,
+        WhisperLoadedF16WeightMode::ArenaCopy,
     )
     .expect("checkout returned encoder actor");
     let second_actor_output = run_whisper_encoder_prelude_actor(

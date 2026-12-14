@@ -813,7 +813,7 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
             "PackContentKey",
             "ExecutionLaneKey",
             "Seq2SeqResidentCapacity",
-            "WhisperGpuLoadedF16WeightMode",
+            "WhisperLoadedF16WeightMode",
         ],
     );
     assert_tuple_alias_components(
@@ -823,7 +823,7 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
             "PackContentKey",
             "ExecutionLaneKey",
             "Seq2SeqResidentCapacity",
-            "WhisperGpuLoadedF16WeightMode",
+            "WhisperLoadedF16WeightMode",
         ],
     );
     assert_tuple_alias_components(

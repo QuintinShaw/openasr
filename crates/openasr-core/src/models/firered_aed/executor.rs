@@ -47,7 +47,8 @@ use crate::models::device_greedy_token::{
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
-    GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
+    GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor, OfflineBatching,
+    OfflineWeightKey,
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, StreamingPartialTuning,
@@ -951,6 +952,14 @@ impl FireRedAedGgmlExecutor {
 }
 
 impl GgmlAsrViewExecutor for FireRedAedGgmlExecutor {
+    fn offline_batching(
+        &self,
+        _family: &crate::GgmlFamilyAdapterDescriptor,
+        _weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        OfflineBatching::CapacityKeyed
+    }
+
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         FireRedAedGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
     }

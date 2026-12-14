@@ -118,6 +118,7 @@ see `docs/design/gpu-weight-placement.md`).
 | Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | <!-- TODO:fill --> | |
 | KV growth rate per audio second known | <!-- TODO:fill --> | |
 | Metal wired-memory profile captured | <!-- TODO:fill --> | |
+| [Offline file windows](../design/offline-memory.md) at jobs 1, 2 and 8 per backend and quantization. Record owner keys, actual file and decoder widths, RTF, peak RAM and VRAM, text and truncation differences for mixed clips, a warm window and a serial tail | <!-- TODO:fill --> | |
 | Multi-session scaling behavior known (server concurrency) | <!-- TODO:fill --> | |
 | Energy footprint noted (battery-relevant platforms) | <!-- TODO:fill --> | |
 

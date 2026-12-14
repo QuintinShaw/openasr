@@ -38,7 +38,7 @@ use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
     PinnedRuntimeActorCheckout, PinnedRuntimeActorError, call_checked_out_actor_mut_async,
 };
-use crate::models::ggml_asr_executor::GgmlAsrCarryContext;
+use crate::models::ggml_asr_executor::{GgmlAsrCarryContext, OfflineBatching, OfflineWeightKey};
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_WHISPER_SEQ2SEQ, build_seq2seq_streaming_session,
 };
@@ -409,7 +409,7 @@ struct WhisperEncoderPersistentStaticSession {
     resident_weights: Option<WhisperEncoderResidentWeightCache>,
     runner: GgmlCpuGraphRunner,
     graph_config: GgmlCpuGraphConfig,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     encoder_layers: usize,
     encoder_hidden_size: usize,
 }
@@ -442,13 +442,13 @@ struct WhisperDecoderPersistentStaticSession {
     cache: WhisperDecoderPersistentWeightCache,
     runner: GgmlCpuGraphRunner,
     graph_config: GgmlCpuGraphConfig,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     plan: WhisperDecoderGraphPlan,
     decoder_state: Seq2SeqDecoderState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum WhisperGpuLoadedF16WeightMode {
+enum WhisperLoadedF16WeightMode {
     ArenaCopy,
     LoadedView,
 }
@@ -457,22 +457,19 @@ enum WhisperGpuLoadedF16WeightMode {
 /// ([`PackContentKey::for_runtime_source`]) keeps an in-place pack
 /// replacement at the same path from reusing a persistent session whose
 /// resident weights came from the old bytes.
-type WhisperEncoderPersistentSessionKey = (
-    PackContentKey,
-    ExecutionLaneKey,
-    WhisperGpuLoadedF16WeightMode,
-);
+type WhisperEncoderPersistentSessionKey =
+    (PackContentKey, ExecutionLaneKey, WhisperLoadedF16WeightMode);
 type WhisperDecoderPersistentSessionKey = (
     PackContentKey,
     ExecutionLaneKey,
     Seq2SeqResidentCapacity,
-    WhisperGpuLoadedF16WeightMode,
+    WhisperLoadedF16WeightMode,
 );
 type WhisperUnifiedPersistentSessionKey = (
     PackContentKey,
     ExecutionLaneKey,
     Seq2SeqResidentCapacity,
-    WhisperGpuLoadedF16WeightMode,
+    WhisperLoadedF16WeightMode,
 );
 
 type WhisperEncoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
@@ -819,7 +816,7 @@ struct WhisperDecoderActorJob {
     backend: GgmlCpuGraphBackend,
     reuse_mode: GgmlDecodeReuseMode,
     decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     control: Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
@@ -2713,7 +2710,7 @@ fn build_encoder_resident_weight_cache<'weights>(
     encoder_weights: &'weights WhisperEncoderWeightBundle,
     plan: &WhisperEncoderGraphPlan,
     runtime_preflight: &GgufRuntimeSourcePreflight,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperEncoderResidentWeightCache, WhisperGgmlExecutorError> {
     // Worst case: 15 resident handles per layer plus final norm weight/bias.
     // Eligible quantized linears bind zero-copy and use fewer handles, but the
@@ -3042,7 +3039,7 @@ fn add_resident_encoder_materialized_f32_vector<'weights>(
 fn add_resident_encoder_linear<'weights>(
     arena: &GgmlStaticTensorArena,
     loaded_weights: Option<&GgmlLoadedWeightContext>,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     loaded_tensors_by_name: &mut HashMap<String, GgmlLoadedTensor>,
     source_tensors: &HashMap<&str, &'weights WhisperMaterializedTensor>,
     tensors_by_name: &mut HashMap<String, GgmlStaticTensor>,
@@ -3076,7 +3073,7 @@ fn add_resident_encoder_linear<'weights>(
     }
     // Zero-copy bind only when the pack bytes are exactly the execution bytes.
     // Quantized input-output linears already satisfy this contract. F16 is
-    // additionally allowed on qualified direct GPU lanes when the immutable
+    // additionally allowed on qualified routes when the immutable
     // source metadata proves that runtime preparation neither converted F32 nor
     // transposed an output-input tensor.
     let is_input_output = projection.weight_layout == WhisperEncoderLinearWeightLayout::InputOutput;
@@ -3084,7 +3081,7 @@ fn add_resident_encoder_linear<'weights>(
         && (matches!(
             &tensor.payload,
             WhisperMaterializedTensorPayload::Quantized { .. }
-        ) || loaded_f16_weight_mode == WhisperGpuLoadedF16WeightMode::LoadedView
+        ) || loaded_f16_weight_mode == WhisperLoadedF16WeightMode::LoadedView
             && tensor.source_is_f16_input_output(projection.input_dim, projection.output_dim));
     if loaded_bytes_are_execution_bytes
         && let Some(loaded) =
@@ -3747,39 +3744,61 @@ impl WhisperUnifiedRuntimeGeometry {
     }
 }
 
-fn whisper_gpu_loaded_f16_weight_mode_with_override(
+fn whisper_loaded_f16_weight_mode(
     backend: GgmlCpuGraphBackend,
-    backend_preference: Option<&RequestBackendPreference>,
+    preference: Option<&RequestBackendPreference>,
     placement: Option<ExecutionPlacement>,
-    encoder_config: GgmlCpuGraphConfig,
-    disable_raw: Option<&str>,
-) -> WhisperGpuLoadedF16WeightMode {
-    let enabled = crate::ggml_runtime::env_toggle_with_raw(disable_raw, None, true);
-    if enabled
-        && backend == GgmlCpuGraphBackend::Gpu
-        && encoder_config.backend == GgmlCpuGraphBackend::Gpu
-        && !encoder_config.use_scheduler
-        && placement == Some(ExecutionPlacement::FullDevice)
-        && crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(backend_preference)
-    {
-        WhisperGpuLoadedF16WeightMode::LoadedView
-    } else {
-        WhisperGpuLoadedF16WeightMode::ArenaCopy
-    }
-}
+    encoder: GgmlCpuGraphConfig,
+    decoder: GgmlCpuGraphConfig,
+    tensor_types: impl Iterator<Item = i32>,
+    disable_gpu_raw: Option<&str>,
+) -> WhisperLoadedF16WeightMode {
+    use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32};
+    use WhisperLoadedF16WeightMode::{ArenaCopy, LoadedView};
 
-fn whisper_gpu_loaded_f16_weight_mode(
-    backend: GgmlCpuGraphBackend,
-) -> WhisperGpuLoadedF16WeightMode {
-    whisper_gpu_loaded_f16_weight_mode_with_override(
-        backend,
-        request_backend_override().as_ref(),
-        current_execution_placement(),
-        whisper_encoder_graph_config(backend),
-        std::env::var(OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS)
-            .ok()
-            .as_deref(),
-    )
+    let direct_device = placement == Some(ExecutionPlacement::FullDevice)
+        && !encoder.use_scheduler
+        && crate::ggml_runtime::env_toggle_with_raw(disable_gpu_raw, None, true);
+    if backend != encoder.backend {
+        return ArenaCopy;
+    }
+    let float_only_route = match backend {
+        GgmlCpuGraphBackend::Gpu => {
+            return if direct_device
+                && crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(preference)
+            {
+                LoadedView
+            } else {
+                ArenaCopy
+            };
+        }
+        GgmlCpuGraphBackend::Cpu => {
+            placement == Some(ExecutionPlacement::CpuOnly)
+                && matches!(preference, Some(RequestBackendPreference::CpuOnly))
+        }
+        GgmlCpuGraphBackend::Metal => {
+            direct_device
+                && !decoder.use_scheduler
+                && matches!(preference, Some(RequestBackendPreference::Exact(route))
+                    if route.provider == ExecutionProvider::Metal)
+        }
+    };
+    if !float_only_route || decoder.backend != backend {
+        return ArenaCopy;
+    }
+
+    // CPU and Metal were qualified with float-only packs. Decide from verified
+    // storage types, never a catalog label. Each binding still has to prove
+    // its own source layout before it can borrow the backing buffer.
+    let mut has_f16 = false;
+    for ty in tensor_types {
+        match ty {
+            GGML_TYPE_F16 => has_f16 = true,
+            GGML_TYPE_F32 => {}
+            _ => return ArenaCopy,
+        }
+    }
+    if has_f16 { LoadedView } else { ArenaCopy }
 }
 
 fn whisper_unified_runtime_enabled_with_override(
@@ -3850,7 +3869,7 @@ fn checkout_whisper_encoder_runtime(
     prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
     runner: Arc<dyn WhisperEncoderGraphRunner>,
     backend: GgmlCpuGraphBackend,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperEncoderRuntimeActor, WhisperGgmlExecutorError> {
     let key = (
         PackContentKey::for_runtime_source(runtime_source),
@@ -3885,7 +3904,7 @@ fn checkout_whisper_decoder_runtime(
     decoder_state: Seq2SeqDecoderState,
     backend: GgmlCpuGraphBackend,
     decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperDecoderRuntimeActor, WhisperGgmlExecutorError> {
     let key = (
         PackContentKey::for_runtime_source(runtime_source),
@@ -3918,7 +3937,7 @@ fn checkout_whisper_unified_runtime(
     decoder_state: Seq2SeqDecoderState,
     backend: GgmlCpuGraphBackend,
     decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperUnifiedRuntimeActor, WhisperGgmlExecutorError> {
     let key = (
         PackContentKey::for_runtime_source(runtime_source),
@@ -4024,7 +4043,7 @@ fn run_whisper_encoder_actor(
     encoder_hidden_input: Vec<f32>,
     allow_persistent_session_reuse: bool,
     backend: GgmlCpuGraphBackend,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     trace: WhisperGgmlTrace,
 ) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
     actor
@@ -4057,7 +4076,7 @@ fn run_whisper_encoder_state(
     allow_persistent_session_reuse: bool,
     drop_session_after_run: bool,
     backend: GgmlCpuGraphBackend,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     trace: WhisperGgmlTrace,
 ) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
     let graph_config = whisper_encoder_graph_config(backend);
@@ -4170,6 +4189,14 @@ fn whisper_runtime_cache_slot_unavailable() -> WhisperGgmlExecutorError {
 }
 
 impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
+    fn offline_batching(
+        &self,
+        _family: &crate::GgmlFamilyAdapterDescriptor,
+        _weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        OfflineBatching::CapacityKeyed
+    }
+
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         WhisperGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
     }
@@ -4477,7 +4504,7 @@ fn encoder_persistent_session_matches_runtime(
     execution: &WhisperGgmlExecutionMetadata,
     plan: &WhisperEncoderGraphPlan,
     graph_config: GgmlCpuGraphConfig,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> bool {
     session.graph_config == graph_config
         && session.loaded_f16_weight_mode == loaded_f16_weight_mode
@@ -4493,7 +4520,7 @@ fn build_whisper_encoder_persistent_static_session(
     encoder_weights: &WhisperEncoderWeightBundle,
     plan: &WhisperEncoderGraphPlan,
     graph_config: GgmlCpuGraphConfig,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperEncoderPersistentStaticSession, WhisperGgmlExecutorError> {
     let runner = GgmlCpuGraphRunner::new(graph_config).map_err(|error| {
         WhisperGgmlExecutorError::EncoderGraphExecutionFailed {
@@ -4537,7 +4564,7 @@ fn decoder_persistent_session_matches_runtime(
     initial_prompt_token_count: usize,
     decoder_state: Seq2SeqDecoderState,
     graph_config: GgmlCpuGraphConfig,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> bool {
     let current_schedule_fits =
         decode_generated_token_step_cap(execution.max_target_positions, initial_prompt_token_count)
@@ -4631,7 +4658,7 @@ fn build_whisper_decoder_persistent_static_session(
     trace: &WhisperGgmlTrace,
     backend: GgmlCpuGraphBackend,
     decoder_placement_policy: WhisperDecoderPlacementPolicy,
-    loaded_f16_weight_mode: WhisperGpuLoadedF16WeightMode,
+    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperDecoderPersistentStaticSession, WhisperGgmlExecutorError> {
     let graph_config = whisper_decoder_graph_config(backend, decoder_placement_policy);
     validate_whisper_decoder_state(
@@ -4650,7 +4677,7 @@ fn build_whisper_decoder_persistent_static_session(
         .run_stage("decoder_persistent_cache_static", || {
             let mut persistent_weight_tensor_cache = WhisperDecoderExecutionTensorCache::default();
             match loaded_f16_weight_mode {
-                WhisperGpuLoadedF16WeightMode::ArenaCopy => {
+                WhisperLoadedF16WeightMode::ArenaCopy => {
                     WhisperDecoderPersistentWeightCache::build_static_stage(
                         &mut runner,
                         &plan,
@@ -4660,7 +4687,7 @@ fn build_whisper_decoder_persistent_static_session(
                         runtime_preflight,
                     )
                 }
-                WhisperGpuLoadedF16WeightMode::LoadedView => {
+                WhisperLoadedF16WeightMode::LoadedView => {
                     WhisperDecoderPersistentWeightCache::build_static_stage_with_loaded_f16_views(
                         &mut runner,
                         &plan,
@@ -4712,10 +4739,6 @@ fn execute_whisper_with_prepared_runtime(
     let runtime_source = &preflight.runtime_source;
     let runtime = prepared_owner.as_ref();
     let trace = WhisperGgmlTrace::from_env();
-    // Freeze the typed route decision on the request thread. Pinned owner
-    // threads do not inherit the placement/preference TLS and must never infer
-    // CUDA/Vulkan from the generic Gpu backend label.
-    let gpu_loaded_f16_weight_mode = whisper_gpu_loaded_f16_weight_mode(resolved_backend);
     if adapter.adapter_id != WHISPER_GGML_ADAPTER_ID {
         return Err(WhisperGgmlExecutorError::AdapterMismatch {
             expected: WHISPER_GGML_ADAPTER_ID,
@@ -4767,6 +4790,23 @@ fn execute_whisper_with_prepared_runtime(
     // on separate threads and must consume this snapshot rather than infer a
     // provider from their generic Gpu backend.
     let decoder_placement_policy = WhisperDecoderPlacementPolicy::resolve();
+    let decoder_graph_config =
+        whisper_decoder_graph_config(resolved_backend, decoder_placement_policy);
+    let loaded_f16_weight_mode = whisper_loaded_f16_weight_mode(
+        resolved_backend,
+        request_backend_override().as_ref(),
+        current_execution_placement(),
+        whisper_encoder_graph_config(resolved_backend),
+        decoder_graph_config,
+        preflight
+            .tensor_index()
+            .tensors()
+            .iter()
+            .map(|t| t.ggml_type),
+        std::env::var(OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS)
+            .ok()
+            .as_deref(),
+    );
     let serve_batch_config =
         whisper_serve_batch_config_from_server_policy(request_options.serve_batch);
     let can_use_serve_batch = !skip_serve_batch
@@ -4794,7 +4834,7 @@ fn execute_whisper_with_prepared_runtime(
             decoder_state,
             resolved_backend,
             decoder_placement_policy,
-            gpu_loaded_f16_weight_mode,
+            loaded_f16_weight_mode,
         )?)
     } else {
         None
@@ -4808,7 +4848,7 @@ fn execute_whisper_with_prepared_runtime(
             Arc::clone(&prepared_owner),
             Arc::clone(&encoder_graph_runner),
             resolved_backend,
-            gpu_loaded_f16_weight_mode,
+            loaded_f16_weight_mode,
         )?)
     };
     let prelude_result = trace.run_stage("prelude_run", || {
@@ -4882,8 +4922,6 @@ fn execute_whisper_with_prepared_runtime(
         } => output_hidden_f32.clone(),
     };
     let audio_duration = audio_duration_seconds(prepared_audio);
-    let decoder_graph_config =
-        whisper_decoder_graph_config(resolved_backend, decoder_placement_policy);
     if let Some(serve_batch_config) = serve_batch_config.filter(|_| can_use_serve_batch) {
         let encoder_actor =
             encoder_actor.ok_or_else(|| WhisperGgmlExecutorError::RuntimeOwnershipFailed {
@@ -4899,7 +4937,7 @@ fn execute_whisper_with_prepared_runtime(
             prelude_hidden_output.clone(),
             allow_persistent_session_reuse,
             resolved_backend,
-            gpu_loaded_f16_weight_mode,
+            loaded_f16_weight_mode,
             trace.clone(),
         )?;
         let WhisperEncoderGraphSeamResult::GraphExecuted {
@@ -4996,7 +5034,7 @@ fn execute_whisper_with_prepared_runtime(
             backend: resolved_backend,
             reuse_mode,
             decoder_placement_policy,
-            loaded_f16_weight_mode: gpu_loaded_f16_weight_mode,
+            loaded_f16_weight_mode,
             control: Arc::clone(&execution_context.control),
             decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
             unstable_decode_text: execution_context.unstable_decode_text_observer().cloned(),
@@ -5024,7 +5062,7 @@ fn execute_whisper_with_prepared_runtime(
                     allow_persistent_session_reuse,
                     false,
                     resolved_backend,
-                    gpu_loaded_f16_weight_mode,
+                    loaded_f16_weight_mode,
                     trace,
                 )?;
                 if encoder_needs_build {
@@ -5066,7 +5104,7 @@ fn execute_whisper_with_prepared_runtime(
         decoder_state,
         resolved_backend,
         decoder_placement_policy,
-        gpu_loaded_f16_weight_mode,
+        loaded_f16_weight_mode,
     )?;
 
     let decoder_job = WhisperDecoderActorJob {
@@ -5083,7 +5121,7 @@ fn execute_whisper_with_prepared_runtime(
         backend: resolved_backend,
         reuse_mode,
         decoder_placement_policy,
-        loaded_f16_weight_mode: gpu_loaded_f16_weight_mode,
+        loaded_f16_weight_mode,
         control: Arc::clone(&execution_context.control),
         decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
         unstable_decode_text: execution_context.unstable_decode_text_observer().cloned(),
@@ -5099,7 +5137,7 @@ fn execute_whisper_with_prepared_runtime(
             prelude_hidden_output,
             allow_persistent_session_reuse,
             resolved_backend,
-            gpu_loaded_f16_weight_mode,
+            loaded_f16_weight_mode,
             trace,
         )
     };

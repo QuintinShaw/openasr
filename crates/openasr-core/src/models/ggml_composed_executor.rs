@@ -1,5 +1,6 @@
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderState, GgmlAsrDecoderStateContract, GgmlAsrDecoderStatePlanningInput,
+    OfflineBatching, OfflineWeightKey,
 };
 use crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy;
 use crate::{
@@ -40,10 +41,16 @@ impl ComposedGgmlAsrExecutor {
 }
 
 impl GgmlAsrViewExecutor for ComposedGgmlAsrExecutor {
-    fn shared_slice_limit(&self, family: &GgmlFamilyAdapterDescriptor) -> Option<usize> {
+    fn offline_batching(
+        &self,
+        family: &GgmlFamilyAdapterDescriptor,
+        weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
         self.executors_by_model_architecture
-            .get(family.model_architecture)?
-            .shared_slice_limit(family)
+            .get(family.model_architecture)
+            .map_or(OfflineBatching::Serial, |executor| {
+                executor.offline_batching(family, weights)
+            })
     }
 
     fn executor_id(&self) -> &'static str {

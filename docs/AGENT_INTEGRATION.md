@@ -56,7 +56,7 @@ openasr transcribe clips/ --model cohere-transcribe-2.0-nano:q4_k \
   --offline --jobs 4 -f json -o transcripts/
 ```
 
-Use an installed pack. `--jobs` accepts 1 through 8 for multiple inputs or a directory. The default is one unless the user has [calibrated the installed pack](design/local-calibration.md) on this device. Cohere Transcribe 2 and Nano can share weights and decoder work across independent clips up to 30 seconds. Each clip keeps its own tokens and timestamps. The requested count is an upper bound. Available memory, audio preparation, model support and arrival order can reduce it. Long clips, custom segmentation, speaker identification, subtitle export and unsupported executors keep their usual execution path.
+Use an installed pack. `--jobs` accepts 1 through 8 for multiple inputs or a directory. The default is one unless the user has [calibrated the installed pack](design/local-calibration.md) on this device. All built-in ASR models can reuse an exclusive runtime for compatible clips up to 30 seconds in the same command. Reading and preparing files can overlap even when the model processes them one at a time. Cohere Transcribe 2 and Nano can also decode multiple rows together. Each clip keeps its own tokens and timestamps. The requested count is an upper bound. Available memory, audio preparation, model support and arrival order can reduce it. Long clips, custom segmentation, speaker identification, subtitle export and unsupported executors keep their usual execution path.
 
 More lanes need extra working memory. A full window can delay the first result, and numerical differences may change a few tokens. Use `--jobs 1` for serial file execution. This option never forces parallel slices within a long recording.
 

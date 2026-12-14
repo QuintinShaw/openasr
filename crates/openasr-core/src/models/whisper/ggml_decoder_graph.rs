@@ -1745,7 +1745,7 @@ impl WhisperDecoderPersistentWeightCache {
             )?;
         let arena_init_ms = persistent_build_start.elapsed().as_millis();
         // Bind eligible immutable weights zero-copy to the mmap'd pack. Verified
-        // direct GPU sessions may additionally reinterpret source-F16 matrices as
+        // routes may additionally reinterpret source-F16 matrices as
         // execution-layout views; all other paths retain the arena-copy contract.
         let loaded_weights = match runtime_source {
             RuntimeWeightSource::Verified(preflight) => Some(

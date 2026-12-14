@@ -2,11 +2,30 @@
 
 ## Ownership
 
-In a fresh service an offline slice worker encountering a busy exclusive owner waits for it. The pool will not create a second set of weights just to overlap slices of that recording. The key still includes the verified pack generation, execution lane and executor configuration. Different keys, separate processes and independent server sessions can require independent allocations. Existing idle instances can still be used.
+In a fresh service, offline file and slice workers wait for a busy exclusive owner of the same key. The pool will not create a second set of weights just to overlap those requests. The key still includes the verified pack generation, execution lane and executor configuration. Different keys, separate processes and independent server sessions can require independent allocations. Existing idle instances can still be used.
 
 The checkout belongs to its execution attempt through commit or rollback. Re-entering a claimed key from that attempt fails immediately to avoid waiting on its own pending return. Physical disposal still holds the original instance permit. Cancellation, allocation policy and server instance limits continue to apply.
 
 A single owner can serialize model work while the audio pipeline overlaps other stages. [Cohere Transcribe 2](../model-audits/cohere-transcribe-v2.md) can also execute multiple decoder rows at once. Additional activations, KV rows, audio, scratch space and driver state can all increase the process peak.
+
+## How a file window is sized
+
+The CLI can submit up to eight short recordings from one command. Core pins the prepared audio, checks that the open pack generation and request options match, and asks the selected executor for its offline policy. The windows preserve file order. A file worker cannot also run a parallel slice pipeline.
+
+| Executor policy | Decoder memory | File execution |
+| --- | --- | --- |
+| Serial | One request | Default for unknown and public compatibility executors |
+| Pooled | Each clip's own length | An exclusive actor can serve multiple files in turn |
+| CapacityKeyed | Stable short-clip envelope | Different lengths can reuse an actor whose key includes decoder capacity |
+| SharedDecoder | Common shape and independent rows | Only this policy can count one weight binding for a whole group |
+
+A stable envelope bounds allocation. Each recording keeps its own sample count and attention mask. Using the same ceiling across windows avoids retaining several weight owners for different maximum durations. New built-ins use pooled execution by default. [The onboarding checks](../MODEL_ONBOARDING.md#ci-gate-k2--every-ggml-executor-family-is-checked) cover the actor pool and capacity-sensitive keys.
+
+The window estimate leaves 512 MiB free and budgets at least 256 MiB per worker. The pooled policies charge at least the mapped pack size per worker because different actor keys may need separate bindings. A shared decoder charges the pack once unless the same service has an idle owner for that content and execution lane. A cache hit at planning time grants no permission to allocate. If the owner is gone at checkout, admission runs again.
+
+The estimate uses the tighter available budget for RAM and device memory. On unified memory the same physical memory can back both. Missing host data, or missing device data on a dedicated route, keeps the window at one. The single request still goes through the normal memory checks. Driver allocations and the operating system can change the observed peak.
+
+With `OPENASR_TIMING=1`, compare the ceiling in `stage=offline_window`, files dispatched in `stage=file_window`, and actual decoder rows in `stage=cohere_v2_decode_batch`. A window of eight files can still have a decoder width of one. Measure throughput separately.
 
 ## Masked attention rows
 

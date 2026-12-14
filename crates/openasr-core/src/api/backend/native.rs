@@ -356,6 +356,10 @@ impl NativeBackend {
     ) -> std::collections::VecDeque<Result<Transcription, BackendError>> {
         use crate::models::native_execution_services::install_activation_reservation_context;
         let group = crate::ActivationReservationContext::files(files.len());
+        crate::stage_timing::log_detail_event(
+            "native_transcribe",
+            format_args!("stage=file_window files={}", files.len()),
+        );
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(files.len());
             for file in files {

@@ -165,7 +165,7 @@ impl GgmlFlashAttentionPrecision {
     }
 }
 
-fn mul_mat_requires_f32_precision_to_preserve_rhs_range(
+fn mul_mat_requires_f32_precision_to_preserve_range(
     capabilities: GgmlBackendCapabilities,
     lhs_type: i32,
     rhs_type: i32,
@@ -5418,17 +5418,15 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.mul_mat_impl(lhs, rhs, precision == GgmlMatmulPrecision::F32)
     }
 
-    /// Preserve the dynamic range of an F32 RHS when a generic GPU consumes
-    /// an F16 matrix. CUDA's default F16 cuBLAS path converts the RHS to F16
-    /// and may overflow otherwise-finite activations before the dot product;
-    /// Vulkan likewise has an explicit F32-precision matmul pipeline. Other
-    /// weight types and CPU/Metal retain their established default path.
-    pub(crate) fn mul_mat_preserving_f32_rhs_range(
+    /// Preserve the F32 activation range on both sides of an F16 matmul.
+    /// CUDA-like kernels may narrow the RHS or store a temporary F16 output.
+    /// The backend policy keeps the default on CPU, Metal and Vulkan.
+    pub(crate) fn mul_mat_preserving_f32_range(
         &self,
         lhs: GgmlCpuTensor<'a>,
         rhs: GgmlCpuTensor<'a>,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-        let force_f32 = mul_mat_requires_f32_precision_to_preserve_rhs_range(
+        let force_f32 = mul_mat_requires_f32_precision_to_preserve_range(
             self.backend_capabilities,
             self.tensor_type(lhs),
             self.tensor_type(rhs),
@@ -13058,7 +13056,7 @@ mod tests {
         backend_satisfies_execution_placement, flash_attn_ext_head_dim_supported_on_backend,
         ggml_gallocr_commit_evidence, gpu_probe_failed_log_message, gpu_probe_log_message,
         install_test_graph_compute_status_override, install_test_tensor_readback_status_override,
-        memory_admission_failure, mul_mat_requires_f32_precision_to_preserve_rhs_range,
+        memory_admission_failure, mul_mat_requires_f32_precision_to_preserve_range,
         reset_test_compute_gate_attempt_count, reset_test_native_graph_submission_count,
         reset_test_tensor_readback_count, runtime_gpu_is_available,
         scheduler_allows_cpu_participants, test_compute_gate_attempt_count,
@@ -18990,7 +18988,7 @@ mod tests {
     fn f32_rhs_range_precision_policy_is_cuda_like_f16_gpu_only() {
         let cuda =
             GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, "CUDA0");
-        assert!(mul_mat_requires_f32_precision_to_preserve_rhs_range(
+        assert!(mul_mat_requires_f32_precision_to_preserve_range(
             cuda,
             ffi::GGML_TYPE_F16,
             ffi::GGML_TYPE_F32,
@@ -19007,12 +19005,35 @@ mod tests {
             (cuda, ffi::GGML_TYPE_F32, ffi::GGML_TYPE_F32),
             (cuda, ffi::GGML_TYPE_F16, ffi::GGML_TYPE_F16),
         ] {
-            assert!(!mul_mat_requires_f32_precision_to_preserve_rhs_range(
+            assert!(!mul_mat_requires_f32_precision_to_preserve_range(
                 capabilities,
                 lhs,
                 rhs,
             ));
         }
+    }
+
+    #[test]
+    fn range_preserving_projection_keeps_a_wide_finite_result() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
+            .expect("CPU runner");
+        let mut graph = runner.start_graph();
+        // Exercise the CUDA precision decision on every CI host. Execution
+        // here is still CPU. A real device check covers the native kernel.
+        graph.backend_capabilities =
+            GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, "CUDA0");
+        let weight = graph.new_tensor_2d_f16(2, 1, "weight").unwrap();
+        let input = graph.new_tensor_2d_f32(2, 1, "input").unwrap();
+        let out = graph.mul_mat_preserving_f32_range(weight, input).unwrap();
+        // SAFETY: the graph owns this live native tensor for the entire test.
+        let layout = unsafe { &*out.raw.as_ptr().cast::<ffi::GgmlTensorAllocPrefix>() };
+        assert_eq!(layout.op_params[0], ffi::GGML_PREC_F32);
+        graph.set_output(out).unwrap();
+        graph
+            .set_f16_bits_slice(weight, &[0x3c00, 0x3c00], "weight")
+            .unwrap();
+        graph.set_f32_slice(input, &[40_000.0; 2], "input").unwrap();
+        assert_eq!(graph.compute_output_f32(out, 1).unwrap(), [80_000.0]);
     }
 
     #[test]

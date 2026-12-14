@@ -303,8 +303,15 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
         self.prepared.clear();
         self.weight_owners.clear();
     }
-    fn shared_slice_limit(&self, _family: &GgmlFamilyAdapterDescriptor) -> Option<usize> {
-        Some(graph::MAX_LANES)
+    fn offline_batching(
+        &self,
+        _family: &GgmlFamilyAdapterDescriptor,
+        weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        OfflineBatching::SharedDecoder {
+            lanes: graph::MAX_LANES,
+            resident: weights.is_some_and(|key| self.weight_owners.has_idle(key)),
+        }
     }
 
     fn supports_phrase_bias(&self) -> bool {

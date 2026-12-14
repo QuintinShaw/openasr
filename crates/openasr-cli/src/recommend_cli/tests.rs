@@ -473,6 +473,27 @@ fn saved_profiles_are_bounded_scoped_and_replaceable() {
 }
 
 #[test]
+fn each_recommended_asr_family_offers_a_bounded_file_probe() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let services = NativeExecutionServices::for_local_process().unwrap();
+    let devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let mut seen = 0;
+    for model in catalog.models.iter().filter(|m| eligible(m)) {
+        let (routes, limit) = routes_for(&services, model, &devices)
+            .unwrap_or_else(|| panic!("no CPU preview for {}", model.id));
+        assert_eq!(routes.len(), 1);
+        assert!(
+            (2..=openasr_core::NativeBackendBatch::MAX_FILES).contains(&limit),
+            "{}",
+            model.id
+        );
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+#[test]
 fn bundled_probes_cover_the_public_catalog_without_mismatched_languages() {
     let tmp = tempfile::tempdir().unwrap();
     let catalog = openasr_core::load_embedded_signed_catalog(tmp.path()).unwrap();

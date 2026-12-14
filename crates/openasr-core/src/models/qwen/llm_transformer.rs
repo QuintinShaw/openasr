@@ -4585,6 +4585,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let use_flash_attention =
             self.llm_prefill_uses_flash_attention(token_count, total_token_count);
         let build_started_at = std::time::Instant::now();
+        let plan_before_upload = !materialize_layer_kv
+            || (!self.runner.uses_scheduler()
+                && self.runner.backend_kind() == GgmlCpuGraphBackend::Metal);
         let mut graph = self.runner.start_graph();
         let hidden_tensor =
             graph.new_tensor_2d_f32(dims.d_model, output_tokens, "qwen_llm_prefill_hidden")?;
@@ -4655,14 +4658,12 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             .iter()
             .map(|(tensor, _)| *tensor)
             .collect::<Vec<_>>();
-        // Stateless consumers need the one-shot liveness plan before uploads;
-        // otherwise the first upload allocates the declaration-sized CPU
-        // arena. Autoregressive consumers deliberately keep the established
-        // upload-first path: the fixed-span K/V inputs are persistent across
-        // the prefill/decode boundary, while a scheduler plan created before
-        // those uploads can recycle their backing storage and silently corrupt
-        // the materialized cache.
-        if !materialize_layer_kv {
+        // A first upload without a plan reserves every temporary in the
+        // declaration. Direct Metal can reuse this storage because
+        // all history inputs and materialized K/V outputs are pinned above.
+        // Stateful scheduler paths must upload first to keep fixed-span
+        // history alive through the prefill/decode boundary.
+        if plan_before_upload {
             graph.prepare_one_shot_outputs_for_upload(&requested_tensors)?;
         }
         if env_var_truthy(QWEN3_LLM_PREFILL_ALLOCATION_PROFILE_ENV) {
