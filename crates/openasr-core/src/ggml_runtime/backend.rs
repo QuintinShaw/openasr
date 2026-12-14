@@ -664,11 +664,7 @@ struct BundledProviderPaths {
     host_abi_fingerprint: String,
 }
 
-fn discover_bundled_cpu_modules()
--> Result<Option<BundledProviderPaths>, BackendPluginActivationError> {
-    if !ggml_backend_dl_build_enabled() {
-        return Ok(None);
-    }
+fn bundled_runtime_directory() -> Result<PathBuf, BackendPluginActivationError> {
     let executable = std::env::current_exe()
         .map_err(|error| BackendPluginActivationError::BundledDirectory(error.to_string()))?;
     let executable_directory = executable.parent().ok_or_else(|| {
@@ -676,6 +672,12 @@ fn discover_bundled_cpu_modules()
             "current executable has no parent directory".to_string(),
         )
     })?;
+    // Cargo 1.100 runs unit tests from build/<crate>/<hash>/out while
+    // resolving their imports from the profile directory staged by build.rs.
+    // Shipped hosts always require the files beside the executable.
+    #[cfg(all(windows, test))]
+    let executable_directory = crate::windows_cmake_cache::cargo_profile_dir(executable_directory)
+        .unwrap_or(executable_directory);
     let executable_directory = std::fs::canonicalize(executable_directory)
         .map_err(|error| BackendPluginActivationError::BundledDirectory(error.to_string()))?;
     if !executable_directory.is_absolute() {
@@ -683,6 +685,15 @@ fn discover_bundled_cpu_modules()
             "resolved directory is not absolute".to_string(),
         ));
     }
+    Ok(executable_directory)
+}
+
+fn discover_bundled_cpu_modules()
+-> Result<Option<BundledProviderPaths>, BackendPluginActivationError> {
+    if !ggml_backend_dl_build_enabled() {
+        return Ok(None);
+    }
+    let executable_directory = bundled_runtime_directory()?;
     let current_abi = BackendHostAbi::current();
     let directory = bundled_backend_directory_for_host(&executable_directory, &current_abi);
     let manifest_path = directory.join("openasr-backend-bundle-v1.json");
@@ -2306,8 +2317,7 @@ mod tests {
         if !ggml_backend_dl_build_enabled() {
             return;
         }
-        let exe = std::env::current_exe().unwrap();
-        let dir = std::fs::canonicalize(exe.parent().unwrap()).unwrap();
+        let dir = bundled_runtime_directory().unwrap();
         let scoped = bundled_backend_directory_for_host(&dir, &BackendHostAbi::current());
         assert_ne!(
             dir, scoped,
