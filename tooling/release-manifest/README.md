@@ -50,7 +50,7 @@ uploads only detached signatures, and re-downloads every pair for production-roo
 verification. A failure at any point leaves qualification incomplete; it never
 publishes a catalog entry or activates a provider.
 
-The signer, the formal Actions upload path, and the final `draft -> published`
+The signer, the CDN sync, the formal Actions upload path, and the `draft -> published`
 transition acquire the same atomic draft-release asset lock before reading,
 replacing, or publishing manifests/signatures. Lock ownership is nonce-bound,
 and release completeness rejects a stale lock, so a local signing run cannot
@@ -124,7 +124,7 @@ is not required. A revoked backend cannot be requalified or reactivated.
 Do not hand-edit provider entries or activation bindings.
 
 ```bash
-# After stage 1 of Release core (draft + binaries + approved CDN sync):
+# After the draft build and the approved sync-cdn stage of Release core:
 # sign the PublishedInert catalog locally, then review / commit / push.
 scripts/prepare-windows-backend-catalog-release.sh vX.Y.Z
 
@@ -142,8 +142,9 @@ scripts/activate-windows-backend-catalog-release.sh \
 scripts/revoke-windows-backend-catalog-release.sh vX.Y.Z BACKEND_ID
 ```
 
-The CDN sync writes the immutable provider payloads to B2 but does not change a
-catalog or GitHub release. Catalog preparation writes only the five local
+The CDN sync verifies the exact tag and the signed multi-subject build
+statement before staging shared payloads once on B2. It holds the draft
+mutation lock and does not publish a catalog or release. Catalog preparation writes only the five local
 catalog/epoch files; it does not commit, push, deploy, publish, or activate
 anything. `release-core.yml` runs the CDN sync and the finalizer after
 `core-release` Environment approval. The finalizer only publishes a draft

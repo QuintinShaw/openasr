@@ -76,7 +76,7 @@ jobs:
           REQUESTED_REF: ${{ inputs.ref || github.ref }}
         run: |
           set -euo pipefail
-          checkout_commit="$(git rev-parse HEAD^{commit})"
+          checkout_commit="$(git rev-parse "HEAD^{commit}")"
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || {
             echo "GITHUB_SHA is not a lowercase commit digest" >&2
             exit 1
@@ -181,9 +181,9 @@ jobs:
       # Do not let a hosted-runner image rename silently create an ABI that
       # cannot be reproduced or compared by the signed backend catalog.
       OPENASR_BACKEND_TOOLCHAIN_CONTRACT: ${{ contains(matrix.target, 'windows-msvc') && 'msvc-v143' || 'platform-default' }}
-      # Each release plugin is target-scoped. A manual diagnostic build may
-      # still override a CUDA leg explicitly; tag/workflow_call releases use
-      # the matrix target rather than emitting one opaque fatbin.
+      # Full releases compile one screened module per GPU provider. An exact
+      # diagnostic row can still build the corresponding single-target control.
+      SHARED_PLUGIN: ${{ matrix.shared_plugin && '1' || '0' }}
       OPENASR_CUDA_GPU_TARGETS: ${{ matrix.cuda_gpu_target || inputs.cuda_gpu_targets || '' }}
       OPENASR_HIP_GPU_TARGETS: ${{ matrix.hip_gpu_target || '' }}
       # AMD HIP SDK "PRO Edition" silent-installer release train, matched to
@@ -632,6 +632,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ "$SHARED_PLUGIN" = "1" ]; then
+            output="$RUNNER_TEMP/openasr-shared"
+            python tooling/release-manifest/windows_shared_plugin.py "${{ matrix.provider }}" --build "$output"
+            echo "RELEASE_DIR=$output/x86_64-pc-windows-msvc/release" >> "$GITHUB_ENV"
+            exit 0
+          fi
           if [ "${{ matrix.distribution }}" = "plugin" ]; then
             cargo build --locked --release -p openasr-plugin-build --features "release-plugin,${{ matrix.features }}"
             exit 0
@@ -764,7 +770,9 @@ jobs:
             Copy-Item (Join-Path $env:RELEASE_DIR "openasr-backend-packs\$provider\openasr-backend-host-abi-v1.json") $distDir -Force
             Copy-Item (Join-Path $env:RELEASE_DIR "openasr-backend-packs\$provider\openasr-backend-build-v1.json") $distDir -Force
             Add-Content $env:GITHUB_ENV "PLUGIN_ASSET_PATH=$pluginAsset"
-            $targetPack = if ($provider -eq "cuda") {
+            $targetPack = if ($env:SHARED_PLUGIN -eq "1") {
+              "shared"
+            } elseif ($provider -eq "cuda") {
               "sm_${{ matrix.cuda_gpu_target }}"
             } elseif ($provider -eq "hip") {
               "${{ matrix.hip_gpu_target }}"
@@ -1217,6 +1225,11 @@ jobs:
           fi
           python_bin="python3"
           command -v python3 >/dev/null 2>&1 || python_bin="python"
+          if [ "$SHARED_PLUGIN" = "1" ]; then
+            output_args=(--shared-out-dir dist)
+          else
+            output_args=(--require-single-target --out "dist/${BACKEND_PACK_NAME}")
+          fi
           "$python_bin" tooling/release-manifest/backend_catalog.py compile \
             --build-manifest "$DIST_DIR/openasr-backend-build-v1.json" \
             --provider "${{ matrix.provider }}" \
@@ -1229,9 +1242,7 @@ jobs:
             "${min_driver_args[@]}" \
             --base-url "https://dl.openasr.org/core/v$OPENASR_VERSION" \
             --mirror-base-url "https://github.com/QuintinShaw/openasr/releases/download/v$OPENASR_VERSION" \
-            --require-single-target \
-            --out "dist/${BACKEND_PACK_NAME}"
-          cat "dist/${BACKEND_PACK_NAME}"
+            "${output_args[@]}"
 
       # Bundles the plugin artifact path with the vendor archive path (cuda/
       # hip only) into one multi-line env var, so "Upload archive" below has a
@@ -1248,7 +1259,10 @@ jobs:
             paths="${paths}"$'\n'"dist/${VENDOR_ASSET_NAME}"
           fi
           if [ "${{ matrix.distribution }}" = "plugin" ]; then
-            paths="${paths}"$'\n'"dist/${BACKEND_PACK_NAME}"
+            for entry in dist/backend-pack-*.json; do
+              test -s "$entry"
+              paths="${paths}"$'\n'"$entry"
+            done
           fi
           {
             echo "UPLOAD_PATHS<<UPLOAD_PATHS_EOF"

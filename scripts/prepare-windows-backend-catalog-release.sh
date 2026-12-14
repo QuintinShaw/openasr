@@ -63,66 +63,37 @@ for name in catalog.json catalog.signature.json catalog.public.json catalog.publ
 done
 
 echo "==> downloading backend entries for ${tag}"
-python3 - "$tag" "$workdir" <<'PY'
-import sys
-from pathlib import Path
-
-sys.path.insert(0, "tooling/release-manifest")
-import gh_release
-import release_completeness
-
-tag, root = sys.argv[1], Path(sys.argv[2])
-for pack_name in release_completeness.backend_pack_names(release_completeness.load_matrix()):
-    print(f"downloading {pack_name}", flush=True)
-    gh_release.download_asset(tag, pack_name, root)
-PY
-
+python3 tooling/release-manifest/gh_release.py download-packs "$tag" "$workdir"
 shopt -s nullglob
 backend_entries=("$workdir"/backend-pack-*.json)
-cuda_entries=("$workdir"/backend-pack-cuda-sm_*.json)
-hip_entries=("$workdir"/backend-pack-hip-gfx*.json)
-vulkan_entries=("$workdir"/backend-pack-vulkan-generic.json)
-if [ "${#cuda_entries[@]}" -ne 6 ] || [ "${#hip_entries[@]}" -ne 14 ] || [ "${#vulkan_entries[@]}" -ne 1 ] || [ "${#backend_entries[@]}" -ne 21 ]; then
-  fail "release ${tag} must contain 1 Vulkan, 6 CUDA SM, and 14 HIP gfx backend-pack metadata files"
-fi
-all_backend_entry_args=()
-for entry in "${backend_entries[@]}"; do
-  all_backend_entry_args+=(--entry "$entry")
-done
 backend_entry_args=()
 for entry in "${backend_entries[@]}"; do
   backend_entry_args+=(--entry "$entry")
 done
 
 echo "==> downloading signed plugin and vendor payloads from CDN"
-python3 - "$workdir" <<'PY'
-import json
+python3 - "$workdir" "$version" <<'PY'
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, "tooling/release-manifest")
 import gh_release
+import release_completeness
 
-root = Path(sys.argv[1])
-downloaded = set()
-for entry_path in sorted(root.glob("backend-pack-*.json")):
-    entry = json.loads(entry_path.read_text(encoding="utf-8"))
-    version = entry["version"]
-    for file in entry.get("files", []):
-        name = file.get("filename")
-        if not isinstance(name, str) or not name or Path(name).name != name:
-            raise SystemExit(f"unsafe backend release filename: {name!r}")
-        if name in downloaded:
-            continue
-        url = f"https://dl.openasr.org/core/v{version}/{name}"
-        print(f"downloading {url}", flush=True)
-        gh_release.download_url(url, root / name)
-        downloaded.add(name)
+root, version = Path(sys.argv[1]), sys.argv[2]
+names = release_completeness.verified_backend_payloads(version, root)
+
+def download(name):
+    gh_release.download_url(f"https://dl.openasr.org/core/v{version}/{name}", root / name)
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(download, names))
 PY
 
-echo "==> verifying every release byte against both backend entries"
+echo "==> verifying every unique payload against all target entries"
 python3 tooling/release-manifest/backend_catalog.py verify-assets \
-  "${all_backend_entry_args[@]}" \
+  "${backend_entry_args[@]}" \
   --asset-directory "$workdir" \
   --version "$version"
 
@@ -167,7 +138,7 @@ python3 tooling/release-manifest/backend_catalog.py verify-catalog \
   --catalog model-registry/catalog.public.json \
   "${backend_entry_args[@]}"
 python3 tooling/release-manifest/backend_hardware_evidence.py \
-  "${all_backend_entry_args[@]}" \
+  "${backend_entry_args[@]}" \
   --catalog model-registry/catalog.public.json --version "$version" >/dev/null
 python3 tooling/publish-model/scripts/check_catalog_consistency.py
 

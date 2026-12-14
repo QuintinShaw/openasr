@@ -100,10 +100,8 @@ cmake --build E:\hip --target ggml-hip -j
 `AMDGPU_TARGETS`, which is deprecated; not `CMAKE_HIP_ARCHITECTURES`, which is
 only read on the Linux `enable_language(HIP)` path).
 
-Release plugin legs do not invoke this cmake recipe directly. They run
-`cargo build -p openasr-core --release --features hip` so `build.rs` keeps the
-same cmake flag contract and stages
-`target\release\openasr-backend-packs\hip\ggml-hip.dll`.
+The release job uses the [shared plugin builder](#shared-windows-x64-release-plugins)
+to select the device code for each translation unit before compilation.
 
 **`GGML_HIP_ROCWMMA_FATTN=OFF` is load-bearing.** OFF keeps the native MMA-F16
 flash-attn path that the vendored naive-masked-attention workaround (pinned to
@@ -131,13 +129,8 @@ optional provider pack for the CPU-neutral host. The
 `legacy-windows-static-sidecar` feature names the historical rollback format;
 it is rejected from normal neutral-host release and activation paths. The
 release workflow extracts the DLL, stages the CUDA runtime/cuBLAS vendor tree
-separately, compiles one signed catalog entry, and publishes both byte
-identities. Other platforms retain their platform-specific distribution
-topology.
-
-Release plugin legs compile `openasr-core` only so CMake still stages
-`target\release\openasr-backend-packs\cuda\ggml-cuda.dll` with the same flags
-the CLI build would have used. They do not compile `openasr-cli`.
+separately and binds the signed DLL and vendor archive to each CUDA target.
+Other platforms retain their platform-specific distribution topology.
 
 For a local Windows host+plugin build, use the CLI crate and select the GPU
 targets explicitly when validating one machine:
@@ -147,11 +140,11 @@ set OPENASR_CUDA_GPU_TARGETS=86
 cargo build -p openasr-cli --release --features cuda
 ```
 
-The matching release plugin command is:
+For a single-target diagnostic that builds just the module, run
 
 ```text
 set OPENASR_CUDA_GPU_TARGETS=86
-cargo build -p openasr-core --release --features cuda
+cargo build -p openasr-plugin-build --release --features release-plugin,cuda
 ```
 
 The resulting optional module is staged under
@@ -172,7 +165,15 @@ Activated Vulkan provider when a compatible signed pack and driver are
 available. This is not a bundled fallback and has not been separately verified
 against that specific old hardware.
 
-## Single-DLL experiments on Windows x64
+## Shared Windows x64 release plugins
+
+The release matrix lists logical device targets so qualification and manual
+single-target diagnostics can still select each one. The full workflow groups
+those rows into a single CUDA build and a single HIP build. It signs each DLL
+once, builds one vendor archive per provider, then emits six CUDA and fourteen
+HIP catalog entries. Each entry retains one exact target, driver requirement,
+backend ID and independent qualification manifest. The generic Vulkan build
+is unchanged. Sharing a file or digest grants no activation on another GPU.
 
 Use the existing MSVC v143 build environment with Ninja, Python 3.11+
 and the pinned ggml submodule. Choose CUDA 12.8.1 (nvcc 12.8.93) with `CUDA_PATH`
@@ -187,7 +188,7 @@ python tooling/release-manifest/windows_shared_plugin.py hip --build C:\oa\hip-t
 
 Each command builds one DLL under `x86_64-pc-windows-msvc/release/openasr-backend-packs/<provider>`
 in that directory. The CUDA build emits compressed native images for
-75, 80, 90 and 120. The 80 image is the candidate for both 86 and 89.
+75, 80, 90 and 120. The 80 image also serves 86 and 89.
 There is no PTX fallback. Test with the matching 12.8 runtime.
 
 HIP uses generic RDNA 2 and RDNA 4 code. For the middle generation, the
@@ -196,12 +197,12 @@ and eight specific targets for 29 units with device or dispatch differences.
 The launcher removes unused targets before compilation and records its
 choices in `translation-units/`. Review that split again after ggml updates.
 
-These unsigned experiments leave the release matrix and catalogs unchanged.
-A successful build checks the requested layout and produces a file digest.
-Inspect the linked device images separately. A build does not qualify a device.
-Compare the installed plugin with the exact-target
-build on each physical GPU, checking native execution, transcripts, memory,
-and speed before considering a release change.
+A local build checks the requested layout and produces a file digest. It
+does not sign or qualify a device. Inspect the linked device images and
+compare the installed plugin with the exact-target build on each physical
+GPU, checking native execution, transcripts, memory and speed. Use the
+Release binaries diagnostic target `x86_64-pc-windows-msvc-cuda-shared-plugin`
+or `x86_64-pc-windows-msvc-hip-shared-plugin` to reproduce a shared build.
 
 ### Matched CUDA control on Windows
 

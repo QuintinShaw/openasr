@@ -1402,6 +1402,75 @@ mod tests {
     }
 
     #[test]
+    fn shared_plugin_bytes_never_transfer_activation_between_device_targets() {
+        for (vendor, prefix, first, other) in [
+            (CatalogBackendVendor::Cuda, "cuda", "sm_86", "sm_89"),
+            (CatalogBackendVendor::Hip, "rocm", "gfx1200", "gfx1201"),
+        ] {
+            let mut catalog = provider_catalog(vendor);
+            let backend = &mut catalog.backends[0];
+            backend.id = format!("test-{prefix}-{first}");
+            backend.targets = vec![first.to_string()];
+            let plugin = backend
+                .files
+                .iter_mut()
+                .find(|f| f.role == CatalogBackendFileRole::Plugin)
+                .unwrap();
+            plugin.filename = format!("openasr-0.2.2-windows-x86_64-{prefix}-shared-plugin.dll");
+            plugin.url = format!("https://example.invalid/{}", plugin.filename);
+            let mut second = backend.clone();
+            second.id = format!("test-{prefix}-{other}");
+            second.targets = vec![other.to_string()];
+            let activation = &mut backend.activation;
+            activation.state = CatalogBackendActivationState::Activated;
+            activation.qualification_source_catalog_sha256 = Some("1".repeat(64));
+            activation.hardware_evidence_sha256 = Some("2".repeat(64));
+            activation.qualified_device_target = Some(first.to_string());
+            activation.qualified_driver_version = Some("13.0.0".to_string());
+            activation.correctness_matrix_sha256 = Some("3".repeat(64));
+            activation.correctness_receipts_sha256 = Some("4".repeat(64));
+            catalog.backends.push(second);
+
+            let select = |target: &str| {
+                crate::resolve_compatible_catalog_backend_pull_for_driver(
+                    &catalog,
+                    vendor,
+                    &BackendHostAbi::current(),
+                    Some(target),
+                    Some("13.0.0"),
+                )
+                .unwrap()
+            };
+            let approved = select(first);
+            let inert = select(other);
+            require_catalog_backend_activated(&approved).unwrap();
+            assert!(!catalog_backend_accepts_device_target(&approved, other));
+            assert_eq!(approved.files, inert.files);
+            assert_ne!(
+                crate::backend_artifact_fingerprint(&approved),
+                crate::backend_artifact_fingerprint(&inert)
+            );
+            let home = tempfile::tempdir().unwrap();
+            for state in [
+                CatalogBackendActivationState::PublishedInert,
+                CatalogBackendActivationState::Revoked,
+            ] {
+                catalog.backends[1].activation.state = state;
+                assert!(matches!(
+                    install_and_activate_backend_pack(
+                        &catalog,
+                        &inert.backend_id,
+                        home.path(),
+                        |_| panic!("no download")
+                    ),
+                    Err(BackendActivationError::NotActivated { .. })
+                ));
+            }
+            assert_eq!(home.path().read_dir().unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn cuda_description_accepts_distinct_target_runtime_generations() {
         let mut catalog = provider_catalog(CatalogBackendVendor::Cuda);
         catalog.backends[0].targets = vec!["sm_86".to_string()];

@@ -9,6 +9,7 @@
 # A local run without CI still sources ~/.openasr/b2-release.env.
 
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
@@ -46,8 +47,9 @@ fi
 command -v gh >/dev/null 2>&1 || fail "gh is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
 gh auth status >/dev/null 2>&1 || fail "gh is not authenticated"
-gh release view "$tag" --json tagName >/dev/null 2>&1 \
-  || fail "GitHub release ${tag} does not exist"
+repository="QuintinShaw/openasr"
+[ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
+  || fail "CDN staging requires a draft for ${tag}"
 
 if [ -z "${SSL_CERT_FILE:-}" ]; then
   certifi="$(python3 -c 'import certifi; print(certifi.where())' 2>/dev/null || true)"
@@ -57,97 +59,72 @@ if [ -z "${SSL_CERT_FILE:-}" ]; then
 fi
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/openasr-backend-cdn.XXXXXX")"
-trap 'rm -rf "$workdir"' EXIT
+lock_token="$workdir/release-lock-token"
+lock_acquired=false
+cleanup() {
+  if [ "$lock_acquired" = true ]; then
+    scripts/qualification-release-lock.sh release "$tag" "$lock_token" \
+      || printf 'warning: CDN staging lock requires manual cleanup\n' >&2
+  fi
+  rm -rf -- "$workdir"
+}
+trap cleanup EXIT
+
+# Use the same remote mutex for CI and local fallback. A different signer
+# or draft upload cannot swap subjects while we are staging them.
+scripts/qualification-release-lock.sh acquire "$tag" "$lock_token"
+lock_acquired=true
+[ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
+  || fail "${tag} stopped being a draft while acquiring the CDN lock"
 
 echo "==> downloading backend entries for ${tag}"
-python3 tooling/release-manifest/gh_release.py download-packs "$tag" "$workdir"
+python3 tooling/release-manifest/gh_release.py download-packs "$tag" "$workdir" --repo "$repository"
 
-shopt -s nullglob
-backend_entries=("$workdir"/backend-pack-*.json)
-cuda_entries=("$workdir"/backend-pack-cuda-sm_*.json)
-hip_entries=("$workdir"/backend-pack-hip-gfx*.json)
-vulkan_entries=("$workdir"/backend-pack-vulkan-generic.json)
-if [ "${#cuda_entries[@]}" -ne 6 ] || [ "${#hip_entries[@]}" -ne 14 ] || [ "${#vulkan_entries[@]}" -ne 1 ] || [ "${#backend_entries[@]}" -ne 21 ]; then
-  fail "release ${tag} must contain 1 Vulkan, 6 CUDA SM, and 14 HIP gfx backend-pack metadata files"
-fi
-echo "==> downloading all signed release bytes (qualification remains separate)"
-python3 - "$workdir" "${backend_entries[@]}" <<'PY'
-import hashlib
-import json
+echo "==> verifying shared payloads and all target bindings"
+python3 - "$workdir" "$version" <<'PY' > "$workdir/sync-files.txt"
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, "tooling/release-manifest")
+import backend_catalog
 import gh_release
+import release_completeness
 
-root = Path(sys.argv[1])
-downloaded: set[str] = set()
-for entry_path in sys.argv[2:]:
-    entry = json.loads(Path(entry_path).read_text(encoding="utf-8"))
-    for file in entry.get("files", []):
-        name = file.get("filename")
-        if not isinstance(name, str) or not name or Path(name).name != name:
-            raise SystemExit(f"unsafe backend release filename: {name!r}")
-        dest = root / name
-        if name not in downloaded:
-            gh_release.download_asset(f"v{entry['version']}", name, root)
-            downloaded.add(name)
-        digest = hashlib.sha256()
-        size = 0
-        with dest.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-                size += len(chunk)
-        if digest.hexdigest() != file["sha256"] or size != int(file["size_bytes"]):
-            raise SystemExit(f"hash mismatch: {name}")
-print(f"verified {len(downloaded)} unique files", file=sys.stderr)
+root, version = Path(sys.argv[1]), sys.argv[2]
+names = release_completeness.verified_backend_payloads(
+    version, root, os.environ.get("OPENASR_RELEASE_SOURCE_DIGEST")
+)
+gh_release.download_assets(f"v{version}", names, root, repository="QuintinShaw/openasr")
+entries = sorted(root.glob("backend-pack-*.json"))
+report = backend_catalog.verify_release_assets(entries, root, version)
+print(f"verified {report['verified_files']} unique objects for {len(entries)} targets", file=sys.stderr)
+backend_catalog._write_utf8_lf(root / "cdn-catalog.json", {
+    "backends": release_completeness.load_pack_entries(root),
+})
+for name in names:
+    print(root / name)
 PY
 
 sync_files=()
-python3 - "$workdir" "${backend_entries[@]}" <<'PY' > "$workdir/sync-files.txt"
-import json
-import sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-seen = set()
-for entry_path in sys.argv[2:]:
-    entry = json.loads(Path(entry_path).read_text(encoding="utf-8"))
-    for file in entry.get("files", []):
-        name = file["filename"]
-        if name in seen:
-            continue
-        seen.add(name)
-        print(root / name)
-PY
 while IFS= read -r line || [ -n "$line" ]; do
   [ -n "$line" ] || continue
   sync_files+=("$line")
 done < "$workdir/sync-files.txt"
 [ "${#sync_files[@]}" -gt 0 ] || fail "no signed backend files to upload"
 
-echo "==> uploading ${#sync_files[@]} objects to core/v${version}/"
+echo "==> synchronizing ${#sync_files[@]} objects to core/v${version}/"
 python3 tooling/release-manifest/b2_sync.py sync --version "$version" "${sync_files[@]}"
 
-python3 - "$workdir" "$version" "${backend_entries[@]}" <<'PY'
-import json
-import sys
-from pathlib import Path
+python3 tooling/release-manifest/backend_catalog.py verify-cdn \
+  --catalog "$workdir/cdn-catalog.json" --version "$version"
 
-sys.path.insert(0, "tooling/release-manifest")
-import backend_catalog
-
-root = Path(sys.argv[1])
-version = sys.argv[2]
-backends = [json.loads(Path(path).read_text(encoding="utf-8")) for path in sys.argv[3:]]
-synthetic = root / "cdn-catalog.json"
-backend_catalog._write_utf8_lf(synthetic, {"backends": backends})
-print(json.dumps(backend_catalog.verify_catalog_cdn(synthetic, version), sort_keys=True))
-PY
+scripts/qualification-release-lock.sh release "$tag" "$lock_token"
+lock_acquired=false
 
 echo
 echo "BACKEND-CDN-SYNCED for ${tag}"
-echo "  uploaded ${#sync_files[@]} signed objects to https://dl.openasr.org/core/v${version}/"
+echo "  synchronized ${#sync_files[@]} signed objects to https://dl.openasr.org/core/v${version}/"
 echo "  runtime-selectable entries: 0 (hardware/token qualification is post-publication)"
 echo "  next: load the production catalog signing seed, check out the ${tag} commit, and run:"
 echo "    scripts/sign-and-verify-qualification-manifests.sh ${tag}"

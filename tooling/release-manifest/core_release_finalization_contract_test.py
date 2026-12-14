@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -145,6 +149,44 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
             "shared dispatch/call inputs must use the typed inputs context",
         )
 
+    @unittest.skipIf(os.name == "nt", "the workflow runs bash on Ubuntu")
+    def test_draft_sync_and_publish_are_disjoint_on_repeated_dispatch(self) -> None:
+        release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")
+        self.assertIn("default: draft", release)
+        self.assertIn("STAGE: ${{ inputs.stage }}", release)
+        body = release.split('          case "$STAGE" in', 1)[1].split("      - id: highlights", 1)[0]
+        script = """
+            set -euo pipefail
+            gh() { [ "$EXISTING" != missing ] || return 1; echo "$EXISTING"; }
+            git() { [ "$1" = merge-base ] && [ "$ANCESTOR" = yes ]; }
+            tag=v1.2.3
+            tag_commit=abc
+            GITHUB_SHA=abc
+            GITHUB_REPOSITORY=owner/project
+            case "$STAGE" in
+        """ + body
+        for stage, existing, ancestor, expected in [
+            ("draft", "missing", "yes", "should_build=true"),
+            ("draft", "true", "yes", ""),
+            ("draft", "false", "yes", ""),
+            ("sync-cdn", "true", "yes", "should_sync=true"),
+            ("publish", "true", "yes", "should_finalize=true"),
+            ("other", "true", "yes", ""),
+            *((stage, state, ancestor, "")
+              for stage in ("sync-cdn", "publish")
+              for state, ancestor in [("missing", "yes"), ("false", "yes"), ("true", "no")]),
+        ]:
+            with self.subTest(stage=stage, existing=existing, ancestor=ancestor), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "out"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-c", textwrap.dedent(script)], capture_output=True, text=True,
+                    env={**os.environ, "GITHUB_OUTPUT": str(output), "STAGE": stage,
+                         "EXISTING": existing, "ANCESTOR": ancestor},
+                )
+                self.assertEqual(result.returncode == 0, bool(expected), result.stderr)
+                self.assertEqual(output.read_text().strip(), expected)
+
     def test_core_release_stays_draft_until_signed_backend_catalog_is_live(self) -> None:
         release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")
         prepare = (ROOT / "scripts/prepare-windows-backend-catalog-release.sh").read_text(
@@ -178,18 +220,30 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertNotIn("correctness_matrix_artifact", release)
         self.assertIn("orchestrator_run_id: ${{ github.run_id }}", release)
         self.assertIn("activation_transition: published-inert", release)
-        self.assertIn("needs: [resolve, prepublication-family]", release)
+        approval, deployment = release.split("\n  authorize-publication:\n", 1)[1].split("\n  deploy-catalog:\n", 1)
+        self.assertIn("needs: [resolve, prepublication-family]", approval)
+        self.assertIn("environment: core-release", approval)
+        self.assertIn("needs: [resolve, authorize-publication]", deployment.split("\n  finalize-notes:", 1)[0])
         self.assertIn("sync-backend-cdn:", release)
         self.assertIn("environment: core-release", release)
         self.assertIn("sync-windows-backend-cdn.sh", release)
         self.assertIn("--allow-ci", release)
-        self.assertIn("needs: [resolve, release, binaries]", release)
+        sync_job = release.split("\n  sync-backend-cdn:\n", 1)[1].split("\n  verify-draft-completeness:\n", 1)[0]
+        self.assertIn("needs: [resolve, verify-draft-completeness]", sync_job)
+        self.assertIn("if: needs.resolve.outputs.should_sync == 'true' && success()", sync_job)
+        self.assertIn("environment: core-release", sync_job)
         self.assertIn("publish-release:", release)
         self.assertIn("finalize-core-release.sh", release)
         self.assertIn("OPENASR_DEPLOY_CATALOG_RUN_ID: ${{ github.run_id }}", release)
         self.assertIn("needs: [resolve, finalize-notes, deploy-catalog]", release)
         self.assertIn("verify-assets", prepare)
-        self.assertIn("gh_release.download_asset", prepare)
+        self.assertIn("gh_release.py download-packs", prepare)
+        for script in [sync, prepare]:
+            self.assertIn("release_completeness.verified_backend_payloads", script)
+        self.assertLess(sync.index("qualification-release-lock.sh acquire"), sync.index("verified_backend_payloads"))
+        self.assertLess(sync.index("verified_backend_payloads"), sync.index("gh_release.download_assets"))
+        self.assertLess(sync.index("backend_catalog.verify_release_assets"), sync.index("b2_sync.py sync"))
+        self.assertGreater(sync.rindex("qualification-release-lock.sh release"), sync.index("b2_sync.py sync"))
         self.assertIn("gh_release.download_url", prepare)
         self.assertIn("publish_catalog.sh", prepare)
         self.assertIn("verify-catalog", prepare)

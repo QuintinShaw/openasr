@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from windows_shared_plugin import shared_row
+
 
 MATRIX_PATH = Path(__file__).resolve().parent / "release_binaries_matrix.json"
 
@@ -30,11 +32,28 @@ def known_targets(rows: list[dict[str, Any]]) -> list[str]:
 
 
 def select_matrix(rows: list[dict[str, Any]], only_target: str) -> list[dict[str, Any]]:
-    if only_target == "":
-        return rows
-    selected = [row for row in rows if row.get("target") == only_target]
+    # The input also defines the per-target qualification cells. Keep it
+    # intact for diagnostics and signing. Coalesce only the physical builds.
+    if only_target:
+        exact = [row for row in rows if row.get("target") == only_target]
+        if exact:
+            return exact
+    builds = []
+    grouped = set()
+    for row in rows:
+        provider = row.get("provider")
+        if (row.get("distribution") == "plugin" and provider in {"cuda", "hip"}
+                and not row.get("experimental")):
+            if provider not in grouped:
+                builds.append(shared_row(provider, rows))
+                grouped.add(provider)
+        else:
+            builds.append(row)
+    if not only_target:
+        return builds
+    selected = [row for row in builds if row.get("target") == only_target]
     if not selected:
-        expected = ", ".join(known_targets(rows))
+        expected = ", ".join(dict.fromkeys(known_targets(rows + builds)))
         raise SystemExit(
             f"unknown only_target {only_target!r}; expected one of: {expected}"
         )
