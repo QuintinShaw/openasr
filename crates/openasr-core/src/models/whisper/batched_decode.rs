@@ -141,6 +141,7 @@ impl WhisperServeBatchError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WhisperServeBatchEngineKey {
+    file: crate::StrongFileIdentity,
     build_identity: crate::RuntimeBuildIdentity,
     lane: crate::models::native_execution_services::ExecutionLaneKey,
     resident_self_positions: usize,
@@ -515,6 +516,7 @@ impl Seq2SeqServeBatchFamily for WhisperFamily {
 
     fn engine_key(job: &Self::Job, max_batch: usize) -> Self::EngineKey {
         WhisperServeBatchEngineKey {
+            file: job.runtime_preflight.runtime_source.strong_file_identity(),
             build_identity: job.build_identity.clone(),
             lane: crate::models::native_execution_services::current_execution_lane_key(job.backend),
             resident_self_positions: job.decoder_state.self_attention.resident_positions,
@@ -727,6 +729,11 @@ impl Seq2SeqServeBatchFamily for WhisperFamily {
 impl WhisperServeBatchJob {
     fn can_batch_with(&self, other: &Self) -> bool {
         self.build_identity == other.build_identity
+            && self.runtime_preflight.runtime_source.strong_file_identity()
+                == other
+                    .runtime_preflight
+                    .runtime_source
+                    .strong_file_identity()
             && self.runtime_cache_path == other.runtime_cache_path
             && self.backend == other.backend
             && self.uses_scheduler == other.uses_scheduler
@@ -999,6 +1006,7 @@ mod tests {
             GgmlCpuGraphBackend::Cpu,
         );
         let direct = WhisperServeBatchEngineKey {
+            file: crate::StrongFileIdentity::test_fixture(1),
             build_identity: crate::RuntimeBuildIdentity::new(
                 "test-pack",
                 "whisper:test",
@@ -1050,6 +1058,7 @@ mod tests {
             GgmlCpuGraphBackend::Cpu,
         );
         let engine_key = |_plan: GgmlDecodeOutputPlan| WhisperServeBatchEngineKey {
+            file: crate::StrongFileIdentity::test_fixture(1),
             build_identity: crate::RuntimeBuildIdentity::new(
                 "test-pack",
                 "whisper:test",

@@ -31,8 +31,8 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlDecodeReuseMode, GgmlLoadedTensor,
     GgmlLoadedWeightBindingIdentity, GgmlLoadedWeightContext, GgmlSelectionEvidenceRef,
-    GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight, RequestBackendPreference,
-    request_backend_override,
+    GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight, HostF16Bits,
+    HostTensorBytes, RequestBackendPreference, request_backend_override,
 };
 use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
@@ -276,23 +276,9 @@ pub enum WhisperGgmlExecutorError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WhisperGgmlWeightIndex {
-    tensor_index: Arc<GgufTensorIndex>,
-    bindings: WhisperGgufTensorBindings,
-}
-
-impl WhisperGgmlWeightIndex {
-    fn tensor_storage_bytes(&self) -> Option<u64> {
-        self.tensor_index
-            .tensors()
-            .iter()
-            .try_fold(0_u64, |bytes, tensor| bytes.checked_add(tensor.size_bytes))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct WhisperGgmlTensorBinding {
-    weights: WhisperGgmlWeightIndex,
+    tensor_storage_bytes: Option<u64>,
+    bindings: WhisperGgufTensorBindings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +355,8 @@ impl SystemMemoryMaterialization for WhisperPreparedRuntime {
 }
 
 impl HostNeutralPreparedRuntime for WhisperPreparedRuntime {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+
     fn system_memory_quote(
         context: PreparedRuntimeQuoteContext<'_>,
         pack_content_id: &str,
@@ -378,11 +366,35 @@ impl HostNeutralPreparedRuntime for WhisperPreparedRuntime {
     > {
         let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(pack_content_id);
         quote.add_tokenizer_metadata(context.metadata, true)?;
-        for tensor in context.tensor_index.tensors() {
+        // Only the two non-square encoder projections can need an owned
+        // transpose. Use the same validated slots (including aliases) as the
+        // loader. If binding is indeterminate, keep the full owned quote and
+        // let the builder report the original contract error.
+        let index = context.tensor_index;
+        let binding = validate_whisper_execution_metadata(context.metadata)
+            .ok()
+            .filter(|m| m.encoder_layers.saturating_add(m.decoder_layers) <= index.tensors().len())
+            .and_then(|m| bind_whisper_required_tensors(index, &m).ok());
+        for tensor in index.tensors() {
+            quote.add_owned_tensor_payload_metadata(index, &tensor.name)?;
             match tensor.ggml_type {
-                0 => quote.add_tensor_f32(context.tensor_index, &tensor.name)?,
-                1 => quote.add_tensor_f16(context.tensor_index, &tensor.name)?,
-                _ => quote.add_tensor_raw(context.tensor_index, &tensor.name)?,
+                0 => quote.add_tensor_f32(index, &tensor.name)?,
+                1 if binding.is_some() && HostF16Bits::can_map(tensor) => {}
+                1 => quote.add_tensor_f16(index, &tensor.name)?,
+                crate::ggml_runtime::GGML_TYPE_Q8_0 | crate::ggml_runtime::GGML_TYPE_Q4_K => {}
+                _ => quote.add_tensor_raw(index, &tensor.name)?,
+            }
+        }
+        if let Some(binding) = binding {
+            let encoder = binding.bindings.encoder();
+            for layer in &encoder.layers {
+                for (weight, axis) in [(&layer.fc1_weight, 0), (&layer.fc2_weight, 1)] {
+                    if HostF16Bits::can_map(&weight.metadata)
+                        && weight.metadata.dims[axis] != encoder.n_audio_state as u64
+                    {
+                        quote.add_tensor_f16(index, &weight.resolved_name)?;
+                    }
+                }
             }
         }
         quote.finish()
@@ -453,20 +465,24 @@ enum WhisperLoadedF16WeightMode {
     LoadedView,
 }
 
-/// (pack content id, backend). The content id
-/// ([`PackContentKey::for_runtime_source`]) keeps an in-place pack
-/// replacement at the same path from reusing a persistent session whose
-/// resident weights came from the old bytes.
-type WhisperEncoderPersistentSessionKey =
-    (PackContentKey, ExecutionLaneKey, WhisperLoadedF16WeightMode);
+/// These actors keep the prepared owner alive. Scope them to the same opened
+/// file as the host views, even when another file has an identical digest.
+type WhisperEncoderPersistentSessionKey = (
+    PackContentKey,
+    crate::StrongFileIdentity,
+    ExecutionLaneKey,
+    WhisperLoadedF16WeightMode,
+);
 type WhisperDecoderPersistentSessionKey = (
     PackContentKey,
+    crate::StrongFileIdentity,
     ExecutionLaneKey,
     Seq2SeqResidentCapacity,
     WhisperLoadedF16WeightMode,
 );
 type WhisperUnifiedPersistentSessionKey = (
     PackContentKey,
+    crate::StrongFileIdentity,
     ExecutionLaneKey,
     Seq2SeqResidentCapacity,
     WhisperLoadedF16WeightMode,
@@ -985,8 +1001,8 @@ struct WhisperDecoderStepSeamInput {
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct WhisperDecoderMaterializedTensorSource {
     tensors_f32_by_name: HashMap<String, Arc<[f32]>>,
-    tensors_f16_bits_by_name: HashMap<String, Arc<[u16]>>,
-    tensors_quantized_by_name: HashMap<String, (i32, Arc<[u8]>)>,
+    tensors_f16_bits_by_name: HashMap<String, HostF16Bits>,
+    tensors_quantized_by_name: HashMap<String, (i32, HostTensorBytes)>,
 }
 
 impl WhisperDecoderMaterializedTensorSource {
@@ -1007,18 +1023,16 @@ impl WhisperDecoderMaterializedTensorSource {
         for (name, values) in &self.tensors_f16_bits_by_name {
             bytes.add_string(name, "whisper decoder f16 tensor name")?;
             bytes.add_usize(
-                values
-                    .len()
-                    .checked_mul(std::mem::size_of::<u16>())
-                    .ok_or_else(|| {
-                        "whisper decoder f16 tensor payload byte count overflowed".to_string()
-                    })?,
+                values.retained_bytes(),
                 "whisper decoder f16 tensor payload",
             )?;
         }
         for (name, (_, values)) in &self.tensors_quantized_by_name {
             bytes.add_string(name, "whisper decoder quantized tensor name")?;
-            bytes.add_usize(values.len(), "whisper decoder quantized tensor payload")?;
+            bytes.add_usize(
+                values.retained_bytes(),
+                "whisper decoder quantized tensor payload",
+            )?;
         }
         Ok(bytes.finish())
     }
@@ -1070,41 +1084,21 @@ impl WhisperDecoderTensorSource for WhisperDecoderMaterializedTensorSource {
     fn materialize_tensor_f16_bits(
         &self,
         tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<Vec<u16>>, WhisperDecoderGraphExecutionError> {
+    ) -> Result<Option<HostF16Bits>, WhisperDecoderGraphExecutionError> {
         Ok(self
             .tensors_f16_bits_by_name
             .get(&tensor.tensor_name)
-            .map(|values| values.to_vec()))
-    }
-
-    fn materialize_tensor_f16_bits_arc(
-        &self,
-        tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<Arc<[u16]>>, WhisperDecoderGraphExecutionError> {
-        Ok(self
-            .tensors_f16_bits_by_name
-            .get(&tensor.tensor_name)
-            .map(Arc::clone))
+            .cloned())
     }
 
     fn materialize_tensor_quantized(
         &self,
         tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<(i32, Vec<u8>)>, WhisperDecoderGraphExecutionError> {
+    ) -> Result<Option<(i32, HostTensorBytes)>, WhisperDecoderGraphExecutionError> {
         Ok(self
             .tensors_quantized_by_name
             .get(&tensor.tensor_name)
-            .map(|(ggml_type, values)| (*ggml_type, values.to_vec())))
-    }
-
-    fn materialize_tensor_quantized_arc(
-        &self,
-        tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<(i32, Arc<[u8]>)>, WhisperDecoderGraphExecutionError> {
-        Ok(self
-            .tensors_quantized_by_name
-            .get(&tensor.tensor_name)
-            .map(|(ggml_type, values)| (*ggml_type, Arc::clone(values))))
+            .cloned())
     }
 }
 
@@ -1981,8 +1975,8 @@ fn reshape_encoder_projection_to_heads_view<'a>(
 enum WhisperEncoderGraphUploadPayload<'a> {
     F32Owned(Vec<f32>),
     F32Borrowed(&'a [f32]),
-    F16Bits(Vec<u16>),
-    Bytes(Vec<u8>),
+    F16Bits(HostF16Bits),
+    Bytes(HostTensorBytes),
 }
 
 #[derive(Debug)]
@@ -2024,7 +2018,7 @@ enum WhisperEncoderResidentWeightUpload<'a> {
     },
     F16BitsOwned {
         tensor: GgmlStaticTensor,
-        values: Vec<u16>,
+        values: HostF16Bits,
     },
     QuantizedBytesBorrowed {
         tensor: GgmlStaticTensor,
@@ -2049,7 +2043,7 @@ impl<'a> WhisperEncoderGraphUpload<'a> {
         }
     }
 
-    fn f16_bits(tensor: GgmlCpuTensor<'a>, values: Vec<u16>, label: &'static str) -> Self {
+    fn f16_bits(tensor: GgmlCpuTensor<'a>, values: HostF16Bits, label: &'static str) -> Self {
         Self {
             tensor,
             label,
@@ -2057,7 +2051,7 @@ impl<'a> WhisperEncoderGraphUpload<'a> {
         }
     }
 
-    fn bytes(tensor: GgmlCpuTensor<'a>, values: Vec<u8>, label: &'static str) -> Self {
+    fn bytes(tensor: GgmlCpuTensor<'a>, values: HostTensorBytes, label: &'static str) -> Self {
         Self {
             tensor,
             label,
@@ -2213,7 +2207,7 @@ fn encode_prelude_conv_weight_f16_bits<'a>(
     plan: &WhisperEncoderPreludeConv1dPlan,
 ) -> Result<Cow<'a, [u16]>, WhisperGgmlExecutorError> {
     let source_bits = match &tensor.payload {
-        WhisperMaterializedTensorPayload::F16Bits(values) => Cow::Borrowed(values.as_slice()),
+        WhisperMaterializedTensorPayload::F16Bits(values) => Cow::Borrowed(&values[..]),
         WhisperMaterializedTensorPayload::F32(values) => values
             .iter()
             .map(|value| f32_to_f16_bits(*value))
@@ -2496,7 +2490,7 @@ fn prepare_encoder_weight_tensor_f16(
         }
         prepared.push(f32_to_f16_bits(value));
     }
-    tensor.payload = WhisperMaterializedTensorPayload::F16Bits(prepared);
+    tensor.payload = WhisperMaterializedTensorPayload::F16Bits(prepared.into());
     Ok(())
 }
 
@@ -2617,7 +2611,8 @@ fn prepare_encoder_linear_weight_tensor_input_output_f16(
             values,
             expected_input_dim,
             expected_output_dim,
-        )?;
+        )?
+        .into();
     }
     tensor.dims = vec![expected_input_dim as u64, expected_output_dim as u64];
     Ok(())
@@ -2641,7 +2636,7 @@ fn prepare_decoder_weight_tensor_f16(
         }
         prepared.push(f32_to_f16_bits(value));
     }
-    tensor.payload = WhisperMaterializedTensorPayload::F16Bits(prepared);
+    tensor.payload = WhisperMaterializedTensorPayload::F16Bits(prepared.into());
     Ok(())
 }
 
@@ -3121,7 +3116,7 @@ fn add_resident_encoder_linear<'weights>(
             }
             uploads.push(WhisperEncoderResidentWeightUpload::QuantizedBytesBorrowed {
                 tensor: static_tensor,
-                values: bytes.as_slice(),
+                values: bytes,
             });
         }
         WhisperMaterializedTensorPayload::F16Bits(values)
@@ -3141,7 +3136,8 @@ fn add_resident_encoder_linear<'weights>(
                     &values,
                     projection.input_dim,
                     projection.output_dim,
-                )?;
+                )?
+                .into();
             }
             uploads.push(WhisperEncoderResidentWeightUpload::F16BitsOwned {
                 tensor: static_tensor,
@@ -3318,7 +3314,7 @@ fn apply_encoder_linear_projection<'a>(
         })?;
         uploads.push(WhisperEncoderGraphUpload::bytes(
             weight_tensor,
-            bytes.to_vec(),
+            bytes.clone(),
             "encoder_linear_weight_quant",
         ));
         return graph
@@ -3351,7 +3347,8 @@ fn apply_encoder_linear_projection<'a>(
             &weight_f16_bits,
             projection.input_dim,
             projection.output_dim,
-        )?;
+        )?
+        .into();
     }
     let weight_tensor = graph
         .new_tensor_2d_f16(
@@ -3409,7 +3406,7 @@ fn add_encoder_bias_tensor<'a>(
 
 fn encoder_tensor_values_f16_bits_lossy(
     tensor: &WhisperMaterializedTensor,
-) -> Result<Vec<u16>, String> {
+) -> Result<HostF16Bits, String> {
     let values = match &tensor.payload {
         WhisperMaterializedTensorPayload::F16Bits(values) => values.clone(),
         WhisperMaterializedTensorPayload::F32(values) => {
@@ -3419,7 +3416,11 @@ fn encoder_tensor_values_f16_bits_lossy(
                     tensor.tensor_name
                 ));
             }
-            values.iter().map(|value| f32_to_f16_bits(*value)).collect()
+            values
+                .iter()
+                .map(|value| f32_to_f16_bits(*value))
+                .collect::<Vec<_>>()
+                .into()
         }
         WhisperMaterializedTensorPayload::Quantized { ggml_type, .. } => {
             return Err(format!(
@@ -3724,7 +3725,7 @@ impl WhisperUnifiedRuntimeGeometry {
         Self {
             decoder_layers: runtime.execution.decoder_layers,
             decoder_hidden_size: runtime.execution.decoder_hidden_size,
-            tensor_storage_bytes: runtime.tensor_binding.weights.tensor_storage_bytes(),
+            tensor_storage_bytes: runtime.tensor_binding.tensor_storage_bytes,
         }
     }
 
@@ -3873,6 +3874,7 @@ fn checkout_whisper_encoder_runtime(
 ) -> Result<WhisperEncoderRuntimeActor, WhisperGgmlExecutorError> {
     let key = (
         PackContentKey::for_runtime_source(runtime_source),
+        runtime_source.strong_file_identity(),
         current_execution_lane_key(whisper_encoder_graph_config(backend).backend),
         loaded_f16_weight_mode,
     );
@@ -3908,6 +3910,7 @@ fn checkout_whisper_decoder_runtime(
 ) -> Result<WhisperDecoderRuntimeActor, WhisperGgmlExecutorError> {
     let key = (
         PackContentKey::for_runtime_source(runtime_source),
+        runtime_source.strong_file_identity(),
         current_execution_lane_key(
             whisper_decoder_graph_config(backend, decoder_placement_policy).backend,
         ),
@@ -3941,6 +3944,7 @@ fn checkout_whisper_unified_runtime(
 ) -> Result<WhisperUnifiedRuntimeActor, WhisperGgmlExecutorError> {
     let key = (
         PackContentKey::for_runtime_source(runtime_source),
+        runtime_source.strong_file_identity(),
         current_execution_lane_key(
             whisper_decoder_graph_config(backend, decoder_placement_policy).backend,
         ),
@@ -4398,8 +4402,7 @@ fn build_whisper_prepared_runtime(
     prepare_encoder_runtime_weight_payloads(&mut encoder_weights)?;
     let encoder_materialization = materialize_whisper_encoder_tensor_seam(&encoder_weights);
     let encoder_binding = build_encoder_graph_binding_seam(&encoder_weights, &execution)?;
-    let decoder_weights =
-        build_decoder_weight_seam(&tensor_reader, &tensor_binding.weights.bindings)?;
+    let decoder_weights = build_decoder_weight_seam(&tensor_reader, &tensor_binding.bindings)?;
     let tokenizer = load_whisper_tokenizer(&preflight.metadata)?;
     Ok(WhisperPreparedRuntime {
         execution,
@@ -4773,7 +4776,7 @@ fn execute_whisper_with_prepared_runtime(
     let prelude_input_shape = infer_encoder_prelude_input_shape_from_mel_input(&mel_input)?;
     let prelude_plan = trace.run_stage("prelude_plan", || {
         build_whisper_encoder_prelude_plan(
-            &runtime.tensor_binding.weights.bindings,
+            &runtime.tensor_binding.bindings,
             prelude_input_shape,
             runtime.execution.encoder_hidden_size,
             runtime.execution.encoder_mels_count,
@@ -5302,11 +5305,14 @@ fn bind_whisper_required_tensors(
         tensor_index,
     )
     .map_err(map_tensor_binding_error)?;
-    let weights = WhisperGgmlWeightIndex {
-        tensor_index: Arc::new(tensor_index.clone()),
+    let tensor_storage_bytes = tensor_index
+        .tensors()
+        .iter()
+        .try_fold(0_u64, |bytes, tensor| bytes.checked_add(tensor.size_bytes));
+    Ok(WhisperGgmlTensorBinding {
+        tensor_storage_bytes,
         bindings,
-    };
-    Ok(WhisperGgmlTensorBinding { weights })
+    })
 }
 
 #[cfg(test)]
@@ -5326,7 +5332,7 @@ fn materialize_whisper_encoder_weights_from_reader(
     tensor_binding: &WhisperGgmlTensorBinding,
     reader: &GgufTensorDataReader,
 ) -> Result<WhisperEncoderWeightBundle, WhisperGgmlExecutorError> {
-    materialize_whisper_encoder_weight_bundle(&tensor_binding.weights.bindings, reader)
+    materialize_whisper_encoder_weight_bundle(&tensor_binding.bindings, reader)
         .map_err(map_encoder_weight_materialization_error)
 }
 
@@ -5647,8 +5653,8 @@ fn build_decoder_materialized_tensor_source(
 
 fn insert_decoder_tensor_owned(
     target: &mut HashMap<String, Arc<[f32]>>,
-    f16_target: &mut HashMap<String, Arc<[u16]>>,
-    quantized_target: &mut HashMap<String, (i32, Arc<[u8]>)>,
+    f16_target: &mut HashMap<String, HostF16Bits>,
+    quantized_target: &mut HashMap<String, (i32, HostTensorBytes)>,
     tensor: WhisperMaterializedTensor,
 ) -> Result<(), WhisperGgmlExecutorError> {
     match tensor.payload {
@@ -5687,10 +5693,7 @@ fn insert_decoder_tensor_owned(
                     ),
                 });
             }
-            f16_target.insert(
-                tensor.tensor_name,
-                Arc::<[u16]>::from(values.into_boxed_slice()),
-            );
+            f16_target.insert(tensor.tensor_name, values);
         }
         WhisperMaterializedTensorPayload::Quantized { ggml_type, bytes } => {
             if bytes.is_empty() {
@@ -5701,10 +5704,7 @@ fn insert_decoder_tensor_owned(
                     ),
                 });
             }
-            quantized_target.insert(
-                tensor.tensor_name,
-                (ggml_type, Arc::<[u8]>::from(bytes.into_boxed_slice())),
-            );
+            quantized_target.insert(tensor.tensor_name, (ggml_type, bytes));
         }
     }
     Ok(())

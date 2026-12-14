@@ -408,10 +408,22 @@ fn same_retained_graph_serves_full_logits_and_native_first_max_plans() {
     // Production checkout does not take output_plan: the retained decoder
     // graph always materializes complete logits, so both plans share one owner.
     let decoder_key = |_plan: GgmlDecodeOutputPlan| -> WhisperDecoderPersistentSessionKey {
-        (content.clone(), lane.clone(), capacity, weight_mode)
+        (
+            content.clone(),
+            crate::StrongFileIdentity::test_fixture(1),
+            lane.clone(),
+            capacity,
+            weight_mode,
+        )
     };
     let unified_key = |_plan: GgmlDecodeOutputPlan| -> WhisperUnifiedPersistentSessionKey {
-        (content.clone(), lane.clone(), capacity, weight_mode)
+        (
+            content.clone(),
+            crate::StrongFileIdentity::test_fixture(1),
+            lane.clone(),
+            capacity,
+            weight_mode,
+        )
     };
     assert_eq!(
         decoder_key(full.output_plan()),
@@ -441,7 +453,7 @@ fn encoder_loaded_f16_view_proof_rejects_converted_and_transposed_sources() {
     let mut source_f16 = make_tensor(
         1,
         vec![2, 3],
-        WhisperMaterializedTensorPayload::F16Bits(vec![0; 6]),
+        WhisperMaterializedTensorPayload::F16Bits(vec![0; 6].into()),
     );
     prepare_encoder_linear_weight_tensor_input_output_f16(&mut source_f16, 2, 3)
         .expect("prepare source f16 input-output");
@@ -459,7 +471,7 @@ fn encoder_loaded_f16_view_proof_rejects_converted_and_transposed_sources() {
     let mut transposed_f16 = make_tensor(
         1,
         vec![3, 2],
-        WhisperMaterializedTensorPayload::F16Bits(vec![0; 6]),
+        WhisperMaterializedTensorPayload::F16Bits(vec![0; 6].into()),
     );
     prepare_encoder_linear_weight_tensor_input_output_f16(&mut transposed_f16, 2, 3)
         .expect("prepare transposed source f16");
@@ -770,6 +782,82 @@ fn whisper_execution_and_tokenizer_fixture() -> (WhisperGgmlExecutionMetadata, W
     (execution, tokenizer)
 }
 
+#[cfg(target_endian = "little")]
+#[test]
+fn host_f16_quote_tracks_transposes_and_decoder_clones_keep_the_mapping() {
+    use crate::models::native_execution_services::{
+        NativeExecutionServices, install_native_execution_services,
+    };
+    let services = NativeExecutionServices::for_local_process().expect("native services");
+    let _scope = install_native_execution_services(&services);
+    const FC1: &str = "model.encoder.layers.0.fc1.weight";
+    const Q: &str = "model.decoder.layers.0.self_attn.q_proj.weight";
+    let folder = tempfile::tempdir().unwrap();
+    let prepare = |name: &str, dims: [u64; 2]| {
+        let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer("whisper-fixture")
+            .with_whisper_minimal_tokenizer()
+            .with_tensor_f16(FC1)
+            .with_tensor_shape(FC1, dims)
+            .with_tensor_f16(Q);
+        let path = folder.path().join(name);
+        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let source = validate_ggml_runtime_source_path(&path).unwrap();
+        let preflight = GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
+        let context = PreparedRuntimeQuoteContext {
+            model_architecture: crate::WHISPER_GGML_ARCHITECTURE_ID,
+            metadata: preflight.metadata(),
+            tensor_index: preflight.tensor_index(),
+            backend: GgmlCpuGraphBackend::Cpu,
+        };
+        let quote =
+            WhisperPreparedRuntime::system_memory_quote(context, source.content_id()).unwrap();
+        let runtime = PreparedRuntimeCache::<WhisperPreparedRuntime>::default()
+            .get_or_try_insert_with(
+                &source,
+                context,
+                || build_whisper_prepared_runtime(&preflight),
+                whisper_runtime_cache_slot_unavailable,
+                |err| panic!("unexpected admission error: {err}"),
+            )
+            .unwrap();
+        let WhisperMaterializedTensorPayload::F16Bits(bits) =
+            &runtime.encoder_weights.layers[0].fc1_weight.payload
+        else {
+            panic!("expected a F16 projection")
+        };
+        let decoder = &runtime.decoder_weights;
+        let weights = decoder.graph_binding.layers[0]
+            .self_attn_q_weight
+            .as_ref()
+            .unwrap();
+        let payload = decoder
+            .tensor_source
+            .materialize_tensor_f16_bits(weights)
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload.retained_bytes(), 0);
+        assert_eq!(
+            payload.as_ptr(),
+            decoder.tensor_source.tensors_f16_bits_by_name[Q].as_ptr()
+        );
+        let receipt = runtime.committed_requested_bytes();
+        assert_eq!(
+            receipt,
+            quote
+                .retained_bytes
+                .max(runtime.retained_system_memory_bytes().unwrap())
+        );
+        (bits.retained_bytes(), quote.retained_bytes, receipt)
+    };
+    let native = prepare("native.gguf", [8, 32]);
+    let transposed = prepare("transposed.gguf", [32, 8]);
+    let extra = 8 * 32 * 2;
+    assert_eq!(native.0, 0);
+    assert_eq!(transposed.0, extra);
+    assert_eq!(transposed.1 - native.1, extra as u64);
+    assert_eq!(transposed.2 - native.2, extra as u64);
+}
+
 // Pinned to the reference platform — see
 // GOLDEN_DIFF_TINY_WHISPER_DECODER_STEP_LOGITS_SHA256.
 #[cfg(target_os = "macos")]
@@ -790,9 +878,8 @@ fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
         bind_whisper_required_tensors(&tensor_index, &execution).expect("bind tensors");
     let tensor_reader =
         GgufTensorDataReader::from_runtime_source(&runtime_source).expect("create tensor reader");
-    let decoder_weights =
-        build_decoder_weight_seam(&tensor_reader, &tensor_binding.weights.bindings)
-            .expect("materialize decoder weights");
+    let decoder_weights = build_decoder_weight_seam(&tensor_reader, &tensor_binding.bindings)
+        .expect("materialize decoder weights");
 
     let encoder_frames = 2usize;
     let encoder_hidden = execution.decoder_hidden_size;
@@ -1136,7 +1223,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         "mel values must stay finite"
     );
     let prelude_plan = build_whisper_encoder_prelude_plan(
-        &tensor_binding.weights.bindings,
+        &tensor_binding.bindings,
         infer_encoder_prelude_input_shape_from_mel_input(&mel_input)
             .expect("infer prelude input shape"),
         execution.encoder_hidden_size,
@@ -1943,7 +2030,7 @@ fn decoder_quantized_tensor_is_indexed_in_quantized_source_map() {
             num_elements: 4,
             payload: WhisperMaterializedTensorPayload::Quantized {
                 ggml_type: 8,
-                bytes: vec![1, 2, 3, 4],
+                bytes: vec![1, 2, 3, 4].into(),
             },
         },
     )
@@ -1954,7 +2041,7 @@ fn decoder_quantized_tensor_is_indexed_in_quantized_source_map() {
         .get("model.decoder.layers.0.self_attn.q_proj.weight")
         .expect("quantized map must include tensor");
     assert_eq!(*ggml_type, 8);
-    assert_eq!(bytes.as_ref(), &[1, 2, 3, 4]);
+    assert_eq!(&bytes[..], &[1, 2, 3, 4]);
 }
 
 #[test]
@@ -1975,7 +2062,7 @@ fn decoder_quantized_tensor_with_empty_bytes_fails_closed() {
             num_elements: 4,
             payload: WhisperMaterializedTensorPayload::Quantized {
                 ggml_type: 8,
-                bytes: Vec::new(),
+                bytes: Vec::new().into(),
             },
         },
     )
@@ -2013,7 +2100,7 @@ fn encoder_graph_upload_bytes_after_prepare_outputs_remains_supported() {
         WhisperEncoderGraphUpload::f32_owned(output, vec![0.0], "output"),
         WhisperEncoderGraphUpload::bytes(
             quantized_weight,
-            vec![0_u8; 32 * std::mem::size_of::<u16>()],
+            vec![0_u8; 32 * std::mem::size_of::<u16>()].into(),
             "quantized_weight",
         ),
     ];

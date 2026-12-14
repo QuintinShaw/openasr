@@ -811,6 +811,7 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "WhisperDecoderPersistentSessionKey",
         &[
             "PackContentKey",
+            "StrongFileIdentity",
             "ExecutionLaneKey",
             "Seq2SeqResidentCapacity",
             "WhisperLoadedF16WeightMode",
@@ -821,6 +822,7 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "WhisperUnifiedPersistentSessionKey",
         &[
             "PackContentKey",
+            "StrongFileIdentity",
             "ExecutionLaneKey",
             "Seq2SeqResidentCapacity",
             "WhisperLoadedF16WeightMode",

@@ -15,14 +15,16 @@ use crate::models::system_memory_owner::{
 use crate::stage_timing;
 use crate::{GgmlRuntimeSource, GgufMetadata, GgufTensorIndex};
 
-// One cache entry per pack content id. Path alone is never a key -- same-path byte
+// Purely owned data can be shared by digest. A retained mapping also needs
+// the identity of the opened file. Two byte-identical files can diverge
+// independently after admission. Path alone is never a key -- same-path byte
 // replacement resolves a different `pack_content_id` and must miss, which the
 // map key already guarantees on its own; there is no generation/epoch here
 // (removed -- see `runtime_cache_coordinator`'s module doc comment for why a
 // shared counter in this kind of key was an audited bug: it invalidated every
 // resident content identity on any unrelated cache's idle-unload / owner
 // shutdown / pack replace). Idle unload evicts via [`PreparedRuntimeCache::clear`]
-// (whole-cache) or [`PreparedRuntimeCache::evict_content_id`] (one entry);
+// (whole-cache) or [`PreparedRuntimeCache::evict_content_id`] (all matching files);
 // see each family's `unload_idle_state`.
 //
 // Failed and panicking builds remain retryable. `get_or_try_insert_with` runs
@@ -34,7 +36,7 @@ use crate::{GgmlRuntimeSource, GgufMetadata, GgufTensorIndex};
 /// Compile-time declaration that a prepared value contains no backend handle,
 /// scheduler, graph runner, device buffer, uploaded tensor arena, or cache key
 /// derived from an execution candidate. Only such values may use the
-/// content-only shared prepared cache; device-owning values belong in a
+/// shared prepared cache; device-owning values belong in a
 /// lane-keyed resident cache.
 pub(crate) trait SystemMemoryMaterialization: Send + Sync + 'static {
     fn retained_system_memory_bytes(&self) -> Result<u64, String>;
@@ -55,6 +57,9 @@ pub(crate) struct PreparedRuntimeQuoteContext<'a> {
 }
 
 pub(crate) trait HostNeutralPreparedRuntime: SystemMemoryMaterialization {
+    /// Set for values that retain views of the validated input file.
+    const RETAINS_SOURCE_MAPPING: bool = false;
+
     fn system_memory_quote(
         context: PreparedRuntimeQuoteContext<'_>,
         pack_content_id: &str,
@@ -386,7 +391,7 @@ fn required_quote_tensor<'a>(
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedRuntimeCache<T: HostNeutralPreparedRuntime> {
-    admitted_by_content_id: AdmittedHostObjectCache<String, T>,
+    admitted_by_content_id: AdmittedHostObjectCache<(String, Option<crate::StrongFileIdentity>), T>,
 }
 
 impl<T: HostNeutralPreparedRuntime> Default for PreparedRuntimeCache<T> {
@@ -411,7 +416,14 @@ impl<T: HostNeutralPreparedRuntime> Default for PreparedRuntimeCache<T> {
 }
 
 impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
-    /// Probe an already-admitted runtime by the validated content identity.
+    fn key(source: &GgmlRuntimeSource) -> (String, Option<crate::StrongFileIdentity>) {
+        (
+            source.content_id().to_owned(),
+            T::RETAINS_SOURCE_MAPPING.then(|| source.strong_file_identity()),
+        )
+    }
+
+    /// Probe an already-admitted runtime by the validated source identity.
     /// A cold/building/staged entry is a miss: capacity planning must never
     /// trigger model materialization or wait behind it.
     pub(crate) fn ready(
@@ -422,15 +434,15 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
         is_cacheable_pack_content_id(pack_content_id)
             .then(|| {
                 self.admitted_by_content_id
-                    .ready(&pack_content_id.to_string())
+                    .ready(&Self::key(runtime_source))
             })
             .flatten()
     }
 
     /// `runtime_source` must be the already-open, already-validated source
     /// for the pack being built -- never re-derive a fresh source from a
-    /// path just to call this. Its `content_id()` (fd-derived, memoized) is
-    /// the cache key; `build` still receives whatever the caller closed over
+    /// path just to call this. Both cache key components come from this
+    /// source. `build` still receives whatever the caller closed over
     /// (typically the same source) to actually materialize the runtime, so
     /// identity and bytes are provably read from one open handle.
     pub(crate) fn get_or_try_insert_with<E, F, M, C>(
@@ -460,7 +472,6 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
                 map_capacity_error,
             );
         }
-        let pack_content_id = pack_content_id.to_string();
 
         // Model pack loading (mmap + tensor materialization + context/graph
         // construction, up to inference-ready) happens exactly here, exactly
@@ -482,15 +493,15 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
         // is sound here because `build()` is a pure host materialization
         // closure that never touches this cache's own state.
         self.admitted_by_content_id.get_or_try_insert_with(
-            pack_content_id.clone(),
+            Self::key(runtime_source),
             || {
-                let quote = T::system_memory_quote(quote_context, &pack_content_id)
+                let quote = T::system_memory_quote(quote_context, pack_content_id)
                     .map_err(&map_capacity_error)?;
                 Ok((quote.retained_bytes, quote))
             },
             |quote| {
                 Self::allocate_once(
-                    &pack_content_id,
+                    pack_content_id,
                     quote,
                     build,
                     &map_poisoned_lock,
@@ -636,8 +647,13 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
     /// resident entry in the cache (that used to be the audited bug -- see
     /// `runtime_cache_coordinator`'s module doc comment).
     pub(crate) fn evict_content_id(&self, pack_content_id: &str) {
-        self.admitted_by_content_id
-            .evict(&pack_content_id.to_string());
+        if T::RETAINS_SOURCE_MAPPING {
+            self.admitted_by_content_id
+                .evict_where(|(digest, _)| digest == pack_content_id);
+        } else {
+            self.admitted_by_content_id
+                .evict(&(pack_content_id.to_owned(), None));
+        }
     }
 
     #[cfg(test)]
@@ -711,6 +727,56 @@ mod tests {
     /// validating fresh, exactly like a new request would.
     fn source_for(path: &std::path::Path) -> GgmlRuntimeSource {
         crate::validate_ggml_runtime_source_path(path).expect("validate runtime source")
+    }
+
+    #[test]
+    fn mapped_sources_reuse_one_file_only_and_evict_all_matching_files() {
+        struct Mapped;
+        impl SystemMemoryMaterialization for Mapped {
+            fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+                Ok(0)
+            }
+        }
+        impl HostNeutralPreparedRuntime for Mapped {
+            const RETAINS_SOURCE_MAPPING: bool = true;
+
+            fn system_memory_quote(
+                context: PreparedRuntimeQuoteContext<'_>,
+                id: &str,
+            ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+                StubRuntime::system_memory_quote(context, id)
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = write_pack(&dir, "a.oasr", b"identical");
+        let b = write_pack(&dir, "b.oasr", b"identical");
+        let first = source_for(&a);
+        let second = source_for(&b);
+        assert_eq!(first.content_id(), second.content_id());
+        assert_eq!(
+            PreparedRuntimeCache::<StubRuntime>::key(&first),
+            PreparedRuntimeCache::<StubRuntime>::key(&second)
+        );
+        let cache = PreparedRuntimeCache::<Mapped>::default();
+        let load = |source: &GgmlRuntimeSource| {
+            cache
+                .get_or_try_insert_with(
+                    source,
+                    test_quote_context(),
+                    || Ok(Mapped),
+                    || "poisoned",
+                    map_capacity_error,
+                )
+                .expect("mapped runtime")
+        };
+        let owner = load(&first);
+        assert!(cache.ready(&second).is_none());
+        assert!(Arc::ptr_eq(&owner, &load(&source_for(&a))));
+        let other = load(&second);
+        assert!(!Arc::ptr_eq(&owner, &other));
+        assert!(Arc::ptr_eq(&other, &cache.ready(&second).unwrap()));
+        cache.evict_content_id(first.content_id());
+        assert!(cache.ready(&first).is_none() && cache.ready(&second).is_none());
     }
 
     #[test]

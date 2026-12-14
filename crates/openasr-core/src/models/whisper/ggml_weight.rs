@@ -7,8 +7,11 @@ use crate::{GgufTensorDataReadError, GgufTensorDataReader};
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum WhisperMaterializedTensorPayload {
     F32(Vec<f32>),
-    F16Bits(Vec<u16>),
-    Quantized { ggml_type: i32, bytes: Vec<u8> },
+    F16Bits(crate::ggml_runtime::HostF16Bits),
+    Quantized {
+        ggml_type: i32,
+        bytes: crate::ggml_runtime::HostTensorBytes,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -42,9 +45,11 @@ impl WhisperMaterializedTensor {
         bytes.add_vec(&self.dims, label)?;
         match &self.payload {
             WhisperMaterializedTensorPayload::F32(values) => bytes.add_vec(values, label),
-            WhisperMaterializedTensorPayload::F16Bits(values) => bytes.add_vec(values, label),
+            WhisperMaterializedTensorPayload::F16Bits(values) => {
+                bytes.add_usize(values.retained_bytes(), label)
+            }
             WhisperMaterializedTensorPayload::Quantized { bytes: values, .. } => {
-                bytes.add_vec(values, label)
+                bytes.add_usize(values.retained_bytes(), label)
             }
         }
     }
@@ -118,33 +123,34 @@ pub(super) fn materialize_binding(
             })
         })?;
 
-    let payload =
-        match binding.metadata.ggml_type {
-            GGML_TYPE_F32 => reader
-                .host_tensor_f32_copy_by_name(tensor_name, &binding.metadata.dims)
-                .map(WhisperMaterializedTensorPayload::F32),
-            GGML_TYPE_F16 => reader
-                .host_tensor_f16_bits_copy_by_name(tensor_name, &binding.metadata.dims)
-                .map(WhisperMaterializedTensorPayload::F16Bits),
-            GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K => reader
-                .host_tensor_bytes_copy_by_name(tensor_name)
-                .map(|bytes| WhisperMaterializedTensorPayload::Quantized {
+    let payload = match binding.metadata.ggml_type {
+        GGML_TYPE_F32 => reader
+            .host_tensor_f32_copy_by_name(tensor_name, &binding.metadata.dims)
+            .map(WhisperMaterializedTensorPayload::F32),
+        GGML_TYPE_F16 => reader
+            .host_tensor_f16_bits_by_name(tensor_name, &binding.metadata.dims)
+            .map(WhisperMaterializedTensorPayload::F16Bits),
+        GGML_TYPE_Q8_0 | GGML_TYPE_Q4_K => {
+            reader.host_weight_bytes_by_name(tensor_name).map(|bytes| {
+                WhisperMaterializedTensorPayload::Quantized {
                     ggml_type: binding.metadata.ggml_type,
                     bytes,
-                }),
-            _ => {
-                return Err(WeightLoadError::UnsupportedTensorType {
-                    tensor_name: tensor_name.clone(),
-                    ggml_type: binding.metadata.ggml_type,
-                    type_name: binding.metadata.type_name.clone(),
-                });
-            }
+                }
+            })
         }
-        .map_err(|source| WeightLoadError::TensorRead {
-            slot: binding.slot.label(),
-            tensor_name: tensor_name.clone(),
-            source: Box::new(source),
-        })?;
+        _ => {
+            return Err(WeightLoadError::UnsupportedTensorType {
+                tensor_name: tensor_name.clone(),
+                ggml_type: binding.metadata.ggml_type,
+                type_name: binding.metadata.type_name.clone(),
+            });
+        }
+    }
+    .map_err(|source| WeightLoadError::TensorRead {
+        slot: binding.slot.label(),
+        tensor_name: tensor_name.clone(),
+        source: Box::new(source),
+    })?;
 
     Ok(WhisperMaterializedTensor {
         slot: binding.slot.clone(),
