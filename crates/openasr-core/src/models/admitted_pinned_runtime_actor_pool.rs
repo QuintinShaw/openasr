@@ -749,6 +749,7 @@ where
         let mapper = &map_actor_error;
         self.pool.checkout_or_try_build(
             key,
+            crate::ggml_runtime::thread_job_cancel_flag().as_deref(),
             quote,
             move |allocation_quote| {
                 PinnedRuntimeActor::spawn_with_receipt(worker_name, receipt, move || {

@@ -1,5 +1,48 @@
 # Model release audit: cohere-transcribe-v2
 
+## Shared decoder measurements, 2026-12-14
+
+This follow-up covers Core only. The original 0.2.1 staging record below describes the catalog and evidence at that earlier point.
+
+For one verified model generation on one execution lane within the same service, the pinned owner keeps a single weight binding. Concurrent slices of the same request can share a decoder step. They have separate positions, logits, completion state and KV rows. The encoder runs once per slice on the owner. Only a compatible group arriving during preparation can join. Different callers do not share decoder steps.
+
+Serial decoding remains the default for this experiment. `OPENASR_SLICE_PIPELINE_WIDTH` requests up to eight independent slices for this executor. It can drop cross-slice prompt carry where enabled. Available memory, slice count and arrival order can reduce the actual group. A concurrent request uses FP16 KV, including its final short group. Serial cache precision is unchanged. Contexts, scratch space, per-slice state and driver allocations still consume memory.
+
+### Peak memory in MiB
+
+Compared the tree of `9338f595` against `93f4bcce` with ggml `a7ddcaa1`. Each discrete-GPU cell reports one process peak with installed packs. The M1 probe linked the release Core library, warmed it once and measured two consecutive long transcriptions. All width-eight rows below executed groups of eight and two. RTF is wall seconds per audio second after warmup, taking the median of the two long runs on M1. Use the timings to interpret the memory trade-off within a row.
+
+| Device, pack | Counter | Earlier 2 | New 1 | New 2 | New 4 | New 8 | RTF 1 / 8 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Linux T4 CUDA, Full FP16 | NVML process | 8786 | 4458 | 4458 | 4458 | 4466 | 0.02485 / 0.02043 |
+| Linux T4 CUDA, Nano Q4_K | NVML process | 1440 | 786 | 786 | 786 | 786 | 0.00665 / 0.00471 |
+| Windows RX 9060 XT HIP, Full FP16 | WDDM dedicated | 9892 | 5274 | 5266 | 5406 | 5468 | 0.03712 / 0.03023 |
+| Windows RX 9060 XT HIP, Nano Q4_K | WDDM dedicated | 2331 | 1527 | 1762 | 1521 | 2006 | 0.01013 / 0.00483 |
+| Windows RX 9060 XT Vulkan, Full FP16 | WDDM dedicated | 8632 | 4372 | 4372 | 4433 | 4412 | 0.02445 / 0.02110 |
+| Windows RX 9060 XT Vulkan, Nano Q4_K | WDDM dedicated | 1306 | 709 | 709 | 710 | 717 | 0.01935 / 0.01569 |
+| M1 Metal, Full Q4_K | Metal resources | — | 1395 | 1395 | 1395 | 1395 | 0.05061 / 0.04700 |
+| M1 Metal, Nano Q4_K | Metal resources | — | 632 | 632 | 632 | 632 | 0.01821 / 0.01389 |
+| M1 CPU, Full Q4_K | Process RSS | — | 1613 | 1620 | 1684 | 1781 | 0.12252 / 0.11283 |
+| M1 CPU, Nano Q4_K | Process RSS | — | 802 | 804 | 842 | 935 | 0.03965 / 0.03562 |
+
+Compare columns within each row. Peaks are sampled and can miss brief allocations. WDDM measurements are per process at 25 ms intervals. HIP peaks vary between runs. Metal uses `MTLDevice.currentAllocatedSize`. Process physical footprint during the Full Q4_K Metal run rose from 141 to 278 MiB. Do not sum these unified-memory counters or interpret Metal resource bytes as wired memory. A dash means no matched baseline. These developer checks do not activate a Windows package.
+
+### Reproduction and quality limits
+
+Use the FLEURS test corpus linked below. Concatenate mono 16 kHz signed 16-bit PCM from the first four English [holdout rows](cohere-transcribe-v2-holdout.tsv) in order, followed by English test rows 110 and 300 (sentence IDs 1671 and 1852). Insert 8,000 zero samples between clips. Repeat the resulting 76.9 s clip four times without a gap. The resulting 307.6 s WAV has SHA-256 `0c2305a6221313757f601371283b322b2eafd43b525e19874bf267d655149328`.
+
+With a verified pack installed and the target backend selected, run the following in fresh processes with widths 1, 2, 4 and 8 and a new output directory each time. Confirm the actual route, exclude retries, and check `stage=cohere_v2_decode_batch lanes=` in the timing log. The JFK file primes the process.
+
+```sh
+OPENASR_TIMING=1 OPENASR_SLICE_PIPELINE_WIDTH=8 \
+  openasr transcribe fixtures/jfk.wav long-307.wav --offline \
+  --model cohere-transcribe-2.0:fp16 --language auto --no-punctuate -f json -o out-8
+```
+
+The 56 individual holdout clips (640.9 s in 14 languages) retained the same normalized text at requested widths 1 and 8 in all six CUDA pack runs. These short clips run independently. The English 76.9 s fixture and an 89.52 s Mandarin fixture each exercised three decoder rows. The Mandarin fixture uses the four Mandarin holdout rows followed by test rows 709 and 562 (sentence IDs 1759 and 1972), with the same gaps. These longer fixtures reuse holdout audio and are scored separately. On CUDA the aggregate Nano Q4_K edit count stayed at 106/1059 reference characters despite one changed word, and Nano Q8_0 changed from 99 to 98 edits. On the RX 9060 XT (`33a38a5d`), Nano Q4_K rose from 99 to 103 edits on HIP and 99 to 104 on Vulkan. Both changed Arabic digits to equivalent Chinese number words. The HIP output also changed one homophone. A separate FP32 KV control still changed the digits on HIP. Numerical differences can affect whole tokens, so parallel and serial text may differ.
+
+## Original Core 0.2.1 staging audit
+
 | Field | Value |
 | --- | --- |
 | Family (`models-core.toml` `family`) | cohere-transcribe-v2 |

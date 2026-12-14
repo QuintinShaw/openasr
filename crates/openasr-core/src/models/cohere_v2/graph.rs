@@ -7,6 +7,8 @@ use crate::ggml_runtime::{
 use crate::nn::decoder::Seq2SeqReusableDecodeGraph;
 use crate::nn::norm::{RmsNormSteps, apply_rms_norm};
 
+use super::runtime_contract::VOCAB_SIZE;
+
 type Result<T> = std::result::Result<T, Error>;
 const EPS: f32 = 2.441_406_3e-10;
 
@@ -137,6 +139,13 @@ impl<'a> Ops<'_, 'a> {
             a.positions,
             d,
         )?;
+        // Project all lanes together, then separate the attention axes so
+        // a query can only see keys and values belonging to the same slice.
+        let q = if a.lanes == 1 {
+            q
+        } else {
+            g.reshape_4d(q, d, 8, a.nq / a.lanes, a.lanes)?
+        };
         let q = g.permute(q, 0, 2, 1, 3)?;
         let k = g.permute(k, 0, 2, 1, 3)?;
         let scale = (d as f32).sqrt().recip();
@@ -243,6 +252,7 @@ struct Attention<'a, 'p> {
     positions: Option<Tensor<'a>>,
     mask: Option<Tensor<'a>>,
     encoder: bool,
+    lanes: usize,
 }
 
 pub(super) fn encode(
@@ -331,6 +341,7 @@ pub(super) fn encode(
                 positions: Some(pos),
                 mask: None,
                 encoder: true,
+                lanes: 1,
             })?,
         )?;
         let cnn = op.conformer_conv(
@@ -368,8 +379,13 @@ struct LayerCache {
 
 // Both official generation_config.json files specify max_length=512, including the prompt.
 pub(super) const MAX_POSITIONS: usize = 512;
+pub(super) const MAX_LANES: usize = 8;
 
-type StepLogits = (
+pub(super) type BatchLogits = (
+    Vec<f32>,
+    Option<Vec<crate::ggml_runtime::GgmlSelectionEvidenceRef>>,
+);
+pub(super) type StepLogits = (
     Vec<f32>,
     Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
 );
@@ -391,35 +407,55 @@ pub(super) struct AttentionCache {
     step: Option<Seq2SeqReusableDecodeGraph>,
     _arena: GgmlStaticTensorArena,
     layers: Vec<LayerCache>,
+    lanes: usize,
+    element_bytes: usize,
+    cross_mask: Option<GgmlStaticTensor>,
     positions: usize,
     frames: usize,
     fused: bool,
     fused_decoder_attention: bool,
 }
 
-pub(super) fn kv_element_bytes(backend: crate::ggml_runtime::GgmlCpuGraphBackend) -> usize {
-    if backend == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
-        size_of::<u16>()
-    } else {
-        size_of::<f32>()
-    }
-}
-
 impl AttentionCache {
     pub(super) fn prepare(
         runner: &mut GgmlCpuGraphRunner,
         weights: &GgmlLoadedWeightContext,
-        encoded: &[f32],
-        layers: usize,
-        resident_frames: usize,
-        fused: bool,
-        fused_decoder_attention: bool,
+        encoded: &[Vec<f32>],
+        shape: super::capacity::CacheShape,
     ) -> Result<Self> {
-        let frames = encoded.len() / 1024;
+        let layers = shape.model.decoder_layers;
+        let resident_frames = shape.max_frames;
+        let fused = shape.model.fused_projections;
+        let fused_decoder_attention = shape.model.fused_decoder_attention;
+        let lanes = encoded.len();
+        let frames = encoded
+            .iter()
+            .map(|slice| slice.len() / 1024)
+            .max()
+            .unwrap_or(0);
+        if !(1..=MAX_LANES).contains(&lanes)
+            || frames > resident_frames
+            || encoded
+                .iter()
+                .any(|slice| slice.is_empty() || !slice.len().is_multiple_of(1024))
+        {
+            return Err(Error::UnsupportedInputs {
+                reason: "invalid Cohere v2 audio batch",
+            });
+        }
+        let resident = resident_frames
+            .checked_mul(lanes)
+            .ok_or(Error::UnsupportedInputs {
+                reason: "Cohere v2 audio batch exceeds decoder capacity",
+            })?;
+        let columns = frames * lanes;
+        let padding = cross_padding(encoded, frames);
         let mut arena = runner.start_state_tensor_arena(
-            crate::ggml_runtime::GgmlCpuGraphConfig::metadata_context_bytes(4 * layers),
+            crate::ggml_runtime::GgmlCpuGraphConfig::metadata_context_bytes(
+                4 * layers + usize::from(padding.is_some()),
+            ),
         )?;
-        let bytes = kv_element_bytes(runner.backend_kind());
+        let bytes = shape.element_bytes;
         let tensor = if bytes == size_of::<u16>() {
             GgmlStaticTensorArena::new_tensor_3d_f16
         } else {
@@ -428,21 +464,28 @@ impl AttentionCache {
         let mut cache = Vec::with_capacity(layers);
         for _ in 0..layers {
             cache.push(LayerCache {
-                cross_key: tensor(&arena, 128, 8, resident_frames, "cohere_v2_cross_k")?,
-                cross_value: tensor(&arena, 128, 8, resident_frames, "cohere_v2_cross_v")?,
-                self_key: tensor(&arena, 128, 4, MAX_POSITIONS, "cohere_v2_self_k")?,
-                self_value: tensor(&arena, 128, 4, MAX_POSITIONS, "cohere_v2_self_v")?,
+                cross_key: tensor(&arena, 128, 8, resident, "cohere_v2_cross_k")?,
+                cross_value: tensor(&arena, 128, 8, resident, "cohere_v2_cross_v")?,
+                self_key: tensor(&arena, 128, 4, MAX_POSITIONS * lanes, "cohere_v2_self_k")?,
+                self_value: tensor(&arena, 128, 4, MAX_POSITIONS * lanes, "cohere_v2_self_v")?,
             });
         }
+        let cross_mask = padding
+            .as_ref()
+            .map(|_| arena.new_tensor_4d_f32(frames, 1, 1, lanes, "cohere_v2_cross_mask"))
+            .transpose()?;
         arena.allocate_backend_buffer()?;
+        if let (Some(mask), Some(values)) = (cross_mask, padding) {
+            arena.set_f32_slice(mask, &values, "cohere_v2_cross_mask")?;
+        }
         // Masked future values participate in floating-point products and must be finite.
-        let zeros = vec![0u8; MAX_POSITIONS * 128 * 4 * bytes];
+        let zeros = vec![0u8; MAX_POSITIONS * 128 * 4 * bytes * lanes];
         for layer in &cache {
             arena.set_bytes_slice(layer.self_key, &zeros, "cohere_v2_self_k")?;
             arena.set_bytes_slice(layer.self_value, &zeros, "cohere_v2_self_v")?;
         }
         let mut g = runner.start_graph();
-        let audio = g.new_tensor_2d_f32(1024, frames, "cohere_v2_context")?;
+        let audio = g.new_tensor_2d_f32(1024, columns, "cohere_v2_context")?;
         g.set_input(audio)?;
         for (i, layer) in cache.iter().enumerate() {
             let op = Ops {
@@ -453,14 +496,19 @@ impl AttentionCache {
             let prefix = format!("dec.blk.{i}.cross");
             let (k, v) = if fused_decoder_attention {
                 let kv = op.linear(audio, &format!("{prefix}.kv"), false)?;
-                let k = g.view_3d(kv, 128, 8, frames, 128 * 4, 2048 * 4, 0)?;
-                let v = g.view_3d(kv, 128, 8, frames, 128 * 4, 2048 * 4, 1024 * 4)?;
+                let k = g.view_3d(kv, 128, 8, columns, 128 * 4, 2048 * 4, 0)?;
+                let v = g.view_3d(kv, 128, 8, columns, 128 * 4, 2048 * 4, 1024 * 4)?;
                 (op.norm(k, &format!("{prefix}.k_norm"))?, g.cont(v)?)
             } else {
-                op.project_kv(audio, frames, 128, 8, &prefix, None)?
+                op.project_kv(audio, columns, 128, 8, &prefix, None)?
             };
             let write_cross = |projected, store| {
-                let target = cross_frames(&g, store, frames)?;
+                let target = cross_frames(&g, store, frames, lanes)?;
+                let projected = if lanes == 1 {
+                    projected
+                } else {
+                    g.reshape_4d(projected, 128, 8, frames, lanes)?
+                };
                 if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
                     // Write each head's full time axis contiguously once. Flash
                     // attention then reads it directly on every decoder step.
@@ -475,8 +523,19 @@ impl AttentionCache {
             g.add_kv_write_root(write_k)?;
             g.add_kv_write_root(write_v)?;
         }
-        g.prepare_side_effects_for_upload()?;
-        g.set_f32_slice(audio, encoded, "cohere_v2_context")?;
+        // The write roots already retain the cross KV. Reuse temporary
+        // projections after each layer's copies instead of reserving their
+        // combined size for the lifetime of the entire batch.
+        g.prepare_one_shot_outputs_for_upload(&[])?;
+        if lanes == 1 {
+            g.set_f32_slice(audio, &encoded[0], "cohere_v2_context")?;
+        } else {
+            let mut stacked = vec![0f32; columns * 1024];
+            for (row, slice) in stacked.chunks_exact_mut(frames * 1024).zip(encoded) {
+                row[..slice.len()].copy_from_slice(slice);
+            }
+            g.set_f32_slice(audio, &stacked, "cohere_v2_context")?;
+        }
         g.compute_side_effects()?;
         Ok(Self {
             step: None,
@@ -484,6 +543,9 @@ impl AttentionCache {
             pending: Default::default(),
             _arena: arena,
             layers: cache,
+            lanes,
+            element_bytes: bytes,
+            cross_mask,
             positions: 0,
             frames,
             fused,
@@ -492,13 +554,59 @@ impl AttentionCache {
     }
 }
 
-fn cross_frames<'a>(g: &Graph<'a>, tensor: GgmlStaticTensor, frames: usize) -> Result<Tensor<'a>> {
-    let storage = g.view_1d(tensor.as_graph_tensor(), 1024 * frames, 0)?;
+fn self_rows(past: usize) -> [i32; MAX_LANES] {
+    std::array::from_fn(|lane| (past + lane * MAX_POSITIONS) as i32)
+}
+
+// Each slice reserves a full self-attention history. Only expose its live
+// prefix, keeping the physical stride between independent histories.
+fn self_prefix<'a>(
+    g: &Graph<'a>,
+    updated: Tensor<'a>,
+    total: usize,
+    lanes: usize,
+    bytes: usize,
+) -> Result<Tensor<'a>> {
+    if lanes == 1 {
+        g.reshape_3d(g.view_1d(updated, 512 * total, 0)?, 128, 4, total)
+    } else {
+        g.view_4d(
+            updated,
+            128,
+            4,
+            total,
+            lanes,
+            128 * bytes,
+            512 * bytes,
+            512 * MAX_POSITIONS * bytes,
+            0,
+        )
+    }
+}
+
+fn cross_padding(encoded: &[Vec<f32>], frames: usize) -> Option<Vec<f32>> {
+    if encoded.iter().all(|slice| slice.len() == frames * 1024) {
+        return None;
+    }
+    let mut values = vec![f32::NEG_INFINITY; frames * encoded.len()];
+    for (row, slice) in values.chunks_exact_mut(frames).zip(encoded) {
+        row[..slice.len() / 1024].fill(0.);
+    }
+    Some(values)
+}
+
+fn cross_frames<'a>(
+    g: &Graph<'a>,
+    tensor: GgmlStaticTensor,
+    frames: usize,
+    lanes: usize,
+) -> Result<Tensor<'a>> {
+    let storage = g.view_1d(tensor.as_graph_tensor(), 1024 * frames * lanes, 0)?;
     if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
-        let heads = g.reshape_3d(storage, 128, frames, 8)?;
+        let heads = g.reshape_4d(storage, 128, frames, 8, lanes)?;
         g.permute(heads, 0, 2, 1, 3)
     } else {
-        g.reshape_3d(storage, 128, 8, frames)
+        g.reshape_4d(storage, 128, 8, frames, lanes)
     }
 }
 
@@ -510,15 +618,12 @@ fn append_self_kv<'a>(
     projected: Tensor<'a>,
     previous: usize,
     count: usize,
+    bytes: usize,
     writes: &mut Vec<Tensor<'a>>,
 ) -> Result<Tensor<'a>> {
     const WIDTH: usize = 128 * 4;
     let store = store.as_graph_tensor();
-    let append = g.view_1d(
-        store,
-        WIDTH * count,
-        WIDTH * previous * kv_element_bytes(g.backend_kind()),
-    )?;
+    let append = g.view_1d(store, WIDTH * count, WIDTH * previous * bytes)?;
     let src = g.view_1d(g.cont(projected)?, WIDTH * count, 0)?;
     writes.push(g.cpy(src, append)?);
     let live = previous + count;
@@ -534,7 +639,7 @@ pub(super) fn decode(
     let n = tokens.len();
     let past = cache.positions;
     let total = past + n;
-    if n == 0 || total > MAX_POSITIONS {
+    if n == 0 || total > MAX_POSITIONS || cache.lanes != 1 {
         return Err(Error::UnsupportedInputs {
             reason: "Cohere v2 decoder positions exceed the model context",
         });
@@ -543,7 +648,7 @@ pub(super) fn decode(
         let output = if runner.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
             decode_block(runner, weights, cache, tokens[0], past)?
         } else {
-            decode_incremental(runner, weights, cache, tokens[0], past)?.into_parts()
+            decode_incremental(runner, weights, cache, tokens, past)?.into_parts()
         };
         cache.positions = total;
         return Ok(output);
@@ -561,9 +666,7 @@ pub(super) fn decode(
     for x in [positions, ids] {
         g.set_input(x)?;
     }
-    let logits = decoder_logits(
-        &mut g, weights, cache, ids, positions, mask, n, total, false,
-    )?;
+    let logits = decoder_logits(&mut g, weights, cache, ids, positions, mask, n, total, None)?;
     g.set_output(logits)?;
     g.prepare_one_shot_outputs_for_upload(&[logits])?;
     g.set_i32_slice(ids, tokens, "cohere_v2_token_ids")?;
@@ -584,7 +687,7 @@ pub(super) fn decode(
             .collect::<Vec<_>>();
         g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
     }
-    let output = g.compute_output_f32_with_evidence(logits, 16384)?;
+    let output = g.compute_output_f32_with_evidence(logits, VOCAB_SIZE)?;
     cache.positions = total;
     Ok(output.into_parts())
 }
@@ -599,15 +702,20 @@ fn decoder_logits<'a>(
     mask: Option<Tensor<'a>>,
     n: usize,
     total: usize,
-    step: bool,
+    rows: Option<Tensor<'a>>,
 ) -> Result<Tensor<'a>> {
     let t = cache.frames;
     // Every decoder layer uses the same causal mask. Metal flash attention
     // consumes FP16, so share one cast across the entire decoder step.
-    let mask = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal {
-        mask.map(|m| g.cast_to_f16(m)).transpose()?
+    let cross_mask = cache.cross_mask.map(|m| m.as_graph_tensor());
+    let (mask, cross_mask) = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Metal
+    {
+        (
+            mask.map(|m| g.cast_to_f16(m)).transpose()?,
+            cross_mask.map(|m| g.cast_to_f16(m)).transpose()?,
+        )
     } else {
-        mask
+        (mask, cross_mask)
     };
     let past = cache.positions;
     let mut writes = Vec::with_capacity(2 * cache.layers.len());
@@ -640,14 +748,23 @@ fn decoder_logits<'a>(
             )
         };
         let mut write = |store: GgmlStaticTensor, projected| {
-            if step {
-                let rows = g.reshape_2d(store.as_graph_tensor(), 512, MAX_POSITIONS)?;
-                let src = g.reshape_2d(g.cont(projected)?, 512, 1)?;
-                let updated = g.set_rows(rows, src, positions)?;
+            if let Some(index) = rows {
+                let rows =
+                    g.reshape_2d(store.as_graph_tensor(), 512, MAX_POSITIONS * cache.lanes)?;
+                let src = g.reshape_2d(g.cont(projected)?, 512, n)?;
+                let updated = g.set_rows(rows, src, index)?;
                 writes.push(updated);
-                g.reshape_3d(g.view_1d(updated, 512 * total, 0)?, 128, 4, total)
+                self_prefix(g, updated, total, cache.lanes, cache.element_bytes)
             } else {
-                append_self_kv(g, store, projected, past, n, &mut writes)
+                append_self_kv(
+                    g,
+                    store,
+                    projected,
+                    past,
+                    n,
+                    cache.element_bytes,
+                    &mut writes,
+                )
             }
         };
         let k = write(layer.self_key, k)?;
@@ -665,6 +782,7 @@ fn decoder_logits<'a>(
                 positions: Some(positions),
                 mask,
                 encoder: false,
+                lanes: cache.lanes,
             })?,
         )?;
         let q = op.norm(x, &format!("{p}.cross.norm"))?;
@@ -673,8 +791,8 @@ fn decoder_logits<'a>(
             op.attention(Attention {
                 query: q,
                 context: Context::Projected(
-                    cross_frames(g, layer.cross_key, t)?,
-                    cross_frames(g, layer.cross_value, t)?,
+                    cross_frames(g, layer.cross_key, t, cache.lanes)?,
+                    cross_frames(g, layer.cross_value, t, cache.lanes)?,
                 ),
                 nq: n,
                 nk: t,
@@ -682,14 +800,19 @@ fn decoder_logits<'a>(
                 kv_heads: 8,
                 prefix: &format!("{p}.cross"),
                 positions: None,
-                mask: None,
+                mask: cross_mask,
                 encoder: false,
+                lanes: cache.lanes,
             })?,
         )?;
         let norm = op.norm(x, &format!("{p}.ffn.norm"))?;
         x = g.add(x, op.ffn(norm, &format!("{p}.ffn"), false)?)?;
     }
-    let last = g.view_1d(x, 1024, (n - 1) * 1024 * 4)?;
+    let last = if cache.lanes == 1 {
+        g.view_1d(x, 1024, (n - 1) * 1024 * 4)?
+    } else {
+        x
+    };
     let logits = g.mul_mat(emb, op.norm(last, "dec.final_norm")?)?;
     for write in writes {
         g.add_kv_write_root(write)?;
@@ -701,9 +824,23 @@ fn decode_incremental(
     runner: &mut GgmlCpuGraphRunner,
     weights: &GgmlLoadedWeightContext,
     cache: &mut AttentionCache,
-    token: i32,
+    tokens: &[i32],
     past: usize,
 ) -> Result<crate::ggml_runtime::GgmlComputeOutput<Vec<f32>>> {
+    let step = prepare_incremental(runner, weights, cache, tokens, past)?;
+    let logits = step.logits;
+    step.builder()
+        .compute_output_f32_with_evidence(logits, VOCAB_SIZE)
+}
+
+fn prepare_incremental<'a>(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    cache: &'a mut AttentionCache,
+    tokens: &[i32],
+    past: usize,
+) -> Result<&'a mut Seq2SeqReusableDecodeGraph> {
+    let lanes = cache.lanes;
     let span = (past + 1).next_multiple_of(32);
     if cache
         .step
@@ -714,33 +851,78 @@ fn decode_incremental(
         cache.step = None;
         let mut session = runner.start_persistent_graph_session_with_node_capacity(2048)?;
         let g = session.builder();
-        let ids = g.new_tensor_1d_i32(1, "cohere_v2_token_ids")?;
-        let positions = g.new_tensor_1d_i32(1, "cohere_v2_positions")?;
+        let ids = g.new_tensor_1d_i32(lanes, "cohere_v2_token_ids")?;
+        let positions = g.new_tensor_1d_i32(lanes, "cohere_v2_positions")?;
+        let rows = if lanes == 1 {
+            positions
+        } else {
+            let rows = g.new_tensor_1d_i32(lanes, "cohere_v2_rows")?;
+            g.set_input(rows)?;
+            rows
+        };
         let mask = g.new_tensor_2d_f32(span, 1, "cohere_v2_causal")?;
         for input in [ids, positions, mask] {
             g.set_input(input)?;
         }
-        let logits = decoder_logits(g, weights, cache, ids, positions, Some(mask), 1, span, true)?;
+        let logits = decoder_logits(
+            g,
+            weights,
+            cache,
+            ids,
+            positions,
+            Some(mask),
+            lanes,
+            span,
+            Some(rows),
+        )?;
         g.set_output(logits)?;
         g.prepare_outputs_for_upload(&[logits])?;
         cache.step = Some(Seq2SeqReusableDecodeGraph::new_with_borrowed_kv_arena(
-            session, span, 1, ids, positions, positions, mask, logits,
+            session, span, lanes, ids, rows, positions, mask, logits,
         ));
     }
     let step = cache.step.as_mut().expect("incremental graph prepared");
-    let (ids, positions, mask, logits) = (
-        step.token_id,
-        step.position,
-        step.attention_mask,
-        step.logits,
-    );
+    let rows = step.row_index;
+    let (ids, positions, mask) = (step.token_id, step.position, step.attention_mask);
     let g = step.builder();
-    g.set_i32_slice(ids, &[token], "cohere_v2_token_ids")?;
-    g.set_i32_slice(positions, &[past as i32], "cohere_v2_positions")?;
+    g.set_i32_slice(ids, tokens, "cohere_v2_token_ids")?;
+    g.set_i32_slice(
+        positions,
+        &[past as i32; MAX_LANES][..lanes],
+        "cohere_v2_positions",
+    )?;
+    if lanes > 1 {
+        g.set_i32_slice(rows, &self_rows(past)[..lanes], "cohere_v2_rows")?;
+    }
     let mut causal = vec![f32::NEG_INFINITY; span];
     causal[..=past].fill(0.0);
     g.set_f32_slice(mask, &causal, "cohere_v2_causal")?;
-    g.compute_output_f32_with_evidence(logits, 16384)
+    Ok(step)
+}
+
+/// One input per independent slice. Host policies retain their own token
+/// history, stop conditions and cancellation state.
+pub(super) fn decode_batch(
+    runner: &mut GgmlCpuGraphRunner,
+    weights: &GgmlLoadedWeightContext,
+    cache: &mut AttentionCache,
+    tokens: &[i32],
+) -> Result<BatchLogits> {
+    if cache.positions >= MAX_POSITIONS
+        || tokens.len() != cache.lanes
+        || tokens.iter().any(|id| !(0..VOCAB_SIZE as i32).contains(id))
+    {
+        return Err(Error::UnsupportedInputs {
+            reason: "invalid Cohere v2 decoder batch",
+        });
+    }
+    let step = prepare_incremental(runner, weights, cache, tokens, cache.positions)?;
+    let logits = step.logits;
+    let output =
+        step.builder()
+            .compute_output_f32_rows_with_evidence(logits, VOCAB_SIZE, tokens.len())?;
+    cache.positions += 1;
+    Ok(output.into_parts())
 }
 
 /// Metal proposes subsequent inputs in the same submit. The host decode
@@ -763,7 +945,7 @@ fn decode_block(
     let count = 4;
     if MAX_POSITIONS - past < count {
         cache.block = None;
-        return Ok(decode_incremental(runner, weights, cache, token, past)?.into_parts());
+        return Ok(decode_incremental(runner, weights, cache, &[token], past)?.into_parts());
     }
     let span = (past + count).next_multiple_of(32);
     if cache
@@ -789,7 +971,7 @@ fn decode_block(
             if i > 0 {
                 used_tokens = g.concat(used_tokens, ids, 0)?;
             }
-            let row = decoder_logits(g, weights, cache, ids, pos, Some(mask), 1, span, true)?;
+            let row = decoder_logits(g, weights, cache, ids, pos, Some(mask), 1, span, Some(pos))?;
             if i + 1 < count {
                 ids = g.greedy_proposal_index(row)?;
             }
@@ -828,15 +1010,20 @@ fn decode_block(
         )?;
         g.set_f32_slice(block.masks[i], &mask, "cohere_v2_causal")?;
     }
-    let (rows, inputs) = g.compute_greedy_block(block.logits, block.used_tokens, 16384, count)?;
-    if inputs.first() != Some(&token) || inputs.iter().any(|&id| !(0..16384).contains(&id)) {
+    let (rows, inputs) =
+        g.compute_greedy_block(block.logits, block.used_tokens, VOCAB_SIZE, count)?;
+    if inputs.first() != Some(&token)
+        || inputs
+            .iter()
+            .any(|&id| !(0..VOCAB_SIZE as i32).contains(&id))
+    {
         return Err(Error::UnsupportedInputs {
             reason: "greedy block produced an invalid decoder input",
         });
     }
     let (values, witnesses) = rows.into_parts();
     let mut witnesses = witnesses.unwrap_or_default().into_iter();
-    for (row, id) in values.chunks_exact(16384).zip(inputs) {
+    for (row, id) in values.chunks_exact(VOCAB_SIZE).zip(inputs) {
         cache
             .pending
             .push_back((id, (row.to_vec(), witnesses.next())));
@@ -854,6 +1041,108 @@ mod tests {
     use crate::ggml_runtime::GgmlCpuGraphConfig;
 
     #[test]
+    fn batched_cross_attention_masks_only_the_missing_frames_in_each_lane() {
+        let encoded = [vec![0.; 1024], vec![0.; 3072], vec![0.; 2048]];
+        assert_eq!(cross_padding(&encoded[1..2], 3), None);
+        let padding = cross_padding(&encoded, 3).unwrap();
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut g = runner.start_graph();
+        let mask = g.new_tensor_4d_f32(3, 1, 1, 3, "mask").unwrap();
+        let scores = g.new_tensor_4d_f32(3, 1, 8, 3, "scores").unwrap();
+        g.set_input(mask).unwrap();
+        g.set_input(scores).unwrap();
+        let probs = g.soft_max(g.add(scores, mask).unwrap()).unwrap();
+        g.set_output(probs).unwrap();
+        g.prepare_one_shot_outputs_for_upload(&[probs]).unwrap();
+        g.set_f32_slice(mask, &padding, "mask").unwrap();
+        g.set_f32_slice(scores, &[0.0; 72], "scores").unwrap();
+        let rows = g.compute_output_f32(probs, 72).unwrap();
+        for (lane, length) in rows.chunks_exact(24).zip([1, 3, 2]) {
+            for head in lane.chunks_exact(3) {
+                assert!(
+                    head[..length]
+                        .iter()
+                        .all(|p| (*p - 1. / length as f32).abs() < 1e-5)
+                );
+                assert!(head[length..].iter().all(|p| *p == 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn batched_self_attention_never_reads_or_overwrites_a_neighboring_lane() {
+        for bytes in [size_of::<u16>(), size_of::<f32>()] {
+            check_history(bytes);
+        }
+    }
+
+    fn check_history(bytes: usize) {
+        const WIDTH: usize = 512;
+        const N: usize = MAX_LANES;
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut arena = runner.start_state_tensor_arena(32 * 1024).unwrap();
+        let half = bytes == size_of::<u16>();
+        let store = if half {
+            arena.new_tensor_3d_f16(128, 4, MAX_POSITIONS * N, "history")
+        } else {
+            arena.new_tensor_3d_f32(128, 4, MAX_POSITIONS * N, "history")
+        }
+        .unwrap();
+        arena.allocate_backend_buffer().unwrap();
+        arena
+            .set_bytes_slice(
+                store,
+                &vec![0; bytes * WIDTH * MAX_POSITIONS * N],
+                "history",
+            )
+            .unwrap();
+        let mut expected = vec![0.; WIDTH * MAX_POSITIONS * N];
+        for (attempt, past) in [0, 31, 32, MAX_POSITIONS - 1].into_iter().enumerate() {
+            let mut g = runner.start_graph();
+            let rows = g
+                .reshape_2d(store.as_graph_tensor(), WIDTH, MAX_POSITIONS * N)
+                .unwrap();
+            let index = g.new_tensor_1d_i32(N, "index").unwrap();
+            let projected = g.new_tensor_2d_f32(WIDTH, N, "projected").unwrap();
+            g.set_input(index).unwrap();
+            g.set_input(projected).unwrap();
+            let updated = g.set_rows(rows, projected, index).unwrap();
+            g.add_kv_write_root(updated).unwrap();
+            let live = past + 1;
+            let readback = g
+                .cont(self_prefix(&g, updated, live, N, bytes).unwrap())
+                .unwrap();
+            let readback = if half {
+                g.cast(readback, crate::ggml_runtime::GGML_TYPE_F32)
+                    .unwrap()
+            } else {
+                readback
+            };
+            g.set_output(readback).unwrap();
+            g.prepare_one_shot_outputs_for_upload(&[readback]).unwrap();
+            let mut inputs = [0.; WIDTH * N];
+            for (lane, row) in inputs.chunks_exact_mut(WIDTH).enumerate() {
+                // Distinct lane/position values exactly representable in either layout.
+                row.fill((1 + attempt * N + lane) as f32);
+                let start = (lane * MAX_POSITIONS + past) * WIDTH;
+                expected[start..start + WIDTH].copy_from_slice(row);
+            }
+            g.set_i32_slice(index, &self_rows(past), "index").unwrap();
+            g.set_f32_slice(projected, &inputs, "projected").unwrap();
+            let data = g.compute_output_f32(readback, WIDTH * live * N).unwrap();
+            for (actual, reference) in data
+                .chunks_exact(WIDTH * live)
+                .zip(expected.chunks_exact(WIDTH * MAX_POSITIONS))
+            {
+                assert!(
+                    actual == &reference[..WIDTH * live],
+                    "lane contaminated at {past}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn kv_append_preserves_the_prefix_at_the_last_generated_position() {
         const WIDTH: usize = 128 * 4;
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
@@ -867,7 +1156,16 @@ mod tests {
             let input = graph.new_tensor_3d_f32(128, 4, count, "projected").unwrap();
             graph.set_input(input).unwrap();
             let mut writes = Vec::new();
-            let live = append_self_kv(&graph, store, input, past, count, &mut writes).unwrap();
+            let live = append_self_kv(
+                &graph,
+                store,
+                input,
+                past,
+                count,
+                size_of::<f32>(),
+                &mut writes,
+            )
+            .unwrap();
             for write in writes {
                 graph.add_kv_write_root(write).unwrap();
             }

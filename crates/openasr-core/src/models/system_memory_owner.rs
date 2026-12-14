@@ -13,8 +13,7 @@ use std::{
     mem::size_of,
     ops::{Deref, DerefMut},
     sync::Arc,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use thiserror::Error;
@@ -23,7 +22,7 @@ use crate::device::{
     execution_memory::{
         DeviceMemoryBrokerSet, DeviceMemoryReservationBatch, DeviceMemorySnapshot,
         DomainMemoryReconciliation, DomainReservationRequest, MemoryDomainKey,
-        MemoryObservationConfidence,
+        MemoryObservationConfidence, MemoryPlanningError,
     },
     execution_policy::ExecutionCandidateFailure,
 };
@@ -283,26 +282,18 @@ impl<T> SystemMemoryOwner<T> {
             return Ok(Self::without_allocation(outcome.owner));
         };
 
-        let snapshot_before = observe().map_err(|reason| {
-            SystemMemoryAllocationTransactionError::Capacity(
-                SystemMemoryOwnerError::capacity_failure("host_state_observe_before", reason),
-            )
-        })?;
         let quoted_peak_bytes = quote.peak_bytes;
         let quoted_retained_bytes = quote.retained_bytes;
         let reservation_cohort = current_memory_reservation_cohort_id();
         let resource_id = quote.resource_id;
-        let wait_deadline = Instant::now() + Duration::from_secs(30);
-        let mut retry_delay = Duration::from_millis(1);
-        let mut snapshot_before = snapshot_before;
         let owner_scope_id = current_native_execution_scope_id();
         let owner_placement = if owner_scope_id.is_some() {
             RuntimeOwnerPlacement::HostNeutral
         } else {
             RuntimeOwnerPlacement::Unknown
         };
-        let mut reservation = loop {
-            match broker.try_reserve_batch_for_scope_and_placement(
+        let mut reservation = reserve_host_with_retry(&mut observe, |snapshot_before| {
+            broker.try_reserve_batch_for_scope_and_placement(
                 vec![DomainReservationRequest {
                     domain: MemoryDomainKey::SystemMemory,
                     snapshot: snapshot_before,
@@ -318,36 +309,9 @@ impl<T> SystemMemoryOwner<T> {
                 }],
                 owner_scope_id,
                 owner_placement,
-            ) {
-                Ok(reservation) => break reservation,
-                Err(crate::device::execution_memory::MemoryPlanningError::DeviceDomainBusy {
-                    ..
-                }) if Instant::now() < wait_deadline => {
-                    // A concurrent cold runtime is still measuring its actual
-                    // allocation in this physical domain. That is transient
-                    // serialization imposed by the broker, not evidence that
-                    // this candidate is over capacity. Wait briefly, refresh
-                    // the live snapshot, and retry the same candidate instead
-                    // of spuriously falling back to a different backend.
-                    thread::sleep(retry_delay);
-                    retry_delay = (retry_delay * 2).min(Duration::from_millis(32));
-                    snapshot_before = observe().map_err(|reason| {
-                        SystemMemoryAllocationTransactionError::Capacity(
-                            SystemMemoryOwnerError::capacity_failure(
-                                "host_state_observe_before",
-                                reason,
-                            ),
-                        )
-                    })?;
-                }
-                Err(error) => {
-                    let reason = error.to_string();
-                    return Err(SystemMemoryAllocationTransactionError::Capacity(
-                        SystemMemoryOwnerError::capacity_failure("host_state_admission", reason),
-                    ));
-                }
-            }
-        };
+            )
+        })
+        .map_err(SystemMemoryAllocationTransactionError::Capacity)?;
 
         let outcome = allocate().map_err(SystemMemoryAllocationTransactionError::Allocation)?;
         validate_outcome(&outcome).map_err(SystemMemoryAllocationTransactionError::Capacity)?;
@@ -488,6 +452,60 @@ fn validate_outcome<T>(
     Ok(())
 }
 
+/// Activation forecasts and real host allocations encounter the same transient
+/// gate. Only retry contention, with a fresh observation after each bounded wait.
+fn reserve_host_with_retry<T>(
+    mut observe: impl FnMut() -> Result<DeviceMemorySnapshot, String>,
+    mut reserve: impl FnMut(DeviceMemorySnapshot) -> Result<T, MemoryPlanningError>,
+) -> Result<T, SystemMemoryOwnerError> {
+    use crate::ggml_runtime::backend_memory_admission::NativeMemoryAdmissionPlan as Plan;
+    let deadline = Instant::now() + Plan::DOMAIN_BUSY_WAIT;
+    let mut delay = Plan::DOMAIN_BUSY_INITIAL_BACKOFF;
+    loop {
+        let snapshot = observe().map_err(|reason| {
+            SystemMemoryOwnerError::capacity_failure("host_state_observe_before", reason)
+        })?;
+        let error = match reserve(snapshot) {
+            Ok(reservation) => return Ok(reservation),
+            Err(error) => error,
+        };
+        if matches!(error, MemoryPlanningError::DeviceDomainBusy { .. })
+            && Plan::wait_for_domain_busy_retry(deadline, &mut delay)
+                .map_err(|e| SystemMemoryOwnerError::new("host_state_admission", e.to_string()))?
+        {
+            continue;
+        }
+        return Err(SystemMemoryOwnerError::capacity_failure(
+            "host_state_admission",
+            error.to_string(),
+        ));
+    }
+}
+
+/// The first attempt uses the quoted snapshot. A retry may narrow its limits,
+/// but cannot upgrade the backend's original budget or confidence.
+pub(super) fn reserve_host_activation<T>(
+    quote: DeviceMemorySnapshot,
+    reserve: impl FnMut(DeviceMemorySnapshot) -> Result<T, MemoryPlanningError>,
+) -> Result<T, String> {
+    let mut first = Some(quote);
+    reserve_host_with_retry(
+        || {
+            if let Some(snapshot) = first.take() {
+                return Ok(snapshot);
+            }
+            let live = observe_host_memory()?;
+            Ok(DeviceMemorySnapshot {
+                free_bytes: quote.free_bytes.min(live.free_bytes),
+                total_bytes: quote.total_bytes.min(live.total_bytes),
+                confidence: quote.confidence,
+            })
+        },
+        reserve,
+    )
+    .map_err(|error| format!("candidate activation reserve: {error}"))
+}
+
 fn observe_host_memory() -> Result<DeviceMemorySnapshot, String> {
     let total_bytes = crate::host::host_total_memory_bytes()
         .ok_or_else(|| "host total-memory observation is unavailable".to_string())?;
@@ -518,11 +536,9 @@ mod tests {
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
-    use std::thread;
+    use std::{thread, time::Duration};
 
-    use crate::device::execution_memory::{
-        DeviceMemoryPolicy, DeviceMemoryUsage, MemoryPlanningError,
-    };
+    use crate::device::execution_memory::{DeviceMemoryPolicy, DeviceMemoryUsage};
 
     use super::*;
 
@@ -539,6 +555,44 @@ mod tests {
             maximum_owned_basis_points: 10_000,
             minimum_headroom_bytes: 0,
         }))
+    }
+
+    #[test]
+    fn canceled_host_contention_does_not_allocate_or_consume_a_second_snapshot() {
+        let broker = test_broker();
+        let _holder = broker
+            .try_reserve_batch(vec![DomainReservationRequest {
+                domain: MemoryDomainKey::SystemMemory,
+                snapshot: snapshot(200),
+                peak_bytes: 16,
+                retained_bytes: 16,
+                observed_peak_bytes: None,
+                requires_reconciliation: true,
+                resource_id: "other".to_owned(),
+                cohort_id: None,
+            }])
+            .unwrap();
+        let control = Arc::new(crate::TranscriptionControl::new());
+        let _armed = control.arm_for_native_decode();
+        let mut count = 0;
+        let err = SystemMemoryOwner::<()>::try_allocate_with(
+            SystemMemoryAllocationQuote::new("waiting", 16, 16).unwrap(),
+            Some(Arc::clone(&broker)),
+            true,
+            || {
+                count += 1;
+                control.request_cancel();
+                Ok(snapshot(200))
+            },
+            || panic!("a canceled request must not allocate"),
+        )
+        .expect_err("canceled");
+        assert_eq!(count, 1);
+        assert!(err.reason.contains("canceled"));
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).pending_bytes,
+            16
+        );
     }
 
     #[test]

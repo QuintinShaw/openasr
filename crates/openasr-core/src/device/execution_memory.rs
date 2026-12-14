@@ -503,6 +503,9 @@ struct DomainAccount {
     /// Distinct open mappings can participate in one activation cohort (ASR
     /// plus auxiliary stages). Residency consumes only its exact mapping.
     mapping_envelopes: HashMap<MappingEnvelopeKey, MappingEnvelope>,
+    /// Exact embedded-host activation forecasts. Their owners can only release
+    /// or quarantine them. Actual materialization must obtain a separate lease.
+    host_forecasts: HashMap<ReservationCohortKey, u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -936,6 +939,7 @@ impl DeviceMemoryBrokerSet {
             committed_bytes: 0,
             requires_reconciliation: false,
             holds_exclusive_gate: false,
+            host_forecast: false,
             cohort,
             owner_scope_id,
             owner_placement,
@@ -1237,12 +1241,36 @@ impl DeviceMemoryBrokerSet {
                 .get(&cohort)
                 .copied()
                 .unwrap_or(0);
-            let other_cohort_pending = account
-                .pending_bytes
-                .checked_sub(same_cohort_pending)
-                .ok_or_else(|| MemoryPlanningError::ReservationLedgerCorrupted {
-                    domain: domain.clone(),
-                })?;
+            let mut other_cohort_pending =
+                account
+                    .pending_bytes
+                    .checked_sub(same_cohort_pending)
+                    .ok_or_else(|| MemoryPlanningError::ReservationLedgerCorrupted {
+                        domain: domain.clone(),
+                    })?;
+            if aggregate.requires_reconciliation && *domain == MemoryDomainKey::SystemMemory {
+                // A verified mmap already exists, and a declared-host forecast
+                // cannot allocate. Counting either as an in-flight allocation
+                // makes two activations wait for each other's teardown before
+                // either can construct its first owner. Keep every byte charged
+                // to policy and observations, including during reconciliation.
+                other_cohort_pending = account
+                    .mapping_envelopes
+                    .iter()
+                    .filter(|(key, _)| key.cohort != cohort)
+                    .map(|(_, envelope)| envelope.pending_bytes)
+                    .chain(
+                        account
+                            .host_forecasts
+                            .iter()
+                            .filter(|(key, _)| **key != cohort)
+                            .map(|(_, bytes)| *bytes),
+                    )
+                    .try_fold(other_cohort_pending, u64::checked_sub)
+                    .ok_or_else(|| MemoryPlanningError::ReservationLedgerCorrupted {
+                        domain: domain.clone(),
+                    })?;
+            }
             if account
                 .exclusive_pending_cohort
                 .is_some_and(|exclusive| exclusive != cohort)
@@ -1415,6 +1443,7 @@ impl DeviceMemoryBrokerSet {
                     committed_bytes: 0,
                     requires_reconciliation: request.requires_reconciliation,
                     holds_exclusive_gate,
+                    host_forecast: false,
                     cohort,
                     owner_scope_id,
                     owner_placement,
@@ -1554,6 +1583,7 @@ struct ReservationEntry {
     committed_bytes: u64,
     requires_reconciliation: bool,
     holds_exclusive_gate: bool,
+    host_forecast: bool,
     cohort: ReservationCohortKey,
     owner_scope_id: Option<NativeExecutionScopeId>,
     /// Diagnostic attribution captured at admission. It never affects the
@@ -1579,6 +1609,41 @@ pub struct DeviceMemoryReservationBatch {
     /// Diagnostic-only owner context. Declared after entries so resource guards
     /// drop before their owner guard and cannot leave dangling receipt rows.
     receipt_owner: Option<crate::models::runtime_receipts::RuntimeOwnerGuard>,
+}
+
+/// A capacity forecast cannot be committed as an allocation. Only the actual
+/// host owner can acquire a materialization lease and reconcile its allocation.
+pub(crate) struct HostActivationForecast(DeviceMemoryReservationBatch);
+
+impl HostActivationForecast {
+    pub(crate) fn new(mut batch: DeviceMemoryReservationBatch) -> Result<Self, String> {
+        let [entry] = batch.entries.as_mut_slice() else {
+            return Err("host activation must quote one physical domain".to_owned());
+        };
+        if batch.state != ReservationState::Pending
+            || entry.domain != MemoryDomainKey::SystemMemory
+            || entry.ledger_charge_bytes == 0
+        {
+            return Err("expected a pending host activation reservation".to_owned());
+        }
+        // Never transfer or bypass the gate of a provisional backend quote.
+        if !entry.holds_exclusive_gate && !entry.requires_reconciliation {
+            let mut accounts = batch.broker.lock_accounts();
+            let account = accounts
+                .get_mut(&entry.domain)
+                .ok_or_else(|| "missing host activation account".to_owned())?;
+            let current = account.host_forecasts.entry(entry.cohort).or_default();
+            *current = current
+                .checked_add(entry.ledger_charge_bytes)
+                .ok_or_else(|| "host activation forecast overflow".to_owned())?;
+            entry.host_forecast = true;
+        }
+        Ok(Self(batch))
+    }
+
+    pub(crate) fn quarantine(&mut self) {
+        self.0.quarantine();
+    }
 }
 
 impl DeviceMemoryReservationBatch {
@@ -2305,6 +2370,15 @@ fn domain_account_is_consistent(account: &DomainAccount) -> bool {
     if account.observed_pending_bytes > account.pending_bytes {
         return false;
     }
+    if account.host_forecasts.iter().any(|(cohort, bytes)| {
+        *bytes == 0
+            || account
+                .pending_bytes_by_cohort
+                .get(cohort)
+                .is_none_or(|total| bytes > total)
+    }) {
+        return false;
+    }
     let observed_cohort_sum = account
         .observed_pending_bytes_by_cohort
         .values()
@@ -2500,6 +2574,24 @@ fn release_pending_bytes(account: &mut DomainAccount, entry: &ReservationEntry) 
     if entry.ledger_charge_bytes > 0 && !domain_account_is_consistent(account) {
         mark_ledger_corruption(account);
         return;
+    }
+    if entry.host_forecast {
+        let remaining = account
+            .host_forecasts
+            .get(&entry.cohort)
+            .and_then(|bytes| bytes.checked_sub(entry.ledger_charge_bytes));
+        match remaining {
+            Some(0) => {
+                account.host_forecasts.remove(&entry.cohort);
+            }
+            Some(n) => {
+                account.host_forecasts.insert(entry.cohort, n);
+            }
+            None => {
+                mark_ledger_corruption(account);
+                return;
+            }
+        }
     }
     let cohort_left = account
         .pending_bytes_by_cohort
@@ -2735,6 +2827,7 @@ impl MappingEnvelopeHandle {
                 committed_bytes: 0,
                 requires_reconciliation: false,
                 holds_exclusive_gate: false,
+                host_forecast: false,
                 cohort: self.key.cohort,
                 owner_scope_id: envelope.owner_scope_id,
                 owner_placement: envelope.owner_placement,
@@ -3920,6 +4013,116 @@ mod tests {
             broker.usage(&MemoryDomainKey::SystemMemory),
             DeviceMemoryUsage::default()
         );
+    }
+
+    #[test]
+    fn independent_host_activations_can_materialize_without_weakening_admission() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: 0,
+        }));
+        let host = MemoryDomainKey::SystemMemory;
+        let first = MemoryReservationCohortId::new(41);
+        let second = MemoryReservationCohortId::new(42);
+        let mapping = broker
+            .open_mapping_envelope(
+                snapshot(8 * GIB),
+                MappingEnvelopeSource::for_test(1, 2 * GIB),
+                first,
+                "opened ASR".into(),
+                None,
+                RuntimeOwnerPlacement::Unknown,
+            )
+            .unwrap();
+        let row = |id, size, provisional| {
+            let mut row = request(host.clone(), 8 * GIB, size, size, "session");
+            row.cohort_id = Some(id);
+            row.requires_reconciliation = provisional;
+            row
+        };
+        let forecast = HostActivationForecast::new(
+            broker
+                .try_reserve_batch(vec![row(second, GIB, false)])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(broker.usage(&host).pending_bytes, 3 * GIB);
+        assert_eq!(broker.observed_pending_bytes(&host), GIB);
+        // Both forecasts stay charged. Only one allocating cohort can reconcile.
+        let mut owner = broker
+            .try_reserve_batch(vec![row(first, GIB, true)])
+            .unwrap();
+        assert!(matches!(
+            broker.try_reserve_batch(vec![row(second, GIB, true)]),
+            Err(MemoryPlanningError::DeviceDomainBusy { .. })
+        ));
+        assert!(matches!(
+            owner.reconcile_and_commit(&[DomainMemoryReconciliation {
+                domain: host.clone(),
+                actual_peak_bytes: GIB,
+                actual_retained_bytes: GIB,
+                snapshot_after: snapshot(GIB - 1),
+            }]),
+            Err(MemoryPlanningError::PostAllocationBudgetExceeded { .. })
+        ));
+        drop(owner);
+        assert!(matches!(
+            broker.try_reserve_batch(vec![row(second, 6 * GIB, true)]),
+            Err(MemoryPlanningError::DeviceBudgetExceeded { .. })
+        ));
+        let mut other = broker
+            .try_reserve_batch(vec![row(second, GIB, true)])
+            .unwrap();
+        other
+            .reconcile_and_commit(&[DomainMemoryReconciliation {
+                domain: host.clone(),
+                actual_peak_bytes: GIB,
+                actual_retained_bytes: GIB,
+                snapshot_after: snapshot(6 * GIB),
+            }])
+            .unwrap();
+        assert_eq!(broker.usage(&host).committed_bytes, GIB);
+        // An ordinary pending allocation remains a blocker even when its
+        // observed contribution is zero. Only broker-issued forecasts are exempt.
+        let mut pending = row(second, GIB, false);
+        pending.observed_peak_bytes = Some(0);
+        let pending = broker.try_reserve_batch(vec![pending]).unwrap();
+        assert!(matches!(
+            broker.try_reserve_batch(vec![row(first, GIB, true)]),
+            Err(MemoryPlanningError::DeviceDomainBusy { .. })
+        ));
+        drop((pending, other, forecast, mapping));
+        assert_eq!(broker.usage(&host), DeviceMemoryUsage::default());
+        assert!(broker.lock_accounts()[&host].host_forecasts.is_empty());
+    }
+
+    #[test]
+    fn overlapping_declared_forecasts_release_independently_and_quarantine() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let host = MemoryDomainKey::SystemMemory;
+        let hold = |id| {
+            let mut row = request(host.clone(), 7 * GIB, GIB, GIB, "embedded");
+            row.cohort_id = Some(MemoryReservationCohortId::new(id));
+            HostActivationForecast::new(broker.try_reserve_batch(vec![row]).unwrap()).unwrap()
+        };
+        let (a, b, mut c) = (hold(1), hold(1), hold(2));
+        let mut req = request(host.clone(), 7 * GIB, GIB, GIB, "allocate");
+        req.requires_reconciliation = true;
+        req.cohort_id = Some(MemoryReservationCohortId::new(2));
+        drop(a);
+        drop(broker.try_reserve_batch(vec![req]).unwrap());
+        drop(b);
+        c.quarantine();
+        drop(c);
+        let usage = broker.usage(&host);
+        assert_eq!(usage.pending_bytes, 0);
+        assert_eq!(usage.unreclaimable_bytes, GIB);
+        // Host memory keeps the lost capacity charged without quarantining
+        // the whole process. Only dedicated-device failures close the device.
+        assert!(!usage.quarantined);
+        assert!(broker.lock_accounts()[&host].host_forecasts.is_empty());
+        drop(hold(3));
+        assert_eq!(broker.usage(&host), usage);
     }
 
     #[test]

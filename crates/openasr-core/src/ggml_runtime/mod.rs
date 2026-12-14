@@ -162,12 +162,12 @@ pub(crate) use graph_lifecycle::{
     GgmlComputeEvidenceRef, GgmlGraphLifecycleGeneration, GgmlSelectionEvidenceRef,
     current_graph_lifecycle_collector, install_graph_lifecycle_collector, mint_opaque_graph_id,
 };
+#[cfg(test)]
+pub(crate) use job_cancel::thread_job_cancel_flag_data;
 pub(crate) use job_cancel::{
     InheritedJobCancelGuard, arm_thread_job_cancel_flag, cancel_flag_requested_from_data,
-    disarm_thread_job_cancel_flag_if_current, thread_job_cancel_flag,
+    disarm_thread_job_cancel_flag_if_current, thread_job_cancel_flag, thread_job_cancel_requested,
 };
-#[cfg(test)]
-pub(crate) use job_cancel::{thread_job_cancel_flag_data, thread_job_cancel_requested};
 pub(crate) use kv_element::GgmlKvElementType;
 #[cfg(test)]
 pub(crate) use kv_element::dequantize_q8_0_rows;
