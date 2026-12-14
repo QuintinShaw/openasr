@@ -8,6 +8,12 @@ The checkout belongs to its execution attempt through commit or rollback. Re-ent
 
 A single owner can serialize model work while the audio pipeline overlaps other stages. [Cohere Transcribe 2](../model-audits/cohere-transcribe-v2.md) can also execute multiple decoder rows at once. Additional activations, KV rows, audio, scratch space and driver state can all increase the process peak.
 
+## Masked attention rows
+
+The original Cohere Transcribe decoder can reuse a fixed-size attention graph across tokens. The last block may include unwritten positions. Masking a score cannot make a NaN in its key or value finite. When the planner enables graph reuse, the decoder initializes each self-attention key and value once per arena, before prefill. All sequence slots share the same 64 KiB source block for checked uploads. Cancellation during initialization discards that arena. A fresh graph only reads its written prefix.
+
+To check this path, run several short recordings through the same process with `cohere-transcribe-03-2026:q8_0` and `--jobs 1`. Compare the last recording with a fresh process on the same backend. Include a shorter recording after a longer one. The decoder tests also cover NaN-filled slots, loaded weights, a partial last block and cancellation.
+
 ## Long recording comparison, 2026-12-14
 
 The table compares the build of #478 at `93f4bcce` with `6138e45f`, both using ggml `a7ddcaa1`. Each row uses the named Q8_0 pack, one fresh process per width. Memory is sampled peak per-process dedicated GPU memory in MiB on a Linux Tesla T4. RTF is seconds spent on the second file per second of audio. Each observation is a single run. The times illustrate trade-offs and have no significance threshold.
