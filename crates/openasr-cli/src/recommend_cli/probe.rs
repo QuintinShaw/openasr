@@ -62,21 +62,41 @@ pub(super) fn isolated(
     // Leave the first observation intact when another process might exceed
     // the remaining per-device budget. Never extend the original deadline.
     if repeat_start && start.elapsed() < deadline.saturating_duration_since(Instant::now()) {
-        let Some(next) = read_once(pull, device, key, sha, deadline, true)? else {
-            return Ok(None);
-        };
-        ensure!(
-            next.trial.is_none()
-                && next.placement == trial.placement
-                && next.text_digest == first.text_digest,
-            "Inconsistent restart probe"
-        );
-        trial.restart_seconds = Some(next.seconds);
-        trial.serial_peak_rss_bytes = trial.serial_peak_rss_bytes.max(next.rss);
-        trial.serial_dedicated_commit_bytes =
-            trial.serial_dedicated_commit_bytes.max(next.dedicated);
+        let next = read_once(pull, device, key, sha, deadline, true)?;
+        merge_restart(&mut trial, first.text_digest, next)?;
     }
     Ok(Some(trial))
+}
+
+fn merge_restart(trial: &mut Trial, digest: [u8; 32], next: Option<Reading>) -> Result<()> {
+    // This second timing is optional. A timeout leaves a complete, verified
+    // first comparison. A conflicting result invalidates the comparison.
+    let Some(restart) = next else {
+        return Ok(());
+    };
+    ensure!(
+        restart.trial.is_none()
+            && restart.device == trial.device
+            && restart.placement == trial.placement
+            && restart.text_digest == digest,
+        "Inconsistent restart probe"
+    );
+    // A missing original peak must stay unknown. Keep any higher observed
+    // floor, but only use the new timing if both readings covered memory.
+    let peak = |original: Option<u64>, additional: Option<u64>| {
+        original.map(|bytes| bytes.max(additional.unwrap_or(0)))
+    };
+    trial.serial_peak_rss_bytes = peak(trial.serial_peak_rss_bytes, restart.rss);
+    trial.serial_dedicated_commit_bytes =
+        peak(trial.serial_dedicated_commit_bytes, restart.dedicated);
+    if trial.serial_peak_rss_bytes.is_some()
+        && trial.serial_dedicated_commit_bytes.is_some()
+        && restart.rss.is_some()
+        && restart.dedicated.is_some()
+    {
+        trial.restart_seconds = Some(restart.seconds);
+    }
+    Ok(())
 }
 
 fn read_once(
@@ -371,4 +391,53 @@ pub(super) fn target(
             })
             .context("No unambiguous public GPU id")?;
     Ok(ExecutionTarget::Device(identity.public_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_restart_keeps_the_verified_trial_on_timeout_but_rejects_conflicts() {
+        let mut trial = super::super::tests::trial();
+        trial.placement = ExecutionPlacement::FullDevice;
+        trial.serial_dedicated_commit_bytes = Some(400);
+        let restart = || Reading {
+            device: 0,
+            placement: ExecutionPlacement::FullDevice,
+            text_digest: [3; 32],
+            seconds: 0.9,
+            rss: Some(600),
+            dedicated: Some(450),
+            trial: None,
+        };
+        let before = serde_json::to_string(&trial).unwrap();
+        merge_restart(&mut trial, [3; 32], None).unwrap();
+        assert!(merge_restart(&mut trial, [4; 32], Some(restart())).is_err());
+        let wrong = Reading {
+            device: 1,
+            ..restart()
+        };
+        assert!(merge_restart(&mut trial, [3; 32], Some(wrong)).is_err());
+        assert_eq!(serde_json::to_string(&trial).unwrap(), before);
+
+        let mut missing = trial.clone();
+        missing.serial_dedicated_commit_bytes = None;
+        merge_restart(&mut missing, [3; 32], Some(restart())).unwrap();
+        assert_eq!(missing.serial_dedicated_commit_bytes, None);
+        assert_eq!(missing.restart_seconds, None);
+        let partial = Reading {
+            rss: None,
+            ..restart()
+        };
+        merge_restart(&mut trial, [3; 32], Some(partial)).unwrap();
+        assert_eq!(trial.restart_seconds, None);
+        assert_eq!(trial.serial_dedicated_commit_bytes, Some(450));
+
+        merge_restart(&mut trial, [3; 32], Some(restart())).unwrap();
+        assert_eq!(trial.restart_seconds, Some(0.9));
+        assert_eq!(trial.serial_peak_rss_bytes, Some(600));
+        assert_eq!(trial.serial_dedicated_commit_bytes, Some(450));
+        assert_eq!(trial.first_seconds, 1.5);
+    }
 }

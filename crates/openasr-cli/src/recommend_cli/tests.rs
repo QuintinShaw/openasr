@@ -40,7 +40,7 @@ fn device(
     }
 }
 
-fn trial() -> Trial {
+pub(super) fn trial() -> Trial {
     Trial {
         device: 0,
         placement: ExecutionPlacement::CpuOnly,
