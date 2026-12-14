@@ -259,6 +259,8 @@ fn vulkan_restart_timing_changes_only_startup_and_respects_current_memory() {
         (1, ExecutionPlacement::CpuOnly),
     ];
     assert_eq!(p.follows_policy(&devices, &routes, 8), cfg!(windows));
+    assert_eq!(windows_discrete_vulkan(&devices[0]), cfg!(windows));
+    assert!(!windows_discrete_vulkan(&devices[1]));
     assert!(!repeat_start(&devices[0], 1));
     assert!(!repeat_start(&devices[1], 2));
     p.trials[0].serial_dedicated_commit_bytes = Some(950);

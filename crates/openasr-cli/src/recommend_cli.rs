@@ -58,11 +58,12 @@ fn discrete(device: &EnumeratedComputeDevice) -> bool {
         && device.provider != ExecutionProvider::Metal
 }
 
+fn windows_discrete_vulkan(device: &EnumeratedComputeDevice) -> bool {
+    cfg!(windows) && device.provider == ExecutionProvider::Vulkan && discrete(device)
+}
+
 fn repeat_start(device: &EnumeratedComputeDevice, route_count: usize) -> bool {
-    cfg!(windows)
-        && route_count > 1
-        && device.provider == ExecutionProvider::Vulkan
-        && discrete(device)
+    route_count > 1 && windows_discrete_vulkan(device)
 }
 
 fn dedicated_budget(device: &EnumeratedComputeDevice) -> Option<u64> {

@@ -162,6 +162,38 @@ fn checked_text(result: Transcription) -> Result<String> {
     Ok(result.text)
 }
 
+const WINDOW_SECONDS: f64 = 20.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowPass {
+    Warmup,
+    Repeated,
+    Mixed,
+}
+
+impl WindowPass {
+    fn sequence(warmup: bool) -> &'static [Self] {
+        use WindowPass::*;
+        if warmup {
+            &[Warmup, Repeated, Mixed]
+        } else {
+            &[Repeated, Mixed]
+        }
+    }
+
+    fn serial_seconds(self, pairs: f64, unit: f64, other: f64) -> f64 {
+        pairs * (unit + if self == Self::Mixed { other } else { unit })
+    }
+
+    fn fits(remaining: &[Self], elapsed: Duration, pairs: f64, unit: f64, other: f64) -> bool {
+        let estimate = remaining
+            .iter()
+            .map(|pass| pass.serial_seconds(pairs, unit, other))
+            .sum::<f64>();
+        elapsed.as_secs_f64() + estimate <= WINDOW_SECONDS
+    }
+}
+
 pub(super) fn measure(
     services: &Arc<NativeExecutionServices>,
     candidate: &Pack<'_>,
@@ -284,9 +316,16 @@ pub(super) fn measure(
             windows: Vec::new(),
         };
         let unit = trial.serial_rtf * audio_seconds;
-        if candidate.limit < 2 || start.elapsed().as_secs_f64() + 4.0 * unit > 20.0 {
+        // On discrete Windows Vulkan, the first use of each file count can
+        // take longer than the entire warm batch. Charge that run to the
+        // window budget and check its outputs, but time the next use. The
+        // outer device deadline still covers initial loading and all passes.
+        let warmup = windows_discrete_vulkan(device);
+        let passes = WindowPass::sequence(warmup);
+        if candidate.limit < 2 || !WindowPass::fits(passes, start.elapsed(), 1.0, unit, unit) {
             return Ok(reading(Some(trial)));
         }
+        let window_clock = if warmup { Instant::now() } else { start };
         // A homogeneous replay can hide errors between lanes and overstate
         // speed on clips with different lengths. Check an interleaved second
         // run against each clip's own serial transcript when both are supported.
@@ -309,12 +348,21 @@ pub(super) fn measure(
         'window: for jobs in [2_u8, 4, 8] {
             let count = usize::from(jobs);
             let pairs = f64::from(jobs) / 2.0;
-            let estimated = (3.0 * unit + other_time) * pairs;
-            if count > candidate.limit || start.elapsed().as_secs_f64() + estimated > 20.0 {
+            if count > candidate.limit {
                 break;
             }
             let mut rtf = 0.0_f64;
-            for mixed in [false, true] {
+            for (i, &pass) in passes.iter().enumerate() {
+                if !WindowPass::fits(
+                    &passes[i..],
+                    window_clock.elapsed(),
+                    pairs,
+                    unit,
+                    other_time,
+                ) {
+                    break 'window;
+                }
+                let mixed = pass == WindowPass::Mixed;
                 let alternate = |i: usize| mixed && i % 2 == 1;
                 let inputs = (0..count)
                     .map(|i| request(if alternate(i) { &other } else { &audio }))
@@ -334,9 +382,11 @@ pub(super) fn measure(
                 {
                     return Ok(reading(Some(trial)));
                 }
-                let audio_span =
-                    pairs * (audio_seconds + if mixed { other_length } else { audio_seconds });
-                let serial_time = pairs * (unit + if mixed { other_time } else { unit });
+                if pass == WindowPass::Warmup {
+                    continue;
+                }
+                let audio_span = pass.serial_seconds(pairs, audio_seconds, other_length);
+                let serial_time = pass.serial_seconds(pairs, unit, other_time);
                 if !profile::improves_throughput(elapsed, serial_time) {
                     continue 'window;
                 }
@@ -396,6 +446,26 @@ pub(super) fn target(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warmup_is_budgeted_separately_from_both_timed_groups() {
+        use WindowPass::*;
+        let timed = WindowPass::sequence(false);
+        assert_eq!(timed, &[Repeated, Mixed]);
+        let warm = WindowPass::sequence(true);
+        assert_eq!(warm, &[Warmup, Repeated, Mixed]);
+        // Two pairs of clips per group. The alternating group is longer.
+        let fits = |passes: &[WindowPass], elapsed| {
+            WindowPass::fits(passes, Duration::from_secs(elapsed), 2.0, 1.0, 3.0)
+        };
+        assert!(fits(timed, 8));
+        assert!(!fits(timed, 9));
+        assert!(fits(warm, 4));
+        assert!(!fits(warm, 5));
+        // A slow warmup must prevent further work on this and larger windows.
+        assert!(fits(&warm[1..], 8));
+        assert!(!fits(&warm[1..], 21));
+    }
 
     #[test]
     fn optional_restart_keeps_the_verified_trial_on_timeout_but_rejects_conflicts() {
