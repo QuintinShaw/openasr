@@ -23,7 +23,10 @@ use std::{
 
 use thiserror::Error;
 
-use super::pack_weight_residency::PackWeightMappingIdentity;
+use super::pack_weight_residency::{
+    PackWeightMappingIdentity, PackWeightResidencies, PackWeightResidencyHandle,
+    PackWeightResidencyKey, join_pack_weight_residency,
+};
 
 use crate::models::native_execution_services::NativeExecutionScopeId;
 use crate::models::runtime_receipts::{
@@ -552,8 +555,13 @@ struct MappingEnvelope {
 }
 
 /// RAII handle for [`DeviceMemoryBrokerSet::open_mapping_envelope`]. Drop
-/// refunds any bytes not yet consumed by pack-weight residency.
-pub(crate) struct MappingEnvelopeHandle {
+/// refunds unused forecasts or releases a pin on a previous binding.
+pub(crate) enum MappingEnvelopeHandle {
+    Forecast(MappingForecast),
+    Resident { _lease: PackWeightResidencyHandle },
+}
+
+pub(crate) struct MappingForecast {
     broker: Arc<DeviceMemoryBrokerSet>,
     domain: MemoryDomainKey,
     key: MappingEnvelopeKey,
@@ -676,12 +684,7 @@ pub struct DeviceMemoryBrokerSet {
     next_anonymous_cohort: AtomicU64,
     /// Shared FILE_BACKED pack-weight charges keyed by open mapping identity.
     /// See [`super::pack_weight_residency`].
-    pub(crate) pack_weight_residencies: Mutex<
-        HashMap<
-            super::pack_weight_residency::PackWeightResidencyKey,
-            super::pack_weight_residency::PackWeightResidencyEntry,
-        >,
-    >,
+    pub(crate) pack_weight_residencies: Mutex<PackWeightResidencies>,
     /// Monotonic generation for pack-weight residency entries (ABA guard).
     pub(crate) next_pack_weight_residency_generation: AtomicU64,
     next_mapping_envelope_generation: AtomicU64,
@@ -741,6 +744,25 @@ impl DeviceMemoryBrokerSet {
         }
         let snapshot = snapshot.normalized()?;
         let (policy_ceiling, observed_ceiling) = self.policy.limits(snapshot)?;
+        // A later file can activate a mapping still held by an idle session.
+        // Pin the exact committed lease, never a filename or content match.
+        // Pending (unbound) forecasts remain strictly cohort-local.
+        let mut table = self
+            .pack_weight_residencies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let resident = join_pack_weight_residency(
+            &mut table,
+            &PackWeightResidencyKey {
+                domain: domain.clone(),
+                mapping_identity: source.identity,
+            },
+            bytes,
+        )?;
+        if resident.is_some() {
+            // On a validation error the pin may be the last owner.
+            drop(table);
+        }
         let mut accounts = self.lock_accounts();
         let empty_account = DomainAccount::default();
         let account = accounts.get(&domain).unwrap_or(&empty_account);
@@ -754,6 +776,11 @@ impl DeviceMemoryBrokerSet {
             return Err(MemoryPlanningError::ReservationLedgerCorrupted {
                 domain: domain.clone(),
             });
+        }
+        if let Some(lease) = resident {
+            drop(accounts);
+            lease.record_receipt_reuse();
+            return Ok(MappingEnvelopeHandle::Resident { _lease: lease });
         }
         let existing = account
             .mapping_envelopes
@@ -775,12 +802,12 @@ impl DeviceMemoryBrokerSet {
                 },
             )?;
             drop(accounts);
-            return Ok(MappingEnvelopeHandle {
+            return Ok(MappingEnvelopeHandle::Forecast(MappingForecast {
                 broker: Arc::clone(self),
                 domain,
                 key,
                 generation,
-            });
+            }));
         }
         if account
             .exclusive_pending_cohort
@@ -848,12 +875,12 @@ impl DeviceMemoryBrokerSet {
             },
         );
         drop(accounts);
-        Ok(MappingEnvelopeHandle {
+        Ok(MappingEnvelopeHandle::Forecast(MappingForecast {
             broker: Arc::clone(self),
             domain,
             key,
             generation,
-        })
+        }))
     }
 
     /// Attach the live Reserved receipt to an open mapping envelope.
@@ -864,6 +891,10 @@ impl DeviceMemoryBrokerSet {
         mut owner_descriptor: RuntimeOwnerDescriptor,
         resource: RuntimeResourceDescriptor,
     ) {
+        let MappingEnvelopeHandle::Forecast(handle) = handle else {
+            // The shared binding already owns the sole resource receipt.
+            return;
+        };
         if handle.generation == 0 || !collector.is_available() {
             return;
         }
@@ -2810,7 +2841,7 @@ impl Drop for DeviceMemoryReservationBatch {
     }
 }
 
-impl MappingEnvelopeHandle {
+impl MappingForecast {
     fn release_remaining(&mut self) {
         let mut accounts = self.broker.lock_accounts();
         let Some(account) = accounts.get_mut(&self.domain) else {
@@ -2855,7 +2886,7 @@ impl MappingEnvelopeHandle {
     }
 }
 
-impl Drop for MappingEnvelopeHandle {
+impl Drop for MappingForecast {
     fn drop(&mut self) {
         self.release_remaining();
     }
@@ -3794,6 +3825,70 @@ mod tests {
             broker.usage(&MemoryDomainKey::SystemMemory).pending_bytes,
             6 * GIB
         );
+    }
+
+    #[test]
+    fn reactivation_racing_the_last_binding_keeps_one_charge_and_honors_quarantine() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            minimum_headroom_bytes: 0,
+            maximum_owned_basis_points: 10_000,
+        }));
+        let snap = DeviceMemorySnapshot {
+            free_bytes: GIB,
+            total_bytes: GIB,
+            confidence: MemoryObservationConfidence::DeviceSnapshot,
+        };
+        let host = MemoryDomainKey::SystemMemory;
+        let bind = || {
+            broker
+                .acquire_pack_weight_residency(
+                    PackWeightResidencyKey {
+                        domain: host.clone(),
+                        mapping_identity: PackWeightMappingIdentity::from_raw_for_test(17),
+                    },
+                    GIB,
+                    snap,
+                    None,
+                )
+                .unwrap()
+                .0
+        };
+        let activate = || {
+            broker.open_mapping_envelope(
+                snap,
+                MappingEnvelopeSource::for_test(17, GIB),
+                MemoryReservationCohortId::new(19),
+                "next-file".into(),
+                None,
+                RuntimeOwnerPlacement::HostNeutral,
+            )
+        };
+        let gate = std::sync::Barrier::new(2);
+        for _ in 0..32 {
+            let bound = bind();
+            let next = std::thread::scope(|scope| {
+                let pending = scope.spawn(|| {
+                    gate.wait();
+                    activate().unwrap()
+                });
+                gate.wait();
+                drop(bound);
+                pending.join().unwrap()
+            });
+            let usage = broker.usage(&host);
+            assert_eq!(usage.committed_bytes + usage.pending_bytes, GIB);
+            drop(next);
+            assert_eq!(broker.usage(&host), DeviceMemoryUsage::default());
+        }
+
+        let bound = bind();
+        broker.lock_accounts().get_mut(&host).unwrap().quarantined = true;
+        assert!(matches!(
+            activate(),
+            Err(MemoryPlanningError::DeviceQuarantined { .. })
+        ));
+        drop(bound);
+        assert_eq!(broker.usage(&host).committed_bytes, 0);
     }
 
     #[test]

@@ -747,7 +747,7 @@ where
                     .map(|descriptor| (descriptor, current_execution_cache_attempt_id()))
             });
         let mapper = &map_actor_error;
-        self.pool.checkout_or_try_build(
+        let checkout = self.pool.checkout_or_try_build(
             key,
             crate::ggml_runtime::thread_job_cancel_flag().as_deref(),
             quote,
@@ -761,7 +761,17 @@ where
                 })
             },
             |reason| mapper(PinnedRuntimeActorError::PoolFailure { reason }),
-        )
+        )?;
+        // The dedicated worker lives exactly as long as its actor. This
+        // covers runtimes that manage weights outside the ggml pack loader.
+        crate::stage_timing::log_detail_event(
+            "native_runtime",
+            format_args!(
+                "stage=actor_checkout worker={worker_name} thread={:?}",
+                checkout.inner.worker_thread_id
+            ),
+        );
+        Ok(checkout)
     }
 
     pub(crate) fn has_idle(&self, key: &K) -> bool {
