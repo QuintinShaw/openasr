@@ -1,0 +1,441 @@
+use super::*;
+use openasr_core::{
+    DeviceAddressability, ExecutionTarget, GgmlBackendKind, PhysicalResourceKey, RouteDeviceKind,
+    ggml_runtime::GgmlDeviceMemory,
+};
+use profile::{Trial, Window};
+
+fn device(
+    provider: ExecutionProvider,
+    ordinal: usize,
+    id: Option<&str>,
+) -> EnumeratedComputeDevice {
+    let cpu = provider == ExecutionProvider::Cpu;
+    EnumeratedComputeDevice {
+        provider,
+        stable_id: format!("{provider}{ordinal}"),
+        description: "Test device".into(),
+        registry_ordinal: ordinal,
+        kind: if cpu {
+            RouteDeviceKind::Cpu
+        } else {
+            RouteDeviceKind::Accelerated
+        },
+        ggml_kind: if cpu {
+            GgmlBackendKind::Cpu
+        } else {
+            GgmlBackendKind::Gpu
+        },
+        memory: Some(GgmlDeviceMemory {
+            free_bytes: 1000,
+            total_bytes: 2000,
+        }),
+        buffer_alignment: Some(256),
+        addressability: id
+            .and_then(PhysicalResourceKey::new)
+            .map(|physical_key| DeviceAddressability::ExactlyAddressable { physical_key })
+            .unwrap_or(DeviceAddressability::NotExactlyAddressable { reason: "no id" }),
+        device_id: id.map(str::to_owned),
+        hardware_vendor: None,
+    }
+}
+
+fn trial() -> Trial {
+    Trial {
+        device: 0,
+        placement: ExecutionPlacement::CpuOnly,
+        first_seconds: 1.5,
+        serial_samples: 3,
+        serial_rtf: 0.10,
+        serial_peak_rss_bytes: Some(500),
+        serial_dedicated_commit_bytes: None,
+        windows: vec![
+            Window {
+                jobs: 2,
+                rtf: 0.096,
+                peak_rss_bytes: Some(510),
+                dedicated_commit_bytes: None,
+            },
+            Window {
+                jobs: 4,
+                rtf: 0.075,
+                peak_rss_bytes: Some(550),
+                dedicated_commit_bytes: None,
+            },
+            Window {
+                jobs: 8,
+                rtf: 0.06,
+                peak_rss_bytes: Some(600),
+                dedicated_commit_bytes: None,
+            },
+        ],
+    }
+}
+
+fn profile() -> Profile {
+    Profile::new(
+        "example:q4_k",
+        &"a".repeat(64),
+        "key".into(),
+        vec![trial()],
+        true,
+    )
+    .unwrap()
+}
+
+#[test]
+fn windows_need_available_memory_and_enough_files_for_a_measured_gain() {
+    let devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let p = profile();
+    let choose = |n, bytes| p.best(n, bytes, &devices).map(|c| c.jobs);
+    assert_eq!(choose(8, Some(600)), Some(8));
+    assert_eq!(choose(7, Some(600)), Some(4));
+    assert_eq!(choose(8, Some(580)), Some(4));
+    assert_eq!(choose(3, Some(600)), Some(1));
+    assert_eq!(choose(8, Some(499)), None);
+    assert_eq!(choose(8, None), None);
+    assert_eq!(budget(Some(1000), Some(800)), Some(720));
+    assert_eq!(budget(Some(1000), Some(2000)), Some(1000));
+    assert_eq!(budget(Some(1000), None), None);
+}
+
+#[test]
+fn recheck_cached_batch_growth_even_with_plenty_of_free_memory() {
+    const MIB: u64 = 1 << 20;
+    let mut devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let mut t = trial();
+    t.serial_peak_rss_bytes = Some(1024 * MIB);
+    t.windows[2].peak_rss_bytes = Some(1281 * MIB);
+    assert_eq!(
+        t.choose_available(8, Some(u64::MAX), &devices)
+            .unwrap()
+            .jobs,
+        4
+    );
+    t.windows[2].peak_rss_bytes = Some(1280 * MIB);
+    assert_eq!(
+        t.choose_available(8, Some(u64::MAX), &devices)
+            .unwrap()
+            .jobs,
+        8
+    );
+    devices[0] = device(ExecutionProvider::Vulkan, 0, Some("0000:03:00.0"));
+    devices[0].memory = Some(GgmlDeviceMemory {
+        total_bytes: 4 << 30,
+        free_bytes: 3 << 30,
+    });
+    t.serial_dedicated_commit_bytes = Some(256 * MIB);
+    t.windows[2].dedicated_commit_bytes = Some(385 * MIB);
+    assert_eq!(
+        t.choose_available(8, Some(u64::MAX), &devices)
+            .unwrap()
+            .jobs,
+        1
+    );
+    t.windows[2].dedicated_commit_bytes = Some(384 * MIB);
+    assert_eq!(
+        t.choose_available(8, Some(u64::MAX), &devices)
+            .unwrap()
+            .jobs,
+        8
+    );
+}
+
+#[test]
+fn dedicated_memory_is_separate_and_ambiguous_device_ids_are_rejected() {
+    let mut devices = vec![
+        device(ExecutionProvider::Vulkan, 0, None),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    assert!(probe::target(&devices, &devices[0]).is_err());
+    devices[0] = device(ExecutionProvider::Vulkan, 0, Some("0000:01:00.0"));
+    let route = probe::target(&devices, &devices[0]).unwrap();
+    assert_eq!(route, ExecutionTarget::Device("vulkan:test-device".into()));
+    let mut p = profile();
+    let mut cpu = trial();
+    cpu.device = 1;
+    p.trials.push(cpu);
+    p.trials[0].placement = ExecutionPlacement::FullDevice;
+    p.trials[0].serial_rtf = 0.02;
+    p.trials[0].serial_dedicated_commit_bytes = Some(850);
+    assert_eq!(p.best(1, Some(1000), &devices).unwrap().device, 0);
+    devices[0].memory.as_mut().unwrap().free_bytes = 800;
+    assert_eq!(p.best(1, Some(1000), &devices).unwrap().device, 1);
+    devices[0].memory = None;
+    assert_eq!(p.best(1, Some(1000), &devices).unwrap().device, 1);
+}
+
+#[test]
+fn metal_needs_a_unique_public_id_and_the_inventory_ignores_free_bytes() {
+    let mut inventory = vec![device(ExecutionProvider::Metal, 0, None)];
+    assert_eq!(
+        probe::target(&inventory, &inventory[0]).unwrap(),
+        ExecutionTarget::Device("metal:test-device".into())
+    );
+    let digest = openasr_core::device::execution_policy::file_device_fingerprint;
+    let key = digest(&inventory);
+    inventory[0].memory.as_mut().unwrap().free_bytes = 1;
+    assert_eq!(key, digest(&inventory));
+    inventory.push(device(ExecutionProvider::Metal, 1, None));
+    assert_ne!(key, digest(&inventory));
+    assert!(probe::target(&inventory, &inventory[0]).is_err());
+    let mut a = device(ExecutionProvider::Cuda, 0, Some("0000:01:00.0"));
+    let key = digest(std::slice::from_ref(&a));
+    a.device_id = Some("0000:02:00.0".into());
+    assert_ne!(key, digest(&[a]));
+}
+
+#[test]
+fn partial_or_malformed_measurements_cannot_choose_a_new_device() {
+    let mut p = profile();
+    assert!(p.matches("key", 2));
+    assert!(!p.matches("new", 2));
+    assert!(!p.matches("key", 0));
+    p.trials.push(trial());
+    assert!(!p.matches("key", 2));
+    p.trials[1].device = 1;
+    p.complete = false;
+    assert!(!p.matches("key", 2));
+    p.complete = true;
+    p.trials[1].windows[1].jobs = 3;
+    assert!(!p.matches("key", 2));
+    p.trials[1] = trial();
+    p.trials[1].device = 1;
+    p.trials[1].serial_rtf = f64::NAN;
+    assert!(!p.matches("key", 2));
+}
+
+#[test]
+fn saved_profiles_are_bounded_scoped_and_replaceable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let mut p = profile();
+    p.save(home).unwrap();
+    assert!(Profile::read(home, &p.pull).unwrap().matches("key", 1));
+    assert!(Profile::read(home, "other:q4_k").is_none());
+    p.measured_at = 0;
+    p.save(home).unwrap();
+    assert!(Profile::read(home, &p.pull).is_none());
+    p.measured_at = u64::MAX;
+    p.save(home).unwrap();
+    assert!(Profile::read(home, &p.pull).is_none());
+    let f = std::fs::read_dir(home.join("calibration"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&f, b"truncated").unwrap();
+    assert!(Profile::read(home, &p.pull).is_none());
+    std::fs::write(&f, vec![b' '; 32769]).unwrap();
+    assert!(Profile::read(home, &p.pull).is_none());
+}
+
+#[test]
+fn bundled_probes_cover_the_public_catalog_without_mismatched_languages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(tmp.path()).unwrap();
+    let mut seen = 0;
+    for m in catalog.models.iter().filter(|m| {
+        m.public
+            && !m.experimental
+            && m.kind == CatalogModelKind::AsrModel
+            && m.license_class == LicenseClass::Permissive
+    }) {
+        let (name, bytes) = probe::fixture(m).unwrap();
+        let language = if name == "jfk.wav" { "en" } else { "zh" };
+        assert!(m.languages.iter().any(|l| l == language), "{}", m.id);
+        let path = tmp.path().join(name);
+        if !path.is_file() {
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let s = openasr_core::probe_wav_duration(&path).unwrap();
+        assert!((1.0..=openasr_core::NativeBackendBatch::MAX_CLIP_SECONDS).contains(&s));
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn reference_calibration_is_per_device_and_digest_and_never_inferred_as_live() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let quant = |name: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|m| m.id == name)
+            .unwrap()
+            .quants
+            .iter()
+            .find(|q| q.quant == "q8_0")
+            .unwrap()
+    };
+    let anchor = quant("whisper-tiny");
+    let test = quant("qwen3-asr-0.6b");
+    let inventory = [
+        device(ExecutionProvider::Cuda, 0, Some("0000:08:00.0")),
+        device(ExecutionProvider::Cuda, 1, Some("0000:09:00.0")),
+    ];
+    let mut db = forecast::Forecast::load();
+    let mut p = profile();
+    let initial = db
+        .estimate(anchor, 0, &inventory[0], None, None)
+        .rtf
+        .unwrap();
+    let reference = db.estimate(test, 0, &inventory[0], None, None).rtf.unwrap();
+    p.pack_sha256 = anchor.sha256.clone();
+    p.trials[0].placement = ExecutionPlacement::FullDevice;
+    p.trials[0].serial_rtf = initial * 1.5;
+    db.add_profile(&p, &inventory);
+    let other = db.estimate(test, 1, &inventory[1], None, None);
+    assert_eq!(other.rtf_source, "reference");
+    let e = db.estimate(test, 0, &inventory[0], None, None);
+    assert_eq!(e.rtf_source, "estimated");
+    assert!((e.rtf.unwrap() - reference * 1.5_f64.sqrt()).abs() < 1e-10);
+    assert_eq!(e.fits_memory, Some(false));
+    let mut different = test.clone();
+    different.sha256 = "f".repeat(64);
+    assert_eq!(
+        db.estimate(&different, 0, &inventory[0], None, None)
+            .rtf_source,
+        "unknown"
+    );
+    let actual = db.estimate(anchor, 0, &inventory[0], Some(&p.trials[0]), None);
+    assert_eq!(actual.rtf_source, "measured");
+    assert_eq!(actual.rtf, Some(p.trials[0].serial_rtf));
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_rejects_replaced_directories_links_and_special_files() {
+    use std::{
+        ffi::CString,
+        fs,
+        os::unix::{ffi::OsStrExt, fs::symlink},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let p = profile();
+    p.save(home).unwrap();
+    let folder = home.join("calibration");
+    let file = fs::read_dir(&folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pinned = openasr_core::ResolvedOutputTarget::pin_entry(file.clone()).unwrap();
+    let prior = dir.path().join("prior");
+    fs::rename(&file, &prior).unwrap();
+    symlink(&prior, &file).unwrap();
+    assert!(pinned.open_regular_file().is_err());
+    assert!(Profile::read(home, &p.pull).is_none());
+    assert!(p.save(home).is_err());
+    fs::remove_file(&file).unwrap();
+    let name = CString::new(file.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the NUL-terminated path in the temporary directory is live.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    assert!(pinned.open_regular_file().is_err());
+    assert!(Profile::read(home, &p.pull).is_none());
+    fs::remove_file(&file).unwrap();
+    let moved = dir.path().join("moved");
+    fs::rename(&folder, &moved).unwrap();
+    symlink(&moved, &folder).unwrap();
+    pinned.atomic_write_text("preserved").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "preserved");
+    assert!(Profile::read(home, &p.pull).is_none());
+    assert!(p.save(home).is_err());
+}
+
+#[test]
+fn claims_of_complete_comparisons_must_match_the_current_routes() {
+    let mut p = profile();
+    let mut devices = vec![
+        device(ExecutionProvider::Vulkan, 0, None),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    let routes = [
+        (0, ExecutionPlacement::FullDevice),
+        (1, ExecutionPlacement::CpuOnly),
+    ];
+    p.trials[0].device = 1;
+    assert!(!p.follows_policy(&devices, &routes, 8));
+    p.complete = false;
+    // A CPU estimate is usable as advice even when the GPU cannot be pinned.
+    assert!(p.follows_policy(&devices, &routes, 8));
+    assert!(!p.follows_policy(&devices, &routes, 4));
+    let mut gpu = trial();
+    gpu.placement = ExecutionPlacement::FullDevice;
+    gpu.windows.clear();
+    p.trials.insert(0, gpu);
+    p.complete = true;
+    assert!(!p.follows_policy(&devices, &routes, 8));
+    devices[0] = device(ExecutionProvider::Vulkan, 0, Some("0000:01:00.0"));
+    assert!(p.follows_policy(&devices, &routes, 8));
+    p.trials.swap(0, 1);
+    assert!(!p.follows_policy(&devices, &routes, 8));
+    p.trials.swap(0, 1);
+    p.trials[0].placement = ExecutionPlacement::Hybrid;
+    assert!(!p.follows_policy(&devices, &routes, 8));
+    devices.push(device(ExecutionProvider::Vulkan, 2, Some("0000:01:00.0")));
+    assert!(probe::target(&devices, &devices[0]).is_err());
+}
+
+#[test]
+fn short_audio_references_are_unique_public_pack_measurements() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let packs: std::collections::HashSet<_> = catalog
+        .models
+        .iter()
+        .filter(|m| {
+            m.public
+                && !m.experimental
+                && m.kind == CatalogModelKind::AsrModel
+                && m.license_class == LicenseClass::Permissive
+        })
+        .flat_map(|m| m.quants.iter().map(|q| q.sha256.as_str()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for line in include_str!("short-audio.tsv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [group, digest, rate, peak, dedicated] = fields.as_slice() else {
+            panic!("bad reference row: {line}");
+        };
+        assert!(matches!(
+            *group,
+            "macos"
+                | "windows"
+                | "linux"
+                | "linux-2"
+                | "linux-4"
+                | "metal"
+                | "hip"
+                | "vulkan"
+                | "cuda"
+        ));
+        assert!(
+            seen.insert((*group, *digest)) && packs.contains(digest),
+            "{line}"
+        );
+        let rtf = rate.parse::<f64>().unwrap();
+        assert!(rtf.is_finite() && rtf > 0.0 && peak.parse::<u64>().unwrap() > 0);
+        if matches!(*group, "hip" | "vulkan" | "cuda") {
+            assert!(dedicated.parse::<u64>().unwrap() > 0);
+        } else {
+            assert_eq!(*dedicated, "-");
+        }
+    }
+    assert!(!seen.is_empty());
+    for &(platform, digest) in &seen {
+        if matches!(platform, "linux-2" | "linux-4") {
+            for key in ["linux", "linux-2", "linux-4"] {
+                assert!(seen.contains(&(key, digest)));
+            }
+        }
+    }
+}

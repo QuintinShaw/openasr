@@ -1,0 +1,301 @@
+//! Run a short public clip in a fresh process per policy-approved route.
+//! A device cannot inherit a previous probe's resident pack or peak RSS.
+use super::profile::{Trial, Window};
+use super::*;
+use openasr_core::{
+    ExecutionTarget, NativeBackend, NativeBackendBatch, NativeExecutionReceiptCollector,
+    RequestAttemptId, RequestExecutionContext, RequestSource, Transcription, TranscriptionRequest,
+    peak_rss_bytes,
+};
+use std::{
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+const ZH_CLIP: (&str, &[u8]) = (
+    "zh_sample.wav",
+    include_bytes!("../../../../fixtures/zh_sample.wav"),
+);
+
+pub(super) fn fixture(model: &CatalogModel) -> Result<(&'static str, &'static [u8])> {
+    if model.languages.iter().any(|l| l == "en") {
+        Ok(("jfk.wav", include_bytes!("../../../../fixtures/jfk.wav")))
+    } else if model.languages.iter().any(|l| l == "zh") {
+        Ok(ZH_CLIP)
+    } else {
+        anyhow::bail!("No compatible local calibration audio for this model")
+    }
+}
+
+pub(super) fn isolated(
+    pull: &str,
+    device: usize,
+    key: &str,
+    sha: &str,
+    secondary_cpu: bool,
+) -> Result<Option<Trial>> {
+    let mut child = Command::new(std::env::current_exe()?)
+        .args([
+            "recommend",
+            "--model",
+            pull,
+            "--calibrate",
+            "--json",
+            "--probe-device",
+        ])
+        .arg(device.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    // A slow CPU comparison must not hold an otherwise usable GPU hostage.
+    let deadline = Instant::now() + Duration::from_secs(if secondary_cpu { 25 } else { 75 });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ensure!(status.success(), "Local probe exited with {status}");
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            state => {
+                let _ = child.kill();
+                let _ = child.wait();
+                state.context("Waiting for the local probe failed")?;
+                return Ok(None);
+            }
+        }
+    }
+    let output = child.wait_with_output()?;
+    let (child_key, child_sha, trial): (String, String, Trial) =
+        serde_json::from_slice(&output.stdout).context("Invalid local probe result")?;
+    ensure!(
+        child_key == key && child_sha == sha && trial.device == device,
+        "Device inventory or model changed during the probe"
+    );
+    Ok(Some(trial))
+}
+
+fn checked_text(result: Transcription) -> Result<String> {
+    ensure!(
+        !result.text.trim().is_empty() && result.truncated_decodes.is_empty(),
+        "Incomplete calibration transcript"
+    );
+    Ok(result.text)
+}
+
+pub(super) fn measure(
+    services: &Arc<NativeExecutionServices>,
+    candidate: &Pack<'_>,
+    devices: &[EnumeratedComputeDevice],
+    index: usize,
+    placement: ExecutionPlacement,
+    fixture: (&str, &[u8]),
+) -> Result<Trial> {
+    let pack = candidate.installed.context("No installed model")?;
+    crate::native_segment_cli::configure_native_cpu_inference_threads();
+    let backend = NativeBackend::new(Arc::clone(services));
+    let device = &devices[index];
+    let target = target(devices, device)?;
+    let peak = std::sync::atomic::AtomicU64::new(0);
+    let dedicated = || {
+        let bytes = peak.load(std::sync::atomic::Ordering::Relaxed);
+        (bytes > 0).then_some(bytes)
+    };
+    std::thread::scope(|scope| {
+        let (_stop, rx) = std::sync::mpsc::channel::<()>();
+        if discrete(device) {
+            let value = &peak;
+            scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_millis(10))
+                {
+                    value.fetch_max(
+                        services.memory_broker().committed_dedicated_bytes(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+            });
+        }
+        let dir = tempfile::tempdir()?;
+        let audio = dir.path().join(fixture.0);
+        std::fs::write(&audio, fixture.1)?;
+        let audio_seconds = openasr_core::probe_wav_duration(&audio)
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .context("Invalid bundled calibration recording")?;
+        let request = |path: &Path| {
+            TranscriptionRequest::new(path, pack.pull.clone())
+                .with_source(RequestSource::CliTranscribe)
+                .with_model_pack_path(Some(pack.path.clone()))
+                .with_execution_target(Some(target.clone()))
+                .with_punctuation(false)
+        };
+        let mut batch = NativeBackendBatch::default();
+        let receipt = NativeExecutionReceiptCollector::new();
+        let attempt =
+            RequestAttemptId::generate().map_err(|_| anyhow::anyhow!("Missing probe identity"))?;
+        let first = request(&audio).with_execution_context(Arc::new(
+            RequestExecutionContext::uncancellable("local CLI calibration")
+                .with_request_attempt_id(attempt)
+                .with_native_execution_receipt(receipt.clone()),
+        ));
+        let start = Instant::now();
+        let expected = checked_text(backend.transcribe_batch_item(&mut batch, first)?)?;
+        let first_seconds = start.elapsed().as_secs_f64();
+        let snapshot = receipt.snapshot();
+        let facts = snapshot
+            .facts
+            .as_ref()
+            .context("No probe device evidence")?;
+        snapshot
+            .attest_activation(
+                &format!("sha256:{}", pack.sha256),
+                facts.resolved_runtime,
+                device.provider,
+                &device.stable_id,
+                placement,
+            )
+            .context("Probe ran on a different device or pack")?;
+        if let Some(key) = device.addressability.physical_key() {
+            let actual = facts
+                .actual_device
+                .as_ref()
+                .and_then(|d| d.provider_device_id.as_deref())
+                .and_then(openasr_core::PhysicalResourceKey::new);
+            ensure!(
+                actual.as_ref() == Some(key),
+                "Physical GPU changed during calibration"
+            );
+        }
+
+        let mut runs = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let start = Instant::now();
+            let text = checked_text(backend.transcribe_batch_item(&mut batch, request(&audio))?)?;
+            ensure!(text == expected, "Unstable serial calibration transcript");
+            let seconds = start.elapsed().as_secs_f64();
+            runs.push(seconds / audio_seconds);
+            if runs.len() == 1 && seconds > 2.5 {
+                break;
+            }
+        }
+        runs.sort_by(f64::total_cmp);
+        let mut trial = Trial {
+            device: index,
+            placement,
+            first_seconds,
+            serial_dedicated_commit_bytes: dedicated(),
+            serial_rtf: runs[runs.len() / 2],
+            serial_samples: runs.len() as u8,
+            serial_peak_rss_bytes: peak_rss_bytes(),
+            windows: Vec::new(),
+        };
+        let unit = trial.serial_rtf * audio_seconds;
+        if candidate.limit < 2 || start.elapsed().as_secs_f64() + 4.0 * unit > 20.0 {
+            return Ok(trial);
+        }
+        // A homogeneous replay can hide errors between lanes and overstate
+        // speed on clips with different lengths. Check an interleaved second
+        // run against each clip's own serial transcript when both are supported.
+        let (other, other_text, other_length, other_time) =
+            if fixture.0 != ZH_CLIP.0 && candidate.model.languages.iter().any(|l| l == "zh") {
+                let path = dir.path().join(ZH_CLIP.0);
+                std::fs::write(&path, ZH_CLIP.1)?;
+                let length = openasr_core::probe_wav_duration(&path)
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .context("Invalid secondary calibration recording")?;
+                let clock = Instant::now();
+                let result = backend.transcribe_batch_item(&mut batch, request(&path))?;
+                let Ok(text) = checked_text(result) else {
+                    return Ok(trial);
+                };
+                (path, text, length, clock.elapsed().as_secs_f64())
+            } else {
+                (audio.clone(), expected.clone(), audio_seconds, unit)
+            };
+        'window: for jobs in [2_u8, 4, 8] {
+            let count = usize::from(jobs);
+            let pairs = f64::from(jobs) / 2.0;
+            let estimated = (3.0 * unit + other_time) * pairs;
+            if count > candidate.limit || start.elapsed().as_secs_f64() + estimated > 20.0 {
+                break;
+            }
+            let mut rtf = 0.0_f64;
+            for mixed in [false, true] {
+                let alternate = |i: usize| mixed && i % 2 == 1;
+                let inputs = (0..count)
+                    .map(|i| request(if alternate(i) { &other } else { &audio }))
+                    .collect();
+                let start = Instant::now();
+                let texts = backend
+                    .transcribe_batch_items(&mut batch, inputs)
+                    .map(|x| checked_text(x?))
+                    .collect::<Result<Vec<_>>>()?;
+                let elapsed = start.elapsed().as_secs_f64();
+                if batch.last_file_window() != count
+                    || texts.len() != count
+                    || texts
+                        .iter()
+                        .enumerate()
+                        .any(|(i, text)| text != if alternate(i) { &other_text } else { &expected })
+                {
+                    return Ok(trial);
+                }
+                let audio_span =
+                    pairs * (audio_seconds + if mixed { other_length } else { audio_seconds });
+                let serial_time = pairs * (unit + if mixed { other_time } else { unit });
+                if !profile::improves_throughput(elapsed, serial_time) {
+                    continue 'window;
+                }
+                rtf = rtf.max(elapsed / audio_span);
+                if !profile::improves_throughput(rtf, trial.choose(count).rtf) {
+                    continue 'window;
+                }
+            }
+            let peak = peak_rss_bytes();
+            let committed = dedicated();
+            if excessive_growth(trial.serial_peak_rss_bytes, peak)
+                || (discrete(device)
+                    && excessive_growth(trial.serial_dedicated_commit_bytes, committed))
+            {
+                break;
+            }
+            trial.windows.push(Window {
+                jobs,
+                rtf,
+                peak_rss_bytes: peak,
+                dedicated_commit_bytes: committed,
+            });
+        }
+        Ok(trial)
+    })
+}
+
+pub(super) fn excessive_growth(before: Option<u64>, after: Option<u64>) -> bool {
+    before
+        .zip(after)
+        .is_none_or(|(base, peak)| peak > base.saturating_add((base / 4).max(128 * 1024 * 1024)))
+}
+
+pub(super) fn target(
+    devices: &[EnumeratedComputeDevice],
+    device: &EnumeratedComputeDevice,
+) -> Result<ExecutionTarget> {
+    if device.provider == ExecutionProvider::Cpu {
+        return Ok(ExecutionTarget::Cpu);
+    }
+    ensure!(
+        openasr_core::device::execution_policy::has_file_device_identity(devices, device),
+        "No stable physical device identity"
+    );
+    let identity =
+        openasr_core::device::execution_route::physical_gpu_identities_from_enumerated(devices)
+            .into_iter()
+            .find(|gpu| {
+                gpu.registry_ordinal == device.registry_ordinal
+                    && gpu.provider == device.provider
+                    && gpu.ggml_name == device.stable_id
+            })
+            .context("No unambiguous public GPU id")?;
+    Ok(ExecutionTarget::Device(identity.public_id))
+}

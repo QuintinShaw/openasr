@@ -34,6 +34,7 @@ then everything runs offline. Add `--yes` to confirm non-interactively, or
 ## 3. Pick a model, a format, an output
 
 ```bash
+openasr recommend --language en                  # compare compatible packs offline
 openasr search                                  # browse the catalog
 openasr pull whisper-small                      # install another model
 openasr transcribe audio.wav -m whisper-small -f srt -o audio.srt
@@ -53,6 +54,8 @@ installation commands and local checkpoint import instructions](../crates/openas
 For private OpenASR model previews, `OPENASR_DOWNLOAD_SOURCE=china` uses the
 ModelScope replica first. Set `OPENASR_MODELSCOPE_TOKEN` to a ModelScope token
 with read access. Public packs can be downloaded anonymously.
+
+For a local performance check, run `openasr recommend --calibrate --model whisper-small` after installation. The CLI uses bundled speech. A completed check can change how short files run on this machine. Use `openasr transcribe ./recordings --jobs 1 -o ./serial` to request one file at a time. See [calibration and limits](design/local-calibration.md).
 
 ## 4. Align an existing transcript
 

@@ -35,7 +35,14 @@ use windows_sys::{
     },
 };
 
-fn relative_file(parent: &fs::File, name: &std::ffi::OsStr, create: bool) -> io::Result<fs::File> {
+enum Access {
+    Inspect,
+    Read,
+    Create,
+}
+
+fn relative_file(parent: &fs::File, name: &std::ffi::OsStr, mode: Access) -> io::Result<fs::File> {
+    let create = matches!(mode, Access::Create);
     let mut name = name.encode_wide().collect::<Vec<_>>();
     if name.is_empty()
         || name.iter().any(|value| matches!(*value, 0 | 47 | 58 | 92))
@@ -71,11 +78,13 @@ fn relative_file(parent: &fs::File, name: &std::ffi::OsStr, create: bool) -> io:
     };
     let mut handle: HANDLE = std::ptr::null_mut();
     let mut status = IO_STATUS_BLOCK::default();
-    let access = if create {
-        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE
-    } else {
-        windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES
-            | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE
+    let access = match mode {
+        Access::Create => FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+        Access::Read => FILE_GENERIC_READ,
+        Access::Inspect => {
+            windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES
+                | windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE
+        }
     };
     let options = FILE_SYNCHRONOUS_IO_NONALERT
         | FILE_OPEN_REPARSE_POINT
@@ -356,6 +365,20 @@ fn mark_staging_for_deletion(file: &fs::File) -> io::Result<()> {
     }
 }
 
+pub(super) fn open_regular_file(target: &ResolvedOutputTarget) -> io::Result<fs::File> {
+    let parent = target._directories.last().expect("resolved Windows parent");
+    let name = target
+        .path()
+        .file_name()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let file = relative_file(parent, name, Access::Read)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("expected an ordinary file"));
+    }
+    Ok(file)
+}
+
 pub(super) fn write(
     target: &ResolvedOutputTarget,
     content: &str,
@@ -379,7 +402,7 @@ pub(super) fn write(
         });
     }
     let basename = path.file_name().expect("resolved basename");
-    match relative_file(parent, basename, false).and_then(|file| file.metadata()) {
+    match relative_file(parent, basename, Access::Inspect).and_then(|file| file.metadata()) {
         Ok(metadata)
             if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
                 || !metadata.is_file()
@@ -409,7 +432,7 @@ pub(super) fn write(
             relative_file(
                 parent,
                 path.file_name().expect("generated staging basename"),
-                true,
+                Access::Create,
             )
         })
         .map_err(|source| OutputWriteError::CreateTemp {
@@ -541,7 +564,9 @@ mod tests {
         // the preflight rejection above. A check/operation race must not escape
         // the held directory object.
         let held = target._directories.last().unwrap();
-        if let Ok(mut file) = relative_file(held, std::ffi::OsStr::new("racy-stage"), true) {
+        if let Ok(mut file) =
+            relative_file(held, std::ffi::OsStr::new("racy-stage"), Access::Create)
+        {
             file.write_all(b"held parent only").unwrap();
             let _ = rename_open_file(&file, held, std::ffi::OsStr::new("racy-receipt"), false);
             assert!(!outside.join("racy-stage").exists());

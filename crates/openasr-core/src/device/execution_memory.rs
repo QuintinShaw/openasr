@@ -1468,6 +1468,18 @@ impl DeviceMemoryBrokerSet {
         Ok(batches)
     }
 
+    /// Current committed bytes on dedicated heaps in this broker. Excludes
+    /// system/UMA memory, pending plans and allocations outside the broker.
+    /// This is not a physical VRAM counter.
+    pub fn committed_dedicated_bytes(&self) -> u64 {
+        self.lock_accounts()
+            .iter()
+            .filter(|(domain, _)| matches!(domain, MemoryDomainKey::DedicatedDevice { .. }))
+            .fold(0u64, |sum, (_, account)| {
+                sum.saturating_add(account.committed_bytes)
+            })
+    }
+
     pub fn usage(&self, domain: &MemoryDomainKey) -> DeviceMemoryUsage {
         let accounts = self.lock_accounts();
         let Some(account) = accounts.get(domain) else {
@@ -3109,6 +3121,22 @@ mod tests {
         assert_eq!(broker.usage(&domain()).pending_bytes, 4 * GIB);
         drop(first);
         assert_eq!(broker.usage(&domain()).pending_bytes, 0);
+    }
+
+    #[test]
+    fn dedicated_sample_skips_system_memory_and_pending_plans() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let mut lease = broker
+            .try_reserve_batch(vec![
+                request(domain(), 7 * GIB, GIB, GIB / 2, "weights"),
+                request(MemoryDomainKey::SystemMemory, 7 * GIB, GIB, GIB, "mapped"),
+            ])
+            .unwrap();
+        assert_eq!(broker.committed_dedicated_bytes(), 0);
+        lease.commit_quoted().unwrap();
+        assert_eq!(broker.committed_dedicated_bytes(), GIB / 2);
+        drop(lease);
+        assert_eq!(broker.committed_dedicated_bytes(), 0);
     }
 
     #[test]

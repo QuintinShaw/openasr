@@ -13,8 +13,8 @@ use super::{
     execution_memory::{DeviceMemorySnapshot, MemoryObservationConfidence},
     execution_route::{
         EnumeratedComputeDevice, ExactDeviceSelector, ExecutionHardwareVendor, ExecutionProvider,
-        ExecutionRouteError, ExecutionRouteRequest, ResolvedExecutionRoute, RouteDeviceKind,
-        ranked_preferred_accelerated_devices, resolve_execution_route,
+        ExecutionRouteCacheKey, ExecutionRouteError, ExecutionRouteRequest, ResolvedExecutionRoute,
+        RouteDeviceKind, ranked_preferred_accelerated_devices, resolve_execution_route,
     },
 };
 use crate::ggml_runtime::{AutoGpuPolicy, GgmlBackendKind};
@@ -67,7 +67,7 @@ impl From<crate::ExecutionTarget> for ExecutionIntent {
 }
 
 /// Placement shapes implemented by a family/runtime pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ExecutionPlacement {
     CpuOnly,
     FullDevice,
@@ -283,6 +283,88 @@ impl ExecutionCandidateFailure {
     }
 }
 
+// Some Vulkan drivers omit the PCI bus extension. Bind local timing to the
+// same physical memory UUID used by qualification, without making it a PCI
+// selector or changing resource ownership or the user's public device ID.
+fn file_vulkan_uuid(device: &EnumeratedComputeDevice) -> Option<[u8; 16]> {
+    if device.provider != ExecutionProvider::Vulkan
+        || device.addressability.is_exactly_addressable()
+    {
+        return None;
+    }
+    let inventory = crate::ggml_available_devices();
+    let raw = inventory.get(device.registry_ordinal)?;
+    let current = super::execution_route::enumerated_from_ggml_device(device.registry_ordinal, raw);
+    if current.to_resolved_route() != device.to_resolved_route()
+        || current.description != device.description
+    {
+        return None;
+    }
+    raw.physical_memory_uuid()
+}
+
+/// A measurement can follow a unique, statically identified GPU or the
+/// single system Metal device. Unidentified adapters remain eligible for the
+/// ordinary execution policy but cannot supply reusable calibration data.
+pub fn has_file_device_identity(
+    devices: &[EnumeratedComputeDevice],
+    device: &EnumeratedComputeDevice,
+) -> bool {
+    if device.provider == ExecutionProvider::Cpu {
+        return true;
+    }
+    let mut same_provider = devices.iter().filter(|d| d.provider == device.provider);
+    if let Some(key) = device.addressability.physical_key() {
+        return same_provider
+            .filter(|d| d.addressability.physical_key() == Some(key))
+            .count()
+            == 1;
+    }
+    same_provider.next().is_some()
+        && same_provider.next().is_none()
+        && (device.provider == ExecutionProvider::Metal || file_vulkan_uuid(device).is_some())
+}
+
+/// Identify the current inventory and the activated plugin generation for
+/// local measurements. Volatile free memory is checked at admission time.
+/// Call this after device enumeration so optional activation has completed.
+pub fn file_device_fingerprint(devices: &[EnumeratedComputeDevice]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(format!(
+        "{:?}",
+        crate::ggml_runtime::activated_backend_execution_identity()
+    ));
+    for d in devices {
+        digest.update(format!(
+            "{:?}",
+            (
+                d.to_resolved_route(),
+                d.device_id.as_deref(),
+                d.description.as_str(),
+                d.ggml_kind,
+                d.memory.map(|m| m.total_bytes),
+                d.buffer_alignment,
+                file_vulkan_uuid(d)
+            )
+        ));
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// A host-local timing preference for a verified pack. This can only
+/// reorder an existing automatic plan. It cannot grant device support.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileExecutionPreference {
+    pub pack_sha256: String,
+    pub route: ExecutionRouteCacheKey,
+    pub placement: ExecutionPlacement,
+    /// Only adjust file count on the existing primary route when a comparison timed out.
+    pub primary_only: bool,
+    /// Absent when the user supplied their own file limit.
+    pub automatic_jobs: Option<u8>,
+}
+
 /// Ordered, semantics-preserving candidates. Allocation is transactional:
 /// failure releases the candidate's reservations before trying the next row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +380,31 @@ impl ExecutionPlan {
 
     pub fn candidates(&self) -> &[ExecutionCandidate] {
         &self.candidates
+    }
+
+    /// Preserve the relative order of all remaining fallbacks. A timing
+    /// preference cannot relax explicit placement or activation.
+    pub(crate) fn prefer_measured_file_route(
+        &mut self,
+        preference: &FileExecutionPreference,
+        verified_content_id: &str,
+    ) -> bool {
+        if self.intent != ExecutionIntent::Auto
+            || verified_content_id.strip_prefix("sha256:") != Some(preference.pack_sha256.as_str())
+        {
+            return false;
+        }
+        let Some(index) = self.candidates.iter().position(|candidate| {
+            candidate.placement == preference.placement
+                && candidate.device.route.cache_key() == preference.route
+        }) else {
+            return false;
+        };
+        if index != 0 && preference.primary_only {
+            return false;
+        }
+        self.candidates[..=index].rotate_right(1);
+        true
     }
 
     pub(crate) fn restrict_to_candidate(
@@ -649,6 +756,61 @@ mod tests {
                 Some("0000:02:00.0"),
             ),
         ]
+    }
+
+    #[test]
+    fn measured_file_route_requires_the_verified_generation_physical_key_and_placement() {
+        let capabilities = vulkan_capabilities(
+            true,
+            AcceleratedPlacementCapabilities::FULL_DEVICE_AND_HYBRID,
+        );
+        let mut plan = DefaultExecutionPolicyResolver
+            .resolve(
+                ExecutionIntent::Auto,
+                AutoGpuPolicy::AllBackends,
+                capabilities,
+                &inventory(),
+            )
+            .unwrap();
+        let original = plan.clone();
+        let digest = "a".repeat(64);
+        let content_id = format!("sha256:{digest}");
+        let mut preference = FileExecutionPreference {
+            pack_sha256: digest,
+            route: plan.candidates()[3].device.route.cache_key(),
+            placement: ExecutionPlacement::Hybrid,
+            primary_only: false,
+            automatic_jobs: Some(4),
+        };
+        assert!(!plan.prefer_measured_file_route(&preference, "sha256:other"));
+        assert!(!plan.prefer_measured_file_route(&preference, &preference.pack_sha256));
+        let expected = preference.route.clone();
+        preference.route.physical_key = Some("0000:ff:00.0".to_owned());
+        assert!(!plan.prefer_measured_file_route(&preference, &content_id));
+        preference.route = expected;
+        preference.placement = ExecutionPlacement::CpuOnly;
+        assert!(!plan.prefer_measured_file_route(&preference, &content_id));
+        assert_eq!(plan, original);
+        preference.placement = ExecutionPlacement::Hybrid;
+        preference.primary_only = true;
+        assert!(!plan.prefer_measured_file_route(&preference, &content_id));
+        assert_eq!(plan, original);
+        preference.primary_only = false;
+        assert!(plan.prefer_measured_file_route(&preference, &content_id));
+        let expected = [3, 0, 1, 2, 4].map(|i| original.candidates()[i].clone());
+        assert_eq!(plan.candidates(), &expected);
+
+        let mut manual = DefaultExecutionPolicyResolver
+            .resolve(
+                ExecutionIntent::AcceleratedOnly,
+                AutoGpuPolicy::AllBackends,
+                capabilities,
+                &inventory(),
+            )
+            .unwrap();
+        let before = manual.clone();
+        assert!(!manual.prefer_measured_file_route(&preference, &content_id));
+        assert_eq!(manual, before);
     }
 
     #[test]

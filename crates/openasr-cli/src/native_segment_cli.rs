@@ -48,6 +48,12 @@ pub(super) fn transcribe_many(
         None
     };
     let context = BatchRunContext {
+        preference: crate::recommend_cli::preference(
+            native_execution_services,
+            prepared_run,
+            options,
+            files.len(),
+        ),
         punctuate: options.punctuate,
         output_dir,
         formats: options.formats,
@@ -99,7 +105,12 @@ pub(super) fn transcribe_many(
             .iter()
             .any(|f| matches!(f, ResponseFormat::Srt | ResponseFormat::Vtt))
     {
-        usize::from(options.jobs.unwrap_or(1)).clamp(1, openasr_core::NativeBackendBatch::MAX_FILES)
+        let calibrated = context
+            .preference
+            .as_ref()
+            .and_then(|hint| hint.automatic_jobs);
+        usize::from(options.jobs.or(calibrated).unwrap_or(1))
+            .clamp(1, openasr_core::NativeBackendBatch::MAX_FILES)
     } else {
         1
     };
@@ -256,6 +267,7 @@ fn batch_item_transcription_request(
         // or several explicit files) -- same command/source as the
         // single-input path in `main.rs`, just batched.
         .with_source(openasr_core::RequestSource::CliTranscribe)
+        .with_file_preference(context.preference.clone())
         .with_model_pack_path(context.model_pack_path.clone())
         .with_language(context.language.clone())
         .with_task(context.task)
@@ -2017,6 +2029,7 @@ mod tests {
         let prepared = sample_prepared_audio();
         let output_dir = PathBuf::from("/tmp/openasr-test-output");
         let context = BatchRunContext {
+            preference: None,
             punctuate: false,
             output_dir: &output_dir,
             formats: &[ResponseFormat::Text],
@@ -2048,6 +2061,7 @@ mod tests {
         let output_dir = PathBuf::from("/tmp/openasr-test-output");
         for format in [ResponseFormat::Srt, ResponseFormat::Vtt] {
             let context = BatchRunContext {
+                preference: None,
                 punctuate: true,
                 output_dir: &output_dir,
                 formats: &[format],
