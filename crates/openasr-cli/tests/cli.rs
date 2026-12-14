@@ -2300,6 +2300,72 @@ fn transcribe_multiple_files_write_per_file_outputs() {
 }
 
 #[test]
+#[ignore = "requires the public cohere-transcribe-2.0-nano:q4_k pack and room for two lanes"]
+fn native_file_window_preserves_completed_outputs_and_stops_after_write_failure() {
+    let pack = external_test_fixture_path(
+        "OPENASR_COHERE_V2_NANO_Q4_PACK",
+        "Cohere Transcribe 2 Nano Q4_K .oasr pack",
+    )
+    .expect("set OPENASR_COHERE_V2_NANO_Q4_PACK to the public pack path");
+    let inputs = TempDir::new().unwrap();
+    let files: Vec<_> = (0..4)
+        .map(|i| {
+            let path = inputs.path().join(format!("item-{i}.wav"));
+            std::fs::copy(sample_wav_fixture_path(), &path).unwrap();
+            path
+        })
+        .collect();
+    for proceed in [false, true] {
+        let destination = TempDir::new().unwrap();
+        let output = |index| destination.path().join(format!("item-{index}.wav.json"));
+        std::fs::create_dir(output(1)).unwrap();
+        let sentinel = output(1).join("keep");
+        std::fs::write(&sentinel, b"existing").unwrap();
+        let mut command = openasr();
+        command
+            .env("OPENASR_TIMING", "1")
+            .arg("transcribe")
+            .args(&files)
+            .args(["--model", "cohere-transcribe-2.0-nano:q4_k", "--model-pack"])
+            .arg(&pack)
+            .args([
+                "--offline",
+                "--no-punctuate",
+                "--jobs",
+                "2",
+                "-f",
+                "json",
+                "-o",
+            ])
+            .arg(destination.path());
+        if proceed {
+            command.arg("--continue-on-error");
+        }
+        let result = command.assert().failure();
+        let log = String::from_utf8_lossy(&result.get_output().stderr);
+        assert!(
+            log.contains("stage=cohere_v2_decode_batch lanes=2"),
+            "{log}"
+        );
+        assert_eq!(
+            log.matches("stage=request_context source=cli_transcribe")
+                .count(),
+            if proceed { 4 } else { 2 },
+            "{log}"
+        );
+        assert_eq!(std::fs::read(sentinel).unwrap(), b"existing");
+        for i in [0, 2, 3] {
+            let path = output(i);
+            assert_eq!(path.exists(), i == 0 || proceed);
+            if path.exists() {
+                let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                assert!(value["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+            }
+        }
+    }
+}
+
+#[test]
 fn transcribe_jobs_is_bounded_and_only_valid_for_batches() {
     let input = sample_wav_fixture_path();
     for jobs in ["0", "9"] {
