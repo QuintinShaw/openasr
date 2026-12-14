@@ -473,6 +473,27 @@ fn saved_profiles_are_bounded_scoped_and_replaceable() {
 }
 
 #[test]
+fn each_recommended_asr_family_offers_a_bounded_file_probe() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let services = NativeExecutionServices::for_local_process().unwrap();
+    let devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let mut seen = 0;
+    for model in catalog.models.iter().filter(|m| eligible(m)) {
+        let (routes, limit) = routes_for(&services, model, &devices)
+            .unwrap_or_else(|| panic!("no CPU preview for {}", model.id));
+        assert_eq!(routes.len(), 1);
+        assert!(
+            (2..=openasr_core::NativeBackendBatch::MAX_FILES).contains(&limit),
+            "{}",
+            model.id
+        );
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+#[test]
 fn bundled_probes_cover_the_public_catalog_without_mismatched_languages() {
     let tmp = tempfile::tempdir().unwrap();
     let catalog = openasr_core::load_embedded_signed_catalog(tmp.path()).unwrap();
@@ -623,6 +644,25 @@ fn claims_of_complete_comparisons_must_match_the_current_routes() {
     assert!(probe::target(&devices, &devices[0]).is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cpu_admission_can_require_more_memory_than_peak_rss() {
+    let forecast = forecast::Forecast::load();
+    let cpu = device(ExecutionProvider::Cpu, 0, None);
+    let fits = |host| {
+        forecast::Limits {
+            host,
+            pack_bytes: 1,
+            digest: "cc882c5a02327d1e353ab781e8f3943c42b87098fbc15240f28ecd547b9d0782",
+            forecast: &forecast,
+        }
+        .fits(&cpu, Some(2_259_386_368), None)
+    };
+    assert_eq!(fits(Some(3 * (1 << 30) * 3 / 4)), Some(false));
+    assert_eq!(fits(Some(4 * (1 << 30) * 3 / 4)), Some(true));
+    assert_eq!(fits(None), None);
+}
+
 #[test]
 fn short_audio_references_are_unique_public_pack_measurements() {
     let home = tempfile::tempdir().unwrap();
@@ -647,10 +687,14 @@ fn short_audio_references_are_unique_public_pack_measurements() {
         .filter(|l| !l.starts_with('#'))
     {
         let fields: Vec<_> = line.split('\t').collect();
-        let [group, digest, rate, peak, dedicated] = fields.as_slice() else {
+        let [group, digest, rate, peak, dedicated, reservation @ ..] = fields.as_slice() else {
             panic!("bad reference row: {line}");
         };
         assert!(groups.contains(group));
+        assert!(reservation.len() <= 1);
+        if let [bytes] = reservation {
+            assert!(bytes.parse::<u64>().unwrap() > 0);
+        }
         assert!(
             seen.insert((*group, *digest)) && packs.contains(digest),
             "{line}"

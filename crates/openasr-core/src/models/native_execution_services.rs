@@ -2904,9 +2904,9 @@ impl NativeExecutionServices {
             .ok()?;
         let limit = self
             .offline_dispatch()
-            .shared_slice_limit(&family)
-            .unwrap_or(1);
-        Some((plan, limit.min(crate::NativeBackendBatch::MAX_FILES)))
+            .offline_batching(&family, None)
+            .file_limit();
+        Some((plan, limit))
     }
 
     pub fn policy_resolver(&self) -> &Arc<dyn ExecutionPolicyResolver> {

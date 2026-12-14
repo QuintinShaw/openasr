@@ -1,7 +1,7 @@
-//! Real-pack end-to-end equivalence for the concurrent long-audio slice
+//! Real-pack checks for offline file windows and the concurrent long-audio slice
 //! pipeline (P1): decoding the SAME recording with the pipeline width forced to
 //! 1 (serial), forced to 4 (concurrent), and left to the carry-gated default
-//! (env unset; concurrent for this carry-disabled run) must produce a
+//! (env unset, serial) must produce a
 //! byte-identical transcript.
 //!
 //! Isolating the concurrency variable: the production serial path threads a
@@ -28,8 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use openasr_core::{
-    ExecutionTarget, LongFormMode, LongFormOptions, NativeBackend, NativeExecutionServices,
-    TranscriptionBackend, TranscriptionRequest,
+    BackendError, ExecutionTarget, LongFormMode, LongFormOptions, NativeBackend,
+    NativeBackendBatch, NativeExecutionServices, RequestSource, TranscriptionBackend,
+    TranscriptionRequest,
 };
 
 /// The pipeline width is read from a process-global env var, so the two runs
@@ -70,15 +71,16 @@ fn resolve_real_pack() -> PathBuf {
     path
 }
 
-fn longform_audio() -> PathBuf {
+fn fixture_audio(name: &str) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("openasr-core lives under crates/openasr-core")
-        .join("fixtures/longform_en_zh.wav");
+        .join("fixtures")
+        .join(name);
     assert!(
         path.is_file(),
-        "longform_en_zh.wav fixture missing at {}",
+        "audio fixture missing at {}",
         path.display()
     );
     path
@@ -97,8 +99,7 @@ fn carry_light_multi_slice_options() -> LongFormOptions {
 }
 
 /// `width` `Some(n)` pins `OPENASR_SLICE_PIPELINE_WIDTH=n`; `None` leaves the
-/// variable unset so the run exercises the carry-gated default (this is a
-/// carry-disabled run, so the default takes the concurrent pipeline).
+/// variable unset to exercise the default serial pipeline.
 fn transcribe_with_width(
     backend: &NativeBackend,
     pack: &Path,
@@ -130,7 +131,7 @@ fn transcribe_with_width(
             fixtures/longform_en_zh.wav"]
 fn concurrent_width_matches_serial_width_byte_for_byte() {
     let pack = resolve_real_pack();
-    let audio = longform_audio();
+    let audio = fixture_audio("longform_en_zh.wav");
     let backend = NativeBackend::new(Arc::new(
         NativeExecutionServices::for_local_process().expect("test execution services"),
     ));
@@ -151,14 +152,64 @@ fn concurrent_width_matches_serial_width_byte_for_byte() {
          byte-identical; the only difference between the runs is concurrency"
     );
 
-    // Env unset: the shipping default for this carry-disabled run, which takes
-    // the concurrent pipeline via the carry-gated default width. Its transcript
-    // must still match the serial reference byte for byte.
+    // An unset width must still match the explicit serial reference.
     let default_run = transcribe_with_width(&backend, &pack, &audio, None);
 
     assert_eq!(
         serial, default_run,
-        "the carry-gated default (env unset, carry-disabled run -> concurrent) must \
-         stay byte-identical to the explicit serial run"
+        "the default must stay byte-identical to the explicit serial run"
     );
+}
+
+#[test]
+#[ignore = "requires OPENASR_SLICE_PIPELINE_REAL_PACK (Moonshine Tiny Q8_0) and RAM for two lanes"]
+fn file_windows_preserve_order_and_tail_controls() {
+    let _lock = PIPELINE_WIDTH_ENV_LOCK.lock().expect("pipeline width lock");
+    assert!(std::env::var_os(SLICE_PIPELINE_WIDTH_ENV).is_none());
+    let pack = resolve_real_pack();
+    let backend = NativeBackend::new(Arc::new(
+        NativeExecutionServices::for_local_process().expect("test execution services"),
+    ));
+    let clips = ["jfk.wav", "en_zh_mixed.wav"].map(fixture_audio);
+    let request = |index: usize| {
+        TranscriptionRequest::new(&clips[index % clips.len()], MODEL_ID)
+            .with_source(RequestSource::CliTranscribe)
+            .with_model_pack_path(Some(pack.clone()))
+            .with_execution_target(Some(ExecutionTarget::Cpu))
+            .with_punctuation(false)
+    };
+    let serial = [0, 1].map(|index| backend.transcribe(request(index)).unwrap().text);
+    assert_ne!(serial[0], serial[1]);
+
+    let mut batch = NativeBackendBatch::default();
+    let limit = NativeBackendBatch::MAX_FILES;
+    for count in [limit + 1, 2 * limit + 1] {
+        let files = (0..count).map(request).collect();
+        let texts: Vec<_> = backend
+            .transcribe_batch_items(&mut batch, files)
+            .map(|result| result.unwrap().text)
+            .collect();
+        assert!((2..=limit).contains(&batch.last_file_window()));
+        assert_eq!(texts.len(), count);
+        for (index, text) in texts.iter().enumerate() {
+            assert_eq!(text, &serial[index % serial.len()], "file {index}");
+        }
+    }
+
+    let files: Vec<_> = (0..=limit).map(request).collect();
+    files[limit].execution_context.control.request_cancel();
+    let mut results = backend.transcribe_batch_items(&mut batch, files);
+    for index in 0..limit {
+        assert_eq!(
+            results.next().unwrap().unwrap().text,
+            serial[index % serial.len()]
+        );
+    }
+    assert!(matches!(
+        results.next(),
+        Some(Err(BackendError::TranscriptionCanceled))
+    ));
+    assert!(results.next().is_none());
+    drop(results);
+    assert_eq!(batch.last_file_window(), 1);
 }

@@ -439,12 +439,21 @@ did before it was caught.
   from the canonical architecture descriptor facets and compares it with the
   on-disk tree. **A new family's executor added without a descriptor row turns
   CI red**; there is no parallel classification table or exemption escape hatch.
-- `k2_registered_families_reference_a_resident_cache` then requires every
-  descriptor-derived family to reference a resident-cache primitive in its own
-  module. The audit parses production Rust syntax (excluding comments, imports,
-  and test-only code); shared `NativeExecutionServices` ownership, content-id
-  eviction, and prepared-runtime reuse are module invariants, not per-family
-  declaration fields.
+- `k2_registered_families_reference_a_resident_cache` requires each ASR
+  module to use `AdmittedPinnedRuntimeActorCheckoutPool` in production
+  code. The pool waits on a busy offline owner and retains the checkout
+  through commit or rollback. Imports, comments and test code do not count.
+- The executor's `offline_batching` policy is shared by calibration and
+  dispatch. Keep the pooled default for request-local state. Use
+  `CapacityKeyed` for keys that include `Seq2SeqResidentCapacity` so
+  different file lengths can reuse a binding. Only declare `SharedDecoder`
+  after verifying a single weight owner, independent rows, cancellation and
+  group limits. Server concurrency has a separate contract.
+- Record a baseline for the [offline memory comparison](design/offline-memory.md)
+  in the [family audit](model-audits/TEMPLATE.md). For a fix, replay the
+  failing case with the same pack, backend, inputs and file limit. Reuse
+  measurements for unchanged paths. Expand coverage for a new execution
+  path or an unresolved difference. State which cases ran on hardware.
 - Per-family byte-identity of a **cache hit vs a fresh build** is proved by that
   family's own dev-pack e2e test (`resident_*_cache_reuse_across_consecutive_calls_stays_byte_identical`),
   which the static K2 gate backstops.

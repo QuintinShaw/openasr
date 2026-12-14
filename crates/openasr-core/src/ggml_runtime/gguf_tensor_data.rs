@@ -19,6 +19,93 @@ const GGUF_MAX_WEIGHT_TENSOR_RANK: usize = 4;
 const GGML_TYPE_F32: i32 = 0;
 const GGML_TYPE_F16: i32 = 1;
 
+/// Host payload tied to the checked, already-open pack generation.
+/// Transforms and non-native layouts own their result. Cloning a view pins
+/// only the original mapping, independently of the reader's lifetime.
+#[derive(Debug, Clone)]
+pub(crate) struct HostTensor<T>(HostStorage<T>);
+
+pub(crate) type HostF16Bits = HostTensor<u16>;
+pub(crate) type HostTensorBytes = HostTensor<u8>;
+
+#[derive(Debug, Clone)]
+enum HostStorage<T> {
+    Mapped(Arc<Mmap>, std::ops::Range<usize>),
+    Owned(Arc<[T]>),
+}
+
+impl<T> From<Vec<T>> for HostTensor<T> {
+    fn from(values: Vec<T>) -> Self {
+        Self(HostStorage::Owned(values.into()))
+    }
+}
+
+impl<T> From<Arc<[T]>> for HostTensor<T> {
+    fn from(values: Arc<[T]>) -> Self {
+        Self(HostStorage::Owned(values))
+    }
+}
+
+impl HostF16Bits {
+    /// The reader maps from byte zero, so file offsets have the same u16
+    /// alignment as their mapped addresses. The actual read still validates
+    /// the shape, type, extent and native slice before producing a view.
+    pub(crate) fn can_map(tensor: &GgufTensorMetadata) -> bool {
+        cfg!(target_endian = "little")
+            && tensor.ggml_type == GGML_TYPE_F16
+            && tensor.offset_bytes.is_multiple_of(2)
+            && tensor.num_elements().and_then(|n| n.checked_mul(2)) == Some(tensor.size_bytes)
+    }
+}
+
+impl<T> HostTensor<T> {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match &self.0 {
+            HostStorage::Owned(values) => std::mem::size_of_val(&values[..]),
+            HostStorage::Mapped(..) => 0,
+        }
+    }
+}
+
+impl std::ops::Deref for HostF16Bits {
+    type Target = [u16];
+
+    fn deref(&self) -> &[u16] {
+        match &self.0 {
+            HostStorage::Owned(values) => values,
+            HostStorage::Mapped(mmap, range) => native_f16_bits(&mmap[range.clone()])
+                .expect("validated F16 view has a stable mapped address and length"),
+        }
+    }
+}
+
+impl std::ops::Deref for HostTensorBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            HostStorage::Owned(values) => values,
+            HostStorage::Mapped(mmap, range) => &mmap[range.clone()],
+        }
+    }
+}
+
+impl<T: PartialEq> PartialEq for HostTensor<T>
+where
+    Self: std::ops::Deref<Target = [T]>,
+{
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+fn native_f16_bits(bytes: &[u8]) -> Option<&[u16]> {
+    // SAFETY: any bit pattern is valid for u16. Borrow exactly the input
+    // lifetime and reject partial, unaligned or non-native views.
+    let (prefix, aligned, suffix) = unsafe { bytes.align_to::<u16>() };
+    (cfg!(target_endian = "little") && prefix.is_empty() && suffix.is_empty()).then_some(aligned)
+}
+
 fn try_copy_tensor_slice<T: Copy>(
     path: &Path,
     tensor_name: &str,
@@ -406,11 +493,57 @@ impl GgufTensorDataReader {
         Ok(values)
     }
 
+    /// Retain the validated block representation without dequantizing or
+    /// allocating an intermediate host tensor for a later arena upload.
+    pub(crate) fn host_weight_bytes_by_name(
+        &self,
+        tensor_name: &str,
+    ) -> Result<HostTensorBytes, GgufTensorDataReadError> {
+        let payload = self.host_tensor_bytes_by_name(tensor_name)?;
+        let checked = self.weight_tensor_payload_from_host(payload)?;
+        let end = payload.start + checked.bytes.len();
+        Ok(HostTensor(HostStorage::Mapped(
+            self.backing_mmap(),
+            payload.start..end,
+        )))
+    }
+
+    pub(crate) fn host_tensor_f16_bits_by_name(
+        &self,
+        tensor_name: &str,
+        expected_shape: &[u64],
+    ) -> Result<HostF16Bits, GgufTensorDataReadError> {
+        let payload = self.host_tensor_bytes_by_name(tensor_name)?;
+        match self.f16_bits_from_payload(payload, expected_shape)? {
+            std::borrow::Cow::Borrowed(bits) => {
+                let end = payload.start + std::mem::size_of_val(bits);
+                Ok(HostTensor(HostStorage::Mapped(
+                    self.backing_mmap(),
+                    payload.start..end,
+                )))
+            }
+            std::borrow::Cow::Owned(values) => Ok(values.into()),
+        }
+    }
+
     fn host_tensor_f16_bits_copy_from_payload(
         &self,
         payload: GgufHostTensorPayload<'_>,
         expected_shape: &[u64],
     ) -> Result<Vec<u16>, GgufTensorDataReadError> {
+        match self.f16_bits_from_payload(payload, expected_shape)? {
+            std::borrow::Cow::Borrowed(values) => {
+                try_copy_tensor_slice(self.tensor_index.path(), &payload.metadata.name, values)
+            }
+            std::borrow::Cow::Owned(values) => Ok(values),
+        }
+    }
+
+    fn f16_bits_from_payload<'a>(
+        &self,
+        payload: GgufHostTensorPayload<'a>,
+        expected_shape: &[u64],
+    ) -> Result<std::borrow::Cow<'a, [u16]>, GgufTensorDataReadError> {
         validate_expected_shape(payload.metadata, expected_shape, self.tensor_index.path())?;
         validate_tensor_type(payload.metadata, GGML_TYPE_F16, self.tensor_index.path())?;
         validate_typed_tensor_storage(payload.metadata, 2, self.tensor_index.path())?;
@@ -424,16 +557,11 @@ impl GgufTensorDataReader {
             }
         })?;
 
-        if cfg!(target_endian = "little") {
-            // F16 is stored as raw little-endian bits; keep it lossless.
-            let (prefix, aligned, suffix) = unsafe { payload.bytes.align_to::<u16>() };
-            if prefix.is_empty() && suffix.is_empty() && aligned.len() == num_elements_usize {
-                return try_copy_tensor_slice(
-                    self.tensor_index.path(),
-                    &payload.metadata.name,
-                    aligned,
-                );
-            }
+        if HostF16Bits::can_map(payload.metadata)
+            && let Some(bits) = native_f16_bits(payload.bytes)
+            && bits.len() == num_elements_usize
+        {
+            return Ok(std::borrow::Cow::Borrowed(bits));
         }
 
         let mut values = try_reserve_tensor_vec::<u16>(
@@ -447,7 +575,7 @@ impl GgufTensorDataReader {
                 .chunks_exact(2)
                 .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]])),
         );
-        Ok(values)
+        Ok(std::borrow::Cow::Owned(values))
     }
 
     fn host_tensor_f32_copy_dequantized_from_payload(
@@ -1632,6 +1760,44 @@ mod tests {
             .host_tensor_bytes_copy_by_name("encoder.f32")
             .expect("materialize bytes");
         assert_eq!(bytes.len(), 8);
+
+        let view = reader
+            .host_tensor_f16_bits_by_name("encoder.f16", &[2])
+            .expect("bind native F16 values");
+        assert_eq!(&*view, f16);
+        if cfg!(target_endian = "little") {
+            assert_eq!(view.as_ptr().cast::<u8>(), f16_payload.bytes.as_ptr());
+            assert_eq!(view.retained_bytes(), 0);
+        }
+        assert!(
+            reader
+                .host_tensor_f16_bits_by_name("encoder.f16", &[1])
+                .is_err()
+        );
+        assert!(
+            reader
+                .host_tensor_f16_bits_by_name("encoder.f32", &[2])
+                .is_err()
+        );
+        let pinned = view.clone();
+        drop(view);
+        drop(reader);
+        assert_eq!(&*pinned, f16);
+    }
+
+    #[test]
+    fn host_f16_bits_reject_partial_views_and_charge_transformed_storage() {
+        let bytes = [0; 6];
+        assert!(super::native_f16_bits(&bytes[..3]).is_none());
+        assert!(
+            super::native_f16_bits(&bytes[..4]).is_none()
+                || super::native_f16_bits(&bytes[1..5]).is_none()
+        );
+        let owned = super::HostF16Bits::from(vec![0x3c00, 0x3800]);
+        let shared = owned.clone();
+        assert_eq!(owned.retained_bytes(), 4);
+        assert_eq!(owned.as_ptr(), shared.as_ptr());
+        assert_eq!(&*shared, &[0x3c00, 0x3800]);
     }
 
     #[test]
@@ -1663,6 +1829,11 @@ mod tests {
             }
         );
         assert_eq!(payload.bytes, q8_row.as_slice());
+        let shared = reader.host_weight_bytes_by_name("llm.q8").unwrap();
+        assert_eq!(shared.retained_bytes(), 0);
+        assert_eq!(shared.as_ptr(), payload.bytes.as_ptr());
+        drop(reader);
+        assert_eq!(&shared[..], q8_row.as_slice());
     }
 
     #[test]

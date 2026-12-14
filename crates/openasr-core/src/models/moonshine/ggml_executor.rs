@@ -42,7 +42,7 @@ use crate::models::device_greedy_token::DeviceGreedyStepOutputMode;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrPreparedAudioView, GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
-    GgmlAsrViewExecutor,
+    GgmlAsrViewExecutor, OfflineBatching, OfflineWeightKey,
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT, build_seq2seq_streaming_session,
@@ -978,6 +978,14 @@ fn audio_duration_seconds(prepared_audio: &GgmlAsrPreparedAudioView) -> f32 {
 }
 
 impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
+    fn offline_batching(
+        &self,
+        _family: &crate::GgmlFamilyAdapterDescriptor,
+        _weights: Option<&OfflineWeightKey>,
+    ) -> OfflineBatching {
+        OfflineBatching::CapacityKeyed
+    }
+
     fn adapter_binding_strategy(
         &self,
     ) -> crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy {

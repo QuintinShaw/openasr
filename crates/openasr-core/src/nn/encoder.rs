@@ -1195,8 +1195,10 @@ where
                 .map_err(|source| map_err("ggml_add(sanm_ffn_up_bias)", source))
         },
         |graph, value| {
+            // SANM can produce a finite F32 result above 65,504 even when
+            // both operands fit in F16. Keep this projection in range.
             let down = graph
-                .mul_mat(weights.ffn_down_weight, value)
+                .mul_mat_preserving_f32_range(weights.ffn_down_weight, value)
                 .map_err(|source| map_err("ggml_mul_mat(sanm_ffn_down)", source))?;
             graph
                 .add(down, weights.ffn_down_bias)

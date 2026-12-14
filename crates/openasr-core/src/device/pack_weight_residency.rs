@@ -203,6 +203,38 @@ impl Drop for PackWeightResidencyInner {
     }
 }
 
+pub(crate) type PackWeightResidencies = HashMap<PackWeightResidencyKey, PackWeightResidencyEntry>;
+
+/// Both activation and binding must join the same live charge. On a miss,
+/// retain the table lock through the new forecast or commitment so last-drop
+/// and re-acquire cannot race the quote. Always lock this table before accounts.
+pub(super) fn join_pack_weight_residency(
+    table: &mut PackWeightResidencies,
+    key: &PackWeightResidencyKey,
+    bytes: u64,
+) -> Result<Option<PackWeightResidencyHandle>, MemoryPlanningError> {
+    if let Some(entry) = table.get(key) {
+        // Check before upgrading. Dropping a last strong reference while
+        // holding the table lock would re-enter release_pack_weight_residency.
+        if entry.charged_bytes != bytes && entry.live.strong_count() != 0 {
+            return Err(MemoryPlanningError::ReservationLedgerCorrupted {
+                domain: key.domain.clone(),
+            });
+        }
+        if let Some(inner) = entry.live.upgrade() {
+            return Ok(Some(PackWeightResidencyHandle {
+                inner,
+                #[cfg(test)]
+                charged_bytes: bytes,
+            }));
+        }
+    }
+    // A last drop may be waiting on this lock. Refund its stale generation
+    // before charging the replacement, even on a one-mapping budget.
+    drop(table.remove(key));
+    Ok(None)
+}
+
 impl DeviceMemoryBrokerSet {
     /// Acquire shared residency for an exact, already-open pack mapping.
     ///
@@ -264,33 +296,10 @@ impl DeviceMemoryBrokerSet {
             .pack_weight_residencies
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = table.get(&key)
-            && let Some(inner) = entry.live.upgrade()
-        {
-            if entry.charged_bytes != bytes {
-                // Same mapping must not be re-quoted at a different size;
-                // that would mean two readers disagreed on mmap.len().
-                return Err(MemoryPlanningError::ReservationLedgerCorrupted {
-                    domain: key.domain.clone(),
-                });
-            }
-            inner.record_receipt_reuse();
-            return Ok((
-                PackWeightResidencyHandle {
-                    inner,
-                    #[cfg(test)]
-                    charged_bytes: bytes,
-                },
-                0,
-            ));
-        }
-
-        // Dead weak (last owner Drop in flight or finished without removing yet)
-        // or missing key: refund any stale reservation **before** quoting a new
-        // one. Otherwise last-drop/reacquire overlap double-counts policy peak
-        // and can fail-closed while physical residency is only one mapping.
-        if let Some(mut stale) = table.remove(&key) {
-            drop(stale.reservation.take());
+        if let Some(resident) = join_pack_weight_residency(&mut table, &key, bytes)? {
+            drop(table);
+            resident.record_receipt_reuse();
+            return Ok((resident, 0));
         }
 
         // First live owner (or re-acquire after last drop): reserve under the
@@ -501,8 +510,7 @@ impl DeviceMemoryBrokerSet {
     }
 }
 
-pub(crate) fn empty_pack_weight_residency_table()
--> Mutex<HashMap<PackWeightResidencyKey, PackWeightResidencyEntry>> {
+pub(crate) fn empty_pack_weight_residency_table() -> Mutex<PackWeightResidencies> {
     Mutex::new(HashMap::new())
 }
 
@@ -538,6 +546,93 @@ mod tests {
             domain: MemoryDomainKey::SystemMemory,
             mapping_identity: PackWeightMappingIdentity::from_raw_for_test(id),
         }
+    }
+
+    #[test]
+    fn later_activations_pin_only_the_exact_committed_mapping() {
+        use crate::device::execution_memory::{DeviceMemoryUsage, MappingEnvelopeSource};
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            minimum_headroom_bytes: 0,
+            maximum_owned_basis_points: 10_000,
+        }));
+        let snap = snapshot(GIB / 4, GIB);
+        let host = MemoryDomainKey::SystemMemory;
+        let activate = |id, size, cohort, snap| {
+            broker.open_mapping_envelope(
+                snap,
+                MappingEnvelopeSource::for_test(id, size),
+                MemoryReservationCohortId::new(cohort),
+                "candidate".into(),
+                None,
+                RuntimeOwnerPlacement::HostNeutral,
+            )
+        };
+        let forecast = activate(1, GIB, 1, snap).unwrap();
+        // A different cohort cannot use an uncommitted forecast.
+        assert!(matches!(
+            activate(1, GIB, 2, snap),
+            Err(MemoryPlanningError::DeviceBudgetExceeded { .. })
+        ));
+        let (bound, _) = broker
+            .acquire_pack_weight_residency(
+                key(1),
+                GIB,
+                snap,
+                Some(MemoryReservationCohortId::new(1)),
+            )
+            .unwrap();
+        drop(forecast);
+        let generation = bound.generation();
+        let next = activate(1, GIB, 2, snap).unwrap();
+        drop(bound);
+        assert_eq!(broker.usage(&host).pending_bytes, 0);
+        assert_eq!(broker.usage(&host).committed_bytes, GIB);
+        assert!(matches!(
+            activate(2, GIB, 3, snap),
+            Err(MemoryPlanningError::DeviceBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            activate(1, GIB / 2, 3, snap),
+            Err(MemoryPlanningError::ReservationLedgerCorrupted { .. })
+        ));
+        assert!(matches!(
+            activate(
+                1,
+                GIB,
+                3,
+                DeviceMemorySnapshot {
+                    confidence: MemoryObservationConfidence::Unknown,
+                    ..snap
+                }
+            ),
+            Err(MemoryPlanningError::MemoryObservationUnavailable { .. })
+        ));
+        let (joined, added) = broker
+            .acquire_pack_weight_residency(
+                key(1),
+                GIB,
+                snap,
+                Some(MemoryReservationCohortId::new(2)),
+            )
+            .unwrap();
+        assert_eq!((joined.generation(), added), (generation, 0));
+        drop(next);
+        assert_eq!(broker.usage(&host).committed_bytes, GIB);
+        drop(joined);
+        assert_eq!(broker.usage(&host), DeviceMemoryUsage::default());
+
+        broker
+            .inject_dead_pack_weight_residency_with_live_reservation_for_test(
+                key(1),
+                GIB,
+                snapshot(GIB, GIB),
+            )
+            .unwrap();
+        let fresh = activate(1, GIB, 4, snap).unwrap();
+        assert_eq!(broker.usage(&host).committed_bytes, 0);
+        assert_eq!(broker.usage(&host).pending_bytes, GIB);
+        drop(fresh);
+        assert_eq!(broker.usage(&host), DeviceMemoryUsage::default());
     }
 
     #[test]

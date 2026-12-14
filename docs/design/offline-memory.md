@@ -2,11 +2,50 @@
 
 ## Ownership
 
-In a fresh service an offline slice worker encountering a busy exclusive owner waits for it. The pool will not create a second set of weights just to overlap slices of that recording. The key still includes the verified pack generation, execution lane and executor configuration. Different keys, separate processes and independent server sessions can require independent allocations. Existing idle instances can still be used.
+In a fresh service, offline file and slice workers wait for a busy exclusive owner of the same key. The pool will not create a second set of weights just to overlap those requests. The key still includes the verified pack generation, execution lane and executor configuration. Different keys, separate processes and independent server sessions can require independent allocations. Existing idle instances can still be used.
 
 The checkout belongs to its execution attempt through commit or rollback. Re-entering a claimed key from that attempt fails immediately to avoid waiting on its own pending return. Physical disposal still holds the original instance permit. Cancellation, allocation policy and server instance limits continue to apply.
 
 A single owner can serialize model work while the audio pipeline overlaps other stages. [Cohere Transcribe 2](../model-audits/cohere-transcribe-v2.md) can also execute multiple decoder rows at once. Additional activations, KV rows, audio, scratch space and driver state can all increase the process peak.
+
+### Verify what the weights occupy
+
+Set `OPENASR_TIMING=1` to inspect local diagnostic events. The pinned pool reports `stage=actor_checkout` with the worker name and its process-local thread ID. Repeated checkouts of the same worker and thread identify a reused actor. This also covers Dolphin and X-ASR, which use their own weight storage. A model can have separate actors for different stages. Count distinct IDs per stage within one process. A new ID can indicate a replacement after eviction, so the cumulative count alone cannot tell you how many copies were live together.
+
+A new pack-wide ggml context reports `stage=weight_binding`. A `DeviceCopied` binding has a backend allocation. A `HostImported` binding refers to an open mapping. Two stages can have different thread-affine contexts and still use the same pages. On a broker-managed host import, check `stage=weight_residency` for the incremental mapping charge. A second live use of that mapping adds zero. An unsuccessful import can release its reservation and fall back to a copy. Check the resulting binding as well as the reservation.
+
+A later file can activate the same mapping while an idle actor still owns it. Admission pins that live SystemMemory lease until the handoff finishes. A forecast that has not yet become a binding only covers the original reservation cohort. Reopening the path creates a separate mapping, even for identical content. Device copies, conversions and workspaces keep their own charges. To check this distinction, run two files with the same verified pack and a host budget large enough for one binding plus its workspace, but too small for a second binding.
+
+These events do not count session buffers, tensor conversions, driver storage or every model-specific arena. Compare them with process and device peaks for the same inputs. Independent requests, streaming sessions and server concurrency retain their own limits. Setting the server session limit to eight does not make a decoder process eight rows together.
+
+Whisper keeps compatible FP16 and quantized tensor ranges in the verified source mapping. A prepared runtime that retains such ranges also keys on the open file identity. Typed FP16 views require native little-endian layout and alignment. Conversions and transposes that need storage use owned buffers and their own memory estimate. Models can use the same reader and ownership checks without depending on Whisper.
+
+## How a file window is sized
+
+A CLI command or one call to `NativeBackend::transcribe_batch_items` can span multiple windows of up to eight short recordings each. Core pins the prepared audio, checks that the open pack generation and request options match, and asks the selected executor for its offline policy. The windows preserve file order. A file worker cannot also run a parallel slice pipeline.
+
+| Executor policy | Decoder memory | File execution |
+| --- | --- | --- |
+| Serial | One request | Default for unknown and public compatibility executors |
+| Pooled | Each clip's own length | An exclusive actor can serve multiple files in turn |
+| CapacityKeyed | Stable short-clip envelope | Different lengths can reuse an actor whose key includes decoder capacity |
+| SharedDecoder | Common shape and independent rows | Only this policy can count one weight binding for a whole group |
+
+A stable envelope bounds allocation. Each recording keeps its own sample count and attention mask. The same ceiling applies to serial files, partial windows and an explicit `--segment-mode off`. Active long-form processing uses its configured chunk limit. Subtitle and speaker requests retain serial execution. When forced alignment is necessary, Core unloads idle ASR owners before starting the aligner to leave room for its weights. The next file can need a fresh ASR binding. New built-ins use pooled execution by default. [The onboarding checks](../MODEL_ONBOARDING.md#ci-gate-k2--every-ggml-executor-family-is-checked) cover the actor pool and capacity-sensitive keys.
+
+The window estimate leaves 512 MiB free and budgets at least 256 MiB per worker. The pooled policies charge at least the mapped pack size per worker because different actor keys may need separate bindings. A shared decoder charges the pack once unless the same service has an idle owner for that content and execution lane. A cache hit at planning time grants no permission to allocate. If the owner is gone at checkout, admission runs again.
+
+The estimate uses the tighter available budget for RAM and device memory. On unified memory the same physical memory can back both. Missing host data, or missing device data on a dedicated route, keeps the window at one. The single request still goes through the normal memory checks. Driver allocations and the operating system can change the observed peak.
+
+With `OPENASR_TIMING=1`, compare the ceiling in `stage=offline_window`, files dispatched in `stage=file_window`, and actual decoder rows in `stage=cohere_v2_decode_batch`. A window of eight files can still have a decoder width of one. Measure throughput separately.
+
+### Verification on the 2026-12-14 catalog
+
+The 78 public ASR packs used three policies. The trace showed 35 pooled, 37 capacity-keyed and six shared-decoder packs. Only the six Cohere Transcribe 2 and Nano packs combined decoder rows. A larger file window alone does not imply a throughput gain.
+
+On Linux CPU, 41 packs spanning all 15 families ran 17 files each with a limit of eight, leaving a one-file tail. The 1,015 actor checkouts used one thread ID per worker stage within each process. All 697 outputs matched the runs before adding the checkout trace. This checks reuse across windows, including the tail. It does not establish constant workspace size.
+
+For the long-recording check, compare the same input and chunk limit with the source at `0aaaa8c8`. All 78 packs matched the baseline JSON at each of the two chunk limits (one and two). Changing the limit changed the transcript for 35 packs on both builds. Keep the chunk limit fixed when comparing revisions.
 
 ## Masked attention rows
 

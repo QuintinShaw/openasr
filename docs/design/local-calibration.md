@@ -41,7 +41,7 @@ RTF is processing seconds per audio second. An RTF of 0.2 means about 2 seconds 
 
 A `measured` value comes from a local probe of the same pack. An `estimated` rate uses CPU interpolation or local measurements on other packs. A `reference` value comes from a short-audio run on the reference machine. `catalog` uses pack metadata where a provider-specific result is missing. `unknown` means there is no usable value.
 
-The host budget takes the lower of the existing host recommendation budget and 90% of current available RAM when both are known. The host comparison covers the greater of pack size and peak RSS. A discrete GPU also needs space within 90% of its reported available memory for the larger of the reference process peak for this pack and the local broker observation. Keep host and GPU figures separate. Adding Metal allocation size to process RSS can double-count unified memory. The broker is sampled every 10 ms. It excludes pending allocations and driver or library memory outside the broker. Both sampling and reference hardware limit the accuracy of these figures. Actual execution still checks resource admission.
+The host budget takes the lower of the existing host recommendation budget and 90% of current available RAM when both are known. The host comparison uses the maximum of pack size, peak RSS and any known lower bound on host reservations. A discrete GPU also needs space within 90% of its reported available memory for the larger of the reference process peak for this pack and the local broker observation. Keep host and GPU figures separate. Adding Metal allocation size to process RSS can double-count unified memory. The broker is sampled every 10 ms. It excludes pending allocations and driver or library memory outside the broker. Both sampling and reference hardware limit the accuracy of these figures. Actual execution still checks resource admission.
 
 ## What changes after calibration
 
@@ -59,7 +59,7 @@ The first use of each group size on a discrete Windows Vulkan device can take lo
 
 The timed check compares a repeated clip and a second group that alternates English and Mandarin when supported. It checks admitted file count and every output against the serial text. The slower group must improve RTF by more than 10% over the current choice. A candidate must stay within the serial peak plus the larger of 25% and 128 MiB, for both host RSS and tracked dedicated allocations where applicable. Failure to verify memory keeps the smaller group.
 
-The runtime rechecks available resources, input count, the verified pack and the actual route. An explicit `--jobs 1` requests serial files. Higher `--jobs` values set a ceiling of up to eight. The executor can split a group. Some models share resident weights while executing one inference at a time. Cohere Transcribe 2 and Nano also share compatible decoder work. Grouping can change numerical results or delay the first file. See [file batch behavior](../AGENT_INTEGRATION.md#local-file-batches) and [memory measurements](offline-memory.md).
+The runtime rechecks available resources, input count, the verified pack and the actual route. An explicit `--jobs 1` requests serial files. Higher `--jobs` values set a ceiling of up to eight. The executor can split a group. The probe and file dispatcher use the same executor limit for every built-in ASR model. Exclusive runtimes can reuse weights while executing one inference at a time. Cohere Transcribe 2 and Nano can also share compatible decoder work. Grouping can change numerical results or delay the first file. See [file batch behavior](../AGENT_INTEGRATION.md#local-file-batches) and [memory measurements](offline-memory.md).
 
 Preferences only apply to ordinary short recordings up to 30 seconds. Explicit pack paths, forced languages, custom segmentation, translation, diarization, adapters, subtitles, extra punctuation stages and benchmark runs keep their own behavior. The probe does not increase the number of simultaneous slices in a long recording. Server limits and Desktop preferences are independent.
 
@@ -69,13 +69,15 @@ The CLI stores the pack ID and digest, a timestamp, a fingerprint and numerical 
 
 ## Forecast method
 
-The [reference table](../../crates/openasr-cli/src/recommend_cli/short-audio.tsv) keys every observation by provider or CPU platform and the exact catalog pack SHA-256. Linux CPU points use 2, 4 and 8 available logical processors where all three are present. The `linux` group is the eight-processor reference. Between adjacent points, interpolate log RTF against log processor count. Outside the range, use the nearest endpoint. Keep the largest observed RSS. CPU count alone cannot identify the machine's compute or memory speed.
+The [reference table](../../crates/openasr-cli/src/recommend_cli/short-audio.tsv) keys every observation by provider or CPU platform and the exact catalog pack SHA-256. Linux CPU points use 2, 4 and 8 available logical processors where all three are present. The `linux` group is the eight-processor reference. Between adjacent points, interpolate log RTF against log processor count. Outside the range, use the nearest endpoint. Keep the largest observed RSS and the largest recorded host reservation across these CPU points. CPU count alone cannot identify the machine's compute or memory speed.
 
 For each local device, take the median of the ratios of measured warm RTF to the matching reference. Multiply a different pack's reference RTF by the square root of that ratio. This gives equal weight in log space to the original reference and a full adjustment. It reduces the influence of a model whose speed scales differently. Exact local measurements take precedence. Memory uses the observed peak directly. The comparisons below measure transfer error separately from scheduling.
 
+The optional last column records a lower bound when a runtime reservation fails even though the measured RSS would fit. On a 3 GiB Linux host, Qwen3 ASR 1.7B Q4_K needed 175,038,464 bytes on top of 2,913,212,901 bytes already committed for its first file. The 3,088,251,365 byte minimum rules out that recommendation on this host. The same pack finished eight files at 4 GiB. Keep this bound separate from RSS and apply it only to the matching platform and pack digest.
+
 ## Reproducing the reference table
 
-The 2026-12-14 snapshot covers 29 models and 78 packs (27 FP16, 27 Q8_0 and 24 Q4_K). Each pack has nine reference points. The 702 rows summarize 759 fresh processes across several development builds using ggml `a7ddcaa1`. The CLI with the completed table was checked separately. A measurement on a forced diagnostic route does not enable that route for Auto. On the M1 the normal policy exposed 78 CPU choices and 74 Metal choices. The FP16 and Q8_0 variants of Moonshine Tiny and xASR zh-en remained CPU-only in that inventory.
+The 2026-12-14 snapshot covers 29 models and 78 packs (27 FP16, 27 Q8_0 and 24 Q4_K). Each pack has nine reference points. The 702 rows summarize 731 fresh processes across several development builds using ggml `a7ddcaa1`. The refresh replaced 355 observations. Four M1 entries kept their previous references because the repeat ran under memory pressure. A measurement on a forced diagnostic route does not enable that route for Auto. On the M1 the normal policy exposed 78 CPU choices and 74 Metal choices. The FP16 and Q8_0 variants of Moonshine Tiny and xASR zh-en remained CPU-only in that inventory.
 
 | Group | Reference machine | Memory counter |
 | --- | --- | --- |
@@ -96,7 +98,22 @@ Check the actual device and exclude retries or truncation. Require identical, no
 
 ## Forecast errors on other workloads
 
-The CPU comparison used Q8_0 for `whisper-tiny`, `moonshine-tiny`, `sensevoice-small`, `xasr-zh-en`, `qwen3-asr-0.6b`, `parakeet-tdt-0.6b-v3`, `funasr-nano` and `cohere-transcribe-2.0-nano`, plus Q4_K for Cohere Transcribe 2 and Nano. The EPYC subset used the first five Q8_0 packs and Nano Q4_K. The GPU comparison added `firered-aed-l-v2:q8`.
+### Cross-family check on five logical CPUs
+
+On one Linux worker, use a fresh process for each of the 78 packs from all 15 ASR families. Pin the process to five logical CPUs, between the four- and eight-CPU reference points. Time four copies of the reference clip followed by the four English recordings in [table order](../model-audits/cohere-transcribe-v2-holdout.tsv). For Dolphin use the Mandarin reference and four Mandarin recordings instead. Measure speech RTF across the last four files and peak RSS across the entire process. Exclude this worker's results from the reference table.
+
+| Estimate | Targets | Median absolute percentage error | p90 |
+| --- | ---: | ---: | ---: |
+| Reference RTF | 78 | 10.66% | 21.33% |
+| RTF estimated from one other pack | 6,006 ordered pairs | 10.16% | 21.92% |
+| Same pack's local RTF | 78 | 8.15% | 14.15% |
+| Reference peak RSS | 78 | 0.29% | 2.18% |
+
+The pairs reuse observations. Applying the full speed ratio from a different pack raised p90 error to 27.36%. With the earlier table from `0aaaa8c8`, the same runs had median and p90 RSS errors of 2.57% and 84.18%. The older numbers include weight copies that the new runtimes can avoid. After refreshing the references, the largest RSS underestimate on this workload was 3.68%. These short CPU recordings cannot establish peak memory on another host or for long audio. Keep runtime admission in place.
+
+### Earlier device comparisons
+
+The following experiments used the reference table before the weight-mapping changes. The CPU comparison used Q8_0 for `whisper-tiny`, `moonshine-tiny`, `sensevoice-small`, `xasr-zh-en`, `qwen3-asr-0.6b`, `parakeet-tdt-0.6b-v3`, `funasr-nano` and `cohere-transcribe-2.0-nano`, plus Q4_K for Cohere Transcribe 2 and Nano. The EPYC subset used the first five Q8_0 packs and Nano Q4_K. The GPU comparison added `firered-aed-l-v2:q8`.
 
 After four JFK copies, time the four English [FLEURS clips](../model-audits/cohere-transcribe-v2-holdout.tsv) in table order. Divide their total elapsed time by their total duration. The table gives median / 90th-percentile absolute percentage error against this rate. Use the nearest rank for p90. Each target contributes one reference prediction and one prediction based on its own local JFK timing. The middle column covers every ordered pair of different packs, using one to estimate the other. Ten packs produce 90 such pairs. These pairs reuse observations.
 

@@ -45,7 +45,7 @@ impl<'a> Ops<'_, 'a> {
     fn linear(&self, x: Tensor<'a>, prefix: &str, bias: bool) -> Result<Tensor<'a>> {
         let y = self
             .g
-            .mul_mat_preserving_f32_rhs_range(self.w(&format!("{prefix}.weight"))?, x)?;
+            .mul_mat_preserving_f32_range(self.w(&format!("{prefix}.weight"))?, x)?;
         if bias {
             self.g.add(y, self.w(&format!("{prefix}.bias"))?)
         } else {

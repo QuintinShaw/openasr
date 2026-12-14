@@ -236,6 +236,17 @@ where
         }
     }
 
+    /// Snapshot for offline sizing only. A concurrent checkout or clear may
+    /// intervene, so materialization must still pass normal admission.
+    pub(crate) fn has_idle(&self, key: &K) -> bool {
+        self.inner.state.lock().is_ok_and(|state| {
+            state
+                .entries
+                .get(key)
+                .is_some_and(|entry| !entry.idle.is_empty())
+        })
+    }
+
     /// Checks out one owner exclusively, building only when no idle instance is
     /// available. `quote` and `build` run at most once and only after this key's
     /// build slot has been acquired.
@@ -719,6 +730,38 @@ mod tests {
             worker.join().unwrap();
             assert!(pool.inner.state.lock().unwrap().entries.is_empty());
         }
+    }
+
+    #[test]
+    fn idle_hint_excludes_other_keys_busy_actors_and_evicted_entries() {
+        let pool =
+            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(4, 1024, 3));
+        let builds = Arc::new(AtomicUsize::new(0));
+        assert!(!pool.has_idle(&"first"));
+        let actor = checkout(&pool, "first", 32, &builds).unwrap();
+        assert!(!pool.has_idle(&"first"));
+        drop(actor);
+        assert!(pool.has_idle(&"first"));
+        assert!(!pool.has_idle(&"second"));
+        let actor = checkout(&pool, "first", 32, &builds).unwrap();
+        assert!(!pool.has_idle(&"first"));
+        drop(actor);
+        // A sizing hint cannot bypass admission when a different thread
+        // unloads the idle owner before actual checkout.
+        std::thread::scope(|scope| {
+            scope.spawn(|| pool.clear()).join().unwrap();
+        });
+        assert!(!pool.has_idle(&"first"));
+        let denied = pool.checkout_or_try_build(
+            "first",
+            None,
+            || Err::<(u64, ()), _>("denied".to_string()),
+            |()| panic!("evicted actor was rebuilt without a quote"),
+            |reason| reason,
+        );
+        assert!(matches!(denied, Err(reason) if reason == "denied"));
+        drop(checkout(&pool, "first", 32, &builds).unwrap());
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
     }
 
     #[test]

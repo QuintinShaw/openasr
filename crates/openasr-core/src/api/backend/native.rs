@@ -96,13 +96,19 @@ type VerifiedFile = (
     Arc<crate::models::pack_verifier::VerifiedPack>,
 );
 
-fn plain_file_request(request: &TranscriptionRequest) -> bool {
+// Sizing one resident decoder is independent of whether its requests may
+// overlap. In particular, subtitles and explicit segmentation stay serial.
+fn offline_file_request(request: &TranscriptionRequest) -> bool {
     request.source == crate::RequestSource::CliTranscribe
-        && !request.word_timestamps_refine
         && request.serve_batch_max_native_sessions.is_none()
         && request.adapter_path.is_none()
         && request.phrase_bias.is_none()
         && request.prompt.is_none()
+}
+
+fn plain_file_request(request: &TranscriptionRequest) -> bool {
+    offline_file_request(request)
+        && !request.word_timestamps_refine
         && request.longform.is_none()
         && !request.word_timestamps
         && !request.needs_subtitle_export
@@ -114,7 +120,7 @@ fn plain_file_request(request: &TranscriptionRequest) -> bool {
 }
 
 fn same_file_command(items: &mut [TranscriptionRequest]) -> bool {
-    if !(2..=NativeBackendBatch::MAX_FILES).contains(&items.len()) {
+    if items.len() < 2 {
         return false;
     }
     // Public contexts and their controls can both be cloned. Only new
@@ -263,8 +269,9 @@ impl NativeBackend {
         self.run_verified_file(batch.proof.verify_item(request)?)
     }
 
-    /// Run a bounded window of short clips from one CLI command. Each
-    /// request is verified once. Incompatible items run serially. Results
+    /// Run short clips from one CLI command in bounded windows. The limit
+    /// applies to each window, including when a caller supplies a longer list.
+    /// Each request is verified once. Incompatible items run serially. Results
     /// arrive in input order. Dropping the iterator never starts another
     /// group, though the current group may already have completed.
     pub fn transcribe_batch_items<'a>(
@@ -342,11 +349,11 @@ impl NativeBackend {
         &self,
         (request, pack): VerifiedFile,
     ) -> Result<Transcription, BackendError> {
-        native_transcribe::run_native_transcription_with_verified_pack(
+        native_transcribe::run_native_transcription_with_input(
             request,
-            Arc::clone(&self.execution_services),
+            &self.execution_services,
             None,
-            pack,
+            native_transcribe::NativeRuntimePackInput::BatchFile(pack),
         )
     }
 
@@ -356,6 +363,10 @@ impl NativeBackend {
     ) -> std::collections::VecDeque<Result<Transcription, BackendError>> {
         use crate::models::native_execution_services::install_activation_reservation_context;
         let group = crate::ActivationReservationContext::files(files.len());
+        crate::stage_timing::log_detail_event(
+            "native_transcribe",
+            format_args!("stage=file_window files={}", files.len()),
+        );
         std::thread::scope(|scope| {
             let mut workers = Vec::with_capacity(files.len());
             for file in files {
@@ -3818,6 +3829,32 @@ mod tests {
     }
 
     #[test]
+    fn file_window_keeps_serial_output_stages_eligible_for_stable_capacity() {
+        let mut custom = file_request("a");
+        custom.longform = Some(crate::LongFormOptions::default());
+        for item in [
+            custom,
+            file_request("a").with_needs_subtitle_export(true),
+            file_request("a").with_voice_id(true),
+        ] {
+            assert!(offline_file_request(&item));
+            assert!(!plain_file_request(&item));
+        }
+        let mut serving = file_request("b");
+        serving.serve_batch_max_native_sessions = Some(1);
+        assert!(!offline_file_request(&serving));
+        for source in [
+            crate::RequestSource::ServerTranscribe,
+            crate::RequestSource::CliLive,
+            crate::RequestSource::ServerRealtime,
+        ] {
+            assert!(!offline_file_request(
+                &file_request("a").with_source(source)
+            ));
+        }
+    }
+
+    #[test]
     fn file_window_requires_owned_compatible_requests() {
         assert!(same_file_command(&mut [
             file_request("a"),
@@ -3828,6 +3865,15 @@ mod tests {
         let mut many = (0..=NativeBackendBatch::MAX_FILES)
             .map(|_| file_request("file"))
             .collect::<Vec<_>>();
+        assert!(same_file_command(&mut many));
+        many.extend((0..NativeBackendBatch::MAX_FILES).map(|_| file_request("tail")));
+        assert!(same_file_command(&mut many));
+        // A control on the last request still prevents sharing earlier ones.
+        many.last()
+            .unwrap()
+            .execution_context
+            .control
+            .request_cancel();
         assert!(!same_file_command(&mut many));
         let mut prompt = file_request("b");
         prompt.prompt = Some("initial context".into());

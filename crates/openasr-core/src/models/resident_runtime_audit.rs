@@ -78,18 +78,9 @@ const HOST_F32_LOADER_CALLS: &[&str] = &[
     "host_tensor_f32_copy_by_id",
 ];
 
-/// Source-token signatures of an owner-bound resident-runtime primitive. This
-/// is the K2 "there is an admitted owner for reused state" signal; a raw map,
-/// TLS slot, family-global weight pool, or take/store helper is intentionally
-/// not sufficient.
-const RESIDENT_CACHE_PRIMITIVES: &[&str] = &[
-    "AdmittedPinnedRuntimeActorCheckoutPool",
-    "AdmittedPinnedRuntimeActorPool",
-    "AdmittedExclusiveObjectPool",
-    "AdmittedHostObjectCache",
-    "PreparedRuntimeCache",
-    "runtime_prepared_registry",
-];
+/// Pooled file execution relies on the exclusive same-key wait and rollback
+/// behavior of this actor pool. A prepared-data cache alone cannot provide it.
+const OFFLINE_ACTOR_POOL: &str = "AdmittedPinnedRuntimeActorCheckoutPool";
 
 /// Construction/publication surfaces are explicit so adding a new owner path
 /// requires an inventory row and a reviewable symbol, rather than merely adding a
@@ -1042,9 +1033,8 @@ fn k2_every_ggml_executor_family_is_registered() {
     );
 }
 
-/// K2 structural check: every inventory-derived family must reference a
-/// resident runtime-cache primitive somewhere in its module directory, so the
-/// per-request runtime it builds is actually kept resident and reused.
+/// K2 checks production code in every registered family. Throughput and
+/// peak memory still need a mixed-duration run on the target backend.
 #[test]
 fn k2_registered_families_reference_a_resident_cache() {
     let models_dir = models_dir();
@@ -1052,16 +1042,25 @@ fn k2_registered_families_reference_a_resident_cache() {
         let family_dir = models_dir.join(&family);
         let mut rs_files = Vec::new();
         collect_rs_files(&family_dir, &mut rs_files);
-        let references_cache = rs_files.iter().any(|file| {
-            let syntax = ProductionSyntax::collect(file);
-            RESIDENT_CACHE_PRIMITIVES
-                .iter()
-                .any(|primitive| syntax.references_identifier(primitive))
-        });
+        let mut actor = false;
+        let mut capacity_key = false;
+        let mut common_shape = false;
+        for file in rs_files {
+            let production = ProductionSyntax::collect(&file);
+            actor |= production.references_identifier(OFFLINE_ACTOR_POOL);
+            capacity_key |= production.references_identifier("Seq2SeqResidentCapacity");
+            common_shape |= production.references_identifier("CapacityKeyed")
+                || production.references_identifier("SharedDecoder");
+        }
         assert!(
-            references_cache,
-            "K2 resident-runtime gate: family '{family}' has no file under models/{family}/ \
-             referencing a resident runtime-cache primitive ({RESIDENT_CACHE_PRIMITIVES:?})"
+            actor,
+            "K2 resident-runtime gate: family '{family}' needs {OFFLINE_ACTOR_POOL} \
+             for offline weight reuse"
+        );
+        assert!(
+            !capacity_key || common_shape,
+            "K2 resident-runtime gate: family '{family}' must share an offline envelope \
+             when its actor key contains the decoder capacity"
         );
     }
 }

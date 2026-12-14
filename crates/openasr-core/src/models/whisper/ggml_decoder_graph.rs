@@ -16,6 +16,7 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlLoadedTensor, GgmlLoadedWeightContext,
     GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight,
+    HostF16Bits, HostTensorBytes,
 };
 use crate::nn::attn::{
     AttentionHeadLayout, AttentionReshapeSteps, STANDARD_HEAD_PERMUTE_AXES,
@@ -889,32 +890,15 @@ pub(crate) trait WhisperDecoderTensorSource {
     fn materialize_tensor_f16_bits(
         &self,
         _tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<Vec<u16>>, WhisperDecoderGraphExecutionError> {
+    ) -> Result<Option<HostF16Bits>, WhisperDecoderGraphExecutionError> {
         Ok(None)
-    }
-
-    fn materialize_tensor_f16_bits_arc(
-        &self,
-        tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<Arc<[u16]>>, WhisperDecoderGraphExecutionError> {
-        self.materialize_tensor_f16_bits(tensor)
-            .map(|values| values.map(|values| Arc::<[u16]>::from(values.into_boxed_slice())))
     }
 
     fn materialize_tensor_quantized(
         &self,
         _tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<(i32, Vec<u8>)>, WhisperDecoderGraphExecutionError> {
+    ) -> Result<Option<(i32, HostTensorBytes)>, WhisperDecoderGraphExecutionError> {
         Ok(None)
-    }
-
-    fn materialize_tensor_quantized_arc(
-        &self,
-        tensor: &WhisperDecoderGraphTensorRef,
-    ) -> Result<Option<(i32, Arc<[u8]>)>, WhisperDecoderGraphExecutionError> {
-        self.materialize_tensor_quantized(tensor).map(|value| {
-            value.map(|(ggml_type, bytes)| (ggml_type, Arc::<[u8]>::from(bytes.into_boxed_slice())))
-        })
     }
 }
 
@@ -939,8 +923,11 @@ fn linear_weight_cache_key(
 
 #[derive(Debug, Clone)]
 enum LocalLinearWeightPayload {
-    F16Bits(Arc<[u16]>),
-    Quantized { ggml_type: i32, bytes: Arc<[u8]> },
+    F16Bits(HostF16Bits),
+    Quantized {
+        ggml_type: i32,
+        bytes: HostTensorBytes,
+    },
 }
 
 type LocalVectorPayload = Arc<[f32]>;
@@ -987,9 +974,9 @@ pub(crate) struct WhisperDecoderExecutionTensorCache {
 }
 
 enum PersistentTensorUpload {
-    F16(GgmlStaticTensor, Arc<[u16]>, &'static str),
+    F16(GgmlStaticTensor, HostF16Bits, &'static str),
     F32(GgmlStaticTensor, Arc<[f32]>, &'static str),
-    Bytes(GgmlStaticTensor, Arc<[u8]>, &'static str),
+    Bytes(GgmlStaticTensor, HostTensorBytes, &'static str),
 }
 
 #[derive(Debug, Clone)]
@@ -1237,7 +1224,7 @@ impl WhisperDecoderExecutionTensorCache {
             })?;
 
         let materialized = if let Some((ggml_type, bytes)) =
-            source.materialize_tensor_quantized_arc(&projection.weight)?
+            source.materialize_tensor_quantized(&projection.weight)?
         {
             if projection.weight_layout != WhisperDecoderLinearWeightLayout::InputOutput
                 && projection.input_dim != projection.output_dim
@@ -1250,7 +1237,7 @@ impl WhisperDecoderExecutionTensorCache {
                 );
             }
             LocalLinearWeightPayload::Quantized { ggml_type, bytes }
-        } else if let Some(weights) = source.materialize_tensor_f16_bits_arc(&projection.weight)? {
+        } else if let Some(weights) = source.materialize_tensor_f16_bits(&projection.weight)? {
             if weights.len() != expected_len {
                 return Err(
                     WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
@@ -1263,44 +1250,25 @@ impl WhisperDecoderExecutionTensorCache {
                     },
                 );
             }
-            let values = match projection.weight_layout {
-                WhisperDecoderLinearWeightLayout::InputOutput => weights,
-                WhisperDecoderLinearWeightLayout::OutputInput => Arc::<[u16]>::from(
-                    transpose_weight_output_input_to_input_output(
-                        &weights,
-                        projection.input_dim,
-                        projection.output_dim,
-                    )?
-                    .into_boxed_slice(),
-                ),
-            };
-            LocalLinearWeightPayload::F16Bits(values)
+            // The compatibility layouts already consume the same packed
+            // scalar sequence. Only direct loaded bindings require an exact
+            // match of GGUF axes. Keep the validated payload through upload.
+            LocalLinearWeightPayload::F16Bits(weights)
         } else {
-            let weights = self.materialize_tensor_f32(source, &projection.weight)?;
-            if weights.len() != expected_len {
+            let values = self.materialize_tensor_f32(source, &projection.weight)?;
+            if values.len() != expected_len {
                 return Err(
                     WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
                         tensor_name: projection.weight.tensor_name.clone(),
                         reason: format!(
                             "tensor has {} elements but projection expects {}",
-                            weights.len(),
+                            values.len(),
                             expected_len
                         ),
                     },
                 );
             }
 
-            let values = match projection.weight_layout {
-                WhisperDecoderLinearWeightLayout::InputOutput => Arc::clone(&weights),
-                WhisperDecoderLinearWeightLayout::OutputInput => Arc::<[f32]>::from(
-                    transpose_weight_output_input_to_input_output(
-                        &weights,
-                        projection.input_dim,
-                        projection.output_dim,
-                    )?
-                    .into_boxed_slice(),
-                ),
-            };
             if values.iter().any(|value| !value.is_finite()) {
                 return Err(
                     WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
@@ -1309,14 +1277,14 @@ impl WhisperDecoderExecutionTensorCache {
                     },
                 );
             }
-            LocalLinearWeightPayload::F16Bits(Arc::<[u16]>::from(
+            LocalLinearWeightPayload::F16Bits(
                 values
                     .iter()
                     .copied()
                     .map(f32_to_f16_bits)
                     .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-            ))
+                    .into(),
+            )
         };
 
         self.linear_weights.insert(local_key, materialized.clone());
@@ -1368,27 +1336,14 @@ impl WhisperDecoderExecutionTensorCache {
                 },
             );
         }
-        let hidden_vocab = match embedding.layout {
-            WhisperDecoderEmbeddingLayout::HiddenVocab => Arc::clone(&values),
-            WhisperDecoderEmbeddingLayout::VocabHidden => {
-                let mut transposed = vec![0.0_f32; expected];
-                for vocab_idx in 0..embedding.vocab_size {
-                    for hidden_idx in 0..embedding.hidden_size {
-                        transposed[hidden_idx + vocab_idx * embedding.hidden_size] =
-                            values[vocab_idx * embedding.hidden_size + hidden_idx];
-                    }
-                }
-                Arc::<[f32]>::from(transposed.into_boxed_slice())
-            }
-        };
-        Ok(hidden_vocab)
+        Ok(values)
     }
 
     fn materialize_embedding_hidden_vocab_f16_bits(
         &mut self,
         source: &dyn WhisperDecoderTensorSource,
         embedding: &WhisperDecoderEmbeddingPlan,
-    ) -> Result<Arc<[u16]>, WhisperDecoderGraphExecutionError> {
+    ) -> Result<HostF16Bits, WhisperDecoderGraphExecutionError> {
         let expected = embedding
             .hidden_size
             .checked_mul(embedding.vocab_size)
@@ -1398,7 +1353,7 @@ impl WhisperDecoderExecutionTensorCache {
                     embedding.weight.tensor_name
                 ),
             })?;
-        if let Some(values) = source.materialize_tensor_f16_bits_arc(&embedding.weight)? {
+        if let Some(values) = source.materialize_tensor_f16_bits(&embedding.weight)? {
             if values.len() != expected {
                 return Err(
                     WhisperDecoderGraphExecutionError::TensorMaterializationFailed {
@@ -1411,31 +1366,16 @@ impl WhisperDecoderExecutionTensorCache {
                     },
                 );
             }
-            let hidden_vocab = match embedding.layout {
-                WhisperDecoderEmbeddingLayout::HiddenVocab => values,
-                WhisperDecoderEmbeddingLayout::VocabHidden => {
-                    let mut transposed = vec![0_u16; expected];
-                    for vocab_idx in 0..embedding.vocab_size {
-                        for hidden_idx in 0..embedding.hidden_size {
-                            transposed[hidden_idx + vocab_idx * embedding.hidden_size] =
-                                values[vocab_idx * embedding.hidden_size + hidden_idx];
-                        }
-                    }
-                    Arc::<[u16]>::from(transposed.into_boxed_slice())
-                }
-            };
-            return Ok(hidden_vocab);
+            return Ok(values);
         }
 
         let values = self.materialize_embedding_hidden_vocab(source, embedding)?;
-        Ok(Arc::<[u16]>::from(
-            values
-                .iter()
-                .copied()
-                .map(f32_to_f16_bits)
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-        ))
+        Ok(values
+            .iter()
+            .copied()
+            .map(f32_to_f16_bits)
+            .collect::<Vec<_>>()
+            .into())
     }
 
     fn materialize_cross_attention_cache(
@@ -1745,7 +1685,7 @@ impl WhisperDecoderPersistentWeightCache {
             )?;
         let arena_init_ms = persistent_build_start.elapsed().as_millis();
         // Bind eligible immutable weights zero-copy to the mmap'd pack. Verified
-        // direct GPU sessions may additionally reinterpret source-F16 matrices as
+        // routes may additionally reinterpret source-F16 matrices as
         // execution-layout views; all other paths retain the arena-copy contract.
         let loaded_weights = match runtime_source {
             RuntimeWeightSource::Verified(preflight) => Some(
@@ -1868,12 +1808,12 @@ impl WhisperDecoderPersistentWeightCache {
         let self_zero = Arc::<[u16]>::from(vec![0_u16; self_kv_len].into_boxed_slice());
         uploads.push(PersistentTensorUpload::F16(
             self_key,
-            Arc::clone(&self_zero),
+            Arc::clone(&self_zero).into(),
             self_key_name,
         ));
         uploads.push(PersistentTensorUpload::F16(
             self_value,
-            self_zero,
+            self_zero.into(),
             self_value_name,
         ));
         let self_kv_alloc_ms = self_kv_alloc_start.elapsed().as_millis();
@@ -1903,7 +1843,7 @@ impl WhisperDecoderPersistentWeightCache {
             if projection.weight_layout == WhisperDecoderLinearWeightLayout::InputOutput
                 && (allow_loaded_f16_views || !cross_kv_excluded_keys.contains(&key))
                 && let Some((ggml_type, _bytes)) =
-                    source.materialize_tensor_quantized_arc(&projection.weight)?
+                    source.materialize_tensor_quantized(&projection.weight)?
                 && let Some(loaded) = loaded_weights
                     .as_ref()
                     .and_then(|ctx| ctx.tensor(&projection.weight.tensor_name))
@@ -2509,7 +2449,7 @@ impl<'a> PreparedCrossCachePopulateStage<'a> {
                 upload_decoder_tensor(
                     &mut self.graph,
                     tensor,
-                    DecoderUploadData::F16Bits(input_f16_bits),
+                    DecoderUploadData::F16Bits(input_f16_bits.into()),
                     "cross_cache_input_f16",
                     Some(self.label_prefix),
                 )?;
@@ -2903,11 +2843,14 @@ fn execute_whisper_decoder_with_position_offset_ggml_v0(
         })?;
         uploads.push((
             mask_tensor,
-            DecoderUploadData::F16Bits(build_decoder_self_attention_causal_mask_f16_bits(
-                n_kv,
-                prefix_len,
-                position_offset,
-            )?),
+            DecoderUploadData::F16Bits(
+                build_decoder_self_attention_causal_mask_f16_bits(
+                    n_kv,
+                    prefix_len,
+                    position_offset,
+                )?
+                .into(),
+            ),
             "decoder_self_kq_mask",
         ));
         Some(mask_tensor)
@@ -4196,8 +4139,8 @@ fn validate_encoder_hidden_input(
 enum DecoderUploadData<'a> {
     F32(Arc<[f32]>),
     F32Borrowed(&'a [f32]),
-    F16Bits(Arc<[u16]>),
-    Bytes(Arc<[u8]>),
+    F16Bits(HostF16Bits),
+    Bytes(HostTensorBytes),
     I32(Arc<[i32]>),
     I32Borrowed(&'a [i32]),
 }
@@ -5204,7 +5147,7 @@ fn apply_decoder_cross_attention<'a>(
         })?;
         uploads.push((
             k,
-            DecoderUploadData::F16Bits(Arc::clone(&cache.key)),
+            DecoderUploadData::F16Bits(Arc::clone(&cache.key).into()),
             "decoder_cross_attn_k_cache",
         ));
 
@@ -5218,7 +5161,7 @@ fn apply_decoder_cross_attention<'a>(
         })?;
         uploads.push((
             v,
-            DecoderUploadData::F16Bits(Arc::clone(&cache.value)),
+            DecoderUploadData::F16Bits(Arc::clone(&cache.value).into()),
             "decoder_cross_attn_v_cache",
         ));
         (k, v, encoder_frames, 1)
@@ -6206,31 +6149,6 @@ fn embedding_value(
     })
 }
 
-fn transpose_weight_output_input_to_input_output<T: Copy>(
-    source: &[T],
-    input_dim: usize,
-    output_dim: usize,
-) -> Result<Vec<T>, WhisperDecoderGraphExecutionError> {
-    let expected = input_dim.checked_mul(output_dim).ok_or_else(|| {
-        WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "cannot transpose weight with overflowing shape {output_dim}x{input_dim}"
-            ),
-        }
-    })?;
-    if source.len() != expected {
-        return Err(WhisperDecoderGraphExecutionError::InvalidInput {
-            reason: format!(
-                "cannot transpose weight with {} values for {}x{}",
-                source.len(),
-                output_dim,
-                input_dim
-            ),
-        });
-    }
-    Ok(source.to_vec())
-}
-
 fn normalize_hidden_layout<'a>(
     input: &'a [f32],
     layout: WhisperDecoderHiddenStateLayout,
@@ -6278,6 +6196,58 @@ mod tests {
     use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlCpuGraphRunner};
 
     use super::*;
+
+    #[test]
+    fn host_f16_compatibility_uploads_keep_unequal_axes_and_original_storage() {
+        struct Fixture(HostF16Bits);
+        impl WhisperDecoderTensorSource for Fixture {
+            fn materialize_tensor_f32(
+                &self,
+                _: &WhisperDecoderGraphTensorRef,
+            ) -> Result<Vec<f32>, WhisperDecoderGraphExecutionError> {
+                panic!("native F16 must not be expanded to F32")
+            }
+            fn materialize_tensor_f16_bits(
+                &self,
+                _: &WhisperDecoderGraphTensorRef,
+            ) -> Result<Option<HostF16Bits>, WhisperDecoderGraphExecutionError> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let source = Fixture(vec![1, 2, 3, 4, 5, 6].into());
+        let weight = WhisperDecoderGraphTensorRef {
+            tensor_name: "decoder.weight".into(),
+            tensor_num_elements: 6,
+            source_ggml_type: GGML_TYPE_F16,
+            dims: vec![3, 2],
+        };
+        let projection = WhisperDecoderLinearProjectionPlan {
+            weight: weight.clone(),
+            weight_layout: WhisperDecoderLinearWeightLayout::OutputInput,
+            input_dim: 2,
+            output_dim: 3,
+        };
+        let embedding = WhisperDecoderEmbeddingPlan {
+            weight,
+            layout: WhisperDecoderEmbeddingLayout::VocabHidden,
+            hidden_size: 2,
+            vocab_size: 3,
+        };
+        let mut cache = WhisperDecoderExecutionTensorCache::default();
+        let LocalLinearWeightPayload::F16Bits(linear) = cache
+            .materialize_linear_weight_input_output(&source, &projection)
+            .unwrap()
+        else {
+            panic!("expected F16 projection")
+        };
+        let lookup = cache
+            .materialize_embedding_hidden_vocab_f16_bits(&source, &embedding)
+            .unwrap();
+        for values in [linear, lookup] {
+            assert_eq!(&values[..], &[1, 2, 3, 4, 5, 6]);
+            assert_eq!(values.as_ptr(), source.0.as_ptr());
+        }
+    }
 
     #[test]
     fn decoder_loaded_f16_source_proof_accepts_only_exact_execution_layouts() {
@@ -6898,7 +6868,7 @@ mod tests {
         match payload {
             LocalLinearWeightPayload::Quantized { ggml_type, bytes } => {
                 assert_eq!(ggml_type, 8);
-                assert_eq!(bytes.as_ref(), [1, 2, 3, 4]);
+                assert_eq!(bytes[..], [1, 2, 3, 4]);
             }
             LocalLinearWeightPayload::F16Bits(_) => {
                 panic!("expected quantized payload");
@@ -7192,9 +7162,9 @@ mod tests {
         fn materialize_tensor_quantized(
             &self,
             tensor: &WhisperDecoderGraphTensorRef,
-        ) -> Result<Option<(i32, Vec<u8>)>, WhisperDecoderGraphExecutionError> {
+        ) -> Result<Option<(i32, HostTensorBytes)>, WhisperDecoderGraphExecutionError> {
             if tensor.tensor_name == self.tensor_name {
-                return Ok(Some((self.ggml_type, self.bytes.clone())));
+                return Ok(Some((self.ggml_type, self.bytes.clone().into())));
             }
             Ok(None)
         }
