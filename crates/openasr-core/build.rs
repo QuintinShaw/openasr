@@ -383,6 +383,20 @@ fn main() {
             "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY={}",
             cmake_path(&build_dir.join("bin"))
         ));
+    // A normal build and a test build can link the same native sources in
+    // different Cargo OUT_DIRs and stage both sets of DLLs beside one exe.
+    // Keep the neutral host (SHARED) and CPU plugins (MODULE) byte-identical
+    // across those links. The embedded PE contract still covers timestamps.
+    if use_backend_dl
+        && target == "x86_64-pc-windows-msvc"
+        && !(feat_cuda || feat_hip || build_vulkan || feat_sycl)
+    {
+        for kind in ["SHARED", "MODULE"] {
+            configure.arg(format!(
+                "-DCMAKE_{kind}_LINKER_FLAGS_RELEASE=/INCREMENTAL:NO /Brepro"
+            ));
+        }
+    }
     if build_vulkan
         && !is_android
         && let Some(path) = vulkan_sdk.as_deref()
