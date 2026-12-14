@@ -4652,6 +4652,26 @@ impl GgmlStaticTensorArena {
         self.ensure_backend_buffer()
     }
 
+    /// Initialize a contiguous tensor through the existing checked transfer
+    /// path. One read-only block serves all layers and sequence widths.
+    pub(crate) fn zero_tensor_bytes(
+        &mut self,
+        tensor: GgmlStaticTensor,
+        tensor_name: &'static str,
+    ) -> Result<(), GgmlCpuGraphError> {
+        static ZERO: [u8; 64 * 1024] = [0; 64 * 1024];
+        // SAFETY: the tensor metadata lives in this arena for the whole call.
+        let bytes = unsafe { ffi::ggml_nbytes(tensor.raw.as_ptr()) };
+        for offset in (0..bytes).step_by(ZERO.len()) {
+            if crate::ggml_runtime::thread_job_cancel_requested() {
+                return Err(GgmlCpuGraphError::Aborted);
+            }
+            let count = ZERO.len().min(bytes - offset);
+            self.set_bytes_slice_with_offset(tensor, offset, &ZERO[..count], tensor_name)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_f16_bits_slice(
         &mut self,
         tensor: GgmlStaticTensor,
@@ -21363,6 +21383,49 @@ mod tests {
                 .tensor_nelements(tensor)
                 .expect("f16 tensor should expose nelements"),
             4
+        );
+    }
+
+    #[test]
+    fn zero_tensor_bytes_includes_the_tail_without_touching_other_state() {
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut arena = runner
+            .start_static_tensor_arena(GgmlCpuGraphConfig::default().context_bytes)
+            .unwrap();
+        let tensor = arena.new_tensor_4d_f16(16, 1025, 2, 2, "padded").unwrap();
+        let other = arena.new_tensor_3d_f16(2, 2, 2, "adjacent").unwrap();
+        let elements = 16 * 1025 * 2 * 2;
+        arena
+            .set_f16_bits_slice(tensor, &vec![0x7e00; elements], "padded")
+            .unwrap();
+        arena
+            .set_f16_bits_slice(other, &[0x3c00; 8], "adjacent")
+            .unwrap();
+        let canceled = Arc::new(AtomicBool::new(true));
+        let previous = crate::ggml_runtime::arm_thread_job_cancel_flag(Some(Arc::clone(&canceled)));
+        let result = arena.zero_tensor_bytes(tensor, "padded");
+        assert!(crate::ggml_runtime::disarm_thread_job_cancel_flag_if_current(&canceled, previous));
+        assert!(matches!(result, Err(GgmlCpuGraphError::Aborted)));
+        assert!(
+            arena
+                .read_f16_bits_slice(tensor, elements)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0x7e00)
+        );
+        arena.zero_tensor_bytes(tensor, "padded").unwrap();
+        assert!(
+            arena
+                .read_f16_bits_slice(tensor, elements)
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0)
+        );
+        assert_eq!(
+            arena.read_f16_bits_slice(other, 8).unwrap(),
+            vec![0x3c00; 8]
         );
     }
 

@@ -855,7 +855,7 @@ impl CohereDecoderGraphRuntime {
             decoder_state.self_attention.resident_positions,
             cross_alloc_frames,
             n_seq,
-            greedy_step_output_mode,
+            reuse_mode,
         )?;
 
         Ok(Self {
@@ -985,7 +985,7 @@ fn build_cohere_decoder_arena_state(
     self_kv_alloc_positions: usize,
     cross_alloc_frames: usize,
     n_seq: usize,
-    _greedy_step_output_mode: DeviceGreedyStepOutputMode,
+    reuse_mode: GgmlDecodeReuseMode,
 ) -> Result<CohereDecoderArenaState, CohereDecoderGraphError> {
     let arena_tensor_count = decoder_weights
         .layers
@@ -1258,11 +1258,15 @@ fn build_cohere_decoder_arena_state(
         });
     }
 
-    // The legacy Static path allocates this arena as a side effect of the
-    // first weight upload below. A loaded-weight runtime skips every such
-    // upload, but its persistent cross/self-KV roots still live in this
-    // arena and must be bound before graph code creates views of them.
-    if loaded_weights.is_some() {
+    // A fixed-span graph may evaluate a partially masked block before masking
+    // its unwritten rows. A NaN in a key or value can then poison attention.
+    // Initialize once per arena, including every sequence. Fresh graphs read
+    // only the written prefix and can leave unused pages uncommitted.
+    if reusable_decode_graph_supported(reuse_mode) {
+        initialize_self_kv(&mut arena, &self_kv_layers)?;
+    } else if loaded_weights.is_some() {
+        // Loaded weights skip the uploads that bind a static arena. The
+        // persistent cross/self-KV roots still need a backing buffer.
         arena
             .allocate_backend_buffer()
             .map_err(build_err("allocate_decoder_state_arena"))?;
@@ -2933,6 +2937,21 @@ fn new_persistent_cross_cache_tensor_in_arena(
     result.map_err(build_err(tensor_name))
 }
 
+fn initialize_self_kv(
+    arena: &mut GgmlStaticTensorArena,
+    layers: &[CohereDecoderSelfKvLayerRuntime],
+) -> Result<(), CohereDecoderGraphError> {
+    for layer in layers {
+        arena
+            .zero_tensor_bytes(layer.key, "dec_self_k_cache")
+            .map_err(build_err("zero_self_k"))?;
+        arena
+            .zero_tensor_bytes(layer.value, "dec_self_v_cache")
+            .map_err(build_err("zero_self_v"))?;
+    }
+    Ok(())
+}
+
 fn new_persistent_self_kv_tensor_in_arena(
     arena: &GgmlStaticTensorArena,
     head_dim: usize,
@@ -3986,6 +4005,34 @@ mod tests {
             )
             .expect("batched decoder runtime");
 
+            let elements = metadata.decoder_head_dim
+                * metadata.decoder_heads
+                * metadata.decoder_max_context
+                * runtime.n_seq;
+            let zeroes = vec![0; elements];
+            let poison = vec![0x7e00; elements]; // f16 quiet NaN
+            for layer in &runtime.self_kv_layers {
+                for tensor in [layer.key, layer.value] {
+                    assert_eq!(
+                        runtime.arena.read_f16_bits_slice(tensor, elements).unwrap(),
+                        zeroes
+                    );
+                    runtime
+                        .arena
+                        .set_f16_bits_slice(tensor, &poison, "poison_self_kv")
+                        .unwrap();
+                }
+            }
+            super::initialize_self_kv(&mut runtime.arena, &runtime.self_kv_layers).unwrap();
+            for layer in &runtime.self_kv_layers {
+                for tensor in [layer.key, layer.value] {
+                    assert_eq!(
+                        runtime.arena.read_f16_bits_slice(tensor, elements).unwrap(),
+                        zeroes
+                    );
+                }
+            }
+
             runtime
                 .populate_cross_attention_cache_slot(0, &encoder_output)
                 .expect("slot 0 cross cache should populate");
@@ -4266,6 +4313,44 @@ mod tests {
             let full_logits = full_runtime
                 .compute_step_logits(&next_prefix)
                 .expect("full-prefix logits");
+
+            // The loaded-weight path skips every static weight upload. Its
+            // state still needs initialized rows before the first prefill,
+            // and subsequent utterances must not inherit earlier positions.
+            let mut loaded = CohereDecoderGraphRuntime::new_from_preflight(
+                &decoder_weights,
+                metadata,
+                decoder_state(
+                    metadata,
+                    encoder_output.frame_count,
+                    encoder_output.frame_count,
+                ),
+                encoder_output.hidden_size,
+                GgmlCpuGraphBackend::Cpu,
+                false,
+                &preflight,
+                GgmlDecodeReuseMode::ReusableGraph,
+            )
+            .expect("loaded reusable runtime");
+            let elements =
+                metadata.decoder_head_dim * metadata.decoder_heads * metadata.decoder_max_context;
+            for layer in &loaded.self_kv_layers {
+                for tensor in [layer.key, layer.value] {
+                    assert_eq!(
+                        loaded.arena.read_f16_bits_slice(tensor, elements).unwrap(),
+                        vec![0; elements]
+                    );
+                }
+            }
+            for _ in 0..2 {
+                loaded
+                    .populate_cross_attention_cache(&encoder_output)
+                    .unwrap();
+                loaded.compute_step_logits(&prompt.token_ids).unwrap();
+                let actual = loaded.compute_step_logits(&next_prefix).unwrap();
+                assert!(actual.iter().all(|value| value.is_finite()));
+                assert_logits_select_same_token(&actual, &full_logits, "loaded reusable");
+            }
 
             assert_eq!(incremental_logits.len(), full_logits.len());
             for (index, (incremental, full)) in

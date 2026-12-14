@@ -36,10 +36,8 @@ use crate::nn::norm::{
     AffineLayerNormSteps, RmsNormSteps, apply_affine_layer_norm, apply_rms_norm,
 };
 
-/// Persistent in-place KV graph reuse is authorized only by the immutable
-/// planner `reuse_mode`. GPU class is a placement category, not proof of
-/// reuse correctness; CPU/scheduler mechanical limits live in planner-internal
-/// evidence. Production reuse evidence is Unknown, so every lane is FreshGraph.
+/// The planner selects graph reuse from execution evidence for the
+/// specific route. Family code must honor the selected mode.
 pub(crate) fn reusable_decode_graph_supported(reuse_mode: GgmlDecodeReuseMode) -> bool {
     reuse_mode == GgmlDecodeReuseMode::ReusableGraph
 }
