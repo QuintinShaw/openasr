@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+import gh_release
 import qualification_manifest
 
 MATRIX_PATH = Path(__file__).resolve().parent / "release_binaries_matrix.json"
@@ -87,6 +90,63 @@ def _payload_filenames(entry: dict[str, Any], source: str) -> list[str]:
             raise CompletenessError(f"{source} has unsafe filename {name!r}")
         names.append(name)
     return names
+
+
+def verified_backend_payloads(version: str, pack_dir: Path, expected_commit: str | None = None) -> list[str]:
+    """Verify one signed multi-subject statement, then bind every entry and payload."""
+    tag = f"v{version}"
+    repo = qualification_manifest.ATTESTATION_REPOSITORY
+    ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"]))["object"]
+    if ref["type"] != "tag" or not re.fullmatch(r"[0-9a-f]{40}", ref["sha"]):
+        raise CompletenessError(f"{tag} is not an annotated tag")
+    target = json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{repo}/git/tags/{ref['sha']}"]
+    ))["object"]
+    if target["type"] != "commit" or not re.fullmatch(r"[0-9a-f]{40}", target["sha"]):
+        raise CompletenessError(f"{tag} must point directly to a commit")
+    if expected_commit is not None and target["sha"] != expected_commit:
+        raise CompletenessError(f"{tag} moved after the workflow resolved it")
+    bundle = f"openasr-{version}-build-provenance.bundle.json"
+    gh_release.download_asset(tag, bundle, pack_dir, repository=repo)
+    anchor = pack_dir / backend_pack_names(load_matrix())[0]
+    verified = json.loads(subprocess.check_output([
+        "gh", "attestation", "verify", str(anchor), "--repo", repo,
+        "--signer-workflow", qualification_manifest.ATTESTATION_SIGNER_WORKFLOW,
+        "--source-digest", target["sha"], "--deny-self-hosted-runners",
+        "--predicate-type", qualification_manifest.ATTESTATION_PREDICATE_TYPE,
+        "--bundle", str(pack_dir / bundle), "--format", "json",
+    ]))
+    if not isinstance(verified, list) or len(verified) != 1:
+        raise CompletenessError("expected exactly one verified build statement")
+    # Use the verified CLI output, never the unsigned input bundle as authority.
+    _, subjects = qualification_manifest.statement_subjects(verified[0]["verificationResult"]["statement"])
+    return backend_payload_names(version, pack_dir, subjects)
+
+
+def backend_payload_names(version: str, pack_dir: Path, subjects: dict[str, str]) -> list[str]:
+    """Validate the full target set and resolve each immutable payload once."""
+    names: dict[str, tuple[Any, Any]] = {}
+    for pack in backend_pack_names(load_matrix()):
+        qualification_manifest._require_attested(subjects, pack_dir / pack)
+        entry = json.loads((pack_dir / pack).read_text(encoding="utf-8"))
+        provider, target = qualification_manifest.artifact_cell(entry)
+        if pack != f"backend-pack-{provider}-{target}.json" or entry.get("version") != version:
+            raise CompletenessError(f"{pack} does not match its target or version")
+        if entry.get("activation") != {"state": "published-inert"}:
+            raise CompletenessError(f"{pack} is not an inert release entry")
+        files = _payload_filenames(entry, pack)
+        if sorted(str(f.get("role")) for f in entry["files"]) != ["archive", "plugin"]:
+            raise CompletenessError(f"{pack} requires one plugin and one archive")
+        for name, record in zip(files, entry["files"]):
+            suffix = ".dll" if record["role"] == "plugin" else ".zip"
+            if not re.fullmatch(r"openasr-[a-zA-Z0-9._+-]+", name) or not name.endswith(suffix):
+                raise CompletenessError(f"{pack} has unexpected payload {name!r}")
+            identity = (record.get("sha256"), record.get("size_bytes"))
+            if names.setdefault(name, identity) != identity:
+                raise CompletenessError(f"conflicting payload declarations for {name}")
+            if name not in subjects or subjects[name] != record.get("sha256"):
+                raise CompletenessError(f"build provenance does not bind {name}")
+    return sorted(names)
 
 
 def required_from_backend_packs(version: str, entries: list[dict[str, Any]]) -> set[str]:

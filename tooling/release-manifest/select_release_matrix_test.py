@@ -15,11 +15,33 @@ SCRIPT = Path(__file__).resolve().parent / "select_release_matrix.py"
 
 
 class SelectReleaseMatrixTests(unittest.TestCase):
-    def test_empty_only_target_returns_the_full_matrix(self) -> None:
+    def test_full_release_groups_only_reviewed_plugins(self) -> None:
         rows = load_matrix()
         selected = select_matrix(rows, "")
-        self.assertEqual(selected, rows)
-        self.assertGreater(len(selected), 1)
+        unchanged = [r for r in rows if r.get("provider") not in {"cuda", "hip"}]
+        self.assertEqual([r for r in selected if not r.get("shared_plugin")], unchanged)
+        self.assertEqual(len(selected), len(rows) - 18)
+        for provider, prefix in [("cuda", "cuda"), ("hip", "rocm")]:
+            row, = [r for r in selected if r.get("provider") == provider]
+            self.assertTrue(row["shared_plugin"])
+            self.assertTrue(row["vendor_owner"])
+            self.assertEqual(row["asset"], f"windows-x86_64-{prefix}-shared-plugin")
+            self.assertEqual(select_matrix(rows, row["target"]), [row])
+            self.assertNotIn(f"{provider}_gpu_target", row)
+            if provider == "cuda":
+                self.assertEqual(row["cuda_toolkit"], "12.8.1")
+            for cell in rows:
+                if cell.get("provider") == provider:
+                    self.assertEqual(select_matrix(rows, cell["target"]), [cell])
+
+    def test_missing_or_divergent_cell_cannot_create_a_shared_build(self) -> None:
+        rows = load_matrix()
+        first = next(r for r in rows if r.get("provider") == "hip")
+        with self.assertRaises(ValueError):
+            select_matrix([r for r in rows if r != first], "")
+        first["features"] = "other"
+        with self.assertRaises(ValueError):
+            select_matrix(rows, "")
 
     def test_exact_target_returns_one_row(self) -> None:
         selected = select_matrix(load_matrix(), "x86_64-apple-darwin")
@@ -50,7 +72,7 @@ class SelectReleaseMatrixTests(unittest.TestCase):
         self.assertIsInstance(parsed, list)
         self.assertEqual(completed.stdout, json.dumps(parsed, separators=(",", ":")))
         self.assertNotIn("\n", completed.stdout)
-        self.assertEqual(len(parsed), len(load_matrix()))
+        self.assertEqual(parsed, select_matrix(load_matrix(), ""))
 
     def test_cli_unknown_target_exits_one_without_json(self) -> None:
         completed = subprocess.run(

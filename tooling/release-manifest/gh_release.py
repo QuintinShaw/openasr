@@ -10,6 +10,7 @@ octet-stream URL over HTTP/1.1 with a stall abort and retries.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -31,7 +32,8 @@ class DownloadError(RuntimeError):
 
 
 def _safe_name(name: str) -> str:
-    if Path(name).name != name or not name or name in {".", ".."}:
+    if (not name or Path(name).name != name or name in {".", ".."}
+            or "\\" in name or ":" in name or not name.isprintable()):
         raise ValueError(f"unsafe release asset name: {name!r}")
     return name
 
@@ -141,7 +143,8 @@ def curl_download(
             break
         time.sleep(min(2**attempt, 16))
     assert last_error is not None
-    raise last_error
+    # A subprocess exception contains curl headers, including authorization.
+    raise DownloadError(f"failed to download {dest.name} after {attempts} attempts ({type(last_error).__name__})") from None
 
 
 def download_url(
@@ -191,23 +194,24 @@ def download_assets(
 ) -> None:
     catalog = {asset.get("name"): asset for asset in list_assets(tag, repository)}
     token = _auth_token()
-    seen: set[str] = set()
-    for name in names:
+    pending: dict[str, str] = {}
+    for name in dict.fromkeys(names):
         name = _safe_name(name)
-        if name in seen:
-            continue
-        seen.add(name)
         asset = catalog.get(name)
         if not isinstance(asset, dict):
             raise DownloadError(f"release {tag} has no asset {name}")
         api_url = asset.get("apiUrl")
         if not isinstance(api_url, str) or not api_url.startswith("https://api.github.com/"):
             raise DownloadError(f"release {tag} asset {name} has no GitHub API URL")
-        curl_download(
-            api_url,
-            Path(dest_dir) / name,
-            headers=_github_headers(token),
-        )
+        pending[name] = api_url
+
+    # Resolve the entire set first. Concurrent curl processes write disjoint
+    # files, with a small bound for shared runners and large vendor archives.
+    def fetch(name: str) -> None:
+        curl_download(pending[name], Path(dest_dir) / name, headers=_github_headers(token))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(fetch, pending))
 
 
 def _dispatch(argv: list[str]) -> None:

@@ -47,7 +47,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -165,7 +165,7 @@ class Transport:
     ) -> tuple[int, dict[str, str], bytes]:
         request = urllib.request.Request(url, data=body if method != "HEAD" else None, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(request) as response:  # noqa: S310 (fixed https B2 endpoint)
+            with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310 (fixed https B2 endpoint)
                 payload = b"" if method == "HEAD" else response.read()
                 return response.status, dict(response.headers), payload
         except urllib.error.HTTPError as error:
@@ -347,49 +347,46 @@ def decide_immutability_action(
     )
 
 
-def _sync_to_keys(
-    client: B2Client,
-    files: list[Path],
-    key_for: Callable[[Path, bytes], str],
-    dl_base_url: str,
-) -> list[str]:
-    """Upload files with an immutable-object gate."""
-    urls = []
-    for path in files:
-        if not path.is_file():
-            raise B2SyncError(f"file not found: {path}")
-        data = path.read_bytes()
-        key = key_for(path, data)
-
-        head = client.head_object(key)
-        remote = None
-        if head is not None:
-            content_length = _header(head, "Content-Length")
-            remote = {
-                "size": int(content_length) if content_length is not None else None,
-                "etag": _header(head, "ETag"),
-                "sha256": _header(head, SHA256_META_HEADER),
-            }
-            etag = _normalize_etag(remote.get("etag"))  # type: ignore[arg-type]
-            if not remote["sha256"] and _is_multipart_etag(etag):
-                remote["sha256"] = sha256_hex(client.get_object(key))
-        local_md5_hex = hashlib.md5(data).hexdigest()  # noqa: S324 (B2/S3 ETag comparison, not a security use)
-        action = decide_immutability_action(remote, len(data), local_md5_hex, sha256_hex(data))
-        if action == "put":
-            client.put_object(key, data)
-
-        urls.append(client.public_url(key, dl_base_url))
-    return urls
-
-
 def sync_files(
     client: B2Client, version: str, files: list[Path], dl_base_url: str = DEFAULT_DL_BASE_URL
 ) -> list[str]:
-    """Uploads each file to `core/v<version>/<basename>`, honoring the same
-    immutability gate release-publish.mjs uses (abort on a differing existing
-    object; allow an idempotent re-upload of identical bytes). Returns the
-    public dl.openasr.org URLs, in input order."""
-    return _sync_to_keys(client, files, lambda path, _data: f"core/v{version}/{path.name}", dl_base_url)
+    """Preflight the whole release before the first PUT. Keep large uploads serial."""
+    objects: dict[str, Path] = {}
+    for path in files:
+        if not path.is_file():
+            raise B2SyncError(f"file not found: {path}")
+        key = f"core/v{version}/{path.name}"
+        if key in objects:
+            raise B2SyncError(f"duplicate release object: {key}")
+        objects[key] = path
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        heads = dict(zip(objects, pool.map(client.head_object, objects)))
+    for key, head in heads.items():
+        if head is None:
+            continue
+        content_length = _header(head, "Content-Length")
+        etag = _normalize_etag(_header(head, "ETag"))
+        remote_sha = _header(head, SHA256_META_HEADER)
+        if not remote_sha and _is_multipart_etag(etag):
+            remote_sha = sha256_hex(client.get_object(key))
+        remote = {
+            "size": int(content_length) if content_length is not None else None,
+            "etag": etag,
+            "sha256": remote_sha,
+        }
+        path = objects[key]
+        # Legacy single-part ETags are MD5, only compute them when necessary.
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256" if remote_sha else "md5").hexdigest()
+        decide_immutability_action(
+            remote, path.stat().st_size, "" if remote_sha else digest, digest if remote_sha else None
+        )
+
+    for key, path in objects.items():
+        if heads[key] is None:
+            client.put_object(key, path.read_bytes())
+    return [client.public_url(key, dl_base_url) for key in objects]
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

@@ -337,6 +337,16 @@ class SyncFilesTest(unittest.TestCase):
         with self.assertRaises(B2SyncError):
             sync_files(client, "0.1.10", [path])
 
+    def test_conflicting_last_key_or_missing_file_prevents_all_writes(self) -> None:
+        client, transport = _fake_client()
+        first = self._write("new.dll", b"new")
+        last = self._write("existing.zip", b"changed")
+        transport.objects["core/v1.2.3/existing.zip"] = b"old"
+        for other in (last, first, self.dist_dir / "missing.zip"):
+            with self.subTest(other=other), self.assertRaises(B2SyncError):
+                sync_files(client, "1.2.3", [first, other])
+            self.assertFalse(any(method == "PUT" for method, _ in transport.requests))
+
     def test_missing_local_file_fails_loudly(self) -> None:
         client, _ = _fake_client()
         with self.assertRaises(B2SyncError):

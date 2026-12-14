@@ -375,6 +375,30 @@ class QualificationManifestCompilerTests(unittest.TestCase):
         ):
             qualification_manifest.compile_manifest(self._args())
 
+    def test_shared_plugin_still_requires_each_cell_and_its_attested_bytes(self) -> None:
+        shared = self.root / self.plugin.name.replace("sm_89", "shared")
+        self.plugin.rename(shared)
+        plugin = self.entry_data["files"][0]
+        plugin["filename"] = shared.name
+        plugin["url"] = f"{self.base_url}/{shared.name}"
+        plugin["mirrors"][0]["url"] = f"{self.mirror_url}/{shared.name}"
+        self._write_entry()
+        with self.assertRaises(qualification_manifest.QualificationManifestError):
+            qualification_manifest.compile_manifest(self._args())
+        self._write_attestation([self.neutral, shared, self.vendor])
+        manifest = qualification_manifest.compile_manifest(self._args())
+        self.assertEqual(manifest["provider_target"], {"provider": "cuda", "target": "sm_89"})
+        self.assertEqual(manifest["artifacts"]["plugin"]["file_name"], shared.name)
+        self.entry_data["targets"] = ["sm_89", "sm_86"]
+        self._write_entry()
+        with self.assertRaises(qualification_manifest.QualificationManifestError):
+            qualification_manifest.compile_manifest(self._args())
+        self.entry_data["targets"] = ["sm_89"]
+        self._write_entry()
+        shared.write_bytes(b"MZ-changed")
+        with self.assertRaises(qualification_manifest.QualificationManifestError):
+            qualification_manifest.compile_manifest(self._args())
+
     def test_plugin_filename_must_bind_exact_provider_target(self) -> None:
         wrong = self.root / self.plugin.name.replace("sm_89", "sm_90")
         self.plugin.rename(wrong)

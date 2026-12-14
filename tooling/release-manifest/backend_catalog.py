@@ -304,7 +304,7 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def compile_entry(args: argparse.Namespace) -> dict[str, Any]:
+def compile_entry(args: argparse.Namespace, *, shared: bool = False) -> dict[str, Any]:
     build = _read_json(args.build_manifest)
     if build.get("schema_version") != 1 or build.get("topology") != "neutral-backend-dl":
         raise BackendCatalogError("build manifest is not a v1 neutral BACKEND_DL build")
@@ -374,7 +374,9 @@ def compile_entry(args: argparse.Namespace) -> dict[str, Any]:
         raise BackendCatalogError(
             f"{provider} target-scoped pack must declare exactly one target, got {targets!r}"
         )
-    if len(targets) == 1:
+    if shared:
+        target_label = "shared"
+    elif len(targets) == 1:
         target_label = targets[0]
         if not re.fullmatch(r"[A-Za-z0-9_]+", target_label):
             raise BackendCatalogError(
@@ -385,7 +387,10 @@ def compile_entry(args: argparse.Namespace) -> dict[str, Any]:
     target_asset_name = (
         f"openasr-{args.version}-windows-x86_64-{release_provider}-{target_label}-plugin.dll"
     )
-    expected_plugin_names.add(target_asset_name)
+    if shared:
+        expected_plugin_names = {target_asset_name}
+    else:
+        expected_plugin_names.add(target_asset_name)
     if args.plugin.name.lower() not in {name.lower() for name in expected_plugin_names}:
         raise BackendCatalogError(
             f"plugin filename must identify exactly one {provider} module and its declared target"
@@ -435,6 +440,39 @@ def compile_entry(args: argparse.Namespace) -> dict[str, Any]:
         "host_abi": host_abi,
         "files": files,
     }
+
+
+def compile_shared_entries(args: argparse.Namespace) -> dict[str, dict[str, Any]]:
+    """Derive exact inert cells only from a complete, reviewed physical build."""
+    import windows_shared_plugin as shared
+
+    provider = args.provider
+    if provider not in {"cuda", "hip"} or args.backend_id or args.require_single_target:
+        raise BackendCatalogError("shared output requires CUDA or HIP without a target override")
+    rows = json.loads(shared.MATRIX.read_bytes())
+    expected = shared.build_targets(provider, shared.plan(provider, rows))
+    entry = compile_entry(args, shared=True)
+    if entry["targets"] != expected:
+        raise BackendCatalogError(f"unexpected shared {provider} build targets, expected {expected}")
+    if not args.minimum_driver_api:
+        raise BackendCatalogError("missing minimum driver for shared plugin")
+    # Keep the physical build manifest intact. The signed target belongs to
+    # the catalog cell, including compatible targets served by a native image.
+    entries = {}
+    for row in rows:
+        if (row.get("provider") != provider or row.get("distribution") != "plugin"
+                or row.get("experimental")):
+            continue
+        target = row[f"{provider}_gpu_target"]
+        if provider == "cuda":
+            target = "sm_" + target
+        entries[f"backend-pack-{provider}-{target}.json"] = {
+            **entry,
+            "id": f"{provider}-windows-x86_64-{entry['host_abi']['fingerprint'][:12]}-{target}",
+            "targets": [target],
+            "min_driver_api": row.get("min_driver_api", args.minimum_driver_api),
+        }
+    return entries
 
 
 def _mirrors(base: str | None, filename: str) -> list[dict[str, str]]:
@@ -500,8 +538,7 @@ def verify_release_assets(
     providers: dict[str, list[str]] = {}
     host_abi: str | None = None
     identities: set[tuple[str, str]] = set()
-    verified_files = 0
-    verified_bytes = 0
+    verified: dict[str, tuple[str, int]] = {}
     for entry_path in entry_paths:
         entry = _read_json(entry_path)
         provider = str(entry.get("vendor", ""))
@@ -565,7 +602,9 @@ def verify_release_assets(
                 raise BackendCatalogError(
                     f"backend '{provider}' release asset is missing: {filename}"
                 )
-            actual_sha, actual_size = sha256_size(asset)
+            if filename not in verified:
+                verified[filename] = sha256_size(asset)
+            actual_sha, actual_size = verified[filename]
             expected_sha = str(file.get("sha256", "")).lower()
             expected_size = int(file.get("size_bytes", 0))
             if actual_sha != expected_sha or actual_size != expected_size:
@@ -592,8 +631,6 @@ def verify_release_assets(
                 raise BackendCatalogError(
                     f"backend '{provider}' has no canonical GitHub release mirror for {filename}"
                 )
-            verified_files += 1
-            verified_bytes += actual_size
 
     if set(providers) != {"cuda", "hip", "vulkan"}:
         raise BackendCatalogError("release verification requires Vulkan, CUDA, and HIP packs")
@@ -602,8 +639,8 @@ def verify_release_assets(
         "version": expected_version,
         "host_abi_fingerprint": host_abi,
         "providers": providers,
-        "verified_files": verified_files,
-        "verified_bytes": verified_bytes,
+        "verified_files": len(verified),
+        "verified_bytes": sum(size for _, size in verified.values()),
     }
 
 
@@ -915,7 +952,9 @@ def main() -> int:
     compile_parser.add_argument("--backend-id")
     compile_parser.add_argument("--display-name")
     compile_parser.add_argument("--require-single-target", action="store_true")
-    compile_parser.add_argument("--out", type=Path, required=True)
+    destination = compile_parser.add_mutually_exclusive_group(required=True)
+    destination.add_argument("--out", type=Path)
+    destination.add_argument("--shared-out-dir", type=Path)
 
     merge_parser = subparsers.add_parser("merge")
     merge_parser.add_argument("--catalog", type=Path, required=True)
@@ -943,7 +982,12 @@ def main() -> int:
     bundle_parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.command == "compile":
+        if args.command == "compile" and args.shared_out_dir:
+            entries = compile_shared_entries(args)
+            args.shared_out_dir.mkdir(parents=True, exist_ok=True)
+            for name, entry in entries.items():
+                _write_utf8_lf(args.shared_out_dir / name, entry)
+        elif args.command == "compile":
             entry = compile_entry(args)
             args.out.parent.mkdir(parents=True, exist_ok=True)
             _write_utf8_lf(args.out, entry)

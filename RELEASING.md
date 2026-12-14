@@ -67,21 +67,19 @@ bump, or CI's `--locked` builds fail:
    Agents do not dispatch this workflow.
 
    ```bash
-   gh workflow run release-core.yml -f version=X.Y.Z
+   gh workflow run release-core.yml --ref main -f version=X.Y.Z -f stage=draft
    ```
 
-   - If no GitHub Release exists yet, the workflow creates the **draft**, then
-     calls `release-binaries.yml` with `formal_release: true` (Linux
-     x86_64/arm64, macOS x86_64/arm64, Windows, plus Vulkan/CUDA/HIP
-     variants), then waits for `core-release` Environment approval and syncs
-     the Windows GPU backend packs to B2. There is no bootstrap macOS/Linux
-     rebuild and no `push: tags` matrix racing the orchestrator. Completeness
-     fails the run if a required archive is missing.
-   - If the matching release is still a draft, a second dispatch runs the
-     pre-publication family gate, deploys the committed PublishedInert
-     catalog, and waits for `core-release` Environment approval to publish
-     the draft (see below).
-   - A published (non-draft) release is a no-op.
+   - `draft` is the default. It creates the draft and calls
+     `release-binaries.yml` once with `formal_release: true`. It has no
+     B2 step. Repeating it for an existing release fails closed.
+   - `sync-cdn` checks the draft's complete subject set and stages public
+     provider bytes after `core-release` approval. It does not publish the
+     release or change the catalog.
+   - `publish` checks the completed draft again, runs the family gate and
+     waits for `core-release` approval before deploying the signed
+     PublishedInert catalog and publishing. Neither follow-up can create a
+     release, rebuild binaries or operate on an already published release.
 
 ### Release notes structure
 
@@ -100,13 +98,8 @@ No pre-release channels: the core releases plain `X.Y.Z` versions only.
 
 ## Manual runs
 
-`Release core` is `workflow_dispatch` only. The first dispatch (no GitHub
-Release yet) creates the draft, builds the matrix, and syncs backend CDN
-bytes after `core-release` Environment approval. After the generated
-PublishedInert catalog has been reviewed, signed, committed, and pushed,
-dispatch it again with the same `version` to run the pre-publication family
-gate, catalog deployment, and `publish-release` (same Environment approval)
-for that draft. Failed build or aggregation jobs are recovered only with
+`Release core` is `workflow_dispatch` only. Always use the same `version`.
+Choose the stage explicitly at each boundary. Failed build or aggregation jobs are recovered only with
 GitHub's **Re-run failed jobs** on the original release run, which preserves
 its exact tag/source/artifact lineage.
 
@@ -135,16 +128,23 @@ The only remaining local maintainer steps are the two production-seed
 signatures (qualification manifests, then the catalog). Everything else runs
 in Actions after Environment approval.
 
-1. Dispatch `Release core`. Stage 1 creates the draft and lets its single
+1. Dispatch `Release core` with `stage=draft`. It creates the draft and lets its single
    formal `release-binaries.yml` call build and checksum the complete release
    matrix, sign the applicable Windows binaries, and attest the full subject
    set. Do not use the diagnostic one-target dispatch to assemble or mutate a
    release.
-2. Approve the `sync-backend-cdn` job in the Actions UI. It runs under the
+2. After testing the draft, dispatch `stage=sync-cdn` and approve the
+   `sync-backend-cdn` job in the Actions UI. It runs under the
    `core-release` GitHub Environment (required reviewers) and executes
    `scripts/sync-windows-backend-cdn.sh vX.Y.Z --allow-ci`. The job verifies
-   and copies every file declared by the 1 Vulkan, 6 CUDA, and 14 HIP release
-   entries to `https://dl.openasr.org/core/vX.Y.Z/`. Uploads are idempotent
+   and copies each unique file declared by the 1 Vulkan, 6 CUDA, and 14 HIP
+   release entries. The [shared Windows builds](docs/GPU_PLUGIN_BUILD.md#shared-windows-x64-release-plugins)
+   produce one signed DLL per provider. Qualification stays target-specific.
+   Both local and CI staging take the draft mutation lock. The job verifies
+   the release workflow, hosted runner, tag commit and Sigstore subjects
+   before checking the six objects against every referring entry. It
+   checks all existing B2 keys before the first upload to
+   `https://dl.openasr.org/core/vX.Y.Z/`. Uploads are idempotent
    and never overwrite a different object at the same key. GitHub is the
    provenance mirror, not a runtime download fallback.
 3. With the worktree checked out at the exact `vX.Y.Z` tag commit (the script
@@ -153,27 +153,29 @@ in Actions after Environment approval.
    the production catalog signing seed. It signs the 21 inert exact-cell
    qualification manifests, uploads only the detached
    `openasr-X.Y.Z-qualification-<cell>.signature.json` assets to the draft,
-   and re-verifies the published pairs. Stage 2's finalizer refuses to publish
+   and re-verifies the published pairs. The finalizer refuses to publish
    without the full signature set. If an aborted run leaves
-   `openasr-X.Y.Z-qualification-mutation.lock` on the draft and no other
-   signer is running, delete that asset before retrying.
+   `openasr-X.Y.Z-qualification-mutation.lock` on the draft and no uploader,
+   sync, signer or finalizer is running, delete that asset before retrying.
 4. Run `scripts/prepare-windows-backend-catalog-release.sh vX.Y.Z` locally
    with the same seed. It verifies all 21 exact entries and their already-live
    CDN bytes, merges every entry as `PublishedInert`, bumps the epoch, and
    signs the full/public catalogs. It consumes no hardware or
    token-correctness receipt. Review, commit, and push the five catalog/epoch
    files.
-5. Dispatch `Release core` again. Stage 2 re-verifies the draft's complete
+5. Dispatch `Release core` with `stage=publish`. It re-verifies the complete
    attested subject set (the same completeness gate as the original matrix, so
    a later CI-only fix can still see the draft), then runs the reusable
    pre-publication family contract against the immutable draft CLI and the
-   real-pack CPU family gate. The orchestrator then calls the sole deployment
+   real-pack CPU family gate.
+6. Approve `authorize-publication` in the `core-release` Environment for both
+   catalog deployment and GitHub publication. The job rechecks the draft,
+   tag commit and current main before calling the sole deployment
    entrypoint, `.github/workflows/deploy-catalog.yml`, with
    `activation_transition: published-inert`. The deploy job checks the signed
    catalog, CDN payloads, and released-binary compatibility before writing it.
    `finalize-notes` then rewrites Install & Verify from the real asset list.
-6. Approve the `publish-release` job in the Actions UI (same `core-release`
-   Environment). It runs `scripts/finalize-core-release.sh` with
+   The `publish-release` job runs `scripts/finalize-core-release.sh` with
    `OPENASR_DEPLOY_CATALOG_RUN_ID` set to this orchestrator run. The
    reusable deploy workflow shares that run id, so the finalizer looks up
    the "Deploy PublishedInert candidate catalog" job on this run, binds the

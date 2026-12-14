@@ -8,19 +8,13 @@ name: Release core
 #      dispatch ref (protected main). The annotated tag must already exist
 #      and, for a new draft, peel to this commit. Dispatch inputs confirm
 #      the pin; they never override it.
-#   2. If no GitHub Release exists yet: create the empty draft, then call
-#      release-binaries.yml with `formal_release: true`, then
-#      `sync-backend-cdn` (core-release Environment approval + B2 secrets).
-#   3. If the matching release is still a draft: re-verify completeness,
-#      run the pre-publication family gate, deploy the committed
-#      PublishedInert catalog, rewrite Install & Verify, then
-#      `publish-release` (same Environment approval) runs
-#      `scripts/finalize-core-release.sh`.
-#
-# The GitHub Release stays a draft until `publish-release` succeeds. The
-# only remaining local maintainer step is signing and pushing the catalog
-# with `scripts/prepare-windows-backend-catalog-release.sh`. Agents do not
-# dispatch this workflow. See RELEASING.md.
+#   2. draft (default) creates and attests a new draft only.
+#   3. sync-cdn checks the completed draft and copies verified provider
+#      payloads to B2 after core-release Environment approval.
+#   4. publish is explicit. It re-checks the draft, gates the committed
+#      PublishedInert catalog, and still requires Environment approval.
+# Retrying the default action never stages public bytes or publishes.
+# See RELEASING.md for the two local signing steps.
 
 on:
   workflow_dispatch:
@@ -29,6 +23,15 @@ on:
         description: "Core version to release, e.g. 0.1.36 (must equal Cargo.toml on main / tag v<version>)"
         required: true
         type: string
+      stage:
+        description: "Build a private draft, stage its public CDN payloads, or finalize a signed release"
+        type: choice
+        required: true
+        default: draft
+        options:
+          - draft
+          - sync-cdn
+          - publish
 
 # tag annotation is read-only (git fetch); write scope is for creating the
 # release and calling release-binaries.yml (contents: write).
@@ -52,7 +55,9 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      tag_commit: ${{ steps.v.outputs.tag_commit }}
       should_build: ${{ steps.v.outputs.should_build }}
+      should_sync: ${{ steps.v.outputs.should_sync }}
       should_finalize: ${{ steps.v.outputs.should_finalize }}
       highlights: ${{ steps.highlights.outputs.highlights }}
     steps:
@@ -63,6 +68,7 @@ jobs:
         name: Confirm pin and whether this version still needs a draft or catalog deploy
         env:
           WANT: ${{ inputs.version }}
+          STAGE: ${{ inputs.stage }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -109,30 +115,38 @@ jobs:
             echo "::error::workflow source is not the current origin/main commit" >&2; exit 1;
           }
 
-          if ! gh release view "${tag}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            [ "$tag_commit" = "${GITHUB_SHA}" ] || {
-              echo "::error::new release tag ${tag} points to ${tag_commit}, not workflow commit ${GITHUB_SHA}" >&2
-              exit 1
-            }
-            echo "release ${tag} does not exist yet -- will build and release"
-            echo "should_build=true" >> "${GITHUB_OUTPUT}"
-            echo "should_finalize=false" >> "${GITHUB_OUTPUT}"
-          else
-            is_draft="$(gh release view "${tag}" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)"
-            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "$is_draft" = "true" ]; then
-              git merge-base --is-ancestor "$tag_commit" "${GITHUB_SHA}" || {
-                echo "::error::finalization commit does not descend from release tag ${tag}" >&2
+          echo "tag_commit=${tag_commit}" >> "${GITHUB_OUTPUT}"
+          case "$STAGE" in
+            draft)
+              [ "$tag_commit" = "${GITHUB_SHA}" ] || {
+                echo "::error::new release tag ${tag} points to ${tag_commit}, not workflow commit ${GITHUB_SHA}" >&2
                 exit 1
               }
-              echo "release ${tag} is a draft -- will validate and deploy its committed PublishedInert catalog"
-              echo "should_build=false" >> "${GITHUB_OUTPUT}"
-              echo "should_finalize=true" >> "${GITHUB_OUTPUT}"
-            else
-              echo "release ${tag} already exists -- nothing to do"
-              echo "should_build=false" >> "${GITHUB_OUTPUT}"
-              echo "should_finalize=false" >> "${GITHUB_OUTPUT}"
-            fi
-          fi
+              if gh release view "${tag}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                echo "::error::release ${tag} already exists. Re-run failed jobs on the original draft build." >&2
+                exit 1
+              fi
+              echo "should_build=true" >> "${GITHUB_OUTPUT}"
+              ;;
+            sync-cdn|publish)
+              is_draft="$(gh release view "${tag}" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+              [ "$is_draft" = "true" ] || {
+                echo "::error::${STAGE} requires an existing draft for ${tag}" >&2
+                exit 1
+              }
+              git merge-base --is-ancestor "$tag_commit" "${GITHUB_SHA}" || {
+                echo "::error::workflow commit does not descend from release tag ${tag}" >&2
+                exit 1
+              }
+              echo "release ${tag} is a draft -- requested ${STAGE}"
+              if [ "$STAGE" = sync-cdn ]; then
+                echo "should_sync=true" >> "${GITHUB_OUTPUT}"
+              else
+                echo "should_finalize=true" >> "${GITHUB_OUTPUT}"
+              fi
+              ;;
+            *) echo "::error::unknown release stage" >&2; exit 1 ;;
+          esac
       - id: highlights
         name: Read the annotated tag's message as release Highlights
         if: steps.v.outputs.should_build == 'true'
@@ -234,8 +248,8 @@ jobs:
 
   sync-backend-cdn:
     name: Sync Windows backend bytes to CDN
-    needs: [resolve, release, binaries]
-    if: needs.resolve.outputs.should_build == 'true' && success()
+    needs: [resolve, verify-draft-completeness]
+    if: needs.resolve.outputs.should_sync == 'true' && success()
     runs-on: ubuntu-latest
     timeout-minutes: 180
     environment: core-release
@@ -243,6 +257,7 @@ jobs:
       # Draft releases are invisible to a read-only token: `gh release view`
       # returns 404 until publication, so the sync would fail-closed forever.
       contents: write
+      attestations: read
     env:
       GH_TOKEN: ${{ github.token }}
       B2_S3_ENDPOINT: ${{ secrets.B2_S3_ENDPOINT }}
@@ -254,12 +269,14 @@ jobs:
         with:
           tool-cache: true
       - name: Sync signed backend packs to B2
+        env:
+          OPENASR_RELEASE_SOURCE_DIGEST: ${{ needs.resolve.outputs.tag_commit }}
         run: scripts/sync-windows-backend-cdn.sh "${{ needs.resolve.outputs.tag }}" --allow-ci
 
   verify-draft-completeness:
     name: Verify draft release completeness
     needs: [resolve]
-    if: needs.resolve.outputs.should_finalize == 'true' && success()
+    if: (needs.resolve.outputs.should_sync == 'true' || needs.resolve.outputs.should_finalize == 'true') && success()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -285,9 +302,29 @@ jobs:
       release_tag: ${{ needs.resolve.outputs.tag }}
     secrets: inherit
 
+  authorize-publication:
+    name: Approve catalog deployment and publication
+    needs: [resolve, prepublication-family]
+    if: needs.resolve.outputs.should_finalize == 'true' && success()
+    runs-on: ubuntu-latest
+    environment: core-release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      EXPECTED: ${{ needs.resolve.outputs.tag_commit }}
+    steps:
+      - name: Recheck the approved draft and source before any public change
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$EXPECTED"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+
   deploy-catalog:
     name: Deploy PublishedInert candidate catalog
-    needs: [resolve, prepublication-family]
+    needs: [resolve, authorize-publication]
     if: needs.resolve.outputs.should_finalize == 'true' && success()
     permissions:
       actions: read
@@ -330,7 +367,6 @@ jobs:
     if: needs.resolve.outputs.should_finalize == 'true' && success()
     runs-on: ubuntu-latest
     timeout-minutes: 180
-    environment: core-release
     permissions:
       actions: read
       attestations: read

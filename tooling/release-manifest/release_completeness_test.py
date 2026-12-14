@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+from unittest import mock
 import unittest
 from pathlib import Path
 
@@ -26,6 +27,38 @@ def _pack(*, vendor: str, targets: list[str], files: list[str], ident: str) -> d
 
 
 class ReleaseCompletenessTests(unittest.TestCase):
+    def test_payloads_use_only_verified_subjects_for_the_exact_annotated_tag(self) -> None:
+        source = "a" * 40
+        tag = json.dumps({"object": {"type": "tag", "sha": "b" * 40}})
+        commit = json.dumps({"object": {"type": "commit", "sha": source}})
+        statement = {
+            "predicateType": qualification_manifest.ATTESTATION_PREDICATE_TYPE,
+            "subject": [{"name": "a.dll", "digest": {"sha256": "c" * 64}}],
+        }
+        verified = json.dumps([{"verificationResult": {"statement": statement}}])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            completeness.gh_release, "download_asset"
+        ) as download, mock.patch.object(
+            completeness, "backend_payload_names", return_value=["a.dll"]
+        ) as resolve, mock.patch.object(completeness.subprocess, "check_output") as gh:
+            root = Path(tmp)
+            gh.side_effect = [tag, commit]
+            with self.assertRaisesRegex(completeness.CompletenessError, "moved"):
+                completeness.verified_backend_payloads("1.2.3", root, "d" * 40)
+            download.assert_not_called()
+            gh.side_effect = [tag, commit, "[]"]
+            with self.assertRaisesRegex(completeness.CompletenessError, "one verified"):
+                completeness.verified_backend_payloads("1.2.3", root, source)
+            resolve.assert_not_called()
+            gh.side_effect = [tag, commit, verified]
+            self.assertEqual(completeness.verified_backend_payloads("1.2.3", root, source), ["a.dll"])
+            resolve.assert_called_once_with("1.2.3", root, {"a.dll": "c" * 64})
+            args = gh.call_args.args[0]
+            self.assertIn("--deny-self-hosted-runners", args)
+            self.assertEqual(args[args.index("--source-digest") + 1], source)
+            self.assertEqual(args[args.index("--signer-workflow") + 1], qualification_manifest.ATTESTATION_SIGNER_WORKFLOW)
+            self.assertEqual(args[args.index("--repo") + 1], qualification_manifest.ATTESTATION_REPOSITORY)
+
     def test_required_cli_archives_match_non_experimental_non_plugin_matrix_rows(self) -> None:
         names = completeness.required_cli_archives("0.1.37", MATRIX)
         self.assertIn("openasr-0.1.37-linux-x86_64.tar.gz", names)

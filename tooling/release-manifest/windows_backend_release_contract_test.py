@@ -536,7 +536,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         select = self.workflow.split("\n  select-matrix:\n", 1)[1].split(
             "\n  build:\n", 1
         )[0]
-        self.assertIn('checkout_commit="$(git rev-parse HEAD^{commit})"', select)
+        self.assertIn('checkout_commit="$(git rev-parse "HEAD^{commit}")"', select)
         self.assertIn('[ "$checkout_commit" = "$GITHUB_SHA" ]', select)
         self.assertIn('[ "$tag_commit" = "$checkout_commit" ]', select)
         self.assertIn('echo "source_digest=$checkout_commit"', select)
@@ -693,6 +693,22 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
             "let openmp_unsupported_target =", 1
         )[1].split(";", 1)[0]
         self.assertIn("is_windows_arm64", openmp_contract)
+
+    def test_full_release_builds_shared_modules_before_emitting_exact_cells(self) -> None:
+        workflow = self.workflow
+        stages = [
+            'windows_shared_plugin.py "${{ matrix.provider }}" --build',
+            "- name: Verify optional backend PE contract",
+            "- name: Sign Windows binaries",
+            "- name: Build deterministic vendor archive",
+            "output_args=(--shared-out-dir dist)",
+            "for entry in dist/backend-pack-*.json",
+            "- name: Upload archive",
+        ]
+        positions = [workflow.index(stage) for stage in stages]
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn("RELEASE_DIR=$output/x86_64-pc-windows-msvc/release", workflow)
+        self.assertIn("SHARED_PLUGIN: ${{ matrix.shared_plugin && '1' || '0' }}", workflow)
 
     def test_plugin_legs_run_native_builder_without_compiling_cli(self) -> None:
         build = self.workflow.split("\n  build:\n", 1)[1].split(

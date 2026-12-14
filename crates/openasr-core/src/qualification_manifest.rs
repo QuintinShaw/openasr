@@ -386,7 +386,17 @@ impl QualificationManifest {
             plugin_release_prefix(self.provider_target.provider),
             self.provider_target.target
         );
-        if plugin.file_name != expected_plugin {
+        // Shared bytes do not confer shared activation. The signed manifest
+        // still binds one provider_target and its own backend identity.
+        let shared_plugin = matches!(
+            self.provider_target.provider,
+            QualificationProvider::Cuda | QualificationProvider::Hip
+        ) && plugin.file_name
+            == format!(
+                "openasr-{version}-windows-x86_64-{}-shared-plugin.dll",
+                plugin_release_prefix(self.provider_target.provider)
+            );
+        if plugin.file_name != expected_plugin && !shared_plugin {
             return Err(invalid(
                 "artifacts.plugin.file_name",
                 format!("must bind exact provider/artifact target as {expected_plugin}"),
@@ -1030,6 +1040,38 @@ mod tests {
                 Err(QualificationManifestError::InvalidField { .. })
             ));
         }
+    }
+
+    #[test]
+    fn shared_plugin_binds_the_provider_and_one_signed_target() {
+        let mut manifest = manifest_value();
+        manifest["artifacts"]["plugin"] =
+            artifact("openasr-0.1.37-windows-x86_64-cuda-shared-plugin.dll", '8');
+        assert!(verify_with_test_root(&manifest).is_ok());
+        let body = manifest.to_string();
+        let signature =
+            render_qualification_manifest_signature(&body, URL, TEST_KEY_ID, TEST_SEED).unwrap();
+        manifest["provider_target"]["target"] = serde_json::json!("sm_86");
+        assert!(
+            verify_qualification_manifest_signature_with_roots(
+                &manifest.to_string(),
+                &signature,
+                URL,
+                &roots()
+            )
+            .is_err()
+        );
+        manifest["artifacts"]["plugin"] =
+            artifact("openasr-0.1.37-windows-x86_64-rocm-shared-plugin.dll", '8');
+        assert!(verify_with_test_root(&manifest).is_err());
+        manifest["provider_target"] = serde_json::json!({"provider":"hip","target":"gfx1200"});
+        manifest["artifacts"]["vendor"] = serde_json::json!([artifact(
+            "openasr-vendor-rocm-runtime-999999999999.zip",
+            '9'
+        )]);
+        assert!(verify_with_test_root(&manifest).is_ok());
+        manifest["provider_target"]["target"] = serde_json::json!("shared");
+        assert!(verify_with_test_root(&manifest).is_err());
     }
 
     #[test]

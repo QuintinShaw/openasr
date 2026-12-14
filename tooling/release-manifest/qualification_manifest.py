@@ -397,6 +397,11 @@ def _attestation_subjects(bundle_path: Path) -> tuple[str, dict[str, str]]:
         statement = json.loads(statement_bytes.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise QualificationManifestError(f"attestation DSSE payload is invalid: {error}") from error
+    return statement_subjects(statement)
+
+
+def statement_subjects(statement: object) -> tuple[str, dict[str, str]]:
+    """Validate the release statement's predicate and unambiguous SHA-256 subjects."""
     if not isinstance(statement, dict):
         raise QualificationManifestError("attestation DSSE payload must be a JSON object")
     predicate_type = statement.get("predicateType")
@@ -549,7 +554,10 @@ def _backend_artifacts(
     expected_plugin_name = (
         f"openasr-{release_version}-windows-x86_64-{release_prefix}-{target}-plugin.dll"
     )
-    if plugin_name != expected_plugin_name:
+    allowed = {expected_plugin_name}
+    if provider in {"cuda", "hip"}:
+        allowed.add(f"openasr-{release_version}-windows-x86_64-{release_prefix}-shared-plugin.dll")
+    if plugin_name not in allowed:
         raise QualificationManifestError(
             f"backend plugin filename must bind exact provider/target {expected_plugin_name!r}"
         )

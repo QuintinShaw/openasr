@@ -1,4 +1,4 @@
-"""Build one experimental Windows DLL per provider. Never signs or publishes."""
+"""Build one Windows DLL per provider. Signing and publishing are separate steps."""
 
 import argparse
 import hashlib
@@ -24,6 +24,7 @@ def plan(provider, rows, *, cuda_control=None):
         row[f"{provider}_gpu_target"]
         for row in rows
         if row.get("provider") == provider and row["distribution"] == "plugin"
+        and not row.get("experimental")
     )
     if provider == "cuda":
         if logical != sorted(["75", "80", "86", "89", "90", "120"]):
@@ -32,7 +33,7 @@ def plan(provider, rows, *, cuda_control=None):
             if cuda_control not in logical:
                 raise ValueError("expected one CUDA target from the plugin matrix")
             return [cuda_control + "-real"]
-        # sm_80 also serves sm_86 and sm_89. No PTX fallback in this experiment.
+        # sm_80 also serves sm_86 and sm_89. Use native images only.
         return ["75-real", "80-real", "90-real", "120-real"]
     if cuda_control is not None:
         raise ValueError("a CUDA control requires the cuda provider")
@@ -48,6 +49,31 @@ def plan(provider, rows, *, cuda_control=None):
     ]:
         raise ValueError("review the HIP target matrix")
     return GENERIC + gfx11
+
+
+def build_targets(provider, arches):
+    return ["sm_" + arch for arch in arches] if provider == "cuda" else arches
+
+
+def shared_row(provider, rows):
+    """Collapse reviewed logical cells only. Diagnostic rows remain addressable."""
+    plan(provider, rows)
+    cells = [r for r in rows if r.get("provider") == provider
+             and r.get("distribution") == "plugin" and not r.get("experimental")]
+    varying = {"asset", "target", f"{provider}_gpu_target", "vendor_owner",
+               "cuda_toolkit", "min_driver_api"}
+    common = [{k: v for k, v in row.items() if k not in varying} for row in cells]
+    if any(row != common[0] for row in common):
+        raise ValueError(f"review divergent {provider} build settings")
+    prefix = "rocm" if provider == "hip" else provider
+    row = dict(common[0], shared_plugin=True, vendor_owner=True,
+               target=f"x86_64-pc-windows-msvc-{provider}-shared-plugin",
+               asset=f"windows-x86_64-{prefix}-shared-plugin")
+    if provider == "cuda":
+        # Use the toolkit that supports the newest native image. Minimum
+        # driver requirements remain part of each logical catalog entry.
+        row["cuda_toolkit"] = "12.8.1"
+    return row
 
 
 def hip_targets(name, arches):
@@ -152,7 +178,7 @@ def hip_flags(out, env):
 
 def verify_pack(pack, provider, arches):
     data = json.loads((pack / "openasr-backend-build-v1.json").read_bytes())
-    expected = ["sm_" + a for a in arches] if provider == "cuda" else arches
+    expected = build_targets(provider, arches)
     if (
         data["target"] != "x86_64-pc-windows-msvc"
         or data["topology"] != "neutral-backend-dl"
@@ -230,7 +256,7 @@ def build(provider, arches, out):
         verify_units(out / "translation-units", arches)
     pack = out / "x86_64-pc-windows-msvc/release/openasr-backend-packs" / provider
     digest = verify_pack(pack, provider, arches)
-    print(f"Diagnostic only: {pack}  sha256={digest}")
+    print(f"Verified plugin layout: {pack}  sha256={digest}")
 
 
 def main():
