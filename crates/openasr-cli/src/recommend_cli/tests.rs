@@ -73,6 +73,17 @@ fn trial() -> Trial {
     }
 }
 
+fn limits(host: Option<u64>) -> forecast::Limits<'static> {
+    static EMPTY: std::sync::LazyLock<forecast::Forecast> =
+        std::sync::LazyLock::new(forecast::Forecast::default);
+    forecast::Limits {
+        host,
+        pack_bytes: 1,
+        digest: "",
+        forecast: &EMPTY,
+    }
+}
+
 fn profile() -> Profile {
     Profile::new(
         "example:q4_k",
@@ -88,7 +99,10 @@ fn profile() -> Profile {
 fn windows_need_available_memory_and_enough_files_for_a_measured_gain() {
     let devices = [device(ExecutionProvider::Cpu, 0, None)];
     let p = profile();
-    let choose = |n, bytes| p.best(n, None, None, bytes, &devices).map(|c| c.jobs);
+    let choose = |n, bytes| {
+        p.best(n, None, None, limits(bytes), &devices)
+            .map(|c| c.jobs)
+    };
     assert_eq!(choose(8, Some(600)), Some(8));
     assert_eq!(choose(7, Some(600)), Some(4));
     assert_eq!(choose(8, Some(580)), Some(4));
@@ -108,14 +122,14 @@ fn recheck_cached_batch_growth_even_with_plenty_of_free_memory() {
     t.serial_peak_rss_bytes = Some(1024 * MIB);
     t.windows[2].peak_rss_bytes = Some(1281 * MIB);
     assert_eq!(
-        t.choose_available(8, Some(u64::MAX), &devices)
+        t.choose_available(8, limits(Some(u64::MAX)), &devices)
             .unwrap()
             .jobs,
         4
     );
     t.windows[2].peak_rss_bytes = Some(1280 * MIB);
     assert_eq!(
-        t.choose_available(8, Some(u64::MAX), &devices)
+        t.choose_available(8, limits(Some(u64::MAX)), &devices)
             .unwrap()
             .jobs,
         8
@@ -128,14 +142,14 @@ fn recheck_cached_batch_growth_even_with_plenty_of_free_memory() {
     t.serial_dedicated_commit_bytes = Some(256 * MIB);
     t.windows[2].dedicated_commit_bytes = Some(385 * MIB);
     assert_eq!(
-        t.choose_available(8, Some(u64::MAX), &devices)
+        t.choose_available(8, limits(Some(u64::MAX)), &devices)
             .unwrap()
             .jobs,
         1
     );
     t.windows[2].dedicated_commit_bytes = Some(384 * MIB);
     assert_eq!(
-        t.choose_available(8, Some(u64::MAX), &devices)
+        t.choose_available(8, limits(Some(u64::MAX)), &devices)
             .unwrap()
             .jobs,
         8
@@ -160,17 +174,23 @@ fn dedicated_memory_is_separate_and_ambiguous_device_ids_are_rejected() {
     p.trials[0].serial_rtf = 0.02;
     p.trials[0].serial_dedicated_commit_bytes = Some(850);
     assert_eq!(
-        p.best(1, None, None, Some(1000), &devices).unwrap().device,
+        p.best(1, None, None, limits(Some(1000)), &devices)
+            .unwrap()
+            .device,
         0
     );
     devices[0].memory.as_mut().unwrap().free_bytes = 800;
     assert_eq!(
-        p.best(1, None, None, Some(1000), &devices).unwrap().device,
+        p.best(1, None, None, limits(Some(1000)), &devices)
+            .unwrap()
+            .device,
         1
     );
     devices[0].memory = None;
     assert_eq!(
-        p.best(1, None, None, Some(1000), &devices).unwrap().device,
+        p.best(1, None, None, limits(Some(1000)), &devices)
+            .unwrap()
+            .device,
         1
     );
 }
@@ -193,7 +213,7 @@ fn discrete_startup_is_paid_once_even_when_the_user_limits_jobs() {
     let mut p = profile();
     p.trials = vec![gpu, cpu];
     let pick = |n, seconds, jobs| {
-        p.best(n, seconds, jobs, Some(1000), &devices)
+        p.best(n, seconds, jobs, limits(Some(1000)), &devices)
             .unwrap()
             .device
     };
@@ -206,6 +226,132 @@ fn discrete_startup_is_paid_once_even_when_the_user_limits_jobs() {
     assert!(!p.matches("key", devices.len()));
     p.trials[0].probe_seconds = 18.0;
     assert!(!p.matches("key", devices.len()));
+}
+
+#[test]
+fn the_pack_order_cannot_override_measured_latency_or_a_partial_comparison() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let model = catalog
+        .models
+        .iter()
+        .find(|m| m.id == "whisper-tiny")
+        .unwrap();
+    let quant = model.quants.iter().find(|q| q.quant == "q8_0").unwrap();
+    let id = format!("{}:{}", model.id, quant.quant);
+    let packs = [Pack {
+        model,
+        quant,
+        runtime_id: id.clone(),
+        installed: None,
+        recommended: true,
+        limit: 8,
+        routes: vec![
+            (0, ExecutionPlacement::FullDevice),
+            (1, ExecutionPlacement::CpuOnly),
+        ],
+    }];
+    let mut devices = [
+        device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0")),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    devices[0].memory = Some(GgmlDeviceMemory {
+        free_bytes: 2 << 30,
+        total_bytes: 4 << 30,
+    });
+    let forecast = forecast::Forecast::load();
+    let memory = Some(4 << 30);
+    let mut gpu = trial();
+    gpu.placement = ExecutionPlacement::FullDevice;
+    gpu.serial_dedicated_commit_bytes = Some(400);
+    gpu.first_seconds = 20.0;
+    gpu.serial_rtf = 0.9;
+    let mut cpu = trial();
+    cpu.device = 1;
+    cpu.first_seconds = 12.1;
+    cpu.serial_rtf = 1.1;
+    let mut p = profile();
+    p.pull.clone_from(&id);
+    p.pack_sha256.clone_from(&quant.sha256);
+    p.trials = vec![gpu, cpu];
+    let mut samples = std::collections::HashMap::from([(id.clone(), p)]);
+    let route = |samples: &std::collections::HashMap<String, Profile>| {
+        let rows = rank_candidates(
+            &packs,
+            &devices,
+            &forecast,
+            samples,
+            memory,
+            false,
+            Some(&id),
+        );
+        assert!(rows.iter().all(|r| r.estimate.fits_memory == Some(true)));
+        rows[0].device
+    };
+    let limits = forecast.limits(quant, memory);
+    assert_eq!(
+        samples[&id]
+            .best(1, None, None, limits, &devices)
+            .unwrap()
+            .device,
+        1
+    );
+    assert_eq!(route(&samples), 1);
+    // If the GPU could not be measured, a CPU result alone cannot promote it.
+    let p = samples.get_mut(&id).unwrap();
+    p.trials.remove(0);
+    p.complete = false;
+    p.trials[0].serial_rtf = 0.001;
+    assert_eq!(route(&samples), 0);
+}
+
+#[test]
+fn measured_routing_keeps_pack_and_reference_memory_floors() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let quant = catalog
+        .models
+        .iter()
+        .find(|m| m.id == "whisper-tiny")
+        .unwrap()
+        .quants
+        .iter()
+        .find(|q| q.quant == "q8_0")
+        .unwrap();
+    let forecast = forecast::Forecast::load();
+    let cpu = [device(ExecutionProvider::Cpu, 0, None)];
+    let mut p = profile();
+    let low = Some(quant.size_bytes - 1);
+    let check = |p: &Profile, inventory: &[EnumeratedComputeDevice], available| {
+        let estimate = forecast.estimate(quant, 0, &inventory[0], Some(&p.trials[0]), available);
+        assert_eq!(estimate.fits_memory, Some(false));
+        let limits = forecast.limits(quant, available);
+        assert!(p.best(1, None, None, limits, inventory).is_none());
+        assert!(p.best(8, None, None, limits, inventory).is_none());
+    };
+    check(&p, &cpu, low);
+    let gpu = [device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0"))];
+    p.trials[0].placement = ExecutionPlacement::FullDevice;
+    p.trials[0].serial_dedicated_commit_bytes = Some(400);
+    for w in &mut p.trials[0].windows {
+        w.dedicated_commit_bytes = Some(450);
+    }
+    check(&p, &gpu, Some(4 << 30));
+}
+
+#[test]
+fn explicit_unmeasured_width_does_not_borrow_a_smaller_batch_rate() {
+    let devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let p = profile();
+    let jobs = |cap| {
+        p.best(8, None, cap, limits(Some(1000)), &devices)
+            .unwrap()
+            .jobs
+    };
+    assert_eq!(jobs(None), 8);
+    assert_eq!(jobs(Some(4)), 4);
+    assert_eq!(jobs(Some(5)), 1);
+    assert_eq!(jobs(Some(2)), 1);
 }
 
 #[test]

@@ -105,13 +105,17 @@ pub(crate) fn preference(
         return None;
     }
     let catalog = catalog(&home).ok()?;
-    let model = catalog.models.iter().find(|m| {
-        eligible(m)
-            && m.quants.iter().any(|q| {
+    let (model, quant) = catalog
+        .models
+        .iter()
+        .filter(|m| eligible(m))
+        .find_map(|m| {
+            let q = m.quants.iter().find(|q| {
                 q.sha256 == data.pack_sha256
                     && data.pull == format!("{}:{}", m.id, canonical_quant_tag(&q.quant))
-            })
-    })?;
+            })?;
+            Some((m, q))
+        })?;
     let (routes, limit) = routes_for(services, model, &devices)?;
     if !data.follows_policy(&devices, &routes, limit)
         || (!data.complete && data.trials[0].device != routes[0].0)
@@ -122,9 +126,12 @@ pub(crate) fn preference(
         files,
         audio_seconds,
         options.jobs,
-        budget(
-            host_quant_recommendation_profile().memory_budget_bytes,
-            host_available_memory_bytes(),
+        forecast::Forecast::load().limits(
+            quant,
+            budget(
+                host_quant_recommendation_profile().memory_budget_bytes,
+                host_available_memory_bytes(),
+            ),
         ),
         &devices,
     )?;
@@ -507,6 +514,75 @@ pub(crate) fn show_first_choice(services: &Arc<NativeExecutionServices>) {
     }
 }
 
+fn rank_candidates<'a>(
+    packs: &[Pack<'a>],
+    devices: &[EnumeratedComputeDevice],
+    forecast: &forecast::Forecast,
+    samples: &std::collections::HashMap<String, Profile>,
+    memory: Option<u64>,
+    first_run: bool,
+    calibrated: Option<&str>,
+) -> Vec<Candidate<'a>> {
+    let mut candidates = Vec::new();
+    for p in packs {
+        let profile = samples.get(&p.runtime_id);
+        let limits = forecast.limits(p.quant, memory);
+        let best = profile
+            .filter(|v| v.complete)
+            .and_then(|v| v.best(1, None, None, limits, devices));
+        // Rank packs by the speed of the preferred route. A sibling's
+        // warm rate must not overturn a measured first-file decision.
+        let tier = |rate: Option<f64>| rate.map_or(1_u8, |r| if r < 1.0 { 2 } else { 0 });
+        let mut speed = best.map(|v| tier(Some(v.rtf)));
+        for (order, &(index, placement)) in p.routes.iter().enumerate() {
+            let device = &devices[index];
+            let t = profile.and_then(|d| {
+                d.trials
+                    .iter()
+                    .find(|t| t.device == index && t.placement == placement)
+            });
+            let estimate = forecast.estimate(p.quant, index, device, t, memory);
+            let batch = t.and_then(|sample| sample.choose_available(p.limit, limits, devices));
+            let jobs = batch.map_or(1, |choice| choice.jobs);
+            let rank = (
+                calibrated == Some(p.runtime_id.as_str()),
+                p.installed.is_some(),
+                *speed.get_or_insert_with(|| tier(estimate.rtf)),
+                first_run
+                    && p.model.id == openasr_core::DEFAULT_MODEL_ID
+                    && p.quant.quant == openasr_core::DEFAULT_MODEL_BOOTSTRAP_QUANT,
+                p.model.recommended,
+                p.recommended,
+                p.model.sort_weight,
+                best.map_or(order == 0, |choice| choice.device == index),
+            );
+            candidates.push(Candidate {
+                model_id: &p.model.id,
+                quant: &p.quant.quant,
+                pull: &p.quant.pull,
+                installed: p.installed.is_some(),
+                size_bytes: p.quant.size_bytes,
+                device: index,
+                provider: device.provider.as_str(),
+                estimate,
+                first_seconds: t.map(|v| v.first_seconds),
+                probe_seconds: t.map(|v| v.probe_seconds),
+                warm_samples: t.map(|v| v.serial_samples),
+                device_comparison_complete: profile.map(|p| p.complete),
+                jobs,
+                batch_rtf: batch.filter(|c| c.jobs > 1).map(|c| c.rtf),
+                batch_peak_rss_bytes: batch.filter(|c| c.jobs > 1).and_then(|c| c.rss),
+                batch_dedicated_commit_bytes: batch
+                    .filter(|c| c.jobs > 1)
+                    .and_then(|c| c.dedicated_commit),
+                rank,
+            });
+        }
+    }
+    candidates.sort_by_key(|c| std::cmp::Reverse((c.estimate.fits_memory == Some(true), c.rank)));
+    candidates
+}
+
 pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Result<()> {
     let home = openasr_home()?;
     let catalog = catalog(&home)?;
@@ -557,63 +633,23 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
     // Keep an empty store aligned with the consent prompt. A known poor
     // fit must still lose to packs that fit and can run in real time.
     let first_run = installed.is_empty() && args.model.is_none();
-    let mut candidates = Vec::new();
-    for p in &packs {
-        let profile = samples.get(&p.runtime_id);
-        let best = profile.and_then(|v| v.best(1, None, None, memory, &devices));
-        for (order, &(index, placement)) in p.routes.iter().enumerate() {
-            let device = &devices[index];
-            let t = profile.and_then(|d| {
-                d.trials
-                    .iter()
-                    .find(|t| t.device == index && t.placement == placement)
-            });
-            let estimate = forecast.estimate(p.quant, index, device, t, memory);
-            let batch = t.and_then(|sample| sample.choose_available(p.limit, memory, &devices));
-            let jobs = batch.map_or(1, |choice| choice.jobs);
-            let rank = (
-                calibrated.as_ref() == Some(&p.runtime_id),
-                p.installed.is_some(),
-                estimate.rtf.map_or(1, |rtf| if rtf < 1.0 { 2 } else { 0 }),
-                first_run
-                    && p.model.id == openasr_core::DEFAULT_MODEL_ID
-                    && p.quant.quant == openasr_core::DEFAULT_MODEL_BOOTSTRAP_QUANT,
-                p.model.recommended,
-                p.recommended,
-                p.model.sort_weight,
-                best.map_or(order == 0, |choice| choice.device == index),
-            );
-            candidates.push(Candidate {
-                model_id: &p.model.id,
-                quant: &p.quant.quant,
-                pull: &p.quant.pull,
-                installed: p.installed.is_some(),
-                size_bytes: p.quant.size_bytes,
-                device: index,
-                provider: device.provider.as_str(),
-                estimate,
-                first_seconds: t.map(|v| v.first_seconds),
-                probe_seconds: t.map(|v| v.probe_seconds),
-                warm_samples: t.map(|v| v.serial_samples),
-                device_comparison_complete: profile.map(|p| p.complete),
-                jobs,
-                batch_rtf: batch.filter(|c| c.jobs > 1).map(|c| c.rtf),
-                batch_peak_rss_bytes: batch.filter(|c| c.jobs > 1).and_then(|c| c.rss),
-                batch_dedicated_commit_bytes: batch
-                    .filter(|c| c.jobs > 1)
-                    .and_then(|c| c.dedicated_commit),
-                rank,
-            });
-        }
-    }
-    candidates.sort_by_key(|c| std::cmp::Reverse((c.estimate.fits_memory == Some(true), c.rank)));
+    let candidates = rank_candidates(
+        &packs,
+        &devices,
+        &forecast,
+        &samples,
+        memory,
+        first_run,
+        calibrated.as_deref(),
+    );
     let recommendation = candidates
         .first()
         .filter(|c| c.estimate.fits_memory == Some(true) && (calibrated.is_none() || c.rank.0));
     let eight_files = recommendation.and_then(|lead| {
         let model = format!("{}:{}", lead.model_id, canonical_quant_tag(lead.quant));
         let profile = samples.get(&model).filter(|p| p.complete)?;
-        let best = profile.best(8, None, None, memory, &devices)?;
+        let pack = packs.iter().find(|p| p.runtime_id == model)?;
+        let best = profile.best(8, None, None, forecast.limits(pack.quant, memory), &devices)?;
         candidates.iter().find(|c| {
             c.pull == lead.pull && c.device == best.device && c.estimate.fits_memory == Some(true)
         })

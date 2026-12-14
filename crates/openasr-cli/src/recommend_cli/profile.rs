@@ -143,24 +143,22 @@ impl Trial {
     pub fn choose_available(
         &self,
         files: usize,
-        budget: Option<u64>,
+        limits: forecast::Limits<'_>,
         devices: &[EnumeratedComputeDevice],
     ) -> Option<Choice> {
-        let available = budget?;
         let device = devices.get(self.device)?;
         let fits = |c: Choice| {
-            c.rss.is_some_and(|peak| peak <= available)
-                && !probe::excessive_growth(self.serial_peak_rss_bytes, c.rss)
+            !probe::excessive_growth(self.serial_peak_rss_bytes, c.rss)
                 && (!discrete(device)
-                    || dedicated_budget(device)
-                        .zip(c.dedicated_commit)
-                        .is_some_and(|(free, bytes)| {
-                            bytes <= free
-                                && !probe::excessive_growth(
-                                    self.serial_dedicated_commit_bytes,
-                                    c.dedicated_commit,
-                                )
-                        }))
+                    || !probe::excessive_growth(
+                        self.serial_dedicated_commit_bytes,
+                        c.dedicated_commit,
+                    ))
+                && limits.fits(
+                    device,
+                    self.serial_peak_rss_bytes.max(c.rss),
+                    self.serial_dedicated_commit_bytes.max(c.dedicated_commit),
+                ) == Some(true)
         };
         let mut choice = self.choose(files);
         while !fits(choice) && choice.jobs > 1 {
@@ -306,7 +304,7 @@ impl Profile {
         files: usize,
         audio_seconds: Option<f64>,
         jobs: Option<u8>,
-        budget: Option<u64>,
+        limits: forecast::Limits<'_>,
         devices: &[EnumeratedComputeDevice],
     ) -> Option<Choice> {
         let probe = self.trials.first()?.probe_seconds;
@@ -322,7 +320,12 @@ impl Profile {
         self.trials
             .iter()
             .filter_map(|t| {
-                let choice = t.choose_available(limit, budget, devices)?;
+                let mut choice = t.choose_available(limit, limits, devices)?;
+                // A manual limit is passed to the executor unchanged. An
+                // untested width cannot claim the gain of a smaller batch.
+                if jobs.is_some() && usize::from(choice.jobs) != limit {
+                    choice = t.choose_available(1, limits, devices)?;
+                }
                 // Discrete GPU initialization can dominate a short invocation.
                 // On unified memory, first-run timing was less predictive than warm RTF.
                 let setup = if include_startup {

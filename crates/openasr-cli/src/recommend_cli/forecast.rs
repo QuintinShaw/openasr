@@ -61,7 +61,61 @@ fn median(v: &[f64]) -> Option<f64> {
     Some((v[(v.len() - 1) / 2] + v[v.len() / 2]) * 0.5)
 }
 
+/// Apply the same limits to both the displayed estimate and measured routing.
+/// A reference can raise the memory requirement for this digest, never grant
+/// permission to use a new device or supply a missing local observation.
+#[derive(Clone, Copy)]
+pub(super) struct Limits<'a> {
+    pub host: Option<u64>,
+    pub pack_bytes: u64,
+    pub digest: &'a str,
+    pub forecast: &'a Forecast,
+}
+
+impl Limits<'_> {
+    fn reference_bytes(self, device: &EnumeratedComputeDevice) -> Option<u64> {
+        self.forecast
+            .rows
+            .get(&(platform(device.provider), self.digest))?
+            .dedicated
+            .filter(|_| discrete(device))
+    }
+
+    pub fn fits(
+        self,
+        device: &EnumeratedComputeDevice,
+        peak: Option<u64>,
+        committed: Option<u64>,
+    ) -> Option<bool> {
+        let host_ok = self
+            .host
+            .zip(peak)
+            .map(|(free, peak)| peak.max(self.pack_bytes) <= free);
+        let gpu_ok = if discrete(device) {
+            dedicated_budget(device)
+                .zip(self.reference_bytes(device).max(committed))
+                .map(|(available, need)| need <= available)
+        } else {
+            Some(true)
+        };
+        match (host_ok, gpu_ok) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    }
+}
+
 impl Forecast {
+    pub fn limits<'a>(&'a self, quant: &'a CatalogQuant, host: Option<u64>) -> Limits<'a> {
+        Limits {
+            host,
+            pack_bytes: quant.size_bytes,
+            digest: &quant.sha256,
+            forecast: self,
+        }
+    }
+
     pub fn load() -> Self {
         let mut result = Self::default();
         let mut cpu_packs = Vec::new();
@@ -167,24 +221,10 @@ impl Forecast {
             } else {
                 (None, "unknown")
             };
-        let discrete = discrete(device);
-        let reference_dedicated_bytes = reference.and_then(|r| r.dedicated).filter(|_| discrete);
+        let limits = self.limits(quant, budget);
+        let reference_dedicated_bytes = limits.reference_bytes(device);
         let dedicated_commit_bytes = measured.and_then(|t| t.serial_dedicated_commit_bytes);
-        let host_ok = budget
-            .zip(peak_rss_bytes)
-            .map(|(free, peak)| peak.max(quant.size_bytes) <= free);
-        let gpu_ok = if discrete {
-            dedicated_budget(device)
-                .zip(reference_dedicated_bytes.max(dedicated_commit_bytes))
-                .map(|(available, need)| need <= available)
-        } else {
-            Some(true)
-        };
-        let fits_memory = match (host_ok, gpu_ok) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), Some(true)) => Some(true),
-            _ => None,
-        };
+        let fits_memory = limits.fits(device, peak_rss_bytes, dedicated_commit_bytes);
         Estimate {
             rtf,
             rtf_source,
