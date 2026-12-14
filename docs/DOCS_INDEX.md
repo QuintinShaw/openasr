@@ -21,6 +21,7 @@ contributors -- crate relationships, the audio-to-transcript pipeline, and the
 | [FAQ](FAQ.md) | Current-behavior questions: what OpenASR is, which families run, which backends are active, and the conservative offline transcription lane. |
 | [Releasing](../RELEASING.md) | Manual core release: the single workspace version, `scripts/bump-version.sh` (pin only), `workflow_dispatch` on `release-core.yml`, post-publication Docker/Homebrew via `publish-core-channels.yml`, and China asset mirror via `sync-release-to-cnb.yml`. |
 | [Agent Integration](AGENT_INTEGRATION.md) | How a coding agent uses OpenASR: the `skills/openasr` Skill (CLI path) and the local OpenAI-compatible HTTP API, including `openasr apikey` for opt-in loopback authentication. |
+| [Offline weight reuse](design/offline-memory.md) | When slices can reuse resident weights and how to reproduce the cross-family memory measurements. |
 | [Default Model Resolution](default-model-resolution.md) | The single-authority `default_selection` resolver (fail-closed, `config.json` + `default.json` pointer, three-state result) that the server, CLI, and any future shell must all read/write through -- no second resolver, no fabricated defaults. |
 
 User-facing Docker install/run guide (tags, GPU, volumes, pull-before-serve):
