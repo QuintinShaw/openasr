@@ -213,47 +213,93 @@ impl ResolvedOutputTarget {
 pub fn resolve_output_target_handle(
     path: impl AsRef<Path>,
 ) -> Result<ResolvedOutputTarget, OutputWriteError> {
-    let path = resolve_output_target(path)?;
-    #[cfg(unix)]
-    {
-        let parent = output_path::output_parent(&path);
-        output_path::validate_output_parent(parent)?;
-        let basename = CString::new(
-            path.file_name()
-                .ok_or_else(|| OutputWriteError::ResolveSymlink {
-                    path: path.clone(),
-                    source: std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "output has no basename",
-                    ),
-                })?
-                .as_bytes(),
-        )
-        .map_err(|source| OutputWriteError::ResolveSymlink {
-            path: path.clone(),
-            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
-        })?;
-        let directory = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(parent)
+    ResolvedOutputTarget::pin_entry(resolve_output_target(path)?)
+}
+
+impl ResolvedOutputTarget {
+    /// Bind an ordinary child name to a held parent. Unlike user-selected
+    /// output paths, internal cache entries must never follow a final link.
+    /// Ancestors above the immediate parent must be trusted by the caller.
+    pub fn pin_entry(path: PathBuf) -> Result<Self, OutputWriteError> {
+        #[cfg(unix)]
+        {
+            let parent = output_path::output_parent(&path);
+            output_path::validate_output_parent(parent)?;
+            let basename = CString::new(
+                path.file_name()
+                    .ok_or_else(|| OutputWriteError::ResolveSymlink {
+                        path: path.clone(),
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "output has no basename",
+                        ),
+                    })?
+                    .as_bytes(),
+            )
             .map_err(|source| OutputWriteError::ResolveSymlink {
                 path: path.clone(),
-                source,
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, source),
             })?;
-        Ok(ResolvedOutputTarget {
-            path,
-            directory,
-            basename,
-        })
+            let directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(parent)
+                .map_err(|source| OutputWriteError::ResolveSymlink {
+                    path: path.clone(),
+                    source,
+                })?;
+            Ok(ResolvedOutputTarget {
+                path,
+                directory,
+                basename,
+            })
+        }
+        #[cfg(windows)]
+        {
+            output_windows::resolve(path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(unsupported_pinned_target(&path))
+        }
     }
-    #[cfg(windows)]
-    {
-        output_windows::resolve(path)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Err(unsupported_pinned_target(&path))
+
+    /// Open an existing regular file relative to this handle. Do not follow
+    /// a replacement symlink or wait for a writer if a FIFO was substituted.
+    pub fn open_regular_file(&self) -> std::io::Result<fs::File> {
+        #[cfg(unix)]
+        {
+            // SAFETY: the held directory FD and single NUL-terminated name
+            // outlive openat. Successful calls transfer one owned descriptor.
+            let fd = unsafe {
+                libc::openat(
+                    self.directory.as_raw_fd(),
+                    self.basename.as_ptr(),
+                    libc::O_RDONLY
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC
+                        | libc::O_NOCTTY,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: openat returned a new descriptor owned by this caller.
+            let file = unsafe { fs::File::from_raw_fd(fd) };
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected a regular file"));
+            }
+            Ok(file)
+        }
+        #[cfg(windows)]
+        {
+            output_windows::open_regular_file(self)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
     }
 }
 

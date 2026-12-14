@@ -636,6 +636,20 @@ fn effective_slice_pipeline_width(
     )
 }
 
+fn accepts_file_calibration(
+    request: &TranscriptionRequest,
+    emits_punctuation: Option<bool>,
+) -> bool {
+    super::plain_file_request(request)
+        && request
+            .language
+            .as_deref()
+            .is_none_or(|lang| lang.eq_ignore_ascii_case("auto"))
+        && request.task.unwrap_or_default() == crate::TranscriptionTask::Transcribe
+        && request.inference_threads.is_none()
+        && !should_run_punctuation_stage(request.punctuate, emits_punctuation)
+}
+
 /// Resolve the same verified pack and candidate policy as a single request.
 /// A missing observation or unsupported executor cannot increase concurrency.
 pub(super) fn file_batch_width(
@@ -656,16 +670,25 @@ pub(super) fn file_batch_width(
     let Some(limit) = services.offline_dispatch().shared_slice_limit(&family) else {
         return Ok(1);
     };
-    let plan = resolve_native_execution_plan(
+    let mut plan = resolve_native_execution_plan(
         services,
         &family,
         request_execution_intent(request.execution_target.clone()),
     )?;
-    Ok(shared_pipeline_capacity(
-        requested.min(limit),
-        preflight,
-        &plan,
-    ))
+    let mut width = requested.min(limit);
+    if let Some(hint) = request.execution_context.file_preference.as_ref() {
+        let matched = accepts_file_calibration(
+            request,
+            emits_punctuation_for_model_architecture(family.model_architecture),
+        ) && plan.prefer_measured_file_route(hint, pack.content_id());
+        if let Some(jobs) = hint.automatic_jobs {
+            if !matched {
+                return Ok(1);
+            }
+            width = width.min(usize::from(jobs).max(1));
+        }
+    }
+    Ok(shared_pipeline_capacity(width, preflight, &plan))
 }
 
 fn shared_pipeline_capacity(
@@ -2379,7 +2402,7 @@ fn run_native_transcription_impl(
         emits_punctuation_for_model_architecture(selected_family.model_architecture);
     let request_execution_intent = execution_intent
         .unwrap_or_else(|| request_execution_intent(request.execution_target.clone()));
-    let execution_plan = resolve_native_execution_plan(
+    let mut execution_plan = resolve_native_execution_plan(
         execution_services.as_ref(),
         &selected_family,
         request_execution_intent.clone(),
@@ -2483,6 +2506,12 @@ fn run_native_transcription_impl(
     // Rebuild plan with known duration / speaker path so overall weights match
     // the remaining real stages (external: diarize+identify before decode;
     // in-decoder: identify after decode).
+    if let Some(hint) = execution_context.file_preference.as_ref()
+        && crate::NativeBackendBatch::short_sample_count(prepared_audio.len())
+        && accepts_file_calibration(&request, emits_punctuation)
+    {
+        execution_plan.prefer_measured_file_route(hint, verified_pack.content_id());
+    }
     let audio_duration_s = prepared_audio.len() as f32 / 16_000.0;
     let mut backend_class = progress_backend_class(&request_execution_intent);
     let external_diarize = speaker_plan == SpeakerPlan::External;
@@ -9270,6 +9299,40 @@ mod tests {
         assert_eq!(target.words[1].start, 30.5);
         assert_eq!(target.words[1].end, 32.0);
         assert_eq!(target.words[1].confidence, Some(1.0));
+    }
+
+    #[test]
+    fn measured_file_plan_does_not_apply_to_other_workloads() {
+        let request = || {
+            crate::TranscriptionRequest::new("clip.wav", "tiny")
+                .with_source(crate::RequestSource::CliTranscribe)
+                .with_punctuation(true)
+        };
+        assert!(accepts_file_calibration(&request(), Some(true)));
+        assert!(!accepts_file_calibration(&request(), Some(false)));
+        assert!(accepts_file_calibration(
+            &request().with_punctuation(false),
+            Some(false)
+        ));
+        assert!(!accepts_file_calibration(
+            &request().with_task(Some(crate::TranscriptionTask::Translate)),
+            None
+        ));
+        assert!(!accepts_file_calibration(
+            &request().with_language(Some("fr".to_string())),
+            None
+        ));
+        assert!(!accepts_file_calibration(
+            &request().with_inference_threads(Some(1)),
+            None
+        ));
+        let mut with_speakers = request();
+        with_speakers.anonymous_diarize = true;
+        assert!(!accepts_file_calibration(&with_speakers, None));
+        let maximum = (crate::NativeBackendBatch::MAX_CLIP_SECONDS * 16_000.0) as usize;
+        assert!(!crate::NativeBackendBatch::short_sample_count(0));
+        assert!(crate::NativeBackendBatch::short_sample_count(maximum));
+        assert!(!crate::NativeBackendBatch::short_sample_count(maximum + 1));
     }
 
     #[test]

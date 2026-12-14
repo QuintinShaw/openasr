@@ -577,6 +577,16 @@ impl TranscriptionRequest {
         }
     }
 
+    /// Attach a measured device preference without changing the requested
+    /// target or taking ownership of another request's cancellation control.
+    pub fn with_file_preference(
+        mut self,
+        preference: Option<Arc<crate::device::execution_policy::FileExecutionPreference>>,
+    ) -> Self {
+        Arc::make_mut(&mut self.execution_context).file_preference = preference;
+        self
+    }
+
     /// Attaches the explicit cancel/pause/resume context for this request.
     /// Callers with nothing to cancel (CLI single-shot transcribe) can leave
     /// [`Self::new`]'s uncancellable default in place.

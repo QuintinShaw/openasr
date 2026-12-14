@@ -200,6 +200,8 @@ pub struct RequestExecutionContext {
     /// Exact candidate lane captured at request dispatch and propagated into
     /// family-owned runtime/cache keys. Absent only for low-level fixtures.
     native_execution_lane: Option<ExecutionLaneKey>,
+    pub(in crate::api::backend) file_preference:
+        Option<Arc<crate::device::execution_policy::FileExecutionPreference>>,
 }
 
 // Manual, not derived: `TranscriptionControl` holds a `Mutex`/`Condvar` and
@@ -244,6 +246,7 @@ impl RequestExecutionContext {
             unstable_decode_text: None,
             native_execution_receipt: None,
             native_execution_lane: None,
+            file_preference: None,
         }
     }
 
@@ -262,6 +265,7 @@ impl RequestExecutionContext {
             unstable_decode_text: self.unstable_decode_text.clone(),
             native_execution_receipt: self.native_execution_receipt.clone(),
             native_execution_lane: self.native_execution_lane.clone(),
+            file_preference: self.file_preference.clone(),
         }
     }
 
@@ -282,6 +286,7 @@ impl RequestExecutionContext {
             unstable_decode_text: Some(observer),
             native_execution_receipt: self.native_execution_receipt.clone(),
             native_execution_lane: self.native_execution_lane.clone(),
+            file_preference: self.file_preference.clone(),
         }
     }
 
@@ -390,6 +395,7 @@ impl RequestExecutionContext {
             unstable_decode_text: None,
             native_execution_receipt: None,
             native_execution_lane: None,
+            file_preference: None,
         }
     }
 

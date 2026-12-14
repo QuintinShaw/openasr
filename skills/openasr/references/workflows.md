@@ -27,6 +27,14 @@ openasr transcribe audio.wav --model whisper-small --offline --format json
   only those inputs after correcting the cause. Add `--continue-on-error`
   when the user wants the remaining files processed; failures still give a
   nonzero exit status and are identified in the batch summary.
+- `--jobs 1` requests serial output. Omit the flag for automatic scheduling.
+  `--jobs 2` through `--jobs 8` set a ceiling for compatible short files
+  on a shared native model. Check the requested outputs even when some
+  files ran in parallel.
+- `openasr recommend --model MODEL:QUANT --json` checks local estimates
+  without installing anything. Add `--calibrate` only for a requested
+  performance check on an installed pack. This runs bundled recordings and
+  saves local timing and memory data that can affect future scheduling.
 - `--format` (short `-f`) accepts `text`, `json`, `srt`, `vtt`,
   `verbose_json`, `markdown`; repeat `-f` to write several formats at once as
   sidecar files. Native SRT/VTT export preflights the forced-aligner pack.

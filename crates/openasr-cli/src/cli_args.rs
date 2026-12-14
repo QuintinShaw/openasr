@@ -139,6 +139,8 @@ pub(crate) struct BenchSuiteCommandOptions<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BatchRunContext<'a> {
+    pub(crate) preference:
+        Option<std::sync::Arc<openasr_core::device::execution_policy::FileExecutionPreference>>,
     pub(crate) punctuate: bool,
     pub(crate) output_dir: &'a Path,
     pub(crate) formats: &'a [ResponseFormat],
@@ -273,6 +275,8 @@ pub(crate) enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Recommend a local model, device and file count without downloading.
+    Recommend(crate::recommend_cli::Options),
     /// Search the model catalog for models you can pull.
     Search {
         /// Optional name or family filter.

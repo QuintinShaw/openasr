@@ -82,6 +82,12 @@ pub struct NativeBackend {
 /// still resolves to the same strong file generation.
 #[derive(Debug, Default)]
 pub struct NativeBackendBatch {
+    proof: FilePackProof,
+    last_file_window: usize,
+}
+
+#[derive(Debug, Default)]
+struct FilePackProof {
     verified_pack: Option<Arc<crate::models::pack_verifier::VerifiedPack>>,
 }
 
@@ -89,6 +95,23 @@ type VerifiedFile = (
     TranscriptionRequest,
     Arc<crate::models::pack_verifier::VerifiedPack>,
 );
+
+fn plain_file_request(request: &TranscriptionRequest) -> bool {
+    request.source == crate::RequestSource::CliTranscribe
+        && !request.word_timestamps_refine
+        && request.serve_batch_max_native_sessions.is_none()
+        && request.adapter_path.is_none()
+        && request.phrase_bias.is_none()
+        && request.prompt.is_none()
+        && request.longform.is_none()
+        && !request.word_timestamps
+        && !request.needs_subtitle_export
+        && !request.voice_id
+        && !request.anonymous_diarize
+        && !request.return_speaker_embeddings
+        && request.diarize_speakers.is_none()
+        && request.timeline_precision == crate::subtitle::TimelinePrecisionPolicy::Auto
+}
 
 fn same_file_command(items: &mut [TranscriptionRequest]) -> bool {
     if !(2..=NativeBackendBatch::MAX_FILES).contains(&items.len()) {
@@ -104,31 +127,25 @@ fn same_file_command(items: &mut [TranscriptionRequest]) -> bool {
     }
     let first = &items[0];
     items.iter().all(|request| {
-        request.source == crate::RequestSource::CliTranscribe
+        plain_file_request(request)
             && request.model_pack_path == first.model_pack_path
+            && request.execution_context.file_preference == first.execution_context.file_preference
             && request.model_id == first.model_id
             && request.language == first.language
             && request.task == first.task
             && request.inference_threads == first.inference_threads
             && request.punctuate == first.punctuate
-            && !request.word_timestamps_refine
             && request.execution_target == first.execution_target
-            && request.serve_batch_max_native_sessions.is_none()
-            && request.adapter_path.is_none()
-            && request.phrase_bias.is_none()
-            && request.prompt.is_none()
-            && request.longform.is_none()
-            && !request.word_timestamps
-            && !request.needs_subtitle_export
-            && !request.voice_id
-            && !request.anonymous_diarize
-            && !request.return_speaker_embeddings
-            && request.diarize_speakers.is_none()
-            && request.timeline_precision == crate::subtitle::TimelinePrecisionPolicy::Auto
     })
 }
 
 impl NativeBackendBatch {
+    /// Largest admitted file window in the most recent iterator. This is a
+    /// dispatch count. Executors may still split decoder work into smaller groups.
+    pub fn last_file_window(&self) -> usize {
+        self.last_file_window
+    }
+
     /// Maximum number of independent files accepted in one parallel window.
     pub const MAX_FILES: usize = 8;
 
@@ -155,11 +172,18 @@ impl NativeBackendBatch {
     }
 
     fn is_short_clip(request: &TranscriptionRequest) -> bool {
-        request.prepared_samples.as_ref().is_some_and(|samples| {
-            !samples.is_empty() && samples.len() <= (Self::MAX_CLIP_SECONDS * 16_000.0) as usize
-        })
+        request
+            .prepared_samples
+            .as_ref()
+            .is_some_and(|samples| Self::short_sample_count(samples.len()))
     }
 
+    pub(super) fn short_sample_count(count: usize) -> bool {
+        (1..=(Self::MAX_CLIP_SECONDS * 16_000.0) as usize).contains(&count)
+    }
+}
+
+impl FilePackProof {
     fn verify_item(
         &mut self,
         mut request: TranscriptionRequest,
@@ -236,7 +260,7 @@ impl NativeBackend {
         batch: &mut NativeBackendBatch,
         request: TranscriptionRequest,
     ) -> Result<Transcription, BackendError> {
-        self.run_verified_file(batch.verify_item(request)?)
+        self.run_verified_file(batch.proof.verify_item(request)?)
     }
 
     /// Run a bounded window of short clips from one CLI command. Each
@@ -248,11 +272,16 @@ impl NativeBackend {
         batch: &'a mut NativeBackendBatch,
         mut requests: Vec<TranscriptionRequest>,
     ) -> impl Iterator<Item = Result<Transcription, BackendError>> + 'a {
+        let NativeBackendBatch {
+            proof,
+            last_file_window,
+        } = batch;
+        *last_file_window = usize::from(!requests.is_empty());
         let compatible = same_file_command(&mut requests);
         let mut inputs = requests
             .into_iter()
             .map(move |item| {
-                let (mut request, pack) = batch.verify_item(item)?;
+                let (mut request, pack) = proof.verify_item(item)?;
                 if compatible {
                     NativeBackendBatch::pin_short_clip(&mut request)?;
                 }
@@ -303,6 +332,7 @@ impl NativeBackend {
             for (request, _) in &mut files[1..] {
                 request.execution_context = Arc::clone(&command);
             }
+            *last_file_window = files.len().max(*last_file_window);
             ready = self.run_file_window(files);
             ready.pop_front()
         })
@@ -3870,7 +3900,7 @@ mod tests {
             Some(Err(BackendError::NativeModelPackPathRequired))
         ));
         drop(results);
-        assert!(batch.verified_pack.is_none());
+        assert!(batch.proof.verified_pack.is_none());
     }
 
     #[test]
@@ -3882,7 +3912,7 @@ mod tests {
             &TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("batch-initial"),
         )
         .unwrap();
-        let mut batch = NativeBackendBatch::default();
+        let mut batch = NativeBackendBatch::default().proof;
         let (_, first) = batch.verified_pack_for_path(&pack_path).unwrap();
         let first_content_id = first.content_id().to_string();
 

@@ -19,7 +19,10 @@ catalog needs a previously verified local cache for exact offline lookup.
    `.oasr` outside the catalog, use `openasr show /path/to/file.oasr` and
    `transcribe --model-pack /path/to/file.oasr` with the matching model ID.
 3. If no suitable pack is installed, use `openasr search QUERY` for
-   discovery (omit QUERY to browse). Inspect the exact ID with
+   discovery (omit QUERY to browse). If the user wants help choosing a model,
+   `openasr recommend --language en --json` checks available memory and the
+   local catalog. Substitute the recording's language code. Estimates are
+   advisory. Preserve the user's explicit choices. Inspect the exact ID with
    `openasr show MODEL_ID --json`. If `update_required_to` names a version,
    explain the minimum required by this pack before choosing an upgrade or
    another model. For an installable quant, show its `pull`, `size_bytes`,

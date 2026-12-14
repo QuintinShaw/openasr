@@ -2874,6 +2874,41 @@ impl NativeExecutionServices {
         self.scope_id
     }
 
+    /// Preview the existing Auto policy without opening a model, admitting
+    /// memory, or loading an optional backend. Uses the same typed descriptor
+    /// and executor capabilities as native inference. The verified pack and
+    /// the live device inventory remain authoritative when a request runs.
+    pub fn preview_file_execution(
+        &self,
+        model: &crate::CatalogModel,
+        inventory: &[crate::EnumeratedComputeDevice],
+    ) -> Option<(crate::device::execution_policy::ExecutionPlan, usize)> {
+        let mut matches = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+            .descriptors()
+            .iter()
+            .filter(|row| row.identity.catalog_family_id == model.family);
+        let family = matches.next()?.ggml_family_adapter_descriptor();
+        if matches.next().is_some() || model.kind != crate::CatalogModelKind::AsrModel {
+            return None;
+        }
+        let plan = self
+            .policy_resolver()
+            .resolve(
+                crate::device::execution_policy::ExecutionIntent::Auto,
+                crate::arch::family_auto_gpu_policy_for_model_architecture(
+                    family.model_architecture,
+                ),
+                family.execution_capabilities,
+                inventory,
+            )
+            .ok()?;
+        let limit = self
+            .offline_dispatch()
+            .shared_slice_limit(&family)
+            .unwrap_or(1);
+        Some((plan, limit.min(crate::NativeBackendBatch::MAX_FILES)))
+    }
+
     pub fn policy_resolver(&self) -> &Arc<dyn ExecutionPolicyResolver> {
         &self.policy_resolver
     }

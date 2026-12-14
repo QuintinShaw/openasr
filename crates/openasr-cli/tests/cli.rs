@@ -2366,6 +2366,55 @@ fn native_file_window_preserves_completed_outputs_and_stops_after_write_failure(
 }
 
 #[test]
+fn recommend_checks_one_exact_pack_offline_without_installing_or_calibrating() {
+    let home = TempDir::new().unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = openasr_with_home(home.path());
+        cmd.env("OPENASR_OFFLINE", "1")
+            .env_remove("OPENASR_GGML_BACKEND")
+            .args(["recommend", "--json"])
+            .args(args);
+        cmd
+    };
+    let output = run(&[
+        "--model",
+        "cohere-transcribe-2.0-nano:q4",
+        "--language",
+        "zh",
+    ])
+    .assert()
+    .success()
+    .get_output()
+    .stdout
+    .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    let rows = report["candidates"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    for row in rows {
+        assert_eq!(row["model_id"], "cohere-transcribe-2.0-nano");
+        assert_eq!(row["quant"], "q4_k");
+        assert_eq!(row["installed"], false);
+        assert_eq!(row["jobs"], 1);
+        assert_ne!(row["rtf_source"], "measured");
+    }
+    run(&["--model", "whisper-tiny.en", "--language", "zh"])
+        .assert()
+        .failure();
+    run(&["--model", "whisper-tiny", "--calibrate"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("installed"));
+    run(&["--probe-device", "0"]).assert().failure();
+    assert!(!home.path().join("calibration").exists());
+    assert!(
+        openasr_core::list_installed_packs(home.path())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn transcribe_jobs_is_bounded_and_only_valid_for_batches() {
     let input = sample_wav_fixture_path();
     for jobs in ["0", "9"] {
