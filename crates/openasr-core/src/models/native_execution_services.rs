@@ -1031,6 +1031,16 @@ pub(crate) fn current_execution_receipt_collector() -> Option<NativeExecutionRec
     CURRENT_EXECUTION_RECEIPT.with(|current| current.borrow().clone())
 }
 
+/// Strict token traces need readback evidence even without a logits file.
+pub(crate) fn selection_evidence_requested() -> bool {
+    CURRENT_EXECUTION_RECEIPT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(|r| r.captures_full_graph_trace())
+    })
+}
+
 pub(crate) fn current_request_attempt_id() -> Option<crate::RequestAttemptId> {
     current_execution_receipt_collector()?.request_attempt_id()
 }

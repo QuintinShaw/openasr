@@ -659,6 +659,10 @@ impl NativeExecutionReceiptCollector {
         self.enable_full_graph_trace();
     }
 
+    pub(crate) fn captures_full_graph_trace(&self) -> bool {
+        self.graph_lifecycle.full_compute_trace_enabled()
+    }
+
     pub(crate) fn captures_full_logits(&self) -> bool {
         let state = self
             .state
@@ -763,20 +767,15 @@ impl NativeExecutionReceiptCollector {
         Self::begin_decode_step_locked(&mut state, step_index, compute);
     }
 
-    /// Start the next request-global selection step. Dedicated decoders such
-    /// as streaming RNN-T may enter the shared loop once per encoder chunk, so
-    /// a caller-local `0..` counter is not a stable request identity.
-    pub(crate) fn begin_next_decode_step(
+    /// Transducers select the last tied token, including blanks. Use the
+    /// request-wide step index even when the decoder restarts on each chunk.
+    pub(crate) fn commit_transducer_step(
         &self,
-        compute: Option<GgmlSelectionEvidenceRef>,
-    ) -> usize {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let step_index = state.next_decode_step_index;
-        Self::begin_decode_step_locked(&mut state, step_index, compute);
-        step_index
+        compute: GgmlSelectionEvidenceRef,
+        token_id: u32,
+        logits: &[f32],
+    ) {
+        self.commit_step_with_tie_order(Some(compute), token_id, false, logits, true);
     }
 
     /// Bind one token under a single lock so concurrent longform slices cannot
@@ -788,6 +787,17 @@ impl NativeExecutionReceiptCollector {
         token_id: u32,
         is_eot: bool,
         logits: &[f32],
+    ) {
+        self.commit_step_with_tie_order(compute, token_id, is_eot, logits, false);
+    }
+
+    fn commit_step_with_tie_order(
+        &self,
+        compute: Option<GgmlSelectionEvidenceRef>,
+        token_id: u32,
+        is_eot: bool,
+        logits: &[f32],
+        last_maximum: bool,
     ) {
         let capture_full_logits = self.captures_full_logits();
         // SHA-256 of a full vocab row is a debug-artifact cost. Production
@@ -847,7 +857,12 @@ impl NativeExecutionReceiptCollector {
             step_index
         };
         if self.graph_lifecycle.full_compute_trace_enabled() && !logits.is_empty() {
-            self.trace_top_k_event(step_index, compute, &trace_top_k(logits, false), margin);
+            self.trace_top_k_event(
+                step_index,
+                compute,
+                &trace_top_k(logits, last_maximum),
+                margin,
+            );
         }
         self.trace_token_event(step_index, compute, token_id, is_eot);
     }
@@ -966,19 +981,11 @@ impl NativeExecutionReceiptCollector {
     }
 
     pub fn record_top_k(&self, step_index: usize, logits: &[f32]) {
-        self.record_top_k_with_tie_order(step_index, logits, false);
-    }
-
-    pub(crate) fn record_top_k_last_max(&self, step_index: usize, logits: &[f32]) {
-        self.record_top_k_with_tie_order(step_index, logits, true);
-    }
-
-    fn record_top_k_with_tie_order(&self, step_index: usize, logits: &[f32], last_maximum: bool) {
         let capture_full_logits = self.captures_full_logits();
         let top = self
             .graph_lifecycle
             .full_compute_trace_enabled()
-            .then(|| trace_top_k(logits, last_maximum));
+            .then(|| trace_top_k(logits, false));
         let margin = match &top {
             Some(top) => top
                 .first()
@@ -1279,10 +1286,15 @@ fn trace_top_k(logits: &[f32], last_maximum: bool) -> Vec<(usize, f32)> {
         if !logit.is_finite() {
             continue;
         }
-        // The full-logits oracle treats both signs of zero as equal.
-        let insert_at = top
-            .iter()
-            .position(|&(_, existing)| logit > existing || (last_maximum && logit == existing));
+        // The transducer host oracles use max_by(f32::total_cmp), including
+        // +0 above -0. First-max decoders treat both signs as numeric ties.
+        let insert_at = top.iter().position(|&(_, existing)| {
+            if last_maximum {
+                logit.total_cmp(&existing).is_ge()
+            } else {
+                logit > existing
+            }
+        });
         if let Some(insert_at) = insert_at {
             top.insert(insert_at, (token_id, logit));
         } else if top.len() < MAX_TRACE_TOP_K {
@@ -1922,9 +1934,11 @@ mod tests {
     }
 
     #[test]
-    fn trace_rank_treats_signed_zeros_as_ties_without_rewriting_scores() {
+    fn trace_rank_preserves_signed_zeros_and_each_oracles_tie_order() {
         for row in [[-0.0_f32, 0.0], [0.0, -0.0]] {
-            for (last_max, expected) in [(false, [0, 1]), (true, [1, 0])] {
+            // First-max compares numerically; transducers use f32::total_cmp.
+            let positive = usize::from(row[0].is_sign_negative());
+            for (last_max, expected) in [(false, [0, 1]), (true, [positive, 1 - positive])] {
                 let ranked = trace_top_k(&row, last_max);
                 let scores = ranked
                     .iter()
@@ -1982,10 +1996,7 @@ mod tests {
         let compute = GgmlSelectionEvidenceRef::from_parts_for_test(1, 2, 3, 4);
         let logits = [1.0, 3.0, 3.0];
         if last_max {
-            receipt.begin_decode_step(0, Some(compute));
-            receipt.record_top_k_last_max(0, &logits);
-            receipt.record_token(0, order[0], false);
-            receipt.finish_decode_step(0);
+            receipt.commit_transducer_step(compute, order[0], &logits);
         } else {
             receipt.commit_decode_step(Some(compute), order[0], false, &logits);
         }
@@ -2024,16 +2035,25 @@ mod tests {
 
     #[test]
     fn record_top_k_skips_sha256_and_json_until_full_logits_trace() {
+        let compute = GgmlSelectionEvidenceRef::from_parts_for_test(1, 2, 3, 4);
+        let logits = [3.0, 7.0, 7.0, 1.0];
+        assert_opt_in_logits(|receipt| {
+            receipt.begin_decode_step(0, Some(compute));
+            receipt.record_top_k(0, &logits);
+            receipt.record_token(0, 1, false);
+            receipt.finish_decode_step(0);
+        });
+        assert_opt_in_logits(|receipt| receipt.commit_transducer_step(compute, 2, &logits));
+    }
+
+    fn assert_opt_in_logits(commit: impl Fn(&NativeExecutionReceiptCollector)) {
         let receipt = NativeExecutionReceiptCollector::new();
         assert!(
             !receipt.captures_full_logits(),
             "bench-receipt default must not retain full logits on the decode hot path"
         );
         receipt.begin_candidate_attempt();
-        receipt.begin_decode_step(0, None);
-        receipt.record_top_k_last_max(0, &[3.0, 7.0, 7.0, 1.0]);
-        receipt.record_token(0, 2, false);
-        receipt.finish_decode_step(0);
+        commit(&receipt);
         receipt.finish_candidate_attempt(true);
         let snapshot = receipt.snapshot();
         assert!(
@@ -2051,10 +2071,7 @@ mod tests {
         traced.enable_full_logits_trace();
         assert!(traced.captures_full_logits());
         traced.begin_candidate_attempt();
-        traced.begin_decode_step(0, None);
-        traced.record_top_k_last_max(0, &[3.0, 7.0, 7.0, 1.0]);
-        traced.record_token(0, 2, false);
-        traced.finish_decode_step(0);
+        commit(&traced);
         traced.finish_candidate_attempt(true);
         let traced_snapshot = traced.snapshot();
         assert!(traced_snapshot.trace.jsonl.contains("\"event\":\"top_k\""));

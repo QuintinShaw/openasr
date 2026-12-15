@@ -12,7 +12,7 @@ use crate::ggml_runtime::{
     GgmlLoadedWeightContext, GgmlPersistentGraphSession, GgmlStaticTensor, GgmlStaticTensorArena,
 };
 
-use super::greedy::ParakeetTdtDecodeBackend;
+use super::greedy::{ParakeetTdtDecodeBackend, TdtLogits};
 use super::runtime_contract::ParakeetTdtExecutionMetadata;
 
 struct PredictorStepGraph {
@@ -30,6 +30,7 @@ struct JointStepGraph {
     encoder_frame: GgmlCpuTensor<'static>,
     pred_proj: Option<GgmlCpuTensor<'static>>,
     logits: GgmlCpuTensor<'static>,
+    duration_output: Option<(GgmlCpuTensor<'static>, usize)>,
 }
 
 enum PredictorState {
@@ -138,6 +139,7 @@ impl ParakeetTdtDeviceDecoder {
         loaded: &GgmlLoadedWeightContext,
         metadata: ParakeetTdtExecutionMetadata,
         resident_predictor_state: bool,
+        trace: bool,
     ) -> Result<Self, GgmlCpuGraphError> {
         let (predictor, joint, state) = if resident_predictor_state {
             let tensor_count = metadata
@@ -181,7 +183,13 @@ impl ParakeetTdtDeviceDecoder {
             let predictor = Self::build_resident_predictor(
                 runner, loaded, &arena, &h, &c, pred_proj, metadata,
             )?;
-            let joint = Self::build_resident_joint(runner, loaded, &arena, pred_proj, metadata)?;
+            let joint = Self::build_joint(
+                runner,
+                loaded,
+                Some(arena.graph_tensor(pred_proj)),
+                metadata,
+                trace,
+            )?;
             (
                 predictor,
                 joint,
@@ -196,7 +204,7 @@ impl ParakeetTdtDeviceDecoder {
         } else {
             (
                 Self::build_host_predictor(runner, loaded, metadata)?,
-                Self::build_host_joint(runner, loaded, metadata)?,
+                Self::build_joint(runner, loaded, None, metadata, trace)?,
                 PredictorState::Host {
                     h: vec![vec![0.0; metadata.pred_hidden]; metadata.pred_layers],
                     c: vec![vec![0.0; metadata.pred_hidden]; metadata.pred_layers],
@@ -420,58 +428,55 @@ impl ParakeetTdtDeviceDecoder {
         })
     }
 
-    fn build_host_joint(
+    fn build_joint(
         runner: &mut GgmlCpuGraphRunner,
         loaded: &GgmlLoadedWeightContext,
+        resident_projection: Option<GgmlCpuTensor<'static>>,
         metadata: ParakeetTdtExecutionMetadata,
-    ) -> Result<JointStepGraph, GgmlCpuGraphError> {
-        // add -> ReLU -> projection -> bias is four compute nodes. Thirty-two
-        // leaves ample graph bookkeeping headroom without inheriting the
-        // encoder's resident metadata allocation.
-        let mut session = runner.start_persistent_graph_session_with_node_capacity(32)?;
-        let graph = session.builder();
-        let encoder_frame =
-            graph.new_tensor_1d_f32(metadata.joint_hidden, "parakeet_tdt_joint_encoder")?;
-        let pred_proj =
-            graph.new_tensor_1d_f32(metadata.joint_hidden, "parakeet_tdt_joint_predictor")?;
-        graph.set_input(encoder_frame)?;
-        graph.set_input(pred_proj)?;
-        let mid = graph.relu(graph.add(encoder_frame, pred_proj)?)?;
-        let mut logits = graph.mul_mat(loaded_tensor(loaded, "joint.out.weight")?, mid)?;
-        logits = graph.add(logits, loaded_tensor(loaded, "joint.out.bias")?)?;
-        graph.set_output(logits)?;
-        graph.prepare_outputs_for_upload(&[logits])?;
-        Ok(JointStepGraph {
-            session,
-            encoder_frame,
-            pred_proj: Some(pred_proj),
-            logits,
-        })
-    }
-
-    fn build_resident_joint(
-        runner: &mut GgmlCpuGraphRunner,
-        loaded: &GgmlLoadedWeightContext,
-        state_arena: &GgmlStaticTensorArena,
-        pred_proj_state: GgmlStaticTensor,
-        metadata: ParakeetTdtExecutionMetadata,
+        trace: bool,
     ) -> Result<JointStepGraph, GgmlCpuGraphError> {
         let mut session = runner.start_persistent_graph_session_with_node_capacity(32)?;
         let graph = session.builder();
         let encoder_frame =
             graph.new_tensor_1d_f32(metadata.joint_hidden, "parakeet_tdt_joint_encoder")?;
         graph.set_input(encoder_frame)?;
-        let pred_proj = state_arena.graph_tensor(pred_proj_state);
-        let mid = graph.relu(graph.add(encoder_frame, pred_proj)?)?;
-        let mut logits = graph.mul_mat(loaded_tensor(loaded, "joint.out.weight")?, mid)?;
-        logits = graph.add(logits, loaded_tensor(loaded, "joint.out.bias")?)?;
-        graph.set_output(logits)?;
-        graph.prepare_outputs_for_upload(&[logits])?;
+        let projection = match resident_projection {
+            Some(projection) => projection,
+            None => {
+                let input = graph
+                    .new_tensor_1d_f32(metadata.joint_hidden, "parakeet_tdt_joint_predictor")?;
+                graph.set_input(input)?;
+                input
+            }
+        };
+        let mid = graph.relu(graph.add(encoder_frame, projection)?)?;
+        let out = graph.mul_mat(loaded_tensor(loaded, "joint.out.weight")?, mid)?;
+        let out = graph.add(out, loaded_tensor(loaded, "joint.out.bias")?)?;
+        // Token and duration scores have separate argmax domains. Bind the
+        // full vocabulary to the primary read, keeping duration as a required
+        // auxiliary read from the same compute. Never slice a minted witness.
+        let (logits, duration_output) = if trace {
+            let offset = metadata
+                .vocab_size
+                .checked_mul(size_of::<f32>())
+                .ok_or(GgmlCpuGraphError::InvalidGraphSize)?;
+            let tokens = graph.view_1d(out, metadata.vocab_size, 0)?;
+            let durations = graph.view_1d(out, metadata.n_durations, offset)?;
+            graph.set_output(tokens)?;
+            graph.set_output(durations)?;
+            graph.prepare_outputs_for_upload(&[tokens, durations])?;
+            (tokens, Some((durations, metadata.vocab_size)))
+        } else {
+            graph.set_output(out)?;
+            graph.prepare_outputs_for_upload(&[out])?;
+            (out, None)
+        };
         Ok(JointStepGraph {
             session,
             encoder_frame,
-            pred_proj: None,
+            pred_proj: resident_projection.is_none().then_some(projection),
             logits,
+            duration_output,
         })
     }
 
@@ -562,7 +567,7 @@ impl ParakeetTdtDecodeBackend for ParakeetTdtDeviceDecoder {
         self.predictor_step(blank_token_id)
     }
 
-    fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<&'a [f32], String> {
+    fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<TdtLogits<'a>, String> {
         let Self {
             joint,
             state,
@@ -600,10 +605,25 @@ impl ParakeetTdtDecodeBackend for ParakeetTdtDeviceDecoder {
                 "parakeet-tdt host predictor unexpectedly used resident joint state".to_string(),
             );
         }
-        graph
-            .compute_outputs_into_f32(&mut [(joint.logits, logits.as_mut_slice())])
-            .map_err(|error| error.to_string())?;
-        Ok(logits)
+        let compute = if let Some((durations, vocab)) = joint.duration_output {
+            let (token_scores, duration_scores) = logits.split_at_mut(vocab);
+            let evidence = graph
+                .compute_outputs_into_f32_with_evidence(&mut [
+                    (joint.logits, token_scores),
+                    (durations, duration_scores),
+                ])
+                .map_err(|error| error.to_string())?;
+            Some(evidence.ok_or("parakeet-tdt token readback lacks a compute witness")?)
+        } else {
+            graph
+                .compute_outputs_into_f32(&mut [(joint.logits, logits.as_mut_slice())])
+                .map_err(|error| error.to_string())?;
+            None
+        };
+        Ok(TdtLogits {
+            scores: logits,
+            compute,
+        })
     }
 
     fn accept_token(&mut self, token_id: u32) -> Result<(), String> {

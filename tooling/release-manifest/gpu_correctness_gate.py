@@ -138,10 +138,9 @@ def _lane_policies(provider: str) -> tuple[str, str]:
 
 
 def _tie_policy(family: str) -> str:
-    # This is the family oracle contract, not a provider capability. XASR's
-    # existing host oracle is last-max; other current token/code paths use the
-    # first-max contract. Receipts must still bind and repeat this value.
-    return "last_maximum" if family == "xasr-zipformer" else "first_maximum"
+    # Both transducer loops use Rust max_by on their vocabulary, including
+    # blanks. The separate TDT duration scores never participate in this tie.
+    return "last_maximum" if family in {"xasr-zipformer", "parakeet-tdt"} else "first_maximum"
 
 
 def _vulkan_target_contract(value: object) -> dict[str, str]:
@@ -1301,6 +1300,18 @@ def _f32_top_k(items: Any) -> list[dict[str, Any]]:
     return result
 
 
+def _logit_order(values: list[float], tie_policy: str) -> list[int]:
+    if tie_policy == "first_maximum":
+        return sorted(range(len(values)), key=lambda i: -values[i])
+    # Both transducer argmax implementations use max_by(f32::total_cmp).
+    # For finite values this puts +0 above -0, then prefers the later index.
+    return sorted(
+        range(len(values)),
+        key=lambda i: (values[i], math.copysign(1.0, values[i]), i),
+        reverse=True,
+    )
+
+
 def _require_full_logits_match(
     receipt_path: Path,
     token_trace: dict[str, Any],
@@ -1332,15 +1343,9 @@ def _require_full_logits_match(
             raise MatrixError(
                 f"{receipt_path} logits row partition does not match its native output read size"
             )
-        best_value = max(values)
-        tied = [index for index, value in enumerate(values) if value == best_value]
-        selected = tied[0] if tie_policy == "first_maximum" else tied[-1]
-        if token["token_id"] != selected:
+        order = _logit_order(values, tie_policy)
+        if token["token_id"] != order[0]:
             raise MatrixError(f"{receipt_path} token does not match the full-logits family oracle")
-        if tie_policy == "first_maximum":
-            order = sorted(range(len(values)), key=lambda index: (-values[index], index))
-        else:
-            order = sorted(range(len(values)), key=lambda index: (-values[index], -index))
         expected_top = [
             {"token_id": index, "value": values[index]}
             for index in order[: len(topk["items"])]

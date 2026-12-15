@@ -44,12 +44,31 @@ const XASR_PROFILE_ENV: &str = "OPENASR_XASR_PROFILE";
 const XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES: usize = 4;
 const XASR_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 4;
 
-/// Pool key: pack content id, the execution lane, and the frozen blank-batch
-/// mode. CPU and GPU or scalar and batched runtimes must never conflate. The
-/// content id ([`PackContentKey::for_runtime_source`])
-/// keeps an in-place pack replacement at the same path from checking out a
-/// runtime built from the old bytes.
-pub(super) type XasrRuntimeActorKey = (PackContentKey, ExecutionLaneKey, bool);
+/// The CPU host joiner has no ggml output read to bind to a token. Strict
+/// trace requests must execute the graph on the same CPU, never relabel a
+/// host decision or borrow a cached host runtime.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum XasrHeadPlan {
+    Host,
+    Graph { speculative_blank_batch: bool },
+}
+
+impl XasrHeadPlan {
+    fn for_request(backend: GgmlCpuGraphBackend, speculative_blank_batch: bool) -> Self {
+        if backend == GgmlCpuGraphBackend::Cpu
+            && !crate::models::native_execution_services::selection_evidence_requested()
+        {
+            Self::Host
+        } else {
+            Self::Graph {
+                speculative_blank_batch,
+            }
+        }
+    }
+}
+
+/// Freeze both the pack content and the exact joiner before admission.
+pub(super) type XasrRuntimeActorKey = (PackContentKey, ExecutionLaneKey, XasrHeadPlan);
 pub(super) type XasrRuntimeActorPool =
     AdmittedPinnedRuntimeActorCheckoutPool<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
 pub(super) type XasrRuntimeActor =
@@ -210,7 +229,6 @@ pub(super) fn new_runtime_actor_pool() -> XasrRuntimeActorPool {
 struct XasrRuntimeCheckoutPlan {
     key: XasrRuntimeActorKey,
     graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
-    speculative_blank_batch: bool,
 }
 
 fn plan_prepared_runtime_checkout(
@@ -233,10 +251,9 @@ fn plan_prepared_runtime_checkout(
         key: (
             PackContentKey::for_runtime_source(&preflight.runtime_source),
             stage_lane,
-            speculative_blank_batch,
+            XasrHeadPlan::for_request(backend, speculative_blank_batch),
         ),
         graph_config,
-        speculative_blank_batch,
     })
 }
 
@@ -248,8 +265,7 @@ pub(super) fn checkout_prepared_runtime(
 ) -> Result<XasrRuntimeActor, String> {
     let plan = plan_prepared_runtime_checkout(preflight, resolved_backend, execution_lane)?;
     let _lane = install_resolved_execution_lane(execution_lane.clone());
-    let backend = plan.graph_config.backend;
-    let speculative_blank_batch = plan.speculative_blank_batch;
+    let head = plan.key.2;
     let graph_config = plan.graph_config;
     let preflight = preflight.clone();
     let pack_content_id = preflight.runtime_source.content_id().to_string();
@@ -262,27 +278,21 @@ pub(super) fn checkout_prepared_runtime(
                 &preflight.metadata,
                 reader.tensor_index(),
                 &pack_content_id,
-                backend,
+                head,
             )
             .map_err(|error| error.to_string())?;
             Ok((
                 quote.retained_bytes,
-                (
-                    preflight,
-                    reader,
-                    quote,
-                    graph_config,
-                    speculative_blank_batch,
-                ),
+                (preflight, reader, quote, graph_config, head),
             ))
         },
-        |(preflight, reader, quote, graph_config, speculative_blank_batch)| {
+        |(preflight, reader, quote, graph_config, head)| {
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
                 let runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_graph_config(
                     &reader,
                     &preflight.metadata,
                     graph_config,
-                    speculative_blank_batch,
+                    head,
                 )?;
                 let retained = runtime.retained_system_memory_bytes;
                 Ok(SystemMemoryAllocationOutcome::new(
@@ -304,7 +314,7 @@ fn xasr_runtime_system_memory_quote(
     gguf_metadata: &GgufMetadata,
     tensor_index: &crate::GgufTensorIndex,
     pack_content_id: &str,
-    backend: GgmlCpuGraphBackend,
+    head: XasrHeadPlan,
 ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
     use crate::models::prepared_runtime_cache::PreparedRuntimeQuoteBuilder;
 
@@ -392,10 +402,10 @@ fn xasr_runtime_system_memory_quote(
     )?;
 
     for tensor in tensor_index.tensors() {
-        let device_head_tensor = backend.is_gpu_class()
+        let device_head_tensor = matches!(head, XasrHeadPlan::Graph { .. })
             && (tensor.name.starts_with("decoder.") || tensor.name.starts_with("joiner."));
         if device_head_tensor {
-            // The accelerated lane keeps these tensors only in its native
+            // The graph head keeps these tensors only in its native
             // WEIGHTS arena. The shared ggml layer admits that buffer and its
             // metadata contexts independently; no host-f32 copy survives load.
             continue;
@@ -492,7 +502,7 @@ impl XasrZipformerPreparedRuntime {
             reader,
             gguf_metadata,
             graph_config,
-            speculative_blank_batch,
+            XasrHeadPlan::for_request(backend, speculative_blank_batch),
         )
     }
 
@@ -500,7 +510,7 @@ impl XasrZipformerPreparedRuntime {
         reader: &GgufTensorDataReader,
         gguf_metadata: &GgufMetadata,
         graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
-        speculative_blank_batch: bool,
+        head: XasrHeadPlan,
     ) -> Result<Self, String> {
         let metadata =
             parse_xasr_zipformer_execution_metadata(gguf_metadata).map_err(|e| e.to_string())?;
@@ -527,34 +537,40 @@ impl XasrZipformerPreparedRuntime {
             graph_config,
         )
         .map_err(|e| e.to_string())?;
-        let decode_backend = if backend == GgmlCpuGraphBackend::Cpu {
-            let decoder_weights =
-                load_xasr_decoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
-            let joiner_weights =
-                load_xasr_joiner_weights(reader, &metadata).map_err(|e| e.to_string())?;
-            retained.add(
-                decoder_weights.retained_system_memory_bytes()?,
-                "xasr decoder weights",
-            )?;
-            retained.add(
-                joiner_weights.retained_system_memory_bytes()?,
-                "xasr joiner weights",
-            )?;
-            XasrPreparedDecodeBackend::Host(Box::new(XasrHostDecodeBackend {
-                decoder: XasrDecoder::new(
-                    decoder_weights,
-                    metadata.decoder_context_size,
-                    metadata.blank_id,
-                ),
-                joiner: XasrJoiner::new(joiner_weights),
-            }))
-        } else {
-            let device = XasrDeviceHead::new(reader, &metadata, backend, speculative_blank_batch)?;
-            retained.add(
-                device.retained_system_memory_bytes(),
-                "xasr device predictor and joiner",
-            )?;
-            XasrPreparedDecodeBackend::Device(Box::new(device))
+        let decode_backend = match head {
+            XasrHeadPlan::Host => {
+                let decoder_weights =
+                    load_xasr_decoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
+                let joiner_weights =
+                    load_xasr_joiner_weights(reader, &metadata).map_err(|e| e.to_string())?;
+                retained.add(
+                    decoder_weights.retained_system_memory_bytes()?,
+                    "xasr decoder weights",
+                )?;
+                retained.add(
+                    joiner_weights.retained_system_memory_bytes()?,
+                    "xasr joiner weights",
+                )?;
+                XasrPreparedDecodeBackend::Host(Box::new(XasrHostDecodeBackend {
+                    decoder: XasrDecoder::new(
+                        decoder_weights,
+                        metadata.decoder_context_size,
+                        metadata.blank_id,
+                    ),
+                    joiner: XasrJoiner::new(joiner_weights),
+                }))
+            }
+            XasrHeadPlan::Graph {
+                speculative_blank_batch,
+            } => {
+                let device =
+                    XasrDeviceHead::new(reader, &metadata, backend, speculative_blank_batch)?;
+                retained.add(
+                    device.retained_system_memory_bytes(),
+                    "xasr device predictor and joiner",
+                )?;
+                XasrPreparedDecodeBackend::Device(Box::new(device))
+            }
         };
         let retained_system_memory_bytes = retained.finish();
         Ok(Self {
@@ -1001,6 +1017,41 @@ mod tests {
             crate::models::native_execution_services::current_execution_lane(),
             Some(ambient)
         );
+    }
+
+    #[test]
+    fn strict_cpu_trace_never_reuses_a_host_joiner() {
+        use crate::models::native_execution_services::{
+            current_execution_lane_key, install_execution_receipt_collector,
+        };
+        let preflight = crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight();
+        let backend = GgmlCpuGraphBackend::Cpu;
+        let lane = current_execution_lane_key(backend);
+        let key = || {
+            plan_prepared_runtime_checkout(&preflight, backend, &lane)
+                .unwrap()
+                .key
+        };
+        let normal = key();
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        let _scope = install_execution_receipt_collector(Some(receipt.clone()));
+        assert_eq!(
+            normal,
+            key(),
+            "ordinary execution telemetry keeps the host joiner"
+        );
+        receipt.enable_full_graph_trace();
+        let traced = key();
+        assert_ne!(traced, normal);
+        assert!(!xasr_zipformer_encoder_graph_config(backend).use_scheduler);
+        assert!(
+            !super::super::graph_config::xasr_zipformer_device_head_graph_config(backend)
+                .use_scheduler
+        );
+        receipt.enable_full_logits_trace();
+        assert_eq!(traced, key());
+        drop(_scope);
+        assert_eq!(normal, key());
     }
 
     fn xasr_test_pack_or_skip(file_name: &str) -> Option<PathBuf> {

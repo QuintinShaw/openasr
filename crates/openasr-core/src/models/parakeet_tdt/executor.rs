@@ -1,7 +1,7 @@
 //! parakeet-tdt transcription core: frontend -> encoder graph (with in-graph
-//! joint encoder projection) -> TDT greedy control -> detokenize. CPU keeps
-//! the exact scalar predictor/joint oracle; accelerated routes execute both
-//! neural stages through persistent device graphs.
+//! joint encoder projection) -> TDT greedy control -> detokenize. Ordinary CPU
+//! inference uses the scalar predictor/joint. Accelerated routes and explicit
+//! selection traces execute both neural stages through persistent graphs.
 
 use std::fmt;
 use std::sync::Arc;
@@ -39,6 +39,7 @@ use super::encoder_weights::{
     ParakeetTdtLstmLayerWeights, load_parakeet_tdt_encoder_weights,
     load_parakeet_tdt_joint_weights, load_parakeet_tdt_predictor_weights,
 };
+use super::graph_config::TdtHeadPlan;
 use super::greedy::{
     ParakeetTdtJoint, tdt_greedy_decode_with_backend, tdt_greedy_decode_with_progress,
 };
@@ -48,7 +49,7 @@ use super::runtime_contract::{
 };
 use super::tokenizer::ParakeetTdtTokenizer;
 
-type ParakeetTdtRuntimeCacheKey = (PackContentKey, ExecutionLaneKey, bool);
+type ParakeetTdtRuntimeCacheKey = (PackContentKey, ExecutionLaneKey, TdtHeadPlan);
 type ParakeetTdtRuntimePool =
     AdmittedPinnedRuntimeActorCheckoutPool<ParakeetTdtRuntimeCacheKey, ParakeetTdtPreparedRuntime>;
 type ParakeetTdtRuntimeActor =
@@ -102,12 +103,11 @@ fn checkout_parakeet_tdt_prepared_runtime(
         resolved_backend,
     );
     let backend = config.backend;
-    let resident_predictor_state =
-        crate::models::parakeet_tdt::graph_config::parakeet_tdt_resident_predictor_state(config);
+    let head = TdtHeadPlan::for_request(config)?;
     let key = (
         PackContentKey::for_runtime_source(&preflight.runtime_source),
         current_execution_lane_key(backend),
-        resident_predictor_state,
+        head,
     );
     let preflight = preflight.clone();
     let pack_content_id = preflight.runtime_source.content_id().to_string();
@@ -123,24 +123,15 @@ fn checkout_parakeet_tdt_prepared_runtime(
                 &preflight.tensor_index,
                 metadata,
                 &pack_content_id,
-                backend,
-                resident_predictor_state,
+                head,
             )
             .map_err(|error| error.to_string())?;
             Ok((
                 quote.retained_bytes,
-                (
-                    preflight,
-                    reader,
-                    metadata,
-                    quote,
-                    plan,
-                    backend,
-                    resident_predictor_state,
-                ),
+                (preflight, reader, metadata, quote, plan, config, head),
             ))
         },
-        |(preflight, reader, metadata, quote, plan, backend, resident_predictor_state)| {
+        |(preflight, reader, metadata, quote, plan, config, head)| {
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
                 let tokenizer = ParakeetTdtTokenizer::from_metadata(&preflight.metadata)?;
                 let tokenizer_bytes = tokenizer.retained_system_memory_bytes()?;
@@ -152,15 +143,14 @@ fn checkout_parakeet_tdt_prepared_runtime(
                     &encoder_weights,
                     metadata,
                     &preflight,
-                    backend,
-                    resident_predictor_state,
+                    config,
+                    head,
                 )
                 .map_err(|error| error.to_string())?;
                 let graph_bytes = graph.retained_system_memory_bytes()?;
                 drop(encoder_weights);
 
-                let (decoder, predictor_bytes, joint_bytes) = if backend == GgmlCpuGraphBackend::Cpu
-                {
+                let (decoder, predictor_bytes, joint_bytes) = if head == TdtHeadPlan::Host {
                     let predictor_weights = load_parakeet_tdt_predictor_weights(&reader, &metadata)
                         .map_err(|error| error.to_string())?;
                     let predictor_bytes = predictor_weights.retained_system_memory_bytes()?;
@@ -234,8 +224,7 @@ fn parakeet_tdt_runtime_system_memory_quote(
     tensor_index: &crate::GgufTensorIndex,
     metadata: ParakeetTdtExecutionMetadata,
     pack_content_id: &str,
-    backend: GgmlCpuGraphBackend,
-    resident_predictor_state: bool,
+    head: TdtHeadPlan,
 ) -> Result<(SystemMemoryAllocationQuote, FastConformerSystemMemoryPlan), SystemMemoryOwnerError> {
     let tokenizer_bytes = tokenizer_quote_bytes(gguf_metadata, "parakeet-tdt")?;
     let plan = plan_fastconformer_system_memory(
@@ -249,29 +238,29 @@ fn parakeet_tdt_runtime_system_memory_quote(
             retained_tail_bias: "enc.proj.bias",
         },
     )?;
-    let (predictor_bytes, joint_bytes, device_decoder_bytes) = if backend
-        == GgmlCpuGraphBackend::Cpu
-    {
-        let predictor = parakeet_tdt_predictor_quote_bytes(tensor_index, metadata.pred_layers)?;
-        let joint = checked_sum(
-            [
-                named_tensor_quote_bytes(tensor_index, "joint.pred.weight", true)?,
-                named_tensor_quote_bytes(tensor_index, "joint.pred.bias", true)?,
-                named_tensor_quote_bytes(tensor_index, "joint.out.weight", true)?,
-                named_tensor_quote_bytes(tensor_index, "joint.out.bias", true)?,
-            ],
-            "parakeet-tdt quoted joint bytes",
-        )?;
-        (predictor, joint, 0)
-    } else {
-        let device =
-            device_decoder_quote_bytes(metadata, resident_predictor_state).map_err(|reason| {
+    let (predictor_bytes, joint_bytes, device_decoder_bytes) = match head {
+        TdtHeadPlan::Host => {
+            let predictor = parakeet_tdt_predictor_quote_bytes(tensor_index, metadata.pred_layers)?;
+            let joint = checked_sum(
+                [
+                    named_tensor_quote_bytes(tensor_index, "joint.pred.weight", true)?,
+                    named_tensor_quote_bytes(tensor_index, "joint.pred.bias", true)?,
+                    named_tensor_quote_bytes(tensor_index, "joint.out.weight", true)?,
+                    named_tensor_quote_bytes(tensor_index, "joint.out.bias", true)?,
+                ],
+                "parakeet-tdt quoted joint bytes",
+            )?;
+            (predictor, joint, 0)
+        }
+        TdtHeadPlan::Graph { resident, .. } => {
+            let device = device_decoder_quote_bytes(metadata, resident).map_err(|reason| {
                 SystemMemoryOwnerError::capacity_failure(
                     "parakeet_tdt_device_decoder_quote",
                     reason,
                 )
             })?;
-        (0, 0, device)
+            (0, 0, device)
+        }
     };
     let retained_bytes = checked_sum(
         [
@@ -443,9 +432,7 @@ impl Default for ParakeetTdtGgmlExecutor {
 impl ParakeetTdtGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         self.runtime_pool
-            .evict_where(|(key, _lane, _resident_predictor_state)| {
-                key.pack_content_id == pack_content_id
-            });
+            .evict_where(|(key, _lane, _head)| key.pack_content_id == pack_content_id);
     }
 }
 
@@ -639,15 +626,18 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let clip = root.join("fixtures/jfk.wav");
         let samples = read_wav_mono_16k(&clip).expect("wav");
-        let runtime_source =
-            crate::validate_ggml_runtime_source_path(&pack).expect("validate runtime source");
-        let preflight = load_runtime_source_metadata_and_tensor_index_from_source(&runtime_source)
-            .expect("preflight");
+        let verified = crate::PackVerifier
+            .verify_candidate(crate::PackCandidate::new(pack))
+            .expect("verified Parakeet TDT pack");
+        let _activation_pack =
+            crate::models::native_execution_services::install_candidate_activation_pack(
+                verified.clone(),
+            );
         let transcribe = |backend| {
             transcribe_parakeet_tdt_pcm_cached(
                 &new_parakeet_tdt_runtime_pool(),
                 &samples,
-                &preflight,
+                verified.preflight(),
                 true,
                 backend,
                 Arc::new(crate::api::backend::TranscriptionControl::new()),
@@ -719,6 +709,63 @@ mod tests {
                     }),
             "explicit Metal Parakeet-TDT observed non-Metal compute: {:?}",
             observed.observed_compute_nodes_by_backend
+        );
+        drop(_placement_guard);
+
+        // Matching token IDs alone does not prove the independent TDT
+        // duration head. Check the native word boundaries on both trace
+        // routes against the uninstrumented scalar CPU result.
+        let cpu_candidate = crate::device::execution_policy::ExecutionCandidate {
+            device: crate::device::execution_policy::ExecutionDeviceSnapshot {
+                route: crate::device::execution_route::ResolvedExecutionRoute::cpu(),
+                ggml_kind: crate::ggml_runtime::GgmlBackendKind::Cpu,
+                memory: None,
+                buffer_alignment: None,
+            },
+            placement: crate::device::execution_policy::ExecutionPlacement::CpuOnly,
+        };
+        let traced = |backend, route: &crate::device::execution_policy::ExecutionCandidate| {
+            let receipt = crate::NativeExecutionReceiptCollector::new();
+            receipt.enable_full_graph_trace();
+            let _guard =
+                crate::models::native_execution_services::install_execution_receipt_collector(
+                    Some(receipt.clone()),
+                );
+            let attempt = crate::models::native_execution_services::run_execution_candidate_attempt(
+                services.as_ref(),
+                route,
+                || Ok::<_, String>(transcribe(backend)),
+            );
+            assert!(
+                attempt.candidate_failure.is_none(),
+                "{:?}",
+                attempt.candidate_failure
+            );
+            let result = attempt.result.expect("traced operation");
+            assert_eq!(result.text, cpu.text);
+            assert!(!result.words.is_empty());
+            assert_eq!(result.words.len(), cpu.words.len());
+            for (actual, expected) in result.words.iter().zip(&cpu.words) {
+                assert_eq!(actual.word, expected.word);
+                assert_eq!((actual.start, actual.end), (expected.start, expected.end));
+            }
+            let snapshot = receipt.snapshot();
+            assert!(!snapshot.trace.invalid_binding && !snapshot.trace.overflowed);
+            assert!(!snapshot.token_steps.is_empty());
+            eprintln!(
+                "{backend:?} trace matched {} word spans and recorded {} selections",
+                result.words.len(),
+                snapshot.token_steps.len()
+            );
+            snapshot
+                .token_steps
+                .into_iter()
+                .map(|step| step.token_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            traced(GgmlCpuGraphBackend::Cpu, &cpu_candidate),
+            traced(GgmlCpuGraphBackend::Metal, &candidate)
         );
     }
 }

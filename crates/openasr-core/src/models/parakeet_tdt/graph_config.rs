@@ -9,13 +9,49 @@ const OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE: &str =
 pub(crate) fn parakeet_tdt_encoder_graph_config(
     backend: GgmlCpuGraphBackend,
 ) -> GgmlCpuGraphConfig {
-    configure_model_runtime_graph_config_from_env(
+    let mut config = configure_model_runtime_graph_config_from_env(
         GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
         ModelMetalRuntimeOverrides {
             default_use_scheduler_when_unset: None,
             default_n_threads_when_unset: None,
         },
-    )
+    );
+    // A trace binds each compute to a single prepared graph. Alternating
+    // predictor and joint on one scheduler would reprepare them per symbol.
+    if config.backend == GgmlCpuGraphBackend::Cpu
+        && crate::models::native_execution_services::selection_evidence_requested()
+    {
+        config.use_scheduler = false;
+    }
+    config
+}
+
+/// The joint graph has distinct outputs for strict selection evidence.
+/// Freeze that layout alongside predictor residency before cache lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum TdtHeadPlan {
+    Host,
+    Graph { resident: bool, trace: bool },
+}
+
+impl TdtHeadPlan {
+    pub(super) fn for_request(config: GgmlCpuGraphConfig) -> Result<Self, String> {
+        let trace = crate::models::native_execution_services::selection_evidence_requested();
+        if trace && config.use_scheduler {
+            return Err(
+                "parakeet-tdt selection traces require direct CPU or full-device execution"
+                    .to_string(),
+            );
+        }
+        if config.backend == GgmlCpuGraphBackend::Cpu && !trace {
+            Ok(Self::Host)
+        } else {
+            Ok(Self::Graph {
+                resident: parakeet_tdt_resident_predictor_state(config),
+                trace,
+            })
+        }
+    }
 }
 
 pub(crate) fn parakeet_tdt_resident_predictor_state(config: GgmlCpuGraphConfig) -> bool {
@@ -70,6 +106,53 @@ mod tests {
                 reason: "parakeet-tdt resident predictor policy fixture",
             },
         })
+    }
+
+    #[test]
+    fn a_trace_cannot_reuse_an_untraced_predictor_or_override_the_device() {
+        use crate::models::native_execution_services::install_execution_receipt_collector;
+        let cpu = GgmlCpuGraphBackend::Cpu;
+        let metal = GgmlCpuGraphBackend::Metal;
+        let plan =
+            |backend| TdtHeadPlan::for_request(parakeet_tdt_encoder_graph_config(backend)).unwrap();
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        let scope = install_execution_receipt_collector(Some(receipt.clone()));
+        assert_eq!(plan(cpu), TdtHeadPlan::Host);
+        let regular = plan(metal);
+        assert!(matches!(regular, TdtHeadPlan::Graph { trace: false, .. }));
+        receipt.enable_full_graph_trace();
+        for backend in [cpu, metal] {
+            let config = parakeet_tdt_encoder_graph_config(backend);
+            assert_eq!(config.backend, backend);
+            assert!(!config.use_scheduler);
+            assert!(matches!(
+                plan(backend),
+                TdtHeadPlan::Graph { trace: true, .. }
+            ));
+        }
+        assert_ne!(plan(metal), regular);
+        drop(scope);
+        assert_eq!(plan(cpu), TdtHeadPlan::Host);
+        assert_eq!(plan(metal), regular);
+    }
+
+    #[test]
+    fn a_strict_trace_must_not_silently_switch_from_hybrid_to_direct() {
+        use crate::models::native_execution_services::{
+            ExecutionLaneKey, install_execution_receipt_collector, install_resolved_execution_lane,
+        };
+        let gpu = GgmlCpuGraphBackend::Gpu;
+        let hybrid =
+            ExecutionLaneKey::unscoped_for_backend(gpu).for_stage(gpu, ExecutionPlacement::Hybrid);
+        let _lane = install_resolved_execution_lane(hybrid);
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        let _collector = install_execution_receipt_collector(Some(receipt.clone()));
+        assert!(parakeet_tdt_encoder_graph_config(gpu).use_scheduler);
+        assert!(TdtHeadPlan::for_request(parakeet_tdt_encoder_graph_config(gpu)).is_ok());
+        receipt.enable_full_graph_trace();
+        let config = parakeet_tdt_encoder_graph_config(gpu);
+        assert!(config.use_scheduler);
+        assert!(TdtHeadPlan::for_request(config).is_err());
     }
 
     #[test]

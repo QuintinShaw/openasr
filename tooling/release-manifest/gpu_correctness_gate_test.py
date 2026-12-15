@@ -220,6 +220,16 @@ def logits_content(provider: str, device: str, mode: str) -> str:
 
 
 class GpuCorrectnessGateTests(unittest.TestCase):
+    def test_transducer_ties_match_shipped_last_max_selection(self) -> None:
+        for family in ("xasr-zipformer", "parakeet-tdt"):
+            self.assertEqual(GATE._tie_policy(family), "last_maximum")
+        self.assertEqual(GATE._tie_policy("whisper"), "first_maximum")
+
+    def test_transducer_oracle_matches_finite_rust_total_order(self) -> None:
+        row = [0.0, -0.0, 0.0, -0.0, -2.0, -2.0]
+        self.assertEqual(GATE._logit_order(row, "last_maximum"), [2, 0, 3, 1, 5, 4])
+        self.assertEqual(GATE._logit_order(row, "first_maximum"), [0, 1, 2, 3, 4, 5])
+
     def setUp(self) -> None:
         self.inventory = {
             "schema": "openasr.model-family-inventory.v1",

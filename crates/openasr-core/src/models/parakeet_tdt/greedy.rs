@@ -58,13 +58,18 @@ pub(crate) struct ParakeetTdtJointScratch {
     pred_out: Vec<f32>,
 }
 
-/// The control loop is shared by the exact host oracle and the accelerated
-/// predictor/joint graphs. Implementations own recurrent state and expose only
-/// the fused logit row needed for TDT token/duration decisions.
+/// Scores contain the vocabulary followed by duration scores. Only the
+/// vocabulary readback witnesses the token choice.
+pub(crate) struct TdtLogits<'a> {
+    pub(super) scores: &'a [f32],
+    pub(super) compute: Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
+}
+
+/// The host oracle and graph decoder share control flow and own their states.
 pub(crate) trait ParakeetTdtDecodeBackend {
     fn output_rows(&self) -> usize;
     fn begin(&mut self, blank_token_id: u32) -> Result<(), String>;
-    fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<&'a [f32], String>;
+    fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<TdtLogits<'a>, String>;
     fn accept_token(&mut self, token_id: u32) -> Result<(), String>;
 }
 
@@ -104,8 +109,11 @@ impl ParakeetTdtDecodeBackend for HostParakeetTdtDecodeBackend<'_> {
         Ok(())
     }
 
-    fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<&'a [f32], String> {
-        Ok(self.joint.logits(encoder_frame, &mut self.scratch))
+    fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<TdtLogits<'a>, String> {
+        Ok(TdtLogits {
+            scores: self.joint.logits(encoder_frame, &mut self.scratch),
+            compute: None,
+        })
     }
 
     fn accept_token(&mut self, token_id: u32) -> Result<(), String> {
@@ -259,12 +267,22 @@ pub(crate) fn tdt_greedy_decode_with_backend(
                     "parakeet-tdt decode canceled at encoder frame {t}, symbol {symbols_this_frame}"
                 ));
             }
-            let logits = backend.logits(enc_frame)?;
+            let TdtLogits {
+                scores: logits,
+                compute,
+            } = backend.logits(enc_frame)?;
             let token_id = argmax(&logits[..vocab])
                 .ok_or_else(|| "parakeet-tdt joint produced no token logits".to_string())?;
             let duration = argmax(&logits[vocab..vocab + n_durations])
                 .ok_or_else(|| "parakeet-tdt joint produced no duration logits".to_string())?
                 as usize; // durations are the contiguous range 0..n (validated)
+
+            if let Some(compute) = compute {
+                let receipt =
+                    crate::models::native_execution_services::current_execution_receipt_collector()
+                        .ok_or("parakeet-tdt selection has no request collector")?;
+                receipt.commit_transducer_step(compute, token_id, &logits[..vocab]);
+            }
 
             if token_id != blank {
                 let probability = token_softmax_probability(&logits[..vocab], token_id as usize);
@@ -315,6 +333,79 @@ mod tests {
         NamedTensor, ParakeetTdtJointWeights, ParakeetTdtLstmLayerWeights,
         ParakeetTdtPredictorWeights,
     };
+
+    #[test]
+    fn token_and_duration_selections_each_use_the_last_maximum() {
+        let row = [3.0, 3.0, 0.0, 4.0, 6.0, 6.0];
+        assert_eq!(argmax(&row[..3]), Some(1));
+        assert_eq!(argmax(&row[3..]), Some(2));
+        assert_eq!(argmax(&[0.0, -0.0]), Some(0));
+        assert_eq!(argmax(&[-0.0, 0.0]), Some(1));
+    }
+
+    #[test]
+    fn traced_step_excludes_duration_scores_from_token_ranking() {
+        struct JointRow;
+        impl ParakeetTdtDecodeBackend for JointRow {
+            fn output_rows(&self) -> usize {
+                6
+            }
+            fn begin(&mut self, _: u32) -> Result<(), String> {
+                Ok(())
+            }
+            fn logits<'a>(&'a mut self, _: &[f32]) -> Result<TdtLogits<'a>, String> {
+                Ok(TdtLogits {
+                    scores: &[3.0, 3.0, 1.0, 4.0, 6.0, 6.0],
+                    compute: Some(
+                        crate::ggml_runtime::GgmlSelectionEvidenceRef::from_parts_for_test(
+                            1, 2, 3, 4,
+                        ),
+                    ),
+                })
+            }
+            fn accept_token(&mut self, id: u32) -> Result<(), String> {
+                assert_eq!(id, 1);
+                Ok(())
+            }
+        }
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        receipt.enable_full_logits_trace();
+        receipt.begin_candidate_attempt();
+        let _guard = crate::models::native_execution_services::install_execution_receipt_collector(
+            Some(receipt.clone()),
+        );
+        let emitted = tdt_greedy_decode_with_backend(
+            &[0.0; 4],
+            2,
+            &metadata(3, 3, 2),
+            &mut JointRow,
+            &|| false,
+            None,
+        )
+        .unwrap();
+        receipt.finish_candidate_attempt(true);
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            (
+                emitted[0].token_id,
+                emitted[0].start_frame,
+                emitted[0].end_frame
+            ),
+            (1, 0, 2)
+        );
+        let snapshot = receipt.snapshot();
+        assert!(!snapshot.trace.invalid_binding);
+        assert_eq!(snapshot.token_steps.len(), 1);
+        let step = &snapshot.token_steps[0];
+        assert_eq!(step.token_id, 1);
+        assert_eq!(step.top2_margin, Some(0.0));
+        assert_eq!(
+            step.logits_sha256,
+            Some(crate::ggml_runtime::diagnostic_logits_sha256(&[
+                3.0, 3.0, 1.0
+            ]))
+        );
+    }
 
     fn named(name: &str, values: Vec<f32>) -> NamedTensor {
         NamedTensor {
