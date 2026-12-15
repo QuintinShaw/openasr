@@ -157,6 +157,26 @@ The command is an **explicit tooling surface**. It does not change the default
   vocab width exactly reconstruct the native readback byte size. Caller-supplied
   row numbers, duplicate row witnesses, missing rows, cross-run splicing, or
   non-contiguous step indexes fail closed.
+- For Dolphin, a step is a CTC frame, including repeats and blanks. The
+  reported frame maximum does not represent an emitted transcript token.
+  A final `dolphin_ctc_beam_v1` event binds the top ten candidates per frame,
+  the hash of each retained prefix list, the rescored hypotheses and the
+  winner to that readback. Complete traces append `dolphin_attention_logits_v1`
+  rows in the surviving CTC order. A second native read covers the entire
+  fused set of teacher-forced matrices. Its row count includes the prompt
+  and all content positions for each candidate. The full-logits header
+  continues to count only CTC steps. Each partition is limited to 4,096 rows
+  and 32 Mi f32 values. Token-only diagnostics cannot qualify a backend.
+- The Dolphin verifier replays both CPU and GPU beams, then recomputes the
+  attention scores including EOS and the final ranking at CTC weight zero.
+  Score replay allows two f32 ULPs for differences in platform math. The
+  ranked prefix digests, shortlisted sets, winner, text and text digest
+  must agree. The producer checks the model against the catalog and reads
+  the prompt, control IDs and winning pieces from that pack. The attested
+  `openasr.dolphin-reference.v1` document binds these pieces, both token
+  traces, the CPU receipt and its full logits. A token receipt references
+  that document and the GPU logits. Deployment verifies every file identity
+  and replays both executions without fetching the model.
 - When a native accelerated run executes a ggml graph, `observed_placement` is
   populated from runtime telemetry and the emitter fails closed if observed
   compute violates the resolved FullDevice/Hybrid placement. Older v0 receipts

@@ -126,13 +126,13 @@ matrix="$(find_one "$first_run_root" 'gpu-correctness-matrix.v1.json' matrix)"
 inventory="$(find_one "$first_run_root" 'gpu-correctness-source-inventory.json' inventory)"
 model_catalog="$(find_one "$first_run_root" 'gpu-correctness-source-model-catalog.json' 'model catalog')"
 backend_catalog="$(find_one "$first_run_root" 'gpu-correctness-source-backend-catalog.json' 'backend catalog')"
-hardware_evidence="$(find_one "$first_run_root" 'backend-hardware-evidence-*.json' 'hardware evidence')"
-hardware_raw="$(find_one "$first_run_root" 'backend-hardware-audit-*.json' 'hardware audit')"
 
 correctness_receipts=()
 correctness_traces=()
+run_root_args=()
 for run_id in "${run_ids[@]}"; do
   run_root="$workdir/runs/$run_id"
+  run_root_args+=(--run-root "$run_root")
   for canonical in \
     'gpu-correctness-matrix.v1.json' \
     'gpu-correctness-source-inventory.json' \
@@ -159,41 +159,41 @@ python3 tooling/release-manifest/gh_release.py download \
 backend_entries=("$workdir"/release/backend-pack-*.json)
 [ "${#backend_entries[@]}" -eq 21 ] || fail "release does not contain exactly 21 backend entries"
 
-python3 - "$tag" "$repository" "$workdir/release" "$hardware_raw" <<'PY'
-import json
-import pathlib
-import sys
+python3 tooling/release-manifest/select_hardware_evidence.py \
+  --catalog model-registry/catalog.public.json --version "$version" --backend-id "$backend_id" \
+  "${run_root_args[@]}" > "$workdir/hardware-selection.json"
 
+python3 - "$tag" "$repository" "$workdir/release" "$workdir/hardware-selection.json" <<'PYSUBJECT'
+import json, pathlib, sys
 sys.path.insert(0, "tooling/release-manifest")
 import gh_release
-
-tag, repository, dest = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
-raw = json.load(open(sys.argv[4], encoding="utf-8"))
-names = []
-for subject in raw.get("attested_release_subjects", []):
-    name = subject.get("filename") if isinstance(subject, dict) else None
-    if not isinstance(name, str) or pathlib.Path(name).name != name:
-        raise SystemExit("hardware audit has an unsafe release subject")
-    names.append(name)
-gh_release.download_assets(tag, names, dest, repository=repository)
-PY
+tag, repository, dest, selection = sys.argv[1:]
+names = json.load(open(selection, encoding="utf-8"))["subjects"]
+gh_release.download_assets(tag, names, pathlib.Path(dest), repository=repository)
+PYSUBJECT
 
 entry_args=()
 for entry in "${backend_entries[@]}"; do entry_args+=(--entry "$entry"); done
+hardware_args=()
+while IFS= read -r path; do hardware_args+=(--hardware-evidence "$path"); done < <(
+  python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["evidence"]))' "$workdir/hardware-selection.json")
+while IFS= read -r path; do hardware_args+=(--hardware-raw-audit "$path"); done < <(
+  python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["raw"]))' "$workdir/hardware-selection.json")
 release_subject_args=()
-while IFS= read -r filename || [ -n "$filename" ]; do
-  [ -n "$filename" ] || continue
-  release_subject_args+=(--release-subject "$workdir/release/$filename")
-done < <(python3 - "$hardware_raw" <<'PY'
-import json, sys
-print("\n".join(sorted(item["filename"] for item in json.load(open(sys.argv[1]))["attested_release_subjects"])))
-PY
-)
+while IFS= read -r filename; do release_subject_args+=(--release-subject "$workdir/release/$filename"); done < <(
+  python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["subjects"]))' "$workdir/hardware-selection.json")
 
 release_signer="${repository}/.github/workflows/release-binaries.yml"
 qualification_signer="${repository}/.github/workflows/qualify-windows-backend.yml"
+hardware_gate_args=()
+for ((i=0; i<${#hardware_args[@]}; i+=2)); do
+  case "${hardware_args[i]}" in
+    --hardware-evidence) hardware_gate_args+=(--evidence "${hardware_args[i+1]}");;
+    --hardware-raw-audit) hardware_gate_args+=(--raw-audit "${hardware_args[i+1]}");;
+  esac
+done
 python3 tooling/release-manifest/backend_hardware_evidence.py \
-  "${entry_args[@]}" --evidence "$hardware_evidence" --raw-audit "$hardware_raw" \
+  "${entry_args[@]}" "${hardware_gate_args[@]}" \
   "${release_subject_args[@]}" --checksums "$workdir/release/SHA256SUMS" \
   --repo "$repository" --signer-workflow "$release_signer" \
   --qualification-signer-workflow "$qualification_signer" \
@@ -203,7 +203,6 @@ receipt_args=()
 for receipt in "${correctness_receipts[@]}"; do receipt_args+=(--receipt "$receipt"); done
 trace_args=()
 for trace in "${correctness_traces[@]}"; do trace_args+=(--trace "$trace"); done
-hardware_args=(--hardware-evidence "$hardware_evidence" --hardware-raw-audit "$hardware_raw")
 evidence_attestation_args=(
   --evidence-repo "$repository"
   --evidence-signer-workflow "$qualification_signer"
@@ -215,6 +214,7 @@ python3 tooling/release-manifest/gpu_correctness_gate.py qualify-catalog \
   --backend-catalog "$backend_catalog" \
   --current-activation-catalog model-registry/catalog.public.json \
   --backend-id "$backend_id" "${entry_args[@]}" "${hardware_args[@]}" \
+  "${receipt_args[@]}" "${trace_args[@]}" "${evidence_attestation_args[@]}" \
   --out "$workdir/catalog.qualified.json"
 
 python3 tooling/release-manifest/gpu_correctness_gate.py activate-catalog \

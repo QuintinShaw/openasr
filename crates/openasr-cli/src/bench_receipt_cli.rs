@@ -645,7 +645,7 @@ pub(crate) fn bench_receipt_short_audio(
         {
             bail!("native trace is incomplete; refusing to emit a strict runtime trace");
         }
-        validate_strict_runtime_trace(&snapshot.trace.jsonl)?;
+        validate_runtime_trace_for_family(&snapshot.trace.jsonl, &facts.topology.family)?;
         if let Some(logits_target) = logits_target {
             let full_logits = snapshot.trace.full_logits_jsonl.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("native FullLogits trace is missing its complete logits artifact")
@@ -770,13 +770,15 @@ pub(crate) fn bench_receipt_short_audio(
     })
     .context("Constructed short-audio receipt failed validation")?;
 
-    let token_trace_jsonl = native_snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.trace.jsonl.clone())
-        .filter(|jsonl| !jsonl.is_empty());
-    let logits_jsonl = native_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.trace.full_logits_jsonl.clone());
+    let (token_trace_jsonl, logits_jsonl) = native_snapshot
+        .map(|snapshot| {
+            let trace = snapshot.trace;
+            (
+                (!trace.jsonl.is_empty()).then_some(trace.jsonl),
+                trace.full_logits_jsonl,
+            )
+        })
+        .unwrap_or_default();
     let collected = CollectedShortAudio {
         receipt: receipt.clone(),
         token_trace_jsonl,
@@ -1232,7 +1234,121 @@ fn atomic_create_new_trace_at_target_with(
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_strict_runtime_trace(jsonl: &str) -> Result<()> {
+    validate_runtime_trace_for_family(jsonl, "test")
+}
+
+// The release verifier replays pruning from the complete rows. At the CLI
+// boundary require a single named beam proof covering exactly one readback,
+// with an unambiguous final winner distinct from the frame-wise argmaxes.
+fn validate_dolphin_beam(
+    event: serde_json::Value,
+    rows: &BTreeMap<u64, ArtifactSelectionIdentity>,
+) -> Result<(usize, usize)> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Frame {
+        shortlist: [u32; 10],
+        survivors_sha256: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Hypothesis {
+        token_ids: Vec<u32>,
+        ctc_score: f32,
+        attention_score: f32,
+        combined_score: f32,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Proof {
+        schema: String,
+        event: String,
+        beam_size: usize,
+        vocab_size: usize,
+        blank_token_id: u32,
+        prompt_token_ids: [u32; 5],
+        eos_token_id: u32,
+        frames: Vec<Frame>,
+        hypotheses: Vec<Hypothesis>,
+        best_token_ids: Vec<u32>,
+    }
+    let proof: Proof = serde_json::from_value(event).context("invalid Dolphin beam event")?;
+    let Some(&first) = rows.get(&0) else {
+        bail!("Dolphin trace has no CTC readback");
+    };
+    if proof.schema != "openasr.gpu-correctness-trace.v1"
+        || proof.event != "dolphin_ctc_beam_v1"
+        || proof.beam_size != 10
+        || !(10..=openasr_core::GPU_FULL_LOGITS_MAX_VOCAB).contains(&proof.vocab_size)
+        || proof.blank_token_id as usize >= proof.vocab_size
+        || proof.eos_token_id as usize >= proof.vocab_size
+        || proof.eos_token_id == proof.blank_token_id
+        || proof.prompt_token_ids.iter().any(|&id| {
+            id as usize >= proof.vocab_size
+                || id == proof.blank_token_id
+                || id == proof.eos_token_id
+        })
+        || proof.frames.len() != rows.len()
+        || first.5 != rows.len() as u64
+    {
+        bail!("Dolphin trace has invalid beam dimensions");
+    }
+    for (step, frame) in proof.frames.iter().enumerate() {
+        if rows.get(&(step as u64))
+            != Some(&(first.0, first.1, first.2, first.3, step as u64, first.5))
+            || frame
+                .shortlist
+                .iter()
+                .any(|&id| id as usize >= proof.vocab_size)
+            || frame.shortlist.iter().collect::<BTreeSet<_>>().len() != proof.beam_size
+            || frame.survivors_sha256.len() != 64
+            || !frame
+                .survivors_sha256
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            bail!("invalid Dolphin shortlist or readback at frame {step}");
+        }
+    }
+    if proof.hypotheses.len() != proof.beam_size
+        || proof
+            .hypotheses
+            .iter()
+            .map(|hyp| &hyp.token_ids)
+            .collect::<BTreeSet<_>>()
+            .len()
+            != proof.beam_size
+        || proof.hypotheses[0].token_ids != proof.best_token_ids
+        || proof.hypotheses.iter().any(|hyp| {
+            !hyp.ctc_score.is_finite()
+                || !hyp.attention_score.is_finite()
+                || hyp.attention_score != hyp.combined_score
+                || hyp.token_ids.len() > rows.len()
+                || hyp
+                    .token_ids
+                    .iter()
+                    .any(|&id| id == proof.blank_token_id || id as usize >= proof.vocab_size)
+        })
+        || proof.hypotheses.windows(2).any(|pair| {
+            pair[0].combined_score < pair[1].combined_score
+                || (pair[0].combined_score == pair[1].combined_score
+                    && pair[0].token_ids >= pair[1].token_ids)
+        })
+    {
+        bail!("Dolphin attention winner or ranked hypotheses are inconsistent");
+    }
+    let row_count = proof
+        .hypotheses
+        .iter()
+        .map(|h| proof.prompt_token_ids.len() + h.token_ids.len())
+        .sum();
+    Ok((proof.vocab_size, row_count))
+}
+
+fn validate_runtime_trace_for_family(jsonl: &str, family: &str) -> Result<()> {
+    let mut beam_seen = false;
     let mut token_steps = BTreeSet::new();
     let mut top_k_steps = BTreeSet::new();
     let mut token_computes = BTreeMap::new();
@@ -1243,6 +1359,9 @@ fn validate_strict_runtime_trace(jsonl: &str) -> Result<()> {
     let mut last_lifecycle_sequence = 0_u64;
     let mut header_route = None::<(String, String)>;
     for (line_index, line) in jsonl.lines().enumerate() {
+        if beam_seen {
+            bail!("Dolphin beam event must be unique and last");
+        }
         let event: serde_json::Value =
             serde_json::from_str(line).context("runtime trace contains invalid JSON")?;
         if event.get("schema").and_then(serde_json::Value::as_str)
@@ -1532,8 +1651,15 @@ fn validate_strict_runtime_trace(jsonl: &str) -> Result<()> {
                 )?;
                 top_k_computes.insert(step, compute.selection_identity());
             }
+            Some("dolphin_ctc_beam_v1") if family == "dolphin" => {
+                validate_dolphin_beam(event, &token_computes)?;
+                beam_seen = true;
+            }
             _ => bail!("runtime trace contains an unknown event"),
         }
+    }
+    if family == "dolphin" && !beam_seen {
+        bail!("Dolphin trace lacks a CTC beam and attention result");
     }
     if header_route.is_none() {
         bail!("runtime trace has no strict header");
@@ -1698,15 +1824,16 @@ pub(crate) fn validate_full_logits_trace(logits_jsonl: &str, token_jsonl: &str) 
         }
     }
 
-    let logits_events = logits_jsonl
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()
-        .context("full logits trace contains invalid JSON")?;
-    let header = logits_events
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("full logits trace is empty"))?;
+    // The full-logits file can span hundreds of MB. Only materialize
+    // one row at a time, including for a second teacher-forced readback.
+    let mut logits_events = logits_jsonl.lines().filter(|line| !line.trim().is_empty());
+    let header: serde_json::Value = serde_json::from_str(
+        logits_events
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("full logits trace is empty"))?,
+    )
+    .context("full logits trace contains invalid JSON")?;
+    let header = &header;
     if !has_exact_json_fields(
         header,
         &[
@@ -1765,7 +1892,24 @@ pub(crate) fn validate_full_logits_trace(logits_jsonl: &str, token_jsonl: &str) 
         .filter(|value| 0 < *value && *value <= openasr_core::GPU_CORRECTNESS_TRACE_MAX_STEPS)
         .ok_or_else(|| anyhow::anyhow!("full logits trace has no valid step_count"))?;
     let mut logits = BTreeMap::<u64, (usize, ArtifactSelectionIdentity)>::new();
-    for event in &logits_events[1..] {
+    let attention = token_events
+        .last()
+        .filter(|e| {
+            e.get("event").and_then(serde_json::Value::as_str) == Some("dolphin_ctc_beam_v1")
+        })
+        .map(|event| {
+            validate_dolphin_beam(
+                event.clone(),
+                &tokens.iter().map(|(&step, &(_, c))| (step, c)).collect(),
+            )
+        })
+        .transpose()?;
+    let mut attention_rows = 0usize;
+    let mut attention_compute = None;
+    for line in logits_events {
+        let event: serde_json::Value =
+            serde_json::from_str(line).context("full logits trace contains invalid JSON")?;
+        let event = &event;
         if !has_exact_json_fields(
             event,
             &[
@@ -1778,7 +1922,6 @@ pub(crate) fn validate_full_logits_trace(logits_jsonl: &str, token_jsonl: &str) 
             ],
         ) || event.get("schema").and_then(serde_json::Value::as_str)
             != Some(openasr_core::GPU_FULL_LOGITS_TRACE_SCHEMA)
-            || event.get("event").and_then(serde_json::Value::as_str) != Some("logits")
         {
             bail!("full logits trace contains an unknown event");
         }
@@ -1809,12 +1952,6 @@ pub(crate) fn validate_full_logits_trace(logits_jsonl: &str, token_jsonl: &str) 
                 .ok_or_else(|| anyhow::anyhow!("full logits trace has no compute ref"))?,
             "full logits trace compute ref is invalid",
         )?;
-        let token = tokens
-            .get(&step)
-            .ok_or_else(|| anyhow::anyhow!("full logits trace step has no token event"))?;
-        if token.1 != compute.selection_identity() || token.0 as usize >= values.len() {
-            bail!("full logits trace step is not bound to its token compute");
-        }
         let expected_bytes = compute
             .output_count
             .checked_mul(u64::try_from(vocab_size).context("vocab size exceeds u64")?)
@@ -1822,6 +1959,39 @@ pub(crate) fn validate_full_logits_trace(logits_jsonl: &str, token_jsonl: &str) 
             .ok_or_else(|| anyhow::anyhow!("full logits output byte count overflowed"))?;
         if output_read_bytes.get(&compute.compute_identity()) != Some(&expected_bytes) {
             bail!("full logits row partition does not match its native output read size");
+        }
+        if attention.is_some_and(|(v, _)| v != vocab_size) {
+            bail!("Dolphin vocabulary differs between CTC and attention");
+        }
+        match event.get("event").and_then(serde_json::Value::as_str) {
+            Some("dolphin_attention_logits_v1") => {
+                let Some((_, count)) = attention else {
+                    bail!("unexpected attention output without a Dolphin beam");
+                };
+                let id = compute.compute_identity();
+                let first = *attention_compute.get_or_insert(id);
+                if logits.len() != declared_steps
+                    || step != attention_rows as u64
+                    || compute.output_index != step
+                    || compute.output_count != count as u64
+                    || first != id
+                    || tokens
+                        .get(&0)
+                        .is_none_or(|(_, c)| (c.0, c.1, c.2, c.3) == id)
+                {
+                    bail!("invalid or overlapping Dolphin attention output partition");
+                }
+                attention_rows += 1;
+                continue;
+            }
+            Some("logits") if attention_rows == 0 => {}
+            _ => bail!("full logits trace contains an unknown or out-of-order event"),
+        }
+        let token = tokens
+            .get(&step)
+            .ok_or_else(|| anyhow::anyhow!("full logits trace step has no token event"))?;
+        if token.1 != compute.selection_identity() || token.0 as usize >= values.len() {
+            bail!("full logits trace step is not bound to its token compute");
         }
         if logits
             .insert(step, (vocab_size, compute.selection_identity()))
@@ -1832,6 +2002,9 @@ pub(crate) fn validate_full_logits_trace(logits_jsonl: &str, token_jsonl: &str) 
     }
     let expected_steps = (0..u64::try_from(declared_steps).context("step count exceeds u64")?)
         .collect::<BTreeSet<_>>();
+    if attention.is_some_and(|(_, count)| count != attention_rows) {
+        bail!("Dolphin attention rows do not cover the teacher-forced hypotheses");
+    }
     if declared_steps != logits.len()
         || tokens.len() != logits.len()
         || logits.keys().copied().collect::<BTreeSet<_>>() != expected_steps
@@ -2283,9 +2456,8 @@ mod tests {
         assert!(!trace.exists());
     }
 
-    #[test]
-    fn strict_trace_requires_same_step_logits_top_k_and_margin() {
-        let valid = concat!(
+    fn single_row_trace() -> &'static str {
+        concat!(
             "{\"schema\":\"openasr.gpu-correctness-trace.v1\",\"event\":\"header\",\"run_id\":\"0123456789abcdef0123456789abcdef\",\"process_nonce\":\"abcdef0123456789abcdef0123456789\",\"process_id\":4242,\"mode\":\"cold\",\"graph_mode\":\"fresh_graph\",\"provider\":\"cpu\",\"device_target\":\"unqualified\",\"backend_id\":\"unqualified\",\"driver_version\":\"unqualified\",\"artifact_fingerprint\":\"unqualified\",\"device\":\"CPU\",\"actual_provider\":\"cpu\",\"actual_stable_device_id\":\"CPU\",\"actual_device\":{\"type\":\"cpu\",\"name\":\"CPU\",\"description\":\"test CPU\"}}\n",
             "{\"schema\":\"openasr.ggml-graph-lifecycle.v1\",\"sequence\":1,\"provider\":\"cpu\",\"device\":\"CPU\",\"graph_instance\":1,\"graph_generation\":2,\"event\":\"created\",\"scheduler_enabled\":false}\n",
             "{\"schema\":\"openasr.ggml-graph-lifecycle.v1\",\"sequence\":2,\"provider\":\"cpu\",\"device\":\"CPU\",\"graph_instance\":1,\"graph_generation\":2,\"event\":\"prepared\",\"prepare_generation\":3}\n",
@@ -2295,7 +2467,40 @@ mod tests {
             "{\"schema\":\"openasr.ggml-graph-lifecycle.v1\",\"sequence\":6,\"provider\":\"cpu\",\"device\":\"CPU\",\"graph_instance\":1,\"graph_generation\":2,\"event\":\"output_read\",\"compute_sequence\":1,\"output_generation_consumed\":5,\"bytes\":12}\n",
             "{\"schema\":\"openasr.gpu-correctness-trace.v1\",\"event\":\"token\",\"step_index\":0,\"token_id\":1,\"is_eot\":0,\"compute\":{\"graph_instance\":1,\"graph_generation\":2,\"compute_sequence\":1,\"output_generation\":5,\"output_index\":0,\"output_count\":1}}\n",
             "{\"schema\":\"openasr.gpu-correctness-trace.v1\",\"event\":\"top_k\",\"step_index\":0,\"items\":[{\"token_id\":1,\"value\":2.0},{\"token_id\":2,\"value\":1.0}],\"top1_top2_margin\":1.0,\"compute\":{\"graph_instance\":1,\"graph_generation\":2,\"compute_sequence\":1,\"output_generation\":5,\"output_index\":0,\"output_count\":1}}\n"
-        );
+        )
+    }
+
+    #[test]
+    fn dolphin_requires_one_terminal_beam_bound_to_the_full_readback() {
+        let trace = single_row_trace();
+        let validate = |s: &str| validate_runtime_trace_for_family(s, "dolphin");
+        assert!(validate(trace).is_err());
+        let hyps: Vec<_> = (1..=10).map(|id| serde_json::json!({
+            "token_ids": [id], "ctc_score": -id, "attention_score": -id, "combined_score": -id
+        })).collect();
+        let mut proof = serde_json::json!({
+            "schema":"openasr.gpu-correctness-trace.v1", "event":"dolphin_ctc_beam_v1",
+            "beam_size":10, "blank_token_id":0, "vocab_size":11,
+            "prompt_token_ids":[1,2,3,4,5], "eos_token_id":6,
+            "frames":[{"shortlist":(1..=10).collect::<Vec<_>>(), "survivors_sha256":"a".repeat(64)}],
+            "hypotheses":hyps, "best_token_ids":[1]
+        });
+        let valid = format!("{trace}{proof}\n");
+        validate(&valid).expect("a single beam follows the final CTC frame");
+        assert!(validate_strict_runtime_trace(&valid).is_err());
+        assert!(validate(&format!("{valid}{proof}\n")).is_err());
+        let incomplete = valid.replace("\"output_count\":1", "\"output_count\":2");
+        assert!(validate(&incomplete).is_err());
+        proof["best_token_ids"] = serde_json::json!([2]);
+        assert!(validate(&format!("{trace}{proof}\n")).is_err());
+        proof["best_token_ids"] = serde_json::json!([1]);
+        proof["hypotheses"][1]["token_ids"] = serde_json::json!([1]);
+        assert!(validate(&format!("{trace}{proof}\n")).is_err());
+    }
+
+    #[test]
+    fn strict_trace_requires_same_step_logits_top_k_and_margin() {
+        let valid = single_row_trace();
         validate_strict_runtime_trace(valid).expect("complete trace accepted");
         let logits = concat!(
             "{\"schema\":\"openasr.gpu-full-logits-trace.v1\",\"event\":\"header\",\"run_id\":\"0123456789abcdef0123456789abcdef\",\"process_nonce\":\"abcdef0123456789abcdef0123456789\",\"process_id\":4242,\"mode\":\"cold\",\"graph_mode\":\"fresh_graph\",\"provider\":\"cpu\",\"device_target\":\"unqualified\",\"backend_id\":\"unqualified\",\"driver_version\":\"unqualified\",\"artifact_fingerprint\":\"unqualified\",\"device\":\"CPU\",\"actual_provider\":\"cpu\",\"actual_stable_device_id\":\"CPU\",\"actual_device\":{\"type\":\"cpu\",\"name\":\"CPU\",\"description\":\"test CPU\"},\"dtype\":\"f32\",\"encoding\":\"json_numbers\",\"step_count\":1}\n",

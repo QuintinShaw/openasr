@@ -8486,11 +8486,11 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.bind_output_rows(output, row_count)
     }
 
-    fn bind_output_rows(
+    fn bind_output_rows<T>(
         &mut self,
-        output: GgmlComputeOutput<Vec<f32>>,
+        output: GgmlComputeOutput<T>,
         row_count: usize,
-    ) -> Result<GgmlComputeRowsOutput<Vec<f32>>, GgmlCpuGraphError> {
+    ) -> Result<GgmlComputeRowsOutput<T>, GgmlCpuGraphError> {
         let (value, compute) = output.into_raw_parts();
         let evidence = if let Some(compute) = compute {
             let mut rows = Vec::with_capacity(row_count);
@@ -8752,6 +8752,51 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         &mut self,
         outputs: &[(GgmlCpuTensor<'a>, usize)],
     ) -> Result<GgmlComputeOutput<Vec<Vec<f32>>>, GgmlCpuGraphError> {
+        self.read_f32_outputs(outputs, None)
+    }
+
+    /// A fused set of homogeneous logits matrices. Read every tensor in
+    /// forward order before sealing a single row partition. This is distinct
+    /// from a primary tensor followed by unrelated auxiliary state.
+    pub(crate) fn compute_logits_matrices_with_evidence(
+        &mut self,
+        outputs: &[(GgmlCpuTensor<'a>, usize)],
+        vocab: usize,
+    ) -> Result<GgmlComputeRowsOutput<Vec<Vec<f32>>>, GgmlCpuGraphError> {
+        self.ensure_not_poisoned()?;
+        let mut bytes = 0usize;
+        for (index, &(tensor, len)) in outputs.iter().enumerate() {
+            let [width, rows, planes, batches] = self.tensor_shape_4d(tensor)?;
+            if width != vocab
+                || planes != 1
+                || batches != 1
+                || width.checked_mul(rows) != Some(len)
+                || outputs[..index]
+                    .iter()
+                    .any(|(prior, _)| prior.raw == tensor.raw)
+            {
+                return Err(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "expected distinct complete logits matrices of one vocabulary",
+                });
+            }
+            self.ensure_tensor_contiguous(tensor, "logits matrix readback")?;
+            bytes = bytes.checked_add(self.tensor_nbytes(tensor)).ok_or(
+                GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "combined logits byte count overflow",
+                },
+            )?;
+        }
+        // read_f32_outputs rejects empty sets and checks every f32 shape and
+        // byte count before executing the graph. All native dimensions are positive.
+        let output = self.read_f32_outputs(outputs, Some(bytes))?;
+        self.bind_output_rows(output, bytes / F32_WIDTH_BYTES / vocab)
+    }
+
+    fn read_f32_outputs(
+        &mut self,
+        outputs: &[(GgmlCpuTensor<'a>, usize)],
+        matrix_bytes: Option<usize>,
+    ) -> Result<GgmlComputeOutput<Vec<Vec<f32>>>, GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
         if outputs.is_empty() {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -8807,11 +8852,12 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     output_nbytes,
                 )
             };
-            if index == 0 {
-                compute_evidence = self.finish_output_read(status, output_nbytes)?;
+            if matrix_bytes.map_or(index == 0, |_| index + 1 == outputs.len()) {
+                compute_evidence =
+                    self.finish_output_read(status, matrix_bytes.unwrap_or(output_nbytes))?;
                 if self.lifecycle.is_some() && compute_evidence.is_none() {
                     return Err(self.fail_output_evidence(
-                        "successful primary readback did not produce a compute evidence ref",
+                        "successful f32 readback did not produce a compute evidence ref",
                     ));
                 }
             } else {
@@ -14284,6 +14330,78 @@ mod tests {
             evidence.is_some(),
             "growing-KV seq2seq logits must keep a compute witness"
         );
+    }
+
+    #[test]
+    fn logits_matrices_seal_one_partition_only_after_every_read() {
+        for fail_last in [false, true] {
+            reset_test_compute_gate_attempt_count();
+            let collector = GgmlGraphLifecycleCollector::new();
+            let _guard = collector.install();
+            let mut runner =
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+            let mut graph = runner.start_graph();
+            let a = graph.new_tensor_2d_f32(3, 2, "two rows").unwrap();
+            let b = graph.new_tensor_2d_f32(3, 1, "one row").unwrap();
+            graph.set_input(a).unwrap();
+            graph.set_input(b).unwrap();
+            let left = graph.add(a, a).unwrap();
+            let right = graph.add(b, b).unwrap();
+            graph.set_f32_slice(a, &[1.; 6], "a").unwrap();
+            graph.set_f32_slice(b, &[2.; 3], "b").unwrap();
+            let outputs = [(left, 6), (right, 3)];
+            assert!(
+                graph
+                    .compute_logits_matrices_with_evidence(&[(left, 6); 2], 3)
+                    .is_err()
+            );
+            assert!(
+                graph
+                    .compute_logits_matrices_with_evidence(&outputs, 1)
+                    .is_err()
+            );
+            assert!(
+                graph
+                    .compute_logits_matrices_with_evidence(&outputs, 0)
+                    .is_err()
+            );
+            assert_eq!(test_compute_gate_attempt_count(), 0);
+            if fail_last {
+                install_test_tensor_readback_status_override(ffi::GGML_STATUS_EXECUTION_FAILED);
+                super::TEST_TENSOR_READBACK_STATUS_DELAY.with(|delay| delay.set(1));
+            }
+            let result = graph.compute_logits_matrices_with_evidence(&outputs, 3);
+            let reads: Vec<_> = collector
+                .snapshot()
+                .events
+                .iter()
+                .filter_map(|event| match event.kind {
+                    GgmlGraphLifecycleEventKind::OutputRead { bytes, .. } => Some(bytes),
+                    _ => None,
+                })
+                .collect();
+            if fail_last {
+                assert!(matches!(result, Err(GgmlCpuGraphError::ExecutionFailed)));
+                assert!(reads.is_empty());
+                assert!(matches!(
+                    graph.compute_logits_matrices_with_evidence(&outputs, 3),
+                    Err(GgmlCpuGraphError::GraphSessionPoisoned)
+                ));
+            } else {
+                let (values, rows) = result.unwrap().into_parts();
+                assert_eq!(values, [vec![2.; 6], vec![4.; 3]]);
+                assert_eq!(reads, [36]);
+                let rows = rows.unwrap();
+                assert_eq!(rows.len(), 3);
+                for (index, row) in rows.iter().enumerate() {
+                    assert_eq!(row.compute_identity(), rows[0].compute_identity());
+                    let evidence = serde_json::to_value(row).unwrap();
+                    assert_eq!(evidence["output_index"], index);
+                    assert_eq!(evidence["output_count"], 3);
+                }
+            }
+            assert_eq!(test_compute_gate_attempt_count(), 1);
+        }
     }
 
     fn multi_output_primary_evidence_case(in_place: bool, fail_auxiliary: bool) {

@@ -269,6 +269,7 @@ struct ReceiptState {
     trace_process_id: Option<u32>,
     capture_full_logits: bool,
     full_logits_steps: Vec<FullLogitsStep>,
+    dolphin_attention: Vec<FullLogitsStep>,
     full_logits_elements: usize,
     next_decode_step_index: usize,
     trace_overflowed: bool,
@@ -295,6 +296,7 @@ struct ReceiptAttemptCheckpoint {
     top_k_margins: BTreeMap<usize, f32>,
     logits_hashes: BTreeMap<usize, String>,
     full_logits_steps: Vec<FullLogitsStep>,
+    dolphin_attention: Vec<FullLogitsStep>,
     full_logits_elements: usize,
     next_decode_step_index: usize,
     active_decode_step: Option<ActiveDecodeStep>,
@@ -315,6 +317,7 @@ impl ReceiptState {
             top_k_margins: std::mem::take(&mut self.top_k_margins),
             logits_hashes: std::mem::take(&mut self.logits_hashes),
             full_logits_steps: std::mem::take(&mut self.full_logits_steps),
+            dolphin_attention: std::mem::take(&mut self.dolphin_attention),
             full_logits_elements: std::mem::take(&mut self.full_logits_elements),
             next_decode_step_index: std::mem::take(&mut self.next_decode_step_index),
             active_decode_step: self.active_decode_step.take(),
@@ -334,6 +337,7 @@ impl ReceiptState {
         self.top_k_margins = checkpoint.top_k_margins;
         self.logits_hashes = checkpoint.logits_hashes;
         self.full_logits_steps = checkpoint.full_logits_steps;
+        self.dolphin_attention = checkpoint.dolphin_attention;
         self.full_logits_elements = checkpoint.full_logits_elements;
         self.next_decode_step_index = checkpoint.next_decode_step_index;
         self.active_decode_step = checkpoint.active_decode_step;
@@ -1082,6 +1086,68 @@ impl NativeExecutionReceiptCollector {
         );
     }
 
+    /// A second, independent output partition for a teacher-forced n-best.
+    /// Never counts as token steps or contributes to frame-wise margins.
+    pub(super) fn record_dolphin_attention(
+        &self,
+        outputs: &[Vec<f32>],
+        vocab: usize,
+        evidence: Option<&[GgmlSelectionEvidenceRef]>,
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(evidence) = evidence else {
+            state.trace_binding_invalid = true;
+            return;
+        };
+        if !state.capture_full_logits
+            || !state.dolphin_attention.is_empty()
+            || evidence.is_empty()
+            || !(1..=GPU_FULL_LOGITS_MAX_VOCAB).contains(&vocab)
+            || outputs
+                .iter()
+                .any(|o| o.is_empty() || !o.len().is_multiple_of(vocab))
+        {
+            state.trace_binding_invalid = true;
+            return;
+        }
+        // Bound the second matrix separately from the CTC partition.
+        if evidence.len() > GPU_CORRECTNESS_TRACE_MAX_STEPS
+            || evidence.len() > MAX_FULL_LOGITS_ELEMENTS / vocab
+        {
+            state.trace_overflowed = true;
+            return;
+        }
+        let rows = outputs.iter().flat_map(|o| o.chunks_exact(vocab));
+        if rows.clone().count() != evidence.len() {
+            state.trace_binding_invalid = true;
+            return;
+        }
+        for (step_index, (&compute, values)) in evidence.iter().zip(rows).enumerate() {
+            if values.iter().any(|v| !v.is_finite()) {
+                state.trace_binding_invalid = true;
+                return;
+            }
+            state.dolphin_attention.push(FullLogitsStep {
+                step_index,
+                compute,
+                values: values.to_vec(),
+            });
+        }
+    }
+
+    pub(super) fn record_dolphin_beam(
+        &self,
+        proof: &super::dolphin::joint_decode::DolphinBeamProof<'_>,
+    ) {
+        self.record_trace_event(
+            serde_json::to_string(proof)
+                .expect("beam proof contains only numeric data and strings"),
+        );
+    }
+
     fn record_trace_event(&self, event: String) {
         let mut state = self
             .state
@@ -1178,9 +1244,10 @@ impl NativeExecutionReceiptCollector {
                     .backend_driver_version
                     .as_deref()
                     .unwrap_or("unqualified");
-                let mut artifact_lines = Vec::with_capacity(state.full_logits_steps.len() + 1);
-                artifact_lines.push(
-                    serde_json::to_string(&FullLogitsHeader {
+                let mut bytes = Vec::new();
+                serde_json::to_writer(
+                    &mut bytes,
+                    &FullLogitsHeader {
                         schema: GPU_FULL_LOGITS_TRACE_SCHEMA,
                         event: "header",
                         run_id: trace_run_id,
@@ -1206,21 +1273,31 @@ impl NativeExecutionReceiptCollector {
                         dtype: "f32",
                         encoding: "json_numbers",
                         step_count: state.full_logits_steps.len(),
-                    })
-                    .expect("full logits header serialization is infallible"),
-                );
-                artifact_lines.extend(state.full_logits_steps.iter().map(|step| {
-                    serde_json::to_string(&FullLogitsArtifactStep {
-                        schema: GPU_FULL_LOGITS_TRACE_SCHEMA,
-                        event: "logits",
-                        step_index: step.step_index,
-                        compute: step.compute,
-                        vocab_size: step.values.len(),
-                        values: &step.values,
-                    })
-                    .expect("finite full logits serialization is infallible")
-                }));
-                Some(format!("{}\n", artifact_lines.join("\n")))
+                    },
+                )
+                .expect("full logits header serialization is infallible");
+                bytes.push(b'\n');
+                for (event, rows) in [
+                    ("logits", &state.full_logits_steps),
+                    ("dolphin_attention_logits_v1", &state.dolphin_attention),
+                ] {
+                    for step in rows {
+                        serde_json::to_writer(
+                            &mut bytes,
+                            &FullLogitsArtifactStep {
+                                schema: GPU_FULL_LOGITS_TRACE_SCHEMA,
+                                event,
+                                step_index: step.step_index,
+                                compute: step.compute,
+                                vocab_size: step.values.len(),
+                                values: &step.values,
+                            },
+                        )
+                        .expect("finite full logits serialization is infallible");
+                        bytes.push(b'\n');
+                    }
+                }
+                Some(String::from_utf8(bytes).expect("serde_json emits UTF-8"))
             })
         } else {
             None

@@ -8,6 +8,8 @@ it never turns a build, placement receipt, or CPU result into token correctness.
 from __future__ import annotations
 
 import argparse
+from array import array
+import heapq
 import copy
 import hashlib
 import json
@@ -33,6 +35,7 @@ EVIDENCE_SCHEMA = "openasr.short-audio-receipt.evidence.v1"
 GPU_PROVIDERS = ("cuda", "vulkan", "hip")
 LaneKey = tuple[str, str, str, str, str, str]
 ReceiptKey = tuple[str, str, str, str, str, str, str, str]
+DOLPHIN_PAIR_SCHEMA = "openasr.dolphin-reference.v1"
 TOKEN_TRACE_SCHEMA = "openasr.gpu-correctness-trace.v1"
 FULL_LOGITS_TRACE_SCHEMA = "openasr.gpu-full-logits-trace.v1"
 MAX_TRACE_STEPS = 4_096
@@ -690,6 +693,8 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     if pci_vendor_id is not None and (not isinstance(pci_vendor_id, int) or isinstance(pci_vendor_id, bool) or not 0 < pci_vendor_id <= 0xFFFFFFFF):
         raise MatrixError(f"{path} has an invalid observed PCI vendor id")
     tokens: dict[int, dict[str, Any]] = {}
+    dolphin_beam = None
+    dolphin_beam_event_index = None
     topks: dict[int, list[dict[str, Any]]] = {}
     topk_margins: dict[int, float] = {}
     token_compute_refs: dict[int, tuple[int, int, int, int, int, int]] = {}
@@ -937,6 +942,11 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                 raise MatrixError(f"{path} contains an unknown lifecycle event")
             lifecycle_kinds.add(kind)
             continue
+        if event.get("schema") == TOKEN_TRACE_SCHEMA and event.get("event") == "dolphin_ctc_beam_v1":
+            if dolphin_beam is not None:
+                raise MatrixError(f"{path} contains multiple Dolphin beam proofs")
+            dolphin_beam, dolphin_beam_event_index = event, event_index
+            continue
         if event.get("schema") != TOKEN_TRACE_SCHEMA or not non_negative_int(event.get("step_index")):
             raise MatrixError(f"{path} contains an unversioned or malformed trace event")
         step = event["step_index"]
@@ -988,6 +998,10 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
         raise MatrixError(f"{path} does not contain matching per-step token and top-k events")
     if len(tokens) > MAX_TRACE_STEPS or set(tokens) != set(range(len(tokens))):
         raise MatrixError(f"{path} token trace steps are not bounded and contiguous from zero")
+    if dolphin_beam is not None and dolphin_beam_event_index <= max(
+        *token_trace_event_indexes.values(), *topk_trace_event_indexes.values()
+    ):
+        raise MatrixError(f"{path} Dolphin beam proof precedes CTC frame observations")
     used_selection_refs: set[tuple[int, int, int, int, int, int]] = set()
     for step in tokens:
         token_ref = token_compute_refs[step]
@@ -1052,6 +1066,7 @@ def _parse_trace_events(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     }
     return header, {
         "actual_device": actual_device,
+        "dolphin_beam": dolphin_beam,
         "steps": sorted(tokens),
         "tokens": {step: {"token_id": event["token_id"], "compute": token_compute_refs[step]} for step, event in tokens.items()},
         "topks": {
@@ -1092,6 +1107,10 @@ def parse_trace_artifact(path: Path) -> dict[str, Any]:
         or not isinstance(header.get("device"), str)
     ):
         raise MatrixError(f"{path} has invalid runtime trace identity")
+    return _trace_semantics(header, trace)
+
+
+def _trace_semantics(header: dict, trace: dict) -> dict[str, Any]:
     return {
         "run_id": header["run_id"],
         "process_nonce": header["process_nonce"],
@@ -1107,6 +1126,7 @@ def parse_trace_artifact(path: Path) -> dict[str, Any]:
         "actual_provider": header["actual_provider"],
         "actual_stable_device_id": header["actual_stable_device_id"],
         "actual_device": trace["actual_device"],
+        "dolphin_beam": trace["dolphin_beam"],
         "steps": trace["steps"],
         "tokens": trace["tokens"],
         "token_ids": {
@@ -1140,28 +1160,37 @@ def parse_cpu_oracle_trace(path: Path) -> dict[str, Any]:
         or not isinstance(header.get("device"), str)
     ):
         raise MatrixError(f"{path} is not a CPU family-oracle trace")
-    return {
-        "run_id": header["run_id"],
-        "process_nonce": header["process_nonce"],
-        "process_id": header["process_id"],
-        "mode": header["mode"],
-        "graph_mode": header["graph_mode"],
-        "device": header["device"],
-        "steps": trace["steps"],
-        "token_ids": {
-            step: event["token_id"] for step, event in trace["tokens"].items()
-        },
-    }
+    return _trace_semantics(header, trace)
 
 
-def parse_full_logits_artifact(path: Path) -> dict[str, Any]:
+def _cpu_header(header: dict) -> bool:
+    return (
+        header.get("provider") == header.get("actual_provider") == "cpu"
+        and all(header.get(key) == "unqualified" for key in (
+            "device_target", "backend_id", "driver_version", "artifact_fingerprint"
+        ))
+        and isinstance(header.get("actual_device"), dict)
+        and header["actual_device"].get("type") == "cpu"
+    )
+
+
+def parse_full_logits_artifact(path: Path, *, cpu: bool = False) -> dict[str, Any]:
+    # A single file can carry tens of millions of floats. Never keep its
+    # entire text, its decoded JSON tree and a list of boxed f32s together.
     try:
-        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    except (OSError, json.JSONDecodeError) as error:
+        with path.open(encoding="utf-8") as stream:
+            events = (json.loads(line) for line in stream if line.strip())
+            return _parse_logits(path, events, cpu)
+    except MatrixError:
+        raise
+    except (OSError, ValueError, OverflowError) as error:
         raise MatrixError(f"cannot read full logits trace {path}: {error}") from error
-    if not events or not isinstance(events[0], dict):
+
+
+def _parse_logits(path: Path, events, cpu: bool) -> dict[str, Any]:
+    header = next(events, None)
+    if not isinstance(header, dict):
         raise MatrixError(f"{path} lacks the full logits trace header")
-    header = events[0]
     expected_header_fields = {
         "schema", "event", "run_id", "process_nonce", "process_id",
         "mode", "graph_mode", "provider", "device_target", "backend_id",
@@ -1185,8 +1214,11 @@ def parse_full_logits_artifact(path: Path) -> dict[str, Any]:
         or not isinstance(header.get("provider"), str)
         or not isinstance(header.get("device_target"), str)
         or not isinstance(header.get("backend_id"), str)
-        or not _driver_version(header.get("driver_version"))
-        or not _hex_digest(header.get("artifact_fingerprint"))
+        or (cpu and not _cpu_header(header))
+        or (not cpu and (
+            header["provider"] == "cpu" or not _driver_version(header.get("driver_version"))
+            or not _hex_digest(header.get("artifact_fingerprint"))
+        ))
         or not isinstance(header.get("device"), str)
         or header.get("actual_provider") != header.get("provider")
         or header.get("actual_stable_device_id") != header.get("device")
@@ -1209,13 +1241,20 @@ def parse_full_logits_artifact(path: Path) -> dict[str, Any]:
             raise MatrixError(f"{path} has invalid full logits actual-device facts")
 
     rows: dict[int, dict[str, Any]] = {}
+    attention: dict[int, dict[str, Any]] = {}
     used_selection_refs: set[tuple[int, int, int, int, int, int]] = set()
     vocab_size: int | None = None
     expected_row_fields = {
         "schema", "event", "step_index", "compute", "vocab_size", "values"
     }
-    for event in events[1:]:
-        if not isinstance(event, dict) or set(event) != expected_row_fields or event.get("schema") != FULL_LOGITS_TRACE_SCHEMA or event.get("event") != "logits":
+    for event in events:
+        if not isinstance(event, dict) or set(event) != expected_row_fields or event.get("schema") != FULL_LOGITS_TRACE_SCHEMA:
+            raise MatrixError(f"{path} contains an unknown or malformed full logits event")
+        if event["event"] == "logits" and not attention:
+            partition, limit = rows, step_count
+        elif event["event"] == "dolphin_attention_logits_v1" and len(rows) == step_count:
+            partition, limit = attention, MAX_TRACE_STEPS
+        else:
             raise MatrixError(f"{path} contains an unknown or malformed full logits event")
         step = event.get("step_index")
         row_vocab = event.get("vocab_size")
@@ -1225,12 +1264,14 @@ def parse_full_logits_artifact(path: Path) -> dict[str, Any]:
             not isinstance(step, int)
             or isinstance(step, bool)
             or step < 0
-            or step in rows
+            or step in partition
+            or (partition is attention and step != len(partition))
             or not isinstance(row_vocab, int)
             or isinstance(row_vocab, bool)
             or not 0 < row_vocab <= MAX_LOGITS_VOCAB
             or not isinstance(values, list)
             or len(values) != row_vocab
+            or len(partition) >= limit or row_vocab * (len(partition) + 1) > 32 * 1024 * 1024
             or any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in values)
             or selection_ref is None
             or selection_ref in used_selection_refs
@@ -1238,13 +1279,12 @@ def parse_full_logits_artifact(path: Path) -> dict[str, Any]:
             raise MatrixError(f"{path} contains an invalid or incomplete full logits row")
         if vocab_size is not None and row_vocab != vocab_size:
             raise MatrixError(f"{path} changes vocab_size across full logits rows")
-        try:
-            values = [_finite_f32(value) for value in values]
-        except MatrixError as error:
-            raise MatrixError(f"{path} contains an invalid or incomplete full logits row: {error}") from error
+        values = array("f", values)
+        if not all(map(math.isfinite, values)):
+            raise MatrixError(f"{path} contains an invalid or incomplete full logits row: non-finite f32")
         vocab_size = row_vocab
         used_selection_refs.add(selection_ref)
-        rows[step] = {"compute": selection_ref, "values": values}
+        partition[step] = {"compute": selection_ref, "values": values}
     if len(rows) != step_count or set(rows) != set(range(step_count)):
         raise MatrixError(f"{path} full logits rows do not exactly cover declared steps")
     return {
@@ -1264,6 +1304,7 @@ def parse_full_logits_artifact(path: Path) -> dict[str, Any]:
         "actual_device": actual_device,
         "steps": sorted(rows),
         "rows": rows,
+        "attention": attention,
         "vocab_size": vocab_size,
     }
 
@@ -1300,15 +1341,16 @@ def _f32_top_k(items: Any) -> list[dict[str, Any]]:
     return result
 
 
-def _logit_order(values: list[float], tie_policy: str) -> list[int]:
+def _logit_order(values, tie_policy: str, count: int | None = None) -> list[int]:
+    if count is None:
+        count = len(values)
     if tie_policy == "first_maximum":
-        return sorted(range(len(values)), key=lambda i: -values[i])
+        return heapq.nlargest(count, range(len(values)), key=values.__getitem__)
     # Both transducer argmax implementations use max_by(f32::total_cmp).
     # For finite values this puts +0 above -0, then prefers the later index.
-    return sorted(
-        range(len(values)),
+    return heapq.nlargest(
+        count, range(len(values)),
         key=lambda i: (values[i], math.copysign(1.0, values[i]), i),
-        reverse=True,
     )
 
 
@@ -1343,7 +1385,7 @@ def _require_full_logits_match(
             raise MatrixError(
                 f"{receipt_path} logits row partition does not match its native output read size"
             )
-        order = _logit_order(values, tie_policy)
+        order = _logit_order(values, tie_policy, max(2, len(topk["items"])))
         if token["token_id"] != order[0]:
             raise MatrixError(f"{receipt_path} token does not match the full-logits family oracle")
         expected_top = [
@@ -1369,6 +1411,127 @@ def _require_full_logits_match(
         or _finite_f32(summary_margin) != expected_summary_margin
     ):
         raise MatrixError(f"{receipt_path} receipt top-k summary does not match complete logits")
+
+
+def _verify_ctc_beam(
+    family: str, gpu_trace: dict, logits: dict, cpu_trace: dict | None = None,
+) -> list[tuple]:
+    gpu_proof = gpu_trace.get("dolphin_beam")
+    cpu_proof = cpu_trace.get("dolphin_beam") if cpu_trace is not None else None
+    if family != "dolphin":
+        if gpu_proof is not None or cpu_proof is not None or logits.get("attention"):
+            raise MatrixError("Dolphin beam proof is forbidden for other families")
+        return []
+    import dolphin_beam_verify as dolphin
+
+    try:
+        order = dolphin.replay(gpu_proof, gpu_trace, logits, MAX_LOGITS_VOCAB)
+        if cpu_trace is not None:
+            dolphin.check_frame_binding(cpu_trace)
+            dolphin.compare(cpu_proof, gpu_proof, len(gpu_trace["steps"]), MAX_LOGITS_VOCAB)
+        return order
+    except dolphin.DolphinEvidenceError as error:
+        raise MatrixError(str(error)) from error
+
+
+def _trace_summary(trace: dict) -> dict:
+    worst = min(trace["margins"], key=trace["margins"].get)
+    return {
+        "top_k": trace["topks"][worst]["items"],
+        "top1_top2_margin": trace["margins"][worst],
+    }
+
+
+def _require_dolphin_pair(
+    path: Path, lane: dict, catalog: dict, gpu: dict, gpu_trace: dict, logits: dict,
+    cpu: dict, cpu_trace: dict, cpu_logits_path: Path, *, pack_path: Path | None = None,
+    pieces: list[str] | None = None,
+) -> list[str]:
+    """The producer and the independent deployment replay run the same checks."""
+    import dolphin_beam_verify as dolphin
+
+    plan = lane["output_plan"]
+    if not plan["requires_complete_output"] or plan["tie_policy"] != "first_maximum":
+        raise MatrixError("Dolphin requires complete CTC and attention logits")
+    quant = [
+        q for model in _public_models(catalog).get("dolphin", [])
+        if model["id"] == lane["model_id"] for q in model["quants"]
+        if q.get("quant") == lane["quant"]
+    ]
+    pack = gpu["pack"]
+    if (
+        len(quant) != 1 or not _hex_digest(quant[0].get("sha256"))
+        or quant[0]["sha256"] != pack.get("content_sha256")
+        or quant[0].get("size_bytes") != pack.get("size_bytes")
+    ):
+        raise MatrixError("Dolphin model bytes are not bound to the exact catalog pack")
+    run = cpu.get("run") if isinstance(cpu, dict) else None
+    expected_state = ("cold", "empty") if gpu_trace["mode"] == "cold" else ("warm", "populated")
+    if (
+        not isinstance(run, dict) or cpu.get("schema") != RECEIPT_SCHEMA or cpu.get("evidence") is not None
+        or (run.get("warmup"), run.get("cache_state")) != expected_state
+        or run.get("backend") != "native" or run.get("device") != "cpu"
+        or run.get("os") != "windows" or cpu.get("placement") != "cpu"
+        or not _cpu_header(cpu_trace) or cpu_trace["mode"] != gpu_trace["mode"]
+        or cpu_trace["run_id"] == gpu_trace["run_id"] or cpu_trace["process_nonce"] == gpu_trace["process_nonce"]
+        or cpu_trace["token_ids"] != gpu_trace["token_ids"]
+        or any(cpu.get(k) != cpu_trace[k] for k in ("actual_device", "actual_provider", "actual_stable_device_id"))
+        or cpu.get("core_commit") != gpu.get("core_commit") or cpu.get("pack") != pack
+        or not isinstance(cpu.get("audio"), dict) or cpu["audio"].get("sha256") != gpu["audio"].get("sha256")
+    ):
+        raise MatrixError("Dolphin CPU reference does not match the run, inputs or CTC tokens")
+    order = _verify_ctc_beam("dolphin", gpu_trace, logits, cpu_trace)
+    cpu_logits = parse_full_logits_artifact(cpu_logits_path, cpu=True)
+    _require_full_logits_match(path, cpu_trace, cpu_logits, plan["tie_policy"], _trace_summary(cpu_trace))
+    cpu_order = _verify_ctc_beam("dolphin", cpu_trace, cpu_logits)
+    try:
+        dolphin.verify_attention(gpu_trace, logits, order)
+        dolphin.verify_attention(cpu_trace, cpu_logits, cpu_order)
+        # Only the trusted qualification runner has the model. Extract the
+        # winner's vocabulary entries there and attest them with both traces.
+        if pack_path is not None:
+            pieces = dolphin.winning_pieces(pack_path, lane["model_id"], gpu_trace["dolphin_beam"])
+        dolphin.verify_text(gpu_trace["dolphin_beam"], pieces, gpu.get("transcript"))
+        dolphin.verify_text(cpu_trace["dolphin_beam"], pieces, cpu.get("transcript"))
+    except dolphin.DolphinEvidenceError as error:
+        raise MatrixError(str(error)) from error
+    return pieces
+
+
+class _Traces:
+    """Index only caller-supplied files. Never follow a path embedded in a receipt."""
+
+    def __init__(self, paths: list[Path]) -> None:
+        self.paths: dict[str, Path] = {}
+        for path in paths:
+            if path.name in self.paths:
+                raise MatrixError(f"duplicate trace artifact basename {path.name}")
+            self.paths[path.name] = path
+        self.used: set[str] = set()
+
+    def resolve(self, identity: object, kind: str, *, exact: bool = False) -> Path:
+        label = identity.get("label") if isinstance(identity, dict) else None
+        path = self.paths.get(label) if isinstance(label, str) else None
+        if (
+            path is None or identity.get("sha256") != _sha256(path)
+            or (exact and (set(identity) != {"label", "sha256", "size_bytes"}
+                           or type(identity.get("size_bytes")) is not int
+                           or identity["size_bytes"] != path.stat().st_size))
+        ):
+            raise MatrixError(f"{kind} trace artifact content hash does not verify")
+        self.used.add(label)
+        return path
+
+    def dolphin(self, identity: dict) -> tuple[dict, dict, Path, dict]:
+        path = self.resolve(identity, "token", exact=True)
+        if path.stat().st_size > 4 * 1024 * 1024:
+            raise MatrixError("unbounded Dolphin reference")
+        pair = _read(path)
+        if set(pair) != {"schema", "gpu_trace", "cpu_trace", "cpu_logits", "cpu_receipt", "winning_pieces"} or pair["schema"] != DOLPHIN_PAIR_SCHEMA:
+            raise MatrixError("missing paired Dolphin reference")
+        gpu = parse_trace_artifact(self.resolve(pair["gpu_trace"], "GPU token", exact=True))
+        cpu = parse_cpu_oracle_trace(self.resolve(pair["cpu_trace"], "CPU token", exact=True))
+        return gpu, cpu, self.resolve(pair["cpu_logits"], "CPU logits", exact=True), pair
 
 
 def _require_trace_capture_policy(
@@ -1637,26 +1800,7 @@ def closed_receipt_keys(
         source_digests=source_digests,
     )
     (qualification_validator or _core_validate_qualification_receipts)(receipt_paths)
-    trace_paths = trace_paths or []
-    trace_hashes: dict[str, str] = {}
-    token_trace_semantics: dict[str, dict[str, Any]] = {}
-    logits_trace_semantics: dict[str, dict[str, Any]] = {}
-    for path in trace_paths:
-        if path.name in trace_hashes:
-            raise MatrixError(f"duplicate trace artifact basename {path.name}")
-        try:
-            first_line = next(line for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
-            first_event = json.loads(first_line)
-        except (OSError, StopIteration, json.JSONDecodeError) as error:
-            raise MatrixError(f"cannot classify trace artifact {path}: {error}") from error
-        schema = first_event.get("schema") if isinstance(first_event, dict) else None
-        trace_hashes[path.name] = _sha256(path)
-        if schema == TOKEN_TRACE_SCHEMA:
-            token_trace_semantics[path.name] = parse_trace_artifact(path)
-        elif schema == FULL_LOGITS_TRACE_SCHEMA:
-            logits_trace_semantics[path.name] = parse_full_logits_artifact(path)
-        else:
-            raise MatrixError(f"{path} has an unknown trace artifact schema")
+    traces = _Traces(trace_paths or [])
     expected, cell_by_lane = expected_receipt_keys(matrix)
     receipts: set[ReceiptKey] = set()
     classes: set[str] = set()
@@ -1777,12 +1921,10 @@ def closed_receipt_keys(
             if not isinstance(trace, dict) or not isinstance(trace.get("token_trace"), dict) or not _hex_digest(trace["token_trace"].get("sha256")):
                 raise MatrixError(f"{path} token evidence lacks a non-empty trace artifact hash")
             token_trace = trace["token_trace"]
-            if (
-                token_trace.get("label") not in token_trace_semantics
-                or trace_hashes.get(token_trace["label"]) != token_trace.get("sha256")
-            ):
-                raise MatrixError(f"{path} token trace artifact content hash does not verify")
-            semantics = token_trace_semantics[token_trace["label"]]
+            if family == "dolphin":
+                semantics, cpu_trace, cpu_logits_path, pair = traces.dolphin(token_trace)
+            else:
+                semantics = parse_trace_artifact(traces.resolve(token_trace, "token"))
             if (
                 semantics["mode"] != mode
                 or semantics["graph_mode"] != lane["graph_mode"]
@@ -1800,22 +1942,26 @@ def closed_receipt_keys(
             if semantics["actual_device"] != evidence.get("actual_device"):
                 raise MatrixError(f"{path} trace actual-device facts do not match receipt evidence")
             _require_trace_capture_policy(path, semantics, lane["capture_mode"])
+            if family == "dolphin" and not lane["output_plan"]["requires_complete_output"]:
+                raise MatrixError(f"{path} Dolphin requires complete CTC logits")
+            if family != "dolphin" and semantics.get("dolphin_beam") is not None:
+                raise MatrixError(f"{path} Dolphin beam proof is forbidden for other families")
             if lane["output_plan"]["requires_complete_output"]:
                 logits = trace.get("logits")
                 if not isinstance(logits, dict) or not _hex_digest(logits.get("sha256")):
                     raise MatrixError(f"{path} complete-output plan lacks logits trace content hash")
-                if (
-                    logits.get("label") not in logits_trace_semantics
-                    or trace_hashes.get(logits["label"]) != logits.get("sha256")
-                ):
-                    raise MatrixError(f"{path} logits trace artifact content hash does not verify")
-                _require_full_logits_match(
-                    path,
-                    semantics,
-                    logits_trace_semantics[logits["label"]],
-                    oracle["tie_policy"],
-                    trace,
+                full = parse_full_logits_artifact(
+                    traces.resolve(logits, "logits", exact=family == "dolphin")
                 )
+                _require_full_logits_match(path, semantics, full, oracle["tie_policy"], trace)
+                if family == "dolphin":
+                    _require_dolphin_pair(
+                        path, lane, catalog, document, semantics, full,
+                        pair["cpu_receipt"], cpu_trace, cpu_logits_path, pieces=pair["winning_pieces"],
+                    )
+                else:
+                    _verify_ctc_beam(family, semantics, full)
+                del full
             lane_key = (family, model_id, quant, provider, device_target, backend_id)
             mode_semantics = token_trace_modes_by_lane.setdefault(lane_key, {})
             if mode in mode_semantics:
@@ -1846,6 +1992,22 @@ def closed_receipt_keys(
             raise MatrixError(
                 f"cold/reuse token traces for exact lane {lane_key} reuse one request identity"
             )
+    # Placement-only submissions may supply a diagnostic trace. Validate it
+    # independently, but never count it towards closing a token cell.
+    for label in sorted(traces.paths.keys() - traces.used):
+        diagnostic = traces.paths[label]
+        try:
+            with diagnostic.open(encoding="utf-8") as stream:
+                header = json.loads(next(line for line in stream if line.strip()))
+        except (OSError, ValueError, StopIteration) as error:
+            raise MatrixError(f"cannot classify trace artifact {label}") from error
+        schema = header.get("schema") if isinstance(header, dict) else None
+        if schema == TOKEN_TRACE_SCHEMA:
+            parse_trace_artifact(diagnostic)
+        elif schema == FULL_LOGITS_TRACE_SCHEMA:
+            parse_full_logits_artifact(diagnostic)
+        else:
+            raise MatrixError(f"{label} has an unknown or unbound trace artifact schema")
     unknown = sorted(receipts - expected)
     if unknown:
         raise MatrixError(f"receipts are not bound to projected matrix cells: {unknown}")
@@ -2312,6 +2474,11 @@ def qualify_catalog_backend(
     entry_paths: list[Path],
     hardware_evidence_paths: list[Path],
     hardware_raw_audit_paths: list[Path],
+    inventory: dict[str, Any] | None = None,
+    model_catalog: dict[str, Any] | None = None,
+    receipt_paths: list[Path] | None = None,
+    trace_paths: list[Path] | None = None,
+    qualification_validator: Callable[[list[Path]], None] | None = None,
 ) -> dict[str, Any]:
     """Derive PublishedInert -> Qualified without token-correctness authority."""
     import backend_hardware_evidence as hardware_gate
@@ -2350,7 +2517,18 @@ def qualify_catalog_backend(
         raise MatrixError(f"backend {backend_id} qualified state has different bindings")
     entry["activation"] = desired_qualified
 
-    _validate_activation_catalog(matrix, result, source_digests, [])
+    receipts = receipt_paths or []
+    activated = _validate_activation_catalog(matrix, result, source_digests, receipts)
+    if activated:
+        if inventory is None or model_catalog is None:
+            raise MatrixError("prior activated backends require full correctness evidence replay")
+        _require_exact_model_snapshot(result, model_catalog, label="current activation catalog")
+        validate_matrix(
+            matrix, receipts, inventory=inventory, catalog=model_catalog,
+            backend_catalog=source_backend_catalog, activation_catalog=result,
+            source_digests=source_digests, trace_paths=trace_paths or [],
+            qualification_validator=qualification_validator,
+        )
     with tempfile.TemporaryDirectory(prefix="openasr-qualified-catalog-") as temp:
         candidate_path = Path(temp) / "catalog.json"
         candidate_path.write_text(
@@ -2567,6 +2745,11 @@ def verify_catalog_backend_transition(
         entry_paths=entry_paths,
         hardware_evidence_paths=hardware_evidence_paths,
         hardware_raw_audit_paths=hardware_raw_audit_paths,
+        inventory=inventory,
+        model_catalog=model_catalog,
+        receipt_paths=receipt_paths,
+        trace_paths=trace_paths,
+        qualification_validator=qualification_validator,
     )
     activated = activate_catalog_backend(
         matrix=matrix,
@@ -2649,6 +2832,7 @@ def bind_runtime_cell_receipts(
     gpu_logits_path: Path,
     cpu_receipt_path: Path,
     cpu_trace_path: Path,
+    cpu_logits_path: Path | None = None,
     binary_path: Path,
     plugin_path: Path,
     pack_path: Path,
@@ -2742,12 +2926,7 @@ def bind_runtime_cell_receipts(
         != gpu_receipt.get("transcript", {}).get("text_sha256")
     ):
         raise MatrixError("GPU transcript/inputs diverge from the CPU family oracle")
-
-    worst_step = min(gpu_trace["margins"], key=gpu_trace["margins"].get)
-    trace_summary = {
-        "top_k": gpu_trace["topks"][worst_step]["items"],
-        "top1_top2_margin": gpu_trace["margins"][worst_step],
-    }
+    trace_summary = _trace_summary(gpu_trace)
     _require_full_logits_match(
         gpu_receipt_path,
         gpu_trace,
@@ -2755,6 +2934,8 @@ def bind_runtime_cell_receipts(
         cell["output_plan"]["tie_policy"],
         trace_summary,
     )
+    if cell["family"] != "dolphin":
+        _verify_ctc_beam(cell["family"], gpu_trace, gpu_logits, cpu_trace)
 
     if _sha256(binary_path) != matrix["artifact_contract"]["binary_sha256"]:
         raise MatrixError("runtime binary bytes do not match the matrix")
@@ -2773,6 +2954,34 @@ def bind_runtime_cell_receipts(
         "pack": _artifact_identity(pack_path.name, pack_path),
         "fixture": _artifact_identity(fixture_path.name, fixture_path),
     }
+    if cell["family"] == "dolphin":
+        if cpu_logits_path is None:
+            raise MatrixError("Dolphin requires the independent CPU logits artifact")
+        paths = (gpu_trace_path, gpu_logits_path, cpu_trace_path, cpu_logits_path)
+        if len({p.name for p in paths}) != len(paths) or len({p.resolve() for p in paths}) != len(paths):
+            raise MatrixError("Dolphin token and logits traces must be distinct artifacts")
+        pieces = _require_dolphin_pair(
+            gpu_receipt_path, cell, model_catalog, gpu_receipt, gpu_trace, gpu_logits,
+            cpu_receipt, cpu_trace, cpu_logits_path, pack_path=pack_path,
+        )
+        reference = {
+            "schema": DOLPHIN_PAIR_SCHEMA,
+            "gpu_trace": trace_identity,
+            "cpu_trace": _artifact_identity(cpu_trace_path.name, cpu_trace_path),
+            "cpu_logits": _artifact_identity(cpu_logits_path.name, cpu_logits_path),
+            "cpu_receipt": cpu_receipt,
+            "winning_pieces": pieces,
+        }
+        pair_path = gpu_trace_path.with_name(gpu_trace_path.stem + "-pair.jsonl")
+        if len(pair_path.name) > 128 or not pair_path.name.startswith("gpu-correctness-trace-"):
+            raise MatrixError("unsafe Dolphin reference label")
+        try:
+            with pair_path.open("x", encoding="utf-8", newline="\n") as handle:
+                json.dump(reference, handle, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+                handle.write("\n")
+        except (OSError, ValueError) as error:
+            raise MatrixError(f"cannot write paired Dolphin reference: {error}") from error
+        trace_identity = _artifact_identity(pair_path.name, pair_path)
     common_evidence: dict[str, Any] = {
         "schema": EVIDENCE_SCHEMA,
         "contract": "openasr.gpu-correctness-artifact.v1",
@@ -2832,8 +3041,7 @@ def bind_runtime_cell_receipts(
             "logits": (
                 logits_identity if cell["output_plan"]["requires_complete_output"] else None
             ),
-            "top_k": gpu_trace["topks"][worst_step]["items"],
-            "top1_top2_margin": gpu_trace["margins"][worst_step],
+            **trace_summary,
         },
     }
     return placement_receipt, token_receipt
@@ -2976,6 +3184,9 @@ def main() -> int:
         "--hardware-raw-audit", type=Path, action="append", required=True
     )
     qualify.add_argument("--out", type=Path, required=True)
+    qualify.add_argument("--receipt", type=Path, action="append")
+    qualify.add_argument("--trace", type=Path, action="append")
+    _add_evidence_attestation_args(qualify)
     activate = subparsers.add_parser("activate-catalog")
     activate.add_argument("--manifest", type=Path, required=True)
     activate.add_argument("--inventory", type=Path, required=True)
@@ -3036,6 +3247,7 @@ def main() -> int:
     bind_cell.add_argument("--gpu-logits", type=Path, required=True)
     bind_cell.add_argument("--cpu-receipt", type=Path, required=True)
     bind_cell.add_argument("--cpu-trace", type=Path, required=True)
+    bind_cell.add_argument("--cpu-logits", type=Path)
     bind_cell.add_argument("--binary", type=Path, required=True)
     bind_cell.add_argument("--plugin", type=Path, required=True)
     bind_cell.add_argument("--pack", type=Path, required=True)
@@ -3094,6 +3306,14 @@ def main() -> int:
         )
         print("gpu correctness matrix passed")
     elif args.command == "qualify-catalog":
+        if (args.receipt or args.trace) and not all((
+            args.evidence_repo, args.evidence_signer_workflow, args.evidence_source_digest,
+        )):
+            raise MatrixError("qualification replay requires attested correctness evidence")
+        _verify_cli_evidence_attestations(
+            args, [args.manifest, args.inventory, args.catalog, args.backend_catalog,
+                   *(args.receipt or []), *(args.trace or [])],
+        )
         if args.out.exists():
             raise MatrixError(f"refusing to overwrite qualified catalog: {args.out}")
         source_digests = {
@@ -3112,6 +3332,10 @@ def main() -> int:
             entry_paths=args.entry,
             hardware_evidence_paths=args.hardware_evidence,
             hardware_raw_audit_paths=args.hardware_raw_audit,
+            inventory=_read(args.inventory),
+            model_catalog=_read(args.catalog),
+            receipt_paths=args.receipt or [],
+            trace_paths=args.trace or [],
         )
         args.out.parent.mkdir(parents=True, exist_ok=True)
         with args.out.open("x", encoding="utf-8", newline="\n") as handle:
@@ -3229,6 +3453,7 @@ def main() -> int:
             gpu_logits_path=args.gpu_logits,
             cpu_receipt_path=args.cpu_receipt,
             cpu_trace_path=args.cpu_trace,
+            cpu_logits_path=args.cpu_logits,
             binary_path=args.binary,
             plugin_path=args.plugin,
             pack_path=args.pack,

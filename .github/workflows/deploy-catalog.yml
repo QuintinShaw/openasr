@@ -151,11 +151,10 @@ jobs:
           inventory="$(find_one "$first_root" 'gpu-correctness-source-inventory.json')"
           models="$(find_one "$first_root" 'gpu-correctness-source-model-catalog.json')"
           backends="$(find_one "$first_root" 'gpu-correctness-source-backend-catalog.json')"
-          hardware_evidence="$(find_one "$first_root" 'backend-hardware-evidence-*.json')"
-          hardware_raw="$(find_one "$first_root" 'backend-hardware-audit-*.json')"
-          receipts=(); traces=()
+          receipts=(); traces=(); run_root_args=()
           for run_id in "${run_ids[@]}"; do
             root="$workdir/runs/$run_id"
+            run_root_args+=(--run-root "$root")
             for name in gpu-correctness-matrix.v1.json gpu-correctness-source-inventory.json gpu-correctness-source-model-catalog.json gpu-correctness-source-backend-catalog.json; do
               cmp -s "$(find_one "$root" "$name")" "$(find_one "$first_root" "$name")" || {
                 echo "qualification runs disagree on $name" >&2; exit 1;
@@ -173,35 +172,6 @@ jobs:
             "$RELEASE_TAG" "$workdir/release" SHA256SUMS --repo "$GITHUB_REPOSITORY"
           mapfile -t entries < <(find "$workdir/release" -type f -name 'backend-pack-*.json' -print | sort)
           [ "${#entries[@]}" -eq 21 ]
-          python3 - "$hardware_raw" > "$workdir/subject-names.txt" <<'PY'
-          import json, pathlib, sys
-          raw = json.load(open(sys.argv[1], encoding="utf-8"))
-          names = set()
-          for item in raw.get("attested_release_subjects", []):
-              name = item.get("filename") if isinstance(item, dict) else None
-              assert isinstance(name, str) and pathlib.Path(name).name == name
-              names.add(name)
-          print("\n".join(sorted(names)))
-          PY
-          python3 - "$RELEASE_TAG" "$GITHUB_REPOSITORY" "$workdir/release" "$workdir/subject-names.txt" <<'PY'
-          import sys
-          from pathlib import Path
-          sys.path.insert(0, "tooling/release-manifest")
-          import gh_release
-          tag, repository, dest, names_file = sys.argv[1:5]
-          names = [line.strip() for line in Path(names_file).read_text(encoding="utf-8").splitlines() if line.strip()]
-          gh_release.download_assets(tag, names, Path(dest), repository=repository)
-          PY
-          entry_args=(); for path in "${entries[@]}"; do entry_args+=(--entry "$path"); done
-          subject_args=(); while IFS= read -r name; do [ -n "$name" ] && subject_args+=(--release-subject "$workdir/release/$name"); done < "$workdir/subject-names.txt"
-          release_signer="${GITHUB_REPOSITORY}/.github/workflows/release-binaries.yml"
-          qualification_signer="${GITHUB_REPOSITORY}/.github/workflows/qualify-windows-backend.yml"
-          python3 tooling/release-manifest/backend_hardware_evidence.py \
-            "${entry_args[@]}" --evidence "$hardware_evidence" --raw-audit "$hardware_raw" \
-            "${subject_args[@]}" --checksums "$workdir/release/SHA256SUMS" \
-            --repo "$GITHUB_REPOSITORY" --signer-workflow "$release_signer" \
-            --qualification-signer-workflow "$qualification_signer" --source-digest "$tag_commit"
-
           python3 tooling/publish-model/scripts/check_catalog_consistency.py \
             --catalog-pair model-registry/catalog.public.json \
             model-registry/catalog.public.signature.json
@@ -212,6 +182,37 @@ jobs:
           python3 tooling/publish-model/scripts/check_catalog_consistency.py \
             --catalog-pair "$workdir/current-catalog.json" \
             "$workdir/current-catalog.signature.json"
+          python3 tooling/release-manifest/select_hardware_evidence.py \
+            --catalog "$workdir/current-catalog.json" --version "${RELEASE_TAG#v}" \
+            --backend-id "$BACKEND_ID" "${run_root_args[@]}" > "$workdir/hardware-selection.json"
+          python3 - "$workdir/hardware-selection.json" > "$workdir/subject-names.txt" <<'PYSELECT'
+          import json, sys
+          print("\n".join(json.load(open(sys.argv[1], encoding="utf-8"))["subjects"]))
+          PYSELECT
+          python3 - "$RELEASE_TAG" "$GITHUB_REPOSITORY" "$workdir/release" "$workdir/subject-names.txt" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tooling/release-manifest")
+          import gh_release
+          tag, repository, dest, names_file = sys.argv[1:5]
+          names = [line.strip() for line in Path(names_file).read_text(encoding="utf-8").splitlines() if line.strip()]
+          gh_release.download_assets(tag, names, Path(dest), repository=repository)
+          PY
+          entry_args=(); for path in "${entries[@]}"; do entry_args+=(--entry "$path"); done
+          mapfile -t hardware_evidence < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["evidence"]))' "$workdir/hardware-selection.json")
+          mapfile -t hardware_raw < <(python3 -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["raw"]))' "$workdir/hardware-selection.json")
+          hardware_args=(); hardware_gate_args=()
+          for path in "${hardware_evidence[@]}"; do hardware_args+=(--hardware-evidence "$path"); hardware_gate_args+=(--evidence "$path"); done
+          for path in "${hardware_raw[@]}"; do hardware_args+=(--hardware-raw-audit "$path"); hardware_gate_args+=(--raw-audit "$path"); done
+          subject_args=(); while IFS= read -r name; do [ -n "$name" ] && subject_args+=(--release-subject "$workdir/release/$name"); done < "$workdir/subject-names.txt"
+          release_signer="${GITHUB_REPOSITORY}/.github/workflows/release-binaries.yml"
+          qualification_signer="${GITHUB_REPOSITORY}/.github/workflows/qualify-windows-backend.yml"
+          python3 tooling/release-manifest/backend_hardware_evidence.py \
+            "${entry_args[@]}" "${hardware_gate_args[@]}" \
+            "${subject_args[@]}" --checksums "$workdir/release/SHA256SUMS" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$release_signer" \
+            --qualification-signer-workflow "$qualification_signer" --source-digest "$tag_commit"
+
           receipt_args=(); for path in "${receipts[@]}"; do receipt_args+=(--receipt "$path"); done
           trace_args=(); for path in "${traces[@]}"; do trace_args+=(--trace "$path"); done
           python3 tooling/release-manifest/gpu_correctness_gate.py verify-catalog-transition \
@@ -219,7 +220,7 @@ jobs:
             --backend-catalog "$backends" --current-activation-catalog "$workdir/current-catalog.json" \
             --candidate-activation-catalog model-registry/catalog.public.json \
             --backend-id "$BACKEND_ID" "${entry_args[@]}" \
-            --hardware-evidence "$hardware_evidence" --hardware-raw-audit "$hardware_raw" \
+            "${hardware_args[@]}" \
             "${receipt_args[@]}" "${trace_args[@]}" \
             --evidence-repo "$GITHUB_REPOSITORY" \
             --evidence-signer-workflow "$qualification_signer" \
