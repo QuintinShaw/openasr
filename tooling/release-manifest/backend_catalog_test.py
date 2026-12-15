@@ -278,7 +278,11 @@ class BackendCatalogTest(unittest.TestCase):
                     paths.append(path)
 
             self.assertEqual(len(paths), 21)
+            candidate = root / "catalog.backends.candidate.json"
+            candidate.write_bytes(backend_catalog.json_bytes({"backends": [json.loads(p.read_bytes()) for p in paths]}))
             subjects = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in root.iterdir() if p.is_file()}
+            with self.assertRaisesRegex(ValueError, "catalog.backends.candidate"):
+                release.backend_payload_names("1.2.3", root, {n: d for n, d in subjects.items() if n != candidate.name})
             names = release.backend_payload_names("1.2.3", root, subjects)
             self.assertEqual(len(names), 6)
             with mock.patch.object(backend_catalog, "sha256_size", wraps=backend_catalog.sha256_size) as hash_file:

@@ -6,6 +6,7 @@ continues to bind the canonical bytes and URL of one specific cell.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -15,10 +16,21 @@ import backend_catalog
 import qualification_manifest as compiler
 
 
+CANDIDATE = "catalog.backends.candidate.json"
+
+
+def _version(version: str) -> tuple[int, ...]:
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError(f"invalid Core version {version!r}")
+    return tuple(map(int, version.split(".")))
+
+
 def indexed_qualifications(version: str) -> bool:
-    return bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)) and (
-        tuple(map(int, version.split("."))) >= (0, 2, 2)
-    )
+    return _version(version) >= (0, 2, 2)
+
+
+def indexed_packs(version: str) -> bool:
+    return _version(version) >= (0, 2, 3)
 
 
 def _cells() -> list[tuple[str, str]]:
@@ -40,6 +52,41 @@ def _read(path: Path) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ValueError(f"expected an object in {path.name}")
     return data
+
+
+def pack_bytes(candidate: Path, version: str) -> dict[str, bytes]:
+    entries = _read(candidate).get("backends")
+    if not isinstance(entries, list):
+        raise ValueError("missing candidate backends")
+    packs = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid candidate backend")
+        if entry.get("version") != version:
+            continue
+        cell = compiler.artifact_cell(entry)
+        if cell in packs or entry.get("activation") != {"state": "published-inert"}:
+            raise ValueError(f"duplicate or non-inert backend {cell}")
+        packs[cell] = entry
+    if packs.keys() != set(_cells()):
+        raise ValueError("candidate backend set differs from release matrix")
+    return {f"backend-pack-{p}-{t}.json": backend_catalog.json_bytes(entry)
+            for (p, t), entry in packs.items()}
+
+
+def add_pack_checksums(path: Path, checksums: dict[str, str]) -> None:
+    """Re-bind logical pack subjects to the checksummed, attested candidate."""
+    versions = [m[1] for name in checksums
+                if (m := re.fullmatch(r"openasr-([0-9.]+)-windows-x86_64-neutral\.zip", name))]
+    if not any(map(indexed_packs, versions)):
+        return
+    if len(versions) != 1 or any(name.startswith("backend-pack-") for name in checksums):
+        raise ValueError("ambiguous Windows release checksums")
+    candidate = path.with_name(CANDIDATE)
+    if backend_catalog.sha256_size(candidate)[0] != checksums.get(CANDIDATE):
+        raise ValueError("candidate catalog does not match SHA256SUMS")
+    for name, data in pack_bytes(candidate, versions[0]).items():
+        checksums[name] = hashlib.sha256(data).hexdigest()
 
 
 def index_name(version: str, signatures: bool = False) -> str:
@@ -109,15 +156,47 @@ def unpack_index(root: Path, version: str, signatures: bool = False) -> None:
             output.write(raw)
 
 
+def stage(root: Path, version: str) -> None:
+    # Retain individual Sigstore subjects, but publish checksums only for
+    # actual downloads. Every omitted entry must round-trip byte for byte.
+    write_index(root, version)
+    if not indexed_packs(version):
+        return
+    packs = pack_bytes(root / CANDIDATE, version)
+    sums = root / "SHA256SUMS"
+    retained = []
+    seen = set()
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        digest, name = line.split(maxsplit=1)
+        if name in seen or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError(f"invalid attested checksum for {name}")
+        seen.add(name)
+        if name == CANDIDATE and digest != backend_catalog.sha256_size(root / name)[0]:
+            raise ValueError("attested catalog digest changed")
+        if name in packs:
+            raw = packs.pop(name)
+            if raw != (root / name).read_bytes() or digest != hashlib.sha256(raw).hexdigest():
+                raise ValueError(f"candidate differs from attested {name}")
+        elif name.startswith("backend-pack-"):
+            raise ValueError(f"unexpected pack {name}")
+        else:
+            retained.append(line)
+    if packs or CANDIDATE not in seen:
+        raise ValueError("incomplete attested pack checksums")
+    sums.write_bytes(("\n".join(retained) + "\n").encode())
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["manifests", "signatures", "unpack"])
+    parser.add_argument("action", choices=["stage", "manifests", "signatures", "unpack"])
     parser.add_argument("root", type=Path)
     parser.add_argument("version")
     args = parser.parse_args()
     if not indexed_qualifications(args.version):
         parser.error("indexed metadata requires Core 0.2.2 or later")
-    if args.action == "unpack":
+    if args.action == "stage":
+        stage(args.root, args.version)
+    elif args.action == "unpack":
         unpack_index(args.root, args.version)
         unpack_index(args.root, args.version, signatures=True)
     else:

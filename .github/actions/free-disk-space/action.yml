@@ -2,6 +2,10 @@ name: Free disk space
 description: Wrapper so unused matrix legs do not download ggml-org/free-disk-space at job setup.
 
 inputs:
+  min-free-gib:
+    description: Skip cleanup when at least this many GiB are available on the runner.
+    required: false
+    default: "0"
   tool-cache:
     required: false
     default: "false"
@@ -9,6 +13,21 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: space
+      if: inputs.min-free-gib != '0'
+      shell: bash
+      env:
+        MIN_FREE_GIB: ${{ inputs.min-free-gib }}
+      run: |
+        set -euo pipefail
+        [[ "$MIN_FREE_GIB" =~ ^[1-9][0-9]*$ ]]
+        free_kib="$(df -Pk "$RUNNER_TEMP" | awk 'NR == 2 { print $4 }')"
+        [[ "$free_kib" =~ ^[0-9]+$ ]]
+        echo "Available $(( free_kib / 1048576 )) GiB, required $MIN_FREE_GIB GiB"
+        if (( free_kib >= MIN_FREE_GIB * 1048576 )); then
+          echo "sufficient=true" >> "$GITHUB_OUTPUT"
+        fi
     - uses: ggml-org/free-disk-space@v1.3.1
+      if: steps.space.outputs.sufficient != 'true'
       with:
         tool-cache: ${{ inputs.tool-cache }}

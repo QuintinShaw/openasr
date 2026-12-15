@@ -355,10 +355,14 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         self.assertNotIn("vulkan-windows-x86_64", checksums)
         self.assertIn("backend-qualification-assets", checksums)
         self.assertIn("openasr-*-build-provenance.bundle.json", checksums)
-        self.assertIn("release_metadata.py manifests", checksums)
+        self.assertIn("release_metadata.py stage", checksums)
         self.assertIn("openasr-*-windows-qualification-index.json", checksums)
         self.assertNotIn("openasr-*-qualification-*.json", self.workflow)
         self.assertIn("release_metadata.py signatures", self.qualification_sign)
+        self.assertIn('release_metadata.py stage dist "$version"', self.workflow)
+        self.assertNotIn("staging/backend-pack-*.json", self.workflow)
+        self.assertLess(self.workflow.rindex("subject-checksums: dist/SHA256SUMS"),
+                        self.workflow.index("release_metadata.py stage dist"))
         self.assertIn("gh_release.download_qualifications", self.qualification_sign)
         self.assertLess(
             checksums.index("subject-checksums: dist/SHA256SUMS"),

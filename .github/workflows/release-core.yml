@@ -272,6 +272,7 @@ jobs:
       - uses: ./.github/actions/free-disk-space
         with:
           tool-cache: true
+          min-free-gib: "4"
       - name: Sync signed backend packs to B2
         env:
           OPENASR_RELEASE_SOURCE_DIGEST: ${{ needs.resolve.outputs.tag_commit }}
@@ -389,6 +390,7 @@ jobs:
       - uses: ./.github/actions/free-disk-space
         with:
           tool-cache: true
+          min-free-gib: "26"
       - name: Install Linux audio build dependencies
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@1.100.1
