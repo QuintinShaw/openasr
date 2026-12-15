@@ -1,6 +1,6 @@
 ---
 name: openasr
-description: Use OpenASR for local file or batch transcription, subtitles, live dictation, ASR model selection, device calibration, Windows GPU plugins and local transcription API setup.
+description: Use OpenASR for local file or batch transcription, speaker diarization, subtitles, live dictation, ASR model selection, device calibration, Windows GPU plugins and local transcription API setup.
 license: Apache-2.0
 ---
 
@@ -30,6 +30,11 @@ fields. For a batch, device choice, calibration or a Windows plugin, read
 `openasr skill devices` if listed by `openasr skill --help`. On older builds,
 follow the topics they list. A Desktop version number cannot establish CLI
 compatibility.
+
+For a recording with multiple speakers, follow the diarization steps in the
+executable's `openasr skill` guide. A request to distinguish speakers does
+not itself approve downloads. Return the speaker-labelled result and retain
+anonymous labels unless the user supplies verified identities.
 
 For a repeat-guard warning with a source audio range, the optional
 [local retry helper](scripts/retry_truncated.py) can generate alternative text

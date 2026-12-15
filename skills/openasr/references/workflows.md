@@ -38,7 +38,12 @@ openasr transcribe audio.wav --model whisper-small --offline --format json
   saves local timing and memory data that can affect future scheduling.
 - `--format` (short `-f`) accepts `text`, `json`, `srt`, `vtt`,
   `verbose_json`, `markdown`; repeat `-f` to write several formats at once as
-  sidecar files. Native SRT/VTT export preflights the forced-aligner pack.
+  sidecar files. With repeated `-f`, pass a fresh directory to `-o` even
+  for a single input. Without `-o` the files go beside that input. For
+  example, `-f markdown -f srt -f verbose_json -o "./results"` on `talk.wav`
+  writes `talk.wav.md`, `talk.wav.srt` and `talk.wav.verbose.json` under
+  `results`. Add `--diarize` when speaker labels are requested.
+  Native SRT/VTT export preflights the forced-aligner pack.
   If it is missing, `--offline` stops before transcription. Report the named
   dependency and ask before installing it. If the user accepts a transcript
   without subtitles, request JSON alone.

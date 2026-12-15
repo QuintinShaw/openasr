@@ -1458,7 +1458,7 @@ pub(super) fn ensure_cli_diarization_packs_installed(
     if consent.offline {
         return Err(crate::consent::CliExit::new(
             crate::consent::ExitCode::ModelNotInstalled,
-            "Speaker diarization capability packs are not installed and OpenASR is offline.\nRun: openasr pull redimnet2-b6 && openasr pull pyannote-segmentation-3.0",
+            "Speaker diarization capability packs are not installed and OpenASR is offline.\nRun: openasr pull redimnet2-b6-cn && openasr pull pyannote-segmentation-3.0",
         )
         .into());
     }
@@ -2919,7 +2919,7 @@ mod tests {
             .expect("offline capability failure must preserve the stable CLI exit contract");
         assert_eq!(exit.code, crate::consent::ExitCode::ModelNotInstalled);
         assert!(exit.message.contains("OpenASR is offline"));
-        assert!(exit.message.contains("redimnet2-b6"));
+        assert!(exit.message.contains("openasr pull redimnet2-b6-cn"));
         assert!(exit.message.contains("pyannote-segmentation-3.0"));
     }
 

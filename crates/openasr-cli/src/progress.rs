@@ -7,6 +7,17 @@ use indicatif::{ProgressBar, ProgressStyle};
 use openasr_core::PullProgress;
 use std::io::IsTerminal;
 
+/// Speaker and alignment packs may take a while to initialize. Keep
+/// redirected stderr and machine-readable stdout free of terminal controls.
+pub(crate) fn speaker_activity() -> Option<ProgressBar> {
+    std::io::stderr().is_terminal().then(|| {
+        let bar = ProgressBar::new_spinner();
+        bar.set_message("Transcribing and identifying speaker turns locally...");
+        bar.enable_steady_tick(std::time::Duration::from_millis(120));
+        bar
+    })
+}
+
 /// Renders [`PullProgress`] events. Drive it with `|event| reporter.on(event)`.
 pub(crate) struct PullReporter {
     pull: String,

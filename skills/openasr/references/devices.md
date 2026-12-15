@@ -24,9 +24,10 @@ subtitles, alignment and live capture.
 Omit `--jobs` for Auto. Files run serially until local calibration for this
 pack and device shows a worthwhile gain. A short batch may stay serial
 when verifying the saved choice costs more than it saves. Auto can use a
-smaller measured group or process the remaining files one at a time.
-Use `--jobs 1` when
-the first result matters more than total time. Values 2–8 cap eligible
+smaller measured group or run individual files first to make the first
+transcript available sooner. A full group still finishes together.
+Use `--jobs 1` when the first result matters more than total time.
+Values 2–8 cap eligible
 short-file work. Keep the batch in one process to share model weights.
 The cap does not imply that many simultaneous decoders.
 
