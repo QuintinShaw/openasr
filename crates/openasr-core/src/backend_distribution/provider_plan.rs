@@ -92,23 +92,8 @@ pub(super) fn resolve_with_probe(
     ) -> Result<BackendDeviceProof, BackendDeviceProbeError>,
 ) -> Result<ProviderPlan, BackendActivationError> {
     let host = BackendHostAbi::current();
-    let mut variants = catalog
-        .backends
-        .iter()
-        .filter(|entry| entry.vendor == vendor && host.is_compatible_with(&entry.host_abi))
-        .map(|entry| resolve_catalog_backend_pull(catalog, &entry.id))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
-    variants.sort_by(|left, right| left.backend_id.cmp(&right.backend_id));
-    let Some(first) = variants.first() else {
-        return Err(BackendActivationError::Resolution(
-            "no host-compatible provider pack is available".into(),
-        ));
-    };
-    let eligible: Vec<_> = variants
-        .iter()
-        .filter(|pack| require_catalog_backend_activated(pack).is_ok())
-        .collect();
+    let variants = compatible_provider_packs(catalog, vendor, &host)?;
+    let eligible: Vec<_> = eligible_provider_packs(&variants).collect();
     let mut allowed = BTreeSet::new();
     let mut info = BackendProviderDescription {
         schema_version: 1,
@@ -131,11 +116,11 @@ pub(super) fn resolve_with_probe(
     };
     let selection = (|| {
         if eligible.is_empty() {
-            require_catalog_backend_activated(first)?;
+            require_catalog_backend_activated(&variants[0])?;
         }
         match vendor {
             CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip => {
-                let runtime = match optional_shared_runtime_bootstrap(catalog, vendor, &host)? {
+                let runtime = match optional_shared_runtime_bootstrap(vendor, &variants)? {
                     Some(shared) => match cached_backend_runtime_objects(&shared, home) {
                         Ok(runtime) => runtime,
                         Err(_) => return Ok(Selection::HipBootstrap(shared)),

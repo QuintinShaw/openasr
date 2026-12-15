@@ -543,34 +543,24 @@ fn import_discovery_runtime(
     source: &Path,
     progress: &mut impl FnMut(PullProgress),
 ) -> Result<PreparedBackendRuntimeObjects, BackendActivationError> {
-    let Some(bootstrap) =
-        optional_shared_runtime_bootstrap(catalog, vendor, &BackendHostAbi::current())?
-    else {
+    let variants = compatible_provider_packs(catalog, vendor, &BackendHostAbi::current())?;
+    // A local source must not trigger driver probing or runtime extraction
+    // when the signed catalog already rules out every compatible target.
+    if eligible_provider_packs(&variants).next().is_none() {
+        require_catalog_backend_activated(&variants[0])?;
+    }
+    let Some(bootstrap) = optional_shared_runtime_bootstrap(vendor, &variants)? else {
         return Ok(PreparedBackendRuntimeObjects::default());
     };
     crate::pull::prepare_backend_runtime_objects_from_local_path(&bootstrap, source, home, progress)
         .map_err(map_import_pull_error)
 }
 
-fn optional_shared_runtime_bootstrap(
+fn compatible_provider_packs(
     catalog: &ModelCatalog,
     vendor: CatalogBackendVendor,
     host_abi: &BackendHostAbi,
-) -> Result<Option<crate::ResolvedCatalogBackendPull>, BackendActivationError> {
-    // CUDA discovery queries nvcuda.dll from Windows. Its target packs may
-    // legitimately carry different runtime generations (e.g. sm_120); those
-    // bytes are resolved only after the live target and driver are known.
-    if vendor == CatalogBackendVendor::Cuda {
-        return Ok(None);
-    }
-    shared_provider_runtime_bootstrap(catalog, vendor, host_abi)
-}
-
-fn shared_provider_runtime_bootstrap(
-    catalog: &ModelCatalog,
-    vendor: CatalogBackendVendor,
-    host_abi: &BackendHostAbi,
-) -> Result<Option<crate::ResolvedCatalogBackendPull>, BackendActivationError> {
+) -> Result<Vec<crate::ResolvedCatalogBackendPull>, BackendActivationError> {
     let mut variants = catalog
         .backends
         .iter()
@@ -580,11 +570,33 @@ fn shared_provider_runtime_bootstrap(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
     variants.sort_by(|left, right| left.backend_id.cmp(&right.backend_id));
-    let Some(first) = variants.first() else {
+    if variants.is_empty() {
         return Err(BackendActivationError::Resolution(
             "no host-compatible provider pack is available".to_string(),
         ));
-    };
+    }
+    Ok(variants)
+}
+
+fn eligible_provider_packs(
+    variants: &[crate::ResolvedCatalogBackendPull],
+) -> impl Iterator<Item = &crate::ResolvedCatalogBackendPull> {
+    variants
+        .iter()
+        .filter(|pack| require_catalog_backend_activated(pack).is_ok())
+}
+
+fn optional_shared_runtime_bootstrap(
+    vendor: CatalogBackendVendor,
+    variants: &[crate::ResolvedCatalogBackendPull],
+) -> Result<Option<crate::ResolvedCatalogBackendPull>, BackendActivationError> {
+    // CUDA discovery queries nvcuda.dll from Windows. Its target packs may
+    // legitimately carry different runtime generations (e.g. sm_120); those
+    // bytes are resolved only after the live target and driver are known.
+    if vendor == CatalogBackendVendor::Cuda {
+        return Ok(None);
+    }
+    let first = &variants[0];
     let expected = shared_runtime_identity(first);
     if expected.is_empty() {
         return Ok(None);
@@ -1370,6 +1382,16 @@ mod tests {
                     plan.prepare(&catalog, home.path(), None, &mut |_| panic!("no download")),
                     Err(BackendActivationError::NotActivated { .. })
                 ));
+                assert!(matches!(
+                    import_backend_provider_from_local_path(
+                        &catalog,
+                        vendor,
+                        &home.path().join("missing.zip"),
+                        home.path(),
+                        |_| panic!("no local import"),
+                    ),
+                    Err(BackendActivationError::NotActivated { .. })
+                ));
                 assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
             }
         }
@@ -1423,6 +1445,20 @@ mod tests {
                 |_| panic!("no download")
             ),
             Err(BackendActivationError::PlanChanged)
+        ));
+
+        // The first (sorted) package is now inert. An eligible sibling must
+        // still reach local source validation before device-specific checks.
+        catalog.backends[0].activation = crate::CatalogBackendActivation::default();
+        assert!(matches!(
+            import_backend_provider_from_local_path(
+                &catalog,
+                CatalogBackendVendor::Hip,
+                &home.path().join("missing.zip"),
+                home.path(),
+                |_| panic!("no download"),
+            ),
+            Err(BackendActivationError::ImportRejected { .. })
         ));
     }
 
@@ -1551,26 +1587,22 @@ mod tests {
             describe_backend_provider(&catalog, CatalogBackendVendor::Cuda, home.path())
                 .expect("CUDA driver discovery does not need a shared vendor runtime");
         assert_eq!(description.target_pack_count, 2);
+        let bootstrap = |catalog: &ModelCatalog, vendor| {
+            let packs = compatible_provider_packs(catalog, vendor, &BackendHostAbi::current())?;
+            optional_shared_runtime_bootstrap(vendor, &packs)
+        };
         assert!(
-            optional_shared_runtime_bootstrap(
-                &catalog,
-                CatalogBackendVendor::Cuda,
-                &BackendHostAbi::current()
-            )
-            .unwrap()
-            .is_none()
+            bootstrap(&catalog, CatalogBackendVendor::Cuda)
+                .unwrap()
+                .is_none()
         );
         for entry in &mut catalog.backends {
             entry.vendor = CatalogBackendVendor::Hip;
         }
-        assert!(
-            optional_shared_runtime_bootstrap(
-                &catalog,
-                CatalogBackendVendor::Hip,
-                &BackendHostAbi::current()
-            )
-            .is_err()
-        );
+        assert!(matches!(
+            bootstrap(&catalog, CatalogBackendVendor::Hip),
+            Err(BackendActivationError::Resolution(message)) if message.contains("shared runtime identity")
+        ));
     }
 
     #[test]
