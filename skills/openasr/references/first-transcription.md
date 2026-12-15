@@ -81,8 +81,12 @@ catalog needs a previously verified local cache for exact offline lookup.
    Subtitle export requires the forced aligner. If it is unavailable, ask
    before downloading it or omitting subtitles.
 
-   Add `--speakers N` only when
-   the user knows the exact count; it forces clustering to that count. Do not
+   Leave the command running while models load. The first run may be quiet
+   for a while, especially with alignment. Check the exit status before
+   starting another copy.
+
+   Add `--speakers N` only when the user knows the exact count. It forces
+   clustering to that count. Do not
    use `-y` or remove `--offline` to bypass a missing dependency.
 
 6. Read the output file. Check `text`, `segments`, and any `truncated`

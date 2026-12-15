@@ -1667,12 +1667,22 @@ fn transcribe(
                 .any(|format| matches!(format, ResponseFormat::Srt | ResponseFormat::Vtt)),
         )
         .with_prepared_samples(prepared.shared_samples());
+    let activity = if options.diarize && prepared_run.backend_kind == BackendKind::Native {
+        progress::speaker_activity()
+    } else {
+        None
+    };
     let transcription = transcribe_with_backend(
         native_execution_services,
         prepared_run.backend_kind,
         request,
-    )
-    .map_err(|error| consent::CliExit::new(consent::ExitCode::RuntimeFailed, error.to_string()))?;
+    );
+    if let Some(activity) = activity {
+        activity.finish_and_clear();
+    }
+    let transcription = transcription.map_err(|error| {
+        consent::CliExit::new(consent::ExitCode::RuntimeFailed, error.to_string())
+    })?;
     write_rendered_formats(
         &transcription,
         options.formats,
