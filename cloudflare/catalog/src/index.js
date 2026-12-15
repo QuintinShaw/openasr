@@ -31,7 +31,7 @@ function denied(status, message, extraHeaders = {}) {
   });
 }
 
-/// Shared by the Cloudflare Worker and the Aliyun ESA twin (`index.esa.js`).
+/// Shared by the Cloudflare Worker and EdgeOne Makers (`index.edgeone.js`).
 /// `getAsset(filename)` must return the committed catalog / signature bytes
 /// verbatim — no JSON parse/stringify, which would break the signed sha256.
 export async function handleCatalogRequest(request, getAsset) {
@@ -59,10 +59,14 @@ export async function handleCatalogRequest(request, getAsset) {
     return denied(status, `Catalog asset unavailable (${asset?.status ?? "missing"})`);
   }
 
-  const headers = new Headers(CORS_HEADERS);
-  headers.set("Content-Type", "application/json; charset=utf-8");
-  headers.set("Cache-Control", "public, max-age=300");
-  return new Response(asset.body, { status: 200, headers });
+  return new Response(asset.body, {
+    status: 200,
+    headers: {
+      ...CORS_HEADERS,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
 }
 
 export default {

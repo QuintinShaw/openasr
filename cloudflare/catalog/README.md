@@ -1,64 +1,62 @@
-# OpenASR catalog host (Cloudflare Worker)
+# Signed catalog delivery
 
-**Hosts** the signed model catalog — `catalog.json` and `catalog.signature.json` —
-on OpenASR's own domain, served from **Cloudflare Static Assets**. The catalog is
-**not fetched from Hugging Face**; Hugging Face hosts model **weights** only.
+OpenASR signs the identity `https://catalog.openasr.org/v1/catalog.json`.
+Clients check the Ed25519 signature, SHA-256 and monotonic epoch on every load.
+Model weights stay on Hugging Face and ModelScope. An offline client can use a
+verified local cache or the snapshot bundled with the release.
 
-It is the server side of the default catalog URL:
-`https://catalog.openasr.org/v1/catalog.json`.
-
-## Why host on Cloudflare (and why it's safe)
-
-- **HF hosts weights, not the catalog.** The catalog index lives on
-  `catalog.openasr.org`, fully decoupled from Hugging Face — the HF catalog repo is
-  no longer required to serve clients.
-- **It is not a trust anchor.** Bytes are served verbatim; the client verifies the
-  ed25519 signature, the sha256, and the monotonic epoch. The signed `catalog_url`
-  is always `https://catalog.openasr.org/v1/catalog.json`. `catalog.bug.im` is a
-  byte-identical Aliyun ESA replica (same two JSON files, no 302, no rewrite);
-  clients fetch it by setting `OPENASR_CATALOG_ENDPOINT=https://catalog.bug.im`
-  while verification still uses the `catalog.openasr.org` identity.
-- **Offline still works.** If `catalog.openasr.org` is unreachable, the client falls
-  back to its on-disk cache and finally the catalog snapshot embedded in the binary.
-
-## What it serves
-
-| Method | Path | Action |
+| Host | Role | Provider |
 | --- | --- | --- |
-| `GET` | `/v1/catalog.json` | serve hosted asset verbatim |
-| `GET` | `/v1/catalog.signature.json` | serve hosted asset verbatim |
-| `OPTIONS` | any | CORS preflight (`204`) |
-| anything else | any | `403` / `405` |
+| `catalog.openasr.org` | Canonical identity and global delivery | Cloudflare Worker with static assets |
+| `catalog.openasr.cn` | China delivery from Core 0.2.3 | Tencent EdgeOne Makers with the signed pair embedded in an edge function |
 
-The current published snapshot is returned and verified client-side.
+Both hosts use the same request handler. `GET /v1/catalog.json` and
+`GET /v1/catalog.signature.json` return the exact committed public bytes.
+`OPTIONS` serves CORS preflight. Other paths and methods are rejected.
+Responses cache for 300 seconds.
 
-## Assets
+The client races both approved hosts by default. To pin China delivery, set
+`OPENASR_CATALOG_ENDPOINT=https://catalog.openasr.cn`. Clear any previous
+host override when upgrading. An invalid pin uses the canonical endpoint only.
+Earlier binaries retain their original host list. The legacy deployment
+remains separate and receives no updates from this workflow.
 
-`catalog.json` + `catalog.signature.json` are the single source of truth in
-`model-registry/`. The `build:assets` script copies them into `public/` (gitignored)
-at deploy time; Cloudflare serves them byte-for-byte. **Re-deploy on every catalog
-publish** so the hosted snapshot tracks `model-registry/` (fold `npm run deploy`
-into the publish recipe).
+## Local checks
 
-## Deploy
-
-`openasr.org` must already be a zone on your Cloudflare account (the Custom Domain
-provisions TLS for `catalog.openasr.org` automatically).
+Run these commands from the repository root with Node.js and npm installed.
 
 ```sh
-npm install
-npm test            # gating unit tests (vitest-pool-workers; no network)
-npx wrangler login
-npm run deploy       # build:assets (copy from model-registry) -> wrangler deploy
+python3 tooling/publish-model/scripts/check_catalog_consistency.py
+npm ci --prefix cloudflare/catalog --ignore-scripts
+npm --prefix cloudflare/catalog test
 ```
 
-Clients default to this host; China transport sets `OPENASR_CATALOG_ENDPOINT=https://catalog.bug.im`
-(allowlisted). Hugging Face no longer serves the catalog.
+To compare a deployed release with its checked-out signed pair, run
 
-## Caching
+```sh
+scripts/verify-catalog-endpoints.sh model-registry/catalog.public.json \
+  model-registry/catalog.public.signature.json
+```
 
-The Worker sets a short response TTL (`max-age=300`). Because the client re-verifies
-signature + epoch on every load, a brief post-publish skew is self-healing (it may
-surface as a transient epoch-rollback rejection that falls back to cache/embedded,
-not a silent stale read). Re-deploying on publish replaces the hosted bytes
-immediately; purge the edge cache if you also rely on `cf` edge caching.
+## Release and recovery
+
+The release, activation and revocation workflows call
+`deploy-catalog.yml` after their respective gates. Merging a branch or
+building a draft does not publish a catalog. The deployment job uses
+`CLOUDFLARE_API_TOKEN` and the main-only `catalog-cn` environment. Store
+the Makers API token in its `EDGEONE_PAGES_API_TOKEN` secret and the
+existing direct-upload project ID in `EDGEONE_CATALOG_PROJECT_ID`.
+The EdgeOne API uses the China site. The existing project uses the
+`overseas` acceleration area. Changing its area requires a separate
+provider-side operation. No signing key is used in CI.
+
+The providers deploy independently. If either update fails, keep the
+release unpublished and check both hosts against the approved files.
+The verifier requires HTTP 200 without redirects on fresh and ordinary
+URLs. It retries past the cache lifetime. Fix the provider or credential
+and rerun the failed deployment for the same approved revision if it
+is still current. An interrupted run may have made a higher epoch visible
+on one host. Never roll either host back to a lower epoch. If the approved
+pair itself must change, sign the corrected public projection at a higher
+epoch and use the normal release or revocation workflow. A successful
+binding requires both hosts to match.

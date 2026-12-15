@@ -58,16 +58,15 @@ When a flow does fetch the model catalog (an explicit `pull`, or a
 consent-approved auto-install during `transcribe`/`live` — never silently), the catalog is served from
 OpenASR-operated infrastructure at `https://catalog.openasr.org` (a Cloudflare
 static-asset host) rather than Hugging Face. The signed `catalog_url` is always
-`https://catalog.openasr.org/v1/catalog.json`; `catalog.bug.im` is an allowlisted
-fetch replica, not a second identity. The ed25519 signature, sha256, and
+`https://catalog.openasr.org/v1/catalog.json`; `catalog.openasr.cn` is the allowlisted
+EdgeOne transport for the same signed identity. The ed25519 signature, sha256, and
 monotonic-epoch checks are unchanged. Model **weights stay identified by the
 signed Hugging Face pack URL**; China transport may fetch the same bytes from
 ModelScope. The catalog host never sees or serves weights. Only
 the **public** projection is served/embedded — staged `public:false` entries are
 never exposed. It is not usage telemetry — only the catalog index is requested —
 but the catalog fetch's network metadata (e.g. client IP) is observable by the
-project's host. Override to a self-hosted endpoint with `OPENASR_CATALOG_ENDPOINT`
-(Hugging Face no longer serves the catalog, so it is not a fallback host). Offline
+project's host. Pin either approved endpoint with `OPENASR_CATALOG_ENDPOINT`. Offline
 devices fall back to the on-disk cache and finally the signed snapshot embedded in
 the binary, so no network is required to view the model list.
 

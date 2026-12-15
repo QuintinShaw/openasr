@@ -1,0 +1,97 @@
+"""Exercise release scripts offline, including partial rollout and retry."""
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class CatalogReplicas(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.env = {"PATH": f"{self.base}:{os.defpath}"}
+        self.log = self.base / "seen"
+
+    def executable(self, path, script):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nset -eu\n" + script)
+        path.chmod(0o700)
+
+    def test_serve_both_files_without_redirects_before_binding(self):
+        self.executable(self.base / "sleep", ":\n")
+        self.executable(self.base / "curl", r"""
+while [ "$1" != '--output' ]; do shift; done
+file=$2
+for url in "$@"; do :; done
+echo "$url" >>seen
+case "$url" in
+  *signature.json*) cp sig "$file" ;;
+  *) cp catalog "$file" ;;
+esac
+case "$url" in
+  https://catalog.openasr.cn/v1/catalog.signature.json)
+    case "$FAULT" in
+      redirect) echo 302; exit 0 ;;
+      stale) echo previous >"$file" ;;
+      retry) if [ ! -e tried ]; then touch tried; echo previous >"$file"; fi ;;
+    esac ;;
+esac
+echo 200
+""")
+        for name in ("catalog", "sig"):
+            (self.base / name).write_text(name)
+        for fault in ("redirect", "stale", "retry"):
+            with self.subTest(fault=fault):
+                self.log.write_text("")
+                result = subprocess.run(
+                    [ROOT / "scripts/verify-catalog-endpoints.sh", "catalog", "sig"],
+                    cwd=self.base, env=dict(self.env, FAULT=fault), capture_output=True,
+                    timeout=20,
+                )
+                self.assertEqual(result.returncode == 0, fault == "retry")
+                requests = self.log.read_text().splitlines()
+                self.assertIn("https://catalog.openasr.org/v1/catalog.json", requests)
+                self.assertIn("https://catalog.openasr.org/v1/catalog.signature.json", requests)
+                self.assertIn("https://catalog.openasr.cn/v1/catalog.json", requests)
+                self.assertGreaterEqual(requests.count(
+                    "https://catalog.openasr.cn/v1/catalog.signature.json"), 2)
+
+    @unittest.skipUnless(shutil.which("jq"), "release host uses jq")
+    def test_deploy_never_creates_a_missing_project_or_logs_credentials(self):
+        target = self.base / "scripts/deploy-catalog-edgeone.sh"
+        target.parent.mkdir()
+        shutil.copy2(ROOT / "scripts" / target.name, target)
+        cli = self.base / "cloudflare/catalog/node_modules/.bin/edgeone"
+        self.executable(cli, r"""
+echo "$*" >>seen
+echo "$EDGEONE_PAGES_API_TOKEN" >&2
+if [ "$2" = link ]; then
+  case "$*" in *"--mode link_existing"*"--skip-env-sync"*) ;; *) exit 1 ;; esac
+else
+  [ "$2" = deploy ] && [ "$EDGEONE_PAGES_API_REGION" = china ] || exit 1
+  case "$*" in *"--env production"*"--area overseas"*"--skip-ai-gateway-sync"*) ;; *) exit 1 ;; esac
+fi
+printf '{"status":"success","projectId":"%s"}\n' "$RESOLVED"
+""")
+        (self.base / "site/edge-functions").mkdir(parents=True)
+        (self.base / "site/edge-functions/[[default]].js").touch()
+        for secret, resolved, expected in (("", "ours", False), ("private-test", "other", False),
+                                           ("private-test", "ours", True)):
+            self.log.write_text("")
+            result = subprocess.run(
+                [target, self.base], cwd=self.base, capture_output=True, timeout=10,
+                env=dict(self.env, PATH=os.environ["PATH"], RESOLVED=resolved,
+                         EDGEONE_PAGES_API_TOKEN=secret, EDGEONE_CATALOG_PROJECT_ID="ours")
+            )
+            self.assertEqual(result.returncode == 0, expected)
+            self.assertNotIn(b"private-test", result.stdout + result.stderr)
+            self.assertEqual("makers deploy" in self.log.read_text(), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()
