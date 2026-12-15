@@ -544,8 +544,9 @@ pub(crate) enum Command {
         /// family has no concrete adapter binding strategy.
         #[arg(long)]
         adapter: Option<PathBuf>,
-        /// Write output to a file (single input) or a directory (multiple
-        /// inputs / a directory input). Defaults to stdout for a single input.
+        /// Write to a file for one input and one format (default: stdout).
+        /// With multiple formats, this is a directory (default: beside the input).
+        /// Multiple inputs or a directory input require an output directory.
         #[arg(long, short = 'o')]
         output: Option<PathBuf>,
         /// With multiple inputs, keep going on per-file errors and report them

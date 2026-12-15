@@ -68,6 +68,19 @@ catalog needs a previously verified local cache for exact offline lookup.
    openasr transcribe "/absolute/path/recording.wav" --model "MODEL:QUANT" --diarize --offline -f verbose_json -o "/absolute/path/transcript.json"
    ```
 
+   For a speaker-labelled document and subtitles, produce all requested
+   files in one pass. Use a **new directory** for `-o` with repeated `-f`,
+   even for a single recording:
+
+   ```sh
+   openasr transcribe "/absolute/path/recording.wav" --model "MODEL:QUANT" --diarize --offline -f markdown -f srt -f verbose_json -o "/absolute/path/transcripts"
+   ```
+
+   Read `recording.wav.md`, `recording.wav.srt` and `recording.wav.verbose.json`
+   there. Markdown groups speech by speaker. Use SRT or JSON for timecodes.
+   Subtitle export requires the forced aligner. If it is unavailable, ask
+   before downloading it or omitting subtitles.
+
    Add `--speakers N` only when
    the user knows the exact count; it forces clustering to that count. Do not
    use `-y` or remove `--offline` to bypass a missing dependency.
