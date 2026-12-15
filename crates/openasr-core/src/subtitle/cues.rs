@@ -17,7 +17,8 @@
 //!   speakers.
 //! - Word timestamps drive the boundaries when present; otherwise a segment's
 //!   words are synthesised proportionally from its character span so the same
-//!   packer applies.
+//!   packer applies in layout-only calls. Approximate model timelines keep
+//!   their original segment spans when the words do not anchor a split.
 
 use crate::api::backend::{Segment, Transcription, WordTimestamp};
 
@@ -79,9 +80,17 @@ pub fn resegment_segments_into_cues(
     segments: Vec<Segment>,
     audio_duration_s: Option<f32>,
 ) -> Vec<Segment> {
+    project_cues(segments, audio_duration_s, true)
+}
+
+pub(super) fn project_cues(
+    segments: Vec<Segment>,
+    audio_duration_s: Option<f32>,
+    allow_interpolation: bool,
+) -> Vec<Segment> {
     let mut cues = Vec::with_capacity(segments.len());
     for segment in segments {
-        cues.extend(segment_into_cues(segment));
+        cues.extend(pack_segment(segment, allow_interpolation));
     }
     layout_cue_display_ends(cues, audio_duration_s)
 }
@@ -103,10 +112,17 @@ struct CueToken {
 /// later by [`layout_cue_display_ends`] so a dense cue cannot invent an end
 /// that overlaps the next speaker or runs past the audio.
 pub fn segment_into_cues(segment: Segment) -> Vec<Segment> {
+    pack_segment(segment, true)
+}
+
+fn pack_segment(segment: Segment, allow_interpolation: bool) -> Vec<Segment> {
+    if !allow_interpolation && segment.words.len() < 2 {
+        return vec![segment];
+    }
     let chars: Vec<char> = segment.text.chars().collect();
     let (tokens, real_words) = build_tokens(&segment, &chars);
     let limits = cue_limits(&chars);
-    if tokens.len() < 2 {
+    if tokens.len() < 2 || (!real_words && !allow_interpolation) {
         return vec![segment];
     }
     let ranges = pack_tokens(&chars, &tokens, limits);

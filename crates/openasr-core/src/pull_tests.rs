@@ -3822,6 +3822,31 @@ fn backend_pack_download_plan_accounts_for_fresh_cached_and_partial_bytes() {
     )
     .unwrap();
 
+    // A mirror may restart an interrupted transfer, so the consent prompt
+    // covers the whole DLL even while the progress estimate credits a prefix.
+    let mut allowed = BTreeSet::new();
+    let bound = backend_download_plan(home.path(), &next, Some(&mut allowed)).unwrap();
+    assert_eq!(bound.required_plugin_bytes, plugin.len() as u64);
+    assert_eq!(bound.required_vendor_bytes, 0);
+    assert_eq!(allowed, BTreeSet::from([next.files[0].sha256.clone()]));
+    let mut client = ConfirmedDownloads {
+        client: FakeClient::with_responses(vec![]),
+        allowed: &allowed,
+    };
+    let archive = &next.files[1];
+    let missing = home.path().join("removed-after-consent.zip");
+    let err = download_backend_file(
+        &mut client,
+        archive,
+        &missing,
+        &mut |_| panic!("must not start a transfer"),
+        None,
+        &PullOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PullError::BackendPlanChanged));
+    assert!(!missing.exists());
+
     let resumed = backend_pack_download_plan(home.path(), &next).unwrap();
     assert_eq!(resumed.total_bytes, fresh.total_bytes);
     assert_eq!(resumed.required_vendor_bytes, 0);
@@ -3885,6 +3910,50 @@ fn corrupted_complete_backend_partial_is_not_counted_as_resumable() {
 
     let plan = backend_pack_download_plan(home.path(), &resolved).unwrap();
     assert_eq!(plan.required_download_bytes, plugin.len() as u64);
+}
+
+#[test]
+fn shared_plugin_reuse_keeps_target_markers_and_file_contents_independent() {
+    let home = tempfile::tempdir().unwrap();
+    let plugin = minimal_pe_bytes();
+    let archive = tensile_zip_bytes();
+    let first = hip_pack_resolved(&plugin, &archive);
+    let mut client = FakeClient::with_responses(vec![
+        ResponseSpec {
+            status: 200,
+            body: plugin.clone(),
+        },
+        ResponseSpec {
+            status: 200,
+            body: archive,
+        },
+    ]);
+    install_backend_pack_with_client(&first, home.path(), &mut client, |_| {}).unwrap();
+    let mut second = first.clone();
+    second.backend_id.push_str("-second");
+    second.targets = vec!["gfx1201".into()];
+    second.activation = crate::CatalogBackendActivation::default();
+    let next = backend_pack_download_plan(home.path(), &second).unwrap();
+    assert_eq!(next.required_download_bytes, 0);
+    let installed =
+        install_with_consent_locked(&second, home.path(), Some(&BTreeSet::new()), |_| {}).unwrap();
+    assert_eq!(installed.backend_id, second.backend_id);
+    let old_dir = backend_pack_install_dir(home.path(), &first).unwrap();
+    let new_dir = backend_pack_install_dir(home.path(), &second).unwrap();
+    let file = &first.files[0];
+    fs::write(new_dir.join(&file.filename), b"corrupt").unwrap();
+    assert!(read_and_verify_installed_backend(&new_dir, &second).is_err());
+    assert!(read_and_verify_installed_backend(&old_dir, &first).is_ok());
+    fs::write(old_dir.join(&file.filename), b"corrupt too").unwrap();
+    assert_eq!(
+        backend_pack_download_plan(home.path(), &second)
+            .unwrap()
+            .required_plugin_bytes,
+        plugin.len() as u64
+    );
+    assert!(
+        install_with_consent_locked(&second, home.path(), Some(&BTreeSet::new()), |_| {}).is_err()
+    );
 }
 
 #[test]

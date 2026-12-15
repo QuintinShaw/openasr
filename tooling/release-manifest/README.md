@@ -50,6 +50,20 @@ private key. If signing again is necessary, restore the individual layout
 under the lock first, then run the original signer at the exact tag. Existing
 public releases retain their original layout.
 
+From 0.2.3, the build still attests every exact backend description. The
+downloadable `catalog.backends.candidate.json` contains all of them, so the
+release omits the separate `backend-pack-*.json` files. `SHA256SUMS` lists
+physical build downloads only. The finalizer verifies the signed statement
+against the tagged build and checks every physical and reconstructed digest.
+To inspect the resulting entries, use an empty local directory.
+
+```bash
+python3 tooling/release-manifest/gh_release.py download-packs \
+  vX.Y.Z "$empty_directory" --repo QuintinShaw/openasr
+```
+
+This command unpacks metadata only. It grants no device activation.
+
 The workflow never receives the production Ed25519 seed. While the GitHub
 release is still a draft, a maintainer checks out its exact tag and runs the one
 local atomic command:

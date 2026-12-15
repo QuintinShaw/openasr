@@ -35,13 +35,17 @@ use windows_sys::{
     },
 };
 
-enum Access {
+pub(super) enum Access {
     Inspect,
     Read,
     Create,
 }
 
-fn relative_file(parent: &fs::File, name: &std::ffi::OsStr, mode: Access) -> io::Result<fs::File> {
+pub(super) fn relative_file(
+    parent: &fs::File,
+    name: &std::ffi::OsStr,
+    mode: Access,
+) -> io::Result<fs::File> {
     let create = matches!(mode, Access::Create);
     let mut name = name.encode_wide().collect::<Vec<_>>();
     if name.is_empty()
@@ -163,7 +167,7 @@ pub(super) fn same_destination(
     })
 }
 
-fn open_directory(path: &Path) -> io::Result<fs::File> {
+pub(super) fn open_directory(path: &Path) -> io::Result<fs::File> {
     let directory = fs::OpenOptions::new()
         .access_mode(FILE_GENERIC_READ)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -179,7 +183,7 @@ fn open_directory(path: &Path) -> io::Result<fs::File> {
     Ok(directory)
 }
 
-fn identity(file: &fs::File) -> io::Result<(u32, u32, u32)> {
+pub(super) fn identity(file: &fs::File) -> io::Result<(u32, u32, u32)> {
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: file owns a live handle and information is writable for the call.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut information) } == 0 {

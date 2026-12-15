@@ -45,6 +45,8 @@ pub(crate) use arena_weight_pipeline::{
     ArenaAllocError, WeightSlot, alloc_static_f16, alloc_static_f32, bind_loaded,
     upload_static_f16, upload_static_f32,
 };
+#[cfg(any(windows, test))]
+pub(crate) use backend::lock_verified_backend_load_files;
 pub use backend::{
     BackendPluginActivationError, GgmlBackend, GgmlBackendDevice, GgmlBackendKind, GgmlCpuFeatures,
     GgmlDeviceMemory, GgmlRuntimeError, GgmlRuntimeInfo, OPTIONAL_BACKEND_PACK_ENV,

@@ -9,9 +9,9 @@ use crate::{CatalogBackendVendor, pull::PreparedBackendRuntimeObjects};
 use thiserror::Error;
 
 #[cfg(any(windows, test))]
-use std::{fs::File, io::Read as _, path::PathBuf};
+use std::{fs::File, path::PathBuf};
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 use sha2::{Digest as _, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +138,7 @@ fn is_windows_hip_runtime_dll_name(file_name: &str) -> bool {
 #[cfg(any(windows, test))]
 fn find_verified_hip_runtime_library(
     runtime: &PreparedBackendRuntimeObjects,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<File>), String> {
     let mut matches = runtime.files.iter().filter(|file| {
         file.path
             .file_name()
@@ -151,42 +151,52 @@ fn find_verified_hip_runtime_library(
     if matches.next().is_some() {
         return Err("verified HIP runtime declared more than one HIP runtime DLL".to_string());
     }
+    // Lock the images before rechecking the signed file set. Keep those
+    // handles alive until the HIP module is unloaded.
+    let guards = crate::ggml_runtime::lock_verified_backend_load_files(
+        "hip-discovery",
+        &proof.path,
+        &runtime.dependency_dirs,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut expected = std::collections::BTreeSet::new();
+    let dll = |path: &std::path::Path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+    };
+    for file in runtime.files.iter().filter(|file| dll(&file.path)) {
+        if !runtime
+            .dependency_dirs
+            .iter()
+            .any(|dir| file.path.parent() == Some(dir.as_path()))
+        {
+            return Err("verified HIP library escaped its dependency directory".into());
+        }
+        crate::pull::reject_symlink(&file.path).map_err(|error| error.to_string())?;
+        let (size, hash) = crate::short_audio_receipt::sha256_file(&file.path)
+            .map_err(|error| error.to_string())?;
+        if size != file.size_bytes || !hash.eq_ignore_ascii_case(&file.sha256) {
+            return Err("verified HIP library changed before loading".into());
+        }
+        expected.insert(&file.path);
+    }
+    for directory in &runtime.dependency_dirs {
+        crate::pull::reject_symlink(directory).map_err(|error| error.to_string())?;
+        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
+            let path = entry.map_err(|error| error.to_string())?.path();
+            if dll(&path) && !expected.remove(&path) {
+                return Err("unverified DLL in HIP runtime search directory".into());
+            }
+        }
+    }
+    if !expected.is_empty() {
+        return Err("verified HIP library is missing".into());
+    }
     let path = proof
         .path
         .canonicalize()
-        .map_err(|error| format!("verified HIP runtime file could not be resolved: {error}"))?;
-    let inside_verified_root = runtime.dependency_dirs.iter().any(|directory| {
-        directory
-            .canonicalize()
-            .is_ok_and(|directory| path.starts_with(directory))
-    });
-    if !inside_verified_root {
-        return Err("verified HIP runtime file escaped its content object".to_string());
-    }
-    let metadata = path
-        .metadata()
-        .map_err(|error| format!("verified HIP runtime metadata failed: {error}"))?;
-    if !metadata.is_file() || metadata.len() != proof.size_bytes {
-        return Err("verified HIP runtime size changed before loading".to_string());
-    }
-    let mut file = File::open(&path)
-        .map_err(|error| format!("verified HIP runtime could not be reopened: {error}"))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 128 * 1024];
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(|error| format!("verified HIP runtime rehash failed: {error}"))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    let actual = format!("{:x}", hasher.finalize());
-    if !actual.eq_ignore_ascii_case(&proof.sha256) {
-        return Err("verified HIP runtime hash changed before loading".to_string());
-    }
-    Ok(path)
+        .map_err(|error| error.to_string())?;
+    Ok((path, guards))
 }
 
 #[cfg(windows)]
@@ -201,11 +211,7 @@ mod windows {
     use windows_sys::Win32::{
         Foundation::FreeLibrary,
         System::{
-            LibraryLoader::{
-                AddDllDirectory, GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-                LOAD_LIBRARY_SEARCH_SYSTEM32, LOAD_LIBRARY_SEARCH_USER_DIRS, LoadLibraryExW,
-                RemoveDllDirectory,
-            },
+            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
             SystemInformation::GetSystemDirectoryW,
         },
     };
@@ -280,59 +286,28 @@ mod windows {
 
     struct DynamicLibrary(windows_sys::Win32::Foundation::HMODULE);
 
-    struct DllSearchDirectories(Vec<*mut c_void>);
-
-    impl DllSearchDirectories {
-        fn add(paths: &[PathBuf]) -> Result<Self, String> {
-            let mut directories = Self(Vec::new());
-            for path in paths {
-                let canonical = path.canonicalize().map_err(|error| {
-                    format!(
-                        "could not resolve verified provider directory '{}': {error}",
-                        path.display()
-                    )
-                })?;
-                let wide = canonical
-                    .as_os_str()
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect::<Vec<_>>();
-                // SAFETY: `wide` is a live NUL-terminated absolute directory
-                // path. The returned cookie is removed by Drop.
-                let cookie = unsafe { AddDllDirectory(wide.as_ptr()) };
-                if cookie.is_null() {
-                    return Err(format!(
-                        "could not add verified provider directory '{}': {}",
-                        canonical.display(),
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                directories.0.push(cookie);
-            }
-            Ok(directories)
-        }
-    }
-
-    impl Drop for DllSearchDirectories {
-        fn drop(&mut self) {
-            for cookie in self.0.drain(..).rev() {
-                // SAFETY: every cookie came from AddDllDirectory in Self::add
-                // and is removed exactly once.
-                unsafe { RemoveDllDirectory(cookie) };
-            }
-        }
-    }
-
     impl DynamicLibrary {
-        fn load(path: &Path, flags: u32) -> Result<Self, String> {
-            let mut wide = path
+        // The driver or signed HIP runtime is addressed by its absolute path.
+        // Neither discovery entry point needs another provider DLL. Never
+        // register a user-writable search directory in the host process.
+        fn load(path: &Path) -> Result<Self, String> {
+            if !path.is_absolute() {
+                return Err("provider discovery requires an absolute path".to_owned());
+            }
+            let wide = path
                 .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect::<Vec<_>>();
             // SAFETY: `wide` is a live NUL-terminated UTF-16 path for the
             // duration of the call. The returned handle is owned by Self.
-            let handle = unsafe { LoadLibraryExW(wide.as_mut_ptr(), std::ptr::null_mut(), flags) };
+            let handle = unsafe {
+                LoadLibraryExW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+            };
             if handle.is_null() {
                 return Err(format!(
                     "could not load provider discovery runtime '{}': {}",
@@ -394,12 +369,12 @@ mod windows {
                 message,
             }
         })?;
-        let library = DynamicLibrary::load(&driver_path, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(
-            |message| BackendDeviceProbeError::DriverUnavailable {
+        let library = DynamicLibrary::load(&driver_path).map_err(|message| {
+            BackendDeviceProbeError::DriverUnavailable {
                 provider: "CUDA",
                 message,
-            },
-        )?;
+            }
+        })?;
         // SAFETY: each symbol name and signature is defined by the CUDA Driver
         // API. The handle remains live through all calls below.
         let symbol = |name| {
@@ -474,15 +449,9 @@ mod windows {
         let _load_guard = HIP_DISCOVERY_LOAD_LOCK
             .lock()
             .map_err(|_| runtime_error("HIP discovery loader lock was poisoned".to_string()))?;
-        let hip_path = find_verified_hip_runtime_library(runtime).map_err(runtime_error)?;
-        let _search_directories =
-            DllSearchDirectories::add(&runtime.dependency_dirs).map_err(runtime_error)?;
-        let search_flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
-            | LOAD_LIBRARY_SEARCH_USER_DIRS
-            | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        let hip = DynamicLibrary::load(&hip_path, search_flags).map_err(runtime_error)?;
-        // SAFETY: signatures are the stable HIP runtime C ABI; the handle stays
-        // live until discovery returns. The host never links hip_runtime.
+        let (hip_path, _image_guards) =
+            find_verified_hip_runtime_library(runtime).map_err(runtime_error)?;
+        let hip = DynamicLibrary::load(&hip_path).map_err(runtime_error)?;
         let symbol = |name| hip.symbol(name).map_err(runtime_error);
         let init: HipInit = unsafe { std::mem::transmute(symbol(b"hipInit\0")?) };
         let get_count: HipGetDeviceCount =
@@ -630,12 +599,39 @@ mod tests {
             dependency_dirs: vec![directory.path().to_path_buf()],
             files: vec![ignored, file],
         };
-        let path = find_verified_hip_runtime_library(&runtime).unwrap();
+        let (path, _guards) = find_verified_hip_runtime_library(&runtime).unwrap();
         assert!(
             path.file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.eq_ignore_ascii_case("amdhip64_7.dll"))
         );
+    }
+
+    #[test]
+    fn hip_discovery_rechecks_every_dependency_before_loading() {
+        let directory = tempfile::tempdir().unwrap();
+        let primary = hashed_runtime_file(directory.path(), "amdhip64.dll", b"runtime");
+        let dependency = hashed_runtime_file(directory.path(), "hsa-runtime64.dll", b"original");
+        let runtime = PreparedBackendRuntimeObjects {
+            dependency_dirs: vec![directory.path().to_path_buf()],
+            files: vec![primary.clone(), dependency.clone()],
+        };
+        let (path, guards) = find_verified_hip_runtime_library(&runtime).unwrap();
+        assert_eq!(path, primary.path.canonicalize().unwrap());
+        #[cfg(windows)]
+        {
+            assert!(std::fs::write(&primary.path, b"blocked").is_err());
+            assert!(std::fs::write(&dependency.path, b"blocked").is_err());
+        }
+        drop(guards);
+        std::fs::write(&dependency.path, b"modified").unwrap();
+        assert!(find_verified_hip_runtime_library(&runtime).is_err());
+        std::fs::write(&dependency.path, b"original").unwrap();
+        let extra = hashed_runtime_file(directory.path(), "unknown.DLL", b"unknown");
+        assert!(find_verified_hip_runtime_library(&runtime).is_err());
+        std::fs::remove_file(extra.path).unwrap();
+        std::fs::write(primary.path, b"changed").unwrap();
+        assert!(find_verified_hip_runtime_library(&runtime).is_err());
     }
 
     #[test]

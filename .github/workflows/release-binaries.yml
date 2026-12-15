@@ -1610,7 +1610,7 @@ jobs:
               --mirror-base-url "$mirror_base_url" \
               --out "$out"
           done
-          python3 tooling/release-manifest/release_metadata.py manifests dist "$version"
+          python3 tooling/release-manifest/release_metadata.py stage dist "$version"
 
       - name: Upload inert backend qualification assets
         if: inputs.only_target == ''
@@ -1679,7 +1679,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "release: ${{ steps.tag.outputs.tag }}"
-          find staging -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.dll' -o -name 'backend-pack-*.json' -o -name 'backend-plugin-hints.json' -o -name 'catalog.backends.candidate.json' -o -name 'openasr-*-build-provenance.bundle.json' -o -name 'openasr-*-windows-qualification-index.json' -o -name '*.sha256' -o -name 'SHA256SUMS' \) -print | sort
+          find staging -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' -o -name '*.dll' -o -name 'backend-plugin-hints.json' -o -name 'catalog.backends.candidate.json' -o -name 'openasr-*-build-provenance.bundle.json' -o -name 'openasr-*-windows-qualification-index.json' -o -name '*.sha256' -o -name 'SHA256SUMS' \) -print | sort
 
       - name: Upload assets to release
         env:
@@ -1723,7 +1723,7 @@ jobs:
           # nullglob drops optional unmatched artifact patterns instead of
           # passing them to `gh` as literal paths.
           shopt -s nullglob
-          assets=(staging/*.tar.gz staging/*.zip staging/*.dll staging/backend-pack-*.json staging/backend-plugin-hints.json staging/catalog.backends.candidate.json staging/openasr-*-build-provenance.bundle.json staging/openasr-*-windows-qualification-index.json staging/*.sha256 staging/SHA256SUMS)
+          assets=(staging/*.tar.gz staging/*.zip staging/*.dll staging/backend-plugin-hints.json staging/catalog.backends.candidate.json staging/openasr-*-build-provenance.bundle.json staging/openasr-*-windows-qualification-index.json staging/*.sha256 staging/SHA256SUMS)
           # --clobber so a re-run (retrying a flaky leg) replaces stale assets
           # instead of failing on "asset already exists".
           [ "$(gh release view "$tag" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)" = "true" ] || {

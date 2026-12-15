@@ -77,15 +77,26 @@ fn backend_override() -> bool {
         .is_ok_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
 }
 
+pub(crate) struct FilePlan(Vec<Arc<FileExecutionPreference>>);
+
+impl FilePlan {
+    pub(crate) fn for_files(&self, count: usize) -> Option<Arc<FileExecutionPreference>> {
+        self.0
+            .iter()
+            .find(|p| p.automatic_jobs.is_none_or(|n| usize::from(n) <= count))
+            .cloned()
+    }
+}
+
 /// No device discovery or calibration I/O beyond a metadata miss on the
 /// ordinary path. A local hint cannot activate a device or select a pack.
-pub(crate) fn preference(
+pub(crate) fn file_plan(
     services: &NativeExecutionServices,
     run: &crate::PreparedBackendRun,
     options: &crate::TranscribeCommandOptions<'_>,
     files: usize,
     audio_seconds: Option<f64>,
-) -> Option<Arc<FileExecutionPreference>> {
+) -> Option<FilePlan> {
     if run.backend_kind != BackendKind::Native
         || audio_seconds.is_some_and(|s| s > openasr_core::NativeBackendBatch::MAX_CLIP_SECONDS)
         || options.model_pack.is_some()
@@ -109,9 +120,9 @@ pub(crate) fn preference(
         return None;
     }
     let home = openasr_home().ok()?;
-    let data = Profile::read(&home, &run.model_source.model_id)?;
-    let (devices, key) = profile::measured_inventory()?;
-    if !data.matches(&key, devices.len()) {
+    let mut data = Profile::read(&home, &run.model_source.model_id)?;
+    let devices = device_inventory();
+    if !data.valid(devices.len()) {
         return None;
     }
     let catalog = catalog(&home).ok()?;
@@ -132,27 +143,43 @@ pub(crate) fn preference(
     {
         return None;
     }
-    let selected = data.best(
-        files,
-        audio_seconds,
-        options.jobs,
-        forecast::Forecast::load().limits(
-            quant,
-            budget(
-                host_quant_recommendation_profile().memory_budget_bytes,
-                host_available_memory_bytes(),
-            ),
+    let free = host_available_memory_bytes();
+    data.restrict_windows(services, model, quant.size_bytes, &devices, free);
+    let forecast = forecast::Forecast::load();
+    let limits = forecast.limits(
+        quant,
+        budget(
+            host_quant_recommendation_profile().memory_budget_bytes,
+            free,
         ),
-        &devices,
-    )?;
+    );
+    let selected = data.best(files, audio_seconds, options.jobs, limits, &devices)?;
+    if !data.verified_change(&devices, routes[0], selected, options.jobs) {
+        return None;
+    }
     let device = devices.get(selected.device)?;
-    Some(Arc::new(FileExecutionPreference {
-        route: device.to_resolved_route().cache_key(),
-        placement: selected.placement,
-        primary_only: !data.complete,
-        pack_sha256: data.pack_sha256,
-        automatic_jobs: options.jobs.is_none().then_some(selected.jobs),
-    }))
+    let trial = data
+        .trials
+        .iter()
+        .find(|t| t.device == selected.device && t.placement == selected.placement)?;
+    let choices = trial
+        .windows_from(selected, limits, &devices)
+        .take(if options.jobs.is_some() {
+            1
+        } else {
+            usize::MAX
+        })
+        .map(|c| {
+            Arc::new(FileExecutionPreference {
+                route: device.to_resolved_route().cache_key(),
+                placement: selected.placement,
+                primary_only: !data.complete,
+                pack_sha256: data.pack_sha256.clone(),
+                automatic_jobs: options.jobs.is_none().then_some(c.jobs),
+            })
+        })
+        .collect();
+    Some(FilePlan(choices))
 }
 
 type Route = (usize, ExecutionPlacement);
@@ -355,7 +382,7 @@ fn calibrate(
     args: &Options,
     packs: &[Pack<'_>],
     devices: &[EnumeratedComputeDevice],
-    key: &str,
+    (key, fingerprint_seconds): (&str, f64),
     memory: Option<u64>,
 ) -> Result<String> {
     ensure!(
@@ -475,6 +502,7 @@ fn calibrate(
         &pack.runtime_id,
         &pack.quant.sha256,
         key.to_owned(),
+        fingerprint_seconds,
         trials,
         complete,
     )?;
@@ -569,7 +597,8 @@ fn rank_candidates<'a>(
             let estimate = forecast.estimate(p.quant, index, device, t, memory);
             let batch = t
                 .filter(|_| order == 0 || profile.is_some_and(|p| p.complete))
-                .and_then(|sample| sample.choose_available(p.limit, limits, devices));
+                .and_then(|sample| sample.for_invocation(8, None, None, profile?, limits, devices))
+                .map(|(choice, _)| choice);
             let jobs = batch.map_or(1, |choice| choice.jobs);
             let rank = (
                 calibrated == Some(p.runtime_id.as_str()),
@@ -623,8 +652,18 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
     );
     let packs = candidates(services, &catalog, &installed, &devices, &args, memory)?;
     let (key, calibrated) = if args.calibrate {
+        let start = std::time::Instant::now();
         let key = profile::fingerprint(&devices)?;
-        let id = calibrate(services, &home, &args, &packs, &devices, &key, memory)?;
+        let measurement = (key.as_str(), start.elapsed().as_secs_f64());
+        let id = calibrate(
+            services,
+            &home,
+            &args,
+            &packs,
+            &devices,
+            measurement,
+            memory,
+        )?;
         if args.probe_device.is_some() {
             return Ok(());
         }
@@ -644,7 +683,7 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
     for local in &installed {
         let id = format!("{}:{}", local.model_id, canonical_quant_tag(&local.quant));
         if let Some(key) = key.as_deref()
-            && let Some(data) = Profile::read(&home, &id)
+            && let Some(mut data) = Profile::read(&home, &id)
             && data.pack_sha256 == local.sha256
             && data.matches(key, devices.len())
             && let Some(model) = catalog.models.iter().find(|m| {
@@ -658,6 +697,7 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
             && let Some((routes, limit)) = routes_for(services, model, &devices)
             && data.follows_policy(&devices, &routes, limit)
         {
+            data.restrict_windows(services, model, local.size_bytes, &devices, free);
             forecast.add_profile(&data, &devices);
             samples.insert(id, data);
         }

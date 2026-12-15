@@ -61,23 +61,6 @@ def _load_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def _read_checksums(path: Path) -> dict[str, str]:
-    checksums: dict[str, str] = {}
-    for line_number, raw_line in enumerate(
-        path.read_text(encoding="utf-8").splitlines(), start=1
-    ):
-        parts = raw_line.split(maxsplit=1)
-        if len(parts) != 2:
-            raise gate.EvidenceError(f"{path}:{line_number} is not a checksum record")
-        digest, filename = parts
-        filename = filename.lstrip("*")
-        gate._lower_hex(digest, 64, f"{path}:{line_number} digest")
-        if not filename or filename in checksums:
-            raise gate.EvidenceError(f"{path}:{line_number} has a duplicate/empty filename")
-        checksums[filename] = digest
-    return checksums
-
-
 def _verify_attestation(
     path: Path,
     *,
@@ -129,7 +112,7 @@ def _verify_release_subjects(
     signer_workflow: str,
     source_digest: str,
 ) -> list[dict[str, str]]:
-    checksums = _read_checksums(checksums_path)
+    checksums = gate._read_checksums(checksums_path)
     seen: set[str] = set()
     verified = []
     for path in paths:

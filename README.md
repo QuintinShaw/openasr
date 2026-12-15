@@ -84,7 +84,9 @@ See [Quickstart](docs/QUICKSTART.md) for a guided walkthrough, or run `openasr -
 
 Using Codex or Claude Code? Install the [OpenASR Skill](docs/AGENT_INTEGRATION.md#1-skill-cli-path), then ask it to transcribe a local recording and quote a timestamped segment. Run `openasr skill` to read the guide bundled with your CLI.
 
-To process a folder of short recordings with a compatible model, use `openasr transcribe clips/ -o transcripts/ --jobs 4`. See [file batching](docs/AGENT_INTEGRATION.md#local-file-batches) for memory limits and error handling.
+For a folder of recordings, use `openasr transcribe clips/ -o transcripts/`. Leave `--jobs` unset for the local policy or set a ceiling after measuring your model. See [file batching](docs/AGENT_INTEGRATION.md#local-file-batches) for memory limits and partial failures.
+
+On Windows x64, use `openasr backend status` and `openasr backend plan cuda` (or `hip`, `vulkan`) to check eligibility and download size. Installation requires a reviewed plan. A shared DLL still needs approval for your hardware and driver. See [GPU setup](docs/AGENT_INTEGRATION.md#optional-windows-gpu-plugins).
 
 ### Local API
 

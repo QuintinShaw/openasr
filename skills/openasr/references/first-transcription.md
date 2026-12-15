@@ -54,5 +54,6 @@ catalog needs a previously verified local cache for exact offline lookup.
    so. Return the file path and the requested excerpts or summary. Keep
    anonymous speaker labels unless the user supplies identities.
 
-Use `openasr skill workflows` for alignment, subtitles, batch, and live
-capture; use `openasr skill http` for the local HTTP interface.
+Use `openasr skill devices` for several files, measured device selection and
+Windows GPU plugins. Use `openasr skill workflows` for alignment, subtitles
+and live capture. Use `openasr skill http` for the local HTTP interface.

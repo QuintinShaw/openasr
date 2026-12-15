@@ -58,14 +58,16 @@ pub use arch::{
 pub use backend_distribution::{
     ACTIVATED_BACKEND_SCHEMA_VERSION, ActivatedBackendPack, BACKEND_HOST_ABI_SCHEMA_VERSION,
     BackendActivationError, BackendHostAbi, BackendPluginStatus, BackendProviderDescription,
-    PreparedBackendPack, QualificationBackendPack, activate_installed_backend_pack,
-    activate_installed_backend_pack_auto, activated_backend_path, backend_plugin_status,
-    clear_backend_qualification, deactivate_backend_pack, describe_backend_provider,
-    import_backend_provider_from_local_path, install_and_activate_backend_pack,
-    install_and_activate_backend_provider, install_backend_pack_from_catalog,
+    PreparedBackendPack, ProviderReadiness, QualificationBackendPack,
+    activate_installed_backend_pack, activate_installed_backend_pack_auto, activated_backend_path,
+    backend_plugin_status, clear_backend_qualification, deactivate_backend_pack,
+    describe_backend_provider, import_backend_provider_from_local_path,
+    install_and_activate_backend_pack, install_and_activate_backend_provider,
+    install_and_activate_confirmed_backend_provider, install_backend_pack_from_catalog,
     prepare_backend_pack_for_qualification, prepare_backend_provider_for_live_device,
-    qualification_backend_from_environment, qualification_backend_path, read_activated_backend,
-    read_qualification_backend, uninstall_backend_library_vendor,
+    prepare_confirmed_backend_provider, qualification_backend_from_environment,
+    qualification_backend_path, read_activated_backend, read_qualification_backend,
+    uninstall_backend_library_vendor,
 };
 pub(crate) mod audio;
 pub mod family_inventory;
@@ -441,7 +443,7 @@ pub use models::{
     },
 };
 pub use output::{
-    OutputWriteError, ResolvedOutputTarget, atomic_write_text,
+    BatchOutputDirectory, OutputWriteError, ResolvedOutputTarget, atomic_write_text,
     atomic_write_text_to_resolved_target, resolve_output_target, resolve_output_target_handle,
 };
 pub use ownership_evidence::{

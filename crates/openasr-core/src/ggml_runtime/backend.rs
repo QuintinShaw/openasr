@@ -1095,7 +1095,7 @@ pub fn bundled_backend_activation_status() -> Result<(), BackendPluginActivation
 }
 
 #[cfg(windows)]
-fn lock_verified_backend_load_files(
+pub(crate) fn lock_verified_backend_load_files(
     backend_id: &str,
     plugin_path: &Path,
     dependency_dirs: &[PathBuf],
@@ -1104,15 +1104,11 @@ fn lock_verified_backend_load_files(
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
     fn collect_dlls(directory: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        crate::pull::reject_symlink(directory).map_err(std::io::Error::other)?;
         for entry in std::fs::read_dir(directory)? {
             let entry = entry?;
+            crate::pull::reject_symlink(&entry.path()).map_err(std::io::Error::other)?;
             let file_type = entry.file_type()?;
-            if file_type.is_symlink() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "backend dependency tree contains a symlink",
-                ));
-            }
             if file_type.is_dir() {
                 collect_dlls(&entry.path(), files)?;
             } else if file_type.is_file()
@@ -1141,6 +1137,12 @@ fn lock_verified_backend_load_files(
     paths
         .into_iter()
         .map(|path| {
+            crate::pull::reject_symlink(&path).map_err(|error| {
+                BackendPluginActivationError::InstalledPackInvalid {
+                    backend_id: backend_id.to_string(),
+                    reason: error.to_string(),
+                }
+            })?;
             OpenOptions::new()
                 .read(true)
                 // Deny write and delete until live probe + verified load have
@@ -1160,7 +1162,7 @@ fn lock_verified_backend_load_files(
 }
 
 #[cfg(not(windows))]
-fn lock_verified_backend_load_files(
+pub(crate) fn lock_verified_backend_load_files(
     _backend_id: &str,
     _plugin_path: &Path,
     _dependency_dirs: &[PathBuf],
@@ -1312,24 +1314,17 @@ fn activate_selected_backend_plugin()
                 .as_ref()
                 .map(|record| record.driver_version.as_str())
         });
-    // A throwaway LoadLibrary + vkCreateInstance leaves AMD WDDM ~2.1MiB host
-    // slabs in PeakWorkingSet after vkDestroyInstance. When the signed binding
-    // already names the driver, skip that extra instance: load_exact still
-    // live-proves the catalog target and driver floor on the production
-    // VkInstance.
+    // A saved receipt is an expectation. The loader's driver floor alone
+    // cannot detect a newer driver outside this exact qualification.
     let stage_started = Instant::now();
-    let live_driver = if let Some(expected) = expected_driver {
-        expected.to_string()
-    } else {
-        probe_exact_backend_plugin_candidate(
-            &backend_id,
-            requested.vendor,
-            &plugin_path,
-            &dependency_dirs,
-            &device_target,
-            live_backend_driver_floor(requested.vendor, requested.min_driver_api.as_deref()),
-        )?
-    };
+    let live_driver = probe_exact_backend_plugin_candidate(
+        &backend_id,
+        requested.vendor,
+        &plugin_path,
+        &dependency_dirs,
+        &device_target,
+        live_backend_driver_floor(requested.vendor, requested.min_driver_api.as_deref()),
+    )?;
     crate::stage_timing::log_stage("server_boot", "ggml_backend_probe", stage_started.elapsed());
     if expected_driver.is_some_and(|expected| expected != live_driver) {
         return Err(BackendPluginActivationError::ActivationState(

@@ -296,7 +296,11 @@ impl NativeBackend {
             })
             .peekable();
         let mut ready = std::collections::VecDeque::new();
+        let mut serial = Vec::new().into_iter();
         std::iter::from_fn(move || {
+            if let Some(item) = serial.next() {
+                return Some(self.run_verified_file(item));
+            }
             if let Some(result) = ready.pop_front() {
                 return Some(result);
             }
@@ -336,6 +340,18 @@ impl NativeBackend {
                 return Some(self.run_verified_file(files.remove(0)));
             }
             let command = Arc::clone(&files[0].0.execution_context);
+            // Memory pressure, a long recording or a changed input may have
+            // shortened this window after the CLI selected a measured width.
+            // Keep pinned inputs in order and preserve lazy error handling.
+            if command
+                .file_preference
+                .as_ref()
+                .and_then(|p| p.automatic_jobs)
+                .is_some_and(|jobs| usize::from(jobs) != files.len())
+            {
+                serial = files.into_iter();
+                return serial.next().map(|item| self.run_verified_file(item));
+            }
             for (request, _) in &mut files[1..] {
                 request.execution_context = Arc::clone(&command);
             }

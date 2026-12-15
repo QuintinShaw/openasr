@@ -162,7 +162,8 @@ jobs:
           $before = (Get-FileHash -LiteralPath $manifest).Hash
           cargo nextest run --locked -p openasr-core --lib `
             qualification_archive_ backend_archive_rejects_ binary_bundle_comparison_ `
-            bundled_host_verification_ bundled_cpu_candidate_loading_
+            bundled_host_verification_ bundled_cpu_candidate_loading_ `
+            batch_directory_ pinned_windows_
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ((Get-FileHash -LiteralPath $manifest).Hash -ne $before) {
             throw 'The Windows backend bundle changed between check and test'

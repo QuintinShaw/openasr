@@ -139,10 +139,7 @@ pub(crate) struct BenchSuiteCommandOptions<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BatchRunContext<'a> {
-    pub(crate) preference:
-        Option<std::sync::Arc<openasr_core::device::execution_policy::FileExecutionPreference>>,
     pub(crate) punctuate: bool,
-    pub(crate) output_dir: &'a Path,
     pub(crate) formats: &'a [ResponseFormat],
     pub(crate) model_id: &'a str,
     pub(crate) model_pack_path: Option<PathBuf>,
@@ -258,6 +255,8 @@ pub(crate) struct LanguageTaskCliOptions {
 pub(crate) enum SkillTopic {
     /// File, batch, alignment, capture, and model management examples.
     Workflows,
+    /// Batch scheduling, device calibration and Windows GPU installation.
+    Devices,
     /// Local HTTP endpoints and request/response formats.
     Http,
 }
@@ -339,6 +338,17 @@ pub(crate) enum Command {
     ModelPack {
         #[command(subcommand)]
         command: ModelPackCommand,
+    },
+    /// Manage optional GPU plugins on Windows x64
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommand,
+        /// Print a single JSON record
+        #[arg(long, global = true)]
+        json: bool,
+        /// Use local catalog and cached files only
+        #[arg(long, global = true)]
+        offline: bool,
     },
     /// Internal machine protocol for optional GPU backend packs.
     #[command(name = "__openasr-backend-plugin", hide = true)]
@@ -789,10 +799,37 @@ pub(crate) enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub(crate) enum BackendCommand {
+    /// Show host support and the saved selection, without loading the plugin
+    Status,
+    /// Check target, activation eligibility and missing bytes. Does not install files
+    Plan {
+        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        provider: String,
+        /// Update the signed catalog from the configured source before planning
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Accept exactly one current plan. Keeps the existing selection unless --enable is set
+    Install {
+        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        provider: String,
+        /// Identifier returned by `openasr backend plan` after reviewing the download
+        #[arg(long)]
+        plan_id: String,
+        /// Verify the plugin and select it for subsequent CLI processes
+        #[arg(long)]
+        enable: bool,
+    },
+    /// Clear the saved CLI selection without removing any installed files
+    Disable,
+}
+
+#[derive(Debug, Subcommand)]
 pub(crate) enum BackendPluginCommand {
     /// Print the neutral-host ABI and current activation selector.
     Status,
-    /// Report conservative download sizes for all target packs of a provider.
+    /// Check local GPU eligibility and required bytes without downloading.
     DescribeProvider {
         #[arg(value_parser = ["cuda", "hip", "vulkan"])]
         provider: String,
@@ -802,6 +839,9 @@ pub(crate) enum BackendPluginCommand {
     PrepareProvider {
         #[arg(value_parser = ["cuda", "hip", "vulkan"])]
         provider: String,
+        /// Require the exact plan returned by describe-provider.
+        #[arg(long)]
+        plan_id: Option<String>,
     },
     /// Download and fully verify a signed-catalog pack without activating it.
     Install { backend_id: String },

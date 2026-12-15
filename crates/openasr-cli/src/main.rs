@@ -218,6 +218,9 @@ async fn run() -> Result<()> {
                 Some(SkillTopic::Workflows) => {
                     include_str!("../../../skills/openasr/references/workflows.md")
                 }
+                Some(SkillTopic::Devices) => {
+                    include_str!("../../../skills/openasr/references/devices.md")
+                }
                 Some(SkillTopic::Http) => {
                     include_str!("../../../skills/openasr/references/http-api.md")
                 }
@@ -308,6 +311,17 @@ async fn run() -> Result<()> {
             .await
             .context("qualification child worker task failed")?;
         }
+        Command::Backend {
+            command,
+            json,
+            offline,
+        } => {
+            return tokio::task::spawn_blocking(move || {
+                backend_plugin_cli::provider_command(command, json, offline)
+            })
+            .await
+            .context("GPU backend worker task failed")?;
+        }
         Command::BackendPlugin { command } => {
             // Backend-pack installation uses the blocking catalog/download
             // client by design: the same implementation is shared with the
@@ -390,7 +404,9 @@ async fn run() -> Result<()> {
                 .context("openasr show worker task failed")?
         }
         Command::ModelPack { command } => model_pack_command(command),
-        Command::BackendPlugin { .. } => unreachable!("handled before runtime initialization"),
+        Command::Backend { .. } | Command::BackendPlugin { .. } => {
+            unreachable!("handled before runtime initialization")
+        }
         Command::MemoryPressureHelper { .. } => {
             unreachable!("handled before runtime initialization")
         }
@@ -1377,19 +1393,9 @@ fn print_model_language_details(model: &openasr_core::CatalogModel) {
 /// `transcribe -` reads a WAV stream from stdin into a temp file used as the sole
 /// input (audio prep is extension-based, so stdin is treated as WAV). Returns the
 /// temp file to keep alive for the run; `-` must be the only input.
-pub(crate) fn maybe_read_stdin_to_temp(
-    inputs: &[PathBuf],
-) -> Result<Option<tempfile::NamedTempFile>> {
-    let dash = Path::new("-");
-    if !inputs.iter().any(|input| input == dash) {
+pub(crate) fn maybe_read_stdin_to_temp(input: &Path) -> Result<Option<tempfile::NamedTempFile>> {
+    if input != Path::new("-") {
         return Ok(None);
-    }
-    if inputs.len() != 1 {
-        return Err(consent::CliExit::new(
-            consent::ExitCode::InputError,
-            "stdin input '-' must be the only input.".to_string(),
-        )
-        .into());
     }
     let mut temp = tempfile::Builder::new()
         .prefix("openasr-stdin-")
@@ -1440,6 +1446,56 @@ fn transcribe(
         let model_ref = selected_model_ref(options.model, &home)?;
         validate_requested_language(&catalog, &model_ref, language)?;
     }
+
+    let (mut files, skipped, per_file_output) = expand_transcribe_inputs(options.inputs)?;
+    if files.is_empty() {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "No audio inputs found.".to_string(),
+        )
+        .into());
+    }
+
+    if options.jobs.is_some() && !per_file_output {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "--jobs requires multiple inputs or an input directory.".to_string(),
+        )
+        .into());
+    }
+    if options.benchmark && per_file_output {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            "--benchmark takes exactly one input file.".to_string(),
+        )
+        .into());
+    }
+    let phrase_bias = phrase_bias_options_from_cli(&options.phrase_bias)?;
+    let batch_output = if per_file_output {
+        if options.word_timestamps_mode.is_some()
+            || options.adapter.is_some()
+            || phrase_bias.is_some()
+        {
+            return Err(consent::CliExit::new(
+                consent::ExitCode::InputError,
+                "--word-timestamps, --adapter, and --hotword apply to a single input only."
+                    .to_string(),
+            )
+            .into());
+        }
+        let output_dir = options.output.ok_or_else(|| {
+            consent::CliExit::new(
+                consent::ExitCode::InputError,
+                "Multiple inputs (or a directory) require --output <dir>.".to_string(),
+            )
+        })?;
+        Some((
+            output_dir,
+            check_batch_destinations(&files, options.formats, output_dir)?,
+        ))
+    } else {
+        None
+    };
 
     // CLI-only consent-pull: native (the default) without an explicit
     // --model-pack ensures the resolved model is installed, pulling it with a
@@ -1501,38 +1557,11 @@ fn transcribe(
 
     // stdin: `transcribe -` reads a WAV stream from stdin into a temp file used
     // as the single input. Kept alive until the end of the run.
-    let stdin_temp = maybe_read_stdin_to_temp(options.inputs)?;
-    let inputs: Vec<PathBuf> = match &stdin_temp {
-        Some(temp) => vec![temp.path().to_path_buf()],
-        None => options.inputs.to_vec(),
-    };
-
-    // A directory input or more than one input switches to per-file output.
-    let per_file_output = inputs.len() > 1 || inputs.iter().any(|path| path.is_dir());
-    let (files, skipped) = expand_transcribe_inputs(&inputs)?;
-    if files.is_empty() {
-        return Err(consent::CliExit::new(
-            consent::ExitCode::InputError,
-            "No audio inputs found.".to_string(),
-        )
-        .into());
-    }
-
-    if options.jobs.is_some() && !per_file_output {
-        return Err(consent::CliExit::new(
-            consent::ExitCode::InputError,
-            "--jobs requires multiple inputs or an input directory.".to_string(),
-        )
-        .into());
+    let stdin_temp = maybe_read_stdin_to_temp(&files[0])?;
+    if let Some(temp) = &stdin_temp {
+        files[0] = temp.path().to_path_buf();
     }
     if options.benchmark {
-        if per_file_output || files.len() != 1 {
-            return Err(consent::CliExit::new(
-                consent::ExitCode::InputError,
-                "--benchmark takes exactly one input file.".to_string(),
-            )
-            .into());
-        }
         return run_benchmark(
             native_execution_services,
             &prepared_run,
@@ -1547,36 +1576,26 @@ fn transcribe(
         );
     }
 
-    let phrase_bias = phrase_bias_options_from_cli(&options.phrase_bias)?;
     ensure_phrase_bias_supported(
         prepared_run.backend_kind,
         prepared_run.model_source.model_pack_path.as_deref(),
         phrase_bias.as_ref(),
     )?;
 
-    if per_file_output {
-        if options.word_timestamps_mode.is_some()
-            || options.adapter.is_some()
-            || phrase_bias.is_some()
-        {
-            return Err(consent::CliExit::new(
-                consent::ExitCode::InputError,
-                "--word-timestamps, --adapter, and --phrase-bias apply to a single input only."
-                    .to_string(),
-            )
-            .into());
-        }
-        let output_dir = options.output.ok_or_else(|| {
-            consent::CliExit::new(
-                consent::ExitCode::InputError,
-                "Multiple inputs (or a directory) require --output <dir>.".to_string(),
-            )
-        })?;
+    if let Some((path, checked)) = batch_output {
+        let output_dir = match checked {
+            Some(directory) => directory,
+            None => {
+                ensure_batch_output_dir(path)?;
+                check_batch_destinations(&files, options.formats, path)?
+                    .context("Batch output directory disappeared")?
+            }
+        };
         return transcribe_many(
             native_execution_services,
             &prepared_run,
             &files,
-            output_dir,
+            &output_dir,
             skipped,
             &options,
             document.preferences.voice_id_embedder,
@@ -1597,13 +1616,14 @@ fn transcribe(
     print_audio_input_notes(prepared.original());
     print_audio_preparation_notes(&prepared);
 
-    let preference = recommend_cli::preference(
+    let preference = recommend_cli::file_plan(
         native_execution_services,
         &prepared_run,
         &options,
         1,
         prepared.duration_seconds(),
-    );
+    )
+    .and_then(|plan| plan.for_files(1));
     let request = TranscriptionRequest::new(prepared.path(), prepared_run.model_source.model_id)
         .with_file_preference(preference)
         .with_source(openasr_core::RequestSource::CliTranscribe)
@@ -1653,7 +1673,12 @@ fn transcribe(
         request,
     )
     .map_err(|error| consent::CliExit::new(consent::ExitCode::RuntimeFailed, error.to_string()))?;
-    write_rendered_formats(&transcription, options.formats, file, options.output, false)?;
+    write_rendered_formats(
+        &transcription,
+        options.formats,
+        file,
+        TranscriptOutput::Single(options.output),
+    )?;
     Ok(())
 }
 
@@ -1678,6 +1703,29 @@ mod tests {
             .expect("spawn cli parse thread")
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    }
+
+    #[test]
+    fn provider_preparation_accepts_an_exact_plan_without_breaking_existing_clients() {
+        for plan in [None, Some("c".repeat(64))] {
+            let mut args = vec![
+                "openasr",
+                "__openasr-backend-plugin",
+                "prepare-provider",
+                "cuda",
+            ];
+            if let Some(id) = &plan {
+                args.extend(["--plan-id", id.as_str()]);
+            }
+            let Command::BackendPlugin {
+                command: BackendPluginCommand::PrepareProvider { provider, plan_id },
+            } = parse_cli(args).unwrap().command
+            else {
+                panic!("expected prepare-provider");
+            };
+            assert_eq!(provider, "cuda");
+            assert_eq!(plan_id, plan);
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::env;
 use std::fs;
 
 pub const CANONICAL_CATALOG_ENDPOINT: &str = "https://catalog.openasr.org";
-pub const CHINA_CATALOG_ENDPOINT: &str = "https://catalog.bug.im";
+pub const CHINA_CATALOG_ENDPOINT: &str = "https://catalog.openasr.cn";
 pub const CANONICAL_DL_ENDPOINT: &str = "https://dl.openasr.org";
 pub const CHINA_DL_ENDPOINT: &str = "https://dl.bug.im";
 pub const GITHUB_RELEASE_DOWNLOAD: &str =
@@ -450,7 +450,7 @@ mod tests {
                 CHINA_CATALOG_ENDPOINT,
                 HUGGING_FACE_ORIGIN
             ),
-            "https://catalog.bug.im/v1/catalog.json"
+            "https://catalog.openasr.cn/v1/catalog.json"
         );
         assert_eq!(
             rewrite_origin_prefix(
@@ -459,7 +459,7 @@ mod tests {
                 CHINA_CATALOG_ENDPOINT,
                 HUGGING_FACE_ORIGIN
             ),
-            "https://catalog.bug.im/v1/catalog.signature.json"
+            "https://catalog.openasr.cn/v1/catalog.signature.json"
         );
         assert_eq!(
             rewrite_origin_prefix(
@@ -504,11 +504,11 @@ mod tests {
             || {
                 assert_eq!(
                     apply_catalog_endpoint(IDENTITY),
-                    "https://catalog.bug.im/v1/catalog.json"
+                    "https://catalog.openasr.cn/v1/catalog.json"
                 );
                 assert_eq!(
                     apply_catalog_endpoint(SIGNATURE),
-                    "https://catalog.bug.im/v1/catalog.signature.json"
+                    "https://catalog.openasr.cn/v1/catalog.signature.json"
                 );
                 assert_eq!(apply_catalog_endpoint(HF_PACK), HF_PACK);
             },
@@ -547,11 +547,15 @@ mod tests {
             ALLOWED_CATALOG_ENDPOINTS
         ));
         assert!(!is_allowed_https_endpoint(
-            "http://catalog.bug.im",
+            "https://catalog.bug.im",
             ALLOWED_CATALOG_ENDPOINTS
         ));
         assert!(!is_allowed_https_endpoint(
-            "https://catalog.bug.im/extra",
+            "http://catalog.openasr.cn",
+            ALLOWED_CATALOG_ENDPOINTS
+        ));
+        assert!(!is_allowed_https_endpoint(
+            "https://catalog.openasr.cn/extra",
             ALLOWED_CATALOG_ENDPOINTS
         ));
         assert!(is_allowed_https_endpoint(
@@ -623,7 +627,7 @@ mod tests {
                     catalog_transport_urls(IDENTITY, CatalogTransportPreference::Environment),
                     vec![
                         IDENTITY.to_string(),
-                        "https://catalog.bug.im/v1/catalog.json".to_string(),
+                        "https://catalog.openasr.cn/v1/catalog.json".to_string(),
                     ]
                 );
             },
@@ -637,7 +641,7 @@ mod tests {
                 assert_eq!(
                     catalog_transport_urls(IDENTITY, CatalogTransportPreference::Environment),
                     vec![
-                        "https://catalog.bug.im/v1/catalog.json".to_string(),
+                        "https://catalog.openasr.cn/v1/catalog.json".to_string(),
                         IDENTITY.to_string(),
                     ]
                 );
@@ -654,7 +658,7 @@ mod tests {
             || {
                 assert_eq!(
                     catalog_transport_urls(IDENTITY, CatalogTransportPreference::Environment),
-                    vec!["https://catalog.bug.im/v1/catalog.json".to_string()]
+                    vec!["https://catalog.openasr.cn/v1/catalog.json".to_string()]
                 );
             },
         );
@@ -735,7 +739,7 @@ mod tests {
             let global = global.join().unwrap();
             let china = china.join().unwrap();
             assert_eq!(global[0], IDENTITY);
-            assert_eq!(china[0], "https://catalog.bug.im/v1/catalog.json");
+            assert_eq!(china[0], "https://catalog.openasr.cn/v1/catalog.json");
             assert_eq!(global, china.into_iter().rev().collect::<Vec<_>>());
         });
     }

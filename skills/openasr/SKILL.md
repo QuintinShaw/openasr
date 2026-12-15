@@ -1,6 +1,6 @@
 ---
 name: openasr
-description: Transcribes audio and video, captures live dictation, and manages local speech-to-text models with the OpenASR CLI (`openasr`) and its local OpenAI-compatible HTTP API. Use when the user asks to transcribe an audio/video file or recording, generate subtitles (SRT/VTT), capture microphone or system-audio dictation, list/install/remove ASR models, or point an OpenAI SDK client at a local transcription endpoint. Local-first -- no cloud calls, no telemetry, no silent downloads.
+description: Use OpenASR for local file or batch transcription, subtitles, live dictation, ASR model selection, device calibration, Windows GPU plugins and local transcription API setup.
 license: Apache-2.0
 ---
 
@@ -24,7 +24,12 @@ installations alone.
 If no compatible CLI is available, report the detected path and version
 (or that the CLI is missing) and consult [installation](references/install.md).
 Resume the original task after the executable passes the guide check.
-Keep audio local. Obtain consent before downloading any model or capability.
+Keep audio local. Obtain consent before downloading a model, capability or
+GPU runtime. Use the guide bundled with that executable for flags and output
+fields. For a batch, device choice, calibration or a Windows plugin, read
+`openasr skill devices` if listed by `openasr skill --help`. On older builds,
+follow the topics they list. A Desktop version number cannot establish CLI
+compatibility.
 
 For a repeat-guard warning with a source audio range, the optional
 [local retry helper](scripts/retry_truncated.py) can generate alternative text

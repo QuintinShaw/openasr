@@ -671,6 +671,32 @@ fn offline_weight_key(
     Some((pack, lane))
 }
 
+impl NativeExecutionServices {
+    /// Estimate a cold file window for an already eligible device, without
+    /// loading a pack or reserving memory. The executor checks the live budget
+    /// again against the verified mapping and its actual weight residency.
+    pub fn preview_file_capacity(
+        &self,
+        model: &crate::CatalogModel,
+        pack_bytes: u64,
+        device: &crate::EnumeratedComputeDevice,
+        host_free: Option<u64>,
+    ) -> usize {
+        let Some(family) = Self::preview_file_family(model) else {
+            return 1;
+        };
+        if pack_bytes == 0 || slice_pipeline_explicit_width().is_some_and(|n| n > 1) {
+            return 1;
+        }
+        let batching = self.offline_dispatch().offline_batching(&family, None);
+        let free = crate::device::execution_policy::memory_snapshot(device)
+            .and_then(|m| m.normalized().ok())
+            .map(|m| m.free_bytes);
+        let available = offline_available_bytes(device.provider, host_free, free);
+        bounded_offline_window(batching, batching.file_limit(), pack_bytes, available)
+    }
+}
+
 fn offline_capacity(
     requested: usize,
     preflight: &GgufRuntimeSourcePreflight,

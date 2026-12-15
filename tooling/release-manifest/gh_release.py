@@ -69,16 +69,17 @@ def list_assets(tag: str, repository: str | None = None) -> list[dict[str, Any]]
     assets = payload.get("assets")
     if not isinstance(assets, list):
         raise DownloadError(f"release {tag} asset list is missing")
-    return [asset for asset in assets if isinstance(asset, dict)]
+    names = set()
+    for asset in assets:
+        name = asset.get("name") if isinstance(asset, dict) else None
+        if not isinstance(name, str) or _safe_name(name) in names:
+            raise DownloadError(f"invalid or duplicate asset in release {tag}")
+        names.add(name)
+    return assets
 
 
 def list_asset_names(tag: str, repository: str | None = None) -> list[str]:
-    names: list[str] = []
-    for asset in list_assets(tag, repository):
-        name = asset.get("name")
-        if isinstance(name, str) and Path(name).name == name and name not in {".", ".."}:
-            names.append(name)
-    return names
+    return [asset["name"] for asset in list_assets(tag, repository)]
 
 
 def _asset_api_url(tag: str, name: str, repository: str | None) -> str:
@@ -192,7 +193,17 @@ def download_assets(
     *,
     repository: str | None = None,
 ) -> None:
+    import release_metadata as metadata
+
     catalog = {asset.get("name"): asset for asset in list_assets(tag, repository)}
+    requested = {_safe_name(n) for n in names if n.startswith("backend-pack-")}
+    version = tag.removeprefix("v")
+    if requested and metadata.indexed_packs(version):
+        if not tag.startswith("v") or any(str(n).startswith("backend-pack-") for n in catalog):
+            raise DownloadError("invalid or mixed Windows backend pack layout")
+        names = [n for n in names if n not in requested] + [metadata.CANDIDATE]
+    else:
+        requested.clear()
     token = _auth_token()
     pending: dict[str, str] = {}
     for name in dict.fromkeys(names):
@@ -212,6 +223,21 @@ def download_assets(
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(fetch, pending))
+
+    if requested:
+        packs = metadata.pack_bytes(Path(dest_dir) / metadata.CANDIDATE, version)
+        if not requested <= packs.keys():
+            raise DownloadError("requested backend pack is outside the tagged target set")
+        for name in sorted(requested):
+            path = Path(dest_dir) / name
+            if path.is_symlink():
+                raise DownloadError(f"refusing symlink for {name}")
+            if path.exists():
+                if path.read_bytes() != packs[name]:
+                    raise DownloadError(f"conflicting release metadata for {name}")
+            else:
+                with path.open("xb") as output:
+                    output.write(packs[name])
 
 
 def download_qualifications(tag: str, dest: Path, *, repository: str, signed: bool) -> None:

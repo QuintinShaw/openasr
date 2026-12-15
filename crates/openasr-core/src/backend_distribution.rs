@@ -5,6 +5,9 @@
 //! backend-specific GPU targets and vendor-runtime requirements belong to the
 //! backend pack identity and do not make otherwise-compatible hosts diverge.
 
+mod provider_plan;
+pub use provider_plan::ProviderReadiness;
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -135,15 +138,23 @@ pub struct PreparedBackendPack {
     pub protected_bytes: u64,
 }
 
-/// Download sizing for a provider before consent. Target-specific plugin
-/// bytes are reported as a conservative maximum; the live-device preparation
-/// transaction later selects exactly one target pack.
+/// A read-only local preflight. HIP discovery may need the shared runtime,
+/// in which case the sizes bound a single eligible pack including that runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendProviderDescription {
     pub schema_version: u32,
     pub vendor: CatalogBackendVendor,
     pub host_abi_fingerprint: String,
     pub target_pack_count: usize,
+    #[serde(default)]
+    pub catalog_activated_pack_count: usize,
+    #[serde(default)]
+    pub readiness: ProviderReadiness,
+    pub plan_id: Option<String>,
+    pub blocked_reason: Option<String>,
+    pub artifact_fingerprint: Option<String>,
+    pub device_target: Option<String>,
+    pub driver_version: Option<String>,
     pub size_bytes: u64,
     pub plugin_size_bytes: u64,
     pub vendor_size_bytes: u64,
@@ -167,6 +178,10 @@ pub enum BackendActivationError {
     Resolution(String),
     #[error("backend pack '{backend_id}' is {state} in the signed catalog and cannot be activated")]
     NotActivated { backend_id: String, state: String },
+    #[error("the live target or driver does not match the signed qualification binding")]
+    UnqualifiedDevice,
+    #[error("the device, signed catalog or cached files changed since confirmation")]
+    PlanChanged,
     #[error("backend qualification scope is invalid: {0}")]
     Qualification(String),
     #[error("compatible backend pack is not installed or failed verification: {0}")]
@@ -194,13 +209,15 @@ pub enum BackendActivationError {
 impl BackendActivationError {
     pub fn machine_failure_class(&self) -> &'static str {
         match self {
-            Self::UnsupportedDevice(_) | Self::DeviceProbe { .. } | Self::NoCatalogMatch { .. } => {
-                "unsupported_device"
-            }
+            Self::UnqualifiedDevice
+            | Self::UnsupportedDevice(_)
+            | Self::DeviceProbe { .. }
+            | Self::NoCatalogMatch { .. } => "unsupported_device",
             Self::ImportRejected { .. } => "verification",
             Self::PackInUse { .. } => "pack_in_use",
             Self::Install(_) | Self::Store(_) => "download",
             Self::InstalledPack(_)
+            | Self::PlanChanged
             | Self::Resolution(_)
             | Self::NotActivated { .. }
             | Self::Qualification(_)
@@ -213,6 +230,8 @@ impl BackendActivationError {
 
     pub fn machine_failure_code(&self) -> &'static str {
         match self {
+            Self::UnqualifiedDevice => "unqualified_device",
+            Self::PlanChanged => "plan_changed",
             Self::UnsupportedDevice(_) => "unsupported_device",
             Self::DeviceProbe { code, .. } => code,
             Self::NoCatalogMatch { .. } => "no_catalog_match",
@@ -384,12 +403,39 @@ pub fn install_and_activate_backend_provider(
     catalog: &ModelCatalog,
     vendor: CatalogBackendVendor,
     home: &Path,
+    progress: impl FnMut(PullProgress),
+) -> Result<ActivatedBackendPack, BackendActivationError> {
+    install_provider_with_plan(catalog, vendor, home, None, progress)
+}
+
+/// Resolve and validate the confirmed plan, download its missing objects and
+/// commit the live binding in the same store transaction.
+pub fn install_and_activate_confirmed_backend_provider(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    home: &Path,
+    plan_id: &str,
+    progress: impl FnMut(PullProgress),
+) -> Result<ActivatedBackendPack, BackendActivationError> {
+    install_provider_with_plan(catalog, vendor, home, Some(plan_id), progress)
+}
+
+fn install_provider_with_plan(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    home: &Path,
+    plan_id: Option<&str>,
     mut progress: impl FnMut(PullProgress),
 ) -> Result<ActivatedBackendPack, BackendActivationError> {
     let _store_lock = BackendStoreMutationLock::acquire(home)
         .map_err(|error| BackendActivationError::Store(error.to_string()))?;
-    let prepared =
-        prepare_backend_provider_for_live_device_locked(catalog, vendor, home, &mut progress)?;
+    let prepared = prepare_backend_provider_for_live_device_locked(
+        catalog,
+        vendor,
+        home,
+        plan_id,
+        &mut progress,
+    )?;
     activate_installed_backend_pack_locked(
         catalog,
         &prepared.backend_id,
@@ -414,74 +460,41 @@ pub fn prepare_backend_provider_for_live_device(
 ) -> Result<PreparedBackendPack, BackendActivationError> {
     let _store_lock = BackendStoreMutationLock::acquire(home)
         .map_err(|error| BackendActivationError::Store(error.to_string()))?;
-    prepare_backend_provider_for_live_device_locked(catalog, vendor, home, &mut progress)
+    prepare_backend_provider_for_live_device_locked(catalog, vendor, home, None, &mut progress)
+}
+
+/// Recreate the displayed plan while holding the store lock. A stale
+/// confirmation never authorizes a new device, artifact or cache miss.
+pub fn prepare_confirmed_backend_provider(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    home: &Path,
+    plan_id: &str,
+    mut progress: impl FnMut(PullProgress),
+) -> Result<PreparedBackendPack, BackendActivationError> {
+    let _store_lock = BackendStoreMutationLock::acquire(home)
+        .map_err(|error| BackendActivationError::Store(error.to_string()))?;
+    prepare_backend_provider_for_live_device_locked(
+        catalog,
+        vendor,
+        home,
+        Some(plan_id),
+        &mut progress,
+    )
 }
 
 fn prepare_backend_provider_for_live_device_locked(
     catalog: &ModelCatalog,
     vendor: CatalogBackendVendor,
     home: &Path,
+    plan_id: Option<&str>,
     progress: &mut impl FnMut(PullProgress),
 ) -> Result<PreparedBackendPack, BackendActivationError> {
-    let host_abi = BackendHostAbi::current();
-    let (resolved, device_target, driver_version) = match vendor {
-        CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip => {
-            let runtime = prepare_discovery_runtime(catalog, vendor, home, None, &mut *progress)?;
-            let device = probe_provider_device(vendor, &runtime).map_err(|error| {
-                BackendActivationError::DeviceProbe {
-                    code: error.code(),
-                    message: error.to_string(),
-                }
-            })?;
-            let resolved = resolve_compatible_catalog_backend_pull_for_driver(
-                catalog,
-                vendor,
-                &host_abi,
-                Some(&device.target),
-                Some(&device.driver_api_version),
-            )
-            .map_err(|error| BackendActivationError::NoCatalogMatch {
-                target: device.target.clone(),
-                message: error.to_string(),
-            })?;
-            install_backend_pack_locked(&resolved, home, &mut *progress)
-                .map_err(|error| BackendActivationError::Install(error.to_string()))?;
-            (resolved, device.target, device.driver_api_version)
-        }
-        CatalogBackendVendor::Vulkan => {
-            let requested = resolve_compatible_catalog_backend_pull_for_driver(
-                catalog, vendor, &host_abi, None, None,
-            )
-            .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
-            // A generic Vulkan artifact has no baked physical target. Product
-            // preparation can therefore obtain the target only from the
-            // signed Activated binding; hardware qualification supplies its
-            // UUID explicitly through the isolated qualification command.
-            require_catalog_backend_activated(&requested)?;
-            let target = requested
-                .activation
-                .qualified_device_target
-                .clone()
-                .expect("activated catalog entry was checked above");
-            install_backend_pack_locked(&requested, home, &mut *progress)
-                .map_err(|error| BackendActivationError::Install(error.to_string()))?;
-            let proven = prove_installed_backend_pack_locked(catalog, &requested, &target, home)?;
-            if requested.activation.qualified_driver_version.as_deref()
-                != Some(proven.driver_version.as_str())
-            {
-                return Err(BackendActivationError::Resolution(
-                    "live Vulkan driver does not match the signed qualification binding"
-                        .to_string(),
-                ));
-            }
-            (proven.resolved, proven.device_target, proven.driver_version)
-        }
-        CatalogBackendVendor::Cpu | CatalogBackendVendor::Unknown => {
-            return Err(BackendActivationError::Resolution(
-                "only optional GPU providers support provider preparation".to_string(),
-            ));
-        }
-    };
+    let ProvenBackendPack {
+        resolved,
+        device_target,
+        driver_version,
+    } = provider_plan::resolve(catalog, vendor, home)?.prepare(catalog, home, plan_id, progress)?;
     let plugin_size_bytes = resolved
         .files
         .iter()
@@ -520,72 +533,23 @@ pub fn describe_backend_provider(
     vendor: CatalogBackendVendor,
     home: &Path,
 ) -> Result<BackendProviderDescription, BackendActivationError> {
-    let host_abi = BackendHostAbi::current();
-    let mut variants = catalog
-        .backends
-        .iter()
-        .filter(|backend| backend.vendor == vendor)
-        .filter(|backend| host_abi.is_compatible_with(&backend.host_abi))
-        .map(|backend| resolve_catalog_backend_pull(catalog, &backend.id))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
-    variants.sort_by(|left, right| left.backend_id.cmp(&right.backend_id));
-    if variants.is_empty() {
-        return Err(BackendActivationError::Resolution(
-            "no host-compatible provider pack is available".to_string(),
-        ));
-    }
-    let _ = optional_shared_runtime_bootstrap(catalog, vendor, &host_abi)?;
-    let mut result = BackendProviderDescription {
-        schema_version: 1,
-        vendor,
-        host_abi_fingerprint: host_abi.fingerprint,
-        target_pack_count: variants.len(),
-        size_bytes: 0,
-        plugin_size_bytes: 0,
-        vendor_size_bytes: 0,
-        required_download_size_bytes: 0,
-        required_plugin_download_size_bytes: 0,
-        required_vendor_download_size_bytes: 0,
-    };
-    for variant in &variants {
-        let plan = backend_pack_download_plan(home, variant)
-            .map_err(|error| BackendActivationError::Install(error.to_string()))?;
-        result.size_bytes = result.size_bytes.max(plan.total_bytes);
-        result.plugin_size_bytes = result.plugin_size_bytes.max(plan.plugin_bytes);
-        result.vendor_size_bytes = result.vendor_size_bytes.max(plan.vendor_bytes);
-        result.required_download_size_bytes = result
-            .required_download_size_bytes
-            .max(plan.required_download_bytes);
-        result.required_plugin_download_size_bytes = result
-            .required_plugin_download_size_bytes
-            .max(plan.required_plugin_bytes);
-        result.required_vendor_download_size_bytes = result
-            .required_vendor_download_size_bytes
-            .max(plan.required_vendor_bytes);
-    }
-    Ok(result)
+    Ok(provider_plan::resolve(catalog, vendor, home)?.description)
 }
 
-fn prepare_discovery_runtime(
+fn import_discovery_runtime(
     catalog: &ModelCatalog,
     vendor: CatalogBackendVendor,
     home: &Path,
-    local_source: Option<&Path>,
+    source: &Path,
     progress: &mut impl FnMut(PullProgress),
 ) -> Result<PreparedBackendRuntimeObjects, BackendActivationError> {
-    let host_abi = BackendHostAbi::current();
-    let Some(bootstrap) = optional_shared_runtime_bootstrap(catalog, vendor, &host_abi)? else {
+    let Some(bootstrap) =
+        optional_shared_runtime_bootstrap(catalog, vendor, &BackendHostAbi::current())?
+    else {
         return Ok(PreparedBackendRuntimeObjects::default());
     };
-    match local_source {
-        Some(source) => crate::pull::prepare_backend_runtime_objects_from_local_path(
-            &bootstrap, source, home, progress,
-        )
-        .map_err(|error| BackendActivationError::Install(error.to_string())),
-        None => prepare_backend_runtime_objects_locked(&bootstrap, home, progress)
-            .map_err(|error| BackendActivationError::Install(error.to_string())),
-    }
+    crate::pull::prepare_backend_runtime_objects_from_local_path(&bootstrap, source, home, progress)
+        .map_err(map_import_pull_error)
 }
 
 fn optional_shared_runtime_bootstrap(
@@ -691,25 +655,14 @@ pub fn import_backend_provider_from_local_path(
     let host_abi = BackendHostAbi::current();
     let (resolved, device_target, mut driver_version) = match vendor {
         CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip => {
-            let runtime =
-                prepare_discovery_runtime(catalog, vendor, home, Some(source), &mut progress)?;
+            let runtime = import_discovery_runtime(catalog, vendor, home, source, &mut progress)?;
             let device = probe_provider_device(vendor, &runtime).map_err(|error| {
                 BackendActivationError::DeviceProbe {
                     code: error.code(),
                     message: error.to_string(),
                 }
             })?;
-            let resolved = resolve_compatible_catalog_backend_pull_for_driver(
-                catalog,
-                vendor,
-                &host_abi,
-                Some(&device.target),
-                Some(&device.driver_api_version),
-            )
-            .map_err(|error| BackendActivationError::NoCatalogMatch {
-                target: device.target.clone(),
-                message: error.to_string(),
-            })?;
+            let resolved = provider_plan::select_device(catalog, vendor, &device)?;
             (resolved, device.target, device.driver_api_version)
         }
         CatalogBackendVendor::Vulkan => {
@@ -739,13 +692,11 @@ pub fn import_backend_provider_from_local_path(
         .map_err(|error| BackendActivationError::Store(error.to_string()))?;
     if vendor == CatalogBackendVendor::Vulkan {
         let proven = prove_installed_backend_pack_locked(catalog, &resolved, &device_target, home)?;
-        if resolved.activation.qualified_driver_version.as_deref()
-            != Some(proven.driver_version.as_str())
-        {
-            return Err(BackendActivationError::Resolution(
-                "live Vulkan driver does not match the signed qualification binding".to_string(),
-            ));
-        }
+        provider_plan::require_live_binding(
+            &resolved,
+            &proven.device_target,
+            &proven.driver_version,
+        )?;
         driver_version = proven.driver_version;
     }
     let size_bytes: u64 = resolved.files.iter().map(|file| file.size_bytes).sum();
@@ -1187,24 +1138,11 @@ fn write_activated_backend_record(
     home: &Path,
     proven: ProvenBackendPack,
 ) -> Result<ActivatedBackendPack, BackendActivationError> {
-    require_catalog_backend_activated(&proven.resolved)?;
-    if proven
-        .resolved
-        .activation
-        .qualified_device_target
-        .as_deref()
-        != Some(proven.device_target.as_str())
-        || proven
-            .resolved
-            .activation
-            .qualified_driver_version
-            .as_deref()
-            != Some(proven.driver_version.as_str())
-    {
-        return Err(BackendActivationError::Resolution(
-            "live target/driver do not match the signed qualification bindings".to_string(),
-        ));
-    }
+    provider_plan::require_live_binding(
+        &proven.resolved,
+        &proven.device_target,
+        &proven.driver_version,
+    )?;
     let resolved = proven.resolved;
     let record = ActivatedBackendPack {
         schema_version: ACTIVATED_BACKEND_SCHEMA_VERSION,
@@ -1402,6 +1340,93 @@ mod tests {
     }
 
     #[test]
+    fn inert_and_revoked_provider_plans_never_probe_or_download() {
+        for vendor in [
+            CatalogBackendVendor::Cuda,
+            CatalogBackendVendor::Hip,
+            CatalogBackendVendor::Vulkan,
+        ] {
+            let mut catalog = provider_catalog(vendor);
+            let home = tempfile::tempdir().unwrap();
+            for state in [
+                CatalogBackendActivationState::PublishedInert,
+                CatalogBackendActivationState::Revoked,
+            ] {
+                catalog.backends[0].activation.state = state;
+                let plan =
+                    provider_plan::resolve_with_probe(&catalog, vendor, home.path(), |_, _| {
+                        panic!("no eligible device")
+                    })
+                    .unwrap();
+                assert_eq!(plan.description.catalog_activated_pack_count, 0);
+                assert_eq!(plan.description.readiness, ProviderReadiness::Blocked);
+                assert_eq!(
+                    plan.description.blocked_reason.as_deref(),
+                    Some("qualification_required")
+                );
+                assert!(plan.description.plan_id.is_none());
+                assert_eq!(plan.description.required_download_size_bytes, 0);
+                assert!(matches!(
+                    plan.prepare(&catalog, home.path(), None, &mut |_| panic!("no download")),
+                    Err(BackendActivationError::NotActivated { .. })
+                ));
+                assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn hip_first_use_reports_the_bounded_signed_runtime_before_any_download() {
+        let mut catalog = provider_catalog(CatalogBackendVendor::Hip);
+        let home = tempfile::tempdir().unwrap();
+        let backend = &mut catalog.backends[0];
+        let mut activation = crate::CatalogBackendActivation {
+            state: CatalogBackendActivationState::Activated,
+            qualification_source_catalog_sha256: Some("1".repeat(64)),
+            hardware_evidence_sha256: Some("2".repeat(64)),
+            qualified_device_target: Some(backend.targets[0].clone()),
+            qualified_driver_version: Some("7.1.0".into()),
+            correctness_matrix_sha256: Some("3".repeat(64)),
+            correctness_receipts_sha256: Some("4".repeat(64)),
+        };
+        backend.activation = activation.clone();
+        let mut other = backend.clone();
+        other.id.push_str("-other");
+        other.targets = vec!["gfx1201".into()];
+        activation.qualified_device_target = Some("gfx1201".into());
+        other.activation = activation;
+        catalog.backends.push(other);
+        let info =
+            describe_backend_provider(&catalog, CatalogBackendVendor::Hip, home.path()).unwrap();
+        assert_eq!(info.catalog_activated_pack_count, 2);
+        assert_eq!(info.readiness, ProviderReadiness::DiscoveryRequired);
+        assert_eq!(
+            info.required_download_size_bytes,
+            catalog.backends[0]
+                .files
+                .iter()
+                .map(|file| file.size_bytes)
+                .sum::<u64>()
+        );
+        assert!(info.required_vendor_download_size_bytes > 0);
+        assert!(info.artifact_fingerprint.is_none());
+        assert!(info.device_target.is_none());
+        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+        let stale = info.plan_id.unwrap();
+        catalog.backends[1].activation.hardware_evidence_sha256 = Some("5".repeat(64));
+        assert!(matches!(
+            prepare_confirmed_backend_provider(
+                &catalog,
+                CatalogBackendVendor::Hip,
+                home.path(),
+                &stale,
+                |_| panic!("no download")
+            ),
+            Err(BackendActivationError::PlanChanged)
+        ));
+    }
+
+    #[test]
     fn shared_plugin_bytes_never_transfer_activation_between_device_targets() {
         for (vendor, prefix, first, other) in [
             (CatalogBackendVendor::Cuda, "cuda", "sm_86", "sm_89"),
@@ -1451,6 +1476,43 @@ mod tests {
                 crate::backend_artifact_fingerprint(&inert)
             );
             let home = tempfile::tempdir().unwrap();
+            if vendor == CatalogBackendVendor::Cuda {
+                let resolve = |target: &str, driver: &str| {
+                    provider_plan::resolve_with_probe(&catalog, vendor, home.path(), |_, _| {
+                        Ok(crate::backend_device_probe::BackendDeviceProof {
+                            target: target.into(),
+                            driver_api_version: driver.into(),
+                        })
+                    })
+                    .unwrap()
+                };
+                let ready = resolve(first, "13.0.0");
+                assert_eq!(ready.description.readiness, ProviderReadiness::Ready);
+                assert_eq!(ready.description.catalog_activated_pack_count, 1);
+                assert_eq!(ready.description.target_pack_count, 2);
+                assert_eq!(ready.description.device_target.as_deref(), Some(first));
+                assert_eq!(
+                    ready.description.artifact_fingerprint,
+                    Some(backend_artifact_fingerprint(&approved))
+                );
+                assert_eq!(ready.description.plan_id.as_ref().unwrap().len(), 64);
+                let mismatched = resolve(first, "13.1.0");
+                assert_eq!(
+                    mismatched.description.blocked_reason.as_deref(),
+                    Some("unqualified_device")
+                );
+                assert!(mismatched.description.plan_id.is_none());
+                let blocked = resolve(other, "13.0.0");
+                assert_eq!(blocked.description.catalog_activated_pack_count, 1);
+                assert_eq!(blocked.description.readiness, ProviderReadiness::Blocked);
+                assert!(blocked.description.plan_id.is_none());
+                assert!(matches!(
+                    ready.prepare(&catalog, home.path(), Some("changed"), &mut |_| panic!(
+                        "no download"
+                    )),
+                    Err(BackendActivationError::PlanChanged)
+                ));
+            }
             for state in [
                 CatalogBackendActivationState::PublishedInert,
                 CatalogBackendActivationState::Revoked,

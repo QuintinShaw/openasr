@@ -50,8 +50,30 @@ JSON file plus a timestamped quotation.
   checks the file against a local verified catalog without fetching metadata.
   An explicit remote catalog also requires its verified cache. A pull without
   `--from` exits with code 4 while offline, even with automatic consent enabled.
-- `openasr skill workflows` and `openasr skill http` print the matching
-  extended guides. The CLI reports its own version at both ends of each guide.
+- `openasr skill workflows`, `openasr skill devices` and `openasr skill http`
+  print the extended guides. The CLI reports its version at both ends. Use
+  `openasr skill --help` to check available topics on earlier builds.
+
+### Optional Windows GPU plugins
+
+Check `openasr backend status --json` for host mode and saved selection.
+On Windows x64 with a `neutral_dynamic` host, use
+`openasr backend plan cuda --json` for NVIDIA. The other providers are
+`hip` and `vulkan`. The plan reads local metadata. A catalog refresh
+requires an explicit `--refresh` and network access.
+
+Review eligibility, any remaining hardware checks, and
+`required_download_size_bytes` with the user. A blocked plan cannot install.
+After approval, pass the exact `plan_id` to
+`openasr backend install cuda --plan-id PLAN_ID --json`.
+Append `--enable` if the user also requested a switch. Use `--offline`
+for a cache-only installation. Plan changes require a fresh review.
+`openasr backend disable` clears the saved selection without removing files.
+Check a new CLI process and an actual transcription to confirm execution.
+
+The shared DLL can include multiple GPU targets. The signed catalog
+authorizes each hardware and driver combination independently. For the
+discovery and verification steps, see [the device guide](../skills/openasr/references/devices.md).
 
 ### Local file batches
 
@@ -63,6 +85,8 @@ openasr transcribe clips/ --model cohere-transcribe-2.0-nano:q4_k \
 Use an installed pack. `--jobs` accepts 1 through 8 for multiple inputs or a directory. The default is one unless the user has [calibrated the installed pack](design/local-calibration.md) on this device. All built-in ASR models can reuse an exclusive runtime for compatible clips up to 30 seconds in the same command. Reading and preparing files can overlap even when the model processes them one at a time. Cohere Transcribe 2 and Nano can also decode multiple rows together. Each clip keeps its own tokens and timestamps. The requested count is an upper bound. Available memory, audio preparation, model support and arrival order can reduce it. Long clips, custom segmentation, speaker identification, subtitle export and unsupported executors keep their usual execution path.
 
 More lanes need extra working memory. A full window can delay the first result, and numerical differences may change a few tokens. Use `--jobs 1` for serial file execution. This option never forces parallel slices within a long recording.
+
+Batch output names use the full input filename plus the format extension. If two inputs in one command would write the same destination, the CLI returns input error 3 before it requests a model or writes any transcript. Use separate output directories for recordings with the same filename. This check also applies with `--continue-on-error`. Use a fresh destination to avoid replacing results from an earlier command. Batch outputs cannot be symbolic links or replace a source recording.
 
 The CLI writes results in input order. A prepared group may already have finished when the first error is reported. By default the CLI preserves earlier outputs and stops before writing later files or dispatching the next group. With `--continue-on-error` it reports failed files, proceeds with the remaining results and exits with an error if any file failed. An input preparation or output write error belongs to that file. A failed shared execution graph can fail every participating clip. The CLI does not replay the failed group on another unapproved device.
 

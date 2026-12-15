@@ -195,6 +195,8 @@ pub enum PullProgress {
 
 #[derive(Debug, Error)]
 pub enum PullError {
+    #[error("the verified backend download plan changed")]
+    BackendPlanChanged,
     #[error("Model pack URL must use https://: {url}")]
     NonHttpsUrl { url: String },
     #[error("Invalid catalog pull target '{field}': {reason}")]
@@ -567,6 +569,27 @@ impl ByteRange {
 
 trait DownloadClient {
     fn open(&mut self, url: &str, range: Option<ByteRange>) -> Result<DownloadResponse, PullError>;
+
+    fn allows_backend_file(&self, _file: &CatalogBackendFile) -> bool {
+        true
+    }
+}
+
+/// A provider may fetch only the content that was missing at confirmation.
+/// Check before starting either the serial or the parallel transfer.
+struct ConfirmedDownloads<'a, C> {
+    client: C,
+    allowed: &'a BTreeSet<String>,
+}
+
+impl<C: DownloadClient> DownloadClient for ConfirmedDownloads<'_, C> {
+    fn open(&mut self, url: &str, range: Option<ByteRange>) -> Result<DownloadResponse, PullError> {
+        self.client.open(url, range)
+    }
+
+    fn allows_backend_file(&self, file: &CatalogBackendFile) -> bool {
+        self.allowed.contains(&file.sha256)
+    }
 }
 
 struct DownloadResponse {
@@ -3274,7 +3297,7 @@ fn models_root_for_paths(paths: &PullPaths) -> PathBuf {
         .to_path_buf()
 }
 
-fn reject_symlink(path: &Path) -> Result<(), PullError> {
+pub(crate) fn reject_symlink(path: &Path) -> Result<(), PullError> {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return Ok(());
     };
@@ -5297,6 +5320,34 @@ fn backend_file_matches(path: &Path, file: &CatalogBackendFile) -> bool {
     })
 }
 
+/// A shared plugin can be present under a different target fingerprint.
+/// Reuse only its signed bytes, never the other pack's marker or activation.
+fn matching_sibling_plugin(install_dir: &Path, file: &CatalogBackendFile) -> Option<PathBuf> {
+    let root = install_dir.parent()?;
+    if Path::new(&file.filename).file_name()? != file.filename.as_str() {
+        return None;
+    }
+    for directory in root.ancestors().take(3) {
+        reject_symlink(directory).ok()?;
+    }
+    // A local cache miss is preferable to scanning an unbounded directory.
+    fs::read_dir(root)
+        .ok()?
+        .take(64)
+        .flatten()
+        .find_map(|entry| {
+            let dir = entry.path();
+            let id = dir.file_name()?.to_str()?;
+            if dir == install_dir || id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            reject_symlink(&dir).ok()?;
+            let source = dir.join(&file.filename);
+            reject_qualification_file_links(&source).ok()?;
+            backend_file_matches(&source, file).then_some(source)
+        })
+}
+
 fn backend_partial_paths(dest: &Path) -> Result<(PathBuf, PathBuf), PullError> {
     let stem = dest
         .file_name()
@@ -5349,7 +5400,16 @@ pub fn backend_pack_download_plan(
     home: impl AsRef<Path>,
     resolved: &ResolvedCatalogBackendPull,
 ) -> Result<BackendPackDownloadPlan, PullError> {
-    let home = home.as_ref();
+    backend_download_plan(home.as_ref(), resolved, None)
+}
+
+/// Display a whole-object bound for a partial. An HTTP server can decline a
+/// range request, and the next signed mirror can have a different ETag.
+pub(crate) fn backend_download_plan(
+    home: &Path,
+    resolved: &ResolvedCatalogBackendPull,
+    mut consent: Option<&mut BTreeSet<String>>,
+) -> Result<BackendPackDownloadPlan, PullError> {
     let mut plan = BackendPackDownloadPlan {
         total_bytes: 0,
         plugin_bytes: 0,
@@ -5383,7 +5443,12 @@ pub fn backend_pack_download_plan(
     let pack_staging = backend_pack_staging_dir(home, resolved)?;
     for file in &resolved.files {
         let dest = match file.role {
-            CatalogBackendFileRole::Plugin => pack_staging.join(&file.filename),
+            CatalogBackendFileRole::Plugin => {
+                if matching_sibling_plugin(&install_dir, file).is_some() {
+                    continue;
+                }
+                pack_staging.join(&file.filename)
+            }
             CatalogBackendFileRole::Runtime | CatalogBackendFileRole::Archive => {
                 if verify_backend_content_object(&backend_content_object_dir(home, file), file)
                     .is_ok()
@@ -5396,6 +5461,9 @@ pub fn backend_pack_download_plan(
         };
         let required = if backend_file_matches(&dest, file) {
             0
+        } else if let Some(allowed) = consent.as_deref_mut() {
+            allowed.insert(file.sha256.clone());
+            file.size_bytes
         } else {
             file.size_bytes
                 .saturating_sub(verified_backend_partial_len(file, &dest))
@@ -5976,6 +6044,15 @@ pub(crate) fn install_backend_pack_locked(
     home: &Path,
     progress: impl FnMut(PullProgress),
 ) -> Result<InstalledBackend, PullError> {
+    install_with_consent_locked(resolved, home, None, progress)
+}
+
+pub(crate) fn install_with_consent_locked(
+    resolved: &ResolvedCatalogBackendPull,
+    home: &Path,
+    allowed: Option<&BTreeSet<String>>,
+    progress: impl FnMut(PullProgress),
+) -> Result<InstalledBackend, PullError> {
     let mut client = HttpDownloadClient::new()?;
     let worker = client.clone();
     let factory =
@@ -5984,6 +6061,16 @@ pub(crate) fn install_backend_pack_locked(
         connections: pull_connections_from_env(),
         factory: &factory,
     };
+    if let Some(allowed) = allowed {
+        return install_backend_pack_with_client_locked(
+            resolved,
+            home,
+            &mut ConfirmedDownloads { client, allowed },
+            progress,
+            Some(&parallel),
+            &PullOptions::default(),
+        );
+    }
     install_backend_pack_with_client_locked(
         resolved,
         home,
@@ -6503,9 +6590,10 @@ fn prepare_qualification_archive<C: DownloadClient>(
 pub(crate) fn prepare_backend_runtime_objects_locked(
     resolved: &ResolvedCatalogBackendPull,
     home: &Path,
+    allowed: &BTreeSet<String>,
     mut progress: impl FnMut(PullProgress),
 ) -> Result<PreparedBackendRuntimeObjects, PullError> {
-    let mut client = HttpDownloadClient::new()?;
+    let client = HttpDownloadClient::new()?;
     let worker = client.clone();
     let factory =
         move || -> Result<BoxedDownloadClient, PullError> { Ok(Box::new(worker.clone())) };
@@ -6516,7 +6604,7 @@ pub(crate) fn prepare_backend_runtime_objects_locked(
     prepare_backend_runtime_objects_with_client(
         resolved,
         home,
-        &mut client,
+        &mut ConfirmedDownloads { client, allowed },
         &mut progress,
         Some(&parallel),
     )
@@ -6558,6 +6646,34 @@ fn prepare_backend_runtime_objects_with_client<C: DownloadClient>(
     progress: &mut impl FnMut(PullProgress),
     parallel: Option<&ParallelDownloadConfig>,
 ) -> Result<PreparedBackendRuntimeObjects, PullError> {
+    backend_runtime_objects(resolved, home, |file| {
+        ensure_backend_content_object(
+            client,
+            file,
+            home,
+            progress,
+            parallel,
+            &PullOptions::default(),
+        )
+    })
+}
+
+/// Provider descriptions may inspect an existing runtime but must not
+/// materialize staging files or fetch a dependency to identify a device.
+pub(crate) fn cached_backend_runtime_objects(
+    resolved: &ResolvedCatalogBackendPull,
+    home: &Path,
+) -> Result<PreparedBackendRuntimeObjects, PullError> {
+    backend_runtime_objects(resolved, home, |file| {
+        verify_backend_content_object(&backend_content_object_dir(home, file), file)
+    })
+}
+
+fn backend_runtime_objects(
+    resolved: &ResolvedCatalogBackendPull,
+    home: &Path,
+    mut object_for: impl FnMut(&CatalogBackendFile) -> Result<BackendContentObject, PullError>,
+) -> Result<PreparedBackendRuntimeObjects, PullError> {
     let mut dependency_dirs = BTreeSet::new();
     let mut verified_files = Vec::new();
     let mut saw_runtime = false;
@@ -6565,14 +6681,7 @@ fn prepare_backend_runtime_objects_with_client<C: DownloadClient>(
         match file.role {
             CatalogBackendFileRole::Runtime | CatalogBackendFileRole::Archive => {
                 saw_runtime = true;
-                let object = ensure_backend_content_object(
-                    client,
-                    file,
-                    home,
-                    progress,
-                    parallel,
-                    &PullOptions::default(),
-                )?;
+                let object = object_for(file)?;
                 let payload = backend_content_object_dir(home, file).join("payload");
                 for materialized in &object.files {
                     let relative = Path::new(&materialized.relative_path);
@@ -6696,6 +6805,35 @@ fn install_backend_pack_with_client_locked<C: DownloadClient>(
         let materialized_files = match file.role {
             CatalogBackendFileRole::Plugin => {
                 let dest = staging_dir.join(&file.filename);
+                if !backend_file_matches(&dest, file)
+                    && let Some(source) = matching_sibling_plugin(&dir, file)
+                {
+                    // Create a separate inode. Mutating one target must not
+                    // change a DLL already verified for a different target.
+                    reject_symlink(&dest)?;
+                    if dest.is_file() {
+                        fs::remove_file(&dest).map_err(|source| PullError::Io {
+                            path: dest.clone(),
+                            source,
+                        })?;
+                    }
+                    let mut input = File::open(&source).map_err(|error| PullError::Io {
+                        path: source,
+                        source: error,
+                    })?;
+                    File::create_new(&dest)
+                        .and_then(|mut out| io::copy(&mut input, &mut out))
+                        .map_err(|source| PullError::Io {
+                            path: dest.clone(),
+                            source,
+                        })?;
+                    if !backend_file_matches(&dest, file) {
+                        return Err(PullError::InvalidTarget {
+                            field: "backend.files",
+                            reason: "shared plugin changed while staging".into(),
+                        });
+                    }
+                }
                 download_backend_file(client, file, &dest, &mut progress, parallel, options)?;
                 preflight_backend_file(&dest, backend_file_format(file.role)?)?;
                 vec![InstalledBackendMaterializedFile {
@@ -7544,6 +7682,9 @@ fn download_backend_file<C: DownloadClient>(
 ) -> Result<(), PullError> {
     if backend_file_matches(dest, file) {
         return Ok(());
+    }
+    if !client.allows_backend_file(file) {
+        return Err(PullError::BackendPlanChanged);
     }
     if file.url.starts_with("file://") {
         let local_path = file.url.strip_prefix("file://").unwrap_or(&file.url);

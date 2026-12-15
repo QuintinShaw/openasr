@@ -2874,6 +2874,20 @@ impl NativeExecutionServices {
         self.scope_id
     }
 
+    pub(crate) fn preview_file_family(
+        model: &crate::CatalogModel,
+    ) -> Option<crate::GgmlFamilyAdapterDescriptor> {
+        let mut matches = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+            .descriptors()
+            .iter()
+            .filter(|row| row.identity.catalog_family_id == model.family);
+        let family = matches.next()?.ggml_family_adapter_descriptor();
+        if matches.next().is_some() || model.kind != crate::CatalogModelKind::AsrModel {
+            return None;
+        }
+        Some(family)
+    }
+
     /// Preview the existing Auto policy without opening a model, admitting
     /// memory, or loading an optional backend. Uses the same typed descriptor
     /// and executor capabilities as native inference. The verified pack and
@@ -2883,14 +2897,7 @@ impl NativeExecutionServices {
         model: &crate::CatalogModel,
         inventory: &[crate::EnumeratedComputeDevice],
     ) -> Option<(crate::device::execution_policy::ExecutionPlan, usize)> {
-        let mut matches = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
-            .descriptors()
-            .iter()
-            .filter(|row| row.identity.catalog_family_id == model.family);
-        let family = matches.next()?.ggml_family_adapter_descriptor();
-        if matches.next().is_some() || model.kind != crate::CatalogModelKind::AsrModel {
-            return None;
-        }
+        let family = Self::preview_file_family(model)?;
         let plan = self
             .policy_resolver()
             .resolve(

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import release_metadata
 from backend_catalog import artifact_fingerprint
 from backend_target_identity import (
     is_cuda_qualification_target,
@@ -160,6 +161,10 @@ def _read_checksums(path: Path) -> dict[str, str]:
                 f"{path}:{line_number} has an unsafe/duplicate filename"
             )
         checksums[filename] = digest
+    try:
+        release_metadata.add_pack_checksums(path, checksums)
+    except (OSError, ValueError) as error:
+        raise EvidenceError(f"invalid attested catalog metadata: {error}") from error
     return checksums
 
 
