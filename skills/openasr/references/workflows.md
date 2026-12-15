@@ -8,6 +8,7 @@ before downloading. Obtain separate acceptance of any restricted license.
 ## Quick decision guide
 
 - One-off file/batch transcription -> `openasr transcribe`.
+- Device choice, batch tuning or Windows GPU plugins -> `openasr skill devices`.
 - Existing manuscript onto audio (word/segment timeline, SRT/VTT) -> `openasr align`.
 - Live microphone or system-audio capture -> `openasr live`.
 - "What models do I have / can I get" -> `openasr list` / `openasr search`.

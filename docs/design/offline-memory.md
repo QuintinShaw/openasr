@@ -39,6 +39,45 @@ The estimate uses the tighter available budget for RAM and device memory. On uni
 
 With `OPENASR_TIMING=1`, compare the ceiling in `stage=offline_window`, files dispatched in `stage=file_window`, and actual decoder rows in `stage=cohere_v2_decode_batch`. A window of eight files can still have a decoder width of one. Measure throughput separately.
 
+## Compare execution strategies
+
+Use the [family audit](../model-audits/TEMPLATE.md) to record a decision for
+each distinct execution path. Pick representative packs and check another
+size or quant when it changes the kernel, memory layout or execution plan.
+
+1. Pin the commit, compiler flags, pack digest, hardware, driver, backend,
+   ordered audio IDs and decoding options. Start with `--jobs 1`, then run
+   the current file window and change one thing per candidate. Include
+   unequal lengths and a partial last window. Keep the long-audio chunk
+   limit fixed. Compare one process at a time on an otherwise idle device.
+2. Measure where time goes before choosing a candidate. For autoregressive
+   decoders, try joint token steps with independent KV rows. For an LLM
+   decoder, separate prefill from generation and measure active-slot refill.
+   For CTC, time the encoder, output projection and frame reduction. For
+   transducers, separate encoding from predictor and joint steps. For a
+   hybrid decoder, measure first-pass search and rescoring separately.
+   A stage already batched within one file may gain little across files.
+3. Record actual group sizes at the operator or decoder, as well as file
+   windows, retries and fallback. Check owner and binding lifetimes as above.
+   Compare peak process RSS and dedicated device memory in MiB. On unified
+   memory report the shared footprint separately to avoid double counting.
+   Check order, cancellation, per-file errors, independent state and reuse
+   after the last partial group.
+4. Compare each output to serial, including text, timestamps, blanks and
+   truncation flags. Report WER or CER against the same labeled references
+   and investigate every difference. A matching transcript on a tiny sample
+   cannot establish general accuracy. For timing, alternate run order and
+   report medians of repeated trials, time to first result, end-to-end RTF
+   (wall seconds divided by total audio seconds) and warm throughput over
+   the same remaining files. Keep pack downloads outside the timed command.
+5. Use `openasr recommend --model <id>:<quant> --calibrate --json` on the
+   installed pack. Start a fresh CLI process, transcribe held-out files
+   without forcing a device or job count, and compare the choice with actual
+   dispatch. Check uncalibrated and memory-constrained behavior. Only retain
+   a faster path when the gain is reproducible, output quality and memory
+   checks pass, and it justifies the additional maintenance. Record rejected
+   candidates, the reason and what evidence would change the decision.
+
 ### Verification on the 2026-12-14 catalog
 
 The 78 public ASR packs used three policies. The trace showed 35 pooled, 37 capacity-keyed and six shared-decoder packs. Only the six Cohere Transcribe 2 and Nano packs combined decoder rows. A larger file window alone does not imply a throughput gain.

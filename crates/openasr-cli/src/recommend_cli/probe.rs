@@ -391,7 +391,7 @@ pub(super) fn measure(
                     continue 'window;
                 }
                 rtf = rtf.max(elapsed / audio_span);
-                if !profile::improves_throughput(rtf, trial.choose(count).rtf) {
+                if !profile::improves_throughput(rtf, trial.serial_rtf) {
                     continue 'window;
                 }
             }

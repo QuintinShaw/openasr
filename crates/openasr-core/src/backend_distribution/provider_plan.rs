@@ -1,0 +1,297 @@
+//! Resolve the provider before a shell asks for permission to download it.
+//! A plan id is a stale-view check, never a substitute for catalog verification.
+use super::*;
+use crate::{
+    ResolvedCatalogBackendPull as Pack,
+    backend_device_probe::{BackendDeviceProbeError, BackendDeviceProof},
+    pull::{backend_download_plan, cached_backend_runtime_objects, install_with_consent_locked},
+};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderReadiness {
+    #[default]
+    Blocked,
+    Ready,
+    DiscoveryRequired,
+    VerificationRequired,
+}
+
+pub(super) struct ProviderPlan {
+    pub description: BackendProviderDescription,
+    selection: Result<Selection, BackendActivationError>,
+    allowed: BTreeSet<String>,
+}
+
+enum Selection {
+    Device(Pack, BackendDeviceProof),
+    HipBootstrap(Pack),
+    Vulkan(Pack),
+}
+
+fn device_proof(
+    probe: impl FnOnce() -> Result<BackendDeviceProof, BackendDeviceProbeError>,
+) -> Result<BackendDeviceProof, BackendActivationError> {
+    probe().map_err(|error| BackendActivationError::DeviceProbe {
+        code: error.code(),
+        message: error.to_string(),
+    })
+}
+
+pub(super) fn require_live_binding(
+    pack: &Pack,
+    target: &str,
+    driver: &str,
+) -> Result<(), BackendActivationError> {
+    require_catalog_backend_activated(pack)?;
+    if !catalog_backend_accepts_device_target(pack, target)
+        || pack.activation.qualified_device_target.as_deref() != Some(target)
+        || pack.activation.qualified_driver_version.as_deref() != Some(driver)
+    {
+        return Err(BackendActivationError::UnqualifiedDevice);
+    }
+    Ok(())
+}
+
+pub(super) fn select_device(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    device: &BackendDeviceProof,
+) -> Result<Pack, BackendActivationError> {
+    let pack = resolve_compatible_catalog_backend_pull_for_driver(
+        catalog,
+        vendor,
+        &BackendHostAbi::current(),
+        Some(&device.target),
+        Some(&device.driver_api_version),
+    )
+    .map_err(|error| BackendActivationError::NoCatalogMatch {
+        target: device.target.clone(),
+        message: error.to_string(),
+    })?;
+    require_live_binding(&pack, &device.target, &device.driver_api_version)?;
+    Ok(pack)
+}
+
+pub(super) fn resolve(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    home: &Path,
+) -> Result<ProviderPlan, BackendActivationError> {
+    resolve_with_probe(catalog, vendor, home, probe_provider_device)
+}
+
+pub(super) fn resolve_with_probe(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    home: &Path,
+    probe: impl FnOnce(
+        CatalogBackendVendor,
+        &PreparedBackendRuntimeObjects,
+    ) -> Result<BackendDeviceProof, BackendDeviceProbeError>,
+) -> Result<ProviderPlan, BackendActivationError> {
+    let host = BackendHostAbi::current();
+    let mut variants = catalog
+        .backends
+        .iter()
+        .filter(|entry| entry.vendor == vendor && host.is_compatible_with(&entry.host_abi))
+        .map(|entry| resolve_catalog_backend_pull(catalog, &entry.id))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
+    variants.sort_by(|left, right| left.backend_id.cmp(&right.backend_id));
+    let Some(first) = variants.first() else {
+        return Err(BackendActivationError::Resolution(
+            "no host-compatible provider pack is available".into(),
+        ));
+    };
+    let eligible: Vec<_> = variants
+        .iter()
+        .filter(|pack| require_catalog_backend_activated(pack).is_ok())
+        .collect();
+    let mut allowed = BTreeSet::new();
+    let mut info = BackendProviderDescription {
+        schema_version: 1,
+        vendor,
+        host_abi_fingerprint: host.fingerprint.clone(),
+        target_pack_count: variants.len(),
+        catalog_activated_pack_count: eligible.len(),
+        readiness: ProviderReadiness::Blocked,
+        plan_id: None,
+        blocked_reason: None,
+        device_target: None,
+        driver_version: None,
+        artifact_fingerprint: None,
+        size_bytes: 0,
+        plugin_size_bytes: 0,
+        vendor_size_bytes: 0,
+        required_download_size_bytes: 0,
+        required_plugin_download_size_bytes: 0,
+        required_vendor_download_size_bytes: 0,
+    };
+    let selection = (|| {
+        if eligible.is_empty() {
+            require_catalog_backend_activated(first)?;
+        }
+        match vendor {
+            CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip => {
+                let runtime = match optional_shared_runtime_bootstrap(catalog, vendor, &host)? {
+                    Some(shared) => match cached_backend_runtime_objects(&shared, home) {
+                        Ok(runtime) => runtime,
+                        Err(_) => return Ok(Selection::HipBootstrap(shared)),
+                    },
+                    None => PreparedBackendRuntimeObjects::default(),
+                };
+                let device = device_proof(|| probe(vendor, &runtime))?;
+                info.device_target = Some(device.target.clone());
+                info.driver_version = Some(device.driver_api_version.clone());
+                let pack = select_device(catalog, vendor, &device)?;
+                Ok(Selection::Device(pack, device))
+            }
+            CatalogBackendVendor::Vulkan => {
+                let pack = resolve_compatible_catalog_backend_pull_for_driver(
+                    catalog, vendor, &host, None, None,
+                )
+                .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
+                require_catalog_backend_activated(&pack)?;
+                Ok(Selection::Vulkan(pack))
+            }
+            _ => Err(BackendActivationError::Resolution(
+                "expected a GPU provider".into(),
+            )),
+        }
+    })();
+    let candidates = match &selection {
+        Ok(Selection::Device(pack, _)) => {
+            info.readiness = ProviderReadiness::Ready;
+            vec![pack]
+        }
+        Ok(Selection::Vulkan(pack)) => {
+            info.readiness = ProviderReadiness::VerificationRequired;
+            vec![pack]
+        }
+        Ok(Selection::HipBootstrap(_)) => {
+            // A first HIP install needs the signed runtime to query the driver.
+            // Bound consent to the largest eligible target, never their sum.
+            info.readiness = ProviderReadiness::DiscoveryRequired;
+            eligible
+        }
+        Err(error) => {
+            info.blocked_reason = Some(error.machine_failure_code().into());
+            return Ok(ProviderPlan {
+                description: info,
+                selection,
+                allowed,
+            });
+        }
+    };
+    if let [pack] = candidates.as_slice() {
+        info.artifact_fingerprint = Some(backend_artifact_fingerprint(pack));
+    }
+    let mut identities = Vec::new();
+    for pack in candidates {
+        let plan = backend_download_plan(home, pack, Some(&mut allowed))
+            .map_err(|error| BackendActivationError::Install(error.to_string()))?;
+        info.size_bytes = info.size_bytes.max(plan.total_bytes);
+        info.plugin_size_bytes = info.plugin_size_bytes.max(plan.plugin_bytes);
+        info.vendor_size_bytes = info.vendor_size_bytes.max(plan.vendor_bytes);
+        info.required_download_size_bytes = info
+            .required_download_size_bytes
+            .max(plan.required_download_bytes);
+        info.required_plugin_download_size_bytes = info
+            .required_plugin_download_size_bytes
+            .max(plan.required_plugin_bytes);
+        info.required_vendor_download_size_bytes = info
+            .required_vendor_download_size_bytes
+            .max(plan.required_vendor_bytes);
+        identities.push((
+            backend_artifact_fingerprint(pack),
+            &pack.activation,
+            &pack.files,
+            plan.required_plugin_bytes,
+            plan.required_vendor_bytes,
+        ));
+    }
+    // A complete installed tree can outlive its shared runtime cache. HIP
+    // discovery needs that cache even if an installed target costs zero.
+    if let Ok(Selection::HipBootstrap(shared)) = &selection {
+        let runtime = backend_download_plan(home, shared, Some(&mut allowed))
+            .map_err(|error| BackendActivationError::Install(error.to_string()))?;
+        info.required_vendor_download_size_bytes = runtime.required_vendor_bytes;
+        info.required_download_size_bytes = info
+            .required_plugin_download_size_bytes
+            .checked_add(runtime.required_vendor_bytes)
+            .ok_or_else(|| BackendActivationError::Resolution("backend size overflow".into()))?;
+    }
+    let bytes = serde_json::to_vec(&("provider-plan-v1", &info, identities, &allowed))
+        .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
+    info.plan_id = Some(sha256_hex_bytes(&bytes));
+    Ok(ProviderPlan {
+        description: info,
+        selection,
+        allowed,
+    })
+}
+
+impl ProviderPlan {
+    pub(super) fn prepare(
+        self,
+        catalog: &ModelCatalog,
+        home: &Path,
+        expected_plan_id: Option<&str>,
+        progress: &mut impl FnMut(PullProgress),
+    ) -> Result<ProvenBackendPack, BackendActivationError> {
+        let selected = self.selection?;
+        let info = self.description;
+        if expected_plan_id.is_some() && expected_plan_id != info.plan_id.as_deref() {
+            return Err(BackendActivationError::PlanChanged);
+        }
+        let mut allowed = self.allowed;
+        let install_error = |error| match error {
+            crate::PullError::BackendPlanChanged => BackendActivationError::PlanChanged,
+            other => BackendActivationError::Install(other.to_string()),
+        };
+        let (resolved, device) = match selected {
+            Selection::Device(pack, device) => (pack, device),
+            Selection::HipBootstrap(shared) => {
+                let runtime =
+                    prepare_backend_runtime_objects_locked(&shared, home, &allowed, &mut *progress)
+                        .map_err(install_error)?;
+                // The shared runtime is paid for at most once. A second cache
+                // miss during pack assembly must restart the consent flow.
+                for file in &shared.files {
+                    allowed.remove(&file.sha256);
+                }
+                let device = device_proof(|| probe_provider_device(info.vendor, &runtime))?;
+                let pack = select_device(catalog, info.vendor, &device)?;
+                let remaining = backend_pack_download_plan(home, &pack)
+                    .map_err(|error| BackendActivationError::Install(error.to_string()))?;
+                if remaining.required_vendor_bytes != 0
+                    || remaining.required_plugin_bytes > info.required_plugin_download_size_bytes
+                {
+                    return Err(BackendActivationError::PlanChanged);
+                }
+                (pack, device)
+            }
+            Selection::Vulkan(pack) => {
+                let target = pack
+                    .activation
+                    .qualified_device_target
+                    .as_deref()
+                    .ok_or(BackendActivationError::MissingDeviceProof)?;
+                install_with_consent_locked(&pack, home, Some(&allowed), progress)
+                    .map_err(install_error)?;
+                let proven = prove_installed_backend_pack_locked(catalog, &pack, target, home)?;
+                require_live_binding(&pack, &proven.device_target, &proven.driver_version)?;
+                return Ok(proven);
+            }
+        };
+        install_with_consent_locked(&resolved, home, Some(&allowed), progress)
+            .map_err(install_error)?;
+        Ok(ProvenBackendPack {
+            resolved,
+            device_target: device.target,
+            driver_version: device.driver_api_version,
+        })
+    }
+}

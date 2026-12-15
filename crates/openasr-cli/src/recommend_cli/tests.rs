@@ -90,6 +90,7 @@ fn profile() -> Profile {
         "example:q4_k",
         &"a".repeat(64),
         "key".into(),
+        0.001,
         vec![trial()],
         true,
     )
@@ -97,12 +98,64 @@ fn profile() -> Profile {
 }
 
 #[test]
-fn a_cached_choice_uses_the_same_executable_and_device_key_as_calibration() {
-    let (devices, key) = profile::measured_inventory().expect("local inventory");
+fn executable_fingerprint_still_hashes_every_byte_before_device_details() {
+    use sha2::{Digest, Sha256};
+    use std::io::{Error, Read};
+    let image = (0..=255u8).cycle().take(131_089).collect::<Vec<_>>();
+    for n in [0, 63, 65_535, 65_536, 65_537, image.len()] {
+        let mut key = profile::hash_image(&image[..n]).unwrap();
+        key.update(b"device");
+        let reference = Sha256::new_with_prefix(&image[..n])
+            .chain_update(b"device")
+            .finalize();
+        assert_eq!(key.finish().as_ref(), &reference[..]);
+    }
+    struct InterruptedOnce(bool);
+    impl Read for InterruptedOnce {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::take(&mut self.0) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(0)
+        }
+    }
+    let interrupted = image[..63].chain(InterruptedOnce(true)).chain(&image[63..]);
     assert_eq!(
-        key,
-        profile::fingerprint(&devices).expect("calibration key")
+        profile::hash_image(interrupted).unwrap().finish().as_ref(),
+        &Sha256::digest(&image)[..]
     );
+
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(Error::other("incomplete executable"))
+        }
+    }
+    assert!(profile::hash_image(image.as_slice().chain(Broken)).is_err());
+}
+
+#[test]
+fn a_cached_choice_uses_the_same_executable_and_device_key_as_calibration() {
+    let devices = device_inventory();
+    let mut data = profile();
+    data.fingerprint = profile::fingerprint(&devices).expect("calibration key");
+    let primary = (0, ExecutionPlacement::CpuOnly);
+    let mock = [device(ExecutionProvider::Cpu, 0, None)];
+    let pick = |count| {
+        data.trials[0]
+            .choose_available(count, limits(Some(600)), &mock)
+            .unwrap()
+    };
+    let serial = pick(1);
+    let batch = pick(8);
+    assert!(!data.verified_change(&devices, primary, serial, None));
+    assert!(!data.verified_change(&devices, primary, batch, Some(8)));
+    assert!(data.verified_change(&devices, primary, batch, None));
+    let another_route = (1, ExecutionPlacement::FullDevice);
+    assert!(data.verified_change(&devices, another_route, serial, None));
+    data.fingerprint.push('0');
+    assert!(!data.verified_change(&devices, primary, batch, None));
+    assert!(!data.verified_change(&devices, another_route, serial, None));
 }
 
 #[test]
@@ -122,6 +175,170 @@ fn windows_need_available_memory_and_enough_files_for_a_measured_gain() {
     assert_eq!(budget(Some(1000), Some(800)), Some(720));
     assert_eq!(budget(Some(1000), Some(2000)), Some(1000));
     assert_eq!(budget(Some(1000), None), None);
+}
+
+#[test]
+fn tails_keep_the_selected_route_and_only_use_measured_windows() {
+    let devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let widths = |t: &Trial, budget| {
+        let memory = limits(Some(budget));
+        let first = t.choose_available(13, memory, &devices).unwrap();
+        t.windows_from(first, memory, &devices)
+            .map(|w| w.jobs)
+            .collect::<Vec<_>>()
+    };
+    let mut t = trial();
+    assert_eq!(widths(&t, 600), [8, 4, 1]);
+    assert_eq!(widths(&t, 580), [4, 1]);
+    t.windows.remove(1);
+    assert_eq!(widths(&t, 600), [8, 1]);
+}
+
+#[test]
+fn automatic_windows_must_pay_for_startup_and_an_unfilled_tail() {
+    let gpu = [device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0"))];
+    let mut p = profile();
+    let t = &mut p.trials[0];
+    t.placement = ExecutionPlacement::FullDevice;
+    t.first_seconds = 1.26;
+    t.serial_rtf = 0.0136;
+    t.serial_dedicated_commit_bytes = Some(400);
+    t.windows.truncate(1);
+    t.windows[0].rtf = 0.0121;
+    t.windows[0].dedicated_commit_bytes = Some(410);
+    let choose = |files, jobs| {
+        p.best(files, None, jobs, limits(Some(1000)), &gpu)
+            .unwrap()
+            .jobs
+    };
+    // A repeatable warm speedup can be too small for a single invocation.
+    assert_eq!(choose(8, None), 1);
+    assert_eq!(choose(8, Some(2)), 2);
+    assert_eq!(choose(256, None), 2);
+
+    let cpu = [device(ExecutionProvider::Cpu, 0, None)];
+    let mut p = profile();
+    p.trials[0].windows.retain(|w| w.jobs == 8);
+    p.trials[0].windows[0].rtf = 0.088;
+    let choose = |files| {
+        p.best(files, None, None, limits(Some(1000)), &cpu)
+            .unwrap()
+            .jobs
+    };
+    assert_eq!(choose(8), 8);
+    assert_eq!(choose(15), 1);
+    assert_eq!(choose(16), 8);
+}
+
+#[test]
+fn compare_windows_after_pricing_the_whole_command() {
+    let devices = [device(ExecutionProvider::Cpu, 0, None)];
+    let mut p = profile();
+    p.fingerprint_seconds = 0.20;
+    // Four files save 11% in isolation, but miss the gate after verification.
+    // Eight save 17% over serial and only 7% over the rejected four.
+    p.trials[0].windows[1].rtf = 0.089;
+    p.trials[0].windows[2].rtf = 0.083;
+    let pick = |files, free| {
+        p.best(files, None, None, limits(Some(free)), &devices)
+            .unwrap()
+            .jobs
+    };
+    assert_eq!(pick(4, 600), 1);
+    assert_eq!(pick(8, 600), 8);
+    assert_eq!(pick(8, 580), 1);
+    // For a longer batch four already qualify. Prefer them to a marginal win.
+    assert_eq!(pick(32, 600), 4);
+    assert_eq!(pick(32, 580), 4);
+}
+
+#[test]
+fn only_changes_to_default_execution_pay_for_verification() {
+    let gpu = device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0"));
+    let devices = [gpu, device(ExecutionProvider::Cpu, 1, None)];
+    let mut p = profile();
+    p.fingerprint_seconds = 0.75;
+    let t = &mut p.trials[0];
+    t.placement = ExecutionPlacement::FullDevice;
+    t.first_seconds = 0.66;
+    t.serial_rtf = 0.0092;
+    t.serial_dedicated_commit_bytes = Some(400);
+    t.windows.retain(|w| w.jobs == 8);
+    t.windows[0].rtf = 0.0051;
+    t.windows[0].dedicated_commit_bytes = Some(410);
+    let pick = |p: &Profile, n, jobs| {
+        let c = p.best(n, None, jobs, limits(Some(1000)), &devices).unwrap();
+        (c.device, c.jobs)
+    };
+    assert_eq!(pick(&p, 8, None), (0, 1));
+    assert_eq!(pick(&p, 8, Some(8)), (0, 8));
+    assert_eq!(pick(&p, 32, None), (0, 8));
+
+    // Moving even a single request to another device also needs the full key.
+    let mut cpu = trial();
+    cpu.device = 1;
+    cpu.first_seconds = 0.35;
+    cpu.serial_rtf = 0.03;
+    cpu.windows.clear();
+    p.trials.push(cpu);
+    assert_eq!(pick(&p, 1, None), (0, 1));
+    p.fingerprint_seconds = 0.01;
+    assert_eq!(pick(&p, 1, None), (1, 1));
+    p.fingerprint_seconds = -0.1;
+    assert!(!p.valid(devices.len()));
+}
+
+#[test]
+fn a_saved_speedup_still_needs_room_for_a_cold_file_window() {
+    let home = tempfile::tempdir().unwrap();
+    let catalog = openasr_core::load_embedded_signed_catalog(home.path()).unwrap();
+    let model = catalog
+        .models
+        .iter()
+        .find(|m| m.id == "cohere-transcribe-2.0-nano")
+        .unwrap();
+    let services = NativeExecutionServices::for_local_process().unwrap();
+    let mut devices = [device(ExecutionProvider::Cpu, 0, None)];
+    devices[0].memory = None;
+    let pack = 402_058_176;
+    let pick = |free| {
+        let mut p = profile();
+        p.restrict_windows(&services, model, pack, &devices, free);
+        let limits = forecast::Limits {
+            pack_bytes: pack,
+            ..limits(free)
+        };
+        p.best(8, None, None, limits, &devices).map(|c| c.jobs)
+    };
+    // The measured peak alone fits. The model, headroom and workspaces
+    // must fit together before we can expect a grouped invocation.
+    assert_eq!(pick(Some(1 << 30)), Some(1));
+    assert_eq!(pick(Some(2 << 30)), Some(4));
+    assert_eq!(pick(Some(4 << 30)), Some(8));
+    assert_eq!(pick(None), None);
+}
+
+#[test]
+fn a_fast_full_batch_cannot_hide_an_expensive_tail() {
+    let devices = [
+        device(ExecutionProvider::Cpu, 0, None),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    let mut p = profile();
+    p.trials[0].windows.retain(|w| w.jobs == 8);
+    let mut steady = trial();
+    steady.device = 1;
+    steady.windows.clear();
+    steady.serial_rtf = 0.070;
+    p.trials.push(steady);
+    let choose = |n| {
+        p.best(n, None, None, limits(Some(1000)), &devices)
+            .unwrap()
+            .device
+    };
+    assert_eq!(choose(8), 0);
+    assert_eq!(choose(15), 1);
+    assert_eq!(choose(16), 0);
 }
 
 #[test]
@@ -389,6 +606,37 @@ fn measured_routing_keeps_pack_and_reference_memory_floors() {
         w.dedicated_commit_bytes = Some(450);
     }
     check(&p, &gpu, Some(4 << 30));
+}
+
+#[test]
+fn manual_jobs_price_the_measured_width_and_its_actual_tail() {
+    let devices = [
+        device(ExecutionProvider::Metal, 0, None),
+        device(ExecutionProvider::Cpu, 1, None),
+    ];
+    let mut p = profile();
+    let t = &mut p.trials[0];
+    t.placement = ExecutionPlacement::FullDevice;
+    t.windows[1].rtf = 0.050;
+    t.windows[2].rtf = 0.055;
+    let mut cpu = trial();
+    cpu.device = 1;
+    cpu.windows.clear();
+    cpu.serial_rtf = 0.060;
+    p.trials.push(cpu);
+    let choose = |files, jobs, memory| {
+        let c = p
+            .best(files, None, jobs, limits(Some(memory)), &devices)
+            .unwrap();
+        (c.device, c.jobs)
+    };
+    assert_eq!(choose(8, None, 600), (0, 4));
+    assert_eq!(choose(8, Some(8), 600), (0, 8));
+    assert_eq!(choose(8, Some(8), 580), (1, 1));
+    assert_eq!(choose(4, Some(8), 600), (0, 4));
+    // Four remaining files have a measured rate. Three do not.
+    assert_eq!(choose(12, Some(8), 600), (0, 8));
+    assert_eq!(choose(11, Some(8), 600), (1, 1));
 }
 
 #[test]

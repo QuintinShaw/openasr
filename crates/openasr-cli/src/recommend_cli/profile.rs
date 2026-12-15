@@ -4,8 +4,10 @@ use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
-    io::Read,
+    env,
+    fmt::Write,
+    fs,
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -45,6 +47,7 @@ pub(super) struct Profile {
     pub pack_sha256: String,
     pub measured_at: u64,
     pub fingerprint: String,
+    pub fingerprint_seconds: f64,
     pub trials: Vec<Trial>,
     pub complete: bool,
 }
@@ -63,52 +66,49 @@ fn now() -> Option<u64> {
     Some(SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs())
 }
 
-fn hash_executable() -> Result<Sha256> {
-    let mut key = Sha256::new();
-    std::io::copy(&mut fs::File::open(env::current_exe()?)?, &mut key)?;
-    Ok(key)
+// Large CUDA executables can dominate short commands on x86 hosts without
+// SHA extensions. Reuse the optimized SHA-256 implementation linked for TLS.
+pub(super) fn hash_image(reader: impl Read) -> std::io::Result<ring::digest::Context> {
+    let mut key = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut input = BufReader::with_capacity(64 * 1024, reader);
+    loop {
+        let chunk = match input.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if chunk.is_empty() {
+            return Ok(key);
+        }
+        key.update(chunk);
+        let n = chunk.len();
+        input.consume(n);
+    }
 }
 
 pub(super) fn fingerprint(devices: &[EnumeratedComputeDevice]) -> Result<String> {
-    finish_fingerprint(hash_executable()?, devices)
-}
-
-// A cache hit needs both a fresh inventory and a full hash of this executable.
-// Keep device discovery on the calling thread. The worker reads only the
-// executable, and must finish before any saved choice can be applied.
-pub(super) fn measured_inventory() -> Option<(Vec<EnumeratedComputeDevice>, String)> {
-    std::thread::scope(|scope| {
-        let reader = std::thread::Builder::new().spawn_scoped(scope, hash_executable);
-        let devices = device_inventory();
-        let key = match reader {
-            Ok(worker) => worker.join().ok()?.ok()?,
-            Err(_) => hash_executable().ok()?,
-        };
-        let fingerprint = finish_fingerprint(key, &devices).ok()?;
-        Some((devices, fingerprint))
-    })
-}
-
-fn finish_fingerprint(mut key: Sha256, devices: &[EnumeratedComputeDevice]) -> Result<String> {
+    let mut key = hash_image(fs::File::open(env::current_exe()?)?)?;
     #[cfg(target_os = "linux")]
     if devices
         .iter()
         .any(|d| d.provider == ExecutionProvider::Cuda)
     {
-        key.update(fs::read("/proc/driver/nvidia/version")?);
+        key.update(&fs::read("/proc/driver/nvidia/version")?);
     }
-    key.update(format!(
-        "{:?}",
-        (
-            env!("CARGO_PKG_VERSION"),
-            env::consts::ARCH,
-            openasr_core::host_cpu_model(),
-            openasr_core::host_os_name_and_version(),
-            openasr_core::host_total_memory_bytes(),
-            std::thread::available_parallelism()?,
-            openasr_core::device::execution_policy::file_device_fingerprint(devices),
+    key.update(
+        format!(
+            "{:?}",
+            (
+                env!("CARGO_PKG_VERSION"),
+                env::consts::ARCH,
+                openasr_core::host_cpu_model(),
+                openasr_core::host_os_name_and_version(),
+                openasr_core::host_total_memory_bytes(),
+                std::thread::available_parallelism()?,
+                openasr_core::device::execution_policy::file_device_fingerprint(devices),
+            )
         )
-    ));
+        .as_bytes(),
+    );
     let mut settings = env::vars_os()
         .filter(|(name, _)| {
             let name = name.to_string_lossy();
@@ -128,8 +128,12 @@ fn finish_fingerprint(mut key: Sha256, devices: &[EnumeratedComputeDevice]) -> R
         })
         .collect::<Vec<_>>();
     settings.sort();
-    key.update(format!("{settings:?}"));
-    Ok(format!("{:x}", key.finalize()))
+    key.update(format!("{settings:?}").as_bytes());
+    let mut result = String::with_capacity(64);
+    for byte in key.finish().as_ref() {
+        write!(result, "{byte:02x}")?;
+    }
+    Ok(result)
 }
 
 fn cache_path(home: &Path, pull: &str) -> PathBuf {
@@ -166,14 +170,34 @@ impl Trial {
             })
     }
 
-    pub fn choose_available(
+    fn available(
         &self,
-        files: usize,
         limits: forecast::Limits<'_>,
         devices: &[EnumeratedComputeDevice],
-    ) -> Option<Choice> {
-        let device = devices.get(self.device)?;
-        let fits = |c: Choice| {
+    ) -> impl Iterator<Item = Choice> {
+        let serial = Choice {
+            device: self.device,
+            rtf: self.serial_rtf,
+            jobs: 1,
+            rss: self.serial_peak_rss_bytes,
+            placement: self.placement,
+            dedicated_commit: self.serial_dedicated_commit_bytes,
+        };
+        let windows = self
+            .windows
+            .iter()
+            .filter(|w| improves_throughput(w.rtf, self.serial_rtf))
+            .map(move |w| Choice {
+                rtf: w.rtf,
+                jobs: w.jobs,
+                rss: w.peak_rss_bytes,
+                dedicated_commit: w.dedicated_commit_bytes,
+                ..serial
+            });
+        std::iter::once(serial).chain(windows).filter(move |c| {
+            let Some(device) = devices.get(self.device) else {
+                return false;
+            };
             !probe::excessive_growth(self.serial_peak_rss_bytes, c.rss)
                 && (!discrete(device)
                     || !probe::excessive_growth(
@@ -185,38 +209,108 @@ impl Trial {
                     self.serial_peak_rss_bytes.max(c.rss),
                     self.serial_dedicated_commit_bytes.max(c.dedicated_commit),
                 ) == Some(true)
-        };
-        let mut choice = self.choose(files);
-        while !fits(choice) && choice.jobs > 1 {
-            choice = self.choose(usize::from(choice.jobs - 1));
-        }
-        fits(choice).then_some(choice)
+        })
     }
 
-    pub fn choose(&self, files: usize) -> Choice {
-        let mut best = Choice {
-            device: self.device,
-            rtf: self.serial_rtf,
-            jobs: 1,
-            rss: self.serial_peak_rss_bytes,
-            placement: self.placement,
-            dedicated_commit: self.serial_dedicated_commit_bytes,
+    pub fn choose_available(
+        &self,
+        files: usize,
+        limits: forecast::Limits<'_>,
+        devices: &[EnumeratedComputeDevice],
+    ) -> Option<Choice> {
+        self.available(limits, devices)
+            .filter(|c| usize::from(c.jobs) <= files)
+            .min_by(|a, b| a.rtf.total_cmp(&b.rtf))
+    }
+
+    /// Walk the smaller admitted windows on this route, ending at serial.
+    /// The same sequence prices an incomplete group and dispatches it.
+    pub(super) fn windows_from(
+        &self,
+        first: Choice,
+        limits: forecast::Limits<'_>,
+        devices: &[EnumeratedComputeDevice],
+    ) -> impl Iterator<Item = Choice> {
+        std::iter::successors(Some(first), move |c| {
+            if c.jobs <= 1 {
+                return None;
+            }
+            self.choose_available(usize::from(c.jobs - 1), limits, devices)
+        })
+    }
+
+    /// Compare a whole invocation with serial work on the same device.
+    /// Never read ahead just to estimate a folder's duration.
+    pub(super) fn for_invocation(
+        &self,
+        files: usize,
+        audio_seconds: Option<f64>,
+        jobs: Option<u8>,
+        profile: &Profile,
+        limits: forecast::Limits<'_>,
+        devices: &[EnumeratedComputeDevice],
+    ) -> Option<(Choice, f64)> {
+        let mut choices = self.available(limits, devices);
+        let serial_choice = choices.next().filter(|c| c.jobs == 1)?;
+        let seconds = audio_seconds
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(self.probe_seconds * files as f64);
+        let startup = if profile.include_startup(devices) {
+            (self.restart_seconds.unwrap_or(self.first_seconds)
+                - self.serial_rtf * self.probe_seconds)
+                .max(0.0)
+        } else {
+            0.0
         };
-        // Require a material and repeatable gain. Prefer fewer jobs when
-        // two windows are close. Never infer a speedup for an untested width.
-        for w in &self.windows {
-            if usize::from(w.jobs) <= files && improves_throughput(w.rtf, best.rtf) {
-                best = Choice {
-                    device: self.device,
-                    rtf: w.rtf,
-                    jobs: w.jobs,
-                    rss: w.peak_rss_bytes,
-                    placement: self.placement,
-                    dedicated_commit: w.dedicated_commit_bytes,
-                };
+        // The first trial follows Auto's primary route. Keeping it serial
+        // (or honoring a manual width) doesn't need an executable scan.
+        // Any route change and any automatic batch pay for one scan in total.
+        let primary = profile.trials.first()?;
+        let verified = startup + profile.fingerprint_seconds;
+        let setup = if (self.device, self.placement) == (primary.device, primary.placement) {
+            startup
+        } else {
+            verified
+        };
+        let serial = setup + self.serial_rtf * seconds;
+        if files <= 1 || jobs == Some(1) {
+            return Some((serial_choice, serial));
+        }
+        if let Some(cap) = jobs {
+            // A manual limit reaches the executor unchanged. Price full groups
+            // and their final partial group at their own measured widths only.
+            let width = files.min(usize::from(cap).max(1));
+            let exact = |n| {
+                self.available(limits, devices)
+                    .find(|c| usize::from(c.jobs) == n)
+                    .unwrap_or(serial_choice)
+            };
+            let first = exact(width);
+            let tail = files % width;
+            let cost = (files - tail) as f64 * first.rtf + tail as f64 * exact(tail).rtf;
+            return Some((first, setup + cost * seconds / files as f64));
+        }
+        // Compare each measured width with the best *eligible* command.
+        // A smaller group can win when warm but miss the command-level gate.
+        let mut best = (serial_choice, serial);
+        for first in choices.take_while(|c| usize::from(c.jobs) <= files) {
+            let mut remaining = files;
+            let mut cost = 0.0;
+            for c in self.windows_from(first, limits, devices) {
+                let tail = remaining % usize::from(c.jobs);
+                cost += (remaining - tail) as f64 * c.rtf;
+                remaining = tail;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            let elapsed =
+                verified + (cost + remaining as f64 * self.serial_rtf) * seconds / files as f64;
+            if improves_throughput(elapsed, best.1) {
+                best = (first, elapsed);
             }
         }
-        best
+        Some(best)
     }
 }
 
@@ -225,6 +319,7 @@ impl Profile {
         pull: &str,
         sha: &str,
         key: String,
+        fingerprint_seconds: f64,
         trials: Vec<Trial>,
         complete: bool,
     ) -> Result<Self> {
@@ -237,6 +332,7 @@ impl Profile {
             pack_sha256: sha.to_owned(),
             measured_at: now().context("System clock unavailable")?,
             fingerprint: key,
+            fingerprint_seconds,
             trials,
             complete,
         })
@@ -289,7 +385,11 @@ impl Profile {
     }
 
     pub fn matches(&self, key: &str, count: usize) -> bool {
-        self.fingerprint == key
+        self.fingerprint == key && self.valid(count)
+    }
+
+    pub(super) fn valid(&self, count: usize) -> bool {
+        positive(self.fingerprint_seconds)
             && !self.trials.is_empty()
             && (self.complete || self.trials.len() == 1)
             && self.trials.len() <= MAX_DEVICES
@@ -298,6 +398,37 @@ impl Profile {
                     && self.trials[0].probe_seconds == t.probe_seconds
                     && self.trials[..i].iter().all(|prev| prev.device != t.device)
             })
+    }
+
+    /// Limit this invocation only. Keep the on-disk observations for when
+    /// memory becomes available again.
+    pub(super) fn restrict_windows(
+        &mut self,
+        services: &NativeExecutionServices,
+        model: &CatalogModel,
+        pack_bytes: u64,
+        devices: &[EnumeratedComputeDevice],
+        host_free: Option<u64>,
+    ) {
+        for t in self.trials.iter_mut().filter(|t| !t.windows.is_empty()) {
+            let cap = devices.get(t.device).map_or(1, |device| {
+                services.preview_file_capacity(model, pack_bytes, device, host_free)
+            });
+            t.windows.retain(|w| usize::from(w.jobs) <= cap);
+        }
+    }
+
+    /// No executable scan is needed to keep ordinary Auto behavior. A hint
+    /// that changes the route or automatic width still needs the full key.
+    pub(super) fn verified_change(
+        &self,
+        devices: &[EnumeratedComputeDevice],
+        primary: Route,
+        selected: Choice,
+        jobs: Option<u8>,
+    ) -> bool {
+        ((selected.device, selected.placement) != primary || (jobs.is_none() && selected.jobs > 1))
+            && fingerprint(devices).is_ok_and(|key| key == self.fingerprint)
     }
 
     /// Recompute coverage from today's Auto policy, even for a cache file
@@ -324,6 +455,14 @@ impl Profile {
         })
     }
 
+    // Discrete device setup can dominate a short invocation. On unified
+    // memory our warm measurements predict the faster route more reliably.
+    fn include_startup(&self, devices: &[EnumeratedComputeDevice]) -> bool {
+        self.trials
+            .iter()
+            .any(|t| devices.get(t.device).is_some_and(discrete))
+    }
+
     pub fn best(
         &self,
         files: usize,
@@ -332,35 +471,9 @@ impl Profile {
         limits: forecast::Limits<'_>,
         devices: &[EnumeratedComputeDevice],
     ) -> Option<Choice> {
-        let probe = self.trials.first()?.probe_seconds;
-        // A folder stays lazy. Never read ahead to estimate its total duration.
-        let seconds = audio_seconds
-            .filter(|s| s.is_finite() && *s > 0.0)
-            .unwrap_or(probe * files as f64);
-        let limit = jobs.map_or(files, |n| files.min(usize::from(n)));
-        let include_startup = self
-            .trials
-            .iter()
-            .any(|t| devices.get(t.device).is_some_and(discrete));
         self.trials
             .iter()
-            .filter_map(|t| {
-                let mut choice = t.choose_available(limit, limits, devices)?;
-                // A manual limit is passed to the executor unchanged. An
-                // untested width cannot claim the gain of a smaller batch.
-                if jobs.is_some() && usize::from(choice.jobs) != limit {
-                    choice = t.choose_available(1, limits, devices)?;
-                }
-                // Discrete GPU initialization can dominate a short invocation.
-                // On unified memory, first-run timing was less predictive than warm RTF.
-                let setup = if include_startup {
-                    (t.restart_seconds.unwrap_or(t.first_seconds) - t.serial_rtf * probe).max(0.0)
-                } else {
-                    0.0
-                };
-                let elapsed = setup + choice.rtf * seconds;
-                Some((choice, elapsed))
-            })
+            .filter_map(|t| t.for_invocation(files, audio_seconds, jobs, self, limits, devices))
             .reduce(|a, b| if b.1 < a.1 * 0.95 { b } else { a })
             .map(|(choice, _)| choice)
     }

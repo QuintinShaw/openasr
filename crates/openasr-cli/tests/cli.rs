@@ -336,6 +336,7 @@ fn agent_skill_is_version_bound_and_needs_no_model_home() {
         (vec!["skill"], "openasr list --json"),
         (vec!["skill", "workflows"], "openasr align"),
         (vec!["skill", "http"], "/v1/audio/transcriptions"),
+        (vec!["skill", "devices"], "openasr backend plan"),
     ] {
         let result = openasr_with_home(&unusable_home)
             .args(args)
@@ -350,6 +351,90 @@ fn agent_skill_is_version_bound_and_needs_no_model_home() {
                 .ends_with(&format!("[openasr:skill] end {version}"))
         );
     }
+}
+
+#[test]
+fn agent_offline_policy_extends_to_the_desktop_protocol() {
+    let tmp = tempfile::tempdir().unwrap();
+    for args in [
+        ["install", "untrusted"],
+        ["install-activate", "untrusted"],
+        ["install-activate-provider", "cuda"],
+        ["prepare-provider", "hip"],
+    ] {
+        openasr_with_home(tmp.path())
+            .env("OPENASR_OFFLINE", "1")
+            .env("OPENASR_ASSUME_YES", "1")
+            .arg("__openasr-backend-plugin")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Offline mode requires a confirmed cached provider plan",
+            ));
+    }
+    assert!(!tmp.path().join("backends/active.json").exists());
+}
+
+#[test]
+fn agent_backend_status_is_local_and_install_requires_a_plan_even_with_assume_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = format!("http://{}/catalog.json", listener.local_addr().unwrap());
+    let output = openasr_with_home(home)
+        .env("OPENASR_CATALOG_URL", &source)
+        .args(["backend", "status", "--json"])
+        .assert()
+        .success();
+    let status: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(status["schema_version"], 1);
+    assert!(matches!(
+        status["host_mode"].as_str(),
+        Some("legacy_static" | "neutral_dynamic")
+    ));
+    assert!(status["activated"].is_null());
+    for args in [
+        &["backend", "install", "cuda", "--enable"][..],
+        &["backend", "install", "hip", "--json"],
+        &["backend", "plan", "unknown"],
+        &["backend", "prepare-qualification", "test"],
+    ] {
+        openasr_with_home(home)
+            .env("OPENASR_CATALOG_URL", &source)
+            .env("OPENASR_ASSUME_YES", "1")
+            .args(args)
+            .assert()
+            .code(2);
+    }
+    for args in [
+        &["backend", "plan", "hip", "--refresh", "--json"][..],
+        &[
+            "backend",
+            "install",
+            "cuda",
+            "--plan-id",
+            "stale",
+            "--enable",
+            "--json",
+        ],
+    ] {
+        let output = openasr_with_home(home)
+            .env("OPENASR_CATALOG_URL", &source)
+            .env("OPENASR_OFFLINE", "1")
+            .args(args)
+            .assert()
+            .failure();
+        let record: serde_json::Value =
+            serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert_eq!(record["event"], "failed");
+    }
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(!home.join("backends/active.json").exists());
 }
 
 #[test]
@@ -2299,6 +2384,202 @@ fn transcribe_benchmark_rejects_request_shaping_flags() {
         .stderr(predicate::str::contains(
             "measures plain transcription timing",
         ));
+}
+
+#[test]
+fn transcribe_batch_rejects_invalid_requests_before_missing_model() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let a = root.path().join("a.wav");
+    let b = root.path().join("b.wav");
+    let out = root.path().join("transcripts");
+    for input in [&a, &b] {
+        std::fs::copy(sample_wav_fixture_path(), input).unwrap();
+    }
+    for (input, dest, extra, message) in [
+        (
+            b.as_path(),
+            &out,
+            &["--word-timestamps=aligned"][..],
+            "single input only",
+        ),
+        (&b, &out, &["--hotword", "Paris"][..], "single input only"),
+        (Path::new("-"), &out, &[], "must be the only input"),
+        (&b, &a, &[], "not a directory"),
+    ] {
+        openasr_with_home(home.path())
+            .arg("transcribe")
+            .arg(&a)
+            .arg(input)
+            .args(extra)
+            .args(["--offline", "--model", "whisper-tiny", "-o"])
+            .arg(dest)
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains(message))
+            .stderr(predicate::str::contains("openasr pull").not());
+    }
+    assert!(!out.exists());
+    openasr_with_home(home.path())
+        .arg("transcribe")
+        .arg(&a)
+        .arg(&b)
+        .args(["--offline", "--model", "whisper-tiny", "-o"])
+        .arg(&out)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("openasr pull"));
+    assert!(
+        !out.exists(),
+        "a missing pack must not create a destination"
+    );
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+}
+
+#[test]
+fn transcribe_batch_rejects_duplicate_destinations_before_model_install_or_writes() {
+    let root = TempDir::new().unwrap();
+    let (a, b, out) = (
+        root.path().join("a"),
+        root.path().join("b"),
+        root.path().join("out"),
+    );
+    for dir in [&a, &b, &out] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let early = a.join("a.wav");
+    let first = a.join("会议.wav");
+    let second = b.join("会议.wav");
+    for path in [&early, &first, &second] {
+        std::fs::copy(sample_wav_fixture_path(), path).unwrap();
+    }
+    let previous = out.join("会议.wav.json");
+    std::fs::write(&previous, "keep me").unwrap();
+    for backend in ["mock", "native"] {
+        let home = TempDir::new().unwrap();
+        openasr_with_home(home.path())
+            .arg("transcribe")
+            .arg(&a)
+            .arg(&second)
+            .args([
+                "--backend",
+                backend,
+                "--model",
+                "whisper-tiny",
+                "--offline",
+                "--jobs",
+                "4",
+                "--continue-on-error",
+                "-f",
+                "text",
+                "-f",
+                "json",
+                "-o",
+            ])
+            .arg(&out)
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("Batch output collision"))
+            .stderr(predicate::str::contains(first.display().to_string()))
+            .stderr(predicate::str::contains(second.display().to_string()));
+        assert_eq!(std::fs::read_to_string(&previous).unwrap(), "keep me");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn transcribe_batch_cannot_redirect_an_output_to_a_recording_or_sibling() {
+    use std::os::unix::fs::symlink;
+    for case in ["shared", "input", "reverse"] {
+        let root = TempDir::new().unwrap();
+        let a = root.path().join("a.wav");
+        let b = root.path().join("b.wav");
+        let out = root.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let first = out.join("a.wav.txt");
+        let other = out.join("b.wav.txt");
+        let existing = root.path().join("notes.txt");
+        std::fs::write(&existing, "unchanged").unwrap();
+        std::fs::copy(sample_wav_fixture_path(), &a).unwrap();
+        std::fs::copy(&a, &b).unwrap();
+        match case {
+            "shared" => {
+                symlink(&existing, &first).unwrap();
+                symlink(&existing, &other).unwrap();
+            }
+            "input" => symlink(&b, &first).unwrap(),
+            _ => {
+                std::fs::rename(&b, &first).unwrap();
+                symlink(&first, &b).unwrap();
+            }
+        }
+        openasr()
+            .arg("transcribe")
+            .arg(&a)
+            .arg(&b)
+            .args([
+                "--backend",
+                "mock",
+                "--model",
+                "whisper-tiny",
+                "--offline",
+                "-o",
+            ])
+            .arg(&out)
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("Batch output"));
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "unchanged");
+        assert_eq!(std::fs::read(&b).unwrap(), std::fs::read(&a).unwrap());
+        assert!(
+            std::fs::symlink_metadata(&first)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+                || case == "reverse"
+        );
+    }
+}
+
+#[test]
+fn transcribe_batch_obeys_destination_filesystem_case_rules() {
+    let src = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let probe = out.path().join("probe");
+    std::fs::write(&probe, "previous").unwrap();
+    let insensitive = out.path().join("PROBE").exists();
+    let mut command = openasr();
+    command.arg("transcribe");
+    for (subdir, name) in [("a", "clip.wav"), ("b", "CLIP.wav")] {
+        let dir = src.path().join(subdir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join(name);
+        std::fs::copy(sample_wav_fixture_path(), &sample).unwrap();
+        command.arg(sample);
+    }
+    let result = command
+        .args([
+            "--backend",
+            "mock",
+            "--model",
+            "whisper-tiny",
+            "--offline",
+            "-o",
+        ])
+        .arg(out.path())
+        .assert();
+    if insensitive {
+        result
+            .code(3)
+            .stderr(predicate::str::contains("Batch output collision"));
+    } else {
+        result.success();
+    }
+    assert_eq!(
+        std::fs::read_dir(out.path()).unwrap().count(),
+        if insensitive { 1 } else { 3 }
+    );
 }
 
 #[test]

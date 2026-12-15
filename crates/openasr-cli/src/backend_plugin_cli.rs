@@ -13,10 +13,194 @@ use openasr_core::{
 };
 use serde_json::json;
 
-use crate::{catalog_cli::load_cli_model_catalog, cli_args::BackendPluginCommand};
+use crate::{
+    catalog_cli::load_cli_model_catalog,
+    cli_args::{BackendCommand, BackendPluginCommand},
+};
+
+// Public CLI keeps machine-only qualification, raw target IDs and catalog
+// overrides out of the install workflow. Both clients resolve the same plan.
+pub(crate) fn provider_command(
+    command: BackendCommand,
+    as_json: bool,
+    offline: bool,
+) -> Result<()> {
+    let offline = crate::consent::PullConsent::resolve(false, offline).offline;
+    let result = run_provider(command, offline, as_json);
+    match result {
+        Ok((record, summary)) => {
+            if as_json {
+                println!("{record}");
+            } else {
+                println!("{summary}");
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if as_json {
+                let record = match error.downcast_ref::<openasr_core::BackendActivationError>() {
+                    Some(failure) => provider_failure_record(failure),
+                    None => {
+                        json!({"event":"failed", "schema_version":1, "message":error.to_string()})
+                    }
+                };
+                println!("{record}");
+            }
+            Err(error)
+        }
+    }
+}
+
+fn run_provider(
+    command: BackendCommand,
+    offline: bool,
+    as_json: bool,
+) -> Result<(serde_json::Value, String)> {
+    let home = openasr_home().context("Could not resolve OpenASR home")?;
+    if matches!(command, BackendCommand::Status) {
+        let status = backend_plugin_status(&home)?;
+        let saved = status
+            .activated
+            .as_ref()
+            .map_or("none", |pack| pack.backend_id.as_str());
+        let summary = format!(
+            "Plugin host: {}\nSaved CLI selection: {saved}",
+            status.host_mode
+        );
+        return Ok((serde_json::to_value(status)?, summary));
+    }
+    anyhow::ensure!(
+        cfg!(all(windows, target_arch = "x86_64"))
+            && openasr_core::ggml_runtime::backend_plugin_host_available(),
+        "Optional plugins require the Windows x64 dynamic host. Run 'openasr doctor' for this build's devices."
+    );
+    if matches!(command, BackendCommand::Disable) {
+        deactivate_backend_pack(&home)?;
+        return Ok((
+            json!({"schema_version":1, "event":"disabled"}),
+            "Cleared the CLI selection. Installed files are unchanged.".into(),
+        ));
+    }
+
+    let refresh = matches!(command, BackendCommand::Plan { refresh: true, .. });
+    anyhow::ensure!(
+        !(refresh && offline),
+        "Offline mode prevents refreshing the signed catalog."
+    );
+    let catalog = crate::catalog_cli::backend_catalog(&home, refresh)?;
+    let provider = match &command {
+        BackendCommand::Plan { provider, .. } | BackendCommand::Install { provider, .. } => {
+            provider
+        }
+        _ => unreachable!(),
+    };
+    let vendor = provider_vendor(provider);
+    let BackendCommand::Install {
+        plan_id, enable, ..
+    } = command
+    else {
+        let info = describe_backend_provider(&catalog, vendor, &home)?;
+        let label = match info.readiness {
+            openasr_core::ProviderReadiness::Blocked => "Unavailable",
+            openasr_core::ProviderReadiness::Ready => "Eligible",
+            openasr_core::ProviderReadiness::DiscoveryRequired => {
+                "Requires a runtime download to identify the device"
+            }
+            openasr_core::ProviderReadiness::VerificationRequired => {
+                "Requires local device verification"
+            }
+        };
+        let summary = if let Some(id) = &info.plan_id {
+            format!(
+                "{provider}: {label}\nTarget: {}\nMissing: {} bytes (plugin {}, runtime {}). Retries can use additional data.\nInstall after review: openasr backend install {provider} --plan-id {id}\nAppend --enable to select this plugin for subsequent CLI processes.",
+                info.device_target
+                    .as_deref()
+                    .unwrap_or("pending verification"),
+                info.required_download_size_bytes,
+                info.required_plugin_download_size_bytes,
+                info.required_vendor_download_size_bytes
+            )
+        } else {
+            format!(
+                "{provider}: {label} ({}). No files requested. Check 'openasr doctor' or keep the current backend.",
+                info.blocked_reason.as_deref().unwrap_or("no eligible plan")
+            )
+        };
+        return Ok((serde_json::to_value(info)?, summary));
+    };
+    if offline {
+        let info = describe_backend_provider(&catalog, vendor, &home)?;
+        check_cached_plan(&info, &plan_id)?;
+    }
+    let progress = |event| {
+        if !as_json {
+            match event {
+                PullProgress::DownloadStarted { bytes_total, .. } => {
+                    eprintln!("Downloading {bytes_total} bytes…")
+                }
+                PullProgress::Installed { .. } => eprintln!("Verified the downloaded file."),
+                _ => {}
+            }
+        }
+    };
+    if enable {
+        let pack = openasr_core::install_and_activate_confirmed_backend_provider(
+            &catalog, vendor, &home, &plan_id, progress,
+        )?;
+        let summary = format!(
+            "Selected {} for subsequent CLI processes. Run 'openasr doctor' to verify.",
+            pack.backend_id
+        );
+        Ok((
+            terminal_record("activated", serde_json::to_value(pack)?),
+            summary,
+        ))
+    } else {
+        let pack = openasr_core::prepare_confirmed_backend_provider(
+            &catalog, vendor, &home, &plan_id, progress,
+        )?;
+        let summary = format!(
+            "Installed {}. The current selection is unchanged.",
+            pack.backend_id
+        );
+        Ok((
+            terminal_record("prepared", serde_json::to_value(pack)?),
+            summary,
+        ))
+    }
+}
+
+fn check_cached_plan(info: &openasr_core::BackendProviderDescription, plan_id: &str) -> Result<()> {
+    if info.readiness == openasr_core::ProviderReadiness::Blocked
+        || info.plan_id.as_deref() != Some(plan_id)
+    {
+        return Err(openasr_core::BackendActivationError::PlanChanged.into());
+    }
+    anyhow::ensure!(
+        info.required_download_size_bytes == 0,
+        "Offline mode prevents the required download of {} bytes.",
+        info.required_download_size_bytes
+    );
+    Ok(())
+}
 
 pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()> {
     let home = openasr_home().context("Could not resolve OpenASR home")?;
+    let offline = crate::consent::PullConsent::resolve(false, false).offline;
+    // The sidecar inherits the same offline policy as the public CLI. Only a
+    // confirmed, complete plan can prove that preparation needs no transfer.
+    if offline
+        && matches!(
+            command,
+            BackendPluginCommand::PrepareProvider { plan_id: None, .. }
+                | BackendPluginCommand::Install { .. }
+                | BackendPluginCommand::InstallActivate { .. }
+                | BackendPluginCommand::InstallActivateProvider { .. }
+                | BackendPluginCommand::PrepareQualification { .. }
+        )
+    {
+        anyhow::bail!("Offline mode requires a confirmed cached provider plan.");
+    }
     match command {
         BackendPluginCommand::Status => {
             let status = backend_plugin_status(&home)?;
@@ -29,14 +213,28 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
                 Err(error) => return provider_failure(error),
             }
         }
-        BackendPluginCommand::PrepareProvider { provider } => {
+        BackendPluginCommand::PrepareProvider { provider, plan_id } => {
             let catalog = load_backend_catalog(&home)?;
-            match prepare_backend_provider_for_live_device(
-                &catalog,
-                provider_vendor(&provider),
-                &home,
-                print_progress,
-            ) {
+            let vendor = provider_vendor(&provider);
+            if offline && let Some(id) = &plan_id {
+                check_cached_plan(&describe_backend_provider(&catalog, vendor, &home)?, id)?;
+            }
+            let result = match plan_id {
+                Some(id) => openasr_core::prepare_confirmed_backend_provider(
+                    &catalog,
+                    vendor,
+                    &home,
+                    &id,
+                    print_progress,
+                ),
+                None => prepare_backend_provider_for_live_device(
+                    &catalog,
+                    vendor,
+                    &home,
+                    print_progress,
+                ),
+            };
+            match result {
                 Ok(prepared) => println!(
                     "{}",
                     terminal_record("prepared", serde_json::to_value(prepared)?)
@@ -188,6 +386,9 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
 }
 
 fn load_backend_catalog(home: &std::path::Path) -> Result<openasr_core::ModelCatalog> {
+    if crate::consent::PullConsent::resolve(false, false).offline {
+        return crate::catalog_cli::backend_catalog(home, false);
+    }
     load_cli_model_catalog(home)?
         .map(Ok)
         .unwrap_or_else(|| load_model_catalog(None, home).map_err(Into::into))
@@ -257,6 +458,44 @@ fn print_progress(progress: PullProgress) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_offline_install_requires_the_reviewed_complete_set() {
+        use openasr_core::ProviderReadiness;
+        let mut plan = openasr_core::BackendProviderDescription {
+            schema_version: 1,
+            vendor: CatalogBackendVendor::Cuda,
+            host_abi_fingerprint: "fixture".into(),
+            target_pack_count: 1,
+            catalog_activated_pack_count: 1,
+            readiness: ProviderReadiness::Ready,
+            plan_id: Some("bound".into()),
+            blocked_reason: None,
+            artifact_fingerprint: None,
+            device_target: Some("sm_86".into()),
+            driver_version: None,
+            size_bytes: 48,
+            plugin_size_bytes: 16,
+            vendor_size_bytes: 32,
+            required_download_size_bytes: 0,
+            required_plugin_download_size_bytes: 0,
+            required_vendor_download_size_bytes: 0,
+        };
+        check_cached_plan(&plan, "bound").unwrap();
+        assert!(check_cached_plan(&plan, "stale").is_err());
+        plan.required_download_size_bytes = 16;
+        assert!(check_cached_plan(&plan, "bound").is_err());
+        plan.required_download_size_bytes = 0;
+        plan.readiness = ProviderReadiness::Blocked;
+        assert!(check_cached_plan(&plan, "bound").is_err());
+    }
+
+    #[test]
+    fn stale_provider_plan_returns_a_recoverable_machine_code() {
+        let record = provider_failure_record(&openasr_core::BackendActivationError::PlanChanged);
+        assert_eq!(record["event"], "failed");
+        assert_eq!(record["code"], "plan_changed");
+    }
 
     #[test]
     fn terminal_records_always_carry_the_machine_protocol_envelope() {

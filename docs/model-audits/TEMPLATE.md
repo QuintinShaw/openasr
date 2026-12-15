@@ -36,7 +36,8 @@ every consciously skipped optimization on the record.
 | --- | --- | --- |
 | Graph reuse / persistent session (no per-request graph rebuild) | <!-- TODO:fill --> | |
 | Op fusion opportunities reviewed (norm+matmul, QKV, rope, ...) | <!-- TODO:fill --> | |
-| Batching / serve-batch path | <!-- TODO:fill --> | |
+| Offline [architecture ablation](../design/offline-memory.md#compare-execution-strategies). Identify the bottleneck. Compare serial, existing windows and one change at a time. Cite the runs, retained strategy, rejected options and maintenance cost | <!-- TODO:fill --> | |
+| Server batching and independent session limits | <!-- TODO:fill --> | |
 | Encode-decode pipelining | <!-- TODO:fill --> | |
 | Arena / gallocr reuse across steps (no per-step allocator churn) | <!-- TODO:fill --> | |
 
@@ -118,7 +119,8 @@ see `docs/design/gpu-weight-placement.md`).
 | Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | <!-- TODO:fill --> | |
 | KV growth rate per audio second known | <!-- TODO:fill --> | |
 | Metal wired-memory profile captured | <!-- TODO:fill --> | |
-| [Offline file windows](../design/offline-memory.md). Compare with a serial baseline on the same pack and backend. Record actual file and decoder widths, reuse, RTF, peak RAM and VRAM, text and truncation. Include a partial last window when testing reuse | <!-- TODO:fill --> | |
+| Offline measurements per tested device and quant. Record actual file widths and joint operations, weight reuse through a partial last window, first result, end-to-end and warm RTF, peak RAM and VRAM, text and timestamp differences, WER/CER and truncation | <!-- TODO:fill --> | |
+| Automatic selection. Compare the saved choice and actual dispatch on held-out audio. Verify the serial fallback when measurements or memory headroom are missing | <!-- TODO:fill --> | |
 | Multi-session scaling behavior known (server concurrency) | <!-- TODO:fill --> | |
 | Energy footprint noted (battery-relevant platforms) | <!-- TODO:fill --> | |
 

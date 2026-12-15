@@ -84,7 +84,9 @@ openasr align recording.wav --transcript script.txt -f srt -o recording.srt
 
 使用 Codex 或 Claude Code 时，可以[安装 OpenASR Skill](docs/AGENT_INTEGRATION.md#1-skill-cli-path)，然后让它转写本地录音，返回原文和对应时间。运行 `openasr skill` 可查看当前 CLI 自带的指南。
 
-用支持批处理的模型转写多段短录音时，可运行 `openasr transcribe clips/ -o transcripts/ --jobs 4`。[文件批处理说明](docs/AGENT_INTEGRATION.md#local-file-batches)列出了内存限制和出错时的行为。
+转写整目录可运行 `openasr transcribe clips/ -o transcripts/`。省略 `--jobs` 会采用本机策略，实测后也可以自行设定上限。内存限制和部分失败的处理见[文件批处理说明](docs/AGENT_INTEGRATION.md#local-file-batches)。
+
+在 Windows x64 上，先用 `openasr backend status` 查看当前选择，再用 `openasr backend plan cuda`（或 `hip`、`vulkan`）检查设备是否匹配、还需下载多少。确认方案后才会安装。共享 DLL 仍需要对当前设备和驱动完成验证。详见 [GPU 安装说明](docs/AGENT_INTEGRATION.md#optional-windows-gpu-plugins)。
 
 ### 本地 API
 

@@ -587,25 +587,28 @@ fn cpu_candidate(
     }
 }
 
-fn candidate(
-    device: &EnumeratedComputeDevice,
-    placement: ExecutionPlacement,
-) -> Result<ExecutionCandidate, ExecutionPolicyError> {
+pub(crate) fn memory_snapshot(device: &EnumeratedComputeDevice) -> Option<DeviceMemorySnapshot> {
     let confidence = match device.provider {
         ExecutionProvider::Metal => MemoryObservationConfidence::WorkingSetBudget,
         ExecutionProvider::Cpu => MemoryObservationConfidence::Heuristic,
         _ => MemoryObservationConfidence::DeviceSnapshot,
     };
-    let memory = device.memory.map(|memory| DeviceMemorySnapshot {
+    device.memory.map(|memory| DeviceMemorySnapshot {
         free_bytes: u64::try_from(memory.free_bytes).unwrap_or(u64::MAX),
         total_bytes: u64::try_from(memory.total_bytes).unwrap_or(u64::MAX),
         confidence,
-    });
+    })
+}
+
+fn candidate(
+    device: &EnumeratedComputeDevice,
+    placement: ExecutionPlacement,
+) -> Result<ExecutionCandidate, ExecutionPolicyError> {
     Ok(ExecutionCandidate {
         device: ExecutionDeviceSnapshot {
             route: device.to_resolved_route(),
             ggml_kind: device.ggml_kind,
-            memory,
+            memory: memory_snapshot(device),
             buffer_alignment: device.buffer_alignment,
         },
         placement,
