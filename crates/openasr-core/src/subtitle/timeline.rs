@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::anchors::WordAnchorValidation;
-use super::cues::resegment_segments_into_cues;
+use super::cues::project_cues;
 use super::reading::merge_reading_segments;
 use crate::api::backend::{Segment, Transcription};
 
@@ -160,7 +160,11 @@ pub fn project_transcription(
     options: TimelineProjectOptions,
 ) -> Transcription {
     let attributed = std::mem::take(&mut transcription.segments);
-    let subtitle_cues = resegment_segments_into_cues(attributed.clone(), options.audio_duration_s);
+    let subtitle_cues = project_cues(
+        attributed.clone(),
+        options.audio_duration_s,
+        options.timeline_quality != TimelineQuality::NativeApproximate,
+    );
     let reading = merge_reading_segments(attributed);
     transcription.segments = reading;
     transcription.subtitle_cues = sanitize_export_cues(&subtitle_cues);
@@ -425,6 +429,33 @@ mod tests {
         assert!(out.segments.iter().all(|s| s.words.is_empty()));
         assert!(out.subtitle_cues.iter().all(|c| c.words.is_empty()));
         assert!(out.subtitle_cues.iter().all(|c| c.end > c.start));
+    }
+
+    #[test]
+    fn approximate_projection_does_not_invent_subsegment_times() {
+        let mut input = attributed_two_speakers();
+        input.segments.truncate(1);
+        input.text = "今天天气非常好我打算和朋友们一起去公园散步晚上我们还计划去一家新开的川菜馆吃饭听说那里的麻婆豆腐特别正宗周末的时候我通常会读书或者看一部电影放松一下".to_string();
+        input.segments[0].text.clone_from(&input.text);
+        input.segments[0].end = 18.174812;
+        // Neither absent nor unrelated words justify cutting a single span.
+        for words in [vec![], input.segments[0].words.clone()] {
+            input.segments[0].words = words;
+            let out = project_transcription(
+                input.clone(),
+                TimelineProjectOptions {
+                    timeline_quality: TimelineQuality::NativeApproximate,
+                    strip_words: true,
+                    audio_duration_s: Some(18.174812),
+                },
+            );
+            assert_eq!(out.subtitle_cues.len(), 1);
+            let cue = &out.subtitle_cues[0];
+            assert_eq!(cue.text, input.text);
+            assert_eq!(cue.speaker, input.segments[0].speaker);
+            assert_eq!(cue.start, 0.0);
+            assert!((cue.end - 18.174812).abs() < 0.001);
+        }
     }
 
     #[test]
