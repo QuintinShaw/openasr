@@ -74,6 +74,8 @@ pub struct NativeExecutionSupervisor {
     admission: ModelSessionAdmission,
     execution_services: Arc<NativeExecutionServices>,
     remote_policy: RemoteRuntimePolicy,
+    // Only the boot task's clone observes the lifetime of its own listener.
+    pub(crate) boot_lifetime: Option<tokio::sync::watch::Sender<()>>,
 }
 
 impl PartialEq for NativeExecutionSupervisor {
@@ -110,11 +112,18 @@ impl NativeExecutionSupervisor {
             admission: ModelSessionAdmission::new(max_concurrent_sessions_per_model),
             execution_services,
             remote_policy: RemoteRuntimePolicy::new(),
+            boot_lifetime: None,
         }
     }
 
     pub fn execution_services(&self) -> &Arc<NativeExecutionServices> {
         &self.execution_services
+    }
+
+    pub(crate) fn boot_stopped(&self) -> bool {
+        self.boot_lifetime
+            .as_ref()
+            .is_some_and(|scope| scope.is_closed())
     }
 
     pub(crate) fn remote_policy(&self) -> &RemoteRuntimePolicy {

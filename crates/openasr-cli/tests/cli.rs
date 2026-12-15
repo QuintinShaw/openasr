@@ -482,6 +482,35 @@ fn offline_agent_discovery_and_file_transcription_do_not_contact_a_remote_catalo
 }
 
 #[test]
+fn offline_pull_never_contacts_an_explicit_catalog_even_for_local_import() {
+    let home = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = format!("https://{}/catalog.json", listener.local_addr().unwrap());
+    for import in [true, false] {
+        let mut cmd = openasr_with_home(home.path());
+        cmd.env("OPENASR_OFFLINE", "1")
+            .env("OPENASR_ASSUME_YES", "1")
+            .env("NO_PROXY", "*")
+            .args(["pull", "whisper-tiny:q8", "--catalog-url", &source]);
+        if import {
+            cmd.arg("--from").arg(home.path().join("local.oasr"));
+        }
+        let result = cmd.timeout(std::time::Duration::from_secs(3)).assert();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+        );
+        let error = result.failure().stderr(predicate::str::contains("offline"));
+        if import {
+            error.stderr(predicate::str::contains("catalog"));
+        } else {
+            error.code(4).stderr(predicate::str::contains("--from"));
+        }
+    }
+}
+
+#[test]
 fn offline_prevents_automatic_pull_across_flag_and_environment_sources() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();

@@ -3062,7 +3062,7 @@ async fn boot_native_warmup_runs_in_background_without_blocking_a_concurrent_tas
     let key = test_native_streaming_worker_key("boot-warmup-nonblocking");
 
     let spawn_started = Instant::now();
-    let warmup_handle = tokio::spawn(attach_and_run_boot_warmup(key, session, None));
+    let warmup_handle = tokio::spawn(attach_and_run_boot_warmup(key, session, Default::default()));
     assert!(
         spawn_started.elapsed() < Duration::from_millis(100),
         "spawning the boot warm-up must not itself block"
@@ -3165,7 +3165,11 @@ async fn boot_warmup_does_not_consume_the_user_session_slot() {
         ffmpeg_bin_explicit: false,
         model_pack_path: None.into(),
     };
-    let handle = tokio::spawn(attach_and_run_boot_warmup(key, session, None));
+    let handle = tokio::spawn(attach_and_run_boot_warmup(
+        key,
+        session,
+        runtime.native_execution.clone(),
+    ));
     tokio::time::sleep(Duration::from_millis(20)).await;
     let permit = runtime
         .acquire_native_execution("native:boot-warmup-no-permit", None)
@@ -3251,7 +3255,7 @@ async fn health_answers_immediately_while_boot_warmup_is_artificially_slow() {
     });
     let key = test_native_streaming_worker_key("health-vs-slow-warmup");
     let warmup_started = Instant::now();
-    let warmup_handle = tokio::spawn(attach_and_run_boot_warmup(key, session, None));
+    let warmup_handle = tokio::spawn(attach_and_run_boot_warmup(key, session, Default::default()));
 
     let app = crate::app_with_runtime(ServerRuntime::default());
     let response = tokio::time::timeout(
@@ -3301,7 +3305,7 @@ async fn boot_native_warmup_leaves_the_worker_thread_warm_for_the_next_real_atta
         warm_sleep: Duration::from_millis(50),
         warm_calls: Arc::clone(&warm_calls),
     });
-    attach_and_run_boot_warmup(key.clone(), boot_session, None)
+    attach_and_run_boot_warmup(key.clone(), boot_session, Default::default())
         .await
         .expect("boot warmup must succeed");
     assert_eq!(warm_calls.load(Ordering::Acquire), 1);
@@ -3346,7 +3350,7 @@ async fn boot_native_warmup_preserves_the_first_failure_message() {
         inner: TestServerNativeSession::new("boot-warmup-failure-diagnostic"),
     });
 
-    let error = attach_and_run_boot_warmup(key, session, None)
+    let error = attach_and_run_boot_warmup(key, session, Default::default())
         .await
         .expect_err("the warm-up fixture must fail");
 
@@ -4627,6 +4631,69 @@ fn dropping_unparked_session_cancels_inflight_auxiliary_work() {
     assert!(
         control.is_canceled(),
         "dropping an active connection must cancel its outstanding auxiliary work"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_warmup_shutdown_interrupts_a_stalled_native_reply() {
+    let (lifetime, serve_guard) = tokio::sync::watch::channel(());
+    let mut supervisor = NativeExecutionSupervisor::default();
+    let policy = supervisor.remote_policy().clone();
+    supervisor.boot_lifetime = Some(lifetime);
+    let (started, entered) = std::sync::mpsc::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let resource = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&resource);
+    let session = Box::new(GatedWarmNativeSession {
+        inner: Box::new(ShutdownNativeSession {
+            inner: TestServerNativeSession::new("stalled-boot"),
+            _resource: resource,
+        }),
+        warm_started: started,
+        warm_release: Arc::new(Mutex::new(gate)),
+    });
+    // Mirror the blocking activation bridge. The device call cannot finish
+    // until the test opens its gate, even after the listener has gone away.
+    let key = test_native_streaming_worker_key("stalled-boot");
+    let mut boot = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current()
+            .block_on(attach_and_run_boot_warmup(key, session, supervisor))
+    });
+    entered
+        .recv_timeout(Duration::from_secs(2))
+        .expect("entered Warm");
+    drop(serve_guard);
+    let outcome = tokio::time::timeout(Duration::from_secs(1), &mut boot).await;
+    // Always release the device before asserting, including on regression.
+    release.send(()).expect("release the stalled native call");
+    let result = outcome
+        .expect("shutdown must interrupt the reply wait")
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "interrupted warmup must not attest the model"
+    );
+    drop(policy);
+    assert!(weak.upgrade().is_none(), "shutdown must drain the session");
+}
+
+#[tokio::test]
+async fn runtime_shutdown_drops_boot_warmup_resources_before_returning() {
+    let runtime = ServerRuntime::default();
+    let resource = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&resource);
+    let session = Box::new(ShutdownNativeSession {
+        inner: TestServerNativeSession::new("boot-at-shutdown"),
+        _resource: resource,
+    });
+    let key = test_native_streaming_worker_key("boot-at-shutdown");
+    attach_and_run_boot_warmup(key, session, runtime.native_execution.clone())
+        .await
+        .expect("boot warmup must succeed");
+    drop(runtime);
+    assert!(
+        weak.upgrade().is_none(),
+        "shutdown must await destruction of the warmup session"
     );
 }
 

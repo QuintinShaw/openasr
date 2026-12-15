@@ -30,10 +30,14 @@ catalog needs a previously verified local cache for exact offline lookup.
    `license_url` and obtain explicit license acceptance as well as download
    consent before using `--accept-license`. A registry-only card with no
    catalog quant is insufficient to plan a download.
-   - Offline only: report the missing pack and stop. If the user supplied
-     the matching local pack, use it directly as above.
-   - Download approved: run `openasr pull REF` for the agreed quant, then
-     list again. On exit 4 inspect the reported reason: the selected model
+   - When offline, a user-supplied pack can run directly as above.
+     If no pack is available, report the missing pack and stop.
+     If the user asks to install their local pack, keep
+     `OPENASR_OFFLINE=1` and use `openasr pull REF --from /path/to/model.oasr`.
+     The exact bytes must match the verified catalog entry.
+   - For an approved download, run `openasr pull REF` for the agreed quant
+     with network access limited to that command. List again offline.
+     On exit 4 inspect the reported reason. The selected model
      or a capability may be missing, or a license may require acceptance.
      Recheck inventory and permissions. Never retry with automatic consent.
 4. Run once, substituting the installed reference and paths:

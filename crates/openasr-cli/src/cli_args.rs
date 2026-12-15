@@ -306,7 +306,7 @@ pub(crate) enum Command {
         /// Acknowledge the model license when the catalog requires it.
         #[arg(long)]
         accept_license: bool,
-        /// Use an already downloaded local pack for restricted-license flows.
+        /// Verify and install a local pack. Required when OPENASR_OFFLINE=1.
         #[arg(long)]
         from: Option<PathBuf>,
     },

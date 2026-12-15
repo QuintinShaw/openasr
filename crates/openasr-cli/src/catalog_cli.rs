@@ -119,6 +119,15 @@ fn load_cli_model_catalog_from_candidates(
 }
 
 fn load_catalog(catalog_url: Option<&str>, openasr_home: &Path) -> Result<ModelCatalog> {
+    // Explicit --catalog-url and a missing checkout also reach this path.
+    // Importing a local pack must not refresh metadata while offline.
+    if crate::consent::PullConsent::resolve(false, false).offline {
+        return openasr_core::load_model_catalog_offline(
+            catalog_url.unwrap_or(default_catalog_url()),
+            openasr_home,
+        )
+        .context("Could not load the requested model catalog offline");
+    }
     Ok(load_model_catalog(catalog_url, openasr_home)?)
 }
 
