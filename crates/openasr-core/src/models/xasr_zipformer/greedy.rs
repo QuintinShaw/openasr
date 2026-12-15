@@ -96,10 +96,7 @@ fn record_selection_receipt(
     let Some((row, compute)) = evidence.and_then(|evidence| evidence.row(output_index)) else {
         return;
     };
-    let step_index = receipt.begin_next_decode_step(Some(compute));
-    receipt.record_top_k_last_max(step_index, row);
-    receipt.record_token(step_index, token_id, false);
-    receipt.finish_decode_step(step_index);
+    receipt.commit_transducer_step(compute, token_id, row);
 }
 
 struct HostXasrGreedyDecodeBackend<'a> {
@@ -354,6 +351,8 @@ mod tests {
     #[test]
     fn argmax_uses_last_index_on_exact_ties() {
         assert_eq!(argmax(&[3.0, 7.0, 7.0, 2.0]), Some(2));
+        assert_eq!(argmax(&[0.0, -0.0]), Some(0));
+        assert_eq!(argmax(&[-0.0, 0.0]), Some(1));
         assert_eq!(argmax(&[f32::NAN, 7.0, 7.0]), Some(2));
         assert_eq!(
             argmax(&[2.0, 1.0, 5.0, 5.0]),

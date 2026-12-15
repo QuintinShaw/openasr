@@ -89,11 +89,10 @@ pub(crate) fn xasr_zipformer_device_head_graph_config(
         },
     );
     config.set_graph_node_capacity(DEVICE_HEAD_GRAPH_SIZE);
-    if config.backend.is_gpu_class() {
-        // X-ASR advertises FullDevice, and every predictor/joiner op used by
-        // this graph is supported by the direct Metal/GPU backend.
-        config.use_scheduler = false;
-    }
+    // The predictor and joiner alternate on a shared runner. A scheduler
+    // reset can discard an encoder frame already staged for the joiner.
+    // Both the device head and the strict CPU graph support direct execution.
+    config.use_scheduler = false;
     config
 }
 
@@ -143,7 +142,11 @@ fn xasr_zipformer_encoder_graph_config_with_overrides(
     // whole encoder runs on the resolved single GPU backend with no scheduler.
     // Auto-mode backend policy is resolved before this function; a family graph
     // config must never reinterpret that resolved request contract.
-    if config.backend.is_gpu_class() {
+    // A strict CPU trace also uses the graph head. Keep the encoder and
+    // head on the same scheduler mode for the whole request.
+    if config.backend.is_gpu_class()
+        || crate::models::native_execution_services::selection_evidence_requested()
+    {
         config.use_scheduler = false;
     }
     // The streaming encoder runs a small (29-frame) chunk graph per hop, so it is

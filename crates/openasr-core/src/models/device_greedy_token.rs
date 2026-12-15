@@ -29,10 +29,11 @@ pub(crate) fn device_greedy_step_output_mode_for_resolved_runtime(
 }
 
 /// Family host-oracle contracts that must not enter native first-max compact
-/// selection. XASR keeps last-max host selection; SenseVoice keeps complete
+/// selection. Both transducers use last-max on host; SenseVoice keeps complete
 /// frame logits. Other token families request the native-first-max fallback.
 pub(crate) fn decode_output_contract_for_adapter(adapter_id: &str) -> GgmlDecodeOutputContract {
     if adapter_id == crate::arch::XASR_ZIPFORMER_GGML_ADAPTER_ID
+        || adapter_id == crate::arch::PARAKEET_TDT_GGML_ADAPTER_ID
         || adapter_id == crate::arch::SENSEVOICE_GGML_ADAPTER_ID
     {
         GgmlDecodeOutputContract::FullLogits
@@ -313,6 +314,7 @@ mod tests {
     fn xasr_and_sensevoice_host_oracles_do_not_enter_native_first_max() {
         for adapter in [
             crate::arch::XASR_ZIPFORMER_GGML_ADAPTER_ID,
+            crate::arch::PARAKEET_TDT_GGML_ADAPTER_ID,
             crate::arch::SENSEVOICE_GGML_ADAPTER_ID,
         ] {
             assert_eq!(

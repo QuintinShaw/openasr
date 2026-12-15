@@ -482,8 +482,7 @@ impl XasrGreedyDecodeBackend for XasrDeviceHead {
         self.last_selection_evidence = None;
         let graph = self.joint.session.builder();
         let retain_evidence =
-            crate::models::native_execution_services::current_execution_receipt_collector()
-                .is_some_and(|receipt| receipt.captures_full_logits());
+            crate::models::native_execution_services::selection_evidence_requested();
         let (logits, evidence) = if retain_evidence {
             let output = graph
                 .compute_output_f32_rows_with_evidence(self.joint.logits, self.vocab_size, 1)
@@ -563,8 +562,7 @@ impl XasrGreedyDecodeBackend for XasrDeviceHead {
             )
             .map_err(|error| error.to_string())?;
         let retain_evidence =
-            crate::models::native_execution_services::current_execution_receipt_collector()
-                .is_some_and(|receipt| receipt.captures_full_logits());
+            crate::models::native_execution_services::selection_evidence_requested();
         let expected_len = self
             .vocab_size
             .checked_mul(speculative.frames)
@@ -675,7 +673,7 @@ mod tests {
         }
     }
 
-    fn fixture_device_head() -> (tempfile::TempDir, XasrDeviceHead) {
+    fn fixture_device_head(speculate: bool) -> (tempfile::TempDir, XasrDeviceHead) {
         let metadata = fixture_metadata();
         let dim = metadata.joiner_dim;
         let mut identity = vec![0.0_f32; dim * dim];
@@ -720,22 +718,53 @@ mod tests {
         write_gguf_file_v0(&path, &std::collections::BTreeMap::new(), &tensors)
             .expect("write device-head fixture");
         let reader = GgufTensorDataReader::from_path(&path).expect("device-head reader");
-        let head = XasrDeviceHead::new(&reader, &metadata, GgmlCpuGraphBackend::Cpu, true)
+        let head = XasrDeviceHead::new(&reader, &metadata, GgmlCpuGraphBackend::Cpu, speculate)
             .expect("device head");
         (dir, head)
     }
 
     #[test]
     fn real_device_head_binds_speculative_rows_and_scalar_recompute_to_readbacks() {
+        check_selection_readbacks(true);
+    }
+
+    #[test]
+    fn graph_only_trace_binds_selections_without_retaining_logits() {
+        check_selection_readbacks(false);
+    }
+
+    #[test]
+    fn scalar_trace_preserves_the_staged_frame_across_predictor_updates() {
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        receipt.enable_full_graph_trace();
+        let _scope = crate::models::native_execution_services::install_execution_receipt_collector(
+            Some(receipt),
+        );
+        let (_dir, mut head) = fixture_device_head(false);
+        let context = head.initial_context();
+        for (value, expected) in [(-2.0, 0), (2.0, 1), (-1.0, 0)] {
+            let mut frame = [0.0_f32; 128];
+            frame[0] = value;
+            head.project_encoder_frame(&frame).unwrap();
+            head.project_decoder_context(&context).unwrap();
+            assert_eq!(head.next_token().unwrap(), expected);
+        }
+    }
+
+    fn check_selection_readbacks(full_logits: bool) {
         let receipt = crate::NativeExecutionReceiptCollector::new();
         receipt.set_trace_mode(crate::NativeExecutionTraceMode::Cold);
-        receipt.enable_full_logits_trace();
+        if full_logits {
+            receipt.enable_full_logits_trace();
+        } else {
+            receipt.enable_full_graph_trace();
+        }
         receipt.begin_candidate_attempt();
         let _receipt_guard =
             crate::models::native_execution_services::install_execution_receipt_collector(Some(
                 receipt.clone(),
             ));
-        let (_dir, mut head) = fixture_device_head();
+        let (_dir, mut head) = fixture_device_head(true);
         let mut frames = vec![0.0_f32; 3 * 128];
         frames[0] = -2.0;
         frames[128] = -1.0;
@@ -766,6 +795,16 @@ mod tests {
         assert_eq!(emit_frames, vec![2]);
         let snapshot = receipt.snapshot();
         assert!(!snapshot.trace.invalid_binding);
+        if !full_logits {
+            assert!(snapshot.trace.full_logits_jsonl.is_none());
+        }
+        assert_eq!(snapshot.token_steps.len(), 3);
+        assert!(
+            snapshot
+                .token_steps
+                .iter()
+                .all(|step| step.logits_sha256.is_some() == full_logits)
+        );
         let tokens = snapshot
             .trace
             .jsonl

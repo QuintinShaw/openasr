@@ -124,6 +124,23 @@ The following baseline outputs must not be promoted into stronger claims:
 
 These limitations are required producer work. They are not waivers.
 
+### Transducer selection traces
+
+X-ASR and Parakeet TDT use scalar CPU heads for ordinary inference. With
+`--trace-out`, the CPU reference executes a graph head with the same pack on
+the CPU so each selection, including blank, has a native output read. Traced
+and ordinary CPU heads have distinct cache identities. A graph trace keeps
+rankings only. Add `--logits-out` to retain the complete vocabulary rows.
+Both token selectors use the last maximum under Rust's finite `f32::total_cmp`
+order (+0 ranks above -0). Neither uses compact first-max selection.
+
+TDT reads duration scores separately from the same joint compute. Its token
+trace covers the vocabulary including blank. It cannot establish frame or
+timestamp parity. Compare native word boundaries with ordinary CPU inference
+separately. A scheduled hybrid TDT graph cannot supply the required direct
+readback sequence and rejects strict tracing. Local traces do not authorize
+a device or replace signed, target-specific evidence.
+
 ### Exact capability cell
 
 Activation evidence is keyed at least by:

@@ -7,13 +7,13 @@
 //! consumes. CPU evaluates predictor/joint with its scalar oracle; accelerated
 //! routes keep those neural stages in persistent device graphs.
 
+use super::graph_config::TdtHeadPlan;
 use crate::ggml_runtime::{
     GgmlCpuGraphError, GgmlStaticTensor, GgufRuntimeSourcePreflight, WeightSlot,
 };
 use crate::models::fastconformer::{
     self, FastConformerEncoderCore, FastConformerGraphError, FastConformerStackConfig,
 };
-use crate::models::parakeet_tdt::graph_config::parakeet_tdt_encoder_graph_config;
 
 use super::device_decoder_graph::ParakeetTdtDeviceDecoder;
 use super::encoder_weights::ParakeetTdtEncoderWeights;
@@ -84,14 +84,13 @@ impl ParakeetTdtEncoderGraph {
             .ok_or_else(|| "parakeet-tdt graph retained bytes overflowed".to_string())
     }
 
-    pub(crate) fn new(
+    pub(super) fn new(
         weights: &ParakeetTdtEncoderWeights,
         metadata: ParakeetTdtExecutionMetadata,
         runtime_preflight: &GgufRuntimeSourcePreflight,
-        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-        resident_predictor_state: bool,
+        config: crate::ggml_runtime::GgmlCpuGraphConfig,
+        head: TdtHeadPlan,
     ) -> Result<Self, ParakeetTdtEncoderError> {
-        let config = parakeet_tdt_encoder_graph_config(backend);
         let (mut core, (enc_proj_weight, enc_proj_bias)) = FastConformerEncoderCore::build(
             config,
             PARAKEET_TDT_TAIL_STATIC_TENSORS,
@@ -110,27 +109,21 @@ impl ParakeetTdtEncoderGraph {
             },
         )?;
 
-        let device_decoder =
-            if backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
-                None
-            } else {
-                let loaded = core.loaded_weights.as_ref().ok_or_else(|| {
-                    ParakeetTdtEncoderError::Shape {
-                    reason:
-                        "accelerated predictor/joint requires the verified loaded-weight context"
+        let device_decoder = if let TdtHeadPlan::Graph { resident, trace } = head {
+            let loaded =
+                core.loaded_weights
+                    .as_ref()
+                    .ok_or_else(|| ParakeetTdtEncoderError::Shape {
+                        reason: "graph predictor/joint requires verified loaded weights"
                             .to_string(),
-                }
-                })?;
-                Some(
-                    ParakeetTdtDeviceDecoder::new(
-                        &mut core.runner,
-                        loaded,
-                        metadata,
-                        resident_predictor_state,
-                    )
+                    })?;
+            Some(
+                ParakeetTdtDeviceDecoder::new(&mut core.runner, loaded, metadata, resident, trace)
                     .map_err(fastconformer::graph::build_err("device_predictor_joint"))?,
-                )
-            };
+            )
+        } else {
+            None
+        };
 
         Ok(Self {
             metadata,
@@ -260,8 +253,10 @@ mod tests {
             &weights,
             metadata,
             &preflight,
-            crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-            false,
+            super::super::graph_config::parakeet_tdt_encoder_graph_config(
+                crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            ),
+            TdtHeadPlan::Host,
         )
         .expect("graph");
         let n_frames = 128usize;
@@ -303,8 +298,10 @@ mod tests {
             &weights,
             metadata,
             &preflight,
-            crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-            false,
+            super::super::graph_config::parakeet_tdt_encoder_graph_config(
+                crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            ),
+            TdtHeadPlan::Host,
         )
         .expect("graph");
         let n_frames = 128usize;
