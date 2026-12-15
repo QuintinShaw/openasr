@@ -214,6 +214,30 @@ def download_assets(
         list(pool.map(fetch, pending))
 
 
+def download_qualifications(tag: str, dest: Path, *, repository: str, signed: bool) -> None:
+    """Only the build index exists before the separate production signing step."""
+    import release_metadata as metadata
+
+    version = tag.removeprefix("v")
+    if tag != f"v{version}" or _safe_name(tag) != tag:
+        raise ValueError("invalid qualification tag")
+    available = list_asset_names(tag, repository)
+    cells = [name for name in available
+             if name.startswith(f"openasr-{version}-qualification-") and name.endswith(".json")]
+    if not metadata.indexed_qualifications(version):
+        # Older tags publish each member directly. Keep their exact set visible
+        # to the existing signer/finalizer checks, including unexpected cells.
+        download_assets(tag, cells, dest, repository=repository)
+        return
+    if cells:
+        raise DownloadError("draft mixes qualification indexes with individual cells")
+    kinds = [False, True] if signed else [False]
+    names = [metadata.index_name(version, kind) for kind in kinds]
+    download_assets(tag, names, dest, repository=repository)
+    for kind in kinds:
+        metadata.unpack_index(dest, version, kind)
+
+
 def _dispatch(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -233,7 +257,16 @@ def _dispatch(argv: list[str]) -> None:
     packs.add_argument("dest", type=Path)
     packs.add_argument("--repo")
 
+    qualifications = subparsers.add_parser("download-qualifications")
+    qualifications.add_argument("tag")
+    qualifications.add_argument("dest", type=Path)
+    qualifications.add_argument("--repo", required=True)
+    qualifications.add_argument("--signed", action="store_true")
+
     args = parser.parse_args(argv)
+    if args.command == "download-qualifications":
+        download_qualifications(args.tag, args.dest, repository=args.repo, signed=args.signed)
+        return
     if args.command == "download":
         download_assets(args.tag, args.names, args.dest, repository=args.repo)
         return

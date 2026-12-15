@@ -90,18 +90,16 @@ from pathlib import Path
 
 sys.path.insert(0, "tooling/release-manifest")
 import gh_release
+import release_completeness
 
 tag, repository, dest, version = sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]
 names = [
+    *release_completeness.backend_pack_names(release_completeness.load_matrix()),
     f"openasr-{version}-windows-x86_64-neutral.zip",
     f"openasr-{version}-build-provenance.bundle.json",
 ]
-for name in gh_release.list_asset_names(tag, repository):
-    if name.endswith(".lock"):
-        continue
-    if name.startswith(f"openasr-{version}-qualification-") and name.endswith(".json"):
-        names.append(name)
 gh_release.download_assets(tag, names, dest, repository=repository)
+gh_release.download_qualifications(tag, dest, repository=repository, signed=False)
 PY
 
 python3 - "$workdir" "$version" "$tag_commit" "$promote_cuda_targets" <<'PY'
@@ -330,7 +328,9 @@ unset signing_key_seed
 echo "==> uploading detached signatures to draft ${tag}"
 [ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
   || fail "${tag} stopped being a draft before signature upload"
-gh release upload "$tag" --repo "$repository" "${signature_paths[@]}" --clobber
+signature_index="$(python3 tooling/release-manifest/release_metadata.py signatures "$workdir" "$version")"
+python3 tooling/release-manifest/release_completeness.py check-locked "$tag" "$repository" "$workdir" "$lock_token"
+gh release upload "$tag" --repo "$repository" "$signature_index" --clobber
 
 echo "==> re-downloading and verifying published manifest/signature pairs"
 python3 - "$tag" "$repository" "$verify_dir" "$version" <<'PY'
@@ -341,14 +341,7 @@ sys.path.insert(0, "tooling/release-manifest")
 import gh_release
 
 tag, repository, dest, version = sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]
-names = [
-    name
-    for name in gh_release.list_asset_names(tag, repository)
-    if name.startswith(f"openasr-{version}-qualification-")
-    and name.endswith(".json")
-    and not name.endswith(".lock")
-]
-gh_release.download_assets(tag, names, dest, repository=repository)
+gh_release.download_qualifications(tag, dest, repository=repository, signed=True)
 PY
 while IFS=$'\t' read -r manifest_name manifest_url signature_name; do
   [ -s "$verify_dir/$manifest_name" ] || fail "published manifest is missing: $manifest_name"
@@ -366,4 +359,4 @@ lock_acquired=false
 echo
 echo "QUALIFICATION-MANIFESTS-SIGNED-AND-VERIFIED for ${tag}"
 echo "  exact cells: ${expected_signature_count}"
-echo "  next: sync manifests, signatures, and ${bundle_name} to core/v${version}/"
+echo "  next: prepare the signed PublishedInert catalog for ${tag}"

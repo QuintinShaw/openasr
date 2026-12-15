@@ -27,11 +27,13 @@ class BackendCatalogError(ValueError):
     pass
 
 
-def _write_utf8_lf(path: Path, value: object) -> None:
-    """Write stable catalog JSON bytes on every host OS."""
+def json_bytes(value: object) -> bytes:
+    """Stable release JSON bytes on every host OS, including Windows."""
+    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
-    payload = json.dumps(value, indent=2, ensure_ascii=False) + "\n"
-    path.write_bytes(payload.encode("utf-8"))
+
+def _write_utf8_lf(path: Path, value: object) -> None:
+    path.write_bytes(json_bytes(value))
 
 
 def sha256_size(path: Path) -> tuple[str, int]:
