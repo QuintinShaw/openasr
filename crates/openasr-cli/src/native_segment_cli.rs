@@ -470,7 +470,7 @@ pub(super) fn resolve_model_source_for_backend(
     // Installed binaries may run outside a checkout with no catalog override.
     // Keep signed quant aliases available offline, just as show/language
     // metadata does. This fallback performs no network request.
-    let catalog = Some(native_catalog_or_embedded(catalog, &home)?);
+    let catalog = native_catalog_or_embedded(catalog, &home)?;
 
     // Native: an explicit --model-pack is the advanced escape hatch; otherwise
     // resolve an installed pack by model id. This path NEVER pulls -- the CLI
@@ -480,53 +480,56 @@ pub(super) fn resolve_model_source_for_backend(
         (Some(path), _) => validate_local_native_model_pack_path(path)
             .map_err(|error| anyhow!("Native model-pack path rejected: {error}"))?,
         (None, Some(model_ref)) => {
-            let selection = resolve_launch_pack_selection(&home, model_ref, catalog.as_ref())?
+            let selection = resolve_launch_pack_selection(&home, model_ref, Some(&catalog))?
                 .ok_or_else(|| native_pack_not_installed(model_ref))?;
             return Ok(ResolvedModelSource {
                 model_id: selection.runtime_model_id,
                 model_pack_path: Some(selection.pack.path),
             });
         }
-        (None, None) => resolve_installed_native_pack(None, config, catalog.as_ref())?,
+        (None, None) => resolve_installed_native_pack(None, config, Some(&catalog))?,
     };
+    native_source_at_path(command_label, &home, model_pack_root, model, &catalog)
+}
+
+/// Bind the requested identity to this path before the native adapter checks
+/// the actual pack. A bare name selects a family, never a recommended quant
+/// in place of the installed one. A pinned tag remains a hard constraint.
+fn native_source_at_path(
+    command_label: &str,
+    home: &Path,
+    model_pack_root: PathBuf,
+    model: Option<&str>,
+    catalog: &openasr_core::ModelCatalog,
+) -> Result<ResolvedModelSource> {
     let model_id = if let Some(model_ref) = model {
-        let normalized_model_ref = model_ref.trim();
-        let requested = parse_model_ref(normalized_model_ref).map_err(|error| {
-            anyhow::anyhow!(
+        let normalized = model_ref.trim();
+        let requested = parse_model_ref(normalized).map_err(|error| {
+            anyhow!(
                 "Model '{model_ref}' is not a valid model id for native GGUF local-source {command_label}: {error}"
             )
         })?;
-        if requested.tag.is_none()
-            && let Some(pack) = resolve_explicit_installed_pack(
-                &home,
-                &model_pack_root,
-                normalized_model_ref,
-                catalog.as_ref(),
-            )
-        {
-            return Ok(ResolvedModelSource {
-                model_id: format!(
-                    "{}:{}",
-                    pack.model_id,
-                    openasr_core::canonical_quant_tag(&pack.quant),
-                ),
-                model_pack_path: Some(model_pack_root),
-            });
-        }
-
-        // Resolve catalog aliases (e.g. `qwen:q8`) to the canonical runtime id so
-        // the alias-blind native matcher accepts the request. The reported
-        // identity still derives from pack metadata downstream.
-        let cards = runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
-        match resolve_runtime_model_ref(&cards, catalog.as_ref(), normalized_model_ref) {
-            // An explicit pack can be independent of installation records. A
-            // catalog recommendation resolves its family alias, not its quant.
-            Ok(resolved) if requested.tag.is_none() => resolved.model_id,
-            Ok(resolved) => resolved.runtime_model_id,
-            Err(error) if runtime_resolution_unknown_model(&error) => {
-                normalized_model_ref.to_owned()
+        let cards = runtime_registry(Some(catalog)).context("Could not load model registry")?;
+        match resolve_runtime_model_ref(&cards, Some(catalog), normalized) {
+            Ok(resolved) if requested.tag.is_none() => {
+                match resolve_explicit_installed_pack(
+                    home,
+                    &model_pack_root,
+                    normalized,
+                    Some(catalog),
+                ) {
+                    Some(pack) if pack.model_id == resolved.model_id => format!(
+                        "{}:{}",
+                        pack.model_id,
+                        openasr_core::canonical_quant_tag(&pack.quant),
+                    ),
+                    // An explicit pack can be independent of installation records.
+                    _ => resolved.model_id,
+                }
             }
-            Err(error) => return Err(anyhow::anyhow!(error)),
+            Ok(resolved) => resolved.runtime_model_id,
+            Err(error) if runtime_resolution_unknown_model(&error) => normalized.to_owned(),
+            Err(error) => return Err(anyhow!(error)),
         }
     } else {
         NATIVE_RUNTIME_MODEL_ID_AUTO.to_string()
@@ -714,46 +717,22 @@ pub(super) fn resolve_serve_model_source(
             false,
         );
     }
-    let catalog = load_cli_model_catalog(&openasr_home()?)?;
-    let model_pack_root = match model_pack {
+    let home = openasr_home()?;
+    let catalog = native_catalog_or_embedded(load_cli_model_catalog(&home)?, &home)?;
+    let path = match model_pack {
         Some(path) => Some(
             validate_local_native_model_pack_path(path)
                 .map_err(|error| anyhow!("Native model-pack path rejected: {error}"))?,
         ),
-        None => resolve_installed_native_pack_opt(model, config, catalog.as_ref())?,
+        None => resolve_installed_native_pack_opt(model, config, Some(&catalog))?,
     };
-    let model_id = match &model_pack_root {
-        Some(_) => {
-            if let Some(model_ref) = model {
-                let normalized_model_ref = model_ref.trim();
-                parse_model_ref(normalized_model_ref).map_err(|error| {
-                    anyhow!(
-                        "Model '{model_ref}' is not a valid model id for native GGUF local-source serve: {error}"
-                    )
-                })?;
-                let cards =
-                    runtime_registry(catalog.as_ref()).context("Could not load model registry")?;
-                match resolve_runtime_model_ref(&cards, catalog.as_ref(), normalized_model_ref) {
-                    Ok(resolved) => resolved.runtime_model_id,
-                    Err(error) if runtime_resolution_unknown_model(&error) => {
-                        normalized_model_ref.to_owned()
-                    }
-                    Err(error) => return Err(anyhow::anyhow!(error)),
-                }
-            } else {
-                NATIVE_RUNTIME_MODEL_ID_AUTO.to_string()
-            }
-        }
-        // No pack resolved: keep the requested model id (or the auto sentinel)
-        // around so the health/status payload can report which model, if any,
-        // was asked for.
-        None => model
-            .map(str::to_owned)
-            .unwrap_or_else(|| NATIVE_RUNTIME_MODEL_ID_AUTO.to_string()),
-    };
+    if let Some(path) = path {
+        return native_source_at_path("serve", &home, path, model, &catalog);
+    }
+    // A server may start unbound. Preserve the request for diagnostics.
     Ok(ResolvedModelSource {
-        model_id,
-        model_pack_path: model_pack_root,
+        model_id: model.unwrap_or(NATIVE_RUNTIME_MODEL_ID_AUTO).to_owned(),
+        model_pack_path: None,
     })
 }
 
@@ -2251,6 +2230,17 @@ mod tests {
             .expect("installed native model source must resolve");
 
             assert_eq!(source.model_id, expected_model_id);
+
+            let served = resolve_serve_model_source(
+                Some(model_ref),
+                BackendKind::Native,
+                model_pack,
+                false,
+                &OpenAsrConfig::default(),
+            )
+            .expect("serve and transcription must agree on the installed quant");
+            assert_eq!(served.model_id, source.model_id);
+            assert_eq!(served.model_pack_path, source.model_pack_path);
             assert_eq!(source.model_pack_path, Some(pack.path));
         });
     }
@@ -2296,6 +2286,46 @@ mod tests {
     #[test]
     fn native_explicit_quant_alias_preserves_requested_quant() {
         assert_native_installed_quant_resolution("moonshine-tiny:q8", true, "moonshine-tiny:q8_0");
+    }
+
+    #[test]
+    fn serve_without_checkout_preserves_non_default_quant_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = native_catalog_or_embedded(None, home.path()).unwrap();
+        let path = home.path().join("installed-pack");
+        for model in [
+            "cohere-transcribe-2.0-nano:q4",
+            "cohere-transcribe-2.0-nano:q4_k",
+        ] {
+            let source =
+                native_source_at_path("serve", home.path(), path.clone(), Some(model), &catalog)
+                    .unwrap();
+            assert_eq!(source.model_id, "cohere-transcribe-2.0-nano:q4_k");
+            assert_eq!(source.model_pack_path.as_ref(), Some(&path));
+        }
+    }
+
+    #[test]
+    fn serve_missing_explicit_quant_does_not_bind_another_installed_quant() {
+        with_env_lock(|| {
+            let temp = tempfile::tempdir().unwrap();
+            let _home = EnvVarRestore::set_os("OPENASR_HOME", temp.path());
+            let _models_dir = EnvVarRestore::remove("OPENASR_MODELS_DIR");
+            let _catalog_file = EnvVarRestore::remove("OPENASR_CATALOG_FILE");
+            let _catalog_identity = EnvVarRestore::remove("OPENASR_CATALOG_IDENTITY");
+            let _catalog_url = EnvVarRestore::remove("OPENASR_CATALOG_URL");
+            install_fp16_quant_label_fixture(temp.path());
+            let source = resolve_serve_model_source(
+                Some("moonshine-tiny:q8"),
+                BackendKind::Native,
+                None,
+                false,
+                &OpenAsrConfig::default(),
+            )
+            .unwrap();
+            assert_eq!(source.model_id, "moonshine-tiny:q8");
+            assert!(source.model_pack_path.is_none());
+        });
     }
 
     #[test]

@@ -46,6 +46,10 @@ JSON file plus a timestamped quotation.
   override uses its verified local cache; a fresh home can still use the
   built-in signed catalog for the official source. Use `search` for partial names and plain `show PATH`
   for inspecting a local pack.
+- With `OPENASR_OFFLINE=1`, `openasr pull REF --from /path/to/model.oasr`
+  checks the file against a local verified catalog without fetching metadata.
+  An explicit remote catalog also requires its verified cache. A pull without
+  `--from` exits with code 4 while offline, even with automatic consent enabled.
 - `openasr skill workflows` and `openasr skill http` print the matching
   extended guides. The CLI reports its own version at both ends of each guide.
 

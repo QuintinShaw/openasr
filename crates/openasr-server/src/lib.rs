@@ -387,8 +387,14 @@ pub async fn serve_with_launch_options(
     // anything below that could block, so it never gates bind/serve/health.
     // See `spawn_boot_native_warmup`'s doc comment for the dedup story with a
     // concurrent real WS attach.
+    // The blocking activation task outlives a cancelled serve future. Closing
+    // its receiver interrupts the wait for a native Warm reply, even when the
+    // Tokio runtime is already shutting down. Other runtime clones are unbound.
+    let (boot_lifetime, _serve_guard) = watch::channel(());
+    let mut boot_runtime = runtime.clone();
+    boot_runtime.native_execution.boot_lifetime = Some(boot_lifetime);
     drop(realtime::spawn_boot_native_warmup(
-        runtime.clone(),
+        boot_runtime,
         home.clone(),
     ));
     // `serve` owns this task; public router builders deliberately do not spawn

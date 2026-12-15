@@ -1252,6 +1252,9 @@ pub(crate) fn spawn_boot_native_warmup(
     tokio::task::spawn_blocking(move || {
         (|| {
             let _boot_attestation = boot_attestation;
+            if runtime.native_execution.boot_stopped() {
+                return;
+            }
             let Some(requested_path) = runtime.model_pack_path.requested_path() else {
                 return;
             };
@@ -1347,6 +1350,9 @@ pub(crate) fn spawn_boot_native_warmup(
             if let Err(error) = crate::activate_default_model_blocking(
                 &runtime, &home, &pack, preference, target, mode,
             ) {
+                if runtime.native_execution.boot_stopped() {
+                    return;
+                }
                 runtime.model_pack_path.mark_launch_attestation_failed();
                 log_default_reactivation_failed(
                     &home,
@@ -1355,6 +1361,9 @@ pub(crate) fn spawn_boot_native_warmup(
                 );
             }
         })();
+        if runtime.native_execution.boot_stopped() {
+            return;
+        }
         // Boot has no transcription/session teardown to consume a model
         // selection queued during warmup. Run the same idle-switch path only
         // after the warmup and boot-attestation guards have been released,
@@ -1629,7 +1638,14 @@ async fn warm_up_native_pack(
         inference_threads,
     );
     let diagnostic_key = key.clone();
-    if let Err(error) = attach_and_run_boot_warmup(key, session, None).await {
+    if let Err(error) =
+        attach_and_run_boot_warmup(key, session, runtime.native_execution.clone()).await
+    {
+        if runtime.native_execution.boot_stopped() {
+            receipt.record_terminal(openasr_core::RequestExecutionTerminal::Canceled);
+            openasr_core::stage_timing::log_event("realtime_warmup", "stage=canceled");
+            return Err(error);
+        }
         receipt.record_terminal(openasr_core::RequestExecutionTerminal::Failed);
         openasr_core::stage_timing::log_event(
             "realtime_warmup",
@@ -1659,12 +1675,17 @@ pub(crate) fn single_line_log_value(value: &str) -> String {
 pub(crate) async fn attach_and_run_boot_warmup(
     key: NativeStreamingWorkerKey,
     session: Box<dyn NativeAsrSession>,
-    model_session_permit: Option<ModelSessionPermit>,
+    supervisor: crate::NativeExecutionSupervisor,
 ) -> Result<(), String> {
-    let mut worker =
-        NativeStreamingDecodeWorker::attach_admitted(key, session, model_session_permit)
-            .await
-            .map_err(|error| format!("worker attach failed: {error}"))?;
+    let mut worker = NativeStreamingDecodeWorker::attach_admitted(key, session, None)
+        .await
+        .map_err(|error| format!("worker attach failed: {error}"))?;
+    // Warm replies before the worker destroys the session. Register before
+    // the next await so even a cancelled boot shares the bounded shutdown
+    // drain with WebSocket sessions, without delaying readiness.
+    supervisor
+        .remote_policy()
+        .track_retired(Some(Arc::clone(&worker.completion)));
     let envelope = NativeStreamingCommandEnvelope {
         kind: NativeStreamingCommandKind::Warm,
         command: NativeStreamingCommand::Warm,
@@ -1675,7 +1696,20 @@ pub(crate) async fn attach_and_run_boot_warmup(
             // acquisition it holds -- does not release before warm-up actually
             // finishes; otherwise a concurrent real attach would not meaningfully
             // "queue behind" this one.
-            match worker.outcomes.recv().await {
+            let outcome = match &supervisor.boot_lifetime {
+                Some(lifetime) => tokio::select! {
+                    biased;
+                    _ = lifetime.closed() => {
+                        // A late device reply must not mark the cancelled model resident.
+                        worker.token.abandon();
+                        worker.detach_cancel();
+                        return Err("server stopped during boot warmup".to_string());
+                    }
+                    result = worker.outcomes.recv() => result,
+                },
+                None => worker.outcomes.recv().await,
+            };
+            match outcome {
                 Some(NativeStreamingOutcome::Events {
                     kind: NativeStreamingCommandKind::Warm,
                     ..

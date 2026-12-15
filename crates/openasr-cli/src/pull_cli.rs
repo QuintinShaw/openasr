@@ -24,6 +24,13 @@ pub(crate) fn pull(
     native_execution_services: &Arc<NativeExecutionServices>,
     options: PullCommandOptions<'_>,
 ) -> Result<()> {
+    if options.from.is_none() && PullConsent::resolve(false, false).offline {
+        return Err(CliExit::new(
+            ExitCode::ModelNotInstalled,
+            "OpenASR is offline. Use --from <local.oasr> to import a model without downloading it.",
+        )
+        .into());
+    }
     let home = openasr_home()?;
     let config = load_config(&home)?;
     let catalog = crate::catalog_cli::load_operator_model_catalog(options.catalog_url, &home)?;
