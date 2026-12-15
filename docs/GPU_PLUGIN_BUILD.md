@@ -20,9 +20,12 @@ and explicit runtime selection are Activated-only.
 The local `__openasr-backend-plugin import <provider> <path>` protocol accepts
 CUDA, HIP and Vulkan. It verifies the same signed catalog and complete file
 identities as network installation; local import never makes an inert pack
-eligible for product execution. CUDA discovers the live target through the
-Windows driver before choosing a target-specific vendor runtime. HIP still
-requires one common signed discovery runtime across its compatible targets.
+eligible for product execution. If no host-compatible pack for the provider
+is approved, import returns `qualification_required` before reading the local
+source, unpacking a runtime, or probing a driver. Otherwise CUDA discovers
+the live target through the Windows driver before choosing a target-specific
+vendor runtime. HIP requires one common signed discovery runtime across its
+compatible targets. Approval still has to match the actual device and driver.
 
 Historical whole, statically linked GPU sidecars are a legacy rollback format,
 not an alternative build or runtime switch. Current neutral hosts reject them,

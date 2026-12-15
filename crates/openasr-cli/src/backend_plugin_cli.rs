@@ -416,12 +416,20 @@ fn provider_failure(error: openasr_core::BackendActivationError) -> Result<()> {
 }
 
 fn provider_failure_record(error: &openasr_core::BackendActivationError) -> serde_json::Value {
+    // A provider can be rejected before probing hardware. A catalog entry
+    // used to explain that refusal is not necessarily the user's device.
+    let message = match error {
+        openasr_core::BackendActivationError::NotActivated { .. } => {
+            "The signed catalog has no approved acceleration pack for this request.".to_string()
+        }
+        _ => error.to_string(),
+    };
     json!({
         "schema_version": 1,
         "event": "failed",
         "class": error.machine_failure_class(),
         "code": error.machine_failure_code(),
-        "message": error.to_string(),
+        "message": message,
     })
 }
 
@@ -506,6 +514,17 @@ mod tests {
         assert_eq!(record["schema_version"], 1);
         assert_eq!(record["event"], "prepared");
         assert_eq!(record["backend_id"], "cuda-windows-sm_86");
+    }
+
+    #[test]
+    fn provider_refusal_does_not_identify_an_unprobed_target() {
+        let record = provider_failure_record(&openasr_core::BackendActivationError::NotActivated {
+            backend_id: "hip-windows-gfx1030".into(),
+            state: "published-inert".into(),
+        });
+        assert_eq!(record["class"], "verification");
+        assert_eq!(record["code"], "qualification_required");
+        assert!(!record["message"].as_str().unwrap().contains("gfx1030"));
     }
 
     #[test]
