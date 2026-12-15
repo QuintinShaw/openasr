@@ -158,7 +158,13 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         script = """
             set -euo pipefail
             gh() { [ "$EXISTING" != missing ] || return 1; echo "$EXISTING"; }
-            git() { [ "$1" = merge-base ] && [ "$ANCESTOR" = yes ]; }
+            git() {
+                case "$1" in
+                    merge-base) [ "$ANCESTOR" != no ] ;;
+                    diff) [ "$ANCESTOR" != matrix-drift ] && [ "$6" = tooling/release-manifest/release_binaries_matrix.json ] ;;
+                    *) return 1 ;;
+                esac
+            }
             tag=v1.2.3
             tag_commit=abc
             GITHUB_SHA=abc
@@ -174,7 +180,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
             ("other", "true", "yes", ""),
             *((stage, state, ancestor, "")
               for stage in ("sync-cdn", "publish")
-              for state, ancestor in [("missing", "yes"), ("false", "yes"), ("true", "no")]),
+              for state, ancestor in [("missing", "yes"), ("false", "yes"), ("true", "no"), ("true", "matrix-drift")]),
         ]:
             with self.subTest(stage=stage, existing=existing, ancestor=ancestor), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "out"
