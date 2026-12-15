@@ -3,9 +3,12 @@ from __future__ import annotations
 import copy
 import hashlib
 import importlib.util
+import itertools
 import json
+import math
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -220,6 +223,143 @@ def logits_content(provider: str, device: str, mode: str) -> str:
 
 
 class GpuCorrectnessGateTests(unittest.TestCase):
+    def test_dolphin_two_frame_replay_handles_repeat_and_blank(self) -> None:
+        # Enumerate all frame paths independently of the prefix-beam algorithm.
+        rows = []
+        for scale in (0.1, 0.07):
+            raw = [-scale * n for n in range(10)]
+            total = math.log(sum(math.exp(x) for x in raw))
+            rows.append([GATE._finite_f32(x - total) for x in raw])
+        events = []
+        totals = {}
+        for count in (1, 2):
+            totals = {}
+            for path in itertools.product(range(10), repeat=count):
+                prefix, previous = [], None
+                for token in path:
+                    if token != 0 and token != previous:
+                        prefix.append(token)
+                    previous = token
+                key = tuple(prefix)
+                totals[key] = totals.get(key, 0.0) + math.exp(sum(rows[i][t] for i, t in enumerate(path)))
+            ranked = sorted(totals, key=lambda key: (-totals[key], key))[:10]
+            encoded = json.dumps([list(key) for key in ranked], separators=(",", ":")).encode()
+            events.append({"shortlist": list(range(10)), "survivors_sha256": hashlib.sha256(encoded).hexdigest()})
+        # The second frame expands only the first frame's surviving top-10,
+        # which contains every candidate here, so exhaustive enumeration is exact.
+        hypotheses = [{"token_ids": list(key), "ctc_score": GATE._finite_f32(math.log(totals[key])),
+                       "attention_score": -float(i), "combined_score": -float(i)}
+                      for i, key in enumerate(ranked)]
+        proof = {"schema": GATE.TOKEN_TRACE_SCHEMA, "event": "dolphin_ctc_beam_v1", "beam_size": 10,
+                 "blank_token_id": 0, "vocab_size": 10, "prompt_token_ids": [1, 2, 3, 4, 5],
+                 "eos_token_id": 6, "frames": events, "hypotheses": hypotheses,
+                 "best_token_ids": hypotheses[0]["token_ids"]}
+        trace = {"steps": [0, 1], "tokens": {i: {"compute": (1, 2, 1, 5, i, 2)} for i in range(2)},
+                 "dolphin_beam": proof}
+        logits = {"vocab_size": 10, "rows": {i: {"values": rows[i]} for i in range(2)}}
+        GATE._verify_ctc_beam("dolphin", trace, logits, copy.deepcopy(trace))
+
+    def test_dolphin_named_beam_replays_and_rejects_equal_top1_shortlist_drift(self) -> None:
+        raw = [-0.1 * n for n in range(11)]
+        total = math.log(sum(math.exp(x) for x in raw))
+        values = [GATE._finite_f32(x - total) for x in raw]
+        prefixes = [[]] + [[n] for n in range(1, 10)]
+        digest = hashlib.sha256(json.dumps(prefixes, separators=(",", ":")).encode()).hexdigest()
+        proof = {
+            "schema": GATE.TOKEN_TRACE_SCHEMA, "event": "dolphin_ctc_beam_v1",
+            "beam_size": 10, "blank_token_id": 0, "vocab_size": 11,
+            "prompt_token_ids": [1, 2, 3, 4, 5], "eos_token_id": 6,
+            "frames": [{"shortlist": list(range(10)), "survivors_sha256": digest}],
+            "hypotheses": [
+                {"token_ids": prefix, "ctc_score": values[index],
+                 "attention_score": -float(index), "combined_score": -float(index)}
+                for index, prefix in enumerate(prefixes)
+            ],
+            "best_token_ids": [],
+        }
+        gpu = {"steps": [0], "tokens": {0: {"compute": (1, 2, 1, 5, 0, 1)}}, "dolphin_beam": proof}
+        cpu = copy.deepcopy(gpu)
+        logits = {"vocab_size": 11, "rows": {0: {"values": values}}}
+        GATE._verify_ctc_beam("dolphin", gpu, logits, cpu)
+        # The same greedy top-1 and transcript are insufficient if a lower
+        # shortlist candidate differs, even though the winner still matches.
+        altered = copy.deepcopy(cpu)
+        altered["dolphin_beam"]["frames"][0]["shortlist"][-1] = 10
+        with self.assertRaisesRegex(GATE.MatrixError, "shortlist or surviving beam differs"):
+            GATE._verify_ctc_beam("dolphin", gpu, logits, altered)
+        altered = copy.deepcopy(cpu)
+        altered["dolphin_beam"]["hypotheses"][0]["attention_score"] = -100.0
+        altered["dolphin_beam"]["hypotheses"][0]["combined_score"] = -100.0
+        altered["dolphin_beam"]["hypotheses"].append(altered["dolphin_beam"]["hypotheses"].pop(0))
+        altered["dolphin_beam"]["best_token_ids"] = [1]
+        with self.assertRaisesRegex(GATE.MatrixError, "attention winner differs"):
+            GATE._verify_ctc_beam("dolphin", gpu, logits, altered)
+        altered = copy.deepcopy(gpu)
+        altered["tokens"][0]["compute"] = (1, 2, 1, 5, 0, 2)
+        with self.assertRaisesRegex(GATE.MatrixError, "contiguous CTC output"):
+            GATE._verify_ctc_beam("dolphin", altered, logits, cpu)
+        altered = copy.deepcopy(gpu)
+        altered["dolphin_beam"]["frames"][0]["survivors_sha256"] = "0" * 64
+        with self.assertRaisesRegex(GATE.MatrixError, "survivor beam digest"):
+            GATE._verify_ctc_beam("dolphin", altered, logits, cpu)
+        altered = copy.deepcopy(gpu)
+        altered["dolphin_beam"]["frames"][0]["shortlist"][-1] = 10
+        with self.assertRaisesRegex(GATE.MatrixError, "not a top-10 set"):
+            GATE._verify_ctc_beam("dolphin", altered, logits, cpu)
+        altered = copy.deepcopy(gpu)
+        altered["dolphin_beam"]["hypotheses"][1]["ctc_score"] = -7.0
+        with self.assertRaisesRegex(GATE.MatrixError, "CTC score does not replay"):
+            GATE._verify_ctc_beam("dolphin", altered, logits, cpu)
+        altered = copy.deepcopy(gpu)
+        altered["dolphin_beam"]["hypotheses"][1]["combined_score"] = -7.0
+        with self.assertRaisesRegex(GATE.MatrixError, "ctc_weight=0"):
+            GATE._verify_ctc_beam("dolphin", altered, logits, cpu)
+        with self.assertRaisesRegex(GATE.MatrixError, "forbidden for other families"):
+            GATE._verify_ctc_beam("qwen", gpu, logits, cpu)
+        with self.assertRaisesRegex(GATE.MatrixError, "proof is missing or malformed"):
+            GATE._verify_ctc_beam("dolphin", {**gpu, "dolphin_beam": None}, logits, cpu)
+        # An equal-scoring cutoff permits different legal top-10 orderings,
+        # but still requires the same set and identical surviving prefixes.
+        tied = copy.deepcopy(gpu)
+        tied_proof = tied["dolphin_beam"]
+        tied_proof["frames"][0]["shortlist"] = list(reversed(range(10)))
+        tied_value = GATE._finite_f32(-math.log(11))
+        for hyp in tied_proof["hypotheses"]:
+            hyp["ctc_score"] = tied_value
+        tied_logits = {"vocab_size": 11, "rows": {0: {"values": [tied_value] * 11}}}
+        tied_cpu = copy.deepcopy(tied)
+        tied_cpu["dolphin_beam"]["frames"][0]["shortlist"] = list(range(10))
+        GATE._verify_ctc_beam("dolphin", tied, tied_logits, tied_cpu)
+
+    def test_dolphin_named_trace_event_is_unique_and_follows_frames(self) -> None:
+        lines = [json.loads(line) for line in trace_content("cuda", "CUDA0", "cold").splitlines()]
+        event = {"schema": GATE.TOKEN_TRACE_SCHEMA, "event": "dolphin_ctc_beam_v1"}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "trace.jsonl"
+            def write(events: list[dict]) -> None:
+                path.write_text("\n".join(map(json.dumps, events)) + "\n")
+            write(lines + [event])
+            self.assertEqual(GATE.parse_trace_artifact(path)["dolphin_beam"], event)
+            write(lines + [event, event])
+            with self.assertRaisesRegex(GATE.MatrixError, "multiple Dolphin beam"):
+                GATE.parse_trace_artifact(path)
+            write(lines[:-2] + [event] + lines[-2:])
+            with self.assertRaisesRegex(GATE.MatrixError, "precedes CTC frame"):
+                GATE.parse_trace_artifact(path)
+
+    def test_qualification_replay_cli_requires_attestation(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, str(PATH), "qualify-catalog", "--manifest", "matrix.json",
+             "--inventory", "inventory.json", "--catalog", "catalog.json",
+             "--backend-catalog", "backends.json", "--backend-id", "test",
+             "--entry", "entry.json", "--hardware-evidence", "hardware.json",
+             "--hardware-raw-audit", "audit.json", "--out", "out.json",
+             "--receipt", "receipt.json"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        self.assertIn("qualification replay requires attested correctness evidence", completed.stderr)
+
     def test_transducer_ties_match_shipped_last_max_selection(self) -> None:
         for family in ("xasr-zipformer", "parakeet-tdt"):
             self.assertEqual(GATE._tie_policy(family), "last_maximum")
@@ -1152,6 +1292,85 @@ class GpuCorrectnessGateTests(unittest.TestCase):
                 ),
             )
 
+    def test_sequential_qualification_replays_prior_activated_receipts(self) -> None:
+        self.backends["backends"].append(self.backend("cuda", "sm_86", "6"))
+        matrix = self.project()
+        cuda = next(c for c in matrix["cells"] if c["device_target"] == "sm_75")
+        hip = next(c for c in matrix["cells"] if c["device_target"] == "sm_86")
+        current = copy.deepcopy(self.catalog)
+        current["backends"] = copy.deepcopy(self.backends["backends"])
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            receipts, traces = [], []
+            for index, cell in enumerate(matrix["cells"]):
+                for kind in ("placement_resource", "token_transcript"):
+                    for mode in ("cold", "reuse"):
+                        path = root / f"{index}-{kind}-{mode}.json"
+                        path.write_text(json.dumps(self.receipt(cell, kind, mode)))
+                        receipts.append(path)
+                        if kind == "token_transcript":
+                            traces.extend(self.write_traces(root, cell, mode))
+            build = root / "build.json"
+            build.write_text(json.dumps(self.build_receipt(matrix)))
+            receipts.append(build)
+            current["backends"][0]["activation"] = {
+                "state": "activated",
+                "qualification_source_catalog_sha256": self.source_digests["backend_catalog_sha256"],
+                "hardware_evidence_sha256": "9" * 64,
+                "qualified_device_target": cuda["device_target"],
+                "qualified_driver_version": "12.7.0",
+                "correctness_matrix_sha256": matrix["matrix_sha256"],
+                "correctness_receipts_sha256": GATE.correctness_receipt_set_sha256(
+                    receipts, provider="cuda", device_target=cuda["device_target"],
+                    backend_id=cuda["backend_id"]),
+            }
+            qualification = {
+                "state": "qualified",
+                "qualification_source_catalog_sha256": self.source_digests["backend_catalog_sha256"],
+                "hardware_evidence_sha256": "a" * 64,
+                "qualified_device_target": hip["device_target"],
+                "qualified_driver_version": "12.7.0",
+            }
+            common = dict(matrix=matrix, source_backend_catalog=self.backends,
+                current_activation_catalog=current, source_digests=self.source_digests,
+                backend_id=hip["backend_id"], entry_paths=[], hardware_evidence_paths=[],
+                hardware_raw_audit_paths=[])
+            with (mock.patch.object(GATE, "_hardware_qualification", return_value=(hip, [], qualification)),
+                  mock.patch("backend_hardware_evidence.verify_catalog_policy")):
+                with self.assertRaisesRegex(GATE.MatrixError, "receipt-set hash does not verify"):
+                    GATE.qualify_catalog_backend(**common)
+                result = GATE.qualify_catalog_backend(**common, inventory=self.inventory,
+                    model_catalog=self.catalog, receipt_paths=receipts, trace_paths=traces,
+                    qualification_validator=lambda _paths: None)
+                self.assertEqual(result["backends"][0]["activation"], current["backends"][0]["activation"])
+                self.assertEqual(result["backends"][1]["activation"], qualification)
+                with self.assertRaises(GATE.MatrixError):
+                    GATE.qualify_catalog_backend(**common, inventory=self.inventory,
+                        model_catalog=self.catalog, receipt_paths=receipts[1:],
+                        trace_paths=traces, qualification_validator=lambda _paths: None)
+                with self.assertRaises(GATE.MatrixError):
+                    GATE.qualify_catalog_backend(**common, inventory=self.inventory,
+                        model_catalog=self.catalog, receipt_paths=receipts, trace_paths=[],
+                        qualification_validator=lambda _paths: None)
+                activated = GATE.activate_catalog_backend(
+                    matrix=matrix, inventory=self.inventory, model_catalog=self.catalog,
+                    source_backend_catalog=self.backends, current_activation_catalog=result,
+                    source_digests=self.source_digests, backend_id=hip["backend_id"],
+                    entry_paths=[], hardware_evidence_paths=[], hardware_raw_audit_paths=[],
+                    receipt_paths=receipts, trace_paths=traces,
+                    qualification_validator=lambda _paths: None,
+                )
+                self.assertEqual(activated["backends"][0]["activation"], current["backends"][0]["activation"])
+                self.assertEqual(activated["backends"][1]["activation"]["state"], "activated")
+                GATE.verify_catalog_backend_transition(
+                    matrix=matrix, inventory=self.inventory, model_catalog=self.catalog,
+                    source_backend_catalog=self.backends, current_activation_catalog=current,
+                    candidate_activation_catalog=activated, source_digests=self.source_digests,
+                    backend_id=hip["backend_id"], entry_paths=[], hardware_evidence_paths=[],
+                    hardware_raw_audit_paths=[], receipt_paths=receipts, trace_paths=traces,
+                    qualification_validator=lambda _paths: None,
+                )
+
     def test_revocation_is_one_way_exact_and_preserves_audit_bindings(self) -> None:
         current = copy.deepcopy(self.catalog)
         current["backends"] = copy.deepcopy(self.backends["backends"])
@@ -1215,6 +1434,139 @@ class GpuCorrectnessGateTests(unittest.TestCase):
                     hardware_evidence_paths=[],
                     hardware_raw_audit_paths=[],
                 )
+
+    def test_dolphin_pair_requires_independent_logits_rescoring_and_pack_text(self) -> None:
+        # One CTC frame, 10 survivors. Only token 7 has good teacher-forced
+        # token and EOS logits. A transcript for any other winner must fail.
+        def string(s: str) -> bytes:
+            return struct.pack("<Q", len(s.encode())) + s.encode()
+
+        table = ["<blank>", "<sos>", "<zh>", "<CN>", "<asr>", "<notimestamp>",
+                 "▁hi", "▁hello", "▁other", "▁x", "<eos>", "<unk>"]
+        pack_bytes = (
+            struct.pack("<4sIQQ", b"GGUF", 3, 0, 5)
+            + string("openasr.model.family") + struct.pack("<I", 8) + string("dolphin")
+            + string("openasr.model.id") + struct.pack("<I", 8) + string("fixture")
+            + string("ctc.blank_token_id") + struct.pack("<II", 4, 0)
+            + string("dolphin.eos_token_id") + struct.pack("<II", 4, 10)
+            + string("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(table))
+            + b"".join(map(string, table))
+        )
+        digest = hashlib.sha256(pack_bytes).hexdigest()
+        self.catalog["models"][0].update(id="fixture", family="dolphin", quants=[
+            {"quant": "q8_0", "sha256": digest, "size_bytes": len(pack_bytes)}
+        ])
+        self.inventory["families"][0]["catalog_family_id"] = "dolphin"
+        self.candidate["binary_sha256"] = hashlib.sha256(b"binary").hexdigest()
+        self.backends["backends"][0]["files"][0]["sha256"] = hashlib.sha256(b"plugin").hexdigest()
+        matrix = self.project()
+        cell = matrix["cells"][0]
+        ranked = [[7], [8], [], [1], [2], [3], [4], [5], [6], [9]]
+        encoded = json.dumps(ranked, separators=(",", ":")).encode()
+        scores = [-2.0] * 7 + [1.25, 0.75, -2.0, -3.0, -4.0]
+        hyps = []
+        for ids in ranked:
+            score = 0.0 if ids == [7] else -math.log(len(table)) * (1 + len(ids))
+            hyps.append({"token_ids": ids, "ctc_score": scores[ids[0] if ids else 0],
+                         "attention_score": score, "combined_score": score})
+        proof = {
+            "schema": GATE.TOKEN_TRACE_SCHEMA, "event": "dolphin_ctc_beam_v1",
+            "beam_size": 10, "blank_token_id": 0, "vocab_size": len(table),
+            "prompt_token_ids": [1, 2, 3, 4, 5], "eos_token_id": 10,
+            "frames": [{"shortlist": list(range(10)), "survivors_sha256": hashlib.sha256(encoded).hexdigest()}],
+            "hypotheses": sorted(hyps, key=lambda h: (-h["attention_score"], h["token_ids"])),
+            "best_token_ids": [7],
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def write(name, content):
+                path = root / name
+                if isinstance(content, list):
+                    content = "".join(json.dumps(row) + "\n" for row in content).encode()
+                if isinstance(content, dict):
+                    content = json.dumps(content).encode()
+                path.write_bytes(content)
+                return path
+
+            common = dict(matrix=matrix, inventory=self.inventory, backend_catalog=self.backends,
+                          source_digests=self.source_digests)
+            params = dict(common, model_catalog=self.catalog, backend_id=cell["backend_id"], process_mode="cold",
+                          binary_path=write("exe", b"binary"), plugin_path=write("plugin", b"plugin"),
+                          pack_path=write("model.oasr", pack_bytes), fixture_path=write("clip", b"audio"))
+            for role, device in (("gpu", "cuda"), ("cpu", "cpu")):
+                events = [json.loads(s) for s in self.trace_content(cell, "cold", provider=device).splitlines()]
+                header = events[0]
+                if role == "cpu":
+                    header.update(dict.fromkeys(["device_target", "backend_id", "driver_version", "artifact_fingerprint"], "unqualified"))
+                events[6]["bytes"] = 48
+                # A separate lifecycle is required for all 59 decoder rows.
+                events[7:7] = [{**e, "sequence": e["sequence"] + 6, "graph_instance": 2, "graph_generation": 2} for e in events[1:7]]
+                events[12]["bytes"] = 59 * 48
+                events.append(proof)
+                raw = [json.loads(s) for s in self.logits_content(cell, "cold").splitlines()]
+                raw[0].update({**header, "schema": GATE.FULL_LOGITS_TRACE_SCHEMA})
+                raw[1].update(vocab_size=len(table), values=scores)
+                for i in range(59):
+                    row = [0.0] * len(table)
+                    if i in (4, 5):
+                        row[7 if i == 4 else 10] = 80.0
+                    ref = dict(raw[1]["compute"], graph_instance=2, graph_generation=2, output_index=i, output_count=59)
+                    raw.append(dict(raw[1], event="dolphin_attention_logits_v1", step_index=i, values=row, compute=ref))
+                doc = self.receipt(cell, "token_transcript", "cold")
+                doc.update(core_commit=self.candidate["core_commit"], evidence=None, placement=device,
+                           transcript={"text": "hello", "text_sha256": hashlib.sha256(b"hello").hexdigest()},
+                           observed_placement={"direct_graph_computes": 2, "scheduler_graph_computes": 0,
+                                               "observed_compute_nodes_by_backend": {"CUDA0": 10}})
+                doc.update({k: header[k] for k in ("actual_device", "actual_stable_device_id", "actual_provider")})
+                doc["run"].update(backend="native", device=device, os="windows")
+                doc["pack"].update(content_sha256=digest, size_bytes=len(pack_bytes))
+                doc["audio"]["sha256"] = hashlib.sha256(b"audio").hexdigest()
+                params[role + "_trace_path"] = write(f"gpu-correctness-trace-{role}.jsonl", events)
+                params[role + "_logits_path"] = write(f"{role}-logits.jsonl", raw)
+                params[role + "_receipt_path"] = write(f"{role}.json", doc)
+            with self.assertRaisesRegex(GATE.MatrixError, "independent CPU"):
+                GATE.bind_runtime_cell_receipts(**{**params, "cpu_logits_path": None})
+            _, token = GATE.bind_runtime_cell_receipts(**params)
+            pair_path = root / token["evidence"]["trace"]["token_trace"]["label"]
+            pair = GATE._read(pair_path)
+            self.assertEqual(pair["winning_pieces"], ["▁hello"])
+
+            def validate():
+                receipts = [write("token.json", token)]
+                return GATE.closed_receipt_keys(**common, catalog=self.catalog, receipt_paths=receipts,
+                                                trace_paths=list(root.glob("*.jsonl")), qualification_validator=lambda _: None)
+            self.assertEqual(len(validate()[0]), 1)
+            params["cpu_logits_path"].write_bytes(b"")
+            with self.assertRaisesRegex(GATE.MatrixError, "CPU logits trace artifact"):
+                validate()
+
+            def rebind(reference):
+                write(pair_path.name, reference)
+                token["evidence"]["trace"]["token_trace"] = GATE._artifact_identity(pair_path.name, pair_path)
+                validate()
+
+            def replace_cpu(rows):
+                cpu_path = write("cpu-logits.jsonl", rows)
+                pair["cpu_logits"] = GATE._artifact_identity(cpu_path.name, cpu_path)
+
+            # Even with freshly recomputed hashes, corrupt CTC, changed EOS
+            # readback and truncated attention output must fail replay.
+            for step, index, message in ((1, 8, "top-k"), (7, 10, "attention score")):
+                altered = copy.deepcopy(raw)
+                altered[step]["values"][index] = -7.0
+                replace_cpu(altered)
+                with self.assertRaisesRegex(GATE.MatrixError, message):
+                    rebind(pair)
+            replace_cpu(raw[:-1])
+            with self.assertRaisesRegex(GATE.MatrixError, "every teacher-forced"):
+                rebind(pair)
+            replace_cpu(raw)
+            with self.assertRaisesRegex(GATE.MatrixError, "detokenized attention winner"):
+                rebind({**pair, "winning_pieces": ["▁other"]})
+            with self.assertRaisesRegex(GATE.MatrixError, "CPU reference"):
+                rebind({**pair, "cpu_receipt": {**pair["cpu_receipt"], "placement": "cuda"}})
+            with self.assertRaisesRegex(GATE.MatrixError, "cannot write paired"):
+                GATE.bind_runtime_cell_receipts(**params)
 
     def test_bind_cell_derives_identity_from_runtime_and_cpu_oracle(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

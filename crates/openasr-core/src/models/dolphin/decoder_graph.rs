@@ -1032,9 +1032,21 @@ impl DolphinDecoderRescoreRuntime {
             .zip(prompts)
             .map(|(logits, prompt_tokens)| (*logits, prompt_tokens.len() * config.vocab_size))
             .collect();
-        let outputs = graph
-            .compute_outputs_f32(&output_specs)
-            .map_err(ggml_err("compute"))?;
+        let outputs = if let Some(receipt) =
+            crate::models::native_execution_services::current_execution_receipt_collector()
+                .filter(|r| r.captures_full_logits())
+        {
+            let (outputs, evidence) = graph
+                .compute_logits_matrices_with_evidence(&output_specs, config.vocab_size)
+                .map_err(ggml_err("compute"))?
+                .into_parts();
+            receipt.record_dolphin_attention(&outputs, config.vocab_size, evidence.as_deref());
+            outputs
+        } else {
+            graph
+                .compute_outputs_f32(&output_specs)
+                .map_err(ggml_err("compute"))?
+        };
 
         Ok(outputs
             .into_iter()

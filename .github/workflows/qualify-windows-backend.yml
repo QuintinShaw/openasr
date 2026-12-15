@@ -292,6 +292,7 @@ jobs:
           $env:OPENASR_QUALIFICATION_PACK = $env:OPENASR_QUAL_PACK
           $env:OPENASR_QUALIFICATION_AUDIO = Join-Path $env:GITHUB_WORKSPACE "fixtures\jfk.wav"
           $env:OPENASR_QUALIFICATION_OUTPUT_DIR = Join-Path $env:OPENASR_QUAL_EVIDENCE_DIR "correctness"
+          $env:OPENASR_QUALIFICATION_SCRATCH = $env:RUNNER_TEMP
           $env:OPENASR_HOME = $env:OPENASR_QUAL_HOME
           $env:OPENASR_CATALOG_FILE = $env:OPENASR_QUAL_CATALOG
           $env:OPENASR_CATALOG_IDENTITY = "https://catalog.openasr.org/v1/catalog.json"

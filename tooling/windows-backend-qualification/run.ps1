@@ -67,7 +67,8 @@ $existing = @(Get-ChildItem -LiteralPath $OutputDir -File | Where-Object {
     $_.Name -like "gpu-correctness-receipt-*" -or $_.Name -like "gpu-correctness-trace-*"
 })
 if ($existing.Count -ne 0) { Fail "refuse to overwrite existing qualification evidence" }
-$scratch = Join-Path $OutputDir ("raw-" + [Guid]::NewGuid().ToString("N"))
+$scratchParent = if ($env:OPENASR_QUALIFICATION_SCRATCH) { $env:OPENASR_QUALIFICATION_SCRATCH } else { $OutputDir }
+$scratch = Join-Path $scratchParent ("raw-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $scratch | Out-Null
 
 $previousBackend = [Environment]::GetEnvironmentVariable("OPENASR_GGML_BACKEND", "Process")
@@ -121,8 +122,15 @@ try {
         $nonce = [Guid]::NewGuid().ToString("N").ToLowerInvariant()
         $scope = "gpu-correctness/$nonce"
         $cpuReceipt = Join-Path $scratch "cpu-$Mode.json"
-        $cpuTrace = Join-Path $scratch "cpu-$Mode.jsonl"
-        $cpuLogits = Join-Path $scratch "cpu-$Mode-logits.jsonl"
+        # Dolphin's attested reference also covers the independent CPU beam
+        # and teacher-forced outputs. Other families retain the existing layout.
+        if ($cell.family -eq "dolphin") {
+            $cpuTrace = Join-Path $OutputDir "gpu-correctness-trace-$Provider-$cellKey-$Mode-cpu.jsonl"
+            $cpuLogits = Join-Path $OutputDir "gpu-correctness-trace-$Provider-$cellKey-$Mode-cpu-logits.jsonl"
+        } else {
+            $cpuTrace = Join-Path $scratch "cpu-$Mode.jsonl"
+            $cpuLogits = Join-Path $scratch "cpu-$Mode-logits.jsonl"
+        }
         $gpuReceipt = Join-Path $scratch "diagnostic-$Mode.json"
         $traceName = "gpu-correctness-trace-$Provider-$cellKey-$Mode.jsonl"
         $gpuTrace = Join-Path $OutputDir $traceName
@@ -143,7 +151,7 @@ try {
             --manifest $MatrixPath --inventory $InventoryPath --catalog $ModelCatalogPath `
             --backend-catalog $BackendCatalogPath --backend-id $BackendId --process-mode $Mode `
             --gpu-receipt $gpuReceipt --gpu-trace $gpuTrace --gpu-logits $gpuLogits `
-            --cpu-receipt $cpuReceipt --cpu-trace $cpuTrace `
+            --cpu-receipt $cpuReceipt --cpu-trace $cpuTrace --cpu-logits $cpuLogits `
             --binary $Exe --plugin $PluginPath --pack $PackPath --fixture $AudioPath `
             --placement-out $placementOut --token-out $tokenOut
         if ($LASTEXITCODE -ne 0) { Fail "correctness binding failed for $Mode" }
@@ -151,8 +159,9 @@ try {
 
     $receipts = @(Get-ChildItem -LiteralPath $OutputDir -Filter "gpu-correctness-receipt-*.json" -File)
     $traces = @(Get-ChildItem -LiteralPath $OutputDir -Filter "gpu-correctness-trace-*.jsonl" -File)
-    if ($receipts.Count -ne 4 -or $traces.Count -ne 4) {
-        Fail "qualification output must contain four receipts and four traces"
+    $expectedTraces = if ($cell.family -eq "dolphin") { 10 } else { 4 }
+    if ($receipts.Count -ne 4 -or $traces.Count -ne $expectedTraces) {
+        Fail "qualification output must contain four receipts and $expectedTraces traces"
     }
     $validateArgs = @(
         (Join-Path $Root "tooling\release-manifest\gpu_correctness_gate.py"), "validate",

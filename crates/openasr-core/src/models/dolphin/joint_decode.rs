@@ -14,11 +14,12 @@
 
 #![allow(dead_code)]
 
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner,
-    GgmlStaticTensor, GgmlStaticTensorArena,
+    GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena,
 };
 
 use super::decoder_graph::{DolphinDecoderError, DolphinDecoderRescoreRuntime};
@@ -71,7 +72,7 @@ pub(crate) struct DolphinJointDecodeConfig {
 }
 
 /// One rescored hypothesis, kept for diagnostics/reporting.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct DolphinScoredHypothesis {
     pub token_ids: Vec<u32>,
     pub ctc_score: f32,
@@ -150,16 +151,16 @@ pub(crate) fn joint_decode_with_progress(
             ),
         });
     }
-    let ctc_log_probs = ctc_head.compute_log_probs(encoder_out, frames)?;
+    let ctc = ctc_head.compute_log_probs(encoder_out, frames)?;
     let blank = decode_config.blank_token_id as usize;
     if blank >= vocab {
         return Err(DolphinJointDecodeError::Shape {
             reason: format!("blank id {blank} out of vocab range {vocab}"),
         });
     }
-    let ctc_greedy_token_ids = ctc_greedy_search(&ctc_log_probs, frames, vocab, blank);
-    let nbest = ctc_prefix_beam_search(
-        &ctc_log_probs,
+    let ctc_greedy_token_ids = ctc_greedy_search(&ctc.log_probs, frames, vocab, blank);
+    let beam = ctc_prefix_beam_search(
+        &ctc,
         frames,
         vocab,
         blank,
@@ -167,7 +168,7 @@ pub(crate) fn joint_decode_with_progress(
         is_canceled,
         decode_work_progress,
     )?;
-    if nbest.is_empty() {
+    if beam.nbest.is_empty() {
         return Err(DolphinJointDecodeError::NoHypotheses);
     }
 
@@ -176,7 +177,7 @@ pub(crate) fn joint_decode_with_progress(
         rescoring_encoder_out,
         frames,
         decode_config,
-        &nbest,
+        &beam.nbest,
         is_canceled,
         decode_work_progress,
     )?;
@@ -184,6 +185,23 @@ pub(crate) fn joint_decode_with_progress(
         .first()
         .map(|hyp| hyp.token_ids.clone())
         .ok_or(DolphinJointDecodeError::NoHypotheses)?;
+    if !beam.frames.is_empty()
+        && let Some(receipt) =
+            crate::models::native_execution_services::current_execution_receipt_collector()
+    {
+        receipt.record_dolphin_beam(&DolphinBeamProof {
+            schema: "openasr.gpu-correctness-trace.v1",
+            event: "dolphin_ctc_beam_v1",
+            beam_size: decode_config.beam_size,
+            blank_token_id: blank,
+            prompt_token_ids: &decode_config.prompt_prefix,
+            eos_token_id: decode_config.eos_token_id,
+            vocab_size: vocab,
+            frames: beam.frames,
+            hypotheses: &scored_nbest,
+            best_token_ids: &best_token_ids,
+        });
+    }
     Ok(DolphinJointDecodeResult {
         best_token_ids,
         ctc_greedy_token_ids,
@@ -231,6 +249,39 @@ pub(crate) struct DolphinCtcHeadRuntime {
     bias: GgmlStaticTensor,
     d_model: usize,
     vocab: usize,
+}
+
+struct CtcScores {
+    log_probs: Vec<f32>,
+    frame_compute: Option<Vec<GgmlSelectionEvidenceRef>>,
+}
+
+#[derive(Debug)]
+struct CtcBeam {
+    nbest: Vec<(Vec<u32>, f32)>,
+    frames: Vec<BeamFrame>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct BeamFrame {
+    shortlist: Vec<usize>,
+    survivors_sha256: String,
+}
+
+/// Constructible only where the shortlist, retained prefixes and attention
+/// winner are all available. Frame argmaxes alone are not the decode result.
+#[derive(serde::Serialize)]
+pub(in crate::models) struct DolphinBeamProof<'a> {
+    schema: &'static str,
+    event: &'static str,
+    beam_size: usize,
+    blank_token_id: usize,
+    prompt_token_ids: &'a [u32],
+    eos_token_id: u32,
+    vocab_size: usize,
+    frames: Vec<BeamFrame>,
+    hypotheses: &'a [DolphinScoredHypothesis],
+    best_token_ids: &'a [u32],
 }
 
 impl DolphinCtcHeadRuntime {
@@ -312,11 +363,11 @@ impl DolphinCtcHeadRuntime {
     /// `[frames, vocab]` (vocab innermost). Both the projection and
     /// normalization stay in the selected ggml backend; explicit GPU requests
     /// do not read the full logits matrix back merely to normalize it on CPU.
-    pub(crate) fn compute_log_probs(
+    fn compute_log_probs(
         &mut self,
         encoder_out: &[f32],
         frames: usize,
-    ) -> Result<Vec<f32>, DolphinJointDecodeError> {
+    ) -> Result<CtcScores, DolphinJointDecodeError> {
         let (d_model, vocab) = (self.d_model, self.vocab);
         if frames == 0 || encoder_out.len() != frames * d_model {
             return Err(DolphinJointDecodeError::Shape {
@@ -363,9 +414,14 @@ impl DolphinCtcHeadRuntime {
             .set_f32_slice(encoder_tensor, encoder_out, "dolphin_ctc_encoder_out")
             .map_err(ggml("upload_encoder"))?;
 
-        graph
-            .compute_output_f32(log_probs, frames * vocab)
-            .map_err(ggml("compute"))
+        let (log_probs, frame_compute) = graph
+            .compute_output_f32_rows_with_evidence(log_probs, vocab, frames)
+            .map_err(ggml("compute"))?
+            .into_parts();
+        Ok(CtcScores {
+            log_probs,
+            frame_compute,
+        })
     }
 }
 
@@ -446,16 +502,22 @@ fn log_add(a: f64, b: f64) -> f64 {
 /// Each surviving prefix carries `(pb, pnb)` -- the log-prob of reaching it with a
 /// trailing blank vs. a trailing non-blank -- so repeated-label collapse is exact.
 fn ctc_prefix_beam_search(
-    log_probs: &[f32],
+    ctc: &CtcScores,
     frames: usize,
     vocab: usize,
     blank: usize,
     beam_size: usize,
     is_canceled: &dyn Fn() -> bool,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
-) -> Result<Vec<(Vec<u32>, f32)>, DolphinJointDecodeError> {
+) -> Result<CtcBeam, DolphinJointDecodeError> {
     // (prefix, (log_pb, log_pnb)). Seed: empty prefix reachable only via blank.
     let mut cur: Vec<(Vec<u32>, (f64, f64))> = vec![(Vec::new(), (0.0, NEG_INF))];
+    let trace = ctc.frame_compute.as_deref().and_then(|rows| {
+        crate::models::native_execution_services::current_execution_receipt_collector()
+            .filter(|receipt| receipt.captures_full_graph_trace())
+            .map(|receipt| (rows, receipt))
+    });
+    let mut beam_frames = Vec::new();
 
     for t in 0..frames {
         // Cooperative cancellation fence: the prefix-beam loop is CPU-side (not a
@@ -466,8 +528,18 @@ fn ctc_prefix_beam_search(
                 stage: "ctc prefix-beam search",
             });
         }
-        let row = &log_probs[t * vocab..(t + 1) * vocab];
+        let row = &ctc.log_probs[t * vocab..(t + 1) * vocab];
         let top = top_k_indices(row, beam_size);
+        // The native choice at this stage is the head of the actual beam
+        // shortlist, including blank and repeat frames. The final transcript
+        // is checked separately after attention rescoring, never as argmax.
+        if let Some((rows, receipt)) = &trace
+            && let Some(&token) = top
+                .iter()
+                .min_by(|&&a, &&b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)))
+        {
+            receipt.commit_decode_step(rows.get(t).copied(), token as u32, false, row);
+        }
         let mut next: HashMap<Vec<u32>, (f64, f64)> = HashMap::new();
 
         for &s in &top {
@@ -507,15 +579,29 @@ fn ctc_prefix_beam_search(
         });
         items.truncate(beam_size);
         cur = items;
+        if trace.is_some() {
+            // Hash the ordered survivors, not their platform-dependent f64
+            // scores. The verifier replays the beam from every native row.
+            let survivors: Vec<_> = cur.iter().map(|(prefix, _)| prefix).collect();
+            let bytes = serde_json::to_vec(&survivors)
+                .expect("serializing a list of u32 token IDs is infallible");
+            beam_frames.push(BeamFrame {
+                shortlist: top,
+                survivors_sha256: format!("{:x}", Sha256::digest(bytes)),
+            });
+        }
         if let Some(observer) = decode_work_progress {
             observer.report(t + 1, frames.saturating_add(2));
         }
     }
 
-    Ok(cur
-        .into_iter()
-        .map(|(prefix, (pb, pnb))| (prefix, log_add(pb, pnb) as f32))
-        .collect())
+    Ok(CtcBeam {
+        nbest: cur
+            .into_iter()
+            .map(|(prefix, (pb, pnb))| (prefix, log_add(pb, pnb) as f32))
+            .collect(),
+        frames: beam_frames,
+    })
 }
 
 /// Indices of the `k` largest values in `row` (unordered), `k` clamped to the row.
@@ -689,6 +775,52 @@ mod tests {
     }
 
     #[test]
+    fn beam_trace_uses_native_ctc_rows_including_repeats_and_blanks() {
+        use crate::models::native_execution_services::install_execution_receipt_collector;
+        use crate::{NativeExecutionReceiptCollector, NativeExecutionTraceMode};
+
+        // A tied frame, a repeated label and a blank. The trace must describe
+        // all three real shortlist decisions, not the collapsed transcript.
+        let weights = HashMap::from([
+            ("ctc.ctc_lo.weight".to_owned(), vec![-1.0, 1.0, 1.0]),
+            ("ctc.ctc_lo.bias".to_owned(), vec![0.0; 3]),
+        ]);
+        let receipt = NativeExecutionReceiptCollector::new();
+        receipt.set_trace_mode(NativeExecutionTraceMode::Cold);
+        receipt.enable_full_logits_trace();
+        receipt.begin_candidate_attempt();
+        let _collector = install_execution_receipt_collector(Some(receipt.clone()));
+        let mut head =
+            DolphinCtcHeadRuntime::new(&weights, 1, 3, GgmlCpuGraphBackend::Cpu).unwrap();
+        let scores = head.compute_log_probs(&[4.0, 4.0, -4.0], 3).unwrap();
+        let beam = ctc_prefix_beam_search(&scores, 3, 3, 0, 3, &|| false, None).unwrap();
+        assert!(beam.nbest.iter().all(|(tokens, _)| !tokens.contains(&0)));
+        assert_eq!(beam.frames.len(), 3);
+        assert!(beam.frames.iter().all(|frame| frame.shortlist.len() == 3));
+        assert_ne!(
+            beam.frames[0].survivors_sha256,
+            beam.frames[2].survivors_sha256
+        );
+        receipt.finish_candidate_attempt(true);
+        let snapshot = receipt.snapshot();
+        assert!(!snapshot.trace.invalid_binding);
+        let rows = scores.frame_compute.expect("native row identities");
+        assert_eq!(rows.len(), 3);
+        for (step, row) in snapshot.token_steps.iter().zip(rows) {
+            assert_eq!(step.compute, Some(row));
+            assert!(step.logits_sha256.is_some());
+        }
+        assert_eq!(
+            snapshot
+                .token_steps
+                .iter()
+                .map(|step| step.token_id)
+                .collect::<Vec<_>>(),
+            [1, 1, 0]
+        );
+    }
+
+    #[test]
     fn prefix_beam_recovers_single_token() {
         // Strongly peaked on token 1 for two frames -> "1".
         let log_probs = vec![
@@ -705,9 +837,14 @@ mod tests {
                     .push((completed, total));
             }
         });
-        let nbest = ctc_prefix_beam_search(&log_probs, 2, 3, 0, 4, &|| false, Some(&observer))
-            .expect("decode");
-        assert_eq!(nbest[0].0, vec![1]);
+        let ctc = CtcScores {
+            log_probs,
+            frame_compute: None,
+        };
+        let beam =
+            ctc_prefix_beam_search(&ctc, 2, 3, 0, 4, &|| false, Some(&observer)).expect("decode");
+        assert_eq!(beam.nbest[0].0, vec![1]);
+        assert!(beam.frames.is_empty());
         assert_eq!(
             *observed.lock().expect("dolphin progress"),
             vec![(1, 4), (2, 4)]
@@ -724,7 +861,11 @@ mod tests {
             -10.0, -0.001, -10.0, //
             -10.0, -0.001, -10.0, //
         ];
-        let error = ctc_prefix_beam_search(&log_probs, 2, 3, 0, 4, &|| true, None)
+        let ctc = CtcScores {
+            log_probs,
+            frame_compute: None,
+        };
+        let error = ctc_prefix_beam_search(&ctc, 2, 3, 0, 4, &|| true, None)
             .expect_err("a canceled prefix-beam search must fail closed");
         assert!(
             matches!(error, DolphinJointDecodeError::Canceled { .. }),

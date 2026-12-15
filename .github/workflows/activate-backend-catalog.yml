@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       qualification_run_ids:
-        description: "Space-separated Qualify Windows backend run ids covering every matrix cell"
+        description: "Qualification run ids covering this target and existing qualified/activated targets"
         required: true
         type: string
       authorization:

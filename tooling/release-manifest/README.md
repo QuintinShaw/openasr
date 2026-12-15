@@ -193,7 +193,13 @@ After reviewing and committing the catalog epoch produced by the activation or
 revocation script, deployment still requires a separate manual dispatch:
 
 - `.github/workflows/activate-backend-catalog.yml` requires
-  `activate:<backend_id>` and the complete qualification run-id set.
+  `activate:<backend_id>` and the complete qualification run-id set for the
+  requested target **and every already qualified or activated target of the
+  same release**. The selection step matches existing catalog hardware
+  evidence hashes; the gate re-verifies each selected hardware audit and
+  attestation, and replays all activated targets' correctness receipts and
+  traces against the same source matrix. Missing, expired, or mismatched
+  evidence stops the transition; it does not exempt existing targets.
 - `.github/workflows/revoke-backend-catalog.yml` requires
   `revoke:<backend_id>`.
 

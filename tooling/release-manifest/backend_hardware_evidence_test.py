@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 import backend_hardware_evidence as gate
+import select_hardware_evidence as selection
 
 
 class BackendHardwareEvidenceTests(unittest.TestCase):
@@ -489,6 +490,59 @@ class BackendHardwareEvidenceTests(unittest.TestCase):
         entry_value["activation"]["qualified_driver_version"] = "12.7.0"
         activated.write_text(json.dumps({"backends": [entry_value]}), encoding="utf-8")
         gate.verify_catalog_policy(activated, "1.2.3", approved, [evidence])
+
+    def test_two_backends_require_each_bound_hardware_witness(self) -> None:
+        entries = [self.entry(), self.entry(target="gfx1100", provider="hip", plugin_sha="8" * 64)]
+        runs = []
+        witnesses = []
+        for index, entry in enumerate(entries):
+            evidence, raw = self.pair(entry)
+            directory = self.root / f"run-{index}"
+            directory.mkdir()
+            selected_evidence = directory / "backend-hardware-evidence-test.json"
+            selected_raw = directory / "backend-hardware-audit-test.json"
+            selected_evidence.write_bytes(evidence.read_bytes())
+            selected_raw.write_bytes(raw.read_bytes())
+            witnesses.append((selected_evidence, selected_raw))
+            runs.append(directory)
+        values = [json.loads(entry.read_text()) for entry in entries]
+        for item, (evidence, _) in zip(values, witnesses, strict=True):
+            data = json.loads(evidence.read_text())
+            item["activation"] = {
+                "state": "activated", "hardware_evidence_sha256": gate._canonical_sha256(data),
+                "qualified_device_target": data["device_target"],
+                "qualified_driver_version": data["driver_version"],
+            }
+        catalog = {"backends": values}
+        alternate = self.root / "alternate-run"
+        alternate.mkdir()
+        changed = json.loads(witnesses[0][0].read_text())
+        changed["driver_version"] = "12.8.0"
+        (alternate / "backend-hardware-evidence-test.json").write_text(json.dumps(changed))
+        (alternate / "backend-hardware-audit-test.json").write_bytes(witnesses[0][1].read_bytes())
+        chosen = selection.select(catalog, "1.2.3", values[1]["id"], [alternate, *runs])
+        paths = [Path(x) for x in chosen["evidence"]]
+        raws = [Path(x) for x in chosen["raw"]]
+        self.assertIn(witnesses[0][0], paths)
+        approved = gate.approved_entry_paths(entries, paths, raws)
+        gate.verify_catalog_policy(self.write("both.json", catalog), "1.2.3", approved, paths)
+        with self.assertRaisesRegex(ValueError, "lacks its exact hardware evidence"):
+            selection.select(catalog, "1.2.3", values[1]["id"], runs[1:])
+        with self.assertRaisesRegex(gate.EvidenceError, "without exact hardware"):
+            gate.verify_catalog_policy(self.write("both-missing.json", catalog), "1.2.3", [entries[1]], [witnesses[1][0]])
+        with self.subTest("reject a newline before names are split by the shell"):
+            raw = json.loads(witnesses[1][1].read_bytes())
+            raw["attested_release_subjects"][0]["filename"] = "one\ntwo"
+            raw_path = alternate / "backend-hardware-audit-test.json"
+            raw_path.write_text(json.dumps(raw))
+            data = json.loads(witnesses[1][0].read_bytes())
+            data["evidence_sha256"] = gate._canonical_sha256(raw)
+            (alternate / "backend-hardware-evidence-test.json").write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "unsafe release asset"):
+                selection.select({"backends": []}, "1.2.3", values[1]["id"], [alternate])
+        values[0]["activation"]["hardware_evidence_sha256"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "lacks its exact hardware evidence"):
+            selection.select(catalog, "1.2.3", values[1]["id"], runs)
 
 
 if __name__ == "__main__":
