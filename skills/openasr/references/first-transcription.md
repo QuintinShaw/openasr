@@ -40,19 +40,51 @@ catalog needs a previously verified local cache for exact offline lookup.
      On exit 4 inspect the reported reason. The selected model
      or a capability may be missing, or a license may require acceptance.
      Recheck inventory and permissions. Never retry with automatic consent.
-4. Run once, substituting the installed reference and paths:
+4. For a request to distinguish speakers, check the installed inventory for
+   `redimnet2-b6-cn` and `pyannote-segmentation-3.0`. These are the default
+   external diarization capability packs; an ASR pack with native diarization
+   may not need both. Some ASR models also require
+   `qwen3-forced-aligner-0.6b` for speaker attribution. An offline attempt
+   reports missing required packs; do not install optional packs preemptively.
+   Inspect each required missing pack with `openasr show ID --json`, including
+   its pull reference, size and license. Obtain download consent for each
+   required missing pack and separate license
+   acceptance where required. Install approved packs with `openasr pull REF`
+   (and `--accept-license` only after acceptance), then return to offline mode.
+   A local approved pack can instead use `pull REF --from /path/to/pack.oasr`
+   offline. Do not infer download consent from the request to transcribe.
+   With no approval, run offline only; if a required pack is missing, report
+   the CLI error and stop rather than silently dropping speaker labels.
+
+5. Run once, substituting the installed reference and paths:
 
    ```sh
    openasr transcribe "/absolute/path/recording.wav" --model "MODEL:QUANT" --offline -f verbose_json -o "/absolute/path/transcript.json"
    ```
 
-5. Read the output file. Check `text`, `segments`, and any `truncated`
+   For speaker separation, use:
+
+   ```sh
+   openasr transcribe "/absolute/path/recording.wav" --model "MODEL:QUANT" --diarize --offline -f verbose_json -o "/absolute/path/transcript.json"
+   ```
+
+   Add `--speakers N` only when
+   the user knows the exact count; it forces clustering to that count. Do not
+   use `-y` or remove `--offline` to bypass a missing dependency.
+
+6. Read the output file. Check `text`, `segments`, and any `truncated`
    entries. When present, report the affected slice or coverage limit.
    Check `timeline_quality` and `timeline_degraded_reason` before citing
    times. Cite text and start/end from the same segment; a segment span
    does not locate each word. If there is no speech or usable timing, say
    so. Return the file path and the requested excerpts or summary. Keep
-   anonymous speaker labels unless the user supplies identities.
+   anonymous speaker labels unless the user supplies identities. For a
+   diarized request, inspect each segment's `speaker` and `speaker_label`;
+   if labels are missing or only one is present, report that outcome rather
+   than inventing speakers. Labels are session-relative, not verified names;
+   review uncertain turns against the recording. Return the JSON file with
+   the requested speaker-labelled transcript. Subtitle export may require
+   a separate aligner pack; see `openasr skill workflows`.
 
 Use `openasr skill devices` for several files, measured device selection and
 Windows GPU plugins. Use `openasr skill workflows` for alignment, subtitles
