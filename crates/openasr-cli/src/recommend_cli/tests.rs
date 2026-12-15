@@ -195,6 +195,38 @@ fn tails_keep_the_selected_route_and_only_use_measured_windows() {
 }
 
 #[test]
+fn publish_a_short_group_first_without_adding_unmeasured_work() {
+    let hint = |automatic_jobs| {
+        Arc::new(FileExecutionPreference {
+            pack_sha256: "a".repeat(64),
+            route: device(ExecutionProvider::Cpu, 0, None)
+                .to_resolved_route()
+                .cache_key(),
+            placement: ExecutionPlacement::CpuOnly,
+            primary_only: false,
+            automatic_jobs,
+        })
+    };
+    let widths = |sizes: &[u8], mut count: usize| {
+        let plan = FilePlan(sizes.iter().map(|&n| hint(Some(n))).collect());
+        let mut result = Vec::new();
+        while count > 0 {
+            let jobs = plan.for_files(count).unwrap().automatic_jobs.unwrap();
+            result.push(jobs);
+            count -= usize::from(jobs);
+        }
+        result
+    };
+    assert_eq!(widths(&[8, 4, 2, 1], 15), [1, 2, 4, 8]);
+    assert_eq!(widths(&[8, 1], 11), [1, 1, 1, 8]);
+    assert_eq!(widths(&[8, 4, 1], 12), [4, 8]);
+    assert_eq!(widths(&[8, 1], 16), [8, 8]);
+    assert_eq!(widths(&[1], 3), [1, 1, 1]);
+    let manual = FilePlan(vec![hint(None)]);
+    assert_eq!(manual.for_files(7).unwrap().automatic_jobs, None);
+}
+
+#[test]
 fn automatic_windows_must_pay_for_startup_and_an_unfilled_tail() {
     let gpu = [device(ExecutionProvider::Cuda, 0, Some("0000:03:00.0"))];
     let mut p = profile();

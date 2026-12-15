@@ -81,9 +81,16 @@ pub(crate) struct FilePlan(Vec<Arc<FileExecutionPreference>>);
 
 impl FilePlan {
     pub(crate) fn for_files(&self, count: usize) -> Option<Arc<FileExecutionPreference>> {
+        // Calibrated widths are powers of two ending in one. Dispatch the
+        // smallest residual group first, leaving complete larger groups.
+        // This preserves the priced work and input order, including when a
+        // memory limit rules out an intermediate width.
         self.0
             .iter()
-            .find(|p| p.automatic_jobs.is_none_or(|n| usize::from(n) <= count))
+            .find(|p| {
+                p.automatic_jobs
+                    .is_none_or(|n| count.is_multiple_of(usize::from(n)))
+            })
             .cloned()
     }
 }
