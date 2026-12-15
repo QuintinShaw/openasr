@@ -27,9 +27,28 @@ different identities and must not be substituted for one another.
 successful attestation attempt to the stable release asset
 `openasr-<version>-build-provenance.bundle.json`, then emits collision-free
 `openasr-<version>-qualification-<exact-cell>.json` files. These files and the
-bundle are publication metadata only: they are not appended to the already
-attested subject set, contain no activation mode, and never enter the ordinary
-backend catalog.
+bundle are publication metadata only. They follow the attested build, contain
+no activation mode, and never enter the ordinary backend catalog.
+
+From Core 0.2.2, the release carries two Windows qualification indexes. Each
+cell keeps its original canonical bytes, signed URL and detached signature.
+To recover all pairs into an empty directory for inspection, run
+
+```bash
+python3 tooling/release-manifest/gh_release.py download-qualifications \
+  vX.Y.Z "$empty_directory" --repo QuintinShaw/openasr --signed
+```
+
+The 0.2.2 tag produced individual pairs before this transport change. Keep
+its original backend packs and checksums for the tagged Windows workflow.
+To recover a draft index from verified backups, use `release_metadata.py`
+with `manifests` then `signatures`, passing the backup directory and bare
+version to each. Use tooling on protected main with the same release matrix.
+Hold the draft mutation lock during replacement and verify every restored
+pair with the tagged verifier before and after upload. Repacking requires no
+private key. If signing again is necessary, restore the individual layout
+under the lock first, then run the original signer at the exact tag. Existing
+public releases retain their original layout.
 
 The workflow never receives the production Ed25519 seed. While the GitHub
 release is still a draft, a maintainer checks out its exact tag and runs the one

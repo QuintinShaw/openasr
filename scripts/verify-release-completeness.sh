@@ -34,3 +34,10 @@ python3 tooling/release-manifest/release_completeness.py compare \
   --version "$version" \
   --pack-dir "$pack_dir" \
   --actual-file "$actual_file"
+
+qualification_args=()
+if [ "${REQUIRE_QUALIFICATION_SIGNATURES:-false}" = true ] || grep -q -- '-qualification-index.signature.json$' "$actual_file"; then
+  qualification_args+=(--signed)
+fi
+python3 tooling/release-manifest/gh_release.py download-qualifications "$tag" "$pack_dir" \
+  --repo "$repository" "${qualification_args[@]}"

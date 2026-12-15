@@ -19,6 +19,7 @@ from typing import Any
 
 import gh_release
 import qualification_manifest
+import release_metadata as metadata
 
 MATRIX_PATH = Path(__file__).resolve().parent / "release_binaries_matrix.json"
 LOCK_ASSET_SUFFIX = "-qualification-mutation.lock"
@@ -154,7 +155,10 @@ def required_from_backend_packs(version: str, entries: list[dict[str, Any]]) -> 
     for entry in entries:
         source = str(entry.get("id") or "backend-pack")
         provider, target = qualification_manifest.artifact_cell(entry)
-        names.add(f"openasr-{version}-qualification-{provider}-{target}.json")
+        if metadata.indexed_qualifications(version):
+            names.add(metadata.index_name(version))
+        else:
+            names.add(qualification_manifest.manifest_asset_name(version, provider, target))
         names.update(_payload_filenames(entry, source))
     return names
 
@@ -167,6 +171,8 @@ def optional_qualification_signatures(version: str, entries: list[dict[str, Any]
     them; finalize-core-release.sh separately requires the full set before
     publication.
     """
+    if metadata.indexed_qualifications(version):
+        return {metadata.index_name(version, signatures=True)}
     names: set[str] = set()
     for entry in entries:
         provider, target = qualification_manifest.artifact_cell(entry)
@@ -220,6 +226,34 @@ def compare_assets(
     return missing, extra, lock
 
 
+def check_locked_layout(
+    tag: str, repository: str, root: Path, token: Path, *, publishing: bool
+) -> None:
+    """Check the remote layout again under the caller's lock, immediately before mutation."""
+    version = tag.removeprefix("v")
+    assets = gh_release.list_assets(tag, repository)
+    remote = {row["name"]: row for row in assets}
+    entries = load_pack_entries(root)
+    missing, extra, lock = compare_assets(
+        version=version, actual=set(remote), matrix=load_matrix(), pack_entries=entries
+    )
+    if len(remote) != len(assets) or missing or extra or not lock:
+        raise CompletenessError(f"unexpected locked draft layout: missing={missing}, extra={extra}, lock={lock}")
+    signatures = optional_qualification_signatures(version, entries)
+    if publishing and not signatures <= remote.keys():
+        raise CompletenessError("draft is missing qualification signatures")
+    for name, record in remote.items():
+        if not publishing and name in signatures:
+            continue  # The signer is about to replace just the detached signatures.
+        path = token if name == lock else root / name
+        if not publishing and name != lock and not path.exists():
+            # The signer only fetches backend entries, qualification inputs and the bundle.
+            continue
+        digest, size = qualification_manifest._sha256_size(path)
+        if record.get("digest") != f"sha256:{digest}" or record.get("size") != size:
+            raise CompletenessError(f"locked draft changed: {name}")
+
+
 def _emit_lines(values: list[str]) -> None:
     for value in values:
         sys.stdout.write(f"{value}\n")
@@ -238,8 +272,18 @@ def main() -> int:
     compare.add_argument("--pack-dir", type=Path, required=True)
     compare.add_argument("--actual-file", type=Path, required=True)
 
+    locked = sub.add_parser("check-locked")
+    locked.add_argument("tag")
+    locked.add_argument("repository")
+    locked.add_argument("root", type=Path)
+    locked.add_argument("token", type=Path)
+    locked.add_argument("--publishing", action="store_true")
+
     args = parser.parse_args()
     try:
+        if args.command == "check-locked":
+            check_locked_layout(args.tag, args.repository, args.root, args.token, publishing=args.publishing)
+            return 0
         if args.command == "pack-names":
             _emit_lines(backend_pack_names(load_matrix(args.matrix)))
             return 0

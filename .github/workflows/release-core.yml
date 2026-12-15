@@ -138,6 +138,10 @@ jobs:
                 echo "::error::workflow commit does not descend from release tag ${tag}" >&2
                 exit 1
               }
+              git diff --exit-code "$tag_commit" "${GITHUB_SHA}" -- tooling/release-manifest/release_binaries_matrix.json || {
+                echo "::error::release matrix differs from the immutable draft tag" >&2
+                exit 1
+              }
               echo "release ${tag} is a draft -- requested ${STAGE}"
               if [ "$STAGE" = sync-cdn ]; then
                 echo "should_sync=true" >> "${GITHUB_OUTPUT}"
@@ -285,6 +289,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Assert the draft still has the complete attested subject set
+        env:
+          REQUIRE_QUALIFICATION_SIGNATURES: ${{ needs.resolve.outputs.should_finalize }}
         run: scripts/verify-release-completeness.sh "${{ needs.resolve.outputs.tag }}" "${{ github.repository }}"
 
   prepublication-family:

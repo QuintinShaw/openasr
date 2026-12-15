@@ -62,6 +62,8 @@ git merge-base --is-ancestor "$tag_commit" "$current_commit" \
   || fail "current catalog commit does not descend from ${tag}"
 [ -z "$(git status --porcelain --untracked-files=normal)" ] \
   || fail "the open-core worktree must be clean before finalization"
+git diff --exit-code "$tag_commit" "$current_commit" -- tooling/release-manifest/release_binaries_matrix.json \
+  || fail "release matrix differs from the immutable draft tag"
 release_signer="${repository}/.github/workflows/release-binaries.yml"
 
 workdir="$(mktemp -d "${TMPDIR:-/tmp}/openasr-release-finalize.XXXXXX")"
@@ -104,16 +106,9 @@ for line in (dest / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
     if Path(asset_name).name != asset_name:
         raise SystemExit(f"SHA256SUMS contains an unsafe release basename: {asset_name}")
     subjects.append(asset_name)
-gh_release.download_assets(tag, subjects, dest, repository=repository)
-qualification = []
-for name in gh_release.list_asset_names(tag, repository):
-    if name.endswith(".lock"):
-        continue
-    if name.startswith(f"openasr-{version}-qualification-") or name == (
-        f"openasr-{version}-build-provenance.bundle.json"
-    ):
-        qualification.append(name)
-gh_release.download_assets(tag, qualification, dest, repository=repository)
+gh_release.download_assets(tag, [name for name in subjects if name not in metadata], dest, repository=repository)
+gh_release.download_assets(tag, [f"openasr-{version}-build-provenance.bundle.json"], dest, repository=repository)
+gh_release.download_qualifications(tag, dest, repository=repository, signed=True)
 PY
 
 shopt -s nullglob
@@ -478,6 +473,7 @@ done
 echo "==> signed catalog exposes ${tag} provider bytes as PublishedInert; publishing release"
 [ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
   || fail "release ${tag} stopped being a draft before publication"
+python3 tooling/release-manifest/release_completeness.py check-locked "$tag" "$repository" "$workdir" "$lock_token" --publishing
 gh release edit "$tag" --repo "$repository" --draft=false --latest
 scripts/qualification-release-lock.sh release "$tag" "$lock_token"
 lock_acquired=false
