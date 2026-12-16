@@ -16,8 +16,12 @@ test ! -e .edgeone
 # unexpected ID must never silently create a new project in a default area.
 # Suppress signed preview URLs and any provider diagnostics containing them.
 check_result() {
-  jq -e --arg project "$EDGEONE_CATALOG_PROJECT_ID" \
-    '.status == "success" and .projectId == $project' > /dev/null
+  # --json emits one result line but can also print human progress on stdout.
+  # Consume the entire stream, rejecting missing, malformed or competing results.
+  jq -Rne --arg project "$EDGEONE_CATALOG_PROJECT_ID" '
+    [inputs | select(test("^[[:space:]]*[{]")) | fromjson]
+    | length == 1 and .[0].status == "success" and .[0].projectId == $project
+  ' > /dev/null 2>&1
 }
 if ! "$cli" makers link --name "$project" --mode link_existing --skip-env-sync --json 2>/dev/null | check_result; then
   echo "EdgeOne catalog authorization or project binding failed" >&2
