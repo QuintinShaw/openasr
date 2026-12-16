@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import release_metadata
-from backend_catalog import artifact_fingerprint
+from backend_catalog import RELEASE_INITIAL_STATES, artifact_fingerprint, release_activation
 from backend_target_identity import (
     is_cuda_qualification_target,
     is_hip_qualification_target,
@@ -707,8 +707,10 @@ def verify_catalog_policy(
         if not isinstance(activation, dict):
             raise EvidenceError(f"catalog backend {backend_id} has invalid activation state")
         state = activation.get("state", "published-inert")
-        if state not in {"published-inert", "qualified", "activated", "revoked"}:
+        if state not in RELEASE_INITIAL_STATES | {"qualified", "activated", "revoked"}:
             raise EvidenceError(f"catalog backend {backend_id} has unknown activation state")
+        if state == "local-trial" and activation != release_activation(version):
+            raise EvidenceError(f"catalog backend {backend_id} has invalid local-trial metadata")
         if state not in {"qualified", "activated"}:
             continue
         if backend_id not in approved_ids:

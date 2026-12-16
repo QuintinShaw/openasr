@@ -1258,8 +1258,15 @@ fn emit_backend_host_abi(
     // Schema 3 makes signed-catalog activation enforcement part of the host
     // contract.  A schema-2 host ignores the catalog activation field, so it
     // must never consider a newly published-inert optional module compatible.
+    // Only the Windows x64 plugin host implements local trials. Keep the
+    // existing build contract for every other target.
+    let policy = if target == "x86_64-pc-windows-msvc" && backend_dl {
+        "local-trial-v1"
+    } else {
+        "activated-catalog-v1"
+    };
     let build_contract = format!(
-        "schema={SCHEMA_VERSION}\nactivation_policy=activated-catalog-v1\ntarget={target}\ncrt={crt}\ntoolchain={toolchain}\ncompile_flags_sha256={compile_flags_sha256}\nbackend_dl={}\nshared={}\nbackend_api_version={backend_api_version}\nggml_revision={ggml_revision}\nggml_headers_sha256={headers_sha256}\nopenasr_ffi_sha256={openasr_ffi_sha256}\nopenasr_extension_sha256={openasr_extension_sha256}\n",
+        "schema={SCHEMA_VERSION}\nactivation_policy={policy}\ntarget={target}\ncrt={crt}\ntoolchain={toolchain}\ncompile_flags_sha256={compile_flags_sha256}\nbackend_dl={}\nshared={}\nbackend_api_version={backend_api_version}\nggml_revision={ggml_revision}\nggml_headers_sha256={headers_sha256}\nopenasr_ffi_sha256={openasr_ffi_sha256}\nopenasr_extension_sha256={openasr_extension_sha256}\n",
         u8::from(backend_dl),
         u8::from(backend_dl),
     );

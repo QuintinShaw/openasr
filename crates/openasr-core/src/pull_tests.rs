@@ -4321,6 +4321,8 @@ fn uninstall_backend_vendor_refuses_while_in_use() {
     fs::create_dir_all(home.path().join("backends")).unwrap();
     let sha = "a".repeat(64);
     let active = crate::backend_distribution::ActivatedBackendPack {
+        vulkan_fallback: None,
+        local_verified: false,
         schema_version: crate::backend_distribution::ACTIVATED_BACKEND_SCHEMA_VERSION,
         backend_id: hip.backend_id.clone(),
         vendor: CatalogBackendVendor::Hip,
@@ -4348,6 +4350,30 @@ fn uninstall_backend_vendor_refuses_while_in_use() {
         PullError::BackendPackInUse { vendor } if vendor == "hip"
     ));
     assert!(hip_dir.is_dir(), "in-use pack must stay installed");
+    let mut selection = active.clone();
+    selection.vulkan_fallback = Some(Box::new(
+        crate::backend_distribution::ActivatedBackendPack {
+            vendor: CatalogBackendVendor::Vulkan,
+            backend_id: "vulkan-fallback".into(),
+            ..active
+        },
+    ));
+    fs::write(
+        home.path().join("backends/active.json"),
+        serde_json::to_vec(&selection).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        uninstall_backend_packs_for_vendor(home.path(), CatalogBackendVendor::Vulkan),
+        Err(PullError::BackendPackInUse { .. })
+    ));
+    let report = gc_backend_store(home.path(), Vec::new(), Some(Duration::ZERO)).unwrap();
+    assert!(
+        report
+            .retained_backend_ids
+            .iter()
+            .any(|id| id == "vulkan-fallback")
+    );
 
     crate::backend_distribution::deactivate_backend_pack(home.path()).unwrap();
     uninstall_backend_packs_for_vendor(home.path(), CatalogBackendVendor::Hip).unwrap();

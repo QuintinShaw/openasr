@@ -13,19 +13,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ZH_CLIP: (&str, &[u8]) = (
-    "zh_sample.wav",
-    include_bytes!("../../../../fixtures/zh_sample.wav"),
-);
+use openasr_core::backend_distribution::CalibrationFixture;
 
 pub(super) fn fixture(model: &CatalogModel) -> Result<(&'static str, &'static [u8])> {
-    if model.languages.iter().any(|l| l == "en") {
-        Ok(("jfk.wav", include_bytes!("../../../../fixtures/jfk.wav")))
-    } else if model.languages.iter().any(|l| l == "zh") {
-        Ok(ZH_CLIP)
-    } else {
-        anyhow::bail!("No compatible local calibration audio for this model")
-    }
+    CalibrationFixture::for_model(model)
+        .map(CalibrationFixture::audio)
+        .context("No compatible local calibration audio for this model")
 }
 
 // The digest compares the public fixture across the two children. It is
@@ -329,22 +322,24 @@ pub(super) fn measure(
         // A homogeneous replay can hide errors between lanes and overstate
         // speed on clips with different lengths. Check an interleaved second
         // run against each clip's own serial transcript when both are supported.
-        let (other, other_text, other_length, other_time) =
-            if fixture.0 != ZH_CLIP.0 && candidate.model.languages.iter().any(|l| l == "zh") {
-                let path = dir.path().join(ZH_CLIP.0);
-                std::fs::write(&path, ZH_CLIP.1)?;
-                let length = openasr_core::probe_wav_duration(&path)
-                    .filter(|d| d.is_finite() && *d > 0.0)
-                    .context("Invalid secondary calibration recording")?;
-                let clock = Instant::now();
-                let result = backend.transcribe_batch_item(&mut batch, request(&path))?;
-                let Ok(text) = checked_text(result) else {
-                    return Ok(reading(Some(trial)));
-                };
-                (path, text, length, clock.elapsed().as_secs_f64())
-            } else {
-                (audio.clone(), expected.clone(), audio_seconds, unit)
+        let (other, other_text, other_length, other_time) = if fixture.0
+            != CalibrationFixture::Mandarin.audio().0
+            && candidate.model.languages.iter().any(|l| l == "zh")
+        {
+            let path = dir.path().join(CalibrationFixture::Mandarin.audio().0);
+            std::fs::write(&path, CalibrationFixture::Mandarin.audio().1)?;
+            let length = openasr_core::probe_wav_duration(&path)
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .context("Invalid secondary calibration recording")?;
+            let clock = Instant::now();
+            let result = backend.transcribe_batch_item(&mut batch, request(&path))?;
+            let Ok(text) = checked_text(result) else {
+                return Ok(reading(Some(trial)));
             };
+            (path, text, length, clock.elapsed().as_secs_f64())
+        } else {
+            (audio.clone(), expected.clone(), audio_seconds, unit)
+        };
         'window: for jobs in [2_u8, 4, 8] {
             let count = usize::from(jobs);
             let pairs = f64::from(jobs) / 2.0;

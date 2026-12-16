@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Prepare (without deploying) one post-publication PublishedInert -> Qualified
-# -> Activated catalog transition from attested Windows qualification runs.
+# Prepare one post-publication Qualified -> Activated catalog transition
+# from attested Windows qualification runs.
 
 set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -57,7 +57,7 @@ release_state="$(gh release view "$tag" --repo "$repository" \
   --json isDraft,isPrerelease,tagName,publishedAt 2>/dev/null)" \
   || fail "release ${tag} does not exist"
 python3 - "$release_state" "$tag" <<'PY' \
-  || fail "qualification may consume only already-public stable PublishedInert bytes"
+  || fail "qualification requires an already-public stable release"
 import json, sys
 value = json.loads(sys.argv[1])
 if (value.get("isDraft") or value.get("isPrerelease")

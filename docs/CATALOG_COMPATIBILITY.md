@@ -70,6 +70,13 @@ the signing keys, and the epoch/signature verification math are untouched.
   version. Historical releases therefore do not produce a separate log line
   for every pack. Other compatibility diagnostics and all validation failures
   remain unchanged; this is per-load reporting, not process-global suppression.
+- **Unknown backend activation states.** A client hides the affected pack
+  before validating the rest of the catalog. A newly released ABI can carry
+  `local-trial` while clients that only recognize `published-inert` keep
+  seeing their historical ABI entries. Published pack IDs, payloads and
+  availability requirements stay stable on that ABI. The
+  [backend catalog gates](../tooling/release-manifest/README.md#historical-backend-lookups)
+  enforce those lookup invariants before deployment.
 - **Unknown JSON object keys.** Neither `ModelCatalog` nor `CatalogModel`
   declare `#[serde(deny_unknown_fields)]`, so a future field this build
   doesn't know about is already ignored by serde's default behavior. (The

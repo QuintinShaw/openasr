@@ -1329,6 +1329,21 @@ fn copy_public_catalog_into_home(home: impl AsRef<std::path::Path>) {
 }
 
 #[test]
+fn trial_requires_current_production_catalog_and_exact_entries() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    copy_public_catalog_into_home(home);
+    let catalog = load_verified_home_catalog(home).unwrap().unwrap();
+    let digest = verify_trial_catalog(home, &catalog).unwrap();
+    assert_eq!(digest.len(), 64);
+    let mut changed = catalog.clone();
+    changed.backends[0].activation.state = CatalogBackendActivationState::LocalTrial;
+    assert!(verify_trial_catalog(home, &changed).is_err());
+    catalog_security::record_catalog_epoch(home, u64::MAX - 1).unwrap();
+    assert!(verify_trial_catalog(home, &catalog).is_err());
+}
+
+#[test]
 fn verified_home_catalog_loads_production_signed_cache() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -2749,6 +2764,25 @@ fn vulkan_backend_with_activation(activation: &str) -> String {
 
 #[test]
 fn catalog_backend_activation_state_has_non_overlapping_binding_shapes() {
+    let trial = parse_model_catalog(
+        &catalog_json_with_backends(&hip_backend_with_activation(r#"{"state":"local-trial"}"#)),
+        "fixture",
+    )
+    .unwrap();
+    assert_eq!(
+        trial.backends[0].activation.state,
+        CatalogBackendActivationState::LocalTrial
+    );
+    assert!(!trial.backends[0].activation.is_activated());
+    let mixed =
+        format!(r#"{{"state":"local-trial","hardware_evidence_sha256":"{BACKEND_SHA_A}"}}"#);
+    assert!(
+        parse_model_catalog(
+            &catalog_json_with_backends(&hip_backend_with_activation(&mixed)),
+            "fixture"
+        )
+        .is_err()
+    );
     let qualified = format!(
         r#"{{"state":"qualified","qualification_source_catalog_sha256":"{BACKEND_SHA_A}","hardware_evidence_sha256":"{BACKEND_SHA_B}","qualified_device_target":"gfx1200","qualified_driver_version":"7.2.0"}}"#
     );

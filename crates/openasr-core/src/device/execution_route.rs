@@ -498,7 +498,7 @@ pub(crate) fn enumerated_from_ggml_device(
     }
 }
 
-fn hardware_vendor_for_device(
+pub(crate) fn hardware_vendor_for_device(
     provider: ExecutionProvider,
     pci_vendor_id: Option<u32>,
 ) -> Option<ExecutionHardwareVendor> {

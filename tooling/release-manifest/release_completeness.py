@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import gh_release
+from backend_catalog import release_activation
 import qualification_manifest
 import release_metadata as metadata
 
@@ -167,8 +168,8 @@ def backend_payload_names(version: str, pack_dir: Path, subjects: dict[str, str]
         provider, target = qualification_manifest.artifact_cell(entry)
         if pack != f"backend-pack-{provider}-{target}.json" or entry.get("version") != version:
             raise CompletenessError(f"{pack} does not match its target or version")
-        if entry.get("activation") != {"state": "published-inert"}:
-            raise CompletenessError(f"{pack} is not an inert release entry")
+        if entry.get("activation") != release_activation(version):
+            raise CompletenessError(f"{pack} does not match the initial release state")
         files = _payload_filenames(entry, pack)
         if sorted(str(f.get("role")) for f in entry["files"]) != ["archive", "plugin"]:
             raise CompletenessError(f"{pack} requires one plugin and one archive")

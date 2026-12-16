@@ -145,7 +145,7 @@ python3 tooling/publish-model/scripts/check_catalog_consistency.py
 restore=0
 echo
 echo "CATALOG-PREPARED for ${tag}"
-echo "  published-inert/signed backend entries: ${#backend_entries[@]}"
+echo "  signed initial-state backend entries: ${#backend_entries[@]}"
 echo "  hardware-qualified exact entries: 0 (qualification is post-publication)"
 echo "  epoch: ${old_epoch} -> ${new_epoch}"
 echo "  next: review and commit model-registry/catalog{,.public}{,.signature}.json + catalog.epoch"

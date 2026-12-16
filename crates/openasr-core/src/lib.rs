@@ -55,6 +55,7 @@ pub use arch::{
     XASR_ZIPFORMER_DECODE_POLICY_ID, XASR_ZIPFORMER_GGML_ADAPTER_ID,
     XASR_ZIPFORMER_GGML_ARCHITECTURE_ID, XASR_ZIPFORMER_TOKENIZER_ID, native_word_anchor_support,
 };
+pub use backend_distribution::local_trial::local_device_fingerprint;
 pub use backend_distribution::{
     ACTIVATED_BACKEND_SCHEMA_VERSION, ActivatedBackendPack, BACKEND_HOST_ABI_SCHEMA_VERSION,
     BackendActivationError, BackendHostAbi, BackendPluginStatus, BackendProviderDescription,
@@ -67,7 +68,7 @@ pub use backend_distribution::{
     prepare_backend_pack_for_qualification, prepare_backend_provider_for_live_device,
     prepare_confirmed_backend_provider, qualification_backend_from_environment,
     qualification_backend_path, read_activated_backend, read_qualification_backend,
-    uninstall_backend_library_vendor,
+    uninstall_backend_library_vendor, verify_local_provider,
 };
 pub(crate) mod audio;
 pub mod family_inventory;

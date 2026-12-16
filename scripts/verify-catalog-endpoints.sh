@@ -5,6 +5,16 @@ set -euo pipefail
 
 expected="${1:?expected public catalog}"
 signature="${2:?expected catalog signature}"
+hosts=(catalog.openasr.org catalog.openasr.cn)
+if [[ ${3:-} == --legacy && $# == 3 ]]; then
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  python3 "$script_dir/../tooling/publish-model/scripts/check_catalog_consistency.py" \
+    --catalog-pair "$expected" "$signature"
+  hosts=(catalog.bug.im)
+elif [[ $# != 2 ]]; then
+  echo "usage: $0 <catalog> <signature> [--legacy]" >&2
+  exit 2
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fetch_exact() {
@@ -16,7 +26,7 @@ fetch_exact() {
 
 # A fresh edge request tests the deployment. Only the normal client URLs
 # prove the rollout has reached existing caches (max-age=300).
-for host in catalog.openasr.org catalog.openasr.cn; do
+for host in "${hosts[@]}"; do
   url="https://$host/v1"
   for attempt in {1..34}; do
     bust="cb=${GITHUB_RUN_ID:-$$}-${GITHUB_RUN_ATTEMPT:-1}-$attempt"

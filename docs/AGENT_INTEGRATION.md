@@ -57,9 +57,10 @@ JSON file plus a timestamped quotation.
 ### Optional Windows GPU plugins
 
 Check `openasr backend status --json` for host mode and saved selection.
-On Windows x64 with a `neutral_dynamic` host, use
-`openasr backend plan cuda --json` for NVIDIA. The other providers are
-`hip` and `vulkan`. The plan reads local metadata. A catalog refresh
+On Windows x64 with a `neutral_dynamic` host, read `recommended_providers`
+from `openasr backend status --json`. Preserve an explicit CPU choice.
+For example, use `openasr backend plan cuda --json` when Core recommends
+`cuda`. The plan reads local metadata. A catalog refresh
 requires an explicit `--refresh` and network access.
 
 Review eligibility, any remaining hardware checks, and
@@ -71,8 +72,14 @@ for a cache-only installation. Plan changes require a fresh review.
 `openasr backend disable` clears the saved selection without removing files.
 Check a new CLI process and an actual transcription to confirm execution.
 
-The shared DLL can include multiple GPU targets. The signed catalog
-authorizes each hardware and driver combination independently. For the
+The shared DLL can include multiple GPU targets. A signed `local-trial`
+entry permits a local test with an installed model and a bundled recording.
+Obtain consent and add `--allow-local-verification` to the reviewed command.
+A successful local check does not certify other devices. Changes to the
+artifact, device or driver require verification again. Inert and revoked
+entries cannot use this path. A previously selected Vulkan backend can
+serve as a fallback without a new download. Clearing the selection also
+clears this fallback. For the
 discovery and verification steps, see [the device guide](../skills/openasr/references/devices.md).
 
 ### Local file batches

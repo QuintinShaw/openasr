@@ -1,5 +1,38 @@
 # Windows backend qualification cell producer
 
+## Local verification on a volunteer device
+
+For an Intel Arc B390, use the Windows x64 neutral CLI with a matching
+signed catalog that permits a local trial. Core 0.2.2 cannot run this check.
+Start with a compatible public ASR model installed. No personal recording
+is needed. The following PowerShell commands refresh the catalog and show
+the download size without installing a plugin.
+
+```powershell
+openasr --version
+openasr backend status --json
+$plan = openasr backend plan vulkan --refresh --json | ConvertFrom-Json
+$plan | Select-Object readiness, blocked_reason, local_trial_allowed, required_download_size_bytes
+```
+
+Stop on any failure or missing plan. Only after reviewing the download and
+agreeing to the bundled offline check, run the following in the same shell.
+
+```powershell
+if (!$plan.plan_id -or !$plan.local_trial_allowed) { throw "No eligible local trial" }
+$result = openasr backend install vulkan --plan-id $plan.plan_id --allow-local-verification --json | ConvertFrom-Json
+$result | Select-Object event, code, local_verified, local_check | ConvertTo-Json -Depth 5
+```
+
+This leaves the saved backend unchanged. Share only the filtered result,
+CLI version, GPU model and driver version. A local check can reuse previous
+measurements for the same model, device, driver and plugin. It cannot grant
+official qualification. To switch deliberately, review a fresh plan and add
+`--enable` to its install command. Check a new process and a real transcription
+before reporting that the application used the GPU.
+
+## Official qualification
+
 This runner executes one exact `(family, model, quant, provider, target,
 backend_id)` cell inside an already prepared open-core qualification scope. It
 derives provider identity from the projected matrix, compares GPU cold/warm

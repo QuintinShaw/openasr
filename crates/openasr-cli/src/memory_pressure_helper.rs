@@ -210,7 +210,7 @@ mod platform {
     use std::{
         ffi::c_void,
         io::Read as _,
-        ptr::{null, null_mut},
+        ptr::null_mut,
         sync::mpsc,
         time::{Duration, Instant},
     };
@@ -218,16 +218,11 @@ mod platform {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
         System::{
-            JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-                SetInformationJobObject,
-            },
             Memory::{
                 MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
             },
             SystemInformation::{GetSystemInfo, SYSTEM_INFO},
-            Threading::{GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         },
     };
 
@@ -250,14 +245,6 @@ mod platform {
         }
     }
 
-    /// Intentionally has no Drop implementation. Closing the last handle of a
-    /// kill-on-close Job Object would terminate this helper before its final
-    /// receipt is flushed. Windows closes the process-lifetime handle during
-    /// process teardown, which is exactly the containment boundary we need.
-    struct ProcessLifetimeJob {
-        _handle: HANDLE,
-    }
-
     struct CommittedRegion {
         address: *mut c_void,
         size_bytes: usize,
@@ -275,43 +262,6 @@ mod platform {
 
     fn last_os_error(context: &str) -> anyhow::Error {
         anyhow::anyhow!("{context}: {}", std::io::Error::last_os_error())
-    }
-
-    fn install_process_lifetime_job() -> Result<ProcessLifetimeJob> {
-        // SAFETY: null security attributes/name request a private Job Object.
-        let handle = unsafe { CreateJobObjectW(null(), null()) };
-        if handle.is_null() {
-            return Err(last_os_error("could not create pressure-helper Job Object"));
-        }
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: `limits` has the exact structure required by the selected
-        // information class and remains alive for the call.
-        let configured = unsafe {
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            )
-        };
-        if configured == 0 {
-            // This process has not been assigned yet, so closing on setup
-            // failure cannot terminate it.
-            unsafe { CloseHandle(handle) };
-            return Err(last_os_error(
-                "could not configure Job Object kill-on-close",
-            ));
-        }
-        // SAFETY: GetCurrentProcess is a valid pseudo-handle for assignment.
-        let assigned = unsafe { AssignProcessToJobObject(handle, GetCurrentProcess()) };
-        if assigned == 0 {
-            unsafe { CloseHandle(handle) };
-            return Err(last_os_error(
-                "could not assign pressure helper to its Job Object",
-            ));
-        }
-        Ok(ProcessLifetimeJob { _handle: handle })
     }
 
     fn open_parent(parent_pid: u32) -> Result<OwnedHandle> {
@@ -392,7 +342,7 @@ mod platform {
             .context("Windows total-memory observation failed")?;
         let initial_available_bytes = available_memory()?;
         let plan = PressurePlan::build(options, total_memory_bytes, initial_available_bytes)?;
-        let _job = install_process_lifetime_job()?;
+        crate::windows_job::contain_children()?;
         let parent = open_parent(options.parent_pid)?;
         let page_size = system_page_size()?;
         let mut regions = Vec::<CommittedRegion>::new();

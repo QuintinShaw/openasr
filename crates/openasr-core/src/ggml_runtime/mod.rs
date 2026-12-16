@@ -58,7 +58,8 @@ pub(crate) use backend::{
     accelerated_device_rank, activate_attested_qualification_backend,
     activated_backend_execution_identity, activated_backend_execution_provider,
     apply_vulkan_device_local_buffer_policy, ensure_backends_loaded, ggml_backend_dl_build_enabled,
-    preferred_accelerated_device, probe_exact_backend_plugin_candidate,
+    preferred_accelerated_device, probe_backend_plugin_identity_candidate,
+    probe_exact_backend_plugin_candidate,
 };
 pub(crate) use backend_memory::{
     BackendMemoryBytes, BackendMemoryLifecyclePoint, BackendMemoryStatsSnapshot,

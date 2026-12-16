@@ -70,7 +70,9 @@ pub(super) fn select_device(
         target: device.target.clone(),
         message: error.to_string(),
     })?;
-    require_live_binding(&pack, &device.target, &device.driver_api_version)?;
+    if !local_trial::allowed(&pack) {
+        require_live_binding(&pack, &device.target, &device.driver_api_version)?;
+    }
     Ok(pack)
 }
 
@@ -79,6 +81,14 @@ pub(super) fn resolve(
     vendor: CatalogBackendVendor,
     home: &Path,
 ) -> Result<ProviderPlan, BackendActivationError> {
+    let host = BackendHostAbi::current();
+    if catalog.backends.iter().any(|b| {
+        b.vendor == vendor
+            && host.is_compatible_with(&b.host_abi)
+            && b.activation.state == CatalogBackendActivationState::LocalTrial
+    }) {
+        local_trial::current_digest(home, catalog)?;
+    }
     resolve_with_probe(catalog, vendor, home, probe_provider_device)
 }
 
@@ -93,14 +103,20 @@ pub(super) fn resolve_with_probe(
 ) -> Result<ProviderPlan, BackendActivationError> {
     let host = BackendHostAbi::current();
     let variants = compatible_provider_packs(catalog, vendor, &host)?;
-    let eligible: Vec<_> = eligible_provider_packs(&variants).collect();
+    let official = eligible_provider_packs(&variants).count();
+    let eligible: Vec<_> = variants
+        .iter()
+        .filter(|p| local_trial::allowed(p) || require_catalog_backend_activated(p).is_ok())
+        .collect();
     let mut allowed = BTreeSet::new();
     let mut info = BackendProviderDescription {
         schema_version: 1,
         vendor,
         host_abi_fingerprint: host.fingerprint.clone(),
         target_pack_count: variants.len(),
-        catalog_activated_pack_count: eligible.len(),
+        catalog_activated_pack_count: official,
+        local_trial_allowed: false,
+        local_trial_model_missing: false,
         readiness: ProviderReadiness::Blocked,
         plan_id: None,
         blocked_reason: None,
@@ -138,7 +154,9 @@ pub(super) fn resolve_with_probe(
                     catalog, vendor, &host, None, None,
                 )
                 .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
-                require_catalog_backend_activated(&pack)?;
+                if !local_trial::allowed(&pack) {
+                    require_catalog_backend_activated(&pack)?;
+                }
                 Ok(Selection::Vulkan(pack))
             }
             _ => Err(BackendActivationError::Resolution(
@@ -170,6 +188,10 @@ pub(super) fn resolve_with_probe(
             });
         }
     };
+    info.local_trial_allowed = candidates.iter().any(|p| local_trial::allowed(p));
+    if info.local_trial_allowed && info.readiness == ProviderReadiness::Ready {
+        info.readiness = ProviderReadiness::VerificationRequired;
+    }
     if let [pack] = candidates.as_slice() {
         info.artifact_fingerprint = Some(backend_artifact_fingerprint(pack));
     }
@@ -259,6 +281,11 @@ impl ProviderPlan {
                 (pack, device)
             }
             Selection::Vulkan(pack) => {
+                if local_trial::allowed(&pack) {
+                    install_with_consent_locked(&pack, home, Some(&allowed), progress)
+                        .map_err(install_error)?;
+                    return prove_installed_backend_pack_locked(catalog, &pack, "", home);
+                }
                 let target = pack
                     .activation
                     .qualified_device_target
@@ -279,4 +306,116 @@ impl ProviderPlan {
             driver_version: device.driver_api_version,
         })
     }
+}
+
+// DXGI sees discrete GPUs even when a hybrid laptop drives the screen on its iGPU.
+// No driver DLL is loaded from the optional plugin store to build these hints.
+pub(super) fn recommendations() -> Vec<CatalogBackendVendor> {
+    #[cfg(windows)]
+    return provider_order(
+        adapters()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(vendor, ..)| vendor),
+    );
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+// ggml can encode a PCI slot in its memory-domain UUID. Bind a local trial
+// to the OS adapter instances as well, without persisting raw identifiers.
+#[cfg(windows)]
+pub(super) fn adapters() -> Option<Vec<(u32, u32, i32, u32)>> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
+    // SAFETY: COM wrappers own the factory and adapter references for this call.
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    let mut adapters = Vec::new();
+    for index in 0.. {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(_) => return None,
+        };
+        let d = unsafe { adapter.GetDesc1() }.ok()?;
+        if hardware_adapter(d.Flags, &d.Description) {
+            adapters.push((
+                d.VendorId,
+                d.DeviceId,
+                d.AdapterLuid.HighPart,
+                d.AdapterLuid.LowPart,
+            ));
+        }
+    }
+    adapters.sort_unstable();
+    (!adapters.is_empty()).then_some(adapters)
+}
+
+#[cfg(any(windows, test))]
+fn hardware_adapter(flags: u32, name: &[u16]) -> bool {
+    const SOFTWARE: u32 = 2;
+    let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
+    flags & SOFTWARE == 0
+        && !String::from_utf16_lossy(&name[..end])
+            .eq_ignore_ascii_case("Microsoft Basic Render Driver")
+}
+
+#[cfg(any(windows, test))]
+fn provider_order(vendors: impl Iterator<Item = u32>) -> Vec<CatalogBackendVendor> {
+    use crate::device::execution_route::{ExecutionHardwareVendor, hardware_vendor_for_device};
+    use CatalogBackendVendor::{Cuda, Hip, Vulkan};
+    let mut order = Vec::new();
+    let mut has_gpu = false;
+    for id in vendors {
+        has_gpu = true;
+        match hardware_vendor_for_device(crate::ExecutionProvider::Vulkan, Some(id)) {
+            Some(ExecutionHardwareVendor::Nvidia) if !order.contains(&Cuda) => {
+                order.insert(0, Cuda)
+            }
+            Some(ExecutionHardwareVendor::Amd) if !order.contains(&Hip) => order.push(Hip),
+            _ => {}
+        }
+    }
+    if has_gpu {
+        order.push(Vulkan);
+    }
+    order
+}
+
+#[test]
+fn recommendations_cover_hybrid_adapters_without_duplicate_choices() {
+    use CatalogBackendVendor::{Cuda, Hip, Vulkan};
+    assert_eq!(
+        provider_order([0x8086, 0x10de, 0x10de].into_iter()),
+        [Cuda, Vulkan]
+    );
+    assert_eq!(provider_order([0x1002].into_iter()), [Hip, Vulkan]);
+    assert_eq!(provider_order([0x8086].into_iter()), [Vulkan]);
+    assert!(provider_order(std::iter::empty()).is_empty());
+}
+
+#[test]
+fn software_adapter_flag_is_respected() {
+    assert!(!hardware_adapter(2, &[]));
+    assert!(hardware_adapter(0, &[]));
+}
+
+#[test]
+fn basic_render_driver_is_filtered_even_without_software_flag() {
+    let name: Vec<_> = "Microsoft Basic Render Driver\0".encode_utf16().collect();
+    assert!(!hardware_adapter(0, &name));
+}
+
+#[test]
+fn hybrid_vendor_order_keeps_both_accelerators() {
+    use CatalogBackendVendor::{Cuda, Hip, Vulkan};
+    assert_eq!(
+        provider_order([0x1002, 0x10de].into_iter()),
+        [Cuda, Hip, Vulkan]
+    );
+}
+
+#[test]
+fn unknown_vendor_only_suggests_vulkan_and_discloses_no_device_identity() {
+    let hints = provider_order([0xabcd].into_iter());
+    assert_eq!(serde_json::to_string(&hints).unwrap(), r#"["vulkan"]"#);
 }

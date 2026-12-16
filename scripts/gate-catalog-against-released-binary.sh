@@ -18,8 +18,8 @@
 # its real https:// identity -- see load_local_catalog_file_with_identity in
 # crates/openasr-core/src/registry.rs), and run `openasr doctor` against a
 # throwaway OPENASR_HOME. `doctor` loads the full model registry from that
-# catalog and resolves the default model, so it fails closed (non-zero exit)
-# on anything the running binary's catalog-loading/registry pipeline rejects.
+# catalog and reports default-model lookup. Check the reported results as well
+# as the exit code because a degraded fallback can still return success.
 #
 # Fail-closed by design: any failure to obtain and run a *real* released
 # binary (network error, missing asset, resolution ambiguity) blocks the
@@ -135,6 +135,7 @@ cp "$candidate_catalog" "$stage/catalog.json"
 cp "$candidate_signature" "$stage/catalog.signature.json"
 
 export OPENASR_HOME="$home"
+export OPENASR_OFFLINE=1
 export OPENASR_CATALOG_FILE="$stage/catalog.json"
 export OPENASR_CATALOG_IDENTITY="$identity"
 
@@ -146,8 +147,14 @@ echo "==> running: openasr doctor (OPENASR_CATALOG_FILE=${OPENASR_CATALOG_FILE},
 # report. `cmd || status=$?` is also `-e`-safe: as the left side of `||`,
 # cmd's failure does not trigger errexit.
 status=0
-"$binary" doctor || status=$?
+"$binary" doctor >"$work/doctor.log" 2>&1 || status=$?
+cat "$work/doctor.log"
 if [ "$status" -eq 0 ]; then
+  if ! grep -Eq '^Model registry: ok \([1-9][0-9]* models\)$' "$work/doctor.log" ||
+     ! grep -Eq '^Default model: .+ \(ok\)$' "$work/doctor.log"; then
+    echo "::error::released CLI did not report a healthy candidate registry and a resolvable default model" >&2
+    exit 1
+  fi
   echo "==> OK: ${binary} loaded and initialized the candidate catalog cleanly." >&2
   exit 0
 fi

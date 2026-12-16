@@ -359,4 +359,4 @@ lock_acquired=false
 echo
 echo "QUALIFICATION-MANIFESTS-SIGNED-AND-VERIFIED for ${tag}"
 echo "  exact cells: ${expected_signature_count}"
-echo "  next: prepare the signed PublishedInert catalog for ${tag}"
+echo "  next: prepare the signed initial release catalog for ${tag}"

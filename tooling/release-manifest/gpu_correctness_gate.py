@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
-from backend_catalog import artifact_fingerprint
+from backend_catalog import RELEASE_INITIAL_STATES, artifact_fingerprint
 from backend_target_identity import (
     is_cuda_qualification_target,
     is_hip_qualification_target,
@@ -241,13 +241,14 @@ def _backend_candidates(
         if not _hex_digest(fingerprint):
             raise MatrixError(f"backend {backend_id} has an invalid artifact fingerprint")
         activation = entry.get("activation", {"state": "published-inert"})
-        if not isinstance(activation, dict) or activation.get("state", "published-inert") not in {
-            "published-inert",
+        if not isinstance(activation, dict) or activation.get("state", "published-inert") not in RELEASE_INITIAL_STATES | {
             "qualified",
             "activated",
             "revoked",
         }:
             raise MatrixError(f"backend {backend_id} has an invalid activation state")
+        if activation.get("state") == "local-trial" and activation != {"state": "local-trial"}:
+            raise MatrixError(f"backend {backend_id} carries unexpected local-trial metadata")
         candidates.setdefault(provider, []).append(
             {
                 "provider": provider,
@@ -359,11 +360,11 @@ def _validate_activation_catalog(
             bindings = [candidate[field] for field in binding_fields]
             qualified_target = candidate["qualified_device_target"]
             qualified_driver = candidate["qualified_driver_version"]
-            if state == "published-inert" and (
+            if state in RELEASE_INITIAL_STATES and (
                 any(bindings) or qualified_target or qualified_driver
             ):
                 raise MatrixError(
-                    f"published-inert backend {candidate['backend_id']} carries qualification bindings"
+                    f"{state} backend {candidate['backend_id']} carries qualification bindings"
                 )
             if state == "qualified" and (
                 any(not _hex_digest(value) for value in bindings[:2])
@@ -2398,7 +2399,7 @@ def revoke_catalog_backend(
             f"backend {backend_id} activation has unknown fields: {unknown}"
         )
     state = existing.get("state", "published-inert")
-    if state not in {"published-inert", "qualified", "activated", "revoked"}:
+    if state not in RELEASE_INITIAL_STATES | {"qualified", "activated", "revoked"}:
         raise MatrixError(f"backend {backend_id} has unsupported activation state {state!r}")
     digest_names = (
         "qualification_source_catalog_sha256",
@@ -2430,7 +2431,7 @@ def revoke_catalog_backend(
     hardware_only = hardware_complete and not any(digests[2:])
     empty = not any(digests) and target is None and driver is None
     valid_shape = (
-        (state == "published-inert" and empty)
+        (state in RELEASE_INITIAL_STATES and empty)
         or (state == "qualified" and hardware_only)
         or (state == "activated" and activation_complete)
         or (state == "revoked" and (empty or hardware_only or activation_complete))
@@ -2480,7 +2481,7 @@ def qualify_catalog_backend(
     trace_paths: list[Path] | None = None,
     qualification_validator: Callable[[list[Path]], None] | None = None,
 ) -> dict[str, Any]:
-    """Derive PublishedInert -> Qualified without token-correctness authority."""
+    """Derive Qualified from the initial state with exact hardware evidence."""
     import backend_hardware_evidence as hardware_gate
 
     current_entry = _catalog_backend_entry(current_activation_catalog, backend_id)
@@ -2492,7 +2493,7 @@ def qualify_catalog_backend(
         raise MatrixError(f"revoked backend {backend_id} cannot be requalified")
     if current_state == "activated":
         raise MatrixError(f"activated backend {backend_id} cannot return to qualified")
-    if current_state not in {"published-inert", "qualified"}:
+    if current_state not in RELEASE_INITIAL_STATES | {"qualified"}:
         raise MatrixError(
             f"backend {backend_id} has unsupported activation state {current_state!r}"
         )
@@ -2581,7 +2582,7 @@ def activate_catalog_backend(
     current_state = current_activation.get("state", "published-inert")
     if current_state == "revoked":
         raise MatrixError(f"revoked backend {backend_id} cannot be reactivated")
-    if current_state == "published-inert":
+    if current_state in RELEASE_INITIAL_STATES:
         raise MatrixError(
             f"backend {backend_id} must be independently qualified before activation"
         )

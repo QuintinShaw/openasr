@@ -5,7 +5,11 @@
 //! backend-specific GPU targets and vendor-runtime requirements belong to the
 //! backend pack identity and do not make otherwise-compatible hosts diverge.
 
+mod local_check;
+pub use local_check::{Fixture as CalibrationFixture, maybe_run_local_check_child};
+pub(crate) mod local_trial;
 mod provider_plan;
+pub use local_trial::verify_local_provider;
 pub use provider_plan::ProviderReadiness;
 
 use std::{
@@ -67,6 +71,11 @@ pub struct BackendHostAbi {
 /// installed pack before loading its plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivatedBackendPack {
+    /// A previously enabled Vulkan pack. Never inferred from the install list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vulkan_fallback: Option<Box<ActivatedBackendPack>>,
+    #[serde(default)]
+    pub local_verified: bool,
     pub schema_version: u32,
     pub backend_id: String,
     pub vendor: CatalogBackendVendor,
@@ -103,6 +112,9 @@ pub struct QualificationBackendPack {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendPluginStatus {
+    /// Installation hints only. Inference still requires a live device and a verified pack.
+    #[serde(default)]
+    pub recommended_providers: Vec<CatalogBackendVendor>,
     pub schema_version: u32,
     /// `neutral_dynamic` is the only topology that may consume optional
     /// backend packs. `legacy_static` keeps old whole-sidecar clients
@@ -121,6 +133,8 @@ pub struct BackendPluginStatus {
 /// restart until cold start or an explicitly proven idle boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedBackendPack {
+    #[serde(default)]
+    pub local_verified: bool,
     pub schema_version: u32,
     pub backend_id: String,
     pub vendor: CatalogBackendVendor,
@@ -142,6 +156,10 @@ pub struct PreparedBackendPack {
 /// in which case the sizes bound a single eligible pack including that runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendProviderDescription {
+    #[serde(default)]
+    pub local_trial_allowed: bool,
+    #[serde(default)]
+    pub local_trial_model_missing: bool,
     pub schema_version: u32,
     pub vendor: CatalogBackendVendor,
     pub host_abi_fingerprint: String,
@@ -182,6 +200,10 @@ pub enum BackendActivationError {
     UnqualifiedDevice,
     #[error("the device, signed catalog or cached files changed since confirmation")]
     PlanChanged,
+    #[error("local verification failed: {0}")]
+    LocalVerification(String),
+    #[error("install a compatible public ASR model before running the local GPU check")]
+    LocalModelRequired,
     #[error("backend qualification scope is invalid: {0}")]
     Qualification(String),
     #[error("compatible backend pack is not installed or failed verification: {0}")]
@@ -217,6 +239,8 @@ impl BackendActivationError {
             Self::PackInUse { .. } => "pack_in_use",
             Self::Install(_) | Self::Store(_) => "download",
             Self::InstalledPack(_)
+            | Self::LocalModelRequired
+            | Self::LocalVerification(_)
             | Self::PlanChanged
             | Self::Resolution(_)
             | Self::NotActivated { .. }
@@ -232,6 +256,8 @@ impl BackendActivationError {
         match self {
             Self::UnqualifiedDevice => "unqualified_device",
             Self::PlanChanged => "plan_changed",
+            Self::LocalVerification(_) => "local_verification_failed",
+            Self::LocalModelRequired => "local_trial_model_required",
             Self::UnsupportedDevice(_) => "unsupported_device",
             Self::DeviceProbe { code, .. } => code,
             Self::NoCatalogMatch { .. } => "no_catalog_match",
@@ -270,6 +296,7 @@ pub(crate) fn require_catalog_backend_activated(
     }
     let state = match requested.activation.state {
         CatalogBackendActivationState::PublishedInert => "published-inert",
+        CatalogBackendActivationState::LocalTrial => "local-trial",
         CatalogBackendActivationState::Qualified => "qualified",
         CatalogBackendActivationState::Activated => "activated",
         CatalogBackendActivationState::Revoked => "revoked",
@@ -490,11 +517,27 @@ fn prepare_backend_provider_for_live_device_locked(
     plan_id: Option<&str>,
     progress: &mut impl FnMut(PullProgress),
 ) -> Result<PreparedBackendPack, BackendActivationError> {
+    let plan = provider_plan::resolve(catalog, vendor, home)?;
+    if plan.description.local_trial_allowed {
+        return Err(BackendActivationError::LocalVerification(
+            "confirm a local test for this plan first".into(),
+        ));
+    }
+    let proven = plan.prepare(catalog, home, plan_id, progress)?;
+    prepared_summary(home, proven, false)
+}
+
+fn prepared_summary(
+    home: &Path,
+    proven: ProvenBackendPack,
+    local_verified: bool,
+) -> Result<PreparedBackendPack, BackendActivationError> {
     let ProvenBackendPack {
         resolved,
         device_target,
         driver_version,
-    } = provider_plan::resolve(catalog, vendor, home)?.prepare(catalog, home, plan_id, progress)?;
+    } = proven;
+    let vendor = resolved.vendor;
     let plugin_size_bytes = resolved
         .files
         .iter()
@@ -513,6 +556,7 @@ fn prepare_backend_provider_for_live_device_locked(
     let protected_bytes = installed_backend_protected_bytes(&resolved, home)
         .map_err(|error| BackendActivationError::InstalledPack(error.to_string()))?;
     Ok(PreparedBackendPack {
+        local_verified,
         schema_version: 1,
         backend_id: resolved.backend_id.clone(),
         vendor,
@@ -533,7 +577,20 @@ pub fn describe_backend_provider(
     vendor: CatalogBackendVendor,
     home: &Path,
 ) -> Result<BackendProviderDescription, BackendActivationError> {
-    Ok(provider_plan::resolve(catalog, vendor, home)?.description)
+    let mut info = provider_plan::resolve(catalog, vendor, home)?.description;
+    if info.local_trial_allowed {
+        match local_check::sample(home, catalog, vendor) {
+            Ok(_) => {}
+            Err(BackendActivationError::LocalModelRequired) => {
+                info.local_trial_model_missing = true;
+                info.blocked_reason = Some("local_trial_model_required".into());
+                info.readiness = ProviderReadiness::Blocked;
+                info.plan_id = None;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(info)
 }
 
 fn import_discovery_runtime(
@@ -722,6 +779,7 @@ pub fn import_backend_provider_from_local_path(
     let protected_bytes = installed_backend_protected_bytes(&resolved, home)
         .map_err(|error| BackendActivationError::Install(error.to_string()))?;
     Ok(PreparedBackendPack {
+        local_verified: false,
         schema_version: 1,
         backend_id: installed.backend_id,
         vendor,
@@ -766,7 +824,9 @@ pub fn activate_installed_backend_pack_auto(
 ) -> Result<ActivatedBackendPack, BackendActivationError> {
     let requested = resolve_catalog_backend_pull(catalog, backend_id)
         .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
-    require_catalog_backend_activated(&requested)?;
+    if !local_trial::allowed(&requested) {
+        require_catalog_backend_activated(&requested)?;
+    }
     if !BackendHostAbi::current().is_compatible_with(&requested.host_abi) {
         return Err(BackendActivationError::Resolution(
             "selected backend does not match the current neutral-host ABI".to_string(),
@@ -774,6 +834,9 @@ pub fn activate_installed_backend_pack_auto(
     }
     let _store_lock = BackendStoreMutationLock::acquire(home)
         .map_err(|error| BackendActivationError::Store(error.to_string()))?;
+    if local_trial::allowed(&requested) {
+        return local_trial::activate(catalog, home, &requested);
+    }
     activate_installed_backend_pack_auto_locked(catalog, &requested, home)
 }
 
@@ -795,6 +858,8 @@ fn activate_installed_backend_pack_auto_locked(
 pub fn backend_plugin_status(home: &Path) -> Result<BackendPluginStatus, BackendActivationError> {
     let dynamic = crate::ggml_runtime::backend_plugin_host_available();
     Ok(BackendPluginStatus {
+        // Startup needs the saved selector even with a broken display driver.
+        recommended_providers: Vec::new(),
         schema_version: 1,
         host_mode: if dynamic {
             "neutral_dynamic"
@@ -806,6 +871,16 @@ pub fn backend_plugin_status(home: &Path) -> Result<BackendPluginStatus, Backend
         activated: read_activated_backend(home)?,
         qualification: qualification_backend_from_environment(home)?,
     })
+}
+
+impl BackendPluginStatus {
+    /// Called by interactive discovery only, in a disposable CLI process.
+    pub fn with_recommendations(mut self) -> Self {
+        if self.host_mode == "neutral_dynamic" {
+            self.recommended_providers = provider_plan::recommendations();
+        }
+        self
+    }
 }
 
 pub fn deactivate_backend_pack(home: &Path) -> Result<(), BackendActivationError> {
@@ -837,6 +912,25 @@ pub fn read_activated_backend(
             path: path.clone(),
             source,
         })?;
+    if let Some(fallback) = record.vulkan_fallback.as_ref() {
+        if !matches!(
+            record.vendor,
+            CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip
+        ) || fallback.vendor != CatalogBackendVendor::Vulkan
+            || fallback.vulkan_fallback.is_some()
+        {
+            return Err(BackendActivationError::MissingDeviceProof);
+        }
+        validate_selector(fallback, &path)?;
+    }
+    validate_selector(&record, &path)?;
+    Ok(Some(record))
+}
+
+fn validate_selector(
+    record: &ActivatedBackendPack,
+    path: &Path,
+) -> Result<(), BackendActivationError> {
     if record.schema_version != ACTIVATED_BACKEND_SCHEMA_VERSION {
         return Err(BackendActivationError::UnsupportedSchema(
             record.schema_version,
@@ -846,6 +940,12 @@ pub fn read_activated_backend(
         || !is_dotted_numeric_driver_version(&record.driver_version)
     {
         return Err(BackendActivationError::MissingDeviceProof);
+    }
+    if record.local_verified {
+        if !local_trial::no_official_evidence(record) {
+            return Err(BackendActivationError::MissingDeviceProof);
+        }
+        return Ok(());
     }
     if [
         &record.qualification_source_catalog_sha256,
@@ -861,14 +961,14 @@ pub fn read_activated_backend(
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     }) {
         return Err(BackendActivationError::Parse {
-            path,
+            path: path.to_owned(),
             source: serde_json::Error::io(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "activation qualification bindings must be lowercase SHA-256",
             )),
         });
     }
-    Ok(Some(record))
+    Ok(())
 }
 
 pub fn qualification_backend_path(
@@ -939,7 +1039,7 @@ pub fn qualification_backend_from_environment(
             "qualification children must set OPENASR_OFFLINE=1".to_string(),
         ));
     }
-    if read_activated_backend(home)?.is_some() {
+    if !scope.starts_with("local-check/") && read_activated_backend(home)?.is_some() {
         return Err(BackendActivationError::Qualification(
             "qualification home also contains a product activation selector".to_string(),
         ));
@@ -949,7 +1049,11 @@ pub fn qualification_backend_from_environment(
             "scoped qualification selector is missing".to_string(),
         )
     })?;
-    let cached_catalog = home.join("catalog.json");
+    let cached_catalog = if scope.starts_with("local-check/") {
+        local_trial::catalog_path(home)?
+    } else {
+        home.join("catalog.json")
+    };
     let (_, cached_catalog_sha256) = sha256_file(&cached_catalog).map_err(|error| {
         BackendActivationError::Qualification(format!(
             "could not hash cached qualification catalog: {error}"
@@ -1002,6 +1106,15 @@ pub fn prepare_backend_pack_for_qualification(
     install_backend_pack_locked(&requested, home, progress)
         .map_err(|error| BackendActivationError::Install(error.to_string()))?;
     let proven = prove_installed_backend_pack_locked(catalog, &requested, &device_target, home)?;
+    save_scope(home, scope, &proven, catalog_sha256, scope_sha256)
+}
+fn save_scope(
+    home: &Path,
+    scope: &str,
+    proven: &ProvenBackendPack,
+    catalog_sha256: &str,
+    scope_sha256: String,
+) -> Result<QualificationBackendPack, BackendActivationError> {
     let record = QualificationBackendPack {
         schema_version: QUALIFICATION_BACKEND_SCHEMA_VERSION,
         scope_sha256,
@@ -1011,8 +1124,8 @@ pub fn prepare_backend_pack_for_qualification(
         version: proven.resolved.version.clone(),
         artifact_fingerprint: backend_artifact_fingerprint(&proven.resolved),
         host_abi_fingerprint: proven.resolved.host_abi.fingerprint.clone(),
-        device_target: proven.device_target,
-        driver_version: proven.driver_version,
+        device_target: proven.device_target.clone(),
+        driver_version: proven.driver_version.clone(),
         prepared_at_unix_seconds: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_secs())
@@ -1090,9 +1203,10 @@ fn prove_installed_backend_pack_locked(
     device_target: &str,
     home: &Path,
 ) -> Result<ProvenBackendPack, BackendActivationError> {
-    if device_target.trim().is_empty()
-        || !catalog_backend_accepts_device_target(requested, device_target)
-    {
+    let discover = device_target.is_empty()
+        && requested.vendor == CatalogBackendVendor::Vulkan
+        && local_trial::allowed(requested);
+    if !discover && !catalog_backend_accepts_device_target(requested, device_target) {
         return Err(BackendActivationError::MissingDeviceProof);
     }
     let host_abi = BackendHostAbi::current();
@@ -1116,6 +1230,25 @@ fn prove_installed_backend_pack_locked(
     }
     let dependency_dirs =
         verified_backend_dependency_dirs(&requested.backend_id, &canonical_dir, &installed)?;
+    let discovery = if discover {
+        let result = crate::ggml_runtime::probe_backend_plugin_identity_candidate(
+            &requested.backend_id,
+            requested.vendor,
+            &plugin_path,
+            &dependency_dirs,
+            0,
+        )
+        .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
+        if !catalog_backend_accepts_device_target(requested, &result.0) {
+            return Err(BackendActivationError::MissingDeviceProof);
+        }
+        Some(result)
+    } else {
+        None
+    };
+    let device_target = discovery
+        .as_ref()
+        .map_or(device_target, |(target, _)| target.as_str());
     let driver_version = probe_exact_backend_plugin_candidate(
         &requested.backend_id,
         requested.vendor,
@@ -1125,6 +1258,12 @@ fn prove_installed_backend_pack_locked(
         live_backend_driver_floor(requested.vendor, requested.min_driver_api.as_deref()),
     )
     .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
+    if discovery
+        .as_ref()
+        .is_some_and(|(_, driver)| driver != &driver_version)
+    {
+        return Err(BackendActivationError::UnqualifiedDevice);
+    }
     let resolved = resolve_compatible_catalog_backend_pull_for_driver(
         catalog,
         requested.vendor,
@@ -1157,6 +1296,8 @@ fn write_activated_backend_record(
     )?;
     let resolved = proven.resolved;
     let record = ActivatedBackendPack {
+        vulkan_fallback: None,
+        local_verified: false,
         schema_version: ACTIVATED_BACKEND_SCHEMA_VERSION,
         backend_id: resolved.backend_id.clone(),
         vendor: resolved.vendor,
@@ -1190,6 +1331,24 @@ fn write_activated_backend_record(
             .map(|duration| duration.as_secs())
             .unwrap_or(0),
     };
+    save_activation(home, record)
+}
+
+fn save_activation(
+    home: &Path,
+    mut record: ActivatedBackendPack,
+) -> Result<ActivatedBackendPack, BackendActivationError> {
+    if matches!(
+        record.vendor,
+        CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip
+    ) && let Some(previous) = read_activated_backend(home)?
+    {
+        record.vulkan_fallback = if previous.vendor == CatalogBackendVendor::Vulkan {
+            Some(Box::new(previous))
+        } else {
+            previous.vulkan_fallback
+        };
+    }
     let path = activated_backend_path(home);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|source| BackendActivationError::Write {
@@ -1334,7 +1493,7 @@ mod tests {
     use crate::test_process_env::with_test_process_env;
     use std::ffi::OsString;
 
-    fn provider_catalog(vendor: CatalogBackendVendor) -> ModelCatalog {
+    pub(super) fn provider_catalog(vendor: CatalogBackendVendor) -> ModelCatalog {
         let mut catalog: ModelCatalog =
             serde_json::from_str(include_str!("../../../model-registry/catalog.json"))
                 .expect("bundled catalog fixture");
@@ -1349,6 +1508,72 @@ mod tests {
         backend.activation = crate::CatalogBackendActivation::default();
         catalog.backends = vec![backend];
         catalog
+    }
+
+    #[test]
+    fn signed_trial_requires_explicit_consent_and_an_exact_plan() {
+        let vendor = CatalogBackendVendor::Vulkan;
+        let mut catalog = provider_catalog(vendor);
+        catalog.backends[0].activation.state = CatalogBackendActivationState::LocalTrial;
+        let home = tempfile::tempdir().unwrap();
+        let unchecked = provider_plan::resolve_with_probe(&catalog, vendor, home.path(), |_, _| {
+            panic!("no driver probe")
+        })
+        .unwrap();
+        let plan = unchecked.description.clone();
+        assert_eq!(plan.catalog_activated_pack_count, 0);
+        assert!(plan.local_trial_allowed);
+        assert_eq!(plan.readiness, ProviderReadiness::VerificationRequired);
+        let id = plan.plan_id.unwrap();
+        let err = prepare_confirmed_backend_provider(&catalog, vendor, home.path(), &id, |_| {
+            panic!("unconfirmed transfer")
+        })
+        .unwrap_err();
+        assert_eq!(err.machine_failure_code(), "local_verification_failed");
+        let err = unchecked
+            .prepare(&catalog, home.path(), Some("wrong"), &mut |_| {
+                panic!("stale transfer")
+            })
+            .err()
+            .unwrap();
+        assert_eq!(err.machine_failure_code(), "plan_changed");
+        let key = catalog.backends[0].id.clone();
+        assert!(activate_installed_backend_pack_auto(&catalog, &key, home.path()).is_err());
+        catalog.backends[0].activation.state = CatalogBackendActivationState::Revoked;
+        assert!(
+            verify_local_provider(
+                &catalog,
+                vendor,
+                home.path(),
+                &id,
+                |_| panic!("revoked transfer"),
+                || panic!("revoked probe"),
+                |_| panic!("revoked result")
+            )
+            .is_err()
+        );
+        assert!(!activated_backend_path(home.path()).exists());
+    }
+
+    #[test]
+    fn local_trial_does_not_count_as_official_or_approve_unrelated_targets() {
+        for vendor in [CatalogBackendVendor::Hip, CatalogBackendVendor::Cuda] {
+            let mut catalog = provider_catalog(vendor);
+            catalog.backends[0].activation.state = CatalogBackendActivationState::LocalTrial;
+            let entry = &catalog.backends[0];
+            let dev = crate::backend_device_probe::BackendDeviceProof {
+                target: entry.targets[0].clone(),
+                driver_api_version: "99.0.0".into(),
+            };
+            let selected = provider_plan::select_device(&catalog, vendor, &dev).unwrap();
+            assert!(local_trial::allowed(&selected));
+            assert!(require_catalog_backend_activated(&selected).is_err());
+            let other = crate::backend_device_probe::BackendDeviceProof {
+                target: "unlisted".into(),
+                ..dev
+            };
+            assert!(provider_plan::select_device(&catalog, vendor, &other).is_err());
+        }
     }
 
     #[test]

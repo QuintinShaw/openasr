@@ -1,3 +1,49 @@
+// The Desktop already starts a disposable CLI process. Give standalone
+// commands the same boundary before loading even a discovery-only driver.
+#[cfg(windows)]
+fn isolated_provider_command(as_json: bool) -> Result<()> {
+    crate::windows_job::contain_children()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(std::env::args_os().skip(1))
+        .env("OPENASR_BACKEND_WORKER", "1")
+        .status()?;
+    if !status.success() {
+        if status.code().is_none_or(|code| code < 0) && as_json {
+            println!(
+                "{}",
+                json!({"event":"failed","schema_version":1,"class":"unsupported_device","code":"driver_aborted","message":"GPU driver process aborted"})
+            );
+        }
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+// Stop a wedged driver even during initial discovery. Downloads reset the
+// deadline on progress. Each transcription child has its own 90s timeout.
+fn driver_watchdog(machine: bool, preparing: bool) -> std::sync::mpsc::SyncSender<()> {
+    let (pulse, rx) = std::sync::mpsc::sync_channel(1);
+    let timeout = Duration::from_secs(if preparing { 240 } else { 60 });
+    std::thread::spawn(move || {
+        loop {
+            match rx.recv_timeout(timeout) {
+                Ok(()) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if machine {
+                        println!(
+                            "{}",
+                            json!({"event":"failed","schema_version":1,"class":"unsupported_device","code":"driver_timeout","message":"GPU operation timed out"})
+                        );
+                    }
+                    eprintln!("GPU operation timed out.");
+                    std::process::exit(1);
+                }
+            }
+        }
+    });
+    pulse
+}
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -26,6 +72,14 @@ pub(crate) fn provider_command(
     offline: bool,
 ) -> Result<()> {
     let offline = crate::consent::PullConsent::resolve(false, offline).offline;
+    #[cfg(windows)]
+    if matches!(
+        command,
+        BackendCommand::Status | BackendCommand::Plan { .. } | BackendCommand::Install { .. }
+    ) && std::env::var_os("OPENASR_BACKEND_WORKER").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return isolated_provider_command(as_json);
+    }
     let result = run_provider(command, offline, as_json);
     match result {
         Ok((record, summary)) => {
@@ -58,7 +112,8 @@ fn run_provider(
 ) -> Result<(serde_json::Value, String)> {
     let home = openasr_home().context("Could not resolve OpenASR home")?;
     if matches!(command, BackendCommand::Status) {
-        let status = backend_plugin_status(&home)?;
+        let _guard = driver_watchdog(as_json, false);
+        let status = backend_plugin_status(&home)?.with_recommendations();
         let saved = status
             .activated
             .as_ref()
@@ -82,6 +137,8 @@ fn run_provider(
         ));
     }
 
+    crate::migrate_model_store_once();
+    let pulse = driver_watchdog(as_json, matches!(command, BackendCommand::Install { .. }));
     let refresh = matches!(command, BackendCommand::Plan { refresh: true, .. });
     anyhow::ensure!(
         !(refresh && offline),
@@ -96,7 +153,10 @@ fn run_provider(
     };
     let vendor = provider_vendor(provider);
     let BackendCommand::Install {
-        plan_id, enable, ..
+        plan_id,
+        enable,
+        allow_local_verification,
+        ..
     } = command
     else {
         let info = describe_backend_provider(&catalog, vendor, &home)?;
@@ -110,9 +170,14 @@ fn run_provider(
                 "Requires local device verification"
             }
         };
+        let trial = if info.local_trial_allowed {
+            " --allow-local-verification"
+        } else {
+            ""
+        };
         let summary = if let Some(id) = &info.plan_id {
             format!(
-                "{provider}: {label}\nTarget: {}\nMissing: {} bytes (plugin {}, runtime {}). Retries can use additional data.\nInstall after review: openasr backend install {provider} --plan-id {id}\nAppend --enable to select this plugin for subsequent CLI processes.",
+                "{provider}: {label}\nTarget: {}\nMissing: {} bytes (plugin {}, runtime {}). Retries can use additional data.\nInstall after review: openasr backend install {provider} --plan-id {id}{trial}\nAppend --enable to select this plugin for subsequent CLI processes.",
                 info.device_target
                     .as_deref()
                     .unwrap_or("pending verification"),
@@ -133,6 +198,7 @@ fn run_provider(
         check_cached_plan(&info, &plan_id)?;
     }
     let progress = |event| {
+        let _ = pulse.try_send(());
         if !as_json {
             match event {
                 PullProgress::DownloadStarted { bytes_total, .. } => {
@@ -143,6 +209,42 @@ fn run_provider(
             }
         }
     };
+    if allow_local_verification {
+        let mut measurements = None;
+        let prepared = openasr_core::verify_local_provider(
+            &catalog,
+            vendor,
+            &home,
+            &plan_id,
+            progress,
+            || {
+                if !as_json {
+                    eprintln!("Checking the GPU offline with an installed model…");
+                }
+            },
+            |report| measurements = Some(local_check_summary(report)),
+        )?;
+        let (mut record, summary) = if enable {
+            let active =
+                activate_installed_backend_pack_auto(&catalog, &prepared.backend_id, &home)?;
+            (
+                terminal_record("activated", serde_json::to_value(&active)?),
+                format!("Verified and selected {}.", active.backend_id),
+            )
+        } else {
+            (
+                terminal_record("prepared", serde_json::to_value(&prepared)?),
+                format!(
+                    "Verified {}. The current selection is unchanged.",
+                    prepared.backend_id
+                ),
+            )
+        };
+        if let Some(metrics) = measurements {
+            record["local_check"] = metrics;
+        }
+        return Ok((record, summary));
+    }
     if enable {
         let pack = openasr_core::install_and_activate_confirmed_backend_provider(
             &catalog, vendor, &home, &plan_id, progress,
@@ -201,9 +303,31 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
     {
         anyhow::bail!("Offline mode requires a confirmed cached provider plan.");
     }
+    let watchdog = match &command {
+        BackendPluginCommand::Status { recommend: true }
+        | BackendPluginCommand::DescribeProvider { .. } => Some(driver_watchdog(true, false)),
+        BackendPluginCommand::Activate { .. }
+        | BackendPluginCommand::PrepareProvider { .. }
+        | BackendPluginCommand::InstallActivate { .. }
+        | BackendPluginCommand::InstallActivateProvider { .. } => {
+            #[cfg(windows)]
+            crate::windows_job::contain_children()?;
+            Some(driver_watchdog(true, true))
+        }
+        _ => None,
+    };
+    let print_progress = |event| {
+        if let Some(pulse) = &watchdog {
+            let _ = pulse.try_send(());
+        }
+        self::print_progress(event);
+    };
     match command {
-        BackendPluginCommand::Status => {
-            let status = backend_plugin_status(&home)?;
+        BackendPluginCommand::Status { recommend } => {
+            let mut status = backend_plugin_status(&home)?;
+            if recommend {
+                status = status.with_recommendations();
+            }
             println!("{}", serde_json::to_string(&status)?);
         }
         BackendPluginCommand::DescribeProvider { provider } => {
@@ -213,13 +337,31 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
                 Err(error) => return provider_failure(error),
             }
         }
-        BackendPluginCommand::PrepareProvider { provider, plan_id } => {
+        BackendPluginCommand::PrepareProvider {
+            provider,
+            plan_id,
+            allow_local_verification,
+        } => {
             let catalog = load_backend_catalog(&home)?;
             let vendor = provider_vendor(&provider);
             if offline && let Some(id) = &plan_id {
                 check_cached_plan(&describe_backend_provider(&catalog, vendor, &home)?, id)?;
             }
             let result = match plan_id {
+                Some(id) if allow_local_verification => openasr_core::verify_local_provider(
+                    &catalog,
+                    vendor,
+                    &home,
+                    &id,
+                    print_progress,
+                    || {
+                        println!(
+                            "{}",
+                            json!({"schema_version":1,"event":"local_verification_started"})
+                        );
+                    },
+                    |_| {},
+                ),
                 Some(id) => openasr_core::prepare_confirmed_backend_provider(
                     &catalog,
                     vendor,
@@ -403,6 +545,17 @@ fn provider_vendor(provider: &str) -> CatalogBackendVendor {
     }
 }
 
+// Only share timings and memory usage. Device identifiers stay in the local receipt.
+fn local_check_summary(report: &serde_json::Value) -> serde_json::Value {
+    let metrics = |key: &str| {
+        let m = &report[key];
+        json!({"first_seconds": m["first_seconds"], "median_seconds": m["median_seconds"],
+            "peak_rss_bytes":m["peak_rss_bytes"], "dedicated_commit_bytes":m["dedicated_commit_bytes"]})
+    };
+    json!({"model":report["model"], "audio_seconds":report["audio_seconds"],
+        "cpu": metrics("cpu"), "gpu":metrics("accelerated"), "speedup":report["speedup"]})
+}
+
 fn terminal_record(event: &'static str, value: serde_json::Value) -> serde_json::Value {
     let mut object = value.as_object().cloned().unwrap_or_default();
     object.insert("schema_version".to_string(), json!(1));
@@ -471,6 +624,8 @@ mod tests {
     fn an_offline_install_requires_the_reviewed_complete_set() {
         use openasr_core::ProviderReadiness;
         let mut plan = openasr_core::BackendProviderDescription {
+            local_trial_allowed: false,
+            local_trial_model_missing: false,
             schema_version: 1,
             vendor: CatalogBackendVendor::Cuda,
             host_abi_fingerprint: "fixture".into(),
@@ -503,6 +658,16 @@ mod tests {
         let record = provider_failure_record(&openasr_core::BackendActivationError::PlanChanged);
         assert_eq!(record["event"], "failed");
         assert_eq!(record["code"], "plan_changed");
+    }
+
+    #[test]
+    fn shared_measurements_omit_device_identity() {
+        let report = json!({"speedup":2, "cpu":{"median_seconds":1}, "accelerated":{
+            "median_seconds":0.5,"device_fingerprint":"private","physical_device_key":"private"}});
+        let summary = super::local_check_summary(&report);
+        assert_eq!(summary["gpu"]["median_seconds"], 0.5);
+        assert_eq!(summary["speedup"], 2);
+        assert!(!summary.to_string().contains("private"));
     }
 
     #[test]

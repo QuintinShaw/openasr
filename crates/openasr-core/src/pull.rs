@@ -7089,10 +7089,7 @@ pub fn uninstall_backend_packs_for_vendor(
             reason: error.to_string(),
         }
     })?;
-    if active
-        .as_ref()
-        .is_some_and(|active| active.vendor == vendor)
-    {
+    if selected_backends(&active).any(|pack| pack.vendor == vendor) {
         return Err(PullError::BackendPackInUse {
             vendor: vendor_name,
         });
@@ -7213,6 +7210,14 @@ fn newest_generation_fingerprints(
     newest
 }
 
+fn selected_backends(
+    active: &Option<crate::backend_distribution::ActivatedBackendPack>,
+) -> impl Iterator<Item = &crate::backend_distribution::ActivatedBackendPack> {
+    active
+        .iter()
+        .flat_map(|pack| std::iter::once(pack).chain(pack.vulkan_fallback.as_deref()))
+}
+
 fn gc_backend_store_locked(
     home: &Path,
     mut keep_backend_ids: BTreeSet<String>,
@@ -7230,7 +7235,7 @@ fn gc_backend_store_locked(
             reason: error.to_string(),
         }
     })?;
-    if let Some(active) = active.as_ref() {
+    for active in selected_backends(&active) {
         keep_backend_ids.insert(active.backend_id.clone());
     }
     let cutoff = now.saturating_sub(min_age.as_secs());
@@ -7282,7 +7287,7 @@ fn gc_backend_store_locked(
                                     .unwrap_or_default()
                     });
                 let active_match = installed.as_ref().is_some_and(|installed| {
-                    active.as_ref().is_some_and(|active| {
+                    selected_backends(&active).any(|active| {
                         active.backend_id == installed.backend_id
                             && active.artifact_fingerprint == installed.artifact_fingerprint
                     })
