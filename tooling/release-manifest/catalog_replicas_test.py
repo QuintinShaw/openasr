@@ -73,15 +73,22 @@ echo "$EDGEONE_PAGES_API_TOKEN" >&2
 if [ "$2" = link ]; then
   case "$*" in *"--mode link_existing"*"--skip-env-sync"*) ;; *) exit 1 ;; esac
 else
+  echo "Deploying site ($EDGEONE_PAGES_API_TOKEN)"
   [ "$2" = deploy ] && [ "$EDGEONE_PAGES_API_REGION" = china ] || exit 1
   case "$*" in *"--env production"*"--area overseas"*"--skip-ai-gateway-sync"*) ;; *) exit 1 ;; esac
 fi
+case "$RESOLVED" in
+  missing) exit 0 ;;
+  conflicting) echo '{"status":"error","projectId":"other"}'; RESOLVED=ours ;;
+esac
 printf '{"status":"success","projectId":"%s"}\n' "$RESOLVED"
 """)
         (self.base / "site/edge-functions").mkdir(parents=True)
         (self.base / "site/edge-functions/[[default]].js").touch()
         for secret, resolved, expected in (("", "ours", False), ("private-test", "other", False),
-                                           ("private-test", "ours", True)):
+                                           ("private-test", "missing", False),
+                                           ("private-test", "ours", True),
+                                           ("private-test", "conflicting", False)):
             self.log.write_text("")
             result = subprocess.run(
                 [target, self.base], cwd=self.base, capture_output=True, timeout=10,
