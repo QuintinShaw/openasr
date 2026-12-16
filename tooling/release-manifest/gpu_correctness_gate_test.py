@@ -1062,6 +1062,11 @@ class GpuCorrectnessGateTests(unittest.TestCase):
         candidate = matrix["cells"][0]
         activation_catalog = copy.deepcopy(self.catalog)
         activation_catalog["backends"] = copy.deepcopy(self.backends["backends"])
+        activation_catalog["backends"][0]["activation"] = {"state": "local-trial"}
+        revoked = GATE.revoke_catalog_backend(
+            current_activation_catalog=activation_catalog, backend_id=candidate["backend_id"]
+        )
+        self.assertEqual(revoked["backends"][0]["activation"], {"state": "revoked"})
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             receipts: list[Path] = []

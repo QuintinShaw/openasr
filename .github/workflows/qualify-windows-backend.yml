@@ -1,7 +1,7 @@
 name: Qualify Windows backend
 
 # Run this workflow on the release tag (`--ref vX.Y.Z`). It consumes already
-# public PublishedInert bytes and emits attested hardware + exact-cell evidence.
+# public release bytes and emits attested hardware + exact-cell evidence.
 # It never edits a release, signs a catalog, or changes production activation.
 
 on:
@@ -110,7 +110,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "public release $tag does not exist" }
           if ($release.isDraft -or $release.isPrerelease -or
               $release.tagName -ne $tag -or -not $release.publishedAt) {
-            throw "qualification may consume only already-public PublishedInert release bytes"
+            throw "qualification requires already-public stable release bytes"
           }
           $releaseDir = Join-Path $env:RUNNER_TEMP "openasr-release-inputs"
           New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null

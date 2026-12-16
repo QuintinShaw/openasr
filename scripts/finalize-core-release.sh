@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Publish a draft core release only after its signed public catalog exposes the
-# new Windows GPU provider bytes as PublishedInert. Real-hardware qualification
+# new Windows GPU provider bytes in their initial state. Real-hardware qualification
 # happens after publication and can only activate a later signed catalog epoch.
 #
 # The primary caller is release-core.yml's `publish-release` job, which sets
@@ -36,6 +36,11 @@ resolve_tag_commit() {
 version="${1#v}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must be X.Y.Z or vX.Y.Z"
 tag="v${version}"
+catalog_transition="$(python3 tooling/release-manifest/backend_catalog.py release-transition --version "$version")"
+deploy_job_name="Deploy initial release catalog"
+if [ "$catalog_transition" = "published-inert" ]; then
+  deploy_job_name="Deploy PublishedInert candidate catalog"
+fi
 repository="QuintinShaw/openasr"
 command -v gh >/dev/null 2>&1 || fail "gh is required"
 command -v curl >/dev/null 2>&1 || fail "curl is required"
@@ -177,23 +182,23 @@ python3 tooling/release-manifest/backend_hardware_evidence.py \
   "${all_backend_entry_args[@]}" --catalog "$candidate" --version "$version" >/dev/null
 
 # The reusable deploy workflow is the only catalog publication path. Initial
-# release publication accepts only its already-verified PublishedInert epoch.
+# release publication accepts only its already-verified initial catalog epoch.
 # deploy-catalog.yml records GITHUB_RUN_ID == orchestrator_run_id, so the
 # caller run id is the binding id. When this script runs as a later job in
 # that same Actions run, the overall conclusion is still empty; require the
-# "Deploy PublishedInert candidate catalog" job itself to have succeeded.
+# catalog deployment job for this release contract to have succeeded.
 deploy_run_id="${OPENASR_DEPLOY_CATALOG_RUN_ID:-}"
 [ -n "$deploy_run_id" ] || fail "set OPENASR_DEPLOY_CATALOG_RUN_ID to the successful reusable catalog-deploy run"
 deploy_preflight="$workdir/deploy-run-preflight.json"
 gh run view "$deploy_run_id" --repo "$repository" \
   --json conclusion,status,event,workflowName,jobs > "$deploy_preflight" \
   || fail "cannot inspect catalog deploy run $deploy_run_id"
-python3 - "$deploy_preflight" "$deploy_run_id" <<'PY' \
+python3 - "$deploy_preflight" "$deploy_run_id" "$deploy_job_name" <<'PY' \
   || fail "catalog deploy run $deploy_run_id did not succeed"
 import json, os, sys
 
 value = json.load(open(sys.argv[1], encoding="utf-8"))
-run_id = sys.argv[2]
+run_id, expected_job = sys.argv[2:]
 if value.get("workflowName") != "Release core":
     raise SystemExit("deploy binding came from another workflow")
 if value.get("event") != "workflow_dispatch":
@@ -201,11 +206,11 @@ if value.get("event") != "workflow_dispatch":
 jobs = value.get("jobs")
 if not isinstance(jobs, list) or not any(
     isinstance(job, dict)
-    and "Deploy PublishedInert candidate catalog" in str(job.get("name", ""))
+    and expected_job in str(job.get("name", ""))
     and job.get("conclusion") == "success"
     for job in jobs
 ):
-    raise SystemExit("run has no successful PublishedInert catalog deploy job")
+    raise SystemExit(f"run has no successful {expected_job!r} job")
 conclusion = value.get("conclusion")
 status = value.get("status")
 same_run = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_RUN_ID") == run_id
@@ -345,8 +350,8 @@ deploy_metadata="$workdir/deploy-run.json"
 gh run view "$deploy_run_id" --repo "$repository" \
   --json workflowName,conclusion,status,headSha,event,jobs,url > "$deploy_metadata" \
   || fail "cannot inspect catalog deploy run $deploy_run_id"
-python3 - "$deploy_metadata" "$current_commit" "$deploy_run_id" <<'PY' \
-  || fail "catalog deploy run is not bound to this committed PublishedInert catalog"
+python3 - "$deploy_metadata" "$current_commit" "$deploy_run_id" "$deploy_job_name" <<'PY' \
+  || fail "catalog deploy run is not bound to this committed initial release catalog"
 import json, os, sys
 value = json.load(open(sys.argv[1], encoding="utf-8"))
 if value.get("workflowName") != "Release core":
@@ -358,11 +363,11 @@ if value.get("headSha") != sys.argv[2]:
 jobs = value.get("jobs")
 if not isinstance(jobs, list) or not any(
     isinstance(job, dict)
-    and "Deploy PublishedInert candidate catalog" in str(job.get("name", ""))
+    and sys.argv[4] in str(job.get("name", ""))
     and job.get("conclusion") == "success"
     for job in jobs
 ):
-    raise SystemExit("run has no successful PublishedInert catalog deploy job")
+    raise SystemExit(f"run has no successful {sys.argv[4]!r} job")
 conclusion = value.get("conclusion")
 status = value.get("status")
 same_run = os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_RUN_ID") == sys.argv[3]
@@ -384,12 +389,12 @@ gh run download "$deploy_run_id" --repo "$repository" \
 deploy_binding="$deploy_binding_dir/deploy-catalog-binding.json"
 [ -f "$deploy_binding" ] \
   || fail "catalog deploy binding artifact has no deploy-catalog-binding.json"
-python3 - "$deploy_binding" "$tag" "$deploy_run_id" "$current_commit" \
+python3 - "$deploy_binding" "$tag" "$deploy_run_id" "$current_commit" "$catalog_transition" \
   model-registry/catalog.public.json model-registry/catalog.public.signature.json <<'PY' \
   || fail "catalog deploy binding does not match this tag and committed catalog"
 import hashlib, json, pathlib, sys
 
-binding_path, tag, run_id, commit, catalog_path, signature_path = sys.argv[1:]
+binding_path, tag, run_id, commit, transition, catalog_path, signature_path = sys.argv[1:]
 value = json.load(open(binding_path, encoding="utf-8"))
 expected_keys = {
     "schema_version", "release_tag", "activation_transition", "backend_id",
@@ -403,7 +408,7 @@ def digest(path):
 expected = {
     "schema_version": 1,
     "release_tag": tag,
-    "activation_transition": "published-inert",
+    "activation_transition": transition,
     "backend_id": "",
     "orchestrator_run_id": run_id,
     "deploy_run_id": run_id,
@@ -465,12 +470,16 @@ done
 [ "$cdn_ok" = "true" ] \
   || fail "live catalog bytes differ from the deploy run's committed catalog after 10 minutes of retries"
 
-echo "==> signed catalog exposes ${tag} provider bytes as PublishedInert; publishing release"
+echo "==> signed catalog exposes ${tag} provider bytes in their initial state; publishing release"
 [ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
   || fail "release ${tag} stopped being a draft before publication"
 python3 tooling/release-manifest/release_completeness.py check-locked "$tag" "$repository" "$workdir" "$lock_token" --publishing
 gh release edit "$tag" --repo "$repository" --draft=false --latest
 scripts/qualification-release-lock.sh release "$tag" "$lock_token"
 lock_acquired=false
-echo "RELEASE-PUBLISHED-INERT ${tag}"
+if [ "$catalog_transition" = "published-inert" ]; then
+  echo "RELEASE-PUBLISHED-INERT ${tag}"
+else
+  echo "RELEASE-PUBLISHED ${tag}"
+fi
 echo "China asset mirror: the orchestrator dispatches .github/workflows/sync-release-to-cnb.yml after publication"

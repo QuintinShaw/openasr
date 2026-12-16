@@ -19,6 +19,17 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
             "deploy-catalog-binding.json is the sole release/deploy binding",
         )
 
+    def test_historical_recovery_reuses_the_protected_dispatch(self) -> None:
+        release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")
+        deploy = (ROOT / ".github/workflows/deploy-catalog.yml").read_text(encoding="utf-8")
+        self.assertFalse((ROOT / ".github/workflows/recover-backend-catalog-0493.yml").exists())
+        self.assertIn("recovery_catalog_sha256:", release)
+        recovery = release.split("\n  recover-catalog:\n", 1)[1].split("\n  finalize-notes:\n", 1)[0]
+        self.assertIn("needs: [resolve, authorize-publication]", recovery)
+        self.assertIn("activation_transition: recover-0493", recovery)
+        self.assertIn("verify-recovery HEAD^1", deploy)
+        self.assertIn('"$CALLER_STAGE" = recover-0493', deploy)
+
     def test_release_caller_grants_every_permission_requested_by_reusable_jobs(self) -> None:
         release = (ROOT / ".github/workflows/release-core.yml").read_text(encoding="utf-8")
         permission_rank = {"read": 1, "write": 2}
@@ -84,7 +95,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         completeness_job = binaries.split("\n  verify-completeness:\n", 1)[1]
         self.assertIn("contents: write", completeness_job.split("\n    steps:", 1)[0])
         self.assertIn("contents: write", family.split("jobs:", 1)[0])
-        self.assertIn("contents: write", deploy.split("jobs:", 1)[0])
+        self.assertNotIn("\npermissions:\n", deploy.split("jobs:", 1)[0])
         family_caller = release.split("\n  prepublication-family:\n", 1)[1].split(
             "\n  deploy-catalog:\n", 1
         )[0]
@@ -225,7 +236,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertNotIn("correctness_sources_artifact", release)
         self.assertNotIn("correctness_matrix_artifact", release)
         self.assertIn("orchestrator_run_id: ${{ github.run_id }}", release)
-        self.assertIn("activation_transition: published-inert", release)
+        self.assertIn("activation_transition: ${{ needs.resolve.outputs.catalog_transition }}", release)
         approval, deployment = release.split("\n  authorize-publication:\n", 1)[1].split("\n  deploy-catalog:\n", 1)
         self.assertIn("needs: [resolve, prepublication-family]", approval)
         self.assertIn("environment: core-release", approval)
@@ -285,7 +296,8 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("gate-activation:", deploy)
         self.assertNotIn("actions/download-artifact@v8", deploy)
         self.assertIn("needs: [gate-activation, gate-released-binary-compat]", deploy)
-        self.assertIn("Verify PublishedInert state", deploy)
+        self.assertIn("Verify initial catalog state against exact release entries", deploy)
+        self.assertIn("gate-backend-catalog-compatibility.sh", deploy)
         self.assertIn("verify-catalog-transition", deploy)
         self.assertIn("verify-revocation-transition", deploy)
         self.assertIn("qualification-signer-workflow", deploy)
@@ -319,13 +331,14 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("OPENASR_DEPLOY_CATALOG_RUN_ID", finalize)
         self.assertIn("gh run view", finalize)
         self.assertIn('"Deploy PublishedInert candidate catalog"', finalize)
+        self.assertIn('"Deploy initial release catalog"', finalize)
         self.assertIn("GITHUB_RUN_ID", finalize)
         self.assertIn("in_progress", finalize)
         self.assertIn("retrying in 30s", finalize)
         self.assertIn('value.get("headSha") != sys.argv[2]', finalize)
         self.assertIn('deploy-catalog-binding-${deploy_run_id}', finalize)
         self.assertIn('"release_tag": tag', finalize)
-        self.assertIn('"activation_transition": "published-inert"', finalize)
+        self.assertIn('"activation_transition": transition', finalize)
         self.assertIn('"source_commit": commit', finalize)
         self.assertIn('"catalog_signature_sha256": digest(signature_path)', finalize)
         self.assertIn("check_catalog_consistency.py", finalize)
@@ -509,13 +522,11 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("$release.isPrerelease", qualify)
         self.assertIn("$release.tagName -ne $tag", qualify)
         self.assertIn("-not $release.publishedAt", qualify)
-        self.assertIn(
-            "qualification may consume only already-public PublishedInert release bytes",
-            qualify,
-        )
+        public_release_guard = "qualification requires already-public stable release bytes"
+        self.assertIn(public_release_guard, qualify)
         self.assertIn("gh_release.py", qualify)
         self.assertLess(
-            qualify.index("qualification may consume only already-public PublishedInert release bytes"),
+            qualify.index(public_release_guard),
             qualify.index("gh_release.py"),
         )
         self.assertIn('"backend-pack-*.json"', qualify)
@@ -546,8 +557,11 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("verify-catalog-transition", prepare)
         self.assertLess(prepare.index("qualify-catalog"), prepare.index("activate-catalog"))
         self.assertIn("--json isDraft,isPrerelease,tagName,publishedAt", prepare)
-        self.assertIn("already-public stable PublishedInert bytes", prepare)
-        self.assertLess(prepare.index("already-public stable PublishedInert bytes"), prepare.index("gh run download"))
+        self.assertIn("qualification requires an already-public stable release", prepare)
+        self.assertLess(
+            prepare.index("qualification requires an already-public stable release"),
+            prepare.index("gh run download"),
+        )
         self.assertIn("gh_release.py download-packs", prepare)
         self.assertIn("qualification-signer-workflow", prepare)
         self.assertIn("must be independently qualified", gate)

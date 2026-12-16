@@ -3,8 +3,8 @@
 
 This tool never signs or downloads payload bytes. It derives every byte identity
 from the staged release files. Merging preserves prior ABI-scoped entries so
-older neutral hosts can keep resolving their compatible pack, and replaces
-same-ABI slots in place when a later plugin build reuses the stable target id.
+older neutral hosts can keep resolving their compatible pack. Published slots
+retain their payload and compatibility contract.
 verify-cdn HEADs the signed file URLs so a release cannot go public while the
 canonical CDN prefix is empty.
 """
@@ -25,6 +25,24 @@ from typing import Any
 
 class BackendCatalogError(ValueError):
     pass
+
+
+RELEASE_INITIAL_STATES = {"published-inert", "local-trial"}
+
+
+def release_activation(version: str) -> dict[str, str]:
+    """The signed initial state expected in artifacts for this release."""
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise BackendCatalogError(f"invalid release version {version!r}")
+    triplet = tuple(map(int, version.split(".")))
+    return {"state": "local-trial" if triplet >= (0, 2, 3) else "published-inert"}
+
+
+def release_deployment_transition(version: str) -> str:
+    return (
+        "initial-publication" if release_activation(version)["state"] == "local-trial"
+        else "published-inert"
+    )
 
 
 def json_bytes(value: object) -> bytes:
@@ -438,7 +456,7 @@ def compile_entry(args: argparse.Namespace, *, shared: bool = False) -> dict[str
         "targets": targets,
         "min_driver_api": args.minimum_driver_api,
         "min_cli_version": args.minimum_cli_version,
-        "activation": {"state": "published-inert"},
+        "activation": release_activation(args.version),
         "host_abi": host_abi,
         "files": files,
     }
@@ -483,11 +501,112 @@ def _mirrors(base: str | None, filename: str) -> list[dict[str, str]]:
     return [{"source": "github", "url": f"{base.rstrip('/')}/{filename}"}]
 
 
+def backend_entries(catalog: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Index entries and reject ambiguous host lookup identities."""
+    entries = catalog.get("backends", [])
+    if not isinstance(entries, list):
+        raise BackendCatalogError("catalog.backends must be an array")
+    by_id: dict[str, dict[str, Any]] = {}
+    identities: dict[tuple[Any, ...], str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise BackendCatalogError("catalog backend entry must be an object")
+        backend_id = entry.get("id")
+        if not isinstance(backend_id, str) or not backend_id:
+            raise BackendCatalogError("every backend entry needs a non-empty id")
+        if backend_id in by_id:
+            raise BackendCatalogError(f"duplicate backend id '{backend_id}'")
+        provider = entry.get("vendor")
+        targets = entry.get("targets", [])
+        if (
+            not isinstance(provider, str)
+            or not isinstance(targets, list)
+            or any(not isinstance(target, str) for target in targets)
+        ):
+            raise BackendCatalogError(f"'{backend_id}' has invalid provider or targets")
+        key = (provider, *_backend_abi(entry), tuple(targets))
+        prior = identities.get(key)
+        if prior is not None:
+            raise BackendCatalogError(
+                f"'{prior}' and '{backend_id}' have an ambiguous provider/ABI/target identity"
+            )
+        identities[key] = backend_id
+        by_id[backend_id] = entry
+    return by_id
+
+
+def _backend_abi(entry: dict[str, Any]) -> tuple[int, str]:
+    abi = entry.get("host_abi")
+    if (
+        not isinstance(abi, dict)
+        or type(abi.get("schema_version")) is not int
+        or not isinstance(abi.get("fingerprint"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", abi["fingerprint"])
+    ):
+        raise BackendCatalogError(f"'{entry['id']}' has an invalid host ABI")
+    return abi["schema_version"], abi["fingerprint"]
+
+
+def _activation(entry: dict[str, Any]) -> dict[str, Any]:
+    activation = entry.get("activation", {"state": "published-inert"})
+    if not isinstance(activation, dict):
+        raise BackendCatalogError(f"'{entry['id']}' has invalid activation metadata")
+    return activation
+
+
+def verify_backend_compatibility(
+    previous: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    release: bool = False,
+    release_version: str | None = None,
+) -> None:
+    """Preserve historical lookup, immutable payloads, and terminal revocations.
+
+    Older hosts resolve all provider/ABI entries before selecting a target.
+    Appending a later-release target can break queries even with a new ID.
+    """
+    old_entries = backend_entries(previous)
+    new_entries = backend_entries(candidate)
+    old_abis = {_backend_abi(entry) for entry in old_entries.values()}
+    for backend_id, old in old_entries.items():
+        new = new_entries.get(backend_id)
+        if new is None:
+            raise BackendCatalogError(f"removed historical backend '{backend_id}'")
+        if {**old, "activation": None} != {**new, "activation": None}:
+            raise BackendCatalogError(
+                f"historical backend '{backend_id}' changed its published lookup or payload; "
+                "publish the new pack on a distinct host ABI"
+            )
+        old_activation, new_activation = _activation(old), _activation(new)
+        if old_activation == new_activation:
+            continue
+        old_state, new_state = old_activation.get("state"), new_activation.get("state")
+        if old_state == "revoked":
+            raise BackendCatalogError(f"cannot change revoked backend '{backend_id}'")
+        allowed = (
+            old_state in RELEASE_INITIAL_STATES and new_state in {"qualified", "activated", "revoked"}
+            or old_state == "qualified" and new_state in {"activated", "revoked"}
+            or old_state == "activated" and new_state == "revoked"
+        )
+        if release or not allowed:
+            raise BackendCatalogError(f"invalid activation transition for '{backend_id}'")
+    for backend_id in sorted(new_entries.keys() - old_entries.keys()):
+        entry = new_entries[backend_id]
+        if _backend_abi(entry) in old_abis:
+            raise BackendCatalogError(
+                f"new backend '{backend_id}' uses an already published host ABI"
+            )
+        version = entry.get("version")
+        if release_version is not None and version != release_version:
+            raise BackendCatalogError(f"new backend '{backend_id}' is outside release {release_version}")
+        if _activation(entry) != release_activation(str(version)):
+            raise BackendCatalogError(f"'{backend_id}' has an invalid initial release state")
+
+
 def merge_catalog(catalog_path: Path, entry_paths: list[Path], out: Path) -> None:
     catalog = _read_json(catalog_path)
-    existing = catalog.get("backends", [])
-    if not isinstance(existing, list):
-        raise BackendCatalogError("catalog.backends must be an array")
+    by_id = backend_entries(catalog)
     incoming: dict[str, dict[str, Any]] = {}
     for entry in [_read_json(path) for path in entry_paths]:
         backend_id = entry.get("id")
@@ -496,33 +615,11 @@ def merge_catalog(catalog_path: Path, entry_paths: list[Path], out: Path) -> Non
         if backend_id in incoming and incoming[backend_id] != entry:
             raise BackendCatalogError(f"backend id '{backend_id}' has conflicting entries")
         incoming[backend_id] = entry
-    by_id: dict[str, dict[str, Any]] = {}
-    for entry in existing:
-        backend_id = entry.get("id")
-        if not isinstance(backend_id, str) or not backend_id:
-            raise BackendCatalogError("every backend entry needs a non-empty id")
-        by_id[backend_id] = entry
-    # Same host ABI keeps a stable id. A later release therefore replaces the
-    # slot's plugin bytes in place instead of colliding with the prior version.
     by_id.update(incoming)
-
-    identities: dict[tuple[str, str, tuple[str, ...]], str] = {}
-    for backend_id, entry in by_id.items():
-        entry.setdefault("activation", {"state": "published-inert"})
-        key = (
-            str(entry.get("vendor")),
-            str(entry.get("host_abi", {}).get("fingerprint")),
-            tuple(entry.get("targets", [])),
-        )
-        prior = identities.get(key)
-        if prior is not None and prior != backend_id:
-            raise BackendCatalogError(
-                f"'{prior}' and '{backend_id}' have an ambiguous provider/ABI/target identity"
-            )
-        identities[key] = backend_id
-    catalog["backends"] = [by_id[key] for key in sorted(by_id)]
+    merged = {**catalog, "backends": [by_id[key] for key in sorted(by_id)]}
+    verify_backend_compatibility(catalog, merged, release=True)
     out.parent.mkdir(parents=True, exist_ok=True)
-    _write_utf8_lf(out, catalog)
+    _write_utf8_lf(out, merged)
 
 
 def verify_release_assets(
@@ -647,26 +744,25 @@ def verify_release_assets(
 
 
 def verify_catalog_entries(catalog_path: Path, entry_paths: list[Path]) -> dict[str, object]:
-    """Require a catalog to contain the release entries byte-for-byte."""
+    """Require the exact attested entry set for each represented release."""
 
-    catalog = _read_json(catalog_path)
-    catalog_entries = catalog.get("backends", [])
-    if not isinstance(catalog_entries, list):
-        raise BackendCatalogError("catalog.backends must be an array")
-    by_id = {
-        str(entry.get("id")): entry
-        for entry in catalog_entries
-        if isinstance(entry, dict) and entry.get("id")
-    }
-    verified: list[str] = []
+    by_id = backend_entries(_read_json(catalog_path))
+    verified: set[str] = set()
+    versions: set[str] = set()
     for entry_path in entry_paths:
         expected = _read_json(entry_path)
         backend_id = str(expected.get("id", ""))
-        if not backend_id or by_id.get(backend_id) != expected:
+        if not backend_id or backend_id in verified or by_id.get(backend_id) != expected:
             raise BackendCatalogError(
                 f"catalog does not contain the exact release backend entry '{backend_id}'"
             )
-        verified.append(backend_id)
+        verified.add(backend_id)
+        versions.add(str(expected.get("version")))
+    if extras := sorted(
+        backend_id for backend_id, entry in by_id.items()
+        if entry.get("version") in versions and backend_id not in verified
+    ):
+        raise BackendCatalogError(f"catalog has unattested release backend entries: {extras}")
     return {
         "schema_version": 1,
         "catalog": str(catalog_path),
@@ -962,6 +1058,13 @@ def main() -> int:
     merge_parser.add_argument("--catalog", type=Path, required=True)
     merge_parser.add_argument("--entry", type=Path, action="append", required=True)
     merge_parser.add_argument("--out", type=Path, required=True)
+    compatibility_parser = subparsers.add_parser("verify-compatibility")
+    compatibility_parser.add_argument("--previous", type=Path, required=True)
+    compatibility_parser.add_argument("--candidate", type=Path, required=True)
+    compatibility_parser.add_argument("--release", action="store_true")
+    compatibility_parser.add_argument("--release-version")
+    transition_parser = subparsers.add_parser("release-transition")
+    transition_parser.add_argument("--version", required=True)
     verify_assets_parser = subparsers.add_parser("verify-assets")
     verify_assets_parser.add_argument("--entry", type=Path, action="append", required=True)
     verify_assets_parser.add_argument("--asset-directory", type=Path, required=True)
@@ -995,6 +1098,13 @@ def main() -> int:
             _write_utf8_lf(args.out, entry)
         elif args.command == "merge":
             merge_catalog(args.catalog, args.entry, args.out)
+        elif args.command == "verify-compatibility":
+            verify_backend_compatibility(
+                _read_json(args.previous), _read_json(args.candidate),
+                release=args.release, release_version=args.release_version,
+            )
+        elif args.command == "release-transition":
+            print(release_deployment_transition(args.version))
         elif args.command == "verify-assets":
             print(
                 json.dumps(

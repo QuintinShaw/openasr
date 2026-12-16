@@ -107,6 +107,7 @@ windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_Fil
 # macOS `/usr/bin/afconvert`: no FDK, not linked into the public ABI.
 windows = { version = "0.62", default-features = false, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",
 ] }

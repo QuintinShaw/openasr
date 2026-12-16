@@ -821,6 +821,9 @@ pub(crate) enum BackendCommand {
         /// Verify the plugin and select it for subsequent CLI processes
         #[arg(long)]
         enable: bool,
+        /// Consent to an offline CPU/GPU check with a bundled sample and an installed model
+        #[arg(long)]
+        allow_local_verification: bool,
     },
     /// Clear the saved CLI selection without removing any installed files
     Disable,
@@ -843,6 +846,9 @@ pub(crate) enum BackendPluginCommand {
         /// Require the exact plan returned by describe-provider.
         #[arg(long)]
         plan_id: Option<String>,
+        /// Explicitly allow a local trial for this exact download plan
+        #[arg(long, requires = "plan_id")]
+        allow_local_verification: bool,
     },
     /// Download and fully verify a signed-catalog pack without activating it.
     Install { backend_id: String },

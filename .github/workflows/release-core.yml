@@ -12,7 +12,7 @@ name: Release core
 #   3. sync-cdn checks the completed draft and copies verified provider
 #      payloads to B2 after core-release Environment approval.
 #   4. publish is explicit. It re-checks the draft, gates the committed
-#      PublishedInert catalog, and still requires Environment approval.
+#      initial release catalog, and still requires Environment approval.
 # Retrying the default action never stages public bytes or publishes.
 # See RELEASING.md for the two local signing steps.
 
@@ -20,11 +20,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Core version to release, e.g. 0.1.36 (must equal Cargo.toml on main / tag v<version>)"
+        description: "Workspace release version, or 0.1.41 for recover-0493"
         required: true
         type: string
       stage:
-        description: "Build a private draft, stage its public CDN payloads, or finalize a signed release"
+        description: "Build a draft, stage its CDN assets, publish, or recover the historical catalog"
         type: choice
         required: true
         default: draft
@@ -32,6 +32,11 @@ on:
           - draft
           - sync-cdn
           - publish
+          - recover-0493
+      recovery_catalog_sha256:
+        description: "Reviewed signed public catalog SHA-256, required for recover-0493"
+        required: false
+        type: string
 
 # tag annotation is read-only (git fetch); write scope is for creating the
 # release and calling release-binaries.yml (contents: write).
@@ -50,15 +55,17 @@ jobs:
   resolve:
     name: Resolve version
     # Never let a fork attempt a release; only the canonical repo tags+publishes.
-    if: github.repository_owner == 'QuintinShaw'
+    if: github.repository == 'QuintinShaw/openasr'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
       tag_commit: ${{ steps.v.outputs.tag_commit }}
+      catalog_transition: ${{ steps.v.outputs.catalog_transition }}
       should_build: ${{ steps.v.outputs.should_build }}
       should_sync: ${{ steps.v.outputs.should_sync }}
       should_finalize: ${{ steps.v.outputs.should_finalize }}
+      should_recover: ${{ steps.v.outputs.should_recover }}
       highlights: ${{ steps.highlights.outputs.highlights }}
     steps:
       - uses: actions/checkout@v7
@@ -69,10 +76,19 @@ jobs:
         env:
           WANT: ${{ inputs.version }}
           STAGE: ${{ inputs.stage }}
+          RECOVERY_SHA: ${{ inputs.recovery_catalog_sha256 }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           want="${WANT}"
+          if [ "$STAGE" = recover-0493 ]; then
+            [ "$GITHUB_REF" = "refs/heads/main" ]
+            [ "$want" = 0.1.41 ]
+            [[ "$RECOVERY_SHA" =~ ^[0-9a-f]{64}$ ]]
+            echo "should_recover=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [ -z "$RECOVERY_SHA" ]
           # Single source of truth: [workspace.package] version in the root
           # Cargo.toml (all crates inherit via version.workspace = true). The
           # anchored match hits the only column-0 version line in the file.
@@ -88,6 +104,8 @@ jobs:
           tag="v${version}"
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          transition="$(python3 tooling/release-manifest/backend_catalog.py release-transition --version "$version")"
+          echo "catalog_transition=${transition}" >> "${GITHUB_OUTPUT}"
 
           # The tag must already exist on origin -- scripts/bump-version.sh
           # --notes creates it locally and `git push --follow-tags` ships it
@@ -312,7 +330,10 @@ jobs:
   authorize-publication:
     name: Approve catalog deployment and publication
     needs: [resolve, prepublication-family]
-    if: needs.resolve.outputs.should_finalize == 'true' && success()
+    if: |
+      !cancelled() && needs.resolve.result == 'success' &&
+      ((needs.resolve.outputs.should_finalize == 'true' && needs.prepublication-family.result == 'success') ||
+       (needs.resolve.outputs.should_recover == 'true' && needs.prepublication-family.result == 'skipped'))
     runs-on: ubuntu-latest
     environment: core-release
     permissions:
@@ -323,14 +344,28 @@ jobs:
       EXPECTED: ${{ needs.resolve.outputs.tag_commit }}
     steps:
       - name: Recheck the approved draft and source before any public change
+        if: needs.resolve.outputs.should_finalize == 'true'
         run: |
           set -euo pipefail
           test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$EXPECTED"
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/checkout@v7
+        if: needs.resolve.outputs.should_recover == 'true'
+        with:
+          persist-credentials: false
+      - name: Bind the reviewed recovery to current main
+        if: needs.resolve.outputs.should_recover == 'true'
+        env:
+          APPROVED_SHA: ${{ inputs.recovery_catalog_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$APPROVED_SHA" model-registry/catalog.public.json | sha256sum --check
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
 
   deploy-catalog:
-    name: Deploy PublishedInert candidate catalog
+    name: ${{ needs.resolve.outputs.catalog_transition == 'published-inert' && 'Deploy PublishedInert candidate catalog' || 'Deploy initial release catalog' }}
     needs: [resolve, authorize-publication]
     if: needs.resolve.outputs.should_finalize == 'true' && success()
     permissions:
@@ -341,7 +376,22 @@ jobs:
     with:
       orchestrator_run_id: ${{ github.run_id }}
       release_tag: ${{ needs.resolve.outputs.tag }}
-      activation_transition: published-inert
+      activation_transition: ${{ needs.resolve.outputs.catalog_transition }}
+    secrets: inherit
+
+  recover-catalog:
+    name: Deploy historical catalog recovery
+    needs: [resolve, authorize-publication]
+    if: needs.resolve.outputs.should_recover == 'true' && success()
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    uses: ./.github/workflows/deploy-catalog.yml
+    with:
+      orchestrator_run_id: ${{ github.run_id }}
+      release_tag: v0.1.41
+      activation_transition: recover-0493
     secrets: inherit
 
   finalize-notes:

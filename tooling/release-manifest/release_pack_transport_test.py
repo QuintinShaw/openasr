@@ -31,7 +31,7 @@ class ReleasePackTransportTests(unittest.TestCase):
         matrix = gate.load_matrix()
         for vendor, target in sorted(compiler.expected_artifact_cells(matrix)):
             entry = {"vendor": vendor, "targets": [] if vendor == "vulkan" else [target],
-                     "activation": {"state": "published-inert"}, "version": self.version,
+                     "activation": {"state": "local-trial"}, "version": self.version,
                      "files": [{"filename": f"{vendor}.dll"}]}
             entries.append(entry)
             name = f"backend-pack-{vendor}-{target}.json"

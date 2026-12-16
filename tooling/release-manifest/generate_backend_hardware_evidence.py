@@ -24,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import backend_hardware_evidence as gate
+from backend_catalog import release_activation
 from backend_target_identity import is_vulkan_qualification_target
 
 
@@ -379,8 +380,8 @@ def _verify_preview_catalog(
         # Finalization refreshes generated_at after the attested matrix build.
         if candidate.get("catalog_url") != catalog_url or matching_backends[0].get(
             "activation"
-        ) != {"state": "published-inert"}:
-            raise gate.EvidenceError("expected a production PublishedInert candidate")
+        ) != release_activation(tested.version):
+            raise gate.EvidenceError("expected the production initial release state")
         expected_preview["generated_at"] = preview.get("generated_at")
         if preview != expected_preview:
             raise gate.EvidenceError("production catalog differs from the attested candidate")

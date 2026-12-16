@@ -134,7 +134,7 @@ evidence cannot close a CUDA cell.
 ## State machine
 
 ```text
-PublishedInert
+Initial release state (PublishedInert or LocalTrial)
   -> Qualified
   -> Activated
   -> Revoked
@@ -181,8 +181,11 @@ mutation lock and does not publish a catalog or release. Catalog preparation wri
 catalog/epoch files; it does not commit, push, deploy, publish, or activate
 anything. `release-core.yml` runs the CDN sync and the finalizer after
 `core-release` Environment approval. The finalizer only publishes a draft
-whose already-deployed catalog exposes the release provider entries as
-PublishedInert.
+whose already-deployed catalog exposes the exact initial release entries.
+Through 0.2.2 the initial state is `published-inert`. From 0.2.3 it is
+`local-trial`, which authorizes only the explicit local self-test path.
+The release workflow uses `initial-publication` from 0.2.3 and retains the
+earlier `published-inert` deployment transition for earlier releases.
 
 Real-hardware evidence must come from a tag-scoped dispatch of
 `.github/workflows/qualify-windows-backend.yml` with exact `release_tag`,
@@ -204,11 +207,39 @@ revocation script, deployment still requires a separate manual dispatch:
   `revoke:<backend_id>`.
 
 Only reusable `.github/workflows/deploy-catalog.yml` writes the public catalog.
-For PublishedInert release publication it records `deploy-catalog-binding.json`;
+For initial release publication it records `deploy-catalog-binding.json`;
 the finalizer verifies its tag, orchestrator/deploy run, source commit, catalog
 SHA, and signature SHA, then independently compares the live bytes and CDN.
 Activation and revocation calls replay their exact transition before the same
 deployment seam. Qualification success alone never deploys anything.
+
+### Historical backend lookups
+
+Each published provider/ABI/target row retains its ID, minimum CLI and
+driver requirements, and payload. Published rows may advance through the
+evidence-backed activation and revocation workflows. A release with different
+payloads uses a distinct host ABI. Older clients resolve all rows matching
+their provider and ABI before selecting a device target, so adding a row
+with a higher minimum version on the same ABI also breaks those clients.
+PR CI compares against the base catalog. Deployment compares against both
+live, signature-verified catalog replicas and requires a higher epoch for
+changed bytes. The released-binary doctor gate still checks model registry
+initialization.
+
+Issue #493 predates these checks. Core 0.2.0 replaced the same 21 slots used
+by Core 0.1.41 and raised their minimum CLI version. The one-time recovery
+anchors the displaced and restored slots to their known content digests.
+Every other field retains its current value. Any drift in the displaced
+slots, including qualification or revocation, blocks the recovery. The
+0.2.0 payloads and the later ABI entries stay intact.
+
+Use an isolated `OPENASR_HOME`, an offline file URL, and the public local
+development key to exercise lookup with both released hosts before planning
+any publication. An expected `published-inert` rejection confirms lookup
+reached eligibility, with GPU execution still gated. Check the historical
+payload URLs and independently verify Windows provider query behavior on
+both releases. See [Historical lookup recovery](../../cloudflare/catalog/README.md#historical-lookup-recovery-493)
+for the one-time signed repair and the separate legacy China mirror.
 
 ## Local contract checks
 

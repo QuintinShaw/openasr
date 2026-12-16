@@ -23,7 +23,7 @@ on:
   workflow_call:
     inputs:
       activation_transition:
-        description: "published-inert, activated, or fail-safe revoked"
+        description: "initial-publication, legacy published-inert, activated, revoked, or recover-0493"
         required: true
         type: string
       backend_id:
@@ -58,12 +58,9 @@ concurrency:
   group: deploy-catalog
   cancel-in-progress: false
 
-permissions:
-  actions: read
-  attestations: read
-  # PublishedInert deploy runs against a GitHub *draft* release. Drafts are
-  # invisible to contents:read, so this workflow needs write to see them.
-  contents: write
+# Inherit the caller's explicit token permissions. Initial publication grants
+# contents: write for private draft reads. Post-publication transitions and
+# historical recovery use contents: read.
 
 jobs:
   gate-activation:
@@ -72,15 +69,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Verify PublishedInert state against exact release entries
-        if: inputs.activation_transition == 'published-inert'
+        with:
+          fetch-depth: 2
+      - name: Verify initial catalog state against exact release entries
+        if: inputs.activation_transition == 'initial-publication' || inputs.activation_transition == 'published-inert'
         env:
           GH_TOKEN: ${{ github.token }}
+          TRANSITION: ${{ inputs.activation_transition }}
         run: |
           set -euo pipefail
           activation_catalog="model-registry/catalog.public.json"
           [ -f "$activation_catalog" ] || { echo "committed public catalog is missing" >&2; exit 1; }
           version="${{ inputs.release_tag }}"; version="${version#v}"
+          expected="$(python3 tooling/release-manifest/backend_catalog.py release-transition --version "$version")"
+          [ "$expected" = "$TRANSITION" ]
           mkdir -p staging/release
           python3 tooling/release-manifest/gh_release.py download-packs \
             "${{ inputs.release_tag }}" staging/release
@@ -275,10 +277,31 @@ jobs:
             --candidate-activation-catalog model-registry/catalog.public.json \
             --backend-id "$BACKEND_ID"
 
-      - name: Reject unknown activation transition
-        if: inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked'
+      - name: Verify exact #493 recovery against the previous signed revision
+        if: inputs.activation_transition == 'recover-0493'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          BACKEND_ID: ${{ inputs.backend_id }}
+          RUN_IDS: ${{ inputs.qualification_run_ids }}
+          CALLER_WORKFLOW: ${{ github.workflow_ref }}
+          CALLER_STAGE: ${{ github.event.inputs.stage }}
         run: |
-          echo "unsupported activation_transition=${{ inputs.activation_transition }}" >&2
+          set -euo pipefail
+          [ "$GITHUB_REF" = "refs/heads/main" ]
+          [ "$CALLER_WORKFLOW" = "$GITHUB_REPOSITORY/.github/workflows/release-core.yml@refs/heads/main" ]
+          [ "$CALLER_STAGE" = recover-0493 ]
+          [ "$RELEASE_TAG" = "v0.1.41" ]
+          [ -z "$BACKEND_ID$RUN_IDS" ]
+          git diff --name-only HEAD^1 HEAD | LC_ALL=C sort | diff -u \
+            <(printf '%s\n' model-registry/catalog{.epoch,.json,.public.json,.public.signature.json,.signature.json}) -
+          bash scripts/gate-backend-catalog-compatibility.sh verify-recovery HEAD^1
+
+      - name: Reject unknown activation transition
+        if: inputs.activation_transition != 'initial-publication' && inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked' && inputs.activation_transition != 'recover-0493'
+        env:
+          TRANSITION: ${{ inputs.activation_transition }}
+        run: |
+          echo "unsupported activation_transition=$TRANSITION" >&2
           exit 1
 
   gate-released-binary-compat:
@@ -314,6 +337,13 @@ jobs:
           catalog="model-registry/catalog.public.json"
           signature="model-registry/catalog.public.signature.json"
           scripts/gate-catalog-against-released-binary.sh "$catalog" "$signature"
+
+      - name: Preserve backend lookups on both public catalog hosts
+        env:
+          TRANSITION: ${{ inputs.activation_transition }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          bash scripts/gate-backend-catalog-compatibility.sh "$TRANSITION" "$RELEASE_TAG"
 
   deploy:
     # The project-bound, main-only environment supplies the EdgeOne secret

@@ -59,11 +59,15 @@ Preserve explicit device and concurrency choices.
    can install optional plugins. On other builds use `openasr doctor` to see
    built-in devices. Keep Desktop's live engine and the CLI's saved selection
    distinct.
-2. Run `openasr backend plan cuda --json` for NVIDIA, substituting `hip` for
-   AMD or `vulkan` when requested. This uses local signed metadata. With
-   approval to refresh metadata, clear offline mode only for
+2. Use the first entry in `recommended_providers` unless the user chose a
+   different provider. Keep an explicit CPU choice. An empty or absent list
+   means there is no recommendation. For example, for `cuda`, run
+   `openasr backend plan cuda --json`. With approval to refresh metadata,
+   clear offline mode only for
    `openasr backend plan cuda --refresh --json` and check the new plan.
-3. For `blocked`, a missing `plan_id` or a failed command, stop and report
+3. If `local_trial_model_missing` is true, offer a separate model install
+   and request a new plan afterwards. Never pull a model implicitly.
+   For `blocked`, a missing `plan_id` or a failed command, stop and report
    the reason. A published DLL may still lack approval for this target or
    driver. Never edit activation records or load an arbitrary DLL.
    `discovery_required` needs a runtime to identify the device.
@@ -79,10 +83,19 @@ Preserve explicit device and concurrency choices.
    openasr backend install cuda --plan-id PLAN_ID --json
    ```
 
+   If `local_trial_allowed` is true, explain that the first check runs the
+   same bundled sample offline on CPU and GPU with an installed ASR model.
+   Request consent even when the download size is zero. Only after consent,
+   append `--allow-local-verification` to the exact install command.
+
    Clear offline mode only for an approved download. Append `--enable` to
    that same command only when switching was requested. A changed plan needs
    review again. Installation alone leaves the current selection unchanged.
-5. After enabling, run `openasr backend status --json` and `openasr doctor`
+5. A local pass is specific to the plugin, adapter and driver. If the
+   dedicated backend fails, check for an already enabled Vulkan fallback.
+   A new Vulkan download needs its own reviewed plan. Keep CPU available.
+   A failed check does not authorize a switch.
+6. After enabling, run `openasr backend status --json` and `openasr doctor`
    in new processes and transcribe the requested file. Report the observed
    device separately from the saved selection. For an explicitly requested
    rollback, `openasr backend disable` clears the optional CLI selection

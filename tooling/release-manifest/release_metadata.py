@@ -65,8 +65,8 @@ def pack_bytes(candidate: Path, version: str) -> dict[str, bytes]:
         if entry.get("version") != version:
             continue
         cell = compiler.artifact_cell(entry)
-        if cell in packs or entry.get("activation") != {"state": "published-inert"}:
-            raise ValueError(f"duplicate or non-inert backend {cell}")
+        if cell in packs or entry.get("activation") != backend_catalog.release_activation(version):
+            raise ValueError(f"duplicate backend or invalid initial release state for {cell}")
         packs[cell] = entry
     if packs.keys() != set(_cells()):
         raise ValueError("candidate backend set differs from release matrix")

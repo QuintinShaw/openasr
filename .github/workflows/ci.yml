@@ -53,6 +53,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           submodules: recursive
       - name: Prepare pinned Linux build environment
         run: |
@@ -73,6 +74,15 @@ jobs:
         run: tooling/publish-model/scripts/regenerate_all.sh --check
       - name: Catalog consistency gate
         run: python3 tooling/publish-model/scripts/check_catalog_consistency.py
+      - name: Preserve published backend catalog lookups
+        if: github.event_name == 'pull_request'
+        run: |
+          git show HEAD^1:model-registry/catalog.public.json > "$RUNNER_TEMP/previous-catalog.json"
+          if ! python3 tooling/release-manifest/backend_catalog.py verify-compatibility \
+            --previous "$RUNNER_TEMP/previous-catalog.json" \
+            --candidate model-registry/catalog.public.json; then
+            bash scripts/gate-backend-catalog-compatibility.sh verify-recovery HEAD^1
+          fi
       - name: GPU weight placement gate
         run: scripts/gpu-weight-placement-gate.sh
       - name: Verify preinstalled Python test dependencies
@@ -154,7 +164,8 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - name: Verify Windows core, backend archives and host identity across builds
         run: |
-          cargo check --locked -p openasr-core
+          # The CLI includes Core and owns the Windows process boundary.
+          cargo check --locked -p openasr-cli --bin openasr
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Both builds stage the same neutral runtime. Re-linking it for tests
           # must preserve the DLL digests embedded in earlier executables.
@@ -163,7 +174,7 @@ jobs:
           cargo nextest run --locked -p openasr-core --lib `
             qualification_archive_ backend_archive_rejects_ binary_bundle_comparison_ `
             bundled_host_verification_ bundled_cpu_candidate_loading_ `
-            batch_directory_ pinned_windows_
+            batch_directory_ pinned_windows_ backend_distribution::
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ((Get-FileHash -LiteralPath $manifest).Hash -ne $before) {
             throw 'The Windows backend bundle changed between check and test'

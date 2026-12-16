@@ -201,7 +201,7 @@ class BackendCatalogTest(unittest.TestCase):
             with self.assertRaises(backend_catalog.BackendCatalogError):
                 backend_catalog.compile_entry(args)
 
-    def test_two_shared_builds_produce_twenty_independent_inert_cells(self):
+    def test_two_shared_builds_produce_twenty_independent_local_trial_cells(self):
         import windows_shared_plugin as shared
 
         rows = json.loads(shared.MATRIX.read_bytes())
@@ -231,7 +231,7 @@ class BackendCatalogTest(unittest.TestCase):
                 for name, cell in cells.items():
                     target, = cell["targets"]
                     self.assertEqual(name, f"backend-pack-{provider}-{target}.json")
-                    self.assertEqual(cell["activation"], {"state": "published-inert"})
+                    self.assertEqual(cell["activation"], {"state": "local-trial"})
                     self.assertEqual(cell["min_driver_api"], "12.8.0" if target == "sm_120" else driver)
                     self.assertTrue(cell["id"].endswith("-" + target))
                 entries.update(cells)
@@ -317,12 +317,13 @@ class BackendCatalogTest(unittest.TestCase):
             old = {
                 "id": "cuda-old",
                 "vendor": "cuda",
-                "host_abi": {"fingerprint": "1" * 64},
+                "version": "0.2.2",
+                "host_abi": {"schema_version": 3, "fingerprint": "1" * 64},
                 "targets": ["sm_86"],
             }
             catalog = root / "catalog.json"
             catalog.write_text(json.dumps({"backends": [old]}), encoding="utf-8")
-            new = dict(old, id="cuda-new", host_abi={"fingerprint": "2" * 64})
+            new = dict(old, id="cuda-new", host_abi={"schema_version": 3, "fingerprint": "2" * 64})
             entry = root / "entry.json"
             entry.write_text(json.dumps(new), encoding="utf-8")
             out = root / "out.json"
@@ -336,14 +337,16 @@ class BackendCatalogTest(unittest.TestCase):
             with self.assertRaises(backend_catalog.BackendCatalogError):
                 backend_catalog.merge_catalog(catalog, [duplicate], out)
 
-    def test_merge_replaces_same_id_slot_when_plugin_bytes_change(self):
+    def test_merge_rejects_overwriting_published_slot_and_allows_exact_retry(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             old = {
                 "id": "hip-windows-x86_64-aaaaaaaaaaaa-gfx1200",
                 "vendor": "hip",
-                "version": "0.1.34",
-                "host_abi": {"fingerprint": "a" * 64},
+                "version": "0.1.41",
+                "min_cli_version": "0.1.41",
+                "activation": {"state": "published-inert"},
+                "host_abi": {"schema_version": 3, "fingerprint": "a" * 64},
                 "targets": ["gfx1200"],
                 "files": [{"filename": "old.dll", "sha256": "1" * 64}],
             }
@@ -351,7 +354,7 @@ class BackendCatalogTest(unittest.TestCase):
                 "id": "cuda-windows-x86_64-aaaaaaaaaaaa-sm_90",
                 "vendor": "cuda",
                 "version": "0.1.34",
-                "host_abi": {"fingerprint": "a" * 64},
+                "host_abi": {"schema_version": 3, "fingerprint": "a" * 64},
                 "targets": ["sm_90"],
                 "files": [{"filename": "cuda.dll", "sha256": "2" * 64}],
             }
@@ -359,24 +362,54 @@ class BackendCatalogTest(unittest.TestCase):
             catalog.write_text(json.dumps({"backends": [old, cuda]}), encoding="utf-8")
             new = dict(
                 old,
-                version="0.1.35",
+                version="0.2.0",
+                min_cli_version="0.2.0",
                 files=[{"filename": "new.dll", "sha256": "3" * 64}],
             )
             entry = root / "entry.json"
             entry.write_text(json.dumps(new), encoding="utf-8")
             out = root / "out.json"
-            backend_catalog.merge_catalog(catalog, [entry], out)
-            merged = json.loads(out.read_text())["backends"]
-            by_id = {item["id"]: item for item in merged}
-            self.assertEqual(set(by_id), {old["id"], cuda["id"]})
-            self.assertEqual(by_id[old["id"]]["version"], "0.1.35")
-            self.assertEqual(by_id[old["id"]]["files"][0]["filename"], "new.dll")
-            self.assertEqual(by_id[cuda["id"]]["version"], "0.1.34")
+            with self.assertRaisesRegex(backend_catalog.BackendCatalogError, "changed its published lookup"):
+                backend_catalog.merge_catalog(catalog, [entry], out)
+            self.assertFalse(out.exists())
 
             conflict = root / "conflict.json"
             conflict.write_text(json.dumps(dict(new, files=[{"filename": "other.dll"}])), encoding="utf-8")
             with self.assertRaises(backend_catalog.BackendCatalogError):
                 backend_catalog.merge_catalog(catalog, [entry, conflict], out)
+            entry.write_text(json.dumps(old), encoding="utf-8")
+            backend_catalog.merge_catalog(catalog, [entry], out)
+            self.assertEqual(backend_catalog.backend_entries(json.loads(out.read_text())), {
+                old["id"]: old, cuda["id"]: cuda,
+            })
+
+    def test_compatibility_rejects_removal_ambiguity_and_reopening_revocations(self):
+        old = {
+            "id": "cuda-existing",
+            "vendor": "cuda",
+            "version": "0.2.2",
+            "min_cli_version": "0.2.2",
+            "host_abi": {"schema_version": 3, "fingerprint": "a" * 64},
+            "targets": ["sm_86"],
+            "activation": {"state": "revoked"},
+        }
+        previous = {"backends": [old]}
+        base_new = dict(old, version="0.2.3", min_cli_version="0.2.3",
+                        activation={"state": "local-trial"})
+        cases = [
+            ([], "removed historical"),
+            ([old, dict(base_new, id="duplicate")], "ambiguous"),
+            ([old, dict(base_new, id="new", targets=["sm_90"])], "already published host ABI"),
+            ([dict(old, min_cli_version="0.2.3")], "changed its published lookup"),
+            ([dict(old, activation={"state": "local-trial"})], "cannot change revoked"),
+        ]
+        for rows, error in cases:
+            with self.subTest(error=error), self.assertRaisesRegex(backend_catalog.BackendCatalogError, error):
+                backend_catalog.verify_backend_compatibility(previous, {"backends": rows})
+        candidate = dict(base_new, id="new", host_abi={"schema_version": 3, "fingerprint": "b" * 64})
+        backend_catalog.verify_backend_compatibility(previous, {"backends": [old, candidate]})
+        revoked = dict(candidate, activation={"state": "revoked"})
+        backend_catalog.verify_backend_compatibility({"backends": [candidate]}, {"backends": [revoked]})
 
     def test_verify_catalog_cdn_requires_live_canonical_urls_for_the_release_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -802,7 +835,7 @@ class BackendCatalogTest(unittest.TestCase):
                     "id": f"{provider}-release",
                     "vendor": provider,
                     "version": "1.2.3",
-                    "host_abi": {"fingerprint": "a" * 64},
+                    "host_abi": {"schema_version": 3, "fingerprint": "a" * 64},
                     "targets": targets,
                     "files": files,
                 }
@@ -825,6 +858,8 @@ class BackendCatalogTest(unittest.TestCase):
                 catalog_report["verified_backend_ids"],
                 ["cuda-release", "hip-release", "vulkan-release"],
             )
+            with self.assertRaisesRegex(backend_catalog.BackendCatalogError, "unattested release"):
+                backend_catalog.verify_catalog_entries(catalog, entries[:-1])
 
             plugin = root / "ggml-cuda.dll"
             plugin.write_bytes(b"tampered")

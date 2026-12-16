@@ -359,7 +359,7 @@ if os.environ.get("OPENASR_TEST_MUTATE_CATALOG") == "1":
         url = "https://catalog.openasr.org/v1/catalog.json"
         candidate = json.loads(args.catalog_candidate.read_bytes())
         candidate.update(catalog_url=url, generated_at="2026-01-01T00:00:00Z")
-        candidate["backends"][0]["activation"] = {"state": "published-inert"}
+        candidate["backends"][0]["activation"] = {"state": "local-trial"}
         args.catalog_candidate.write_text(json.dumps(candidate), encoding="utf-8")
         candidate["generated_at"] = "2026-01-02T00:00:00Z"
         signature = json.loads(args.catalog_signature.read_bytes())

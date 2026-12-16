@@ -1187,6 +1187,36 @@ fn activate_selected_backend_plugin()
         None
     };
     let development = development_backend_override()?;
+    let fallback = activated
+        .as_ref()
+        .and_then(|record| record.vulkan_fallback.as_deref())
+        .cloned();
+    let ordinary = development.is_none() && qualification.is_none();
+    let result = load_selected_backend(&home, development, qualification, activated);
+    // Do not retry after ggml may have registered a plugin. The CPU was
+    // loaded first and remains available if no approved fallback succeeds.
+    if ordinary
+        && let Some(previous) = fallback
+        && matches!(
+            &result,
+            Err(BackendPluginActivationError::LiveProbeFailed { .. }
+                | BackendPluginActivationError::ActivationState(_)
+                | BackendPluginActivationError::InstalledPackInvalid { .. }
+                | BackendPluginActivationError::Resolution { .. }
+                | BackendPluginActivationError::HostAbiMismatch { .. })
+        )
+    {
+        return load_selected_backend(&home, None, None, Some(previous));
+    }
+    result
+}
+
+fn load_selected_backend(
+    home: &Path,
+    development: Option<(String, String)>,
+    qualification: Option<QualificationBackendPack>,
+    activated: Option<ActivatedBackendPack>,
+) -> Result<Option<ActivatedBackendRuntime>, BackendPluginActivationError> {
     let (backend_id, device_target, activated_record, qualification_record) =
         if let Some((backend_id, target)) = development {
             (backend_id, target, None, None)
@@ -1210,14 +1240,27 @@ fn activate_selected_backend_plugin()
     // Runtime discovery is commonly called from an async server handler. The
     // activation catalog path below is strictly filesystem-only: install or
     // explicit catalog refresh owns all network I/O.
-    let catalog = load_backend_activation_catalog(&home)?;
+    let catalog = load_backend_activation_catalog(home, qualification_record.is_some())?;
     let requested = resolve_catalog_backend_pull(&catalog, &backend_id).map_err(|error| {
         BackendPluginActivationError::Resolution {
             backend_id: backend_id.clone(),
             reason: error.to_string(),
         }
     })?;
+    if requested.activation.state == crate::CatalogBackendActivationState::LocalTrial {
+        crate::registry::verify_trial_catalog(home, &catalog)
+            .map_err(|error| BackendPluginActivationError::Catalog(error.to_string()))?;
+    }
+    let mut local_device = None;
     if qualification_record.is_some() {
+        if std::env::var(crate::backend_distribution::BACKEND_QUALIFICATION_SCOPE_ENV)
+            .is_ok_and(|s| s.starts_with("local-check/"))
+            && requested.activation.state != crate::CatalogBackendActivationState::LocalTrial
+        {
+            return Err(BackendPluginActivationError::ActivationState(
+                "this package does not permit a local trial".into(),
+            ));
+        }
         if matches!(
             requested.activation.state,
             crate::CatalogBackendActivationState::Revoked
@@ -1227,6 +1270,13 @@ fn activate_selected_backend_plugin()
                 "revoked or unknown backend cannot enter qualification".to_string(),
             ));
         }
+    } else if let Some(record) = activated_record.as_ref().filter(|r| r.local_verified) {
+        local_device = Some(
+            crate::backend_distribution::local_trial::check_active(home, &requested, record)
+                .map_err(|error| {
+                    BackendPluginActivationError::ActivationState(error.to_string())
+                })?,
+        );
     } else {
         require_catalog_backend_activated(&requested)
             .map_err(|error| BackendPluginActivationError::ActivationState(error.to_string()))?;
@@ -1234,14 +1284,14 @@ fn activate_selected_backend_plugin()
     if !BackendHostAbi::current().is_compatible_with(&requested.host_abi) {
         return Err(BackendPluginActivationError::HostAbiMismatch { backend_id });
     }
-    if let Some(record) = activated_record.as_ref() {
+    if let Some(record) = activated_record.as_ref().filter(|r| !r.local_verified) {
         verify_activated_backend_record(record, &requested)?;
     }
     if let Some(record) = qualification_record.as_ref() {
         verify_qualification_backend_record(record, &requested)?;
     }
 
-    let install_dir = backend_pack_install_dir(&home, &requested).map_err(|error| {
+    let install_dir = backend_pack_install_dir(home, &requested).map_err(|error| {
         BackendPluginActivationError::Resolution {
             backend_id: backend_id.clone(),
             reason: error.to_string(),
@@ -1361,6 +1411,18 @@ fn activate_selected_backend_plugin()
         live_backend_driver_floor(resolved.vendor, resolved.min_driver_api.as_deref()),
     )?;
     crate::stage_timing::log_stage("server_boot", "ggml_backend_load", stage_started.elapsed());
+    if let Some(expected) = local_device {
+        let devices = registered_devices();
+        if crate::local_device_fingerprint(
+            &devices,
+            execution_provider_for_catalog_vendor(resolved.vendor),
+        ) != Some(expected)
+        {
+            return Err(BackendPluginActivationError::QualificationArtifactInvalid(
+                "GPU changed since the local test".into(),
+            ));
+        }
+    }
     Ok(Some(ActivatedBackendRuntime {
         backend_id,
         device_target,
@@ -1513,12 +1575,21 @@ const fn execution_provider_for_catalog_vendor(vendor: CatalogBackendVendor) -> 
 /// trust identity the local bytes were meant to use.
 fn load_backend_activation_catalog(
     home: &Path,
+    scoped: bool,
 ) -> Result<crate::ModelCatalog, BackendPluginActivationError> {
     let (local, warning) = resolve_local_catalog_env_override();
     if let Some(warning) = warning {
         return Err(BackendPluginActivationError::Catalog(warning));
     }
     if let Some(local) = local {
+        if scoped {
+            return crate::registry::preview_local_catalog_file_with_identity(
+                &local.path,
+                &local.identity,
+                home,
+            )
+            .map_err(|error| BackendPluginActivationError::Catalog(error.to_string()));
+        }
         return load_local_catalog_file_with_identity(&local.path, &local.identity, home)
             .map_err(|error| BackendPluginActivationError::Catalog(error.to_string()));
     }
@@ -1710,7 +1781,7 @@ fn backend_provider_label(
     }
 }
 
-fn probe_backend_plugin_identity_candidate(
+pub(crate) fn probe_backend_plugin_identity_candidate(
     backend_id: &str,
     vendor: CatalogBackendVendor,
     plugin_path: &Path,
@@ -2007,6 +2078,17 @@ pub fn ggml_runtime_boot_summary(info: &GgmlRuntimeInfo) -> String {
 
 pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
     ensure_backends_loaded();
+    let mut devices = registered_devices();
+    if ggml_backend_dl_build_enabled()
+        && matches!(backend_plugin_activation_cell().get(), Some(Err(_)))
+    {
+        devices.retain(|d| d.kind == GgmlBackendKind::Cpu);
+    }
+    devices
+}
+
+// Do not recursively initialize the backend OnceLock from the load-time check.
+fn registered_devices() -> Vec<GgmlBackendDevice> {
     let count = unsafe { ffi::ggml_backend_dev_count() };
     let mut devices = Vec::with_capacity(count);
 
