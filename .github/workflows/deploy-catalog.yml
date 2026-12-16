@@ -70,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Verify initial catalog state against exact release entries
         if: inputs.activation_transition == 'initial-publication' || inputs.activation_transition == 'published-inert'
         env:
@@ -292,9 +292,13 @@ jobs:
           [ "$CALLER_STAGE" = recover-0493 ]
           [ "$RELEASE_TAG" = "v0.1.41" ]
           [ -z "$BACKEND_ID$RUN_IDS" ]
-          git diff --name-only HEAD^1 HEAD | LC_ALL=C sort | diff -u \
-            <(printf '%s\n' model-registry/catalog{.epoch,.json,.public.json,.public.signature.json,.signature.json}) -
-          bash scripts/gate-backend-catalog-compatibility.sh verify-recovery HEAD^1
+          # The follow-up dispatch fix must not change the reviewed catalog.
+          recovery=7d4eeab29e7247e2578129aadf71db52c9207fc5
+          git diff --exit-code "$recovery" HEAD -- model-registry
+          git diff --name-only "$recovery^" "$recovery" | LC_ALL=C sort > "$RUNNER_TEMP/recovery-files"
+          printf '%s\n' model-registry/catalog{.epoch,.json,.public.json,.public.signature.json,.signature.json} |
+            diff -u - "$RUNNER_TEMP/recovery-files"
+          bash scripts/gate-backend-catalog-compatibility.sh verify-recovery "$recovery^"
 
       - name: Reject unknown activation transition
         if: inputs.activation_transition != 'initial-publication' && inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked' && inputs.activation_transition != 'recover-0493'

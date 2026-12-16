@@ -27,7 +27,12 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         recovery = release.split("\n  recover-catalog:\n", 1)[1].split("\n  finalize-notes:\n", 1)[0]
         self.assertIn("needs: [resolve, authorize-publication]", recovery)
         self.assertIn("activation_transition: recover-0493", recovery)
-        self.assertIn("verify-recovery HEAD^1", deploy)
+        self.assertIn("!cancelled()", recovery)
+        self.assertIn("needs.resolve.result == 'success'", recovery)
+        self.assertIn("needs.authorize-publication.result == 'success'", recovery)
+        self.assertNotIn("success()", recovery)
+        self.assertIn('git diff --exit-code "$recovery" HEAD -- model-registry', deploy)
+        self.assertIn('verify-recovery "$recovery^"', deploy)
         self.assertIn('"$CALLER_STAGE" = recover-0493', deploy)
 
     def test_release_caller_grants_every_permission_requested_by_reusable_jobs(self) -> None:
