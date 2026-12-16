@@ -382,7 +382,11 @@ jobs:
   recover-catalog:
     name: Deploy historical catalog recovery
     needs: [resolve, authorize-publication]
-    if: needs.resolve.outputs.should_recover == 'true' && success()
+    # The normal release gate is intentionally skipped for recovery.
+    if: |
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.should_recover == 'true' &&
+      needs.authorize-publication.result == 'success'
     permissions:
       actions: read
       attestations: read
