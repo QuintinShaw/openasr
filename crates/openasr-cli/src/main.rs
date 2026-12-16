@@ -1756,6 +1756,20 @@ mod tests {
     }
 
     #[test]
+    fn host_startup_does_not_request_driver_discovery() {
+        for recommend in [false, true] {
+            let mut args = vec!["openasr", "__openasr-backend-plugin", "status"];
+            if recommend {
+                args.push("--recommend");
+            }
+            let cli = parse_cli(args).unwrap();
+            assert!(matches!(cli.command, Command::BackendPlugin {
+                    command: BackendPluginCommand::Status { recommend: value }
+                } if value == recommend));
+        }
+    }
+
+    #[test]
     fn local_provider_import_accepts_every_optional_gpu_provider() {
         for requested in ["cuda", "hip", "vulkan"] {
             let cli = parse_cli([

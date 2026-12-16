@@ -312,19 +312,42 @@ impl ProviderPlan {
 // No driver DLL is loaded from the optional plugin store to build these hints.
 pub(super) fn recommendations() -> Vec<CatalogBackendVendor> {
     #[cfg(windows)]
-    {
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
-        // SAFETY: COM wrappers own the factory and adapter references for this call.
-        if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
-            let vendors = (0..)
-                .map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok())
-                .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
-                .filter(|d| hardware_adapter(d.Flags, &d.Description))
-                .map(|d| d.VendorId);
-            return provider_order(vendors);
+    return provider_order(
+        adapters()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(vendor, ..)| vendor),
+    );
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+// ggml can encode a PCI slot in its memory-domain UUID. Bind a local trial
+// to the OS adapter instances as well, without persisting raw identifiers.
+#[cfg(windows)]
+pub(super) fn adapters() -> Option<Vec<(u32, u32, i32, u32)>> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
+    // SAFETY: COM wrappers own the factory and adapter references for this call.
+    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
+    let mut adapters = Vec::new();
+    for index in 0.. {
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(_) => return None,
+        };
+        let d = unsafe { adapter.GetDesc1() }.ok()?;
+        if hardware_adapter(d.Flags, &d.Description) {
+            adapters.push((
+                d.VendorId,
+                d.DeviceId,
+                d.AdapterLuid.HighPart,
+                d.AdapterLuid.LowPart,
+            ));
         }
     }
-    Vec::new()
+    adapters.sort_unstable();
+    (!adapters.is_empty()).then_some(adapters)
 }
 
 #[cfg(any(windows, test))]

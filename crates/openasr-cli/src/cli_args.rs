@@ -832,7 +832,11 @@ pub(crate) enum BackendCommand {
 #[derive(Debug, Subcommand)]
 pub(crate) enum BackendPluginCommand {
     /// Print the neutral-host ABI and current activation selector.
-    Status,
+    Status {
+        /// Enumerate adapters only for an explicit recommendation request.
+        #[arg(long)]
+        recommend: bool,
+    },
     /// Check local GPU eligibility and required bytes without downloading.
     DescribeProvider {
         #[arg(value_parser = ["cuda", "hip", "vulkan"])]

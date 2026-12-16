@@ -45,7 +45,23 @@ pub fn local_device_fingerprint(
     if uuid.is_none() && d.device_id.as_deref().is_none_or(str::is_empty) {
         return None;
     }
+    #[cfg(windows)]
+    let instances = {
+        let mut adapters = provider_plan::adapters()?;
+        let vendor = match provider {
+            crate::ExecutionProvider::Cuda => 0x10de,
+            crate::ExecutionProvider::Hip => 0x1002,
+            _ => d.pci_vendor_id?,
+        };
+        adapters.retain(|a| a.0 == vendor);
+        if adapters.is_empty() {
+            return None;
+        }
+        adapters
+    };
     let identity = serde_json::to_vec(&(
+        #[cfg(windows)]
+        instances,
         &d.name,
         &d.description,
         &d.device_id,

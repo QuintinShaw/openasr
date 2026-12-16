@@ -113,7 +113,7 @@ fn run_provider(
     let home = openasr_home().context("Could not resolve OpenASR home")?;
     if matches!(command, BackendCommand::Status) {
         let _guard = driver_watchdog(as_json, false);
-        let status = backend_plugin_status(&home)?;
+        let status = backend_plugin_status(&home)?.with_recommendations();
         let saved = status
             .activated
             .as_ref()
@@ -304,9 +304,8 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
         anyhow::bail!("Offline mode requires a confirmed cached provider plan.");
     }
     let watchdog = match &command {
-        BackendPluginCommand::Status | BackendPluginCommand::DescribeProvider { .. } => {
-            Some(driver_watchdog(true, false))
-        }
+        BackendPluginCommand::Status { recommend: true }
+        | BackendPluginCommand::DescribeProvider { .. } => Some(driver_watchdog(true, false)),
         BackendPluginCommand::Activate { .. }
         | BackendPluginCommand::PrepareProvider { .. }
         | BackendPluginCommand::InstallActivate { .. }
@@ -324,8 +323,11 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
         self::print_progress(event);
     };
     match command {
-        BackendPluginCommand::Status => {
-            let status = backend_plugin_status(&home)?;
+        BackendPluginCommand::Status { recommend } => {
+            let mut status = backend_plugin_status(&home)?;
+            if recommend {
+                status = status.with_recommendations();
+            }
             println!("{}", serde_json::to_string(&status)?);
         }
         BackendPluginCommand::DescribeProvider { provider } => {

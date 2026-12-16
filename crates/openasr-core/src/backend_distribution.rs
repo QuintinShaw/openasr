@@ -858,11 +858,8 @@ fn activate_installed_backend_pack_auto_locked(
 pub fn backend_plugin_status(home: &Path) -> Result<BackendPluginStatus, BackendActivationError> {
     let dynamic = crate::ggml_runtime::backend_plugin_host_available();
     Ok(BackendPluginStatus {
-        recommended_providers: if dynamic {
-            provider_plan::recommendations()
-        } else {
-            Vec::new()
-        },
+        // Startup needs the saved selector even with a broken display driver.
+        recommended_providers: Vec::new(),
         schema_version: 1,
         host_mode: if dynamic {
             "neutral_dynamic"
@@ -874,6 +871,16 @@ pub fn backend_plugin_status(home: &Path) -> Result<BackendPluginStatus, Backend
         activated: read_activated_backend(home)?,
         qualification: qualification_backend_from_environment(home)?,
     })
+}
+
+impl BackendPluginStatus {
+    /// Called by interactive discovery only, in a disposable CLI process.
+    pub fn with_recommendations(mut self) -> Self {
+        if self.host_mode == "neutral_dynamic" {
+            self.recommended_providers = provider_plan::recommendations();
+        }
+        self
+    }
 }
 
 pub fn deactivate_backend_pack(home: &Path) -> Result<(), BackendActivationError> {
