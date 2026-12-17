@@ -4,7 +4,11 @@
 # Default lane: qwen3-asr-0.6b, fp16/q8_0/q4_k, Hugging Face only.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../../release-manifest/local_signer.sh"
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 log() { printf '\033[1;36m[publish]\033[0m %s\n' "$*" >&2; }
@@ -293,7 +297,11 @@ run_step() {
     return 0
   fi
   log "run $step"
-  "${command[@]}"
+  if [[ "$step" == public_catalog && -z "$override" ]]; then
+    OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$signing_key_seed" "${command[@]}"
+  else
+    "${command[@]}"
+  fi
   write_checkpoint "$checkpoint" "$step" "$input_sha" "$inputs_glob" "$outputs_glob" "${command[@]}"
 }
 

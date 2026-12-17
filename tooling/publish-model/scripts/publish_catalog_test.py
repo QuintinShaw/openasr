@@ -39,7 +39,8 @@ class PublishCatalogTest(unittest.TestCase):
         cargo.write_text(
             "#!/usr/bin/env bash\n"
             "{ printf 'COMMAND\\n'; printf '%s\\n' \"$@\"; } >> \"$OPENASR_FAKE_CARGO_LOG\"\n"
-            "if [[ \"$1\" == \"run\" ]]; then\n"
+            "if [[ \"$1\" == \"__openasr-sign-catalog-manifest\" ]]; then\n"
+            "  [[ -n \"$OPENASR_CATALOG_SIGNING_KEY_SEED_HEX\" ]] || exit 4\n"
             "  out=''\n"
             "  prev=''\n"
             "  for arg in \"$@\"; do\n"
@@ -49,6 +50,10 @@ class PublishCatalogTest(unittest.TestCase):
             "  [[ -n \"$out\" ]] || exit 2\n"
             "  mkdir -p \"$(dirname \"$out\")\"\n"
             f"  printf '{{\"schema_version\":1,\"catalog_url\":\"{CATALOG_URL}\",\"catalog_sha256\":\"%064d\",\"catalog_epoch\":2026060101,\"signature\":{{\"algorithm\":\"ed25519\",\"key_id\":\"openasr-catalog-v1\",\"value\":\"%0128d\"}}}}\\n' 0 0 > \"$out\"\n"
+            "elif [[ -n \"${OPENASR_CATALOG_SIGNING_KEY_SEED_HEX:-}${signing_key_seed:-}\" ]]; then\n"
+            "  exit 5\n"
+            "elif [[ \"$1\" == build ]]; then\n"
+            "  printf '{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"openasr\",\"kind\":[\"bin\"]},\"executable\":\"%s\"}\\n' \"$0\"\n"
             "fi\n"
             "exit 0\n"
         )
@@ -59,6 +64,8 @@ class PublishCatalogTest(unittest.TestCase):
         self.env["OPENASR_CATALOG_SRC"] = str(self.catalog)
         self.env["OPENASR_PUBLIC_DIR"] = str(self.public_dir)
         self.env["OPENASR_CATALOG_EPOCH"] = "2026060101"
+        for variable in ("CI", "GITHUB_ACTIONS"):
+            self.env.pop(variable, None)
         self.env["OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"] = "a" * 64
         # Point the "previously committed epoch" floor at a fixture path that
         # does not exist by default, so tests aren't coupled to the real
@@ -77,6 +84,23 @@ class PublishCatalogTest(unittest.TestCase):
             capture_output=True,
             check=False,
         )
+
+    def test_even_dry_run_refuses_signing_in_ci(self) -> None:
+        for key in ("CI", "GITHUB_ACTIONS"):
+            with self.subTest(key=key):
+                self.env[key] = "true"
+                result = self.run_publish_catalog()
+                self.env.pop(key)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("refusing to use the production catalog seed", result.stderr)
+                self.assertFalse(self.cargo_log.exists())
+
+    def test_tracing_and_auto_export_do_not_expose_the_seed(self) -> None:
+        self.catalog.write_text(json.dumps(catalog_with([{"id": "public", "public": True}])))
+        self.env["SHELLOPTS"] = "xtrace:allexport"
+        result = self.run_publish_catalog()
+        self.assertNotIn(self.env["OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"], result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_dry_run_writes_public_projection_and_reports_count(self) -> None:
         self.catalog.write_text(
@@ -135,19 +159,15 @@ class PublishCatalogTest(unittest.TestCase):
         projection = json.loads((self.public_dir / "catalog.json").read_text())
         self.assertEqual(projection["backends"], [backend])
         commands = self.cargo_log.read_text().split("COMMAND\n")
-        sign_args = commands[2].splitlines()
-        self.assertEqual(
-            sign_args[:6],
-            [
-                "run",
-                "--quiet",
-                "-p",
-                "openasr-cli",
-                "--",
-                "__openasr-sign-catalog-manifest",
-            ],
-        )
-        self.assertEqual(Path(sign_args[6]), self.public_dir / "catalog.json")
+        self.assertEqual(len(commands), 4)
+        self.assertEqual(commands[2].splitlines(), [
+            "build", "--locked", "--quiet", "-p", "openasr-cli", "--bin", "openasr",
+            "--message-format=json-render-diagnostics",
+        ])
+        self.assertEqual(commands[3].splitlines(), [
+            "__openasr-sign-catalog-manifest", str(self.public_dir / "catalog.json"),
+            "--out", str(self.public_dir / "catalog.signature.json"), "--epoch", "2026060101",
+        ])
 
     def test_dry_run_can_write_redacted_summary_artifacts(self) -> None:
         self.catalog.write_text(

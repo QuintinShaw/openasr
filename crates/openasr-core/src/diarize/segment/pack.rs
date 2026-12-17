@@ -63,7 +63,18 @@ pub(crate) fn pyannote_pack_path() -> Option<PathBuf> {
 }
 
 pub fn segmenter_pack_installed() -> bool {
-    super::diarizen_pack_installed() || pyannote_pack_path().is_some()
+    selected_segmenter_pack(VoiceIdSegmenterPreference::Auto).is_some()
+}
+
+pub(crate) fn selected_segmenter_pack(
+    preference: VoiceIdSegmenterPreference,
+) -> Option<(SegmenterProvider, PathBuf)> {
+    if preference == VoiceIdSegmenterPreference::Auto
+        && let Some(path) = super::diarizen::diarizen_pack_path()
+    {
+        return Some((SegmenterProvider::DiariZen, path));
+    }
+    pyannote_pack_path().map(|path| (SegmenterProvider::Segmentation3_0, path))
 }
 
 /// `Auto` prefers an installed DiariZen pack. A present-but-invalid preferred
@@ -72,39 +83,15 @@ pub fn segmenter_pack_installed() -> bool {
 pub(crate) fn prepare_segmenter(
     preference: VoiceIdSegmenterPreference,
 ) -> Result<PreparedSelectedSegmenter, SegmentError> {
-    if preference == VoiceIdSegmenterPreference::Auto
-        && let Some(path) = super::diarizen::diarizen_pack_path()
-    {
-        let verified_pack = PackVerifier
-            .verify_candidate(PackCandidate::new(&path))
-            .map_err(|error| SegmentError::LoadFailed(format!("{DIARIZEN_PACK_ID}: {error}")))?;
-        if !matches!(
-            verified_pack.route(),
-            PackRoute::Aux {
-                kind: AuxPackKind::Diarization,
-                ..
-            }
-        ) {
-            return Err(SegmentError::LoadFailed(format!(
-                "{DIARIZEN_PACK_ID}: pack route is not auxiliary diarization: {:?}",
-                verified_pack.route()
-            )));
-        }
-        let preflight = verified_pack.preflight().clone();
-        let content_id = preflight.runtime_source.content_id().to_string();
-        return Ok(PreparedSelectedSegmenter {
-            provider: SegmenterProvider::DiariZen,
-            source: PreparedSegmenterSource {
-                preflight,
-                content_id,
-            },
-        });
-    }
-
-    let path = pyannote_pack_path().ok_or(SegmentError::MissingPack { preference })?;
+    let (provider, path) =
+        selected_segmenter_pack(preference).ok_or(SegmentError::MissingPack { preference })?;
+    let label = match provider {
+        SegmenterProvider::DiariZen => DIARIZEN_PACK_ID.to_owned(),
+        SegmenterProvider::Segmentation3_0 => path.display().to_string(),
+    };
     let verified_pack = PackVerifier
         .verify_candidate(PackCandidate::new(&path))
-        .map_err(|error| SegmentError::LoadFailed(format!("{}: {error}", path.display())))?;
+        .map_err(|error| SegmentError::LoadFailed(format!("{label}: {error}")))?;
     if !matches!(
         verified_pack.route(),
         PackRoute::Aux {
@@ -113,17 +100,18 @@ pub(crate) fn prepare_segmenter(
         }
     ) {
         return Err(SegmentError::LoadFailed(format!(
-            "{}: pack route is not auxiliary diarization: {:?}",
-            path.display(),
+            "{label}: pack route is not auxiliary diarization: {:?}",
             verified_pack.route()
         )));
     }
     let preflight = verified_pack.preflight().clone();
-    PyannoteSegmenter::quoted_persistent_host_commitment_bytes(&preflight.tensor_index)
-        .map_err(|error| SegmentError::LoadFailed(format!("{}: {error}", path.display())))?;
+    if provider == SegmenterProvider::Segmentation3_0 {
+        PyannoteSegmenter::quoted_persistent_host_commitment_bytes(&preflight.tensor_index)
+            .map_err(|error| SegmentError::LoadFailed(format!("{label}: {error}")))?;
+    }
     let content_id = preflight.runtime_source.content_id().to_string();
     Ok(PreparedSelectedSegmenter {
-        provider: SegmenterProvider::Segmentation3_0,
+        provider,
         source: PreparedSegmenterSource {
             preflight,
             content_id,

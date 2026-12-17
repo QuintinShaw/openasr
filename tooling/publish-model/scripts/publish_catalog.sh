@@ -5,7 +5,11 @@
 #   publish_catalog.sh [--dry-run] [--summary-json path] [--summary-md path] [--strict-evidence]
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../../release-manifest/local_signer.sh"
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 log() { printf '\033[1;36m[publish]\033[0m %s\n' "$*" >&2; }
@@ -64,14 +68,13 @@ CATALOG_EPOCH_SRC="${OPENASR_CATALOG_EPOCH_SRC:-$REPO_ROOT/model-registry/catalo
 PUBLIC_DIR="${OPENASR_PUBLIC_DIR:-$REPO_ROOT/tmp/publish/catalog}"
 PUBLIC_CATALOG="$PUBLIC_DIR/catalog.json"
 PUBLIC_MANIFEST="$PUBLIC_DIR/catalog.signature.json"
-SIGNING_KEY_SEED="${OPENASR_CATALOG_SIGNING_KEY_SEED_HEX:-}"
 # Previously committed signed public manifest, whose catalog_epoch is the
 # floor the new epoch must strictly exceed (see epoch monotonicity check
 # below). Overridable so tests can point this at a fixture path instead of
 # the real committed repo file.
 COMMITTED_PUBLIC_MANIFEST="${OPENASR_COMMITTED_PUBLIC_MANIFEST:-$REPO_ROOT/model-registry/catalog.public.signature.json}"
 
-[[ "$SIGNING_KEY_SEED" =~ ^[0-9a-fA-F]{64}$ ]] || die "OPENASR_CATALOG_SIGNING_KEY_SEED_HEX must be set to a 64-hex Ed25519 seed before writing the public catalog projection"
+require_local_signing_seed
 
 mkdir -p "$PUBLIC_DIR"
 if [[ "$STRICT_EVIDENCE" == "1" ]]; then
@@ -136,7 +139,12 @@ if [[ -f "$COMMITTED_PUBLIC_MANIFEST" ]]; then
 fi
 
 log "signing public catalog projection at epoch $CATALOG_EPOCH"
-(cd "$REPO_ROOT" && cargo run --quiet -p openasr-cli -- __openasr-sign-catalog-manifest "$PUBLIC_CATALOG" --out "$PUBLIC_MANIFEST" --epoch "$CATALOG_EPOCH")
+signer_bin="$(build_catalog_signer)"
+sign_catalog() {
+  OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$signing_key_seed" \
+    "$signer_bin" __openasr-sign-catalog-manifest "$1" --out "$2" --epoch "$CATALOG_EPOCH"
+}
+sign_catalog "$PUBLIC_CATALOG" "$PUBLIC_MANIFEST"
 
 PUBLIC_CATALOG_SHA256="$(shasum -a 256 "$PUBLIC_CATALOG" | awk '{print $1}')"
 PUBLIC_MANIFEST_SHA256="$(shasum -a 256 "$PUBLIC_MANIFEST" | awk '{print $1}')"
@@ -247,7 +255,8 @@ fi
 # Sign the FULL catalog too so the bundled-signature gate stays green after a
 # regenerate; the public projection is what the binary embeds and Cloudflare serves.
 log "signing the full committed catalog at epoch $CATALOG_EPOCH"
-(cd "$REPO_ROOT" && cargo run --quiet -p openasr-cli -- __openasr-sign-catalog-manifest "$CATALOG_SRC" --out "$REPO_ROOT/model-registry/catalog.signature.json" --epoch "$CATALOG_EPOCH")
+sign_catalog "$CATALOG_SRC" "$REPO_ROOT/model-registry/catalog.signature.json"
+unset signing_key_seed
 
 COMMITTED_PUBLIC_CATALOG="$REPO_ROOT/model-registry/catalog.public.json"
 log "refreshing committed public projection: $COMMITTED_PUBLIC_CATALOG (+ signature)"

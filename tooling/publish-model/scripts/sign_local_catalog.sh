@@ -49,7 +49,12 @@
 # publish_catalog.sh with the real signing seed) before committing anything else.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../../release-manifest/local_signer.sh"
+unset signing_key_seed
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel)"
 
 log() { printf '\033[1;36m[sign-local-catalog]\033[0m %s\n' "$*" >&2; }
@@ -131,10 +136,9 @@ CATALOG_URL_ARGS=(--catalog-url "$CATALOG_URL")
 
 log "signing '$CATALOG' with the public local-dev key ($LOCAL_DEV_KEY_ID) at epoch $EPOCH"
 log "catalog_url identity: $CATALOG_URL"
-# The explicit assignment overrides whatever OPENASR_CATALOG_SIGNING_KEY_SEED_HEX
-# may already be set to in this shell.
+signer_bin="$(build_catalog_signer)"
 OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$LOCAL_DEV_SEED" \
-  cargo run --quiet -p openasr-cli -- __openasr-sign-catalog-manifest "$CATALOG" \
+  "$signer_bin" __openasr-sign-catalog-manifest "$CATALOG" \
     --out "$OUT" --epoch "$EPOCH" --key-id "$LOCAL_DEV_KEY_ID" \
     "${CATALOG_URL_ARGS[@]}"
 

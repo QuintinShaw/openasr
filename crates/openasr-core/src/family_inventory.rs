@@ -79,6 +79,10 @@ pub struct ExecutionInventoryV1 {
     pub execution_capabilities: ExecutionCapabilitiesInventoryV1,
     pub streaming_partial_granularity: String,
     pub speaker_segmentation: String,
+    /// Catalog capability, distinct from the internal timestamp generation
+    /// strategy. Older v1 inventory files may omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_timestamp_source: Option<crate::CatalogWordTimestampSource>,
     pub emits_punctuation: Option<bool>,
     pub supports_phrase_bias: bool,
     pub phrase_bias_strategy: String,
@@ -277,6 +281,16 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
                 SpeakerSegmentationSource::External => "external",
             }
             .to_string(),
+            word_timestamp_source: Some(match execution_contract.word_timestamp_source {
+                crate::arch::WordTimestampSource::Native
+                | crate::arch::WordTimestampSource::NativeApproximate
+                | crate::arch::WordTimestampSource::NativeEmission => {
+                    crate::CatalogWordTimestampSource::Native
+                }
+                crate::arch::WordTimestampSource::ForcedAligner => {
+                    crate::CatalogWordTimestampSource::ForcedAligner
+                }
+            }),
             emits_punctuation: execution_contract.emits_punctuation,
             supports_phrase_bias: execution_contract.phrase_bias.is_structurally_supported(),
             phrase_bias_strategy: match execution_contract.phrase_bias {

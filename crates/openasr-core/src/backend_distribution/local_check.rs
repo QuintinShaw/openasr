@@ -681,33 +681,48 @@ fn validate_reading(
     provider: ExecutionProvider,
     expected: Option<&QualificationBackendPack>,
 ) -> Result<()> {
-    let metrics = &reading.metrics;
-    if !(reading.model_sha256 == expected_sha256
-        && metrics.provider == provider.as_str()
+    if reading.model_sha256 != expected_sha256 {
+        return Err("Local check result did not match the requested model".into());
+    }
+    validate_metrics(
+        &reading.metrics,
+        reading.audio_seconds,
+        provider,
+        expected.map(|backend| {
+            (
+                backend.backend_id.as_str(),
+                backend.device_target.as_str(),
+                backend.driver_version.as_str(),
+                backend.artifact_fingerprint.as_str(),
+            )
+        }),
+    )
+}
+
+fn validate_metrics(
+    metrics: &Metrics,
+    audio_seconds: f64,
+    provider: ExecutionProvider,
+    expected: Option<(&str, &str, &str, &str)>,
+) -> Result<()> {
+    if !(metrics.provider == provider.as_str()
         && !metrics.stable_device_id.trim().is_empty()
-        && [
-            reading.audio_seconds,
-            metrics.first_seconds,
-            metrics.median_seconds,
-        ]
-        .iter()
-        .all(|value| value.is_finite() && *value > 0.0))
+        && [audio_seconds, metrics.first_seconds, metrics.median_seconds]
+            .iter()
+            .all(|value| value.is_finite() && *value > 0.0))
     {
-        return Err(
-            "Local check result did not match the requested pack, route or measurements".into(),
-        );
+        return Err("Local check result did not match the requested route or measurements".into());
     }
     let valid_binding = match expected {
-        Some(backend) => {
+        Some((id, target, driver, artifact)) => {
             metrics.placement != ExecutionPlacement::CpuOnly
                 && metrics.device_fingerprint.as_ref().is_some_and(|digest| {
-                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    super::require_sha256("device_fingerprint", digest).is_ok()
                 })
-                && metrics.backend_id.as_deref() == Some(backend.backend_id.as_str())
-                && metrics.device_target.as_deref() == Some(backend.device_target.as_str())
-                && metrics.driver_version.as_deref() == Some(backend.driver_version.as_str())
-                && metrics.artifact_fingerprint.as_deref()
-                    == Some(backend.artifact_fingerprint.as_str())
+                && metrics.backend_id.as_deref() == Some(id)
+                && metrics.device_target.as_deref() == Some(target)
+                && metrics.driver_version.as_deref() == Some(driver)
+                && metrics.artifact_fingerprint.as_deref() == Some(artifact)
         }
         None => {
             metrics.placement == ExecutionPlacement::CpuOnly
@@ -722,6 +737,78 @@ fn validate_reading(
         return Err("Local check result has a different backend binding".into());
     }
     Ok(())
+}
+
+// Schema 1 stores both sets of metrics but no transcripts. Check consistency
+// on every read, including activation without a new verification worker.
+pub(super) fn validate_report(
+    report: &Value,
+    pack: &crate::ResolvedCatalogBackendPull,
+    target: &str,
+    driver: &str,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Report {
+        schema_version: u32,
+        model: String,
+        model_sha256: String,
+        audio_fixture: String,
+        audio_seconds: f64,
+        cpu: Metrics,
+        accelerated: Metrics,
+        speedup: f64,
+    }
+    let r = Report::deserialize(report)?;
+    if r.schema_version != 1
+        || r.model.trim().is_empty()
+        || super::require_sha256("model_sha256", &r.model_sha256).is_err()
+        || ![Fixture::English, Fixture::Mandarin]
+            .iter()
+            .any(|fixture| fixture.audio().0 == r.audio_fixture)
+    {
+        return Err("Invalid local check sample".into());
+    }
+    validate_metrics(&r.cpu, r.audio_seconds, ExecutionProvider::Cpu, None)?;
+    validate_metrics(
+        &r.accelerated,
+        r.audio_seconds,
+        accelerated_provider(pack.vendor)?,
+        Some((
+            &pack.backend_id,
+            target,
+            driver,
+            &super::backend_artifact_fingerprint(pack),
+        )),
+    )?;
+    // Allow for rounding when all three floating point values pass through JSON.
+    let ratio = r.cpu.median_seconds / r.accelerated.median_seconds;
+    if !(ratio.is_finite() && ratio > 0.0 && (r.speedup / ratio - 1.0).abs() <= 1e-12) {
+        return Err("Inconsistent local speedup".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn sample_report(
+    pack: &crate::ResolvedCatalogBackendPull,
+    target: &str,
+    driver: &str,
+) -> Value {
+    json!({
+        "schema_version": 1, "model": "test:q8", "model_sha256": "a".repeat(64),
+        "audio_fixture": "jfk.wav", "audio_seconds": 11.0, "speedup": 1.2,
+        "cpu": {
+            "provider": "cpu", "stable_device_id": "CPU", "placement": "CpuOnly",
+            "first_seconds": 1.0, "median_seconds": 0.6
+        },
+        "accelerated": {
+            "provider": accelerated_provider(pack.vendor).unwrap().as_str(),
+            "stable_device_id": "GPU0", "placement": "FullDevice",
+            "first_seconds": 0.8, "median_seconds": 0.5,
+            "device_fingerprint": "c".repeat(64), "device_target": target, "driver_version": driver,
+            "artifact_fingerprint": super::backend_artifact_fingerprint(pack), "backend_id": pack.backend_id
+        }
+    })
 }
 
 #[cfg(test)]

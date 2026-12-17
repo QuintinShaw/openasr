@@ -43,8 +43,7 @@ use openasr_core::{
     ModelInstallLicenseDecision, NativeExecutionServices, PullError, PullModelPackRequest,
     PullProgress, ResolvedCatalogPull,
     install_catalog_model_pack_from_path_with_execution_services, list_installed_packs,
-    load_model_catalog, model_install_license_decision, remove_model_pack,
-    remove_model_pack_with_execution_services, resolve_catalog_model_pack_from_path,
+    load_model_catalog, model_install_license_decision, resolve_catalog_model_pack_from_path,
     resolve_catalog_pull_with_profile, resolve_chain,
 };
 
@@ -684,14 +683,8 @@ unsafe fn remove_model_with_services(
         Ok(reference) => reference,
         Err(status) => return status,
     };
-    let result = match execution_services {
-        Some(execution_services) => {
-            remove_model_pack_with_execution_services(&home, &reference, Some(execution_services))
-        }
-        None => remove_model_pack(&home, &reference),
-    };
-    match result {
-        Ok(removed) => {
+    match openasr_core::default_selection::uninstall(&home, &reference, None, execution_services) {
+        Ok((removed, _)) => {
             if !out_removed.is_null() {
                 // SAFETY: checked non-null above.
                 unsafe { *out_removed = removed.is_some() };

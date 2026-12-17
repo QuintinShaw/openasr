@@ -127,7 +127,9 @@ fn run_provider(
     anyhow::ensure!(
         cfg!(all(windows, target_arch = "x86_64"))
             && openasr_core::ggml_runtime::backend_plugin_host_available(),
-        "Optional plugins require the Windows x64 dynamic host. Run 'openasr doctor' for this build's devices."
+        openasr_core::BackendActivationError::UnsupportedDevice(
+            "Optional plugins require the Windows x64 dynamic host. Run 'openasr doctor' for this build's devices.".into()
+        )
     );
     if matches!(command, BackendCommand::Disable) {
         deactivate_backend_pack(&home)?;
@@ -330,9 +332,14 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
             }
             println!("{}", serde_json::to_string(&status)?);
         }
-        BackendPluginCommand::DescribeProvider { provider } => {
+        BackendPluginCommand::DescribeProvider { provider, preview } => {
             let catalog = load_backend_catalog(&home)?;
-            match describe_backend_provider(&catalog, provider_vendor(&provider), &home) {
+            let result = if preview && provider == "hip" {
+                openasr_core::backend_distribution::preview_hip_provider(&catalog, &home)
+            } else {
+                describe_backend_provider(&catalog, provider_vendor(&provider), &home)
+            };
+            match result {
                 Ok(description) => println!("{}", serde_json::to_string(&description)?),
                 Err(error) => return provider_failure(error),
             }
@@ -577,13 +584,17 @@ fn provider_failure_record(error: &openasr_core::BackendActivationError) -> serd
         }
         _ => error.to_string(),
     };
-    json!({
+    let mut record = json!({
         "schema_version": 1,
         "event": "failed",
         "class": error.machine_failure_class(),
         "code": error.machine_failure_code(),
         "message": message,
-    })
+    });
+    if error.machine_failure_class() == "unsupported_device" {
+        record["status"] = json!("backend_unavailable");
+    }
+    record
 }
 
 fn print_progress(progress: PullProgress) {
@@ -689,7 +700,19 @@ mod tests {
         });
         assert_eq!(record["class"], "verification");
         assert_eq!(record["code"], "qualification_required");
+        assert!(record.get("status").is_none());
         assert!(!record["message"].as_str().unwrap().contains("gfx1030"));
+    }
+
+    #[test]
+    fn discovery_runtime_integrity_failure_is_not_device_unavailability() {
+        let record = provider_failure_record(&openasr_core::BackendActivationError::DeviceProbe {
+            code: "discovery_runtime_unavailable",
+            message: "unverified dependency".to_string(),
+        });
+        assert_eq!(record["class"], "verification");
+        assert_eq!(record["code"], "discovery_runtime_unavailable");
+        assert!(record.get("status").is_none());
     }
 
     #[test]
@@ -701,5 +724,6 @@ mod tests {
         assert_eq!(record["event"], "failed");
         assert_eq!(record["class"], "unsupported_device");
         assert_eq!(record["code"], "driver_unavailable");
+        assert_eq!(record["status"], "backend_unavailable");
     }
 }

@@ -85,23 +85,10 @@ fn validate(
     driver: &str,
     report: &serde_json::Value,
 ) -> Result<(), Error> {
-    let gpu = &report["accelerated"];
     if !allowed(pack)
         || !catalog_backend_accepts_device_target(pack, target)
         || !is_dotted_numeric_driver_version(driver)
-        || report["schema_version"] != 1
-        || require_sha256(
-            "device_fingerprint",
-            gpu["device_fingerprint"].as_str().unwrap_or_default(),
-        )
-        .is_err()
-        || gpu["backend_id"] != pack.backend_id
-        || gpu["device_target"] != target
-        || gpu["driver_version"] != driver
-        || gpu["artifact_fingerprint"] != backend_artifact_fingerprint(pack)
-        || !report["speedup"]
-            .as_f64()
-            .is_some_and(|s| s.is_finite() && s > 0.0)
+        || local_check::validate_report(report, pack, target, driver).is_err()
     {
         return Err(Error::LocalVerification(
             "the test does not match this device, driver or plugin".into(),
@@ -115,6 +102,15 @@ fn cached(home: &Path, pack: &Pack) -> Result<serde_json::Value, Error> {
         .map_err(|_| Error::LocalVerification("run the local test first".into()))?;
     serde_json::from_slice(&data)
         .map_err(|_| Error::LocalVerification("invalid local result".into()))
+}
+
+pub(super) fn device_hint(home: &Path, pack: &Pack) -> Option<(String, String)> {
+    let report = cached(home, pack).ok()?;
+    let gpu = &report["accelerated"];
+    let target = gpu["device_target"].as_str()?;
+    let driver = gpu["driver_version"].as_str()?;
+    validate(pack, target, driver, &report).ok()?;
+    Some((target.to_owned(), driver.to_owned()))
 }
 
 pub(crate) fn check_active(
@@ -251,7 +247,13 @@ pub fn verify_local_provider(
     };
     let pack = &proven.resolved;
     let previous = cached(home, pack).ok().filter(|report| {
-        report["model_sha256"] == sample.0.sha256
+        !std::env::var(DaemonRecovery::RECHECK_ENV).is_ok_and(|failed| {
+            failed
+                .split(',')
+                .any(|id| id == backend_artifact_fingerprint(pack))
+        }) && report["model_sha256"] == sample.0.sha256
+            && report["model"] == sample.0.pull
+            && report["audio_fixture"] == sample.1.audio().0
             && validate(pack, &proven.device_target, &proven.driver_version, report).is_ok()
     });
     // A failed or interrupted retest must not revive a stale pass.
@@ -345,6 +347,260 @@ mod tests {
         );
     }
     #[test]
+    fn supervised_cpu_switch_does_not_clear_a_failed_artifact_until_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let selector = activated_backend_path(home);
+        fs::create_dir_all(selector.parent().unwrap()).unwrap();
+        let active = record();
+        fs::write(&selector, serde_json::to_vec(&active).unwrap()).unwrap();
+        let policy = DaemonRecovery::default();
+        let requests_verification = || {
+            let mut command = std::process::Command::new("openasr");
+            policy.configure_verification(&mut command);
+            command.get_envs().any(|(k, v)| {
+                k == DaemonRecovery::RECHECK_ENV && v == Some(active.artifact_fingerprint.as_ref())
+            })
+        };
+        assert!(!policy.unexpected_exit(Some(home)));
+        assert!(!requests_verification());
+        assert!(policy.unexpected_exit(Some(home)));
+        assert!(policy.cpu_only());
+        policy.reset();
+        assert!(!policy.cpu_only());
+        assert!(requests_verification());
+        policy.verified("other");
+        assert!(requests_verification());
+        policy.verified(&active.artifact_fingerprint);
+        assert!(!requests_verification());
+    }
+
+    #[test]
+    fn consecutive_hip_and_vulkan_crashes_require_both_artifacts_to_be_rechecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let selector = activated_backend_path(home);
+        fs::create_dir_all(selector.parent().unwrap()).unwrap();
+        let hip = ActivatedBackendPack {
+            vendor: CatalogBackendVendor::Hip,
+            backend_id: "hip".into(),
+            device_target: "gfx1100".into(),
+            artifact_fingerprint: "c".repeat(64),
+            ..record()
+        };
+        let vulkan = record();
+        let policy = DaemonRecovery::default();
+        let crash = |artifact| {
+            fs::write(&selector, serde_json::to_vec(artifact).unwrap()).unwrap();
+            policy.unexpected_exit(Some(home))
+        };
+        assert!(!crash(&hip));
+        policy.ready();
+        assert!(!crash(&hip));
+        assert!(crash(&vulkan));
+        policy.reset();
+        policy.verified(&vulkan.artifact_fingerprint);
+        let mut command = std::process::Command::new("openasr");
+        policy.configure_verification(&mut command);
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == DaemonRecovery::RECHECK_ENV
+                    && v == Some(hip.artifact_fingerprint.as_ref()))
+        );
+    }
+
+    #[test]
+    fn supervised_children_recheck_both_trials_after_consecutive_exits() {
+        use crate::catalog_security as security;
+        use std::process::Command;
+        const URL: &str = "file:///local-trial-fixture.json";
+        const STEP: &str = "OPENASR_TEST_RECOVERY_STEP";
+        if let Ok(step) = std::env::var(STEP) {
+            let home = PathBuf::from(std::env::var_os("OPENASR_HOME").unwrap());
+            if step == "cpu" || step == "retry" {
+                assert_eq!(supervised_cpu_only(), step == "cpu");
+                let hashes = std::env::var(DaemonRecovery::RECHECK_ENV).unwrap();
+                let expected = if step == "cpu" {
+                    format!("{},{}", "a".repeat(64), "c".repeat(64))
+                } else {
+                    "c".repeat(64)
+                };
+                assert_eq!(hashes, expected);
+                return;
+            }
+            let snapshot = fs::read_to_string(home.join("trials.json")).unwrap();
+            let signature = fs::read_to_string(home.join("trials.sig")).unwrap();
+            security::verify_local_catalog_signature_manifest(&snapshot, &signature, URL).unwrap();
+            assert!(
+                security::verify_catalog_signature_manifest(&snapshot, &signature, URL).is_err()
+            );
+            let trials: [ActivatedBackendPack; 2] = serde_json::from_str(&snapshot).unwrap();
+            let selection = trials[usize::from(step == "vulkan")].clone();
+            assert_eq!(
+                selection.host_abi_fingerprint,
+                BackendHostAbi::current().fingerprint
+            );
+            save_activation(&home, selection).unwrap();
+            std::process::exit(37);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Simulate supervised exits only. No native library is loaded and
+        // the local fixture must never pass the production trust root.
+        let vk = ActivatedBackendPack {
+            version: "0.2.4".into(),
+            host_abi_fingerprint: BackendHostAbi::current().fingerprint,
+            ..record()
+        };
+        let hip = ActivatedBackendPack {
+            vendor: CatalogBackendVendor::Hip,
+            backend_id: "hip".into(),
+            device_target: "gfx1200".into(),
+            artifact_fingerprint: "c".repeat(64),
+            ..vk.clone()
+        };
+        let snapshot = serde_json::to_string(&[hip, vk]).unwrap();
+        let signature = security::render_catalog_signature_manifest(
+            &snapshot,
+            URL,
+            1,
+            security::CATALOG_SIGNATURE_LOCAL_DEV_KEY_ID,
+            security::LOCAL_CATALOG_DEV_SIGNING_KEY_SEED_HEX,
+        )
+        .unwrap();
+        fs::write(dir.path().join("trials.json"), snapshot).unwrap();
+        fs::write(dir.path().join("trials.sig"), signature).unwrap();
+        let policy = DaemonRecovery::default();
+        let child = |step| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                &format!(
+                    "{}::supervised_children_recheck_both_trials_after_consecutive_exits",
+                    module_path!().split_once("::").unwrap().1
+                ),
+            ])
+            .env(STEP, step)
+            .env("OPENASR_HOME", dir.path())
+            .env(SERVER_INSTANCE_TOKEN_ENV, "fixture")
+            .env_remove("OPENASR_GGML_BACKEND")
+            .env_remove(DaemonRecovery::RECHECK_ENV)
+            .envs(DaemonRecovery::launch_environment(policy.cpu_only()));
+            policy.configure_verification(&mut cmd);
+            let out = cmd.output().unwrap();
+            eprintln!("supervised {step}: {:?}", out.status.code());
+            if step == "hip" || step == "vulkan" {
+                assert_eq!(out.status.code(), Some(37), "{out:?}");
+            } else {
+                assert!(
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "{out:?}"
+                );
+            }
+        };
+        child("hip");
+        assert!(!policy.unexpected_exit(Some(dir.path())));
+        child("vulkan");
+        assert!(policy.unexpected_exit(Some(dir.path())));
+        child("cpu");
+        policy.reset();
+        policy.verified(&"a".repeat(64));
+        child("retry");
+    }
+
+    #[test]
+    fn hip_preview_is_a_hint_and_cannot_authorize_a_runtime_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let vendor = CatalogBackendVendor::Hip;
+        let mut catalog = super::super::tests::provider_catalog(vendor);
+        let backend = &mut catalog.backends[0];
+        backend.activation.state = CatalogBackendActivationState::LocalTrial;
+        for file in &mut backend.files {
+            file.size_bytes = 1;
+            file.sha256 = sha256_hex_bytes(if file.role == CatalogBackendFileRole::Plugin {
+                b"x"
+            } else {
+                b"y"
+            });
+        }
+        let pack = resolve_catalog_backend_pull(&catalog, &catalog.backends[0].id).unwrap();
+        let installed = backend_pack_install_dir(home, &pack).unwrap();
+        fs::create_dir_all(&installed).unwrap();
+        fs::write(installed.join("backend.json"), b"{}").unwrap();
+        for file in &pack.files {
+            if file.role == CatalogBackendFileRole::Plugin {
+                fs::write(installed.join(&file.filename), b"x").unwrap();
+            } else {
+                let object = home.join("backends/_objects").join(&file.sha256);
+                fs::create_dir_all(object.join("payload")).unwrap();
+                fs::create_dir_all(object.join("source")).unwrap();
+                fs::write(object.join("source").join(&file.filename), b"!").unwrap();
+                fs::write(object.join("object.json"), b"{}").unwrap();
+            }
+        }
+        let preview = |c: &ModelCatalog| provider_plan::hip_trial_preview(c, home);
+        assert!(preview(&catalog).is_none());
+        let report = local_check::sample_report(&pack, &pack.targets[0], "99.0.0");
+        let path = check_path(home, &pack);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, report.to_string()).unwrap();
+        let hint = preview(&catalog).unwrap();
+        assert_eq!(hint.readiness, ProviderReadiness::VerificationRequired);
+        assert_eq!(hint.required_download_size_bytes, 0);
+        let live = provider_plan::resolve_with_probe(&catalog, vendor, home, |_, _| {
+            panic!("invalid runtime")
+        })
+        .unwrap();
+        assert!(live.description.required_vendor_download_size_bytes > 0);
+        assert!(matches!(
+            live.prepare(&catalog, home, hint.plan_id.as_deref(), &mut |_| panic!(
+                "no transfer"
+            )),
+            Err(Error::PlanChanged)
+        ));
+        assert!(!activated_backend_path(home).exists());
+        catalog.backends[0].activation.state = CatalogBackendActivationState::Revoked;
+        assert!(preview(&catalog).is_none());
+        catalog.backends[0].activation.state = CatalogBackendActivationState::LocalTrial;
+        fs::write(path, b"invalid").unwrap();
+        assert!(preview(&catalog).is_none());
+    }
+
+    #[test]
+    fn incomplete_or_inconsistent_local_reports_cannot_skip_verification() {
+        let mut catalog = super::super::tests::provider_catalog(CatalogBackendVendor::Vulkan);
+        catalog.backends[0].activation.state = CatalogBackendActivationState::LocalTrial;
+        let pack = resolve_catalog_backend_pull(&catalog, &catalog.backends[0].id).unwrap();
+        let report = local_check::sample_report(&pack, TARGET, "123");
+        let valid = |r: &serde_json::Value| validate(&pack, TARGET, "123", r).is_ok();
+        assert!(valid(&report));
+        for field in [
+            "cpu",
+            "model",
+            "model_sha256",
+            "audio_fixture",
+            "audio_seconds",
+        ] {
+            let mut incomplete = report.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(!valid(&incomplete), "{field}");
+        }
+        for (path, value) in [
+            ("/cpu/provider", serde_json::json!("hip")),
+            ("/cpu/median_seconds", serde_json::json!(0.0)),
+            ("/accelerated/placement", serde_json::json!("CpuOnly")),
+            ("/accelerated/first_seconds", serde_json::json!(-1.0)),
+            ("/speedup", serde_json::json!(1.0)),
+        ] {
+            let mut changed = report.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(!valid(&changed), "{path}");
+        }
+    }
+
+    #[test]
     fn local_receipts_do_not_transfer_to_new_drivers_bytes_or_revoked_packs() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
@@ -358,10 +614,7 @@ mod tests {
             host_abi_fingerprint: pack.host_abi.fingerprint.clone(),
             ..record()
         };
-        let report = serde_json::json!({"schema_version":1,"speedup":1.2,"accelerated":{
-            "device_fingerprint":"c".repeat(64),"device_target":TARGET,"driver_version":"123",
-            "artifact_fingerprint":active.artifact_fingerprint,"backend_id":active.backend_id
-        }});
+        let report = local_check::sample_report(&pack, TARGET, "123");
         assert!(check_active(home, &pack, &active).is_err());
         let path = check_path(home, &pack);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

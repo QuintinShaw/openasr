@@ -3,7 +3,12 @@
 # Windows backend while preserving its former qualification bindings for audit.
 
 set -euo pipefail
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../tooling/release-manifest/local_signer.sh"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -31,11 +36,7 @@ tag="v${version}"
 backend_id="$2"
 [[ "$backend_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$ ]] || fail "backend id is invalid"
 
-if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  fail "refusing to use the production catalog signing seed in CI"
-fi
-[[ "${OPENASR_CATALOG_SIGNING_KEY_SEED_HEX:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
-  || fail "OPENASR_CATALOG_SIGNING_KEY_SEED_HEX must contain the production 64-hex seed"
+require_local_signing_seed
 for command in gh curl python3; do
   command -v "$command" >/dev/null 2>&1 || fail "$command is required"
 done
@@ -141,7 +142,10 @@ old_epoch="$(tr -d '[:space:]' < model-registry/catalog.epoch)"
 [[ "$old_epoch" =~ ^[0-9]+$ ]] || fail "catalog.epoch is invalid"
 new_epoch="$((old_epoch + 1))"
 printf '%s\n' "$new_epoch" > model-registry/catalog.epoch
-OPENASR_CATALOG_EPOCH="$new_epoch" tooling/publish-model/scripts/publish_catalog.sh
+OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$signing_key_seed" \
+  OPENASR_CATALOG_EPOCH="$new_epoch" \
+  tooling/publish-model/scripts/publish_catalog.sh
+unset signing_key_seed
 python3 tooling/release-manifest/gpu_correctness_gate.py verify-revocation-transition \
   --current-activation-catalog "$workdir/original-catalog.public.json" \
   --candidate-activation-catalog model-registry/catalog.public.json \

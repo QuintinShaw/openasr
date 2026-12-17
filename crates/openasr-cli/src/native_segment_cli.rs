@@ -146,7 +146,7 @@ pub(super) fn transcribe_many(
     output_dir: &BatchOutputDirectory,
     skipped: usize,
     options: &TranscribeCommandOptions<'_>,
-    voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference,
+    preferences: &openasr_core::config::Preferences,
 ) -> Result<()> {
     let longform = if prepared_run.backend_kind == BackendKind::Native {
         native_longform_options_override_from_cli(&options.longform)?
@@ -170,7 +170,8 @@ pub(super) fn transcribe_many(
         ffmpeg_bin_explicit: prepared_run.ffmpeg_bin_explicit,
         longform,
         diarize: options.diarize,
-        voice_id_embedder,
+        voice_id_embedder: preferences.voice_id_embedder,
+        voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
         language: options.language.clone(),
         task: options.task,
@@ -391,6 +392,7 @@ fn batch_item_transcription_request(
         )
         .with_voice_id(context.diarize)
         .with_voice_id_embedder(context.voice_id_embedder)
+        .with_voice_id_segmenter(context.voice_id_segmenter)
         .with_diarize_speakers(context.speakers)
         // Match single-file `transcribe`: SRT/VTT export requests a precise
         // timeline under TimelinePrecisionPolicy::Auto.
@@ -752,6 +754,35 @@ pub(super) fn resolve_installed_native_pack(
         .ok_or_else(|| native_pack_not_installed(&model_ref))
 }
 
+/// A stale local record must not win a name-only bootstrap lookup.
+pub(super) fn automatic_installed_source(
+    catalog: &openasr_core::ModelCatalog,
+    packs: &[openasr_core::InstalledPack],
+    selected: Option<&str>,
+) -> Result<Option<ResolvedModelSource>> {
+    let reference = selected.unwrap_or(DEFAULT_MODEL_ID);
+    let request = openasr_core::LaunchPackRequest {
+        model_ref: reference,
+        preference: &openasr_core::QuantPreference::Auto,
+        catalog: Some(catalog),
+        host_profile: openasr_core::host_quant_recommendation_profile(),
+    };
+    let Ok(selection) = openasr_core::resolve_launch_pack(packs, &request) else {
+        return Ok(None);
+    };
+    let matched = catalog
+        .resolve_public_model(reference)
+        .and_then(|model| model.installed_variant(&selection.pack));
+    if selected.is_none() || matched.is_none_or(|quant| quant.pull != reference) {
+        return Err(consent::CliExit::new(consent::ExitCode::ModelNotInstalled,
+            format!("The installed '{}' does not match the current catalog. Check openasr list --json and select a model explicitly.", selection.pack.pull)).into());
+    }
+    Ok(Some(ResolvedModelSource {
+        model_id: selection.runtime_model_id,
+        model_pack_path: Some(selection.pack.path),
+    }))
+}
+
 pub(super) fn prepare_backend_run(
     command_label: &str,
     model: Option<&str>,
@@ -770,16 +801,30 @@ pub(super) fn prepare_backend_run(
         config,
         offline,
     )?;
+    Ok(backend_run_with_source(
+        backend_kind,
+        model_source,
+        runtime_paths,
+        config,
+    ))
+}
+
+pub(super) fn backend_run_with_source(
+    backend_kind: BackendKind,
+    model_source: ResolvedModelSource,
+    runtime_paths: &RuntimePathOverrides,
+    config: &OpenAsrConfig,
+) -> PreparedBackendRun {
     let ffmpeg_bin_explicit =
         resolve_explicit_ffmpeg_bin(runtime_paths.ffmpeg_bin.clone(), config).is_some();
     let ffmpeg_bin = resolve_ffmpeg_bin(runtime_paths.ffmpeg_bin.clone(), config);
 
-    Ok(PreparedBackendRun {
+    PreparedBackendRun {
         backend_kind,
         model_source,
         ffmpeg_bin,
         ffmpeg_bin_explicit,
-    })
+    }
 }
 
 /// Resolves the model source for `serve`. Unlike `resolve_model_source_for_backend`
@@ -1407,103 +1452,29 @@ pub(super) fn is_retired_backend_id(value: &str) -> bool {
 
 pub(super) fn ensure_diarization_supported(
     backend: BackendKind,
-    model_pack_path: Option<&Path>,
-    diarize: bool,
+    path: Option<&Path>,
+    request: openasr_core::RecordingRequirements,
 ) -> Result<()> {
-    if !diarize {
+    use openasr_core::CatalogCapabilityRole::{SpeakerEmbedder, SpeakerSegmenter};
+    if !request.diarize {
         return Ok(());
     }
-
-    if diarization_supported(backend, model_pack_path) {
-        return Ok(());
-    }
-
-    Err(anyhow::anyhow!(
-        openasr_core::BackendError::DiarizationNotSupported {
-            backend: backend_name(backend)
+    let supported = if backend == BackendKind::Native {
+        !request
+            .missing(path, None)?
+            .iter()
+            .any(|role| matches!(role, SpeakerEmbedder | SpeakerSegmenter))
+    } else {
+        openasr_core::api::backend::TranscriptionBackendCapabilities::for_backend_kind(backend)
+            .diarization
+            .supported
+    };
+    if !supported {
+        return Err(openasr_core::BackendError::DiarizationNotSupported {
+            backend: backend_name(backend),
         }
-    ))
-}
-
-fn diarization_supported(backend: BackendKind, model_pack_path: Option<&Path>) -> bool {
-    match (backend, model_pack_path) {
-        (BackendKind::Native, Some(pack_path)) => {
-            openasr_core::native_runtime_transcription_capabilities_for_path(pack_path)
-                .diarization
-                .supported
-        }
-        // The recording-level external pipeline is model-agnostic, so without
-        // a resolved pack path the native answer is exactly "is it installed".
-        (BackendKind::Native, None) => openasr_core::diarize::external_diarization_available(),
-        _ => {
-            openasr_core::api::backend::TranscriptionBackendCapabilities::for_backend_kind(backend)
-                .diarization
-                .supported
-        }
-    }
-}
-
-pub(super) fn ensure_cli_diarization_packs_installed(
-    native_execution_services: &Arc<NativeExecutionServices>,
-    backend: BackendKind,
-    model_pack_path: Option<&Path>,
-    diarize: bool,
-    consent: &crate::consent::PullConsent,
-) -> Result<()> {
-    if !diarize || backend != BackendKind::Native || diarization_supported(backend, model_pack_path)
-    {
-        return Ok(());
-    }
-
-    if consent.offline {
-        return Err(crate::consent::CliExit::new(
-            crate::consent::ExitCode::ModelNotInstalled,
-            "Speaker diarization capability packs are not installed and OpenASR is offline.\nRun: openasr pull redimnet2-b6-cn && openasr pull pyannote-segmentation-3.0",
-        )
         .into());
     }
-
-    let home = openasr_home()?;
-    let config = load_config(&home)?;
-    let catalog = match load_cli_model_catalog(&home)? {
-        Some(catalog) => catalog,
-        None => openasr_core::load_model_catalog(None, &home)?,
-    };
-    let installed_packs = openasr_core::list_installed_packs(&home)?;
-    let source_chain = openasr_core::resolve_chain(&config.effective_download_source());
-    let required_embedder = catalog
-        .speaker_diarization_required_embedder_pack()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Public catalog does not contain the ReDimNet2-B6 speaker-diarization embedder pack."
-            )
-        })?;
-
-    let required_segmenter = catalog
-        .speaker_diarization_required_segmenter_pack()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Public catalog does not contain the segmentation-3.0 speaker-diarization segmenter pack."
-            )
-        })?;
-
-    install_cli_capability_pack_if_missing(
-        native_execution_services,
-        &installed_packs,
-        &catalog,
-        required_embedder,
-        &home,
-        &source_chain,
-    )?;
-    install_cli_capability_pack_if_missing(
-        native_execution_services,
-        &installed_packs,
-        &catalog,
-        required_segmenter,
-        &home,
-        &source_chain,
-    )?;
-
     Ok(())
 }
 
@@ -1521,127 +1492,6 @@ pub(super) fn ensure_word_timestamps_alignment_supported(
     if backend != BackendKind::Native {
         bail!("--word-timestamps=aligned requires the native backend.");
     }
-    Ok(())
-}
-
-/// Passing `--word-timestamps=aligned` is itself the consent to install the
-/// Qwen3-ForcedAligner-0.6B capability pack, mirroring `--diarize`'s ReDimNet2-B6
-/// auto-install above -- `approximate` (or an omitted flag) never touches the
-/// network.
-pub(super) fn ensure_cli_word_timestamps_pack_installed(
-    native_execution_services: &Arc<NativeExecutionServices>,
-    backend: BackendKind,
-    model_pack_path: Option<&Path>,
-    diarize: bool,
-    word_timestamps_mode: Option<WordTimestampsMode>,
-    needs_subtitle_export: bool,
-    consent: &crate::consent::PullConsent,
-) -> Result<()> {
-    let explicit_alignment = matches!(word_timestamps_mode, Some(WordTimestampsMode::Aligned));
-    let voice_id_alignment = diarize
-        && model_pack_path
-            .and_then(openasr_core::native_runtime_model_adapter_for_path)
-            .is_some_and(|adapter| adapter.requires_forced_aligner_for_voice_id());
-    // Auto + SRT/VTT may need the aligner when native anchors fail runtime
-    // validation. Preflight the pack so a missing capability is a clear error
-    // (or a consent install) rather than a mid-run surprise.
-    if (!explicit_alignment && !voice_id_alignment && !needs_subtitle_export)
-        || backend != BackendKind::Native
-    {
-        return Ok(());
-    }
-    if openasr_core::word_timestamp_forced_aligner_available() {
-        return Ok(());
-    }
-
-    if let Some(path) =
-        std::env::var_os("OPENASR_FORCED_ALIGNER_PACK").filter(|value| !value.is_empty())
-    {
-        bail!(
-            "OPENASR_FORCED_ALIGNER_PACK points to a missing or incompatible forced-alignment pack: {}\nReplace it with a current qwen3-forced-aligner-0.6b pack, or unset OPENASR_FORCED_ALIGNER_PACK and run: openasr pull qwen3-forced-aligner-0.6b",
-            Path::new(&path).display()
-        );
-    }
-
-    if consent.offline {
-        return Err(crate::consent::CliExit::new(
-            crate::consent::ExitCode::ModelNotInstalled,
-            "The Qwen3 forced-alignment capability pack is missing or incompatible with the current precision contract, and OpenASR is offline.\nRun: openasr pull qwen3-forced-aligner-0.6b",
-        )
-        .into());
-    }
-
-    let home = openasr_home()?;
-    let config = load_config(&home)?;
-    let catalog = match load_cli_model_catalog(&home)? {
-        Some(catalog) => catalog,
-        None => openasr_core::load_model_catalog(None, &home)?,
-    };
-    let installed_packs = openasr_core::list_installed_packs(&home)?;
-    let source_chain = openasr_core::resolve_chain(&config.effective_download_source());
-    let required_pack = catalog.word_timestamps_forced_aligner_pack().ok_or_else(|| {
-        anyhow::anyhow!(
-            "Public catalog does not contain a word-timestamps forced-alignment capability pack."
-        )
-    })?;
-
-    install_cli_capability_pack_if_missing(
-        native_execution_services,
-        &installed_packs,
-        &catalog,
-        required_pack,
-        &home,
-        &source_chain,
-    )
-}
-
-fn install_cli_capability_pack_if_missing(
-    native_execution_services: &Arc<NativeExecutionServices>,
-    installed_packs: &[openasr_core::InstalledPack],
-    catalog: &openasr_core::ModelCatalog,
-    model: &openasr_core::CatalogModel,
-    home: &Path,
-    source_chain: &[openasr_core::DownloadSource],
-) -> Result<()> {
-    if openasr_core::resolve_installed_pack_reference_with_catalog(
-        installed_packs,
-        catalog,
-        &model.pull_recommended,
-    )?
-    .is_some()
-    {
-        return Ok(());
-    }
-    let resolved = openasr_core::resolve_catalog_pull(
-        catalog,
-        &openasr_core::CatalogPullRequest {
-            reference: model.pull_recommended.clone(),
-            quant: None,
-            size: None,
-        },
-    )?;
-    if let Some(message) = crate::pull_cli::automatic_pull_license_refusal(&resolved) {
-        bail!(message);
-    }
-    install_cli_capability_pack(native_execution_services, &resolved, home, source_chain)
-}
-
-fn install_cli_capability_pack(
-    native_execution_services: &Arc<NativeExecutionServices>,
-    resolved: &openasr_core::ResolvedCatalogPull,
-    home: &Path,
-    source_chain: &[openasr_core::DownloadSource],
-) -> Result<()> {
-    // Reuse the same progress UX as the main `pull` command (indicatif bar on a
-    // TTY, plain periodic lines otherwise) instead of a second, weaker
-    // hand-rolled renderer that never showed a progress bar for
-    // diarization/word-timestamps/punc capability-pack downloads.
-    let mut reporter = crate::progress::PullReporter::new(&resolved.pull);
-    let progress = |event| reporter.on(event);
-    openasr_core::PullModelPackRequest::new(resolved, home)
-        .execution_services(native_execution_services.as_ref())
-        .sources(source_chain)
-        .execute(progress)?;
     Ok(())
 }
 
@@ -1943,18 +1793,16 @@ pub(super) fn align_plain_transcript_command(
         .into());
     }
 
-    let needs_subtitle_export = options
-        .formats
-        .iter()
-        .any(|format| matches!(format, ResponseFormat::Srt | ResponseFormat::Vtt));
-    ensure_cli_word_timestamps_pack_installed(
+    crate::pull_cli::ensure_recording_packs(
         native_execution_services,
         backend,
         None,
-        false,
-        Some(WordTimestampsMode::Aligned),
-        needs_subtitle_export,
+        openasr_core::RecordingRequirements {
+            alignment: true,
+            ..Default::default()
+        },
         &options.consent,
+        false,
     )?;
 
     let execution_target = parse_align_execution_target(options.execution_target)?;
@@ -2011,7 +1859,10 @@ pub(super) fn align_plain_transcript_command(
             "standalone alignment CLI has no external request controller",
         ),
     )
-    .map_err(|error| consent::CliExit::new(consent::ExitCode::RuntimeFailed, error.to_string()))?;
+    .context(consent::CliExit::new(
+        consent::ExitCode::RuntimeFailed,
+        "Alignment failed",
+    ))?;
     write_rendered_formats(
         &transcription,
         options.formats,
@@ -2131,6 +1982,40 @@ mod tests {
     }
 
     #[test]
+    fn automatic_source_refuses_stale_default_and_same_named_quant() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog = native_catalog_or_embedded(None, home.path()).unwrap();
+        for (id, automatic) in [(DEFAULT_MODEL_ID, false), ("whisper-small", true)] {
+            let model = catalog.resolve_public_model(id).unwrap();
+            let q = &model.quants[0];
+            let mut pack = openasr_core::InstalledPack {
+                model_id: model.id.clone(),
+                display_name: model.display_name.clone(),
+                quant: q.quant.clone(),
+                suffix: q.suffix.clone(),
+                pull: q.pull.clone(),
+                filename: q.filename.clone(),
+                path: home.path().join(&q.filename),
+                url: q.url.clone(),
+                hf_revision: model.hf_revision.clone(),
+                sha256: q.sha256.clone(),
+                size_bytes: q.size_bytes,
+                installed_at_unix_seconds: 1,
+                source: None,
+            };
+            let valid =
+                automatic_installed_source(&catalog, std::slice::from_ref(&pack), Some(&q.pull))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(valid.model_pack_path.as_ref(), Some(&pack.path));
+            pack.sha256 = "0".repeat(64);
+            let stale =
+                automatic_installed_source(&catalog, &[pack], automatic.then_some(q.pull.as_str()));
+            assert!(stale.unwrap_err().to_string().contains("does not match"));
+        }
+    }
+
+    #[test]
     fn installed_binary_resolves_quant_aliases_without_a_checkout_catalog() {
         let home = tempfile::tempdir().unwrap();
         let catalog = native_catalog_or_embedded(None, home.path()).unwrap();
@@ -2181,6 +2066,7 @@ mod tests {
             longform: None,
             diarize: false,
             voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
+            voice_id_segmenter: Default::default(),
             speakers: None,
             language: None,
             task: None,
@@ -2210,6 +2096,7 @@ mod tests {
                 longform: None,
                 diarize: false,
                 voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
+                voice_id_segmenter: Default::default(),
                 speakers: None,
                 language: None,
                 task: None,
@@ -2782,7 +2669,11 @@ mod tests {
         let _segmenter_pack = EnvVarRestore::remove("OPENASR_PYANNOTE_PACK");
         let _home = EnvVarRestore::set_os("OPENASR_HOME", temp.path());
 
-        let error = ensure_diarization_supported(BackendKind::Mock, None, true)
+        let request = openasr_core::RecordingRequirements {
+            diarize: true,
+            ..Default::default()
+        };
+        let error = ensure_diarization_supported(BackendKind::Mock, None, request)
             .expect_err("mock diarization should fail closed")
             .to_string();
         assert!(error.contains("speaker-embedder pack"));
@@ -2798,7 +2689,7 @@ mod tests {
             .unwrap();
 
         let error =
-            ensure_diarization_supported(BackendKind::Native, Some(&base_runtime_path), true)
+            ensure_diarization_supported(BackendKind::Native, Some(&base_runtime_path), request)
                 .expect_err("a family with no speaker source of its own must fail closed")
                 .to_string();
         assert!(error.contains("speaker-embedder pack"));
@@ -2815,9 +2706,9 @@ mod tests {
             EnvVarRestore::set_os("OPENASR_REDIMNET_PACK", &redimnet_pack);
         let _installed_segmenter_pack =
             EnvVarRestore::set_os("OPENASR_PYANNOTE_PACK", &segmenter_pack);
-        ensure_diarization_supported(BackendKind::Native, Some(&base_runtime_path), true)
+        ensure_diarization_supported(BackendKind::Native, Some(&base_runtime_path), request)
             .expect("both external packs should pass the CLI gate for any native pack");
-        ensure_diarization_supported(BackendKind::Native, None, true)
+        ensure_diarization_supported(BackendKind::Native, None, request)
             .expect("both external packs should pass the CLI gate without a pack path");
     }
 
@@ -2859,34 +2750,41 @@ mod tests {
 
         // Neither absent nor approximate ever touches the catalog/network.
         let execution_services = test_native_execution_services();
-        ensure_cli_word_timestamps_pack_installed(
+        crate::pull_cli::ensure_recording_packs(
             &execution_services,
             BackendKind::Native,
             None,
-            false,
-            None,
-            false,
+            recording_requirements(false, None, false, &Default::default()),
             &crate::consent::PullConsent::default(),
+            false,
         )
         .expect("no word-timestamps request never installs a pack");
-        ensure_cli_word_timestamps_pack_installed(
+        crate::pull_cli::ensure_recording_packs(
             &execution_services,
             BackendKind::Native,
             None,
-            false,
-            Some(WordTimestampsMode::Approximate),
-            false,
+            recording_requirements(
+                false,
+                Some(WordTimestampsMode::Approximate),
+                false,
+                &Default::default(),
+            ),
             &crate::consent::PullConsent::default(),
+            false,
         )
         .expect("approximate word timestamps never install the forced-aligner pack");
-        ensure_cli_word_timestamps_pack_installed(
+        crate::pull_cli::ensure_recording_packs(
             &execution_services,
             BackendKind::Mock,
             None,
-            false,
-            Some(WordTimestampsMode::Aligned),
-            false,
+            recording_requirements(
+                false,
+                Some(WordTimestampsMode::Aligned),
+                false,
+                &Default::default(),
+            ),
             &crate::consent::PullConsent::default(),
+            false,
         )
         .expect("the mock backend never needs the native-only forced-aligner pack");
     }
@@ -2905,12 +2803,13 @@ mod tests {
             ..Default::default()
         };
 
-        let error = ensure_cli_diarization_packs_installed(
+        let error = crate::pull_cli::ensure_recording_packs(
             &test_native_execution_services(),
             BackendKind::Native,
             None,
-            true,
+            recording_requirements(true, None, true, &Default::default()),
             &consent,
+            false,
         )
         .expect_err("offline diarization must fail before constructing a downloader");
 
@@ -2921,6 +2820,7 @@ mod tests {
         assert!(exit.message.contains("OpenASR is offline"));
         assert!(exit.message.contains("openasr pull redimnet2-b6-cn"));
         assert!(exit.message.contains("pyannote-segmentation-3.0"));
+        assert!(exit.message.contains("qwen3-forced-aligner-0.6b"));
     }
 
     #[test]
@@ -2935,14 +2835,12 @@ mod tests {
             ..Default::default()
         };
 
-        let error = ensure_cli_word_timestamps_pack_installed(
+        let error = crate::pull_cli::ensure_recording_packs(
             &test_native_execution_services(),
             BackendKind::Native,
             None,
-            false,
-            Some(WordTimestampsMode::Aligned),
-            false,
-            &consent,
+            recording_requirements(false, Some(WordTimestampsMode::Aligned), false, &Default::default()),
+            &consent, false,
         )
         .expect_err(
             "an empty pack override is unset and offline alignment fails before constructing a downloader",
@@ -2965,14 +2863,18 @@ mod tests {
         let invalid_pack = temp.path().join("legacy-q4.oasr");
         let _aligner_pack = EnvVarRestore::set_os("OPENASR_FORCED_ALIGNER_PACK", &invalid_pack);
 
-        let error = ensure_cli_word_timestamps_pack_installed(
+        let error = crate::pull_cli::ensure_recording_packs(
             &test_native_execution_services(),
             BackendKind::Native,
             None,
-            false,
-            Some(WordTimestampsMode::Aligned),
-            false,
+            recording_requirements(
+                false,
+                Some(WordTimestampsMode::Aligned),
+                false,
+                &Default::default(),
+            ),
             &crate::consent::PullConsent::default(),
+            false,
         )
         .expect_err("an invalid explicit override must fail before catalog pull")
         .to_string();

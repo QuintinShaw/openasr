@@ -360,6 +360,82 @@ mod tests {
     }
 
     #[test]
+    fn automatic_transcription_uses_only_eligible_matching_installed_variants() {
+        let mut catalog = catalog();
+        let mut packs = [
+            pack("qwen3-asr-0.6b", "fp16", "fp16"),
+            pack("qwen3-asr-0.6b", "q4_k", "q4"),
+        ];
+        for local in &mut packs {
+            local.size_bytes /= 2;
+        }
+        let profile = CatalogQuantRecommendationProfile {
+            memory_budget_bytes: Some(1_500),
+        };
+        let choose = |catalog: &ModelCatalog, packs: &[InstalledPack], lang| {
+            catalog
+                .automatic_transcription_reference(packs, lang, profile)
+                .map(str::to_owned)
+        };
+        assert_eq!(choose(&catalog, &packs, None), Some(packs[1].pull.clone()));
+        // Never select an unrelated install based on its display name or id.
+        packs[1].sha256 = "a".repeat(64);
+        assert_eq!(choose(&catalog, &packs[1..], None), None);
+        packs[1].sha256 = "0".repeat(64);
+        packs[1].pull = "other:q4".into();
+        assert_eq!(choose(&catalog, &packs[1..], None), None);
+        assert_eq!(choose(&catalog, &[], None), None);
+        catalog.models[0].language_mode = Some(crate::CatalogLanguageMode::DetectImplicit);
+        assert_eq!(choose(&catalog, &packs, Some("en")), None);
+        catalog.models[0].language_mode = Some(crate::CatalogLanguageMode::DetectAndSpecify);
+        assert_eq!(choose(&catalog, &packs, Some("fr")), None);
+        assert!(choose(&catalog, &[], Some("EN")).is_some());
+        catalog.models[0].license_class = LicenseClass::Noncommercial;
+        assert_eq!(choose(&catalog, &packs, None), None);
+        catalog.models[0].license_class = LicenseClass::Permissive;
+        catalog.models[0].min_cli_version = "999.0.0".into();
+        assert_eq!(choose(&catalog, &packs, Some("en")), None);
+    }
+
+    #[test]
+    fn recording_roles_follow_the_compiled_family_and_merge_subtitle_alignment() {
+        use crate::CatalogCapabilityRole::{ForcedAligner, SpeakerEmbedder, SpeakerSegmenter};
+        let mut model = catalog().models.remove(0);
+        let mut request = crate::RecordingRequirements {
+            diarize: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            request.roles_for_model(&model),
+            [SpeakerEmbedder, SpeakerSegmenter, ForcedAligner]
+        );
+        request.alignment = true;
+        assert_eq!(
+            request.roles_for_model(&model),
+            [SpeakerEmbedder, SpeakerSegmenter, ForcedAligner]
+        );
+        model.family = "moss-transcribe-diarize".into();
+        assert_eq!(
+            request.roles_for_model(&model),
+            [SpeakerEmbedder, ForcedAligner]
+        );
+        request.alignment = false;
+        assert_eq!(request.roles_for_model(&model), [SpeakerEmbedder]);
+        let desktop = request.roles_by_family();
+        assert_eq!(
+            desktop[model.family.as_str()],
+            request.roles_for_model(&model)
+        );
+        model.family = "whisper".into();
+        assert_eq!(desktop["whisper"], request.roles_for_model(&model));
+        model.family = "unrecognized".into();
+        assert_eq!(
+            request.roles_for_model(&model),
+            [SpeakerEmbedder, SpeakerSegmenter, ForcedAligner]
+        );
+    }
+
+    #[test]
     fn pinned_quant_selects_matching_installed_pack() {
         let catalog = catalog();
         let preference = QuantPreference::pinned("q4");

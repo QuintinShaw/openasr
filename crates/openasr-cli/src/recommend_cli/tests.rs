@@ -1,7 +1,7 @@
 use super::*;
 use openasr_core::{
-    DeviceAddressability, ExecutionTarget, GgmlBackendKind, PhysicalResourceKey, RouteDeviceKind,
-    ggml_runtime::GgmlDeviceMemory,
+    CatalogModelKind, DeviceAddressability, ExecutionTarget, GgmlBackendKind, LicenseClass,
+    PhysicalResourceKey, RouteDeviceKind, ggml_runtime::GgmlDeviceMemory,
 };
 use profile::{Trial, Window};
 
@@ -759,7 +759,7 @@ fn each_recommended_asr_family_offers_a_bounded_file_probe() {
     let services = NativeExecutionServices::for_local_process().unwrap();
     let devices = [device(ExecutionProvider::Cpu, 0, None)];
     let mut seen = 0;
-    for model in catalog.models.iter().filter(|m| eligible(m)) {
+    for model in catalog.models.iter().filter(|m| m.is_recommendable_asr()) {
         let (routes, limit) = routes_for(&services, model, &devices)
             .unwrap_or_else(|| panic!("no CPU preview for {}", model.id));
         assert_eq!(routes.len(), 1);

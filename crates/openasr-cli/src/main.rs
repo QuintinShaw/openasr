@@ -63,10 +63,43 @@ const OPENASR_FFMPEG_BIN: &str = "OPENASR_FFMPEG_BIN";
 const OPENASR_CATALOG_SIGNING_KEY_SEED_HEX: &str = "OPENASR_CATALOG_SIGNING_KEY_SEED_HEX";
 const UNSET_VALUE: &str = "<unset>";
 
+// Only report conditions proven by a typed cause. A failed signature, for
+// example, must not be presented as an unavailable device.
+fn recovery_record(error: &anyhow::Error) -> Option<serde_json::Value> {
+    use openasr_core::{BackendError, PullError};
+    use serde_json::json;
+    for cause in error.chain() {
+        if let Some(PullError::InsufficientSpace {
+            needed_bytes,
+            available_bytes,
+            ..
+        }) = cause.downcast_ref::<PullError>()
+        {
+            return Some(json!({"status":"disk_full", "needed_bytes":needed_bytes,
+                               "available_bytes":available_bytes}));
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::StorageFull
+        {
+            return Some(json!({"status":"disk_full"}));
+        }
+        if cause
+            .downcast_ref::<BackendError>()
+            .is_some_and(BackendError::is_device_unavailable)
+        {
+            return Some(json!({"status":"backend_unavailable"}));
+        }
+    }
+    None
+}
+
 /// Prints the error and exits with its [`consent::ExitCode`] when one is
 /// attached (a scriptable failure-class contract), or the generic `1` otherwise.
 /// clap keeps its own `2` for usage/argument errors.
 fn exit_with_error(error: &anyhow::Error) -> ! {
+    if let Some(record) = recovery_record(error) {
+        eprintln!("{record}");
+    }
     eprintln!("Error: {error}");
     for cause in error.chain().skip(1) {
         eprintln!("Caused by: {cause}");
@@ -1329,39 +1362,29 @@ fn offline_language_catalog(home: &Path) -> Option<openasr_core::ModelCatalog> {
     openasr_core::load_embedded_signed_catalog(home).ok()
 }
 
-/// Reject an explicit `--language` the resolved model does not advertise, early
-/// and with the model's real code list, instead of loading the pack and decoding
-/// audio only to fail closed deep in the executor. Best-effort and additive: the
-/// concrete request still reaches core, whose per-pack fail-closed gate stays the
-/// authority. Skips silently when the ref matches no public catalog model (a
-/// local-only / staged pack) or when the policy rejects EVERY explicit code
-/// (`detect_implicit` self-detect, `fixed_multilingual` fixed set) -- there,
-/// listing "valid codes" would mislead, so core's mode-specific message wins.
+/// Check known language policies before asking to download a model.
 fn validate_requested_language(
     catalog: &openasr_core::ModelCatalog,
     model_ref: &str,
     language: &str,
 ) -> Result<()> {
-    use openasr_core::CatalogLanguageMode::{DetectAndSpecify, FixedMonolingual, SpecifyOnly};
     let Some(model) = catalog.resolve_public_model(model_ref) else {
         return Ok(());
     };
-    if !matches!(
-        model.language_mode,
-        Some(DetectAndSpecify) | Some(SpecifyOnly) | Some(FixedMonolingual)
-    ) {
+    if model.accepts_language_hint(language) != Some(false) {
         return Ok(());
     }
-    // Advertised codes are canonical (trim + lowercase); compare case-insensitively
-    // so `--language ZH-Sichuan` matches `zh-sichuan`. The request itself is
-    // forwarded verbatim; core normalizes it on receipt.
-    let requested = language.trim();
-    if model
-        .languages
-        .iter()
-        .any(|code| code.eq_ignore_ascii_case(requested))
-    {
-        return Ok(());
+    if matches!(
+        model.language_mode,
+        Some(
+            openasr_core::CatalogLanguageMode::DetectImplicit
+                | openasr_core::CatalogLanguageMode::FixedMultilingual
+        )
+    ) {
+        return Err(consent::CliExit::new(
+            consent::ExitCode::InputError,
+            format!("Model '{}' selects the language automatically. Omit --language or choose a model that accepts a language hint.", model.id),
+        ).into());
     }
     Err(consent::CliExit::new(
         consent::ExitCode::InputError,
@@ -1416,13 +1439,27 @@ pub(crate) fn maybe_read_stdin_to_temp(input: &Path) -> Result<Option<tempfile::
         .suffix(".wav")
         .tempfile()
         .context("Could not create a temporary file for stdin audio")?;
-    std::io::copy(&mut std::io::stdin().lock(), temp.as_file_mut()).map_err(|error| {
+    std::io::copy(&mut std::io::stdin().lock(), temp.as_file_mut()).context(
         consent::CliExit::new(
             consent::ExitCode::InputError,
-            format!("Could not read audio from stdin: {error}"),
-        )
-    })?;
+            "Could not spool audio from stdin",
+        ),
+    )?;
     Ok(Some(temp))
+}
+
+fn recording_requirements(
+    diarize: bool,
+    mode: Option<WordTimestampsMode>,
+    subtitles: bool,
+    preferences: &openasr_core::config::Preferences,
+) -> openasr_core::RecordingRequirements {
+    openasr_core::RecordingRequirements {
+        diarize,
+        embedder: preferences.voice_id_embedder,
+        segmenter: preferences.voice_id_segmenter,
+        alignment: subtitles || matches!(mode, Some(WordTimestampsMode::Aligned)),
+    }
 }
 
 fn transcribe(
@@ -1449,15 +1486,47 @@ fn transcribe(
         )
         .into());
     }
-    // Fail fast on an explicit --language the resolved model does not advertise,
-    // BEFORE any pack install or decode, with the model's real code list. Skipped
-    // for a local --model-pack (no catalog ref) and for refs/policies core owns;
-    // network-free (see offline_language_catalog).
+    let backend = resolve_backend(options.backend_kind, &config)?;
+    // An explicit default is a user choice, even if its pack was removed.
+    // Auto selection is local to this invocation and never changes config.
+    let mut local_source = None;
+    let automatic = if backend == BackendKind::Native
+        && options.model.is_none()
+        && options.model_pack.is_none()
+        && options.adapter.is_none()
+        && options.task != Some(openasr_core::TranscriptionTask::Translate)
+        && options.phrase_bias.hotwords.is_empty()
+        && openasr_core::default_selection::current_default_model(&home)?.is_none()
+    {
+        let installed = openasr_core::list_installed_packs(&home)?;
+        if installed.is_empty() && options.language.is_none() {
+            None
+        } else {
+            let catalog =
+                native_catalog_or_embedded(load_cli_model_catalog_for_run(&home, true)?, &home)?;
+            let selected = catalog.automatic_transcription_reference(
+                &installed,
+                options.language.as_deref(),
+                openasr_core::host_quant_recommendation_profile(),
+            );
+            if let (None, Some(language)) = (selected, options.language.as_deref()) {
+                return Err(consent::CliExit::new(consent::ExitCode::InputError,
+                    format!("No compatible model accepts --language '{language}'. Check the language code or omit --language.")).into());
+            }
+            local_source = automatic_installed_source(&catalog, &installed, selected)?;
+            selected.map(str::to_owned)
+        }
+    } else {
+        None
+    };
+    let model = options.model.or(automatic.as_deref());
+    // Automatic selection already checked this policy on the same snapshot.
     if let Some(language) = options.language.as_deref()
+        && automatic.is_none()
         && options.model_pack.is_none()
         && let Some(catalog) = offline_language_catalog(&home)
     {
-        let model_ref = selected_model_ref(options.model, &home)?;
+        let model_ref = selected_model_ref(model, &home)?;
         validate_requested_language(&catalog, &model_ref, language)?;
     }
 
@@ -1511,58 +1580,58 @@ fn transcribe(
         None
     };
 
-    // CLI-only consent-pull: native (the default) without an explicit
-    // --model-pack ensures the resolved model is installed, pulling it with a
-    // visible confirmation when it is missing. The server never does this.
-    let backend = resolve_backend(options.backend_kind, &config)?;
-    if backend == BackendKind::Native && options.model_pack.is_none() {
-        pull_cli::ensure_asr_model_installed(
-            native_execution_services,
-            options.model,
-            &config,
-            &options.consent,
-        )?;
-    }
-    let prepared_run = prepare_backend_run(
-        if options.benchmark {
-            "benchmark"
-        } else {
-            "transcription"
-        },
-        options.model,
-        options.backend_kind,
-        &options.runtime_paths,
-        options.model_pack,
-        &config,
-        options.consent.offline,
-    )?;
-    ensure_cli_diarization_packs_installed(
-        native_execution_services,
-        prepared_run.backend_kind,
-        prepared_run.model_source.model_pack_path.as_deref(),
-        options.diarize,
-        &options.consent,
-    )?;
-    ensure_diarization_supported(
-        prepared_run.backend_kind,
-        prepared_run.model_source.model_pack_path.as_deref(),
-        options.diarize,
-    )?;
-    // Passing --word-timestamps=aligned is itself the consent to install the
-    // Qwen3-ForcedAligner-0.6B capability pack, mirroring --diarize's ReDimNet2-B6
-    // auto-install above; approximate (or omitted) never touches the network.
-    let needs_subtitle_export = options
+    let needs_subtitle_export = !options.benchmark
+        && options
+            .formats
+            .iter()
+            .any(|format| matches!(format, ResponseFormat::Srt | ResponseFormat::Vtt));
+    let json = options
         .formats
         .iter()
-        .any(|format| matches!(format, ResponseFormat::Srt | ResponseFormat::Vtt));
-    ensure_cli_word_timestamps_pack_installed(
-        native_execution_services,
-        prepared_run.backend_kind,
-        prepared_run.model_source.model_pack_path.as_deref(),
+        .any(|format| matches!(format, ResponseFormat::Json | ResponseFormat::VerboseJson));
+    let requirements = recording_requirements(
         options.diarize,
         options.word_timestamps_mode,
         needs_subtitle_export,
+        &document.preferences,
+    );
+    // CLI-only consent-pull: native (the default) without an explicit
+    // --model-pack ensures the resolved model is installed, pulling it with a
+    // visible confirmation when it is missing. The server never does this.
+    let prepared_run = if let Some(source) = local_source {
+        backend_run_with_source(backend, source, &options.runtime_paths, &config)
+    } else {
+        if backend == BackendKind::Native && options.model_pack.is_none() {
+            pull_cli::ensure_asr_model_installed(
+                native_execution_services,
+                model,
+                &config,
+                &options.consent,
+                requirements,
+                json,
+            )?;
+        }
+        prepare_backend_run(
+            if options.benchmark {
+                "benchmark"
+            } else {
+                "transcription"
+            },
+            model,
+            options.backend_kind,
+            &options.runtime_paths,
+            options.model_pack,
+            &config,
+            options.consent.offline,
+        )?
+    };
+    pull_cli::ensure_recording_packs(
+        native_execution_services,
+        prepared_run.backend_kind,
+        prepared_run.model_source.model_pack_path.as_deref(),
+        requirements,
         &options.consent,
+        json,
     )?;
     ensure_word_timestamps_alignment_supported(
         prepared_run.backend_kind,
@@ -1612,7 +1681,7 @@ fn transcribe(
             &output_dir,
             skipped,
             &options,
-            document.preferences.voice_id_embedder,
+            &document.preferences,
         );
     }
 
@@ -1667,6 +1736,7 @@ fn transcribe(
         .with_phrase_bias(phrase_bias)
         .with_voice_id(options.diarize)
         .with_voice_id_embedder(document.preferences.voice_id_embedder)
+        .with_voice_id_segmenter(document.preferences.voice_id_segmenter)
         .with_diarize_speakers(options.speakers)
         .with_punctuation(options.punctuate)
         .with_word_timestamps(options.word_timestamps_mode.is_some())
@@ -1694,9 +1764,10 @@ fn transcribe(
     if let Some(activity) = activity {
         activity.finish_and_clear();
     }
-    let transcription = transcription.map_err(|error| {
-        consent::CliExit::new(consent::ExitCode::RuntimeFailed, error.to_string())
-    })?;
+    let transcription = transcription.context(consent::CliExit::new(
+        consent::ExitCode::RuntimeFailed,
+        "Transcription failed",
+    ))?;
     write_rendered_formats(
         &transcription,
         options.formats,
@@ -1709,6 +1780,50 @@ fn transcribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_records_keep_exit_codes_and_ignore_message_text() {
+        let full = anyhow::Error::new(openasr_core::PullError::InsufficientSpace {
+            path: "private".into(),
+            needed_bytes: 15,
+            available_bytes: 7,
+        })
+        .context(consent::CliExit::new(
+            consent::ExitCode::DownloadFailed,
+            "download failed",
+        ));
+        assert_eq!(
+            full.downcast_ref::<consent::CliExit>().unwrap().code as i32,
+            5
+        );
+        assert_eq!(
+            recovery_record(&full),
+            Some(serde_json::json!({
+                "status":"disk_full","needed_bytes":15,"available_bytes":7
+            }))
+        );
+        let device = anyhow::Error::new(openasr_core::BackendError::ExecutionDeviceInitFailed {
+            detail: "failed".into(),
+        })
+        .context("transcription");
+        assert_eq!(
+            recovery_record(&device).unwrap()["status"],
+            "backend_unavailable"
+        );
+        let accelerated = openasr_core::BackendError::from_execution_route_error(
+            openasr_core::ExecutionRouteError::AcceleratedUnavailable,
+        );
+        assert!(accelerated.is_device_unavailable());
+        let refused = openasr_core::BackendError::NativeFailClosed {
+            reason: "invalid signature".into(),
+        };
+        assert!(recovery_record(&refused.into()).is_none());
+        let io = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::StorageFull)).context(
+            consent::CliExit::new(consent::ExitCode::InputError, "stdin"),
+        );
+        assert_eq!(recovery_record(&io).unwrap()["status"], "disk_full");
+        assert!(recovery_record(&anyhow!("disk_full: invalid signature")).is_none());
+    }
 
     /// Clap's debug `Command::debug_assert` walks the full subcommand tree on
     /// the calling thread. After WeSpeaker landed in `openasr-core`, several
@@ -1914,6 +2029,138 @@ mod tests {
         let card = resolve_transcribe_model(&cards, None, home.path()).unwrap();
 
         assert_eq!(card.id, "whisper-small");
+    }
+
+    #[test]
+    fn one_shot_settings_leave_saved_choices_untouched() {
+        // Use fresh processes so clap reads a controlled environment without
+        // mutating any variables shared by the rest of the test suite.
+        let Ok(mode) = std::env::var("OPENASR_TEST_CLI_PRECEDENCE") else {
+            for mode in ["saved", "env"] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child
+                    .args([
+                        "--exact",
+                        "tests::one_shot_settings_leave_saved_choices_untouched",
+                    ])
+                    .env("OPENASR_TEST_CLI_PRECEDENCE", mode)
+                    .env(
+                        "OPENASR_GGML_BACKEND",
+                        if mode == "env" { "cpu" } else { "auto" },
+                    )
+                    .env_remove("OPENASR_MODEL")
+                    .env_remove("OPENASR_DOWNLOAD_SOURCE")
+                    .env_remove("OPENASR_MAX_NATIVE_SESSIONS_PER_MODEL");
+                if mode == "env" {
+                    child
+                        .env("OPENASR_MODEL", "whisper-large-v3-turbo")
+                        .env("OPENASR_DOWNLOAD_SOURCE", "china")
+                        .env("OPENASR_MAX_NATIVE_SESSIONS_PER_MODEL", "3");
+                }
+                let output = child.output().unwrap();
+                assert!(
+                    output.status.success()
+                        && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "{output:?}"
+                );
+            }
+            return;
+        };
+        let from_env = mode == "env";
+        assert_eq!(recommend_cli::backend_override(), from_env);
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let cards = vec![
+            test_card("whisper-small"),
+            test_card("whisper-tiny"),
+            test_card("whisper-large-v3-turbo"),
+        ];
+        let source = |s| openasr_core::DownloadSourcePref::parse_env_value(s).unwrap();
+        for saved in [false, true] {
+            let config = OpenAsrConfig {
+                default_model: saved.then(|| "whisper-tiny".to_string()),
+                download_source: source(if saved { "hf" } else { "auto" }),
+                ..OpenAsrConfig::default()
+            };
+            save_config(home, &config).unwrap();
+            let snapshot = || {
+                ["config.json", "default.json", "default-selection.json"]
+                    .map(|name| std::fs::read(home.join(name)).map_err(|err| err.kind()))
+            };
+            let before = snapshot();
+            assert!(before[0].is_ok());
+            for explicit in [false, true] {
+                let mut args = vec!["openasr", "serve"];
+                if explicit {
+                    args.extend([
+                        "--model",
+                        "whisper-small",
+                        "--max-native-sessions-per-model",
+                        "2",
+                    ]);
+                }
+                let Command::Serve {
+                    model,
+                    max_native_sessions_per_model,
+                    ..
+                } = parse_cli(args).unwrap().command
+                else {
+                    panic!("serve")
+                };
+                assert_eq!(
+                    max_native_sessions_per_model.get(),
+                    if explicit {
+                        2
+                    } else if from_env {
+                        3
+                    } else {
+                        1
+                    }
+                );
+                let mut args = vec!["openasr", "transcribe", "sample.wav"];
+                if explicit {
+                    args.extend(["-m", "whisper-small", "--jobs", "1"]);
+                }
+                let Command::Transcribe {
+                    model: file_model,
+                    jobs,
+                    ..
+                } = parse_cli(args).unwrap().command
+                else {
+                    panic!("transcribe")
+                };
+                assert_eq!(jobs, explicit.then_some(1));
+                assert_eq!(file_model, model);
+                if explicit || from_env || saved {
+                    let card = resolve_transcribe_model(&cards, model.as_deref(), home).unwrap();
+                    assert_eq!(
+                        card.id,
+                        if !explicit && !from_env {
+                            "whisper-tiny"
+                        } else if !explicit {
+                            "whisper-large-v3-turbo"
+                        } else {
+                            "whisper-small"
+                        }
+                    );
+                } else {
+                    assert!(model.is_none());
+                }
+                let effective =
+                    pull_cli::requested_source(&config, explicit.then_some("global")).unwrap();
+                assert_eq!(
+                    effective,
+                    if explicit {
+                        source("global")
+                    } else if from_env {
+                        source("china")
+                    } else {
+                        config.download_source.clone()
+                    }
+                );
+                assert_eq!(snapshot(), before);
+            }
+        }
     }
 
     #[test]
@@ -2417,14 +2664,14 @@ mod tests {
     }
 
     #[test]
-    fn validate_requested_language_defers_to_core_for_self_detect_and_unknown_refs() {
+    fn validate_requested_language_rejects_fixed_modes_but_defers_unknown_refs() {
         let catalog = local_test_catalog();
-        // Qwen self-detects (detect_implicit) and X-ASR is a fixed set
-        // (fixed_multilingual): both reject EVERY explicit code, so the early
-        // membership check stays out of the way and lets core's mode-specific
-        // message win -- even for an unadvertised code.
-        assert!(validate_requested_language(&catalog, "qwen3-asr-0.6b", "zz").is_ok());
-        assert!(validate_requested_language(&catalog, "xasr-zh-en", "zz").is_ok());
+        for id in ["qwen3-asr-0.6b", "xasr-zh-en"] {
+            for hint in ["en", "zz"] {
+                let error = validate_requested_language(&catalog, id, hint).unwrap_err();
+                assert!(error.to_string().contains("Omit --language"), "{error}");
+            }
+        }
         // A ref with no public catalog model resolves to nothing -> skip.
         assert!(validate_requested_language(&catalog, "not-a-real-model", "zz").is_ok());
     }

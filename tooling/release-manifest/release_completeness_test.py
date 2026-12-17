@@ -186,6 +186,27 @@ class ReleaseCompletenessTests(unittest.TestCase):
         self.assertEqual(extra, [])
         self.assertEqual(missing, [])
 
+    def test_missing_duplicate_or_substituted_provider_cannot_pass_a_count_check(self):
+        for provider in ("cuda", "hip", "vulkan"):
+            cell = next(r for r in MATRIX if r.get("provider") == provider and not r.get("experimental"))
+            extra = {**cell, "distribution": "cli", f"{provider}_gpu_target": "999"}
+            for changed in (MATRIX + [cell], MATRIX + [extra], [r for r in MATRIX if r != cell]):
+                with self.subTest(provider=provider), self.assertRaises(ValueError):
+                    completeness.backend_pack_names(changed)
+        names = completeness.backend_pack_names(MATRIX)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in names:
+                (root / name).touch()
+            completeness.require_backend_packs(root, names)
+            (root / "nested").mkdir()
+            (root / names[0]).rename(root / "nested" / names[0])
+            with self.assertRaisesRegex(completeness.CompletenessError, "nested"):
+                completeness.require_backend_packs(root, names)
+            (root / "nested" / names[0]).rename(root / "backend-pack-cuda-sm_999.json")
+            with self.assertRaisesRegex(completeness.CompletenessError, "unexpected=.*sm_999"):
+                completeness.require_backend_packs(root, names)
+
     def test_pack_names_cli_emits_the_21_required_backend_entries(self) -> None:
         names = completeness.backend_pack_names(MATRIX)
         self.assertEqual(len(names), 21)

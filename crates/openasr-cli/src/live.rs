@@ -138,6 +138,8 @@ pub(crate) async fn run_live(
             options.model,
             &config,
             &options.consent,
+            Default::default(),
+            false,
         )?;
     }
     let model_source = resolve_live_model_source(

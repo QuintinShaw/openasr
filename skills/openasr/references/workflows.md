@@ -18,7 +18,7 @@ before downloading. Obtain separate acceptance of any restricted license.
 ## Transcribing files
 
 ```bash
-openasr transcribe audio.wav --model whisper-small --offline --format json
+openasr transcribe audio.wav --offline --format json
 ```
 
 - Multiple inputs or a directory: pass several paths or a directory; supply
@@ -67,8 +67,7 @@ openasr align audio.wav --transcript script.txt --offline --format srt -o audio.
 ```
 
 Force-aligns a user-provided plain-text manuscript onto audio (no ASR).
-Requires the Qwen3-ForcedAligner pack. Without `--offline` the CLI can
-install it automatically. A request to align audio does not authorize a download.
+Requires the Qwen3-ForcedAligner pack. Confirm any missing pack before downloading. A request to align audio does not authorize a download.
 `--language` is optional (defaults to `en`); Japanese and
 Korean fail closed by language tag (`ja`/`jp`/`ko`/`kr`) and by script
 (hiragana/katakana/hangul) even if the hint is `en`. `-f` accepts the same

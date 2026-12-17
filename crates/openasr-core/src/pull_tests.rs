@@ -2357,8 +2357,11 @@ fn list_installed_packs_ignores_truncated_pack_with_record() {
     let target = PullTarget::from_resolved(&resolved).unwrap();
     let paths = pull_paths(temp.path(), &target).unwrap();
     ensure_storage_dir_within_root(temp.path(), &paths).unwrap();
-    fs::write(&paths.final_path, &bytes[..bytes.len() - 1]).unwrap();
+    // A writer rejects truncated objects. Simulate damage after publication.
+    fs::write(&paths.final_path, &bytes).unwrap();
     write_installed_record(&target, &paths).unwrap();
+    fs::write(&paths.final_path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(write_installed_record(&target, &paths).is_err());
 
     assert!(list_installed_packs(temp.path()).unwrap().is_empty());
 }
@@ -2372,8 +2375,11 @@ fn pull_rejects_truncated_immutable_object_without_replacing_it() {
     let paths = pull_paths(temp.path(), &target).unwrap();
     ensure_storage_dir_within_root(temp.path(), &paths).unwrap();
     let corrupt = bytes[..bytes.len() - 1].to_vec();
-    fs::write(&paths.final_path, &corrupt).unwrap();
+    // A writer rejects truncated objects. Simulate damage after publication.
+    fs::write(&paths.final_path, &bytes).unwrap();
     write_installed_record(&target, &paths).unwrap();
+    fs::write(&paths.final_path, &corrupt).unwrap();
+    assert!(write_installed_record(&target, &paths).is_err());
     let mut client = FakeClient::with_responses(vec![ResponseSpec {
         status: 200,
         body: bytes,
@@ -3625,6 +3631,48 @@ fn install_backend_pack_downloads_verifies_and_extracts() {
 }
 
 #[test]
+fn verified_shared_runtime_can_repair_a_marker_but_not_reuse_a_damaged_plugin() {
+    let home = tempfile::tempdir().unwrap();
+    let plugin = minimal_pe_bytes();
+    let archive = tensile_zip_bytes();
+    let pack = hip_pack_resolved(&plugin, &archive);
+    let mut client = FakeClient::with_responses(vec![
+        ResponseSpec {
+            status: 200,
+            body: plugin,
+        },
+        ResponseSpec {
+            status: 200,
+            body: archive,
+        },
+    ]);
+    let installed =
+        install_backend_pack_with_client(&pack, home.path(), &mut client, |_| {}).unwrap();
+    cached_backend_runtime_objects(&pack, home.path()).unwrap();
+    let link = home.path().join("other.dll");
+    fs::hard_link(installed.dir.join(&installed.plugin_filename), &link).unwrap();
+    let mut allowed = BTreeSet::new();
+    let plan = backend_download_plan(home.path(), &pack, Some(&mut allowed), Some(0)).unwrap();
+    assert_eq!(plan.required_download_bytes, 0);
+    assert!(allowed.is_empty());
+    fs::remove_file(link).unwrap();
+    fs::write(installed.dir.join("backend.json"), b"invalid").unwrap();
+    assert!(read_and_verify_installed_backend(&installed.dir, &pack).is_err());
+    let plan = backend_download_plan(home.path(), &pack, Some(&mut allowed), Some(0)).unwrap();
+    assert_eq!(plan.required_download_bytes, 0);
+    assert!(allowed.is_empty());
+    let mut offline = FakeClient::with_responses(Vec::new());
+    install_backend_pack_with_client(&pack, home.path(), &mut offline, |_| {}).unwrap();
+    read_and_verify_installed_backend(&installed.dir, &pack).unwrap();
+
+    fs::write(installed.dir.join(installed.plugin_filename), b"invalid").unwrap();
+    let plan = backend_download_plan(home.path(), &pack, Some(&mut allowed), Some(0)).unwrap();
+    assert_eq!(plan.required_download_bytes, plan.plugin_bytes);
+    assert_eq!(allowed, BTreeSet::from([pack.files[0].sha256.clone()]));
+    assert!(read_and_verify_installed_backend(&installed.dir, &pack).is_err());
+}
+
+#[test]
 fn install_backend_pack_rechecks_min_cli_version_before_writing_or_downloading() {
     let home = tempfile::tempdir().unwrap();
     let plugin = minimal_pe_bytes();
@@ -3825,7 +3873,7 @@ fn backend_pack_download_plan_accounts_for_fresh_cached_and_partial_bytes() {
     // A mirror may restart an interrupted transfer, so the consent prompt
     // covers the whole DLL even while the progress estimate credits a prefix.
     let mut allowed = BTreeSet::new();
-    let bound = backend_download_plan(home.path(), &next, Some(&mut allowed)).unwrap();
+    let bound = backend_download_plan(home.path(), &next, Some(&mut allowed), None).unwrap();
     assert_eq!(bound.required_plugin_bytes, plugin.len() as u64);
     assert_eq!(bound.required_vendor_bytes, 0);
     assert_eq!(allowed, BTreeSet::from([next.files[0].sha256.clone()]));
@@ -6958,4 +7006,108 @@ fn signed_url_chain_does_not_fall_back_after_a_client_400() {
         vec![urls[0].clone()],
         "400 must fail closed on the first signed URL"
     );
+}
+
+#[test]
+fn model_and_capability_updates_preserve_the_last_verified_pack() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let asr = tiny_pack_bytes();
+    let speaker = tiny_redimnet_pack_bytes();
+    let mut capability = resolved_for(&speaker);
+    capability.model_id = "redimnet2-b6-cn".into();
+    capability.quant = "fp16".into();
+    capability.suffix = "fp16".into();
+    capability.pull = "redimnet2-b6-cn:fp16".into();
+    capability.requested = capability.pull.clone();
+    capability.filename = "redimnet2-b6-cn-fp16.oasr".into();
+    capability.url = format!(
+        "https://huggingface.co/OpenASR/redimnet2-b6-cn/resolve/{}/{}",
+        capability.hf_revision, capability.filename
+    );
+    let catalog = capability_pack_catalog_for_resolved(&capability);
+    let capability = resolve_catalog_pull(
+        &catalog,
+        &CatalogPullRequest {
+            reference: capability.pull,
+            quant: None,
+            size: None,
+        },
+    )
+    .unwrap();
+    for (mut target, bytes) in [(resolved_for(&asr), asr), (capability, speaker.clone())] {
+        let client = || {
+            FakeClient::with_responses(vec![ResponseSpec {
+                status: 200,
+                body: bytes.clone(),
+            }])
+        };
+        let mut contended = false;
+        let old = pull_model_pack_with_client(
+            &target,
+            home,
+            &mut client(),
+            PullOptions::for_tests(),
+            |event| {
+                if matches!(event, PullProgress::Downloading { .. }) && !contended {
+                    let err = pull_model_pack_with_client(
+                        &target,
+                        home,
+                        &mut client(),
+                        PullOptions::for_tests(),
+                        |_| {},
+                    )
+                    .unwrap_err();
+                    assert!(matches!(err, PullError::LockHeld { .. }));
+                    contended = true;
+                }
+            },
+        )
+        .unwrap();
+        assert!(contended);
+        target.sha256 = "0".repeat(64);
+        let paths = paths_for(home, &target);
+        for cancel in [true, false] {
+            let interrupt = std::cell::Cell::new(false);
+            let err = pull_model_pack_with_client_and_cancel(
+                &target,
+                home,
+                &mut client(),
+                PullOptions::for_tests(),
+                |event| {
+                    if matches!(event, PullProgress::Downloading { .. }) {
+                        let remove =
+                            crate::default_selection::uninstall(home, &old.pull, None, None);
+                        assert!(
+                            matches!(
+                                remove,
+                                Err(crate::default_selection::DefaultSelectionError::Pull(
+                                    PullError::LockHeld { .. }
+                                ))
+                            ),
+                            "concurrent removal: {remove:?}"
+                        );
+                        interrupt.set(cancel);
+                    }
+                },
+                || interrupt.get(),
+                || false,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                (cancel, err),
+                (true, PullError::Canceled { .. }) | (false, PullError::ShaMismatch { .. })
+            ));
+            assert!(!paths.partial_path.exists() && !paths.partial_meta_path.exists());
+            assert_eq!(find_installed_pack(home, &old.pull).unwrap().unwrap(), old);
+            assert_eq!(fs::read(&old.path).unwrap(), bytes);
+        }
+    }
+    remove_model_pack(home, "moonshine-tiny:q8")
+        .unwrap()
+        .unwrap();
+    let packs = list_installed_packs(home).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(packs[0].pull, "redimnet2-b6-cn:fp16");
+    assert_eq!(fs::read(&packs[0].path).unwrap(), speaker);
 }

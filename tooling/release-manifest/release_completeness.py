@@ -21,6 +21,7 @@ import gh_release
 from backend_catalog import release_activation
 import qualification_manifest
 import release_metadata as metadata
+import windows_shared_plugin
 
 MATRIX_PATH = Path(__file__).resolve().parent / "release_binaries_matrix.json"
 LOCK_ASSET_SUFFIX = "-qualification-mutation.lock"
@@ -67,18 +68,37 @@ def optional_experimental_archives(version: str, matrix: list[dict[str, Any]]) -
 
 
 def backend_pack_names(matrix: list[dict[str, Any]]) -> list[str]:
+    # The compiler's reviewed logical targets are the release contract too.
+    # Validate them before downloads, even when no DLLs are being built.
+    for provider in ("cuda", "hip"):
+        windows_shared_plugin.plan(provider, matrix)
     names: list[str] = []
     for row in matrix:
         if not isinstance(row, dict) or row.get("experimental"):
             continue
         provider = row.get("provider")
+        if provider in ("cuda", "hip", "vulkan") and row.get("distribution") != "plugin":
+            raise CompletenessError(f"unexpected non-plugin {provider} backend entry")
         if provider == "cuda":
             names.append(f"backend-pack-cuda-sm_{row['cuda_gpu_target']}.json")
         elif provider == "hip":
             names.append(f"backend-pack-hip-{row['hip_gpu_target']}.json")
-        elif provider == "vulkan" and row.get("distribution") == "plugin":
+        elif provider == "vulkan":
             names.append("backend-pack-vulkan-generic.json")
+    if names.count("backend-pack-vulkan-generic.json") != 1 or len(names) != len(set(names)):
+        raise CompletenessError("expected unique backend entries and one generic Vulkan plugin")
     return names
+
+
+def require_backend_packs(root: Path, names: list[str]) -> None:
+    expected = set(names)
+    actual = {str(p.relative_to(root)) for p in root.rglob("backend-pack-*.json")}
+    invalid = sorted(name for name in actual if not (root / name).is_file() or (root / name).is_symlink())
+    if expected != actual or invalid:
+        raise CompletenessError(
+            f"backend pack mismatch: missing={sorted(expected - actual)} "
+            f"unexpected={sorted(actual - expected)} invalid={invalid}"
+        )
 
 
 def _payload_filenames(entry: dict[str, Any], source: str) -> list[str]:
@@ -132,6 +152,12 @@ def verify_publication_subjects(
 
 def verified_backend_payloads(version: str, pack_dir: Path, expected_commit: str | None = None) -> list[str]:
     """Verify one signed multi-subject statement, then bind every entry and payload."""
+    anchor = pack_dir / backend_pack_names(load_matrix())[0]
+    subjects = verified_build_subjects(version, pack_dir, expected_commit, anchor)
+    return backend_payload_names(version, pack_dir, subjects)
+
+
+def verify_tag(version: str, expected_commit: str | None) -> str:
     tag = f"v{version}"
     repo = qualification_manifest.ATTESTATION_REPOSITORY
     ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"]))["object"]
@@ -144,17 +170,24 @@ def verified_backend_payloads(version: str, pack_dir: Path, expected_commit: str
         raise CompletenessError(f"{tag} must point directly to a commit")
     if expected_commit is not None and target["sha"] != expected_commit:
         raise CompletenessError(f"{tag} moved after the workflow resolved it")
+    return target["sha"]
+
+
+def verified_build_subjects(version: str, pack_dir: Path, expected_commit: str | None,
+                            anchor: Path) -> dict[str, str]:
+    commit = verify_tag(version, expected_commit)
+    tag = f"v{version}"
+    repo = qualification_manifest.ATTESTATION_REPOSITORY
     bundle = f"openasr-{version}-build-provenance.bundle.json"
     gh_release.download_asset(tag, bundle, pack_dir, repository=repo)
-    anchor = pack_dir / backend_pack_names(load_matrix())[0]
     verified = json.loads(subprocess.check_output([
         "gh", "attestation", "verify", str(anchor), "--repo", repo,
         "--signer-workflow", qualification_manifest.ATTESTATION_SIGNER_WORKFLOW,
-        "--source-digest", target["sha"], "--deny-self-hosted-runners",
+        "--source-digest", commit, "--deny-self-hosted-runners",
         "--predicate-type", qualification_manifest.ATTESTATION_PREDICATE_TYPE,
         "--bundle", str(pack_dir / bundle), "--format", "json",
     ]))
-    return backend_payload_names(version, pack_dir, verified_subjects(verified))
+    return verified_subjects(verified)
 
 
 def backend_payload_names(version: str, pack_dir: Path, subjects: dict[str, str]) -> list[str]:
@@ -301,6 +334,7 @@ def main() -> int:
 
     packs = sub.add_parser("pack-names")
     packs.add_argument("--matrix", type=Path, default=MATRIX_PATH)
+    packs.add_argument("--pack-dir", type=Path)
 
     compare = sub.add_parser("compare")
     compare.add_argument("--version", required=True)
@@ -321,7 +355,10 @@ def main() -> int:
             check_locked_layout(args.tag, args.repository, args.root, args.token, publishing=args.publishing)
             return 0
         if args.command == "pack-names":
-            _emit_lines(backend_pack_names(load_matrix(args.matrix)))
+            names = backend_pack_names(load_matrix(args.matrix))
+            if args.pack_dir is not None:
+                require_backend_packs(args.pack_dir, names)
+            _emit_lines(names)
             return 0
 
         matrix = load_matrix(args.matrix)

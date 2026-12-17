@@ -2100,6 +2100,115 @@ fn native_phrase_bias_capability_for_adapter(
 /// tracks additionally need the active recording-level segmenter.
 pub(crate) const NATIVE_DIARIZATION_UNAVAILABLE_REASON: &str = "Voice ID needs the ReDimNet2-B6 speaker-embedder pack (redimnet2-b6-cn) for acoustic identity. Models that do not separate speakers themselves also need an active local speaker segmenter pack (pyannote-segmentation-3.0, or an installed optional provider selected by the global policy); install the required Voice ID packs or omit diarize=true.";
 
+/// The same recording can request both labelled speakers and subtitles.
+/// Resolve their shared requirements once, without starting an executor.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecordingRequirements {
+    pub diarize: bool,
+    pub alignment: bool,
+    pub segmenter: crate::config::VoiceIdSegmenterPreference,
+    pub embedder: crate::config::VoiceIdEmbedderPreference,
+}
+
+pub(super) fn recording_embedder_installed(
+    preference: crate::config::VoiceIdEmbedderPreference,
+) -> Result<bool, BackendError> {
+    crate::diarize::embed::selected_embedder_pack(preference)
+        .map(|pack| pack.is_some())
+        .map_err(|reason| BackendError::NativeFailClosed { reason })
+}
+
+impl RecordingRequirements {
+    /// The Desktop catalog is read before the daemon starts. Project the same
+    /// roles by compiled family without reparsing or changing its signed bytes.
+    pub fn roles_by_family(
+        &self,
+    ) -> std::collections::BTreeMap<&'static str, Vec<crate::CatalogCapabilityRole>> {
+        crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+            .descriptors()
+            .iter()
+            .map(|family| {
+                (
+                    family.identity.catalog_family_id,
+                    self.roles(Some(&family.ggml_family_adapter_descriptor())),
+                )
+            })
+            .collect()
+    }
+
+    /// Preview a catalog entry using this build's architecture declarations.
+    /// Never trust stale catalog claims of native speaker or word timing.
+    pub fn roles_for_model(
+        &self,
+        model: &crate::CatalogModel,
+    ) -> Vec<crate::CatalogCapabilityRole> {
+        self.roles(crate::NativeExecutionServices::preview_file_family(model).as_ref())
+    }
+
+    fn roles(
+        &self,
+        family: Option<&GgmlFamilyAdapterDescriptor>,
+    ) -> Vec<crate::CatalogCapabilityRole> {
+        use crate::CatalogCapabilityRole::*;
+        let mut roles = Vec::new();
+        let mut alignment = self.alignment;
+        if self.diarize {
+            roles.push(SpeakerEmbedder);
+            if !family.is_some_and(|f| f.speaker_segmentation.is_in_decoder()) {
+                roles.push(SpeakerSegmenter);
+                alignment |= !family.is_some_and(|f| {
+                    f.word_timestamp_source == crate::arch::WordTimestampSource::Native
+                });
+            }
+        }
+        if alignment {
+            roles.push(ForcedAligner);
+        }
+        roles
+    }
+
+    /// A verified installed pack takes precedence over a catalog preview.
+    /// This check only plans downloads. Execution still verifies each pack.
+    pub fn missing(
+        &self,
+        path: Option<&Path>,
+        preview: Option<&crate::CatalogModel>,
+    ) -> Result<Vec<crate::CatalogCapabilityRole>, BackendError> {
+        use crate::CatalogCapabilityRole::*;
+        let adapter = if self.diarize {
+            path.and_then(native_runtime_model_adapter_for_path)
+        } else {
+            None
+        };
+        let mut roles = match (path, preview) {
+            (None, Some(model)) => self.roles_for_model(model),
+            _ => self.roles(adapter.as_ref().map(|a| &a.descriptor)),
+        };
+        let has_embedder = self.diarize && recording_embedder_installed(self.embedder)?;
+        let segmenter = roles
+            .contains(&SpeakerSegmenter)
+            .then(|| crate::diarize::segment::selected_segmenter_pack(self.segmenter))
+            .flatten();
+        if let Some((_, path)) = &segmenter
+            && !path.is_file()
+        {
+            return Err(BackendError::NativeFailClosed {
+                reason: format!(
+                    "The selected speaker segmenter is unavailable: {}",
+                    path.display()
+                ),
+            });
+        }
+        roles.retain(|role| match role {
+            SpeakerEmbedder => !has_embedder,
+            SpeakerSegmenter => segmenter.is_none(),
+            ForcedAligner => !crate::word_timestamp_forced_aligner_available(),
+            _ => true,
+        });
+        Ok(roles)
+    }
+}
+
 /// Voice ID capability for a runtime pack: ReDim must be installed for every
 /// source, and a family without in-decoder speaker tracks also needs the full
 /// external segment/embed/cluster pipeline.
@@ -3989,16 +4098,26 @@ mod tests {
             ),
         )
         .unwrap();
+        // Windows disallows truncating a live mapping (ERROR_USER_MAPPED_FILE).
+        // Keep both proofs alive and publish each new generation at the same path.
+        #[cfg(windows)]
+        {
+            fs::rename(&pack_path, temp.path().join("first.oasr")).unwrap();
+            fs::rename(&replacement_path, &pack_path).unwrap();
+        }
+        #[cfg(not(windows))]
         fs::write(&pack_path, fs::read(&replacement_path).unwrap()).unwrap();
         let (_, replaced) = batch.verified_pack_for_path(&pack_path).unwrap();
         assert!(
             !Arc::ptr_eq(&first, &replaced),
-            "an in-place generation change must not reuse the earlier proof"
+            "a generation change must not reuse the earlier proof"
         );
         assert_ne!(first_content_id, replaced.content_id());
 
         let invalid_path = temp.path().join("invalid.oasr");
         fs::write(&invalid_path, b"GGUFnot-a-complete-runtime-pack").unwrap();
+        #[cfg(windows)]
+        fs::rename(&pack_path, temp.path().join("second.oasr")).unwrap();
         fs::rename(&invalid_path, &pack_path).unwrap();
         let error = batch
             .verified_pack_for_path(&pack_path)

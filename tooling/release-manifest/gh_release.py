@@ -107,6 +107,7 @@ def curl_download(
     dest.parent.mkdir(parents=True, exist_ok=True)
     command = [
         "curl",
+        "-q",
         "-fL",
         "--http1.1",
         "--connect-timeout",
@@ -122,8 +123,15 @@ def curl_download(
         "-o",
         str(dest),
     ]
+    # Disable user curlrc and keep credentials out of argv on every retry.
+    lines = []
     for key, value in headers or []:
-        command.extend(["-H", f"{key}: {value}"])
+        if any(char in key or char in value for char in "\r\n\0"):
+            raise ValueError("invalid HTTP header")
+        lines.append(f"{key}: {value}\n")
+    if lines:
+        command.extend(["-H", "@-"])
+    payload = "".join(lines).encode() if lines else None
     command.append(url)
     last_error: BaseException | None = None
     for attempt in range(1, attempts + 1):
@@ -134,7 +142,7 @@ def curl_download(
         )
         dest.unlink(missing_ok=True)
         try:
-            subprocess.run(command, check=True, timeout=timeout_seconds + 60)
+            subprocess.run(command, input=payload, check=True, timeout=timeout_seconds + 60)
             if dest.is_file() and dest.stat().st_size > 0:
                 return
             last_error = DownloadError(f"empty download: {url}")
@@ -144,7 +152,6 @@ def curl_download(
             break
         time.sleep(min(2**attempt, 16))
     assert last_error is not None
-    # A subprocess exception contains curl headers, including authorization.
     raise DownloadError(f"failed to download {dest.name} after {attempts} attempts ({type(last_error).__name__})") from None
 
 
@@ -302,12 +309,9 @@ def _dispatch(argv: list[str]) -> None:
 
     import release_completeness
 
-    download_assets(
-        args.tag,
-        release_completeness.backend_pack_names(release_completeness.load_matrix()),
-        args.dest,
-        repository=args.repo,
-    )
+    names = release_completeness.backend_pack_names(release_completeness.load_matrix())
+    download_assets(args.tag, names, args.dest, repository=args.repo)
+    release_completeness.require_backend_packs(args.dest, names)
 
 
 def main(argv: list[str] | None = None) -> int:

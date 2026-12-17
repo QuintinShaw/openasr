@@ -23,8 +23,8 @@ def plan(provider, rows, *, cuda_control=None):
     logical = sorted(
         row[f"{provider}_gpu_target"]
         for row in rows
-        if row.get("provider") == provider and row["distribution"] == "plugin"
-        and not row.get("experimental")
+        if not row.get("experimental") and row.get("provider") == provider
+        and row.get("distribution") == "plugin"
     )
     if provider == "cuda":
         if logical != sorted(["75", "80", "86", "89", "90", "120"]):

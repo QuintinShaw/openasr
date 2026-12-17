@@ -149,6 +149,7 @@ pub(crate) struct BatchRunContext<'a> {
     pub(crate) longform: Option<openasr_core::LongFormOptions>,
     pub(crate) diarize: bool,
     pub(crate) voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference,
+    pub(crate) voice_id_segmenter: openasr_core::config::VoiceIdSegmenterPreference,
     pub(crate) speakers: Option<u8>,
     pub(crate) language: Option<String>,
     pub(crate) task: Option<TranscriptionTask>,
@@ -230,8 +231,7 @@ pub(crate) struct PhraseBiasCliOptions {
 /// own decode-time word timestamps (free, every native family); `=aligned`
 /// additionally refines them by running the finished transcript and full
 /// audio back through the installed Qwen3-ForcedAligner-0.6B capability pack
-/// (native backend only; the pack is not auto-downloaded silently -- passing
-/// `=aligned` is itself the consent to install it, mirroring `--diarize`).
+/// (native backend only, download requires confirmation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "kebab-case")]
 pub(crate) enum WordTimestampsMode {
@@ -494,6 +494,7 @@ pub(crate) enum Command {
     },
     /// Transcribe one or more audio files (or directories of audio).
     #[command(visible_alias = "t")]
+    #[command(after_help = "Use --help for all options and advanced controls.")]
     Transcribe {
         /// Audio file(s) or directories. A single file prints to stdout (or
         /// `--output`); multiple inputs or a directory write one transcript per
@@ -512,14 +513,14 @@ pub(crate) enum Command {
         #[arg(long, value_parser = parse_backend_kind, hide = true)]
         backend: Option<BackendKind>,
         /// Path to an existing ffmpeg binary for preparing recognized non-WAV inputs with the native backend.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         ffmpeg_bin: Option<PathBuf>,
         /// Label segments with anonymous speakers (SPEAKER_00, SPEAKER_01, ...).
-        /// May install the required speaker-diarization capability pack if missing.
+        /// Missing speaker packs require download approval.
         #[arg(long)]
         diarize: bool,
         /// Force an exact speaker count during diarization clustering.
-        #[arg(long, requires = "diarize", value_parser = clap::value_parser!(u8).range(1..))]
+        #[arg(hide_short_help = true, long, requires = "diarize", value_parser = clap::value_parser!(u8).range(1..))]
         speakers: Option<u8>,
         /// Skip punctuation restoration for models whose transcripts are
         /// honestly unpunctuated (e.g. dolphin). Punctuation restoration is
@@ -527,7 +528,7 @@ pub(crate) enum Command {
         /// catalog `emits_punctuation` capability is `false` and the
         /// FireRedPunc capability pack is installed; this flag opts out even
         /// then. Never installs anything either way.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         no_punctuate: bool,
         /// Request per-word timestamps (rendered in json/verbose_json and
         /// word-timed VTT output). Bare flag (or `=approximate`) uses the
@@ -537,12 +538,12 @@ pub(crate) enum Command {
         #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "approximate")]
         word_timestamps: Option<WordTimestampsMode>,
         /// Local `.oasr` runtime pack file for native backend transcription.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         model_pack: Option<PathBuf>,
         /// Local `.oadp` adapter pack (unsigned, base-bound). Fails closed when
         /// it does not match the executing base pack exactly or the selected
         /// family has no concrete adapter binding strategy.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         adapter: Option<PathBuf>,
         /// Write to a file for one input and one format (default: stdout).
         /// With multiple formats, this is a directory (default: beside the input).
@@ -551,7 +552,7 @@ pub(crate) enum Command {
         output: Option<PathBuf>,
         /// With multiple inputs, keep going on per-file errors and report them
         /// at the end instead of stopping at the first failure.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         continue_on_error: bool,
         /// Maximum number of files to run together on a compatible native
         /// executor. Use 1 for serial execution. Requires multiple inputs.
@@ -559,9 +560,9 @@ pub(crate) enum Command {
         jobs: Option<u8>,
         /// Print run timing (elapsed, audio duration, real-time factor) instead
         /// of the transcript. Single input only.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         benchmark: bool,
-        /// Download a missing model without the interactive confirmation
+        /// Approve missing model and capability downloads without prompting
         /// (also set by OPENASR_ASSUME_YES).
         #[arg(long, short = 'y')]
         yes: bool,
@@ -578,7 +579,7 @@ pub(crate) enum Command {
     },
     /// Force-align a user-provided plain-text transcript onto audio and emit a
     /// timed timeline (JSON / SRT / VTT). Requires the Qwen3-ForcedAligner
-    /// pack; this command is itself the consent to install it unless `--offline`.
+    /// pack. Confirm the download or install it separately before running offline.
     Align(AlignCliArgs),
     /// Run the committed performance suite (RTF + peak RSS + WER) and gate
     /// against a baseline.
@@ -613,6 +614,7 @@ pub(crate) enum Command {
         run_single_entry: Option<String>,
     },
     /// Capture microphone or system audio and print final-per-utterance live captions.
+    #[command(after_help = "Use --help for all options and advanced controls.")]
     Live {
         /// Audio source: mic for the default input device, system for loopback/system audio.
         #[arg(long, value_parser = live::parse_live_source, default_value = "mic")]
@@ -627,7 +629,7 @@ pub(crate) enum Command {
         ///
         /// Near-real-time pacing means one hour of audio takes roughly one hour of wall-clock time.
         /// OpenASR feeds fixed-duration frames from this file instead of capturing from microphone.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         input_file: Option<PathBuf>,
         /// Model id from the registry.
         #[arg(long, short = 'm', env = "OPENASR_MODEL")]
@@ -636,7 +638,7 @@ pub(crate) enum Command {
         #[arg(long, value_parser = parse_backend_kind, hide = true)]
         backend: Option<BackendKind>,
         /// Local `.oasr` runtime pack file for native backend live transcription.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         model_pack: Option<PathBuf>,
         /// Output format: text or jsonl.
         #[arg(long, default_value = "text", value_parser = live::parse_live_output_format)]
@@ -645,34 +647,34 @@ pub(crate) enum Command {
         #[arg(long)]
         max_seconds: Option<u64>,
         /// Stop after this many completed utterances.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         max_utterances: Option<usize>,
         /// Realtime frame duration in milliseconds: 10, 20, or 30.
-        #[arg(long, default_value_t = 20)]
+        #[arg(hide_short_help = true, long, default_value_t = 20)]
         frame_duration_ms: u32,
         /// Required speech duration before VAD starts an utterance.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         speech_start_ms: Option<u32>,
         /// Required silence duration before VAD closes an utterance.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         speech_stop_ms: Option<u32>,
         /// Audio kept before VAD speech start.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         pre_roll_ms: Option<u32>,
         /// Maximum utterance duration before forced close.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         max_utterance_ms: Option<u32>,
         /// Initial no-speech timeout.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         no_speech_timeout_ms: Option<u32>,
         /// Energy threshold for the MVP VAD.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         energy_threshold: Option<f32>,
         /// Minimum interval between partial snapshot emissions.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         partial_interval_ms: Option<u64>,
         /// Sliding-window duration for partial snapshot audio.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         partial_window_ms: Option<u32>,
         /// Save finalized live transcript history at session end.
         ///
@@ -680,39 +682,39 @@ pub(crate) enum Command {
         #[arg(long)]
         save: Option<PathBuf>,
         /// Join finalized caption segments into one paragraph when exporting with --save.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         save_join_segments: bool,
         /// Suggest a conservative title from transcript text when exporting with --save.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         save_suggest_title: bool,
         /// Update this local text file for OBS Text Source "Read from file" prototype.
         #[arg(long)]
         obs_text_file: Option<PathBuf>,
         /// Max finalized/revised lines to keep in OBS text file updates.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         obs_max_lines: Option<usize>,
         /// Clear OBS text file on live session start.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         obs_clear_on_start: bool,
         /// Clear OBS text file on live session stop.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         obs_clear_on_stop: bool,
         /// Write a local Markdown live session note prototype on stop.
         #[arg(long)]
         markdown_note: Option<PathBuf>,
         /// Append Markdown session note content instead of replacing the file.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         markdown_append: bool,
         /// Override Markdown session note title.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         markdown_title: Option<String>,
         /// Suggest a conservative Markdown note title from transcript text.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         markdown_suggest_title: bool,
         /// Accepted for consistency; live temp WAV utterances normally do not require ffmpeg.
-        #[arg(long)]
+        #[arg(hide_short_help = true, long)]
         ffmpeg_bin: Option<PathBuf>,
-        /// Download a missing model without the interactive confirmation
+        /// Approve missing model and capability downloads without prompting
         /// (also set by OPENASR_ASSUME_YES).
         #[arg(long, short = 'y')]
         yes: bool,
@@ -839,6 +841,9 @@ pub(crate) enum BackendPluginCommand {
     },
     /// Check local GPU eligibility and required bytes without downloading.
     DescribeProvider {
+        /// Allow a previous local HIP check to estimate the initial transfer.
+        #[arg(long)]
+        preview: bool,
         #[arg(value_parser = ["cuda", "hip", "vulkan"])]
         provider: String,
     },

@@ -72,8 +72,7 @@ use openasr_core::{
     load_local_catalog_file_with_identity, load_model_catalog, model_install_license_decision,
     native_runtime_realtime_capabilities_for_path,
     native_runtime_transcription_capabilities_for_path, openasr_home,
-    remove_model_pack_with_execution_services, resolve_catalog_model_pack_from_path,
-    resolve_catalog_pull, resolve_installed_pack_reference,
+    resolve_catalog_model_pack_from_path, resolve_catalog_pull, resolve_installed_pack_reference,
     resolve_installed_pack_reference_with_catalog, resolve_launch_pack, resolve_runtime_catalog,
     runtime_registry,
 };
@@ -106,7 +105,7 @@ const MIN_FREE_DISK_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 // upload to its temp file: frequent enough to catch a disk filling up
 // mid-upload, infrequent enough that the statvfs probe doesn't dominate I/O.
 const DISK_SPACE_CHECK_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
-const SERVER_INSTANCE_TOKEN_ENV: &str = "OPENASR_SERVER_INSTANCE_TOKEN";
+use openasr_core::backend_distribution::SERVER_INSTANCE_TOKEN_ENV;
 const MAX_CONCURRENT_PULL_JOBS_PER_HOME: usize = 1;
 const PULL_JOB_PROGRESS_PERSIST_INTERVAL_BYTES: u64 = 8 * 1024 * 1024;
 const PULL_JOB_PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(1);

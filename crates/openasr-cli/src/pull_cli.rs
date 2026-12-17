@@ -1,23 +1,28 @@
 use std::{path::Path, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use openasr_core::{
     CatalogPullRequest, DEFAULT_MODEL_BOOTSTRAP_QUANT, DEFAULT_MODEL_ID, DownloadSourcePref,
     InstalledPack, LaunchPackRequest, LicenseClass, ModelCatalog, ModelInstallLicenseDecision,
     NativeExecutionServices, OpenAsrConfig, PullModelPackRequest, QuantPreference,
     ResolvedCatalogPull, host_quant_recommendation_profile,
     install_model_pack_from_path_with_execution_services, list_installed_packs, load_config,
-    model_install_license_decision, openasr_home, remove_model_pack_with_execution_services,
-    resolve_catalog_pull_with_profile, resolve_chain, resolve_launch_pack,
+    model_install_license_decision, openasr_home, resolve_catalog_pull_with_profile, resolve_chain,
+    resolve_launch_pack,
 };
 
 use crate::PullCommandOptions;
 use crate::consent::{self, CliExit, ExitCode, PullConsent};
 
-fn install_without_selection(
-    installer: impl FnOnce() -> Result<InstalledPack>,
-) -> Result<InstalledPack> {
-    installer()
+pub(crate) fn requested_source(
+    config: &OpenAsrConfig,
+    source: Option<&str>,
+) -> Result<DownloadSourcePref> {
+    Ok(match source {
+        Some(value) => DownloadSourcePref::parse_env_value(value)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported download source '{value}'"))?,
+        None => config.effective_download_source(),
+    })
 }
 
 pub(crate) fn pull(
@@ -53,32 +58,16 @@ pub(crate) fn pull(
 
     ensure_explicit_pull_license_acceptance(&resolved, options.accept_license)?;
 
-    let mut reporter = crate::progress::PullReporter::new(&resolved.pull);
-    let progress = |event| reporter.on(event);
-
-    let source_pref = match options.source {
-        Some(source) => DownloadSourcePref::parse_env_value(source)
-            .ok_or_else(|| anyhow::anyhow!("Unsupported download source '{source}'"))?,
-        None => config.effective_download_source(),
-    };
+    let source_pref = requested_source(&config, options.source)?;
     let source_chain = resolve_chain(&source_pref);
 
-    let installed = install_without_selection(|| {
-        if let Some(path) = options.from {
-            Ok(install_model_pack_from_path_with_execution_services(
-                &resolved,
-                path,
-                &home,
-                Some(native_execution_services.as_ref()),
-                progress,
-            )?)
-        } else {
-            Ok(PullModelPackRequest::new(&resolved, &home)
-                .execution_services(native_execution_services.as_ref())
-                .sources(&source_chain)
-                .execute(progress)?)
-        }
-    })?;
+    let installed = install_without_selection(
+        native_execution_services,
+        &resolved,
+        &home,
+        &source_chain,
+        options.from,
+    )?;
 
     let status = install_status(&catalog, &installed.model_id, &installed.pull);
     eprintln!("{status}");
@@ -166,9 +155,33 @@ pub(crate) fn automatic_pull_license_refusal(resolved: &ResolvedCatalogPull) -> 
 
 pub(crate) fn list_installed(json: bool, services: &Arc<NativeExecutionServices>) -> Result<()> {
     let home = openasr_home()?;
-    let packs = list_installed_packs(home)?;
+    let packs = list_installed_packs(&home)?;
     if json {
-        println!("{}", serde_json::to_string(&packs)?);
+        // Inventory remains available for legacy installs and offline hosts.
+        // Enrich only exact public bytes from a verified local catalog.
+        let mut rows = serde_json::to_value(&packs)?;
+        if !packs.is_empty() {
+            let catalog =
+                crate::catalog_cli::load_cli_model_catalog_for_run(&home, true).and_then(|local| {
+                    match local {
+                        Some(catalog) => Ok(catalog),
+                        None => Ok(openasr_core::load_embedded_signed_catalog(&home)?),
+                    }
+                });
+            if let Ok(catalog) = catalog {
+                for (i, pack) in packs.iter().enumerate() {
+                    if let Some(model) = catalog
+                        .models
+                        .iter()
+                        .find(|m| m.public && m.installed_variant(pack).is_some())
+                    {
+                        rows[i]["kind"] = serde_json::to_value(model.kind)?;
+                        rows[i]["languages"] = serde_json::to_value(&model.languages)?;
+                    }
+                }
+            }
+        }
+        println!("{rows}");
         return Ok(());
     }
     if packs.is_empty() {
@@ -193,11 +206,13 @@ pub(crate) fn remove_installed(
     id: &str,
 ) -> Result<()> {
     let home = openasr_home()?;
-    match remove_model_pack_with_execution_services(
-        home,
+    let (removed, _) = openasr_core::default_selection::uninstall(
+        &home,
         id,
+        None,
         Some(native_execution_services.as_ref()),
-    )? {
+    )?;
+    match removed {
         Some(pack) => {
             println!("Removed {}", pack.pull);
             Ok(())
@@ -228,6 +243,8 @@ pub(crate) fn ensure_asr_model_installed(
     model: Option<&str>,
     config: &OpenAsrConfig,
     consent: &PullConsent,
+    requirements: openasr_core::RecordingRequirements,
+    json: bool,
 ) -> Result<()> {
     let home = openasr_home()?;
     let model_ref = match model {
@@ -277,127 +294,255 @@ pub(crate) fn ensure_asr_model_installed(
         return Ok(());
     }
 
-    if consent.offline {
-        return Err(CliExit::new(
+    let preview = preview_only(consent);
+    let unavailable = |error: anyhow::Error| {
+        CliExit::new(
             ExitCode::ModelNotInstalled,
             format!(
-                "Model '{model_ref}' is not installed and OpenASR is offline.\nRun: openasr pull {model_ref}"
+                "Model '{model_ref}' is not installed{}: {error}\nRun: openasr pull {model_ref}",
+                if consent.offline {
+                    " and OpenASR is offline"
+                } else {
+                    ""
+                }
             ),
         )
-        .into());
-    }
-
-    // Non-interactive callers (CI, pipes, no TTY) without --yes must never touch
-    // the network: fail closed HERE, before loading the catalog. This keeps the
-    // promise honest (no silent download) and keeps tests/scripts from hanging on
-    // a catalog fetch they can never confirm.
-    if !consent.assume_yes && !consent::is_interactive() {
-        return Err(CliExit::new(
-            ExitCode::ModelNotInstalled,
-            format!(
-                "Model '{model_ref}' is not installed.\nRun: openasr pull {model_ref}   (or pass --yes to pull non-interactively)"
-            ),
-        )
-        .into());
-    }
-
-    // Now we need the catalog (cache/embedded-first) -- for alias resolution and
-    // to resolve the pull. Loading it only here keeps a declined/installed run
-    // from contacting project infrastructure.
-    let catalog = crate::catalog_cli::load_operator_model_catalog(None, &home)?;
-    let catalog_probe = LaunchPackRequest {
-        model_ref: &model_ref,
-        preference: &QuantPreference::Auto,
-        catalog: Some(&catalog),
-        host_profile: host_quant_recommendation_profile(),
     };
-    if resolve_launch_pack(&packs, &catalog_probe).is_ok() {
+    let catalog = recording_catalog(&home, preview).map_err(unavailable)?;
+    if resolve_launch_pack(
+        &packs,
+        &LaunchPackRequest {
+            catalog: Some(&catalog),
+            ..local_probe
+        },
+    )
+    .is_ok()
+    {
         return Ok(());
     }
-
-    // Pin the bootstrap quant for the built-in default so a newcomer's first
-    // download is bounded; an explicit `openasr pull` keeps the full ladder.
-    let pinned_quant = (model_ref == DEFAULT_MODEL_ID && !model_ref.contains(':'))
-        .then(|| DEFAULT_MODEL_BOOTSTRAP_QUANT.to_string());
-    let pull_request = CatalogPullRequest {
-        reference: model_ref.clone(),
-        quant: pinned_quant,
-        size: None,
-    };
     let resolved = resolve_catalog_pull_with_profile(
         &catalog,
-        &pull_request,
-        Some(host_quant_recommendation_profile()),
+        &CatalogPullRequest {
+            reference: model_ref.clone(),
+            quant: (model_ref == DEFAULT_MODEL_ID)
+                .then(|| DEFAULT_MODEL_BOOTSTRAP_QUANT.to_string()),
+            size: None,
+        },
+        Some(local_probe.host_profile),
     )
-    .map_err(|error| {
+    .map_err(|error| unavailable(error.into()))?;
+    let asr = catalog
+        .models
+        .iter()
+        .find(|m| m.id == resolved.model_id && m.kind == openasr_core::CatalogModelKind::AsrModel)
+        .context("The selected pack is not a transcription model")?;
+    let missing = requirements.missing(None, Some(asr))?;
+    if !preview && !consent.assume_yes && model.is_none() && packs.is_empty() {
+        crate::recommend_cli::show_bootstrap_cost(native_execution_services, &catalog, &resolved);
+    }
+    download_plan(
+        native_execution_services,
+        &home,
+        config,
+        consent,
+        &catalog,
+        Some(resolved),
+        missing,
+        json,
+    )
+}
+
+fn preview_only(consent: &PullConsent) -> bool {
+    consent.offline || (!consent.assume_yes && !consent::is_interactive())
+}
+
+fn recording_catalog(home: &Path, preview: bool) -> Result<ModelCatalog> {
+    if !preview {
+        // Downloads must use the current operator catalog, never a stale
+        // embedded offline fallback below the accepted epoch.
+        return crate::catalog_cli::load_operator_model_catalog(None, home);
+    }
+    crate::native_segment_cli::native_catalog_or_embedded(
+        crate::catalog_cli::load_cli_model_catalog_for_run(home, true)?,
+        home,
+    )
+}
+
+pub(crate) fn ensure_recording_packs(
+    services: &Arc<NativeExecutionServices>,
+    backend: openasr_core::BackendKind,
+    path: Option<&Path>,
+    requirements: openasr_core::RecordingRequirements,
+    consent: &PullConsent,
+    json: bool,
+) -> Result<()> {
+    if backend != openasr_core::BackendKind::Native {
+        return crate::native_segment_cli::ensure_diarization_supported(
+            backend,
+            path,
+            requirements,
+        );
+    }
+    let missing = requirements.missing(path, None)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let home = openasr_home()?;
+    let catalog = recording_catalog(&home, preview_only(consent)).map_err(|error| {
         CliExit::new(
             ExitCode::ModelNotInstalled,
-            format!("Could not resolve model '{model_ref}': {error}"),
+            format!("Missing recording capabilities: {missing:?} (catalog unavailable: {error})"),
         )
     })?;
+    download_plan(
+        services,
+        &home,
+        &load_config(&home)?,
+        consent,
+        &catalog,
+        None,
+        missing,
+        json,
+    )?;
+    crate::native_segment_cli::ensure_diarization_supported(backend, path, requirements)
+}
 
-    if let Some(message) = automatic_pull_license_refusal(&resolved) {
-        return Err(CliExit::new(ExitCode::ModelNotInstalled, message).into());
+fn download_plan(
+    services: &Arc<NativeExecutionServices>,
+    home: &Path,
+    config: &OpenAsrConfig,
+    consent: &PullConsent,
+    catalog: &ModelCatalog,
+    primary: Option<ResolvedCatalogPull>,
+    missing: Vec<openasr_core::CatalogCapabilityRole>,
+    json: bool,
+) -> Result<()> {
+    if missing.contains(&openasr_core::CatalogCapabilityRole::ForcedAligner)
+        && let Some(path) =
+            std::env::var_os("OPENASR_FORCED_ALIGNER_PACK").filter(|v| !v.is_empty())
+    {
+        bail!(
+            "OPENASR_FORCED_ALIGNER_PACK points to a missing or incompatible forced-alignment pack: {}\nReplace it with a current pack, or unset OPENASR_FORCED_ALIGNER_PACK and run: openasr pull qwen3-forced-aligner-0.6b",
+            Path::new(&path).display()
+        );
     }
-
-    let disclosure = format!(
-        "Model '{}' ({}) is not installed.\n  download: {:.0} MB from huggingface.co (catalog index from catalog.openasr.org; both observe your IP)\n  license:  {}",
-        resolved.pull,
-        resolved.model_id,
-        resolved.size_bytes as f64 / 1_000_000.0,
-        resolved.license,
+    let title = primary.as_ref().map_or_else(
+        || "Missing recording capabilities".to_owned(),
+        |pack| format!("Model '{}' is not installed", pack.pull),
     );
-
-    if consent.assume_yes {
-        eprintln!("{disclosure}\nDownloading (confirmed by --yes).");
-    } else {
-        // Guaranteed interactive here (the non-interactive case failed closed above).
-        eprintln!("{disclosure}");
-        if model.is_none() && packs.is_empty() {
-            crate::recommend_cli::show_bootstrap_cost(
-                native_execution_services,
-                &catalog,
-                &resolved,
+    let mut plan: Vec<_> = primary.into_iter().collect();
+    for role in missing {
+        plan.push(catalog.resolve_recording_pack(role).map_err(|error| {
+            CliExit::new(ExitCode::ModelNotInstalled, format!("{title}: {error}"))
+        })?);
+    }
+    let total = plan
+        .iter()
+        .try_fold(0u64, |bytes, pack| bytes.checked_add(pack.size_bytes))
+        .context("Download size overflow")?;
+    let refusal = plan.iter().find_map(automatic_pull_license_refusal);
+    let summary = plan
+        .iter()
+        .map(|pack| {
+            format!(
+                "openasr pull {} ({} bytes, {})",
+                pack.pull, pack.size_bytes, pack.license
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let disclosure = format!(
+        "{title}. Download {} pack(s), {:.1} MB total:\n{summary}",
+        plan.len(),
+        total as f64 / 1_000_000.0
+    );
+    if preview_only(consent) || refusal.is_some() {
+        if json {
+            let packs: Vec<_> = plan.iter().map(|pack| serde_json::json!({
+                "pull": pack.pull, "size_bytes": pack.size_bytes, "license": pack.license,
+                "license_url": pack.license_url,
+                "requires_license_acceptance": matches!(model_install_license_decision(&pack.license_class,false), ModelInstallLicenseDecision::ExplicitAcceptanceRequired),
+                "automatic_download_allowed": automatic_pull_license_refusal(pack).is_none(),
+            })).collect();
+            eprintln!(
+                "{}",
+                serde_json::json!({"status": "missing_packs", "offline":consent.offline, "download_bytes":total,"packs":packs})
             );
         }
-        if !consent::confirm("Download this model now?") {
-            return Err(CliExit::new(
-                ExitCode::ModelNotInstalled,
-                format!("Declined. Model '{model_ref}' was not downloaded."),
-            )
-            .into());
+        let reason = refusal.as_deref().unwrap_or(if consent.offline {
+            "OpenASR is offline"
+        } else {
+            "Download approval required"
+        });
+        return Err(CliExit::new(
+            ExitCode::ModelNotInstalled,
+            format!("{reason}. {disclosure}"),
+        )
+        .into());
+    }
+    // Check the entire set before starting the first transfer. A broken
+    // override is not repaired by silently reinstalling an existing pack.
+    let installed = list_installed_packs(home)?;
+    for pack in &plan {
+        if openasr_core::resolve_installed_pack_reference_with_catalog(
+            &installed, catalog, &pack.pull,
+        )?
+        .is_some()
+        {
+            bail!(
+                "{} is installed but unavailable. Check local pack overrides before retrying.",
+                pack.pull
+            );
         }
     }
-
-    perform_consent_pull(native_execution_services, &resolved, &home, config).map_err(|error| {
-        CliExit::new(
-            ExitCode::DownloadFailed,
-            format!("Download failed: {error}"),
+    let sources = resolve_chain(&config.effective_download_source());
+    let names = sources
+        .iter()
+        .map(|source| source.as_env_value())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!("{disclosure}\nDownload sources ({names}) can see your IP. Audio stays local.");
+    if !consent.assume_yes && !consent::confirm("Download these packs now?") {
+        return Err(CliExit::new(
+            ExitCode::ModelNotInstalled,
+            "Declined. No packs downloaded.",
         )
-    })?;
+        .into());
+    }
+    for pack in &plan {
+        install_without_selection(services, pack, home, &sources, None).with_context(|| {
+            CliExit::new(
+                ExitCode::DownloadFailed,
+                format!("Download failed for {}", pack.pull),
+            )
+        })?;
+    }
     Ok(())
 }
 
-fn perform_consent_pull_with_installer(
-    installer: impl FnOnce() -> Result<InstalledPack>,
-) -> Result<InstalledPack> {
-    install_without_selection(installer)
-}
-
-fn perform_consent_pull(
-    native_execution_services: &Arc<NativeExecutionServices>,
+// Consent and explicit pulls use the same installer. Neither changes the
+// persisted default, including when the source is a local file.
+fn install_without_selection(
+    services: &NativeExecutionServices,
     resolved: &ResolvedCatalogPull,
     home: &Path,
-    config: &OpenAsrConfig,
+    sources: &[openasr_core::DownloadSource],
+    from: Option<&Path>,
 ) -> Result<InstalledPack> {
     let mut reporter = crate::progress::PullReporter::new(&resolved.pull);
     let progress = |event| reporter.on(event);
-    let source_chain = resolve_chain(&config.effective_download_source());
-    perform_consent_pull_with_installer(|| {
-        Ok(PullModelPackRequest::new(resolved, home)
-            .execution_services(native_execution_services.as_ref())
-            .sources(&source_chain)
-            .execute(progress)?)
+    Ok(match from {
+        Some(path) => install_model_pack_from_path_with_execution_services(
+            resolved,
+            path,
+            home,
+            Some(services),
+            progress,
+        )?,
+        None => PullModelPackRequest::new(resolved, home)
+            .execution_services(services)
+            .sources(sources)
+            .execute(progress)?,
     })
 }
 
@@ -548,16 +693,9 @@ mod tests {
         let pointer_before = std::fs::read(home.path().join("default.json"))
             .expect("read default pointer before consent seam");
 
-        let installed = perform_consent_pull_with_installer(|| {
-            Ok(install_model_pack_from_path_with_execution_services(
-                &resolved,
-                &pack_path,
-                home.path(),
-                Some(&services),
-                |_| {},
-            )?)
-        })
-        .expect("injected local consent installer must verify and install");
+        let installed =
+            install_without_selection(&services, &resolved, home.path(), &[], Some(&pack_path))
+                .expect("local consent installer must verify and install");
         assert_eq!(installed.model_id, "moonshine-tiny");
         assert_eq!(
             std::fs::read(home.path().join("config.json"))

@@ -26,10 +26,13 @@ cargo build --release -p openasr-cli
 openasr transcribe audio.wav
 ```
 
-The first run offers to download the default model (`qwen3-asr-0.6b`) with a
-visible confirmation showing the model, quantization, size, host, and license,
-then everything runs offline. Add `--yes` to confirm non-interactively, or
-`--offline` to fail closed instead of downloading.
+For ordinary files, an explicit model takes priority, followed by your
+saved default and a compatible installed model. This choice does not change
+your settings. In an empty library the initial model is Qwen3-ASR 0.6B Q4
+unless you request a different model or a specific language. Add
+`--diarize` for speaker labels. The CLI shows the required downloads together
+before asking for approval. Use `--offline` to prevent downloads or `--yes`
+to approve automatic downloads. Restricted licenses require separate consent.
 
 ## 3. Pick a model, a format, an output
 
@@ -67,7 +70,7 @@ openasr align audio.wav --transcript script.txt -f srt -o audio.srt
 
 This does not run ASR. It force-aligns the text onto the audio with the
 Qwen3-ForcedAligner pack (`openasr pull qwen3-forced-aligner-0.6b` if it is
-not installed; `align` itself is consent to install unless `--offline`).
+not installed). Confirm a missing pack before download. In offline mode the CLI lists the missing packs and stops.
 Japanese and Korean fail closed. Formats: `json` (default), `verbose_json`,
 `srt`, `vtt`, `text`, `markdown`. The HTTP equivalent is
 `POST /v1/audio/precise-timeline` with form fields `file` + `transcript`.

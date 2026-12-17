@@ -29,7 +29,9 @@ pub use diarizen::{
 #[cfg(test)]
 pub(crate) use pack::PYANNOTE_PACK_PREFERENCE;
 pub use pack::{DIARIZEN_PACK_ID, SEGMENTER_PACK_ID, segmenter_pack_installed};
-pub(crate) use pack::{PreparedSelectedSegmenter, SegmenterProvider, prepare_segmenter};
+pub(crate) use pack::{
+    PreparedSelectedSegmenter, SegmenterProvider, prepare_segmenter, selected_segmenter_pack,
+};
 pub use policy_runtime::{PolicyResolvedPyannoteSegmenterRuntime, PolicyResolvedSegmenterRuntime};
 pub(crate) use pyannet_ggml::PyannetGgmlRuntime;
 

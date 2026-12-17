@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from _catalog import (
     LANGUAGE_DISPLAY_LABELS,
@@ -99,6 +100,12 @@ class ModelFamilyInventoryTest(unittest.TestCase):
             ValueError,
             r"families\[0\]\.execution\.supports_translation_task.*boolean",
         ):
+            load_model_family_inventory(self._write_payload(payload))
+
+    def test_rejects_unrecognized_word_timestamp_source(self) -> None:
+        payload = self._committed_payload()
+        payload["families"][0]["execution"]["word_timestamp_source"] = "guessed"
+        with self.assertRaisesRegex(ValueError, "word_timestamp_source"):
             load_model_family_inventory(self._write_payload(payload))
 
     def test_accepts_cpu_only_execution_with_no_accelerated_providers(self) -> None:
@@ -418,6 +425,21 @@ def valid_locale_block() -> dict:
         ],
         "source_sha256": prose_locale_source_sha256(EN_TAGLINE, EN_HIGHLIGHTS),
     }
+
+
+class RegistryIdTest(unittest.TestCase):
+    def test_defaults_to_model_key_and_preserves_core_override(self) -> None:
+        core = {"a": {"family": "x"}, "b": {"family": "x", "registry_id": "legacy"}}
+        with patch("_catalog.load_toml", side_effect=[core, {}, {}]):
+            entries = load()
+        self.assertEqual(entries["a"]["registry_id"], "a")
+        self.assertEqual(entries["b"]["registry_id"], "legacy")
+
+    def test_publish_only_entry_cannot_override_identity(self) -> None:
+        core = {"a": {"family": "x"}}
+        with patch("_catalog.load_toml", side_effect=[core, {"a": {"registry_id": "b"}}, {}]):
+            with self.assertRaisesRegex(KeyError, "duplicates core key.*registry_id"):
+                load()
 
 
 class DisplayRankingTest(unittest.TestCase):
@@ -775,6 +797,14 @@ class SpeakerSourceForModelTest(unittest.TestCase):
 
 
 class WordTimestampSourceForModelTest(unittest.TestCase):
+    def test_every_inventory_family_can_project_word_anchors(self) -> None:
+        for family, row in load_model_family_inventory().items():
+            with self.subTest(family=family):
+                self.assertEqual(
+                    word_timestamp_source_for_model({"family": family}),
+                    {"word_timestamp_source": row["execution"]["word_timestamp_source"]},
+                )
+
     def test_native_anchor_families_are_declared(self) -> None:
         for family in ("qwen", "cohere", "whisper", "parakeet-tdt", "xasr-zipformer", "moonshine"):
             with self.subTest(family=family):
