@@ -125,8 +125,43 @@ pub fn current_rss_bytes() -> Option<u64> {
     (resident_size > 0).then_some(resident_size)
 }
 
-/// Darwin process physical footprint and its lifetime maximum.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+/// iOS exposes footprint accounting via Mach, without macOS libproc.
+#[cfg(target_os = "ios")]
+fn physical_footprint_bytes() -> (Option<u64>, Option<u64>) {
+    use mach2::task_info::{TASK_VM_INFO, task_vm_info};
+    use std::mem::{offset_of, size_of};
+
+    let mut info = task_vm_info::default();
+    let word = size_of::<libc::integer_t>();
+    let mut count = (size_of::<task_vm_info>() / word) as libc::mach_msg_type_number_t;
+    // SAFETY: the caller owns the packed Mach buffer. Count is in integer_t
+    // units and older kernels may return only a prefix of the structure.
+    #[allow(deprecated)]
+    let result = unsafe {
+        libc::task_info(
+            libc::mach_task_self(),
+            TASK_VM_INFO,
+            (&mut info as *mut task_vm_info).cast(),
+            &mut count,
+        )
+    };
+    if result != libc::KERN_SUCCESS {
+        return (None, None);
+    }
+    let bytes = count as usize * word;
+    let current = info.phys_footprint;
+    let peak = info.ledger_phys_footprint_peak;
+    (
+        (bytes >= offset_of!(task_vm_info, phys_footprint) + size_of::<u64>() && current > 0)
+            .then_some(current),
+        (bytes >= offset_of!(task_vm_info, ledger_phys_footprint_peak) + size_of::<i64>()
+            && peak > 0)
+            .then_some(peak as u64),
+    )
+}
+
+/// macOS process physical footprint and its lifetime maximum.
+#[cfg(target_os = "macos")]
 fn physical_footprint_bytes() -> (Option<u64>, Option<u64>) {
     let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let rc = unsafe {

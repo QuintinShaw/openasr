@@ -97,6 +97,9 @@ serde_json.workspace = true
 hex.workspace = true
 sha2.workspace = true
 
+[target.'cfg(target_os = "ios")'.dependencies]
+mach2 = "0.6.0"
+
 [target.'cfg(windows)'.dependencies]
 # Probe whether a pull-lock's owning pid is still alive (Win32 OpenProcess), so a
 # crashed/killed download's stale lock is reclaimed immediately instead of waiting
