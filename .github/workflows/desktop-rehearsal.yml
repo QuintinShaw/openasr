@@ -1,0 +1,69 @@
+name: Desktop encryption rehearsal
+on:
+  workflow_dispatch:
+    inputs:
+      app_sha:
+        description: Public main SHA only (synthetic fixture)
+        type: string
+        required: true
+      platform:
+        type: choice
+        options: [all, linux, macos, windows]
+        required: true
+      mode:
+        type: choice
+        options: [simulation]
+        required: true
+permissions: {}
+concurrency:
+  group: desktop-rehearsal
+  cancel-in-progress: false
+jobs:
+  simulate:
+    if: >-
+      github.repository == 'QuintinShaw/openasr' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' && github.ref_protected &&
+      github.run_attempt == 1 && inputs.mode == 'simulation' &&
+      contains(fromJSON('["all","linux","macos","windows"]'), inputs.platform)
+    permissions:
+      contents: read
+    environment: desktop-private-build
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: linux, runner: ubuntu-24.04}
+          - {target: macos, runner: macos-26}
+          - {target: windows, runner: windows-2025}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout public harness
+        if: inputs.platform == 'all' || inputs.platform == matrix.target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: QuintinShaw/openasr
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Encrypt synthetic results
+        id: build
+        if: inputs.platform == 'all' || inputs.platform == matrix.target
+        env:
+          APPROVED: ${{ vars.REHEARSAL_APPROVED }}
+          RECIPIENT: ${{ vars.REHEARSAL_RECIPIENT }}
+          TARGET: ${{ matrix.target }}
+          MODE: ${{ inputs.mode }}
+          APP_SHA: ${{ inputs.app_sha }}
+          STEP_DEBUG: ${{ vars.ACTIONS_STEP_DEBUG }}
+          DIAGNOSTIC: ${{ vars.ACTIONS_RUNNER_DEBUG }}
+        run: python -I tooling/desktop-build/rehearse.py
+      - name: Upload ciphertext
+        if: always() && steps.build.outputs.sealed == 'true' && (steps.build.outcome == 'success' || steps.build.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/sealed-${{ matrix.target }}.age
+          archive: false
+          if-no-files-found: error
+          retention-days: 1
