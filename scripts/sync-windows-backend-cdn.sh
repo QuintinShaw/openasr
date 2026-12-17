@@ -23,18 +23,20 @@ fail() {
 trap 'fail "aborted at line $LINENO"' ERR
 
 allow_ci=false
+publish_cnb=false
 tag_arg=""
 for arg in "$@"; do
   case "$arg" in
+    --publish-cnb-assets) publish_cnb=true ;;
     --allow-ci) allow_ci=true ;;
     -*) fail "unknown flag: ${arg}" ;;
     *)
-      [ -z "$tag_arg" ] || fail "usage: $(basename "$0") vX.Y.Z [--allow-ci]"
+      [ -z "$tag_arg" ] || fail "usage: $(basename "$0") vX.Y.Z [--allow-ci] [--publish-cnb-assets]"
       tag_arg="$arg"
       ;;
   esac
 done
-[ -n "$tag_arg" ] || fail "usage: $(basename "$0") vX.Y.Z [--allow-ci]"
+[ -n "$tag_arg" ] || fail "usage: $(basename "$0") vX.Y.Z [--allow-ci] [--publish-cnb-assets]"
 version="${tag_arg#v}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must be X.Y.Z or vX.Y.Z"
 tag="v${version}"
@@ -118,6 +120,14 @@ python3 tooling/release-manifest/b2_sync.py sync --version "$version" "${sync_fi
 
 python3 tooling/release-manifest/backend_catalog.py verify-cdn \
   --catalog "$workdir/cdn-catalog.json" --version "$version"
+
+if [ "${publish_cnb:-false}" = true ]; then
+  : "${CNB_TOKEN:?CNB publication requires a credential}"
+  : "${OPENASR_RELEASE_SOURCE_DIGEST:?CNB staging requires a verified tag commit}"
+  OPENASR_CNB_API=https://api.cnb.cool OPENASR_CNB_REPO=openasr/openasr \
+    OPENASR_CNB_GITHUB_REPO=QuintinShaw/openasr OPENASR_CNB_STRICT=1 scripts/sync-release-to-cnb.sh "$tag" "${sync_files[@]}"
+  python3 tooling/release-manifest/verify_china.py "$workdir/cdn-catalog.json" "$version"
+fi
 
 scripts/qualification-release-lock.sh release "$tag" "$lock_token"
 lock_acquired=false

@@ -40,8 +40,10 @@ jobs:
 
       - name: Check for CNB credentials
         id: check
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
         run: |
-          if [ -n "${{ secrets.CNB_TOKEN }}" ]; then
+          if [ -n "$CNB_TOKEN" ]; then
             echo "has_token=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_token=false" >> "$GITHUB_OUTPUT"
@@ -67,6 +69,9 @@ jobs:
             echo "::error::${tag} is not a published stable release"
             exit 1
           fi
+          source_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)"
+          [[ "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Upload GitHub assets to CNB
@@ -74,6 +79,7 @@ jobs:
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           GH_TOKEN: ${{ github.token }}
+          OPENASR_RELEASE_SOURCE_DIGEST: ${{ steps.release.outputs.source_sha }}
           OPENASR_CNB_STRICT: "1"
           TAG: ${{ steps.release.outputs.tag }}
         run: scripts/sync-release-to-cnb.sh "$TAG"

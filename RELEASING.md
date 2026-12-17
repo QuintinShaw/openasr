@@ -408,3 +408,18 @@ gh workflow run sync-release-to-cnb.yml -f tag=vX.Y.Z
 
 `sync-main-to-cnb.yml` only fast-forwards git `main`. It never copies release
 assets.
+
+### Mainland GPU availability before activation
+
+The default draft and B2 staging paths do not create CNB releases. After
+explicit approval to create a **public CNB tag and release** with the verified
+GPU files, use `sync-cdn` with `publish_cnb_assets` checked. This requires
+`CNB_TOKEN` in `core-release`. Do not select it for a private draft.
+The GitHub release stays a draft. The later channel sync adds the other files.
+
+Before catalog deployment the publish job requires every current GPU object
+to return a 302 from `dl.openasr.cn` to the matching CNB release, support
+a byte-range read and match the signed size and SHA-256. A missing mirror
+blocks publication even when B2 works. Verify independently from the repo root
+with `python3 tooling/release-manifest/verify_china.py model-registry/catalog.public.json X.Y.Z`.
+Never overwrite mismatching published bytes to pass the gate.

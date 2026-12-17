@@ -76,3 +76,24 @@ curl -sSD - -o /dev/null \
 curl -s "https://weights.openasr.org/_version"
 # Expect: {"service":"openasr-weights","build_commit":"<the commit you deployed>"}
 ```
+
+## China redirect table
+
+The EdgeOne project for `weights.openasr.cn` serves only a static allowlist
+of redirects. It has no object store or model proxy. China downloads prefer
+ModelScope directly. The China weights fallback maps a public Hugging Face
+revision to the verified ModelScope revision before international fallback.
+
+From the repository root, after verifying the public catalog signature, use
+a fresh output directory and a trusted system CA bundle.
+
+```sh
+catalog=model-registry/catalog.public.json
+tmp=$(mktemp -d)
+python3 cloudflare/weights/scripts/modelscope-revisions.py "$catalog" > "$tmp/revisions.json"
+node cloudflare/weights/scripts/build-edgeone.mjs "$catalog" "$tmp/revisions.json" "$tmp/site"
+```
+
+Review every route before deploying only `site` to the bound China project.
+A missing mirror, digest or size mismatch blocks generation. Unknown paths
+and query strings must fail closed. Keep the international Worker separate.

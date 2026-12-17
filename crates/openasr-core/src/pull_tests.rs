@@ -647,6 +647,7 @@ fn hf_token_only_attaches_to_the_huggingface_host() {
     assert!(!hf_token_allowed_for_host(Some("www.modelscope.cn")));
     // The weights worker and the Xet CDN it forwards to are always anonymous.
     assert!(!hf_token_allowed_for_host(Some("weights.openasr.org")));
+    assert!(!hf_token_allowed_for_host(Some("weights.openasr.cn")));
     assert!(!hf_token_allowed_for_host(Some("us.aws.cdn.hf.co")));
     assert!(!hf_token_allowed_for_host(Some("cdn-lfs.evil.example")));
     assert!(!hf_token_allowed_for_host(None));
@@ -1189,6 +1190,25 @@ fn pull_does_not_fallback_after_runtime_validation_failure() {
     let paths = paths_for(temp.path(), &resolved);
     assert!(!paths.final_path.exists());
     assert!(!paths.partial_path.exists());
+}
+
+#[test]
+fn china_weights_preserve_revision_and_digest_without_changing_global_pins() {
+    let pack = resolved_for(b"model");
+    let base = PullTarget::from_resolved(&pack).unwrap();
+    let sources = [DownloadSource::ModelScope, DownloadSource::Weights];
+    let targets = source_targets(&pack, &base, &sources).unwrap();
+    assert_eq!(targets.len(), 3);
+    assert!(targets[0].url.starts_with("https://www.modelscope.cn/"));
+    assert_eq!(
+        targets[1].url,
+        pack.url.replace("huggingface.co", "weights.openasr.cn")
+    );
+    assert_eq!(targets[1].sha256, pack.sha256);
+    let pinned = source_targets(&pack, &base, &[DownloadSource::Weights]).unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(targets[2].url, pinned[0].url);
+    assert!(pinned[0].url.starts_with("https://weights.openasr.org/"));
 }
 
 #[test]

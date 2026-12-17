@@ -1736,6 +1736,15 @@ fn source_targets(
             continue;
         };
         ensure_https_url(&url)?;
+        // Use the resolved request chain, not a process-wide locale. Preserve
+        // both the signed identity and the international fallback.
+        if *source == DownloadSource::Weights
+            && sources.first() == Some(&DownloadSource::ModelScope)
+            && let Some(path) = url.strip_prefix(http::WEIGHTS_ENDPOINT)
+            && path.starts_with("/OpenASR/")
+        {
+            targets.push(base_target.with_url(format!("{}{path}", http::CHINA_WEIGHTS_ENDPOINT)));
+        }
         targets.push(base_target.with_url(url));
     }
     if targets.is_empty() {
@@ -4585,7 +4594,11 @@ fn mirror_endpoint_for_current_url(current: &str) -> Option<String> {
     //   the direct Hf source here.
     if matches!(
         host,
-        "huggingface.co" | "modelscope.cn" | "www.modelscope.cn" | "weights.openasr.org"
+        "huggingface.co"
+            | "modelscope.cn"
+            | "www.modelscope.cn"
+            | "weights.openasr.org"
+            | "weights.openasr.cn"
     ) {
         return None;
     }
