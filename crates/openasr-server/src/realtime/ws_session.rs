@@ -1035,6 +1035,9 @@ impl WsSession {
         self.required_stage_readiness = RequiredStageReadinessBarrier::for_session(false);
         let execution_target = match (self.remote_compute_client, session.execution_target.clone())
         {
+            _ if openasr_core::backend_distribution::supervised_cpu_only() => {
+                Some(openasr_core::ExecutionTarget::Cpu)
+            }
             (false, Some(target)) => Some(target),
             (_, _) => {
                 let default = match self.distribution.openasr_home() {

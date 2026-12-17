@@ -136,12 +136,22 @@ mod tests {
     #[test]
     fn rt_380_native_diarize_probe_honors_selected_embedder() {
         let src = read_repo_file("crates/openasr-core/src/api/backend/native_transcribe.rs");
-        let marker = "crate::diarize::embed::embedder_pack_installed()";
-        let prefix = prefix_before(&src, marker);
-        assert!(
-            prefix.contains("voice_id_embedder"),
-            "native diarize still probes ReDimNet via embedder_pack_installed() before the selected WeSpeaker pack"
-        );
+        let native = read_repo_file("crates/openasr-core/src/api/backend/native.rs");
+        assert!(src.contains("recording_embedder_installed(request.voice_id_embedder)?"));
+        let probe = native
+            .split_once("fn recording_embedder_installed(")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(probe.contains("selected_embedder_pack(preference)"));
+        for file in [src.as_str(), probe] {
+            assert!(
+                !file.contains("embedder_pack_installed()"),
+                "native diarization must not bypass the selected embedder"
+            );
+        }
     }
 
     /// Cards may mention cosine >= 0.999 only as a host-local spike-root gate.

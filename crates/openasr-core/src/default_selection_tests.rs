@@ -743,3 +743,110 @@ fn v2_execution_intent_wire_rejects_malformed_exact_identifiers() {
         );
     }
 }
+
+#[test]
+fn explicit_uninstall_only_clears_the_selected_pack() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let a = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+    let b = write_installed_pack(home, "whisper-small", "fp16", "fp16");
+    persist(home, &a, QuantPreference::pinned("q8_0")).unwrap();
+    let before = read_active_model_selection_v2(home).unwrap();
+    assert!(!uninstall(home, &b.pull, None, None).unwrap().1);
+    assert_eq!(read_active_model_selection_v2(home).unwrap(), before);
+    assert!(a.path.is_file());
+    assert!(uninstall(home, &a.pull, None, None).unwrap().1);
+    assert_eq!(resolve(home, None).unwrap(), DefaultModelResolution::Unset);
+    assert!(
+        load_config_document(home)
+            .unwrap()
+            .config
+            .default_model
+            .is_none()
+    );
+    assert!(
+        persist(home, &a, QuantPreference::pinned("q8_0")).is_err(),
+        "an earlier selection must not restore the uninstalled pack"
+    );
+    assert!(!crate::default_pack_pointer_path(home).exists());
+}
+
+#[test]
+fn disappearing_ref_never_authorizes_recursive_object_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let a = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+    let b = write_installed_pack(home, "whisper-small", "fp16", "fp16");
+    assert_eq!(a.path, b.path);
+    let _lock = crate::pull::lock_installed_pack(home, &a).unwrap();
+    fs::remove_file(home.join("models/refs/whisper-small/q8_0.json")).unwrap();
+    assert!(crate::pull::remove_locked(home, a, None, || Ok::<_, PullError>(())).is_err());
+    assert!(b.path.is_file());
+}
+
+#[test]
+fn failed_default_commit_restores_the_original_ref() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let a = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+    persist(home, &a, QuantPreference::Auto).unwrap();
+    let _lock = crate::pull::lock_installed_pack(home, &a).unwrap();
+    let path = home.join("models/refs/whisper-small/q8_0.json");
+    let before = fs::read(&path).unwrap();
+    let result = crate::pull::remove_locked(home, a.clone(), None, || {
+        assert!(!path.exists());
+        Err(DefaultSelectionError::NotCommitted {
+            reason: "fixture".into(),
+        })
+    });
+    assert!(matches!(
+        result,
+        Err(DefaultSelectionError::NotCommitted { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert_eq!(
+        resolve(home, None).unwrap(),
+        DefaultModelResolution::Installed(a)
+    );
+}
+
+#[test]
+fn uncertain_references_or_active_install_defer_only_object_collection() {
+    for active_install in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let pack = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+        persist(home, &pack, QuantPreference::Auto).unwrap();
+        let _lock = crate::pull::lock_installed_pack(home, &pack).unwrap();
+        let removed = crate::pull::remove_locked(home, pack.clone(), None, || {
+            if active_install {
+                fs::write(home.join("models/staging/other-fp16.lock"), "pid=1").unwrap();
+            } else {
+                fs::write(home.join("models/refs/whisper-small/fp16.json"), "{").unwrap();
+            }
+            clear_unlocked(home).map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(removed, Some(pack.clone()));
+        assert!(pack.path.is_file());
+        assert!(!home.join("models/refs/whisper-small/q8_0.json").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_does_not_prune_an_external_legacy_quant_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let pack = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+    let outside = tempfile::tempdir().unwrap();
+    let quant = outside.path().join(&pack.quant);
+    fs::create_dir(&quant).unwrap();
+    let _lock = crate::pull::lock_installed_pack(home, &pack).unwrap();
+    crate::pull::remove_locked(home, pack, None, || {
+        std::os::unix::fs::symlink(outside.path(), home.join("models/whisper-small")).unwrap();
+        Ok::<_, PullError>(())
+    })
+    .unwrap();
+    assert!(quant.is_dir());
+}

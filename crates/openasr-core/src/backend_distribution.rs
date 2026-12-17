@@ -39,6 +39,126 @@ use crate::{
     short_audio_receipt::{sha256_file, sha256_hex_bytes},
 };
 
+/// Process-local crash history for a supervised daemon. A healthy launch
+/// clears a transient exit. A second consecutive exit latches CPU rescue
+/// until an explicit backend retry, without changing saved preferences.
+#[derive(Default)]
+pub struct DaemonRecovery(std::sync::Mutex<DaemonFailures>);
+
+#[derive(Default)]
+struct DaemonFailures {
+    startup: DaemonStartup,
+    failed_trials: std::collections::BTreeSet<String>,
+}
+
+#[derive(Default)]
+enum DaemonStartup {
+    #[default]
+    Ready,
+    Exited(Option<String>),
+    CpuOnly,
+}
+
+impl DaemonRecovery {
+    const RECHECK_ENV: &str = "OPENASR_BACKEND_RECHECK";
+
+    fn failures(&self) -> std::sync::MutexGuard<'_, DaemonFailures> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Only record an identity for an active, locally checked artifact.
+    /// An unrelated provider or a switch to CPU must not redeem a stale pass.
+    pub fn unexpected_exit(&self, home: Option<&Path>) -> bool {
+        let mut state = self.failures();
+        if matches!(state.startup, DaemonStartup::CpuOnly) {
+            return false;
+        }
+        let artifact = home
+            .and_then(|h| read_activated_backend(h).ok().flatten())
+            .filter(|active| active.local_verified)
+            .map(|active| active.artifact_fingerprint)
+            .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        // A fallback can switch the selection between the two exits.
+        if let DaemonStartup::Exited(first) = &mut state.startup {
+            let first = first.take();
+            state.failed_trials.extend(first);
+            state.failed_trials.extend(artifact);
+            state.startup = DaemonStartup::CpuOnly;
+            true
+        } else {
+            state.startup = DaemonStartup::Exited(artifact);
+            false
+        }
+    }
+
+    pub fn ready(&self) {
+        let mut state = self.failures();
+        if matches!(state.startup, DaemonStartup::Exited(_)) {
+            state.startup = DaemonStartup::Ready;
+        }
+    }
+
+    pub fn reset(&self) {
+        self.failures().startup = DaemonStartup::Ready;
+    }
+
+    pub fn cpu_only(&self) -> bool {
+        matches!(self.failures().startup, DaemonStartup::CpuOnly)
+    }
+
+    /// This child hint can only request additional verification. It cannot
+    /// grant consent, change the signed plan or skip provider validation.
+    pub fn configure_verification(&self, command: &mut std::process::Command) {
+        let state = self.failures();
+        if !state.failed_trials.is_empty() {
+            command.env(
+                Self::RECHECK_ENV,
+                state
+                    .failed_trials
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+    }
+
+    pub fn verified(&self, artifact: &str) {
+        self.failures().failed_trials.remove(artifact);
+    }
+
+    /// Force CPU before device discovery and warm-up, including launches
+    /// with a user-selected CPU. Never modify the parent process environment.
+    pub fn launch_environment(cpu_only: bool) -> Vec<(String, String)> {
+        if !cpu_only {
+            return Vec::new();
+        }
+        vec![
+            (
+                crate::ggml_runtime::GgmlCpuGraphConfig::BACKEND_ENV.into(),
+                "cpu".into(),
+            ),
+            // ggml registers static Metal devices even during CPU discovery.
+            // A recovery process must not compile shaders for a failed GPU.
+            #[cfg(target_os = "macos")]
+            ("GGML_METAL_DEVICES".into(), "0".into()),
+        ]
+    }
+}
+
+pub const SERVER_INSTANCE_TOKEN_ENV: &str = "OPENASR_SERVER_INSTANCE_TOKEN";
+
+/// A supervised CPU process must not even initialize the saved GPU DLL.
+/// Standalone CLI/server calls retain their existing per-request overrides.
+pub fn supervised_cpu_only() -> bool {
+    std::env::var_os(SERVER_INSTANCE_TOKEN_ENV).is_some_and(|token| !token.is_empty())
+        && std::env::var(crate::ggml_runtime::GgmlCpuGraphConfig::BACKEND_ENV)
+            .is_ok_and(|backend| backend.trim().eq_ignore_ascii_case("cpu"))
+}
+
 // Schema 3 makes catalog activation state part of the neutral-host contract.
 // Older hosts ignore unknown catalog fields, so reusing schema 2 would let a
 // pre-qualification binary activate a newly published-inert pack.
@@ -231,6 +351,12 @@ pub enum BackendActivationError {
 impl BackendActivationError {
     pub fn machine_failure_class(&self) -> &'static str {
         match self {
+            // Discovery can fail before probing hardware if signed runtime
+            // dependencies no longer match. Never recommend a device fallback.
+            Self::DeviceProbe {
+                code: "discovery_runtime_unavailable",
+                ..
+            } => "verification",
             Self::UnqualifiedDevice
             | Self::UnsupportedDevice(_)
             | Self::DeviceProbe { .. }
@@ -577,7 +703,34 @@ pub fn describe_backend_provider(
     vendor: CatalogBackendVendor,
     home: &Path,
 ) -> Result<BackendProviderDescription, BackendActivationError> {
-    let mut info = provider_plan::resolve(catalog, vendor, home)?.description;
+    let info = provider_plan::resolve(catalog, vendor, home)?.description;
+    check_trial_sample(catalog, home, info)
+}
+
+/// Desktop's initial size check may use a previous HIP trial as a hint.
+/// Refresh, public CLI plans and all preparation still probe the live device.
+pub fn preview_hip_provider(
+    catalog: &ModelCatalog,
+    home: &Path,
+) -> Result<BackendProviderDescription, BackendActivationError> {
+    let vendor = CatalogBackendVendor::Hip;
+    provider_plan::verify_trial_catalog(catalog, vendor, home)?;
+    let info = match provider_plan::hip_trial_preview(catalog, home) {
+        Some(info) => info,
+        None => {
+            provider_plan::resolve_with_probe(catalog, vendor, home, probe_provider_device)?
+                .description
+        }
+    };
+    check_trial_sample(catalog, home, info)
+}
+
+fn check_trial_sample(
+    catalog: &ModelCatalog,
+    home: &Path,
+    mut info: BackendProviderDescription,
+) -> Result<BackendProviderDescription, BackendActivationError> {
+    let vendor = info.vendor;
     if info.local_trial_allowed {
         match local_check::sample(home, catalog, vendor) {
             Ok(_) => {}
@@ -1684,6 +1837,68 @@ mod tests {
                 |_| panic!("no download"),
             ),
             Err(BackendActivationError::ImportRejected { .. })
+        ));
+    }
+
+    #[test]
+    fn hip_rechecks_shared_staging_between_plans_and_keeps_plugin_bounds() {
+        let home = tempfile::tempdir().unwrap();
+        let vendor = CatalogBackendVendor::Hip;
+        let mut catalog = provider_catalog(vendor);
+        let first = &mut catalog.backends[0];
+        first.activation.state = CatalogBackendActivationState::LocalTrial;
+        let bytes = b"shared runtime";
+        let runtime = first
+            .files
+            .iter_mut()
+            .find(|f| f.role == CatalogBackendFileRole::Archive)
+            .unwrap();
+        runtime.size_bytes = bytes.len() as u64;
+        runtime.sha256 = sha256_hex_bytes(bytes);
+        let source = home
+            .path()
+            .join("backends/_objects/.staging")
+            .join(&runtime.sha256)
+            .join("source")
+            .join(&runtime.filename);
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, bytes).unwrap();
+        let mut next = first.clone();
+        next.id.push_str("-other");
+        next.targets = vec!["gfx1201".into()];
+        let plugin = next
+            .files
+            .iter_mut()
+            .find(|f| f.role == CatalogBackendFileRole::Plugin)
+            .unwrap();
+        plugin.size_bytes += 1;
+        plugin.sha256 = "a".repeat(64);
+        let largest = plugin.size_bytes;
+        catalog.backends.push(next);
+        let plan = || {
+            provider_plan::resolve_with_probe(&catalog, vendor, home.path(), |_, _| {
+                panic!("no live probe")
+            })
+            .unwrap()
+        };
+        let cached = plan().description;
+        assert_eq!(cached.required_download_size_bytes, largest);
+        assert_eq!(cached.required_vendor_download_size_bytes, 0);
+        fs::write(source, b"broken runtime").unwrap();
+        let changed = plan().description;
+        assert_ne!(cached.plan_id, changed.plan_id);
+        assert_eq!(
+            changed.required_download_size_bytes,
+            largest + bytes.len() as u64
+        );
+        assert!(matches!(
+            plan().prepare(
+                &catalog,
+                home.path(),
+                cached.plan_id.as_deref(),
+                &mut |_| panic!("no download")
+            ),
+            Err(BackendActivationError::PlanChanged)
         ));
     }
 

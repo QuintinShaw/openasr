@@ -260,7 +260,7 @@ pub(crate) fn objects_root(models_root: &Path) -> PathBuf {
 /// seal-gated hot paths trust. Re-sealing is idempotent.
 ///
 /// Removal is unaffected on Unix (unlink is governed by the parent directory),
-/// and `unseal_object_for_removal` clears the bit where it is not.
+/// and Windows requests deletion by handle without clearing the seal.
 pub(crate) fn seal_object(path: &Path) -> Result<(), ContentStoreError> {
     let mut permissions = fs::metadata(path)
         .map_err(|source| ContentStoreError::Io {
@@ -283,18 +283,43 @@ pub(crate) fn seal_object(path: &Path) -> Result<(), ContentStoreError> {
     })
 }
 
-/// Windows refuses to unlink a read-only file, so collection has to clear the
-/// bit first. On Unix this is a no-op: the seal never blocked unlink there.
-#[cfg_attr(not(unix), allow(clippy::permissions_set_readonly_false))]
-fn unseal_object_for_removal(path: &Path) {
-    #[cfg(not(unix))]
-    if let Ok(metadata) = fs::metadata(path) {
-        let mut permissions = metadata.permissions();
-        permissions.set_readonly(false);
-        let _ = fs::set_permissions(path, permissions);
+// Keep the seal intact even when another process denies delete sharing.
+// Clear-on-unlink would expose mutable bytes under a trusted digest name.
+#[cfg(windows)]
+fn unlink_object(path: &Path) -> io::Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FileDispositionInfoEx,
+        SetFileInformationByHandle,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    };
+    // SAFETY: the open handle and the correctly sized disposition structure
+    // remain valid throughout this synchronous call.
+    let result = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-    #[cfg(unix)]
-    let _ = path;
+}
+
+#[cfg(not(windows))]
+fn unlink_object(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)
 }
 
 /// Layout of one immutable object: `<models>/objects/sha256/<digest>/content`.
@@ -726,8 +751,7 @@ pub(crate) fn remove_object_if_unreferenced(
 pub(crate) fn remove_object(models_root: &Path, digest: &str) -> Result<u64, ContentStoreError> {
     let path = object_path(models_root, digest)?;
     let size = fs::symlink_metadata(&path).map(|metadata| metadata.len());
-    unseal_object_for_removal(&path);
-    match fs::remove_file(&path) {
+    match unlink_object(&path) {
         Ok(()) => {
             atomic_file::sync_parent_dir_best_effort(&path);
             // The per-digest directory only ever holds `content`; drop it
@@ -922,6 +946,32 @@ mod tests {
             fs::read(&admitted.object_path).unwrap(),
             b"GGUF-sealed-pack"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_violation_preserves_the_sealed_object_until_collection_can_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.oasr");
+        fs::write(&source, b"GGUF-open-pack").unwrap();
+        let root = temp.path().join("models");
+        let admitted = admit_file(&source, &root, |_| Ok(())).unwrap();
+        let digest = admitted.digest.clone();
+        let path = admitted.object_path.clone();
+        drop(admitted);
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        assert!(
+            matches!(remove_object(&root, &digest), Err(ContentStoreError::Io { source, .. })
+            if source.raw_os_error() == Some(32))
+        );
+        assert!(fs::metadata(&path).unwrap().permissions().readonly());
+        drop(reader);
+        assert_eq!(remove_object(&root, &digest).unwrap(), 14);
     }
 
     #[test]

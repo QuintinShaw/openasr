@@ -95,11 +95,12 @@ import gh_release
 import release_completeness
 
 tag, repository, dest, version = sys.argv[1], sys.argv[2], Path(sys.argv[3]), sys.argv[4]
+packs = release_completeness.backend_pack_names(release_completeness.load_matrix())
 metadata = [
     "SHA256SUMS",
     "backend-plugin-hints.json",
     "catalog.backends.candidate.json",
-    *release_completeness.backend_pack_names(release_completeness.load_matrix()),
+    *packs,
 ]
 gh_release.download_assets(tag, metadata, dest, repository=repository)
 subjects = []
@@ -114,16 +115,11 @@ for line in (dest / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
 gh_release.download_assets(tag, [name for name in subjects if name not in metadata], dest, repository=repository)
 gh_release.download_assets(tag, [f"openasr-{version}-build-provenance.bundle.json"], dest, repository=repository)
 gh_release.download_qualifications(tag, dest, repository=repository, signed=True)
+release_completeness.require_backend_packs(dest, packs)
 PY
 
 shopt -s nullglob
 backend_entries=("$workdir"/backend-pack-*.json)
-cuda_entries=("$workdir"/backend-pack-cuda-sm_*.json)
-hip_entries=("$workdir"/backend-pack-hip-gfx*.json)
-vulkan_entries=("$workdir"/backend-pack-vulkan-generic.json)
-if [ "${#cuda_entries[@]}" -ne 6 ] || [ "${#hip_entries[@]}" -ne 14 ] || [ "${#vulkan_entries[@]}" -ne 1 ] || [ "${#backend_entries[@]}" -ne 21 ]; then
-  fail "release ${tag} must contain 1 Vulkan, 6 CUDA SM, and 14 HIP gfx backend-pack metadata files"
-fi
 checksums="$workdir/SHA256SUMS"
 [ -f "$checksums" ] || fail "release ${tag} has no SHA256SUMS"
 

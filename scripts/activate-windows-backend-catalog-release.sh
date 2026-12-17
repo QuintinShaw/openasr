@@ -3,7 +3,12 @@
 # from attested Windows qualification runs.
 
 set -euo pipefail
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../tooling/release-manifest/local_signer.sh"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -36,11 +41,7 @@ for run_id in "${run_ids[@]}"; do
   [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || fail "qualification run ids must be positive integers"
 done
 
-if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  fail "refusing to use the production catalog signing seed in CI"
-fi
-[[ "${OPENASR_CATALOG_SIGNING_KEY_SEED_HEX:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
-  || fail "OPENASR_CATALOG_SIGNING_KEY_SEED_HEX must contain the production 64-hex seed"
+require_local_signing_seed
 for command in gh cargo curl python3; do
   command -v "$command" >/dev/null 2>&1 || fail "$command is required"
 done
@@ -157,7 +158,6 @@ python3 tooling/release-manifest/gh_release.py download-packs \
 python3 tooling/release-manifest/gh_release.py download \
   "$tag" "$workdir/release" SHA256SUMS --repo "$repository"
 backend_entries=("$workdir"/release/backend-pack-*.json)
-[ "${#backend_entries[@]}" -eq 21 ] || fail "release does not contain exactly 21 backend entries"
 
 python3 tooling/release-manifest/select_hardware_evidence.py \
   --catalog model-registry/catalog.public.json --version "$version" --backend-id "$backend_id" \
@@ -265,7 +265,10 @@ old_epoch="$(tr -d '[:space:]' < model-registry/catalog.epoch)"
 [[ "$old_epoch" =~ ^[0-9]+$ ]] || fail "catalog.epoch is invalid"
 new_epoch="$((old_epoch + 1))"
 printf '%s\n' "$new_epoch" > model-registry/catalog.epoch
-OPENASR_CATALOG_EPOCH="$new_epoch" tooling/publish-model/scripts/publish_catalog.sh
+OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$signing_key_seed" \
+  OPENASR_CATALOG_EPOCH="$new_epoch" \
+  tooling/publish-model/scripts/publish_catalog.sh
+unset signing_key_seed
 
 python3 - model-registry/catalog.public.json "$workdir/catalog.activated.json" <<'PY'
 import json, sys

@@ -596,6 +596,127 @@ fn offline_pull_never_contacts_an_explicit_catalog_even_for_local_import() {
 }
 
 #[test]
+fn agent_empty_home_reports_one_complete_plan_without_downloading() {
+    let home = tempfile::tempdir().unwrap();
+    let input = valid_temp_input_wav();
+    let result = openasr_with_home(home.path())
+        .arg("transcribe")
+        .arg(input.path())
+        .args(["--offline", "--yes", "--diarize", "-f", "verbose_json"])
+        .assert()
+        .code(4)
+        .stdout("");
+    let stderr = std::str::from_utf8(&result.get_output().stderr).unwrap();
+    let plans: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect();
+    assert_eq!(plans.len(), 1, "{stderr}");
+    let plan = &plans[0];
+    assert_eq!(plan["status"], "missing_packs");
+    assert_eq!(plan["offline"], true);
+    let packs = plan["packs"].as_array().unwrap();
+    assert_eq!(packs.len(), 4);
+    assert_eq!(packs[0]["pull"], "qwen3-asr-0.6b:q4");
+    for id in [
+        "redimnet2-b6-cn",
+        "pyannote-segmentation-3.0",
+        "qwen3-forced-aligner-0.6b",
+    ] {
+        assert!(
+            packs
+                .iter()
+                .any(|p| p["pull"].as_str().unwrap().starts_with(&format!("{id}:")))
+        );
+    }
+    assert_eq!(
+        plan["download_bytes"],
+        packs
+            .iter()
+            .map(|p| p["size_bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert!(
+        packs
+            .iter()
+            .all(|p| p["license_url"].is_string() && p["requires_license_acceptance"].is_boolean())
+    );
+    assert!(
+        openasr_core::list_installed_packs(home.path())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        openasr_core::default_selection::current_default_model(home.path())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn transcription_refuses_impossible_language_and_explicit_missing_embedder_before_download() {
+    let home = temp_home();
+    let input = valid_temp_input_wav();
+    for args in [
+        vec!["--language", "zz"],
+        vec!["--language", "en", "-m", "qwen3-asr-0.6b"],
+    ] {
+        openasr_with_home(home.path())
+            .arg("transcribe")
+            .arg(input.path())
+            .args(["--offline", "--yes", "--diarize"])
+            .args(args)
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains("--language"))
+            .stderr(predicate::str::contains("openasr pull").not());
+    }
+    let missing = home.path().join("missing-wespeaker.oasr");
+    openasr_with_home(home.path())
+        .env("OPENASR_WESPEAKER_PACK", missing)
+        .arg("transcribe")
+        .arg(input.path())
+        .args(["--offline", "--yes", "--diarize"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("WeSpeaker"))
+        .stderr(predicate::str::contains("redimnet2").not());
+    openasr_with_home(home.path())
+        .env(
+            "OPENASR_PYANNOTE_PACK",
+            home.path().join("missing-segmenter.oasr"),
+        )
+        .arg("transcribe")
+        .arg(input.path())
+        .args(["--offline", "--yes", "--diarize"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("speaker segmenter is unavailable"))
+        .stderr(predicate::str::contains("openasr pull").not());
+    assert!(
+        openasr_core::list_installed_packs(home.path())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn benchmark_never_plans_subtitle_alignment() {
+    let home = temp_home();
+    let input = valid_temp_input_wav();
+    for format in ["srt", "vtt"] {
+        openasr_with_home(home.path())
+            .arg("transcribe")
+            .arg(input.path())
+            .args(["--offline", "--benchmark", "-f", format])
+            .assert()
+            .code(4)
+            .stderr(predicate::str::contains("qwen3-asr"))
+            .stderr(predicate::str::contains("forced-aligner").not());
+    }
+}
+
+#[test]
 fn offline_prevents_automatic_pull_across_flag_and_environment_sources() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -658,6 +779,20 @@ fn agent_show_reports_pull_requirements_before_consent() {
     assert_eq!(card["update_required_to"], "99.0.0");
     assert_eq!(card["requires_license_acceptance"], true);
     assert_eq!(card["license_url"], "https://example.invalid/license");
+}
+
+#[test]
+fn short_help_keeps_common_options_and_points_to_full_help() {
+    let result = openasr().args(["transcribe", "-h"]).assert().success();
+    let short = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    assert!(short.contains("--diarize"));
+    assert!(short.contains("--help"));
+    assert!(!short.contains("--benchmark"));
+    openasr()
+        .args(["transcribe", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--benchmark"));
 }
 
 #[test]

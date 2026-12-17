@@ -13,6 +13,15 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class CoreReleaseFinalizationContractTests(unittest.TestCase):
+    def test_catalog_epoch_skips_retired_signed_candidate(self) -> None:
+        source = (ROOT / "scripts/prepare-windows-backend-catalog-release.sh").read_text()
+        start = source.index('new_epoch="$((old_epoch + 1))"')
+        end = source.index('cp "$workdir/catalog.merged.json"', start)
+        command = 'set -eu; old_epoch=$1\n' + source[start:end] + 'echo "$new_epoch"'
+        for old, expected in [(2026081514, 2026081516), (2026081516, 2026081517)]:
+            output = subprocess.check_output(["bash", "-c", command, "_", str(old)], text=True)
+            self.assertEqual(int(output), expected)
+
     def test_retired_parallel_release_binding_authority_is_absent(self) -> None:
         self.assertFalse(
             (ROOT / "tooling/release-manifest/release_correctness_binding.py").exists(),
@@ -380,10 +389,10 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
     def test_finalizer_never_publishes_before_all_gpu_provider_entries(self) -> None:
         finalize = (ROOT / "scripts/finalize-core-release.sh").read_text(encoding="utf-8")
         self.assertIn("backend-pack-*.json", finalize)
-        self.assertIn('"${#cuda_entries[@]}" -ne 6', finalize)
-        self.assertIn('"${#hip_entries[@]}" -ne 14', finalize)
-        self.assertIn('"${#vulkan_entries[@]}" -ne 1', finalize)
-        self.assertIn('"${#backend_entries[@]}" -ne 21', finalize)
+        gate = "release_completeness.require_backend_packs(dest, packs)"
+        self.assertIn("release_completeness.backend_pack_names(", finalize)
+        self.assertLess(finalize.index("gh_release.download_qualifications"), finalize.index(gate))
+        self.assertLess(finalize.index(gate), finalize.index("verify-catalog"))
         self.assertLess(finalize.index("verify-catalog"), finalize.index("--draft=false"))
 
     def test_release_matrix_has_one_formal_entrypoint_and_channels_wait_for_publish(self) -> None:

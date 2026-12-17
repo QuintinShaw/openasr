@@ -2612,21 +2612,13 @@ fn run_native_transcription_impl(
     // both packs are absent, avoids constructing either runtime on a known
     // incomplete stack, and still lets valid empty audio follow the family's
     // established empty-input behavior without auxiliary models.
-    if speaker_plan != SpeakerPlan::Off {
-        if request.voice_id_embedder == crate::config::VoiceIdEmbedderPreference::WeSpeaker {
-            if crate::diarize::embed::wespeaker_pack_path().is_none() {
-                return Err(BackendError::NativeFailClosed {
-                    reason: crate::diarize::embed::SpeakerEmbedderFamily::WeSpeakerResNet
-                        .missing_install_reason(),
-                });
-            }
-        } else if request.voice_id_embedder != crate::config::VoiceIdEmbedderPreference::WeSpeaker
-            && !crate::diarize::embed::embedder_pack_installed()
-        {
-            return Err(BackendError::DiarizationNotSupported { backend: "native" });
-        }
+    if speaker_plan != SpeakerPlan::Off
+        && !super::recording_embedder_installed(request.voice_id_embedder)?
+    {
+        return Err(BackendError::DiarizationNotSupported { backend: "native" });
     }
-    if speaker_plan == SpeakerPlan::External && !crate::diarize::segment::segmenter_pack_installed()
+    if speaker_plan == SpeakerPlan::External
+        && crate::diarize::segment::selected_segmenter_pack(request.voice_id_segmenter).is_none()
     {
         return Err(BackendError::DiarizationSegmenterUnavailable);
     }
@@ -4801,8 +4793,13 @@ fn resolve_auxiliary_execution_plan(
         architecture_id,
         request_intent,
     )
-    .map_err(|error| BackendError::NativeFailClosed {
-        reason: error.to_string(),
+    .map_err(|error| match error {
+        crate::models::policy_resolved_aux_runtime::AuxiliaryExecutionPlanError::Policy(policy) => {
+            execution_policy_error_to_backend(policy)
+        }
+        other => BackendError::NativeFailClosed {
+            reason: other.to_string(),
+        },
     })
 }
 

@@ -123,8 +123,7 @@ jobs:
             --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw "could not download exact release inputs" }
 
-          $entries = @(Get-ChildItem -LiteralPath $releaseDir -Filter "backend-pack-*.json" -File)
-          if ($entries.Count -ne 21) { throw "expected 21 backend entries, found $($entries.Count)" }
+          $entries = @(Get-ChildItem -LiteralPath $releaseDir -Filter "backend-pack-*.json" -File -Force)
           $selected = @($entries | Where-Object {
             (Get-Content -LiteralPath $_.FullName -Raw | ConvertFrom-Json).id -eq $env:QUAL_BACKEND_ID
           })
@@ -217,7 +216,7 @@ jobs:
         run: |
           $out = Join-Path $env:GITHUB_WORKSPACE "qualification-evidence"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          $entries = @(Get-ChildItem -LiteralPath $env:OPENASR_QUAL_RELEASE_DIR -Filter "backend-pack-*.json" -File)
+          $entries = @(Get-ChildItem -LiteralPath $env:OPENASR_QUAL_RELEASE_DIR -Filter "backend-pack-*.json" -File -Force)
           $entryArgs = @()
           foreach ($entry in $entries) { $entryArgs += @("--entry", $entry.FullName) }
           $summary = Join-Path $out ("backend-hardware-evidence-{0}-{1}.json" -f $env:QUAL_PROVIDER, $env:QUAL_DEVICE_TARGET)

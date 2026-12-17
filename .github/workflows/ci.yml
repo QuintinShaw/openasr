@@ -13,7 +13,7 @@ on:
   pull_request:
     paths-ignore:
       - "docs/**"
-      - "**/*.md"
+      - "*.md"  # Skill references below skills/ are compiled into the CLI.
   # Allow manually re-running the gate from the Actions UI. (The manual
   # xcframework SDK build lives in its own workflow_dispatch-only workflow,
   # .github/workflows/xcframework-manual.yml, so it does not appear as a
@@ -36,10 +36,55 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  inputs:
+    name: Select affected platforms
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      delivery_only: ${{ steps.diff.outputs.delivery_only }}
+      no_core: ${{ steps.diff.outputs.no_core }}
+    steps:
+      - uses: actions/checkout@v7
+        id: checkout
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # Compare the entire PR merge to its base. Missing parents, renamed
+      # inputs, or any uncertainty keep the normal checks enabled.
+      - id: diff
+        if: steps.checkout.outcome == 'success'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          [[ $(git rev-parse HEAD^1) == "$BASE" && $(git rev-parse HEAD^2) == "$HEAD_SHA" ]] || exit 0
+          delta=(git diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- .
+            ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md'
+            ':(exclude,glob)tooling/release-manifest/*.py'
+            ':(exclude).github/workflows/deploy-catalog.yml'
+            ':(exclude).github/workflows/release-core.yml'
+            ':(exclude)scripts/deploy-catalog-edgeone.sh'
+            ':(exclude)scripts/finalize-core-release.sh')
+          if "${delta[@]}"; then
+            echo "delivery_only=true" >> "$GITHUB_OUTPUT"
+            echo "no_core=true" >> "$GITHUB_OUTPUT"
+          elif [[ $? == 1 ]] && "${delta[@]}" ':(exclude,glob)crates/openasr-cli/src/**/*.rs' ':(exclude,glob)skills/openasr/**/*.md'; then
+            echo "no_core=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  parity:
+    needs: inputs
+    if: github.event_name == 'pull_request' && github.base_ref == 'main' && needs.inputs.outputs.no_core != 'true'
+    uses: ./.github/workflows/serve-batch-parity.yml
+    secrets:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+
   # Split from a single ~356s "Rust workspace gate" job into two parallel jobs
   # (lint / test) so PR wall-clock is max(lint, test) instead of their sum.
-  # Every check that used to run still runs -- none were dropped, only
-  # regrouped. Each job gets its own rust-cache shared-key so they restore/save
+  # Each job gets its own rust-cache shared-key so they restore/save
   # independent caches and don't clobber each other's incremental artifacts.
   lint:
     name: Rust lint (fmt, clippy, catalog, python)
@@ -103,9 +148,9 @@ jobs:
         run: scripts/generate-ffi-header.sh --check
 
   test:
+    needs: inputs
+    if: needs.inputs.outputs.delivery_only != 'true'
     name: Rust test (nextest, doctests, sys-audio)
-    # GitHub-hosted: runs for pushes and every PR, including forks (the repo is
-    # public, so hosted-runner minutes are free and unlimited).
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/quintinshaw/openasr-ci-linux@sha256:8ddcfdea6a758bab0c14a9108de9b3876d23f44bcf815db109593b370f8b1c29
@@ -144,6 +189,8 @@ jobs:
         run: cargo test --workspace --doc
 
   windows-core-compile:
+    needs: inputs
+    if: needs.inputs.outputs.delivery_only != 'true'
     name: Windows core compile gate
     runs-on: windows-latest
     timeout-minutes: 45
@@ -181,6 +228,8 @@ jobs:
           }
 
   system-audio-macos:
+    needs: inputs
+    if: needs.inputs.outputs.no_core != 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -201,6 +250,8 @@ jobs:
           cargo test --locked --manifest-path tooling/system-audio-check/Cargo.toml -- --nocapture
 
   ios-compile:
+    needs: inputs
+    if: needs.inputs.outputs.no_core != 'true'
     name: iOS compile gate (aarch64-apple-ios)
     runs-on: macos-latest
     steps:

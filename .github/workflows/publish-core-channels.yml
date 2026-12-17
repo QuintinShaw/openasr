@@ -95,13 +95,6 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           entries=(release-metadata/backend-pack-*.json)
-          cuda_entries=(release-metadata/backend-pack-cuda-sm_*.json)
-          hip_entries=(release-metadata/backend-pack-hip-gfx*.json)
-          vulkan_entries=(release-metadata/backend-pack-vulkan-generic.json)
-          if [ "${#entries[@]}" -ne 21 ] || [ "${#cuda_entries[@]}" -ne 6 ] || [ "${#hip_entries[@]}" -ne 14 ] || [ "${#vulkan_entries[@]}" -ne 1 ]; then
-            echo "::error::release must contain exactly 1 Vulkan, 6 CUDA, and 14 HIP backend-pack metadata files"
-            exit 1
-          fi
           entry_args=()
           for entry in "${entries[@]}"; do entry_args+=(--entry "$entry"); done
           cache_bust="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

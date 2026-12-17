@@ -35,6 +35,14 @@ capability directly because a different installation can shadow a new build
 on PATH. In the agent, ask to transcribe a local audio file and return the
 JSON file plus a timestamped quotation.
 
+- Start with `openasr transcribe recording.wav --offline -f verbose_json`.
+  Add `--diarize` for speakers. A saved default takes priority over automatic
+  local selection. Use `--model ID:QUANT` to override it for this run.
+- Exit 4 with a resolvable plan includes one `missing_packs` JSON line on
+  stderr for JSON and verbose JSON formats. Read `packs` and `download_bytes`
+  together and ask for permission before pulling. A license that requires
+  acceptance needs separate approval. If the catalog or a saved default is
+  unavailable, follow the diagnostic and ask before changing the selection.
 - `openasr list --json` returns installed pack records (an array, including
   `model_id` and quantized `pull`). Empty is `[]`.
 - `openasr show ID --json` returns one exact catalog/registry ID. An unknown

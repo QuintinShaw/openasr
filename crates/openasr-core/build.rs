@@ -385,11 +385,9 @@ fn main() {
         ));
     // A normal build and a test build can link the same native sources in
     // different Cargo OUT_DIRs and stage both sets of DLLs beside one exe.
-    // Keep the neutral host (SHARED) and CPU plugins (MODULE) byte-identical
+    // Keep the neutral host (SHARED) and CPU/Vulkan plugins (MODULE) byte-identical
     // across those links. The embedded PE contract still covers timestamps.
-    if use_backend_dl
-        && target == "x86_64-pc-windows-msvc"
-        && !(feat_cuda || feat_hip || build_vulkan || feat_sycl)
+    if use_backend_dl && target == "x86_64-pc-windows-msvc" && !(feat_cuda || feat_hip || feat_sycl)
     {
         for kind in ["SHARED", "MODULE"] {
             configure.arg(format!(
@@ -1258,10 +1256,11 @@ fn emit_backend_host_abi(
     // Schema 3 makes signed-catalog activation enforcement part of the host
     // contract.  A schema-2 host ignores the catalog activation field, so it
     // must never consider a newly published-inert optional module compatible.
-    // Only the Windows x64 plugin host implements local trials. Keep the
-    // existing build contract for every other target.
+    // V2 honors the supervisor's CPU-only launch before touching the DLL
+    // and a forced fresh check after a failed local trial. A v1 host silently
+    // ignores those constraints. Keep the contract stable for other targets.
     let policy = if target == "x86_64-pc-windows-msvc" && backend_dl {
-        "local-trial-v1"
+        "local-trial-v2-rescue"
     } else {
         "activated-catalog-v1"
     };

@@ -22,7 +22,7 @@ class GhReleaseDownloadTests(unittest.TestCase):
             dest_dir = Path(tmp)
             dest = dest_dir / "backend-pack-vulkan-generic.json"
 
-            def run(command, check=True, timeout=None, capture_output=False, text=False):
+            def run(command, check=True, timeout=None, capture_output=False, text=False, input=None):
                 del check, timeout, capture_output, text
                 if command[:1] == ["curl"]:
                     if run.calls == 0:
@@ -53,8 +53,27 @@ class GhReleaseDownloadTests(unittest.TestCase):
             self.assertIn("--http1.1", curl)
             self.assertIn("--speed-time", curl)
             self.assertIn("--speed-limit", curl)
-            self.assertIn("Bearer test-token", " ".join(curl))
-            self.assertIn("application/octet-stream", " ".join(curl))
+            self.assertEqual(curl[:2], ["curl", "-q"])
+            self.assertIn("@-", curl)
+            for call in run_mock.call_args_list:
+                self.assertNotIn("test-token", repr(call.args))
+            headers = run_mock.call_args.kwargs["input"]
+            self.assertIn(b"Authorization: Bearer test-token\n", headers)
+            self.assertIn(b"application/octet-stream", headers)
+
+    def test_auth_header_is_private_even_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "gh_release.subprocess.run", side_effect=subprocess.TimeoutExpired("curl", 1)
+        ) as run, mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            url = "https://api.github.com/repos/o/r/releases/assets/1"
+            dest = Path(tmp) / "asset"
+            for invalid in ("a\nInjected: value", "a\rb"):
+                with self.assertRaises(ValueError):
+                    gh_release.curl_download(url, dest, headers=[("Authorization", invalid)], attempts=1)
+            run.assert_not_called()
+            with self.assertRaises(gh_release.DownloadError) as failure:
+                gh_release.curl_download(url, dest, headers=[("Authorization", "Bearer test-token")], attempts=1)
+            self.assertNotIn("test-token", repr(run.call_args.args) + str(failure.exception) + err.getvalue())
 
     def test_uses_api_url_not_node_id_or_browser_url(self) -> None:
         view = json.dumps(
@@ -72,7 +91,7 @@ class GhReleaseDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "SHA256SUMS"
 
-            def run(command, check=True, timeout=None):
+            def run(command, check=True, timeout=None, input=None):
                 del check, timeout
                 self.assertEqual(command[-1], "https://api.github.com/repos/QuintinShaw/openasr/releases/assets/537957887")
                 dest.write_text("sums\n", encoding="utf-8")
@@ -94,7 +113,7 @@ class GhReleaseDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "payload.bin"
 
-            def run(command, check=True, timeout=None):
+            def run(command, check=True, timeout=None, input=None):
                 del check, timeout
                 dest.write_bytes(b"payload")
                 return subprocess.CompletedProcess(command, 0)
@@ -111,7 +130,7 @@ class GhReleaseDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "SHA256SUMS"
 
-            def run(command, check=True, timeout=None):
+            def run(command, check=True, timeout=None, input=None):
                 del check, timeout
                 dest.write_text("sums\n", encoding="utf-8")
                 return subprocess.CompletedProcess(command, 0)
@@ -140,7 +159,7 @@ class GhReleaseDownloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dest_dir = Path(tmp)
 
-            def run(command, check=True, timeout=None):
+            def run(command, check=True, timeout=None, input=None):
                 del check, timeout
                 Path(command[command.index("-o") + 1]).write_text("ok\n", encoding="utf-8")
                 return subprocess.CompletedProcess(command, 0)

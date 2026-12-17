@@ -5428,6 +5428,46 @@ async fn session_start_uses_request_execution_target() {
 }
 
 #[tokio::test]
+async fn supervised_cpu_rescue_overrides_file_and_live_requests_without_saving_a_preference() {
+    use openasr_core::backend_distribution::{DaemonRecovery, SERVER_INSTANCE_TOKEN_ENV};
+    use openasr_core::{ExecutionTarget, TranscriptionRequest};
+    let _device = crate::OpenasrDeviceEnvGuard::set("accelerated");
+    let _instance = EnvVarGuard::set(SERVER_INSTANCE_TOKEN_ENV, "test");
+    let launch = DaemonRecovery::launch_environment(true);
+    let setting = |name: &str| {
+        launch
+            .iter()
+            .find(|(key, _)| key == name)
+            .expect("CPU rescue setting")
+            .1
+            .as_str()
+    };
+    assert_eq!(setting("OPENASR_GGML_BACKEND"), "cpu");
+    let _cpu = EnvVarGuard::set("OPENASR_GGML_BACKEND", setting("OPENASR_GGML_BACKEND"));
+    #[cfg(target_os = "macos")]
+    let _metal = EnvVarGuard::set("GGML_METAL_DEVICES", setting("GGML_METAL_DEVICES"));
+    assert_eq!(
+        crate::resolve_serve_execution_target(None).unwrap(),
+        ExecutionTarget::Cpu
+    );
+    let mut request = TranscriptionRequest::new("sample.wav", "whisper-small")
+        .with_execution_target(Some(ExecutionTarget::Accelerated));
+    crate::apply_transcription_preferences(&mut request, None).unwrap();
+    assert_eq!(request.execution_target, Some(ExecutionTarget::Cpu));
+    let (sender, _receiver) = mpsc::channel(8);
+    let mut session = WsSession::new(ServerRuntime::default(), test_distribution(), sender);
+    session
+        .start_session(StartSession {
+            model: Some("whisper-large-v3-turbo".to_string()),
+            execution_target: Some(ExecutionTarget::Accelerated),
+            ..StartSession::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(session.execution_target, Some(ExecutionTarget::Cpu));
+}
+
+#[tokio::test]
 async fn session_start_request_execution_target_wins_over_openasr_device() {
     let _guard = crate::OpenasrDeviceEnvGuard::set("vulkan:amd-radeon-rx-7900-xtx");
     let (event_sender, _event_receiver) = mpsc::channel(8);

@@ -743,8 +743,11 @@ pub(crate) async fn delete_model(
     Extension(distribution): Extension<DistributionContext>,
 ) -> Result<Json<DeleteModelResponse>, ApiError> {
     let home = distribution.openasr_home()?;
-    let default_pull =
-        resolve_default_pack(&home, distribution.catalog_source())?.map(|pack| pack.pull);
+    let catalog = distribution
+        .catalog_source()
+        .map(|source| load_catalog_for_source(source, &home))
+        .transpose()
+        .map_err(ApiError::Catalog)?;
     let _activation_barrier = runtime.begin_native_activation()?;
     if runtime.backend == BackendKind::Native && runtime.native_rebind_blocked() {
         return Err(ApiError::Conflict(
@@ -752,32 +755,13 @@ pub(crate) async fn delete_model(
                 .to_string(),
         ));
     }
-    let removed = remove_model_pack_with_execution_services(
+    let (removed, cleared) = openasr_core::default_selection::uninstall(
         &home,
         &id,
+        catalog.as_ref(),
         Some(distribution.native_execution_services.as_ref()),
-    )
-    .map_err(ApiError::Pull)?;
-    if removed
-        .as_ref()
-        .is_some_and(|pack| default_pull.as_deref() == Some(pack.pull.as_str()))
-    {
-        let clear_outcome = clear_default_model_selection(&home)?;
-        match &clear_outcome {
-            openasr_core::default_selection::DefaultSelectionCommitOutcome::NotCommitted {
-                reason,
-            } => {
-                return Err(ApiError::BadRequest(format!(
-                    "default clear was not committed: {reason}"
-                )));
-            }
-            openasr_core::default_selection::DefaultSelectionCommitOutcome::V2Committed => {}
-            openasr_core::default_selection::DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
-                reason,
-            } => eprintln!(
-                "openasr-server: default V2 clear committed; legacy projection repair is pending: {reason}"
-            ),
-        }
+    )?;
+    if cleared {
         runtime.clear_active_native_model();
     }
     Ok(Json(DeleteModelResponse {
@@ -1197,10 +1181,4 @@ pub(crate) fn persist_default_pack(
         pack,
         quant_preference,
     )?)
-}
-
-pub(crate) fn clear_default_model_selection(
-    home: &Path,
-) -> Result<openasr_core::default_selection::DefaultSelectionCommitOutcome, ApiError> {
-    Ok(openasr_core::default_selection::clear_detailed(home)?)
 }

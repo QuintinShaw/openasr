@@ -9,9 +9,21 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../tooling/release-manifest/local_signer.sh"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
+
+# A reference is scoped to the GPU set only. Never report whole-release
+# completeness, issue new signatures, or overwrite an existing catalog here.
+if [[ "${1:-}" == "--backend-reference" ]]; then
+  shift
+  unset OPENASR_CATALOG_SIGNING_KEY_SEED_HEX signing_key_seed
+  exec python3 tooling/release-manifest/backend_reference.py prepare "$@"
+fi
 
 fail() {
   printf '\nCATALOG PREPARATION FAILED for %s\n%s\n' "${tag:-<unknown>}" "$1" >&2
@@ -25,11 +37,7 @@ version="${1#v}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must be X.Y.Z or vX.Y.Z"
 tag="v${version}"
 
-if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  fail "refusing to use the production signing seed in CI"
-fi
-[[ "${OPENASR_CATALOG_SIGNING_KEY_SEED_HEX:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
-  || fail "OPENASR_CATALOG_SIGNING_KEY_SEED_HEX must contain the production 64-hex seed"
+require_local_signing_seed
 command -v gh >/dev/null 2>&1 || fail "gh is required"
 command -v cargo >/dev/null 2>&1 || fail "cargo is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
@@ -124,12 +132,19 @@ PY
 old_epoch="$(tr -d '[:space:]' < model-registry/catalog.epoch)"
 [[ "$old_epoch" =~ ^[0-9]+$ ]] || fail "model-registry/catalog.epoch is invalid"
 new_epoch="$((old_epoch + 1))"
+# A retired signed candidate already used this epoch. Do not issue another
+# signed catalog at the same sequence number.
+if [[ "$new_epoch" == 2026081515 ]]; then
+  new_epoch=2026081516
+fi
 cp "$workdir/catalog.merged.json" model-registry/catalog.json
 printf '%s\n' "$new_epoch" > model-registry/catalog.epoch
 
 echo "==> signing full + public catalogs at epoch ${new_epoch}"
-OPENASR_CATALOG_EPOCH="$new_epoch" \
+OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$signing_key_seed" \
+  OPENASR_CATALOG_EPOCH="$new_epoch" \
   tooling/publish-model/scripts/publish_catalog.sh
+unset signing_key_seed
 
 python3 tooling/release-manifest/backend_catalog.py verify-catalog \
   --catalog model-registry/catalog.json \

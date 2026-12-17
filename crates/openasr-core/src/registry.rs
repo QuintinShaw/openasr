@@ -538,6 +538,44 @@ pub fn current_cli_version() -> &'static str {
 }
 
 impl CatalogModel {
+    /// Shared eligibility for unattended choices. Explicit references still go
+    /// through normal launch, version and license checks.
+    pub fn is_recommendable_asr(&self) -> bool {
+        self.public
+            && !self.experimental
+            && self.kind == CatalogModelKind::AsrModel
+            && self.license_class == LicenseClass::Permissive
+            && self.availability() == ModelAvailability::Available
+    }
+
+    /// None leaves an unknown policy to the installed adapter.
+    pub fn accepts_language_hint(&self, code: &str) -> Option<bool> {
+        use CatalogLanguageMode::*;
+        match self.language_mode? {
+            DetectImplicit | FixedMultilingual => Some(false),
+            DetectAndSpecify | FixedMonolingual | SpecifyOnly => Some(
+                self.languages
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(code.trim())),
+            ),
+            Unknown => None,
+        }
+    }
+
+    /// Bind advice to the installed catalog variant. This metadata match is
+    /// not a substitute for verifying bytes when opening a pack.
+    pub fn installed_variant(&self, pack: &crate::InstalledPack) -> Option<&CatalogQuant> {
+        if pack.model_id != self.id {
+            return None;
+        }
+        self.quants.iter().find(|q| {
+            q.pull == pack.pull
+                && canonical_quant_tag(&q.quant) == canonical_quant_tag(&pack.quant)
+                && q.sha256 == pack.sha256
+                && q.size_bytes == pack.size_bytes
+        })
+    }
+
     pub fn is_market_listed(&self) -> bool {
         self.public
             && matches!(
@@ -613,6 +651,16 @@ impl CatalogBackend {
     }
 }
 
+/// Advisory choices for a verified catalog. The caller still applies its
+/// visible language filter and explicit local selections. No pull is authorized.
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogInstallAdvice {
+    pub quant_pulls: BTreeMap<String, String>,
+    pub installed_order: Vec<String>,
+    pub starter_order: BTreeMap<String, Vec<String>>,
+}
+
 impl ModelCatalog {
     /// Best-effort resolve a user-facing model ref -- an id, `pull_alias`, alias,
     /// or series ref, optionally carrying a `:quant` suffix -- to the public
@@ -627,6 +675,115 @@ impl ModelCatalog {
         resolve_catalog_model(self, base, None).ok()
     }
 
+    /// The install picker describes supported speech, not a decoder language
+    /// hint. Fixed multilingual and implicit detectors can therefore be offered
+    /// even though they reject an explicit language parameter at inference.
+    pub fn installation_advice(
+        &self,
+        profile: CatalogQuantRecommendationProfile,
+    ) -> CatalogInstallAdvice {
+        let mut advice = CatalogInstallAdvice::default();
+        for model in &self.models {
+            let Ok(preferred) = recommend_catalog_quant(model, profile) else {
+                continue;
+            };
+            advice
+                .quant_pulls
+                .insert(model.id.clone(), preferred.pull.clone());
+            if model.is_recommendable_asr()
+                && matches!(
+                    model.language_mode,
+                    Some(
+                        CatalogLanguageMode::DetectAndSpecify
+                            | CatalogLanguageMode::DetectImplicit
+                            | CatalogLanguageMode::FixedMultilingual
+                    )
+                )
+                && crate::NativeExecutionServices::preview_file_family(model).is_some()
+            {
+                advice.installed_order.push(model.id.clone());
+            }
+        }
+        // Bound first downloads to the two starter models. A featured badge
+        // alone must never promote a large or restricted alternative.
+        let bilingual = "xasr-zh-en";
+        for (locale, order) in [
+            ("zh", [bilingual, DEFAULT_MODEL_ID]),
+            ("en", [DEFAULT_MODEL_ID, bilingual]),
+        ] {
+            let visible = order
+                .into_iter()
+                .filter(|id| {
+                    advice
+                        .installed_order
+                        .iter()
+                        .any(|candidate| candidate.as_str() == *id)
+                })
+                .map(str::to_owned)
+                .collect();
+            advice.starter_order.insert(locale.into(), visible);
+        }
+        advice
+    }
+
+    /// Choose a file ASR only when neither the request nor the user selected
+    /// one. Prefer installed packs, never make a persisted selection, and keep
+    /// the bounded bootstrap when no local ASR matches. No device probes or I/O.
+    pub fn automatic_transcription_reference(
+        &self,
+        installed: &[crate::InstalledPack],
+        language: Option<&str>,
+        profile: CatalogQuantRecommendationProfile,
+    ) -> Option<&str> {
+        let mut local = None;
+        let mut download = None;
+        for model in &self.models {
+            if !model.is_recommendable_asr()
+                || language.is_some_and(|code| model.accepts_language_hint(code) != Some(true))
+                || crate::NativeExecutionServices::preview_file_family(model).is_none()
+            {
+                continue;
+            }
+            let Ok(preferred) = recommend_catalog_quant(model, profile) else {
+                continue;
+            };
+            for quant in installed
+                .iter()
+                .filter_map(|pack| model.installed_variant(pack))
+            {
+                let fits = match (
+                    catalog_quant_peak_rss_bytes(quant),
+                    profile.memory_budget_bytes,
+                ) {
+                    (Some(peak), Some(budget)) if budget > 0 => peak <= budget,
+                    _ => true,
+                };
+                let rank = (
+                    fits,
+                    model.id == crate::DEFAULT_MODEL_ID,
+                    model.recommended,
+                    model.sort_weight,
+                    quant == preferred,
+                    quant_quality_rank(&quant.quant),
+                );
+                if local.is_none_or(|(old, _)| rank > old) {
+                    local = Some((rank, quant.pull.as_str()));
+                }
+            }
+            // A user-specified language may require a different first download.
+            // A cheaper matching variant beats an arbitrary large featured model.
+            if language.is_some() {
+                let rank = (preferred.size_bytes, std::cmp::Reverse(model.sort_weight));
+                if download.is_none_or(|(old, _)| rank < old) {
+                    download = Some((rank, preferred.pull.as_str()));
+                }
+            }
+        }
+        local
+            .map(|(_, pull)| pull)
+            .or_else(|| download.map(|(_, pull)| pull))
+    }
+
     pub fn capability_packs_for_feature(&self, feature: &str) -> Vec<&CatalogModel> {
         self.models
             .iter()
@@ -639,6 +796,46 @@ impl ModelCatalog {
                     .is_some_and(|capability| capability.feature == feature)
             })
             .collect()
+    }
+
+    /// The signed public default for an optional recording capability.
+    pub fn recording_capability_pack(&self, role: CatalogCapabilityRole) -> Option<&CatalogModel> {
+        match role {
+            CatalogCapabilityRole::SpeakerEmbedder => {
+                self.speaker_diarization_required_embedder_pack()
+            }
+            CatalogCapabilityRole::SpeakerSegmenter => {
+                self.speaker_diarization_required_segmenter_pack()
+            }
+            CatalogCapabilityRole::ForcedAligner => self.word_timestamps_forced_aligner_pack(),
+            CatalogCapabilityRole::PunctuationRestorer => self.punctuation_restorer_pack(),
+            _ => None,
+        }
+    }
+
+    /// Capability installs are bound to the model identity and recommended
+    /// variant, not the human-readable pull hint.
+    pub fn resolve_recording_pack(
+        &self,
+        role: CatalogCapabilityRole,
+    ) -> Result<ResolvedCatalogPull, CatalogError> {
+        let model = self.recording_capability_pack(role).ok_or_else(|| {
+            CatalogError::InvalidCatalog(format!("No public capability pack for {role:?}"))
+        })?;
+        let pack = resolve_catalog_pull(
+            self,
+            &CatalogPullRequest {
+                reference: model.id.clone(),
+                quant: None,
+                size: None,
+            },
+        )?;
+        if pack.model_id != model.id || pack.quant != model.recommended_quant {
+            return Err(CatalogError::InvalidCatalog(format!(
+                "Inconsistent capability pack for {role:?}"
+            )));
+        }
+        Ok(pack)
     }
 
     pub fn speaker_diarization_required_embedder_pack(&self) -> Option<&CatalogModel> {

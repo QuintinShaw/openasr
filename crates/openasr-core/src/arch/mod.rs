@@ -1669,6 +1669,19 @@ impl OpenAsrArchitectureRegistry {
     }
 }
 
+// Derive the exported inventory name from the very function we force-link.
+// Importers have different signatures, so only the symbol binding is shared.
+macro_rules! core_pack_import {
+    ($family:ident :: $convert:ident) => {
+        OpenAsrPackImportSurface::CoreConvert {
+            symbol: stringify!($convert),
+            force_link: || {
+                let _ = std::hint::black_box(crate::models::$family::$convert as *const ());
+            },
+        }
+    };
+}
+
 const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::COHERE_RESIDENT_FOOTPRINT,
@@ -1689,15 +1702,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: COHERE_TRANSCRIBE_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: COHERE_TRANSCRIBE_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: COHERE_TRANSCRIBE_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_cohere_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::cohere::convert_local_cohere_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(cohere::convert_local_cohere_source_to_runtime_pack),
             hparam_schema: COHERE_TRANSCRIBE_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::cohere::runtime_contract::validate_runtime_pack_contract,
@@ -1799,15 +1804,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: COHERE_V2_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: COHERE_V2_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: COHERE_V2_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_cohere_v2_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::cohere_v2::convert_local_cohere_v2_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(cohere_v2::convert_local_cohere_v2_source_to_runtime_pack),
             hparam_schema: COHERE_V2_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::cohere_v2::runtime_contract::validate_runtime_pack_contract,
@@ -1887,15 +1884,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: WHISPER_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: WHISPER_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: WHISPER_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_whisper_hf_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::whisper::convert_local_whisper_hf_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(whisper::convert_local_whisper_hf_source_to_runtime_pack),
             hparam_schema: WHISPER_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::whisper::runtime_contract::validate_runtime_pack_contract,
@@ -1976,14 +1965,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: QWEN3_ASR_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: QWEN3_ASR_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: QWEN3_ASR_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_qwen_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::qwen::convert_local_qwen_source_to_runtime_pack as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(qwen::convert_local_qwen_source_to_runtime_pack),
             hparam_schema: QWEN3_ASR_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::qwen::runtime_contract::validate_runtime_pack_contract,
@@ -2074,15 +2056,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: PARAKEET_CTC_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: PARAKEET_CTC_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: PARAKEET_CTC_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_parakeet_ctc_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::parakeet_ctc::convert_local_parakeet_ctc_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(parakeet_ctc::convert_local_parakeet_ctc_source_to_runtime_pack),
             hparam_schema: PARAKEET_CTC_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::parakeet_ctc::runtime_contract::validate_runtime_pack_contract,
@@ -2170,15 +2144,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: PARAKEET_TDT_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: PARAKEET_TDT_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: PARAKEET_TDT_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_parakeet_tdt_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::parakeet_tdt::convert_local_parakeet_tdt_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(parakeet_tdt::convert_local_parakeet_tdt_source_to_runtime_pack),
             hparam_schema: PARAKEET_TDT_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::parakeet_tdt::runtime_contract::validate_runtime_pack_contract,
@@ -2260,15 +2226,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: WAV2VEC2_CTC_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: WAV2VEC2_CTC_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: WAV2VEC2_CTC_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_wav2vec2_ctc_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::wav2vec2_ctc::convert_local_wav2vec2_ctc_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(wav2vec2_ctc::convert_local_wav2vec2_ctc_source_to_runtime_pack),
             hparam_schema: WAV2VEC2_CTC_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::wav2vec2_ctc::runtime_contract::validate_runtime_pack_contract,
@@ -2350,15 +2308,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: XASR_ZIPFORMER_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: XASR_ZIPFORMER_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: XASR_ZIPFORMER_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_xasr_zipformer_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::xasr_zipformer::convert_local_xasr_zipformer_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(xasr_zipformer::convert_local_xasr_zipformer_source_to_runtime_pack),
             hparam_schema: XASR_ZIPFORMER_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::xasr_zipformer::runtime_contract::validate_runtime_pack_contract,
@@ -2451,15 +2401,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: MOONSHINE_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: MOONSHINE_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: MOONSHINE_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_moonshine_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::moonshine::convert_local_moonshine_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(moonshine::convert_local_moonshine_source_to_runtime_pack),
             hparam_schema: MOONSHINE_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::moonshine::runtime_contract::validate_runtime_pack_contract,
@@ -2551,15 +2493,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: DOLPHIN_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: DOLPHIN_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: DOLPHIN_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_dolphin_wenet_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::dolphin::convert_local_dolphin_wenet_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(dolphin::convert_local_dolphin_wenet_source_to_runtime_pack),
             hparam_schema: DOLPHIN_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::dolphin::runtime_contract::validate_runtime_pack_contract,
@@ -2653,15 +2587,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: SENSEVOICE_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: SENSEVOICE_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: SENSEVOICE_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_sensevoice_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::sensevoice::convert_local_sensevoice_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(sensevoice::convert_local_sensevoice_source_to_runtime_pack),
             hparam_schema: SENSEVOICE_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::sensevoice::runtime_contract::validate_runtime_pack_contract,
@@ -2745,15 +2671,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: FIRERED_AED_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: FIRERED_AED_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: FIRERED_AED_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_firered_aed_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::firered_aed::convert_local_firered_aed_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(firered_aed::convert_local_firered_aed_source_to_runtime_pack),
             hparam_schema: FIRERED_AED_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::firered_aed::runtime_contract::validate_runtime_pack_contract,
@@ -2844,15 +2762,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: FIRERED_LLM_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: FIRERED_LLM_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: FIRERED_LLM_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_firered_llm_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::firered_llm::convert_local_firered_llm_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(firered_llm::convert_local_firered_llm_source_to_runtime_pack),
             hparam_schema: FIRERED_LLM_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::firered_llm::runtime_contract::validate_runtime_pack_contract,
@@ -2941,15 +2851,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: FUNASR_NANO_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: FUNASR_NANO_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: FUNASR_NANO_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_funasr_nano_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::funasr_nano::convert_local_funasr_nano_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(funasr_nano::convert_local_funasr_nano_source_to_runtime_pack),
             hparam_schema: FUNASR_NANO_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::funasr_nano::runtime_contract::validate_runtime_pack_contract,
@@ -3126,15 +3028,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: MOSS_TD_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: MOSS_TD_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: MOSS_TD_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_moss_transcribe_diarize_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::moss_transcribe_diarize::convert_local_moss_transcribe_diarize_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(moss_transcribe_diarize::convert_local_moss_transcribe_diarize_source_to_runtime_pack),
             hparam_schema: MOSS_TD_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::moss_transcribe_diarize::runtime_contract::validate_runtime_pack_contract,
@@ -3256,15 +3150,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             audio_frontend_id: GRANITE_SPEECH_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: GRANITE_SPEECH_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: GRANITE_SPEECH_TOKENIZER_ID,
-            pack_import: OpenAsrPackImportSurface::CoreConvert {
-                symbol: "convert_local_granite_speech_source_to_runtime_pack",
-                force_link: || {
-                    let _ = std::hint::black_box(
-                        crate::models::granite_speech::convert_local_granite_speech_source_to_runtime_pack
-                            as *const (),
-                    );
-                },
-            },
+            pack_import: core_pack_import!(granite_speech::convert_local_granite_speech_source_to_runtime_pack),
             hparam_schema: GRANITE_SPEECH_HPARAM_SCHEMA,
             runtime_validator:
                 crate::models::granite_speech::runtime_contract::validate_runtime_pack_contract,

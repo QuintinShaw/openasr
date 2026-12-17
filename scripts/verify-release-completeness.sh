@@ -8,6 +8,14 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
 
+# A reference is scoped to the GPU set only. Never report whole-release
+# completeness, issue new signatures, or overwrite an existing catalog here.
+if [[ "${1:-}" == "--backend-reference" ]]; then
+  shift
+  unset OPENASR_CATALOG_SIGNING_KEY_SEED_HEX signing_key_seed
+  exec python3 tooling/release-manifest/backend_reference.py verify "$@"
+fi
+
 [ "$#" -ge 1 ] && [ "$#" -le 2 ] || {
   echo "usage: $(basename "$0") vX.Y.Z [owner/repo]" >&2
   exit 1

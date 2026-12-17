@@ -280,13 +280,18 @@ pub(crate) async fn precise_timeline(
         }
         // Keep the upload temp path alive across prepare + load.
         let _audio_keepalive = parsed.audio_temp;
+        let target = if openasr_core::backend_distribution::supervised_cpu_only() {
+            ExecutionTarget::Cpu
+        } else {
+            parsed.execution_target.unwrap_or_default()
+        };
         match parsed.transcript {
             PreciseTimelineTranscript::Timed(transcription) => {
                 refine_existing_transcription_timeline(
                     *transcription,
                     samples.as_slice(),
                     execution_services.as_ref(),
-                    parsed.execution_target.unwrap_or_default(),
+                    target,
                     parsed.language_hint.as_deref(),
                     parsed.keep_word_timestamps,
                     &worker_context,
@@ -297,7 +302,7 @@ pub(crate) async fn precise_timeline(
                 text,
                 samples.as_slice(),
                 execution_services.as_ref(),
-                parsed.execution_target.unwrap_or_default(),
+                target,
                 parsed.language_hint.as_deref(),
                 parsed.keep_word_timestamps,
                 &worker_context,
@@ -2733,7 +2738,9 @@ pub(crate) fn apply_transcription_preferences(
             request.inference_threads = preferences.inference_threads;
         }
     }
-    if request.execution_target.is_none() {
+    if openasr_core::backend_distribution::supervised_cpu_only() {
+        request.execution_target = Some(ExecutionTarget::Cpu);
+    } else if request.execution_target.is_none() {
         request.execution_target = Some(resolve_serve_execution_target(preferences)?);
     }
     Ok(())
@@ -2744,6 +2751,9 @@ pub(crate) fn apply_transcription_preferences(
 pub(crate) fn resolve_serve_execution_target(
     preferences: Option<&openasr_core::config::Preferences>,
 ) -> Result<ExecutionTarget, ApiError> {
+    if openasr_core::backend_distribution::supervised_cpu_only() {
+        return Ok(ExecutionTarget::Cpu);
+    }
     match std::env::var(OPENASR_DEVICE_ENV) {
         Ok(raw) if !raw.trim().is_empty() => parse_execution_target_field(raw.trim()),
         _ => Ok(preferences

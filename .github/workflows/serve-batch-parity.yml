@@ -7,13 +7,15 @@ name: Serve-batch real-pack parity
 # tests in `cargo test` run on tiny synthetic fixtures only; this lane is the
 # real-weight correctness backstop. moonshine is a seq2seq family riding the same
 # shared nn/decoder.rs seam as whisper/cohere, so it is a strong proxy for the
-# seq2seq batched path. Runs on PRs into main (gates the merge) and on demand;
+# seq2seq batched path. CI calls it for core-affecting PRs to main and on demand;
 # the already-gated merge commit is not rebuilt a second time.
 
 on:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
+  workflow_call:
+    secrets:
+      HF_TOKEN:
+        required: false
 
 concurrency:
   group: serve-batch-parity-${{ github.ref }}

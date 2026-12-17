@@ -256,30 +256,37 @@ pub fn embedder_pack_installed() -> bool {
     redimnet_pack_path().is_some()
 }
 
-fn wespeaker_env_override_set() -> bool {
-    std::env::var_os(WESPEAKER_PACK_ENV).is_some_and(|value| !value.is_empty())
+/// Resolve one requested family for both download planning and execution.
+/// An explicit override cannot be repaired by installing a different pack.
+pub(crate) fn selected_embedder_pack(
+    preference: VoiceIdEmbedderPreference,
+) -> Result<Option<(SpeakerEmbedderFamily, PathBuf)>, String> {
+    let (family, path) = if preference == VoiceIdEmbedderPreference::WeSpeaker
+        || std::env::var_os(WESPEAKER_PACK_ENV).is_some_and(|v| !v.is_empty())
+    {
+        (
+            SpeakerEmbedderFamily::WeSpeakerResNet,
+            wespeaker_pack_path(),
+        )
+    } else {
+        (SpeakerEmbedderFamily::ReDimNet2, redimnet_pack_path())
+    };
+    match path {
+        Some(path) if path.is_file() => Ok(Some((family, path))),
+        Some(_) => Err(family.missing_install_reason()),
+        None if family == SpeakerEmbedderFamily::WeSpeakerResNet => {
+            Err(family.missing_install_reason())
+        }
+        None => Ok(None),
+    }
 }
 
-/// Select the embedder family and pin its pack identity without constructing a
-/// runtime. `OPENASR_WESPEAKER_PACK` forces WeSpeaker. Explicit WeSpeaker
-/// preference never falls back to ReDimNet. A present-but-invalid pack fails
-/// closed.
 pub(crate) fn prepare_embedder(
     preference: VoiceIdEmbedderPreference,
 ) -> Result<Option<PreparedSelectedEmbedder>, EmbedError> {
-    let (family, path) =
-        if wespeaker_env_override_set() || preference == VoiceIdEmbedderPreference::WeSpeaker {
-            (
-                SpeakerEmbedderFamily::WeSpeakerResNet,
-                wespeaker_pack_path(),
-            )
-        } else {
-            (SpeakerEmbedderFamily::ReDimNet2, redimnet_pack_path())
-        };
-    let Some(path) = path else {
-        if family == SpeakerEmbedderFamily::WeSpeakerResNet {
-            return Err(EmbedError::Unavailable(family.missing_install_reason()));
-        }
+    let Some((family, path)) =
+        selected_embedder_pack(preference).map_err(EmbedError::Unavailable)?
+    else {
         return Ok(None);
     };
     let verified_pack = PackVerifier

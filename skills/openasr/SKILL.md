@@ -6,12 +6,22 @@ license: Apache-2.0
 
 # OpenASR
 
-Resolve the executable in the same shell that will transcribe the recording.
-On macOS/Linux use `command -v openasr`. In PowerShell use
-`(Get-Command openasr -CommandType Application).Source`. Run that executable
-with `--version`, then `skill` (PowerShell: `& $exe skill` for a path stored in `$exe`). Follow the guide printed by the binary. Check
-the final `[openasr:skill] end <version>` line matches its reported version;
-if output was clipped, capture stdout to a file and read the remainder.
+In one shell call, resolve the executable, set `OPENASR_OFFLINE=1`, then
+run its `skill`. Use the same absolute executable
+for the task. Match the guide's opening `[openasr:skill] CLI <version>`
+and closing `[openasr:skill] end <version>` before following it. If clipped,
+capture stdout and read the remainder. Check `--version` separately on
+mismatch or when diagnosing multiple installations.
+
+```sh
+exe="$(command -v openasr)" && export OPENASR_OFFLINE=1 && "$exe" skill
+```
+
+```powershell
+$exe = (Get-Command openasr -CommandType Application -ErrorAction Stop).Source
+$env:OPENASR_OFFLINE = '1'
+& $exe skill
+```
 
 If `skill` is an unknown command, that executable predates this workflow.
 List the available installations with `which -a openasr` (macOS/Linux) or

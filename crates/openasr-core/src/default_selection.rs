@@ -910,6 +910,7 @@ fn persist_detailed_with_activation_metadata(
             reason: "injected persist failure".to_string(),
         });
     }
+    let _pack_lock = crate::pull::lock_installed_pack(home, pack)?;
     let generation = match next_generation(home) {
         Ok(generation) => generation,
         Err(error) => {
@@ -1302,7 +1303,11 @@ fn next_generation(home: &Path) -> Result<u64, DefaultSelectionError> {
 /// Source-compatible legacy clear wrapper. It reports pre-commit failure, but
 /// never pretends a committed V2 record was rolled back after projection trouble.
 pub fn clear(home: &Path) -> Result<(), DefaultSelectionError> {
-    match clear_detailed(home)? {
+    report_clear(clear_detailed(home)?)
+}
+
+fn report_clear(outcome: DefaultSelectionCommitOutcome) -> Result<(), DefaultSelectionError> {
+    match outcome {
         DefaultSelectionCommitOutcome::NotCommitted { reason } => {
             Err(DefaultSelectionError::NotCommitted { reason })
         }
@@ -1319,6 +1324,40 @@ pub fn clear(home: &Path) -> Result<(), DefaultSelectionError> {
 pub fn clear_detailed(home: &Path) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     let _lock = selection_write_lock();
     let _file_lock = SelectionFileLock::acquire(home)?;
+    clear_unlocked(home)
+}
+
+/// Explicit uninstall is different from an externally missing file. Serialize
+/// resolution, removal and clear so a concurrent new choice cannot be erased.
+/// The boolean tells the server whether to release its active model.
+pub fn uninstall(
+    home: &Path,
+    reference: &str,
+    catalog: Option<&ModelCatalog>,
+    services: Option<&crate::NativeExecutionServices>,
+) -> Result<(Option<InstalledPack>, bool), DefaultSelectionError> {
+    let _lock = selection_write_lock();
+    let _file_lock = SelectionFileLock::acquire(home)?;
+    let packs = list_installed_packs(home)?;
+    let Some(pack) = crate::resolve_installed_pack_reference(&packs, reference)? else {
+        return Ok((None, false));
+    };
+    let _pack_lock = crate::pull::lock_installed_pack(home, &pack)?;
+    let selected = resolve_with_catalog(home, catalog)?;
+    let cleared = selected
+        .installed_pack()
+        .is_some_and(|current| current.pull == pack.pull && current.sha256 == pack.sha256);
+    let removed = crate::pull::remove_locked(home, pack, services, || {
+        if cleared {
+            report_clear(clear_unlocked(home)?)
+        } else {
+            Ok(())
+        }
+    })?;
+    Ok((removed, cleared))
+}
+
+fn clear_unlocked(home: &Path) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     let record = ActiveModelSelectionV2 {
         schema_version: ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION,
         selection_generation: 0,

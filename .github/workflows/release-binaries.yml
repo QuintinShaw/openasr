@@ -1400,48 +1400,11 @@ jobs:
         if: inputs.only_target == ''
         run: |
           set -euo pipefail
-          mapfile -t cuda_targets < <(python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          matrix = json.loads(Path("tooling/release-manifest/release_binaries_matrix.json").read_text())
-          for row in matrix:
-              if row.get("provider") == "cuda" and not row.get("experimental", False):
-                  print(row["cuda_gpu_target"])
-          PY
-          )
-          mapfile -t hip_targets < <(python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          matrix = json.loads(Path("tooling/release-manifest/release_binaries_matrix.json").read_text())
-          for row in matrix:
-              if row.get("provider") == "hip" and not row.get("experimental", False):
-                  print(row["hip_gpu_target"])
-          PY
-          )
-          if [ "${#cuda_targets[@]}" -ne 6 ] || [ "${#hip_targets[@]}" -ne 14 ]; then
-            echo "release matrix must define exactly 6 CUDA SM and 14 HIP gfx targets" >&2
-            exit 1
-          fi
-          cuda_entries=()
-          for target in "${cuda_targets[@]}"; do
-            entry="dist/backend-pack-cuda-sm_${target}.json"
-            [ -f "$entry" ] || { echo "missing required CUDA entry: $entry" >&2; exit 1; }
-            cuda_entries+=("$entry")
-          done
-          hip_entries=()
-          for target in "${hip_targets[@]}"; do
-            entry="dist/backend-pack-hip-${target}.json"
-            [ -f "$entry" ] || { echo "missing required HIP entry: $entry" >&2; exit 1; }
-            hip_entries+=("$entry")
-          done
-          vulkan_entry="dist/backend-pack-vulkan-generic.json"
-          [ -f "$vulkan_entry" ] || { echo "missing required Vulkan entry: $vulkan_entry" >&2; exit 1; }
+          pack_names=$(python3 tooling/release-manifest/release_completeness.py pack-names --pack-dir dist)
           backend_entry_args=()
-          for entry in "$vulkan_entry" "${cuda_entries[@]}" "${hip_entries[@]}"; do
-            backend_entry_args+=(--entry "$entry")
-          done
+          while IFS= read -r name; do
+            backend_entry_args+=(--entry "dist/$name")
+          done <<< "$pack_names"
           python3 tooling/release-manifest/backend_catalog.py merge \
             --catalog model-registry/catalog.json \
             "${backend_entry_args[@]}" \

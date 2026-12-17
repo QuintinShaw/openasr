@@ -122,11 +122,11 @@ provider pack may be public as `PublishedInert`, but ordinary Auto and explicit
 selection reject it. Real-hardware evidence can therefore test the exact public
 bytes without exposing an unqualified provider to users.
 
-### Publish the inert release bytes
+### Publish backend assets and their signed catalog
 
-The only remaining local maintainer steps are the two production-seed
-signatures (qualification manifests, then the catalog). Everything else runs
-in Actions after Environment approval.
+Review and test the draft before staging the bytes. Keep both signing steps
+on the maintainer's machine. GitHub Environment approval is required again
+for publication.
 
 1. Dispatch `Release core` with `stage=draft`. It creates the draft and lets its single
    formal `release-binaries.yml` call build and checksum the complete release
@@ -147,11 +147,20 @@ in Actions after Environment approval.
    `https://dl.openasr.org/core/vX.Y.Z/`. Uploads are idempotent
    and never overwrite a different object at the same key. GitHub is the
    provenance mirror, not a runtime download fallback.
-3. With the worktree checked out at the exact `vX.Y.Z` tag commit (the script
-   refuses any other HEAD), run
-   `scripts/sign-and-verify-qualification-manifests.sh vX.Y.Z` locally with
-   the production catalog signing seed. It signs the 21 inert exact-cell
-   qualification manifests. Starting with 0.2.2, GitHub carries a single
+3. On a clean checkout of the exact `vX.Y.Z` tag commit, supply the production
+   catalog seed locally using your usual secure method. Run both steps together.
+   The first verifies the source and signs the qualification manifests. The
+   second runs only after the draft signatures have been read back and verified.
+
+   ```bash
+   tag=vX.Y.Z
+   scripts/sign-and-verify-qualification-manifests.sh "$tag" &&
+     scripts/prepare-windows-backend-catalog-release.sh "$tag"
+   ```
+
+   Each script isolates the seed from Cargo and network tools. The catalog
+   signer uses the same executable for both the public and full catalogs.
+   Starting with 0.2.2, GitHub carries a single
    `openasr-X.Y.Z-windows-qualification-index.json` and its detached
    `.signature.json` index. The signer uploads only the latter, downloads
    both, and verifies every original signed pair. From 0.2.3, the attested
@@ -162,10 +171,10 @@ in Actions after Environment approval.
    without the full signature set. If an aborted run leaves
    `openasr-X.Y.Z-qualification-mutation.lock` on the draft and no uploader,
    sync, signer or finalizer is running, delete that asset before retrying.
-4. Run `scripts/prepare-windows-backend-catalog-release.sh vX.Y.Z` locally
-   with the same seed. It verifies all 21 exact entries and their already-live
-   CDN bytes, merges the exact release entries, bumps the epoch, and signs
-   the full/public catalogs. Releases from 0.2.3 carry `local-trial` for
+4. Review the prepared catalog. If the first command succeeded but the
+   second failed, rerun only the second after resolving the error. It verifies
+   the release entries and their live CDN bytes, merges them, advances the
+   epoch, and signs the full and public catalogs. Releases from 0.2.3 carry `local-trial` for
    explicit local self-testing. Older releases carry `published-inert`.
    Both states require independent evidence for official activation. Review,
    commit, and push the five catalog/epoch files.
@@ -263,6 +272,46 @@ placement evidence cannot replace token correctness. A failed post-publication
 qualification leaves the release public but the provider inert and unselectable.
 See `tooling/release-manifest/README.md` for the two gate authorities and local
 validation commands.
+
+## Reusing a signed Windows backend set
+
+For a CLI or Skill update, compare two annotated tags before spending GPU
+build time. Both tags must be available locally and in the canonical
+repository. Use Python 3.11 or newer, authenticated GitHub CLI, a clean
+checkout with the current production-signed public catalog, and the exact
+target neutral host archive. Run from the Core root.
+
+```sh
+scripts/prepare-windows-backend-catalog-release.sh --backend-reference v0.2.4 \
+  --reuse-from v0.2.3 --staged-host /path/openasr-0.2.4-windows-x86_64-neutral.zip \
+  --reference /path/backend-reference.json
+scripts/verify-release-completeness.sh --backend-reference v0.2.4 \
+  --reuse-from v0.2.3 --reference /path/backend-reference.json
+```
+
+Only builds with the v2 rescue contract qualify. A previous v1 candidate
+with the same version fails the contract check. Before restaging, verify
+that the CDN serves the new digests for every reused URL. Catalog epoch
+2026081515 is reserved for a retired signed candidate.
+
+Preparation writes a new local plan. Add `--dry-run` to check without
+writing. Both modes read GitHub and the CDN. Neither uses a signing seed.
+The plan preserves the source names, versions and SHA-256 digests. Never
+rename an old DLL, copy entries into a new ABI slot or relax a revocation.
+The source host, candidate, pack records and payloads must be covered by
+the original build statement. Both public replicas must match the signed
+snapshot. The input comparison covers the tracked build recipe, including
+toolchain pins and the ggml revision. It ignores CLI sources, Skill files,
+signed catalog snapshots and local package version bumps. It does not
+measure the actual compiler installation on a runner.
+
+A staged neutral host supplies an early ABI check only. Verification fetches
+the target host and its own release attestation independently, rechecks the
+live catalog and compares the complete reference including both host hashes.
+An unverified plan grants no permission to install, load or publish. The
+reference check covers GPU assets only. Keep the full release, qualification,
+signing and deployment gates. The hosted workflow still selects the full
+matrix by default. A missing target attestation blocks final verification.
 
 ## Legacy backends manifests
 

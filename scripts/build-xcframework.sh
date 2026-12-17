@@ -109,7 +109,7 @@ build_slice() {
   # But rustc's own final link of openasr-ffi's cdylib/staticlib hardcodes
   # `-target arm64-apple-ios10.0.0` regardless of IPHONEOS_DEPLOYMENT_TARGET
   # (that env var is not honored for the plain, non-simulator aarch64-apple-ios
-  # target as of rustc 1.95.0). Linking against that old a minimum makes the
+  # target with the pinned toolchain). Linking against that old a minimum makes the
   # linker treat `___chkstk_darwin` (a stack-probe helper gated to iOS 11+ in
   # the SDK's libSystem.tbd) as unavailable, so ggml's/ring's newer-floor
   # object code fails with an undefined-symbol error. Force the real minimum

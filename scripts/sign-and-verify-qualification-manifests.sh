@@ -5,7 +5,11 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script="${BASH_SOURCE[0]}"
+[[ "$script" == */* ]] || script="./$script"
+SCRIPT_DIR="$(CDPATH='' cd -- "${script%/*}" && pwd)"
+# shellcheck source=tooling/release-manifest/local_signer.sh
+source "$SCRIPT_DIR/../tooling/release-manifest/local_signer.sh"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
 cd "$REPO_ROOT"
 
@@ -27,13 +31,7 @@ tag="v${version}"
 repository="QuintinShaw/openasr"
 promote_cuda_targets="${3:-}"
 
-if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then
-  fail "refusing to use the production catalog seed in CI"
-fi
-[[ "${OPENASR_CATALOG_SIGNING_KEY_SEED_HEX:-}" =~ ^[0-9a-fA-F]{64}$ ]] \
-  || fail "OPENASR_CATALOG_SIGNING_KEY_SEED_HEX must contain the production 64-hex seed"
-signing_key_seed="$OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"
-unset OPENASR_CATALOG_SIGNING_KEY_SEED_HEX
+require_local_signing_seed
 command -v gh >/dev/null 2>&1 || fail "gh is required"
 command -v cargo >/dev/null 2>&1 || fail "cargo is required"
 command -v python3 >/dev/null 2>&1 || fail "python3 is required"
@@ -46,7 +44,7 @@ tag_commit="$(git rev-parse "${tag}^{commit}" 2>/dev/null)" \
 [ "$(git cat-file -t "$tag")" = "tag" ] \
   || fail "${tag} must be an annotated release tag"
 local_tag_object="$(git rev-parse "$tag")"
-head_commit="$(git rev-parse HEAD^{commit})"
+head_commit="$(git rev-parse 'HEAD^{commit}')"
 [ "$head_commit" = "$tag_commit" ] \
   || fail "HEAD ${head_commit} does not equal ${tag} commit ${tag_commit}"
 IFS=$'\t' read -r remote_tag_type remote_tag_object < <(
@@ -285,31 +283,7 @@ while IFS= read -r asset_name || [ -n "$asset_name" ]; do
 done < "$workdir/release-subjects.txt"
 
 echo "==> signing ${expected_signature_count} exact-cell manifests with the qualification domain"
-cargo_events="$workdir/cargo-build.jsonl"
-cargo build --quiet -p openasr-cli --bin openasr --message-format=json > "$cargo_events"
-signer_bin="$(python3 - "$cargo_events" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-executables = set()
-for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
-    event = json.loads(line)
-    target = event.get("target", {})
-    executable = event.get("executable")
-    if (
-        event.get("reason") == "compiler-artifact"
-        and target.get("name") == "openasr"
-        and "bin" in target.get("kind", [])
-        and isinstance(executable, str)
-    ):
-        executables.add(executable)
-if len(executables) != 1:
-    raise SystemExit(f"could not resolve one freshly built signer binary: {sorted(executables)}")
-print(executables.pop())
-PY
-)"
-[ -x "$signer_bin" ] || fail "freshly built signer is not executable: $signer_bin"
+signer_bin="$(build_catalog_signer)"
 signature_paths=()
 while IFS=$'\t' read -r manifest_name manifest_url signature_name; do
   OPENASR_HOME="$workdir/home" \

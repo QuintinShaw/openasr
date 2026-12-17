@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -380,7 +381,7 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
         )[0]
         self.assertNotIn("OPENASR_CATALOG_SIGNING_KEY_SEED_HEX", checksums)
         for fragment in (
-            'if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]',
+            "require_local_signing_seed",
             'git status --porcelain --untracked-files=normal',
             'git rev-parse "${tag}^{commit}"',
             '[ "$head_commit" = "$tag_commit" ]',
@@ -409,12 +410,12 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
             "QUALIFICATION-MANIFESTS-SIGNED-AND-VERIFIED",
         ):
             self.assertIn(fragment, self.qualification_sign)
-        self.assertLess(
-            self.qualification_sign.index(
-                "unset OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"
-            ),
-            self.qualification_sign.index("cargo build --quiet -p openasr-cli"),
-        )
+        signer = (ROOT / "tooling/release-manifest/local_signer.sh").read_text()
+        self.assertIn('if [ "${CI:-}" = "true" ] || [ "${GITHUB_ACTIONS:-}" = "true" ]; then', signer)
+        self.assertLess(signer.index("unset OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"),
+                        signer.index("cargo build --locked --quiet -p openasr-cli"))
+        self.assertLess(self.qualification_sign.index("local_signer.sh"),
+                        self.qualification_sign.index("signer_bin="))
         self.assertIn(
             'OPENASR_CATALOG_SIGNING_KEY_SEED_HEX="$signing_key_seed"',
             self.qualification_sign,
@@ -587,9 +588,23 @@ class WindowsBackendReleaseContractTests(unittest.TestCase):
                 "backend-pack-cuda-sm_120.json",
             ],
         )
-        self.assertIn('not row.get("experimental", False)', self.workflow)
-        self.assertIn('entry="dist/backend-pack-cuda-sm_${target}.json"', self.workflow)
-        self.assertIn('entry="dist/backend-pack-hip-${target}.json"', self.workflow)
+        self.assertIn("release_completeness.py pack-names", self.workflow)
+        self.assertIn('backend_entry_args+=(--entry "dist/$name")', self.workflow)
+        with tempfile.TemporaryDirectory() as temp:
+            matrix = Path(temp) / "matrix.json"
+            matrix.write_text(json.dumps(self.matrix + [
+                {"provider": "cuda", "experimental": True, "cuda_gpu_target": "999"},
+                {"provider": "hip", "experimental": True, "hip_gpu_target": "gfx9999"},
+            ]))
+            names = subprocess.check_output([
+                sys.executable, str(MATRIX.with_name("release_completeness.py")),
+                "pack-names", "--matrix", str(matrix),
+            ], text=True).splitlines()
+        self.assertCountEqual(names, [
+            "backend-pack-vulkan-generic.json",
+            *(f"backend-pack-cuda-sm_{row['cuda_gpu_target']}.json" for row in required_cuda),
+            *(f"backend-pack-hip-{row['hip_gpu_target']}.json" for row in required_hip),
+        ])
 
     def test_full_matrix_has_one_vendor_owner_per_distinct_runtime(self) -> None:
         cuda_owners = [

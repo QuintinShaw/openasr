@@ -102,6 +102,7 @@ _INVENTORY_EXECUTION_KEYS = {
     "execution_capabilities",
     "streaming_partial_granularity",
     "speaker_segmentation",
+    "word_timestamp_source",
     "emits_punctuation",
     "supports_phrase_bias",
     "phrase_bias_strategy",
@@ -406,6 +407,8 @@ def _validate_model_family_inventory(payload: object) -> None:
                     raise _inventory_error(f"{provider_path}.{field}", "must be boolean")
         if execution["speaker_segmentation"] not in {"external", "in-decoder"}:
             raise _inventory_error(f"{path}.execution.speaker_segmentation", "must be external or in-decoder")
+        if execution["word_timestamp_source"] not in ("native", "forced_aligner"):
+            raise _inventory_error(f"{path}.execution.word_timestamp_source", "must be native or forced_aligner")
         if execution["emits_punctuation"] is not None and not isinstance(execution["emits_punctuation"], bool):
             raise _inventory_error(f"{path}.execution.emits_punctuation", "must be boolean or null")
         for field in (
@@ -782,45 +785,13 @@ def speaker_source_for_model(entry: dict) -> dict:
     return {"speaker_source": "native" if source == "in-decoder" else "external"}
 
 
-# Source of the word anchors needed to project transcript text onto an
-# external speaker timeline. This mirrors
-# `OpenAsrArchitectureDescriptor::word_timestamp_source`; keeping it in the
-# signed catalog lets clients pre-install the forced aligner without a
-# model-id allowlist or a late transcription failure.
-WORD_TIMESTAMP_SOURCE_BY_FAMILY = {
-    "qwen": "native",
-    "parakeet-tdt": "native",
-    "cohere": "native",
-    # The native Cohere v2 runtime currently exposes decode-invariant text only;
-    # its architecture descriptor deliberately routes word anchors through the
-    # shared forced aligner until native alignment is qualified.
-    "cohere-transcribe-v2": "forced_aligner",
-    "whisper": "native",
-    "xasr-zipformer": "native",
-    "moonshine": "native",
-    "dolphin": "forced_aligner",
-    "sensevoice": "forced_aligner",
-    "firered-aed": "forced_aligner",
-    "firered2-llm": "forced_aligner",
-    "mimo-asr": "forced_aligner",
-    "moss-transcribe-diarize": "forced_aligner",
-    "funasr-nano": "forced_aligner",
-    "granite-speech": "forced_aligner",
-}
-
-
 def word_timestamp_source_for_model(entry: dict) -> dict:
     """Return the architecture's usable word-anchor source for ASR models."""
     if entry.get("kind", DEFAULT_CATALOG_MODEL_KIND) != "asr-model":
         return {}
-    family = entry["family"]
-    source = WORD_TIMESTAMP_SOURCE_BY_FAMILY.get(family)
-    if source is None:
-        known = ", ".join(sorted(WORD_TIMESTAMP_SOURCE_BY_FAMILY))
-        raise KeyError(
-            f"model '{entry.get('id', '?')}' family '{family}' has no "
-            f"word_timestamp_source mapping. Known families: {known}"
-        )
+    source = _inventory_family_for_capability(entry["family"], "word_timestamp_source")[
+        "execution"
+    ]["word_timestamp_source"]
     return {"word_timestamp_source": source}
 
 
@@ -900,7 +871,8 @@ def load() -> dict:
             "publish-only model(s) missing from models-core.toml: "
             + ", ".join(unknown_publish_models)
         )
-    merged = {model: dict(entry) for model, entry in core.items()}
+    # Resolve identity before the overlap check so publish-only data cannot set it.
+    merged = {model: {"registry_id": model, **entry} for model, entry in core.items()}
     for model, entry in publish.items():
         overlap = sorted(set(merged[model]) & set(entry))
         if overlap:

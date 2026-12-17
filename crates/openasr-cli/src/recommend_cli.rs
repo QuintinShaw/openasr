@@ -8,9 +8,9 @@ mod tests;
 
 use anyhow::{Context, Result, ensure};
 use openasr_core::{
-    BackendKind, CatalogModel, CatalogModelKind, CatalogPullRequest, CatalogQuant,
-    EnumeratedComputeDevice, ExecutionProvider, InstalledPack, LicenseClass, ModelAvailability,
-    ModelCatalog, NativeExecutionServices, ResponseFormat, TranscriptionTask, canonical_quant_tag,
+    BackendKind, CatalogModel, CatalogPullRequest, CatalogQuant, EnumeratedComputeDevice,
+    ExecutionProvider, InstalledPack, ModelCatalog, NativeExecutionServices, ResponseFormat,
+    TranscriptionTask, canonical_quant_tag,
     device::execution_policy::{ExecutionPlacement, FileExecutionPreference},
     enumerate_compute_devices_from_ggml, ggml_available_devices, host_available_memory_bytes,
     host_quant_recommendation_profile, host_total_memory_bytes, list_installed_packs, openasr_home,
@@ -72,7 +72,7 @@ fn dedicated_budget(device: &EnumeratedComputeDevice) -> Option<u64> {
     (bytes > 0).then_some(bytes / 10 * 9)
 }
 
-fn backend_override() -> bool {
+pub(super) fn backend_override() -> bool {
     std::env::var("OPENASR_GGML_BACKEND")
         .is_ok_and(|s| !s.trim().is_empty() && !s.trim().eq_ignore_ascii_case("auto"))
 }
@@ -136,7 +136,7 @@ pub(crate) fn file_plan(
     let (model, quant) = catalog
         .models
         .iter()
-        .filter(|m| eligible(m))
+        .filter(|m| m.is_recommendable_asr())
         .find_map(|m| {
             let q = m.quants.iter().find(|q| {
                 q.sha256 == data.pack_sha256
@@ -211,14 +211,6 @@ fn routes_for(
     (!routes.is_empty()).then_some((routes, limit))
 }
 
-fn eligible(model: &CatalogModel) -> bool {
-    model.public
-        && !model.experimental
-        && model.kind == CatalogModelKind::AsrModel
-        && model.license_class == LicenseClass::Permissive
-        && model.availability() == ModelAvailability::Available
-}
-
 struct Pack<'a> {
     model: &'a CatalogModel,
     quant: &'a CatalogQuant,
@@ -253,7 +245,7 @@ fn candidates<'a>(
         .transpose()?;
     let mut rows = Vec::new();
     for model in &catalog.models {
-        if !eligible(model)
+        if !model.is_recommendable_asr()
             || selected.as_ref().is_some_and(|(id, _)| id != &model.id)
             || args.language.as_deref().is_some_and(|lang| {
                 !lang.eq_ignore_ascii_case("auto")
@@ -282,12 +274,9 @@ fn candidates<'a>(
             {
                 continue;
             }
-            let installed = installed.iter().find(|p| {
-                p.model_id == model.id
-                    && canonical_quant_tag(&p.quant) == canonical_quant_tag(&quant.quant)
-                    && p.sha256 == quant.sha256
-                    && p.size_bytes == quant.size_bytes
-            });
+            let installed = installed
+                .iter()
+                .find(|p| model.installed_variant(p) == Some(quant));
             rows.push(Pack {
                 model,
                 quant,
@@ -694,7 +683,7 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
             && data.pack_sha256 == local.sha256
             && data.matches(key, devices.len())
             && let Some(model) = catalog.models.iter().find(|m| {
-                eligible(m)
+                m.is_recommendable_asr()
                     && m.id == local.model_id
                     && m.quants.iter().any(|q| {
                         q.sha256 == data.pack_sha256

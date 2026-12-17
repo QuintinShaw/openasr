@@ -21,11 +21,12 @@ pub use native::{
     NativeRuntimeModelAdapter, NativeRuntimeModelIdSource, NativeRuntimeModelIdentity,
     NativeRuntimeModelIdentityError, NativeTranscriptionPhase, NativeTranscriptionProgress,
     ProgressBackendClass, ProgressPlan, ProgressPlanInput, ProgressReporter, ProgressSegmenterKind,
-    RequestAttemptId, RequestAttemptIdError, RequestExecutionContext, SliceBoundaryControl,
-    TranscriptionControl, TranscriptionStage, align_plain_transcript_to_audio,
-    describe_native_runtime_model_mismatch, duration_weighted_fraction,
-    native_runtime_model_adapter_for_path, native_runtime_model_adapter_for_verified_pack,
-    native_runtime_model_refs_match, native_runtime_realtime_capabilities_for_path,
+    RecordingRequirements, RequestAttemptId, RequestAttemptIdError, RequestExecutionContext,
+    SliceBoundaryControl, TranscriptionControl, TranscriptionStage,
+    align_plain_transcript_to_audio, describe_native_runtime_model_mismatch,
+    duration_weighted_fraction, native_runtime_model_adapter_for_path,
+    native_runtime_model_adapter_for_verified_pack, native_runtime_model_refs_match,
+    native_runtime_realtime_capabilities_for_path,
     native_runtime_transcription_capabilities_for_path, native_transcription_progress_for_id,
     refine_existing_transcription_timeline, resolve_local_native_runtime_model_identity,
     validate_local_native_model_pack_path, verify_native_runtime_model_pack_path,
@@ -716,6 +717,14 @@ impl TranscriptionRequest {
 
     pub fn with_voice_id(mut self, voice_id: bool) -> Self {
         self.voice_id = voice_id;
+        self
+    }
+
+    pub fn with_voice_id_segmenter(
+        mut self,
+        preference: crate::config::VoiceIdSegmenterPreference,
+    ) -> Self {
+        self.voice_id_segmenter = preference;
         self
     }
 
@@ -1433,6 +1442,21 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    const NO_ACCELERATOR: &str =
+        "execution_target=accelerated was requested, but no ggml GPU device is available.";
+
+    /// Preserve the legacy fail-closed variant for an explicit accelerated
+    /// request. Other refusals, including verification errors, are distinct.
+    pub fn is_device_unavailable(&self) -> bool {
+        match self {
+            Self::ExecutionDeviceNotFound { .. }
+            | Self::ExecutionDeviceNotAddressable { .. }
+            | Self::ExecutionDeviceInitFailed { .. } => true,
+            Self::NativeFailClosed { reason } => reason == Self::NO_ACCELERATOR,
+            _ => false,
+        }
+    }
+
     /// Map a typed execution-route failure onto the public backend error surface.
     ///
     /// Used by request-time route resolve and by dispatch recovery when a family
@@ -1452,8 +1476,7 @@ impl BackendError {
                 Self::ExecutionDeviceInitFailed { detail }
             }
             ExecutionRouteError::AcceleratedUnavailable => Self::NativeFailClosed {
-                reason: "execution_target=accelerated was requested, but no ggml GPU device is available."
-                    .to_string(),
+                reason: Self::NO_ACCELERATOR.to_owned(),
             },
         }
     }

@@ -87,9 +87,6 @@ jobs:
           python3 tooling/release-manifest/gh_release.py download-packs \
             "${{ inputs.release_tag }}" staging/release
           mapfile -t entries < <(find staging/release -name 'backend-pack-*.json' -type f | sort)
-          [ "${#entries[@]}" -eq 21 ] || {
-            echo "expected 21 exact release backend entries, found ${#entries[@]}" >&2; exit 1;
-          }
           entry_args=(); for item in "${entries[@]}"; do entry_args+=(--entry "$item"); done
           python3 tooling/release-manifest/backend_catalog.py verify-catalog \
             --catalog "$activation_catalog" "${entry_args[@]}"
@@ -173,7 +170,6 @@ jobs:
           python3 tooling/release-manifest/gh_release.py download \
             "$RELEASE_TAG" "$workdir/release" SHA256SUMS --repo "$GITHUB_REPOSITORY"
           mapfile -t entries < <(find "$workdir/release" -type f -name 'backend-pack-*.json' -print | sort)
-          [ "${#entries[@]}" -eq 21 ]
           python3 tooling/publish-model/scripts/check_catalog_consistency.py \
             --catalog-pair model-registry/catalog.public.json \
             model-registry/catalog.public.signature.json

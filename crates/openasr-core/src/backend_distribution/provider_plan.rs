@@ -81,6 +81,15 @@ pub(super) fn resolve(
     vendor: CatalogBackendVendor,
     home: &Path,
 ) -> Result<ProviderPlan, BackendActivationError> {
+    verify_trial_catalog(catalog, vendor, home)?;
+    resolve_with_probe(catalog, vendor, home, probe_provider_device)
+}
+
+pub(super) fn verify_trial_catalog(
+    catalog: &ModelCatalog,
+    vendor: CatalogBackendVendor,
+    home: &Path,
+) -> Result<(), BackendActivationError> {
     let host = BackendHostAbi::current();
     if catalog.backends.iter().any(|b| {
         b.vendor == vendor
@@ -89,7 +98,7 @@ pub(super) fn resolve(
     }) {
         local_trial::current_digest(home, catalog)?;
     }
-    resolve_with_probe(catalog, vendor, home, probe_provider_device)
+    Ok(())
 }
 
 pub(super) fn resolve_with_probe(
@@ -103,33 +112,13 @@ pub(super) fn resolve_with_probe(
 ) -> Result<ProviderPlan, BackendActivationError> {
     let host = BackendHostAbi::current();
     let variants = compatible_provider_packs(catalog, vendor, &host)?;
-    let official = eligible_provider_packs(&variants).count();
     let eligible: Vec<_> = variants
         .iter()
         .filter(|p| local_trial::allowed(p) || require_catalog_backend_activated(p).is_ok())
         .collect();
     let mut allowed = BTreeSet::new();
-    let mut info = BackendProviderDescription {
-        schema_version: 1,
-        vendor,
-        host_abi_fingerprint: host.fingerprint.clone(),
-        target_pack_count: variants.len(),
-        catalog_activated_pack_count: official,
-        local_trial_allowed: false,
-        local_trial_model_missing: false,
-        readiness: ProviderReadiness::Blocked,
-        plan_id: None,
-        blocked_reason: None,
-        device_target: None,
-        driver_version: None,
-        artifact_fingerprint: None,
-        size_bytes: 0,
-        plugin_size_bytes: 0,
-        vendor_size_bytes: 0,
-        required_download_size_bytes: 0,
-        required_plugin_download_size_bytes: 0,
-        required_vendor_download_size_bytes: 0,
-    };
+    let mut info = initial_description(vendor, &host, &variants);
+    let mut shared_runtime_bytes = None;
     let selection = (|| {
         if eligible.is_empty() {
             require_catalog_backend_activated(&variants[0])?;
@@ -138,7 +127,10 @@ pub(super) fn resolve_with_probe(
             CatalogBackendVendor::Cuda | CatalogBackendVendor::Hip => {
                 let runtime = match optional_shared_runtime_bootstrap(vendor, &variants)? {
                     Some(shared) => match cached_backend_runtime_objects(&shared, home) {
-                        Ok(runtime) => runtime,
+                        Ok(runtime) => {
+                            shared_runtime_bytes = Some(0);
+                            runtime
+                        }
                         Err(_) => return Ok(Selection::HipBootstrap(shared)),
                     },
                     None => PreparedBackendRuntimeObjects::default(),
@@ -195,9 +187,65 @@ pub(super) fn resolve_with_probe(
     if let [pack] = candidates.as_slice() {
         info.artifact_fingerprint = Some(backend_artifact_fingerprint(pack));
     }
+    // optional_shared_runtime_bootstrap checked the signed runtime identity
+    // across every target. Check its cache once per plan, even on a miss.
+    if let Ok(Selection::HipBootstrap(shared)) = &selection {
+        let plan = backend_download_plan(home, shared, Some(&mut allowed), None)
+            .map_err(|error| BackendActivationError::Install(error.to_string()))?;
+        shared_runtime_bytes = Some(plan.required_vendor_bytes);
+    }
+    summarize_download(
+        home,
+        &mut info,
+        candidates,
+        shared_runtime_bytes,
+        &mut allowed,
+    )?;
+    Ok(ProviderPlan {
+        description: info,
+        selection,
+        allowed,
+    })
+}
+
+fn initial_description(
+    vendor: CatalogBackendVendor,
+    host: &BackendHostAbi,
+    variants: &[Pack],
+) -> BackendProviderDescription {
+    BackendProviderDescription {
+        schema_version: 1,
+        vendor,
+        host_abi_fingerprint: host.fingerprint.clone(),
+        target_pack_count: variants.len(),
+        catalog_activated_pack_count: eligible_provider_packs(variants).count(),
+        local_trial_allowed: false,
+        local_trial_model_missing: false,
+        readiness: ProviderReadiness::Blocked,
+        plan_id: None,
+        blocked_reason: None,
+        device_target: None,
+        driver_version: None,
+        artifact_fingerprint: None,
+        size_bytes: 0,
+        plugin_size_bytes: 0,
+        vendor_size_bytes: 0,
+        required_download_size_bytes: 0,
+        required_plugin_download_size_bytes: 0,
+        required_vendor_download_size_bytes: 0,
+    }
+}
+
+fn summarize_download(
+    home: &Path,
+    info: &mut BackendProviderDescription,
+    candidates: Vec<&Pack>,
+    shared_runtime_bytes: Option<u64>,
+    allowed: &mut BTreeSet<String>,
+) -> Result<(), BackendActivationError> {
     let mut identities = Vec::new();
     for pack in candidates {
-        let plan = backend_download_plan(home, pack, Some(&mut allowed))
+        let plan = backend_download_plan(home, pack, Some(&mut *allowed), shared_runtime_bytes)
             .map_err(|error| BackendActivationError::Install(error.to_string()))?;
         info.size_bytes = info.size_bytes.max(plan.total_bytes);
         info.plugin_size_bytes = info.plugin_size_bytes.max(plan.plugin_bytes);
@@ -219,25 +267,53 @@ pub(super) fn resolve_with_probe(
             plan.required_vendor_bytes,
         ));
     }
-    // A complete installed tree can outlive its shared runtime cache. HIP
-    // discovery needs that cache even if an installed target costs zero.
-    if let Ok(Selection::HipBootstrap(shared)) = &selection {
-        let runtime = backend_download_plan(home, shared, Some(&mut allowed))
-            .map_err(|error| BackendActivationError::Install(error.to_string()))?;
-        info.required_vendor_download_size_bytes = runtime.required_vendor_bytes;
-        info.required_download_size_bytes = info
-            .required_plugin_download_size_bytes
-            .checked_add(runtime.required_vendor_bytes)
-            .ok_or_else(|| BackendActivationError::Resolution("backend size overflow".into()))?;
-    }
     let bytes = serde_json::to_vec(&("provider-plan-v1", &info, identities, &allowed))
         .map_err(|error| BackendActivationError::Resolution(error.to_string()))?;
     info.plan_id = Some(sha256_hex_bytes(&bytes));
-    Ok(ProviderPlan {
-        description: info,
-        selection,
-        allowed,
-    })
+    Ok(())
+}
+
+// Only return a display estimate, never an executable ProviderPlan. A stale
+// driver, device or cache cannot authorize a transfer: prepare resolves the
+// live plan under the store lock and compares its id before any transfer.
+pub(super) fn hip_trial_preview(
+    catalog: &ModelCatalog,
+    home: &Path,
+) -> Option<BackendProviderDescription> {
+    let vendor = CatalogBackendVendor::Hip;
+    let host = BackendHostAbi::current();
+    let variants = compatible_provider_packs(catalog, vendor, &host).ok()?;
+    optional_shared_runtime_bootstrap(vendor, &variants).ok()??;
+    let mut hints = variants
+        .iter()
+        .filter(|p| local_trial::allowed(p))
+        .filter_map(|pack| {
+            let (target, driver) = local_trial::device_hint(home, pack)?;
+            crate::pull::backend_install_hint_present(home, pack).then_some((pack, target, driver))
+        });
+    let (pack, target, driver) = hints.next()?;
+    if hints.next().is_some() {
+        return None;
+    }
+    let selected = resolve_compatible_catalog_backend_pull_for_driver(
+        catalog,
+        vendor,
+        &host,
+        Some(&target),
+        Some(&driver),
+    )
+    .ok()?;
+    if selected.backend_id != pack.backend_id {
+        return None;
+    }
+    let mut info = initial_description(vendor, &host, &variants);
+    info.device_target = Some(target);
+    info.driver_version = Some(driver);
+    info.local_trial_allowed = true;
+    info.readiness = ProviderReadiness::VerificationRequired;
+    info.artifact_fingerprint = Some(backend_artifact_fingerprint(pack));
+    summarize_download(home, &mut info, vec![pack], Some(0), &mut BTreeSet::new()).ok()?;
+    (info.required_download_size_bytes == 0).then_some(info)
 }
 
 impl ProviderPlan {

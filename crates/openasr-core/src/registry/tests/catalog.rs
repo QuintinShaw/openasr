@@ -1137,6 +1137,42 @@ fn catalog_quant_recommendation_falls_back_to_default_without_viable_perf_data()
 }
 
 #[test]
+fn installation_advice_preserves_locale_budget_and_activation_boundaries() {
+    let mut catalog = alias_contract_catalog();
+    catalog.models[0].language_mode = Some(CatalogLanguageMode::DetectImplicit);
+    catalog.models[1].language_mode = Some(CatalogLanguageMode::SpecifyOnly);
+    catalog.models[2].language_mode = Some(CatalogLanguageMode::DetectAndSpecify);
+    let mut bilingual = alias_contract_model(
+        "xasr-zh-en",
+        "X-ASR",
+        "xasr-zipformer",
+        &[],
+        None,
+        "small",
+        true,
+    );
+    bilingual.language_mode = Some(CatalogLanguageMode::FixedMultilingual);
+    catalog.models.push(bilingual);
+    let tight = CatalogQuantRecommendationProfile {
+        memory_budget_bytes: Some(6 << 30),
+    };
+    let advice = catalog.installation_advice(tight);
+    assert_eq!(advice.quant_pulls[DEFAULT_MODEL_ID], "qwen3-asr-0.6b:q4");
+    assert_eq!(
+        advice.installed_order,
+        [DEFAULT_MODEL_ID, "whisper-small", "xasr-zh-en"]
+    );
+    assert_eq!(advice.starter_order["zh"], ["xasr-zh-en", DEFAULT_MODEL_ID]);
+    assert_eq!(advice.starter_order["en"], [DEFAULT_MODEL_ID, "xasr-zh-en"]);
+    catalog.models[0].license_class = LicenseClass::Gated;
+    catalog.models[2].experimental = true;
+    catalog.models[3].public = false;
+    let none = catalog.installation_advice(tight);
+    assert!(none.installed_order.is_empty());
+    assert!(none.starter_order["zh"].is_empty());
+}
+
+#[test]
 fn catalog_pull_with_profile_uses_device_recommended_quant_for_bare_reference() {
     let catalog = alias_contract_catalog();
     let bare = CatalogPullRequest {
@@ -3499,4 +3535,33 @@ fn live_backend_driver_floor_drops_only_hip_catalog_minimum() {
         live_backend_driver_floor(CatalogBackendVendor::Vulkan, Some("1.3.0")),
         Some("1.3.0")
     );
+}
+
+#[test]
+fn a_new_family_quant_is_discoverable_and_plannable_without_cli_hints() {
+    let mut catalog = parse_model_catalog(&catalog_json(), "fixture").unwrap();
+    let id = "moonshine-tiny";
+    let new = "moonshine-tiny:q4";
+    assert!(
+        catalog
+            .resolve_public_model(id)
+            .unwrap()
+            .quants
+            .iter()
+            .all(|q| q.pull != new)
+    );
+    let model = catalog.models.iter_mut().find(|m| m.id == id).unwrap();
+    let mut quant = alias_contract_quant(id, "q4_k", "q4", &model.hf_revision);
+    quant.size_bytes = 7;
+    quant.perf.as_mut().unwrap().peak_rss_bytes = Some(400);
+    model.quants.push(quant);
+    let profile = CatalogQuantRecommendationProfile {
+        memory_budget_bytes: Some(500),
+    };
+    let advice = catalog.installation_advice(profile);
+    assert_eq!(advice.quant_pulls[id], new);
+    let pull = resolve_contract_pull(&catalog, &advice.quant_pulls[id]);
+    assert_eq!(pull.quant, "q4_k");
+    assert_eq!(pull.size_bytes, 7);
+    assert_eq!(pull.filename, "moonshine-tiny-q4_k.oasr");
 }
