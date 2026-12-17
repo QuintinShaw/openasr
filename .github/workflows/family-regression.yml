@@ -328,12 +328,10 @@ jobs:
           - { name: firered, ref: "firered-aed-l-v2:q4", mode: transcribe, strategy: exact }
           # Speaker separation is exercised end to end through --diarize on the
           # whisper-tiny pack; the golden asserts the transcript, not speaker
-          # labels. Only the ReDimNet2-B6 embedder is pulled: it is the single
-          # supported speaker-embedding pack (see requiredDiarizationModels /
-          # registry.rs), and the retired WeSpeaker id this row used to pull no
-          # longer exists in the catalog at all, so that pull failed closed.
+          # labels. Pull both required packs explicitly so the test works on
+          # a cold cache without an interactive download approval.
           - { name: diarize, ref: "whisper-tiny:q4", mode: diarize, strategy: exact,
-              args: "--extra-pull redimnet2-b6-cn:fp16" }
+              args: "--extra-pull redimnet2-b6-cn:fp16 --extra-pull pyannote-segmentation-3.0:f32" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
