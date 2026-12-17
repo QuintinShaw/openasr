@@ -125,7 +125,7 @@ info "installing openasr $version ($target) to $prefix"
 
 asset="openasr-${version_num}-${target}.tar.gz"
 github_base="$GITHUB/$REPO/releases/download/$version"
-china_base="https://dl.bug.im/cli/$version"
+china_base="https://dl.openasr.cn/cli/$version"
 
 china_transport() {
   ds="$(printf '%s' "${OPENASR_DOWNLOAD_SOURCE-}" | tr 'A-Z' 'a-z')"

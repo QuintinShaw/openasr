@@ -58,10 +58,15 @@ CNB_API="${OPENASR_CNB_API:-https://api.cnb.cool}"
 GITHUB_REPO="${OPENASR_CNB_GITHUB_REPO:-QuintinShaw/openasr}"
 ACCEPT="application/vnd.cnb.api+json"
 
+# Keep the bearer off process arguments and restrict authenticated requests.
+cnb_request() {
+  printf 'Authorization: Bearer %s\n' "$CNB_TOKEN" |
+    curl -q --proto '=https' -H @- "$@"
+}
+
 cnb_curl() {
-  curl -sS --connect-timeout 15 --max-time 120 \
+  cnb_request -sS --connect-timeout 15 --max-time 120 \
     -H "Accept: ${ACCEPT}" \
-    -H "Authorization: Bearer ${CNB_TOKEN}" \
     "$@"
 }
 
@@ -81,6 +86,10 @@ cnb_push_tag() {
     fail "could not fetch GitHub tag ${tag}"
   fi
   target_commitish="$(git --git-dir="$tmpgit" rev-parse "refs/tags/${tag}^{commit}")"
+  if [ -n "${OPENASR_RELEASE_SOURCE_DIGEST:-}" ] && [ "$target_commitish" != "$OPENASR_RELEASE_SOURCE_DIGEST" ]; then
+    rm -rf "$tmpgit" "$askpass"
+    fail "GitHub tag differs from approved commit"
+  fi
   if ! GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass" \
       git --git-dir="$tmpgit" push "https://cnb.cool/${CNB_REPO}" \
       "refs/tags/${tag}:refs/tags/${tag}"; then
@@ -114,7 +123,7 @@ download_github_asset() {
   local attempt got
   for attempt in 1 2 3; do
     rm -f "$dest"
-    if curl --fail --show-error --location --progress-bar \
+    if curl -q --fail --show-error --location --progress-bar \
         --connect-timeout 30 --max-time 7200 \
         --retry 3 --retry-delay 5 --retry-all-errors \
         --output "$dest" "$url"; then
@@ -152,10 +161,9 @@ tag_path="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.ar
 api_releases="${CNB_API}/${CNB_REPO}/-/releases"
 
 lookup_response="$(
-  curl -sS --connect-timeout 15 --max-time 120 -w "\n%{http_code}" \
+  cnb_request -sS --connect-timeout 15 --max-time 120 -w "\n%{http_code}" \
     "${api_releases}/tags/${tag_path}" \
-    -H "Accept: ${ACCEPT}" \
-    -H "Authorization: Bearer ${CNB_TOKEN}" || true
+    -H "Accept: ${ACCEPT}" || true
 )"
 lookup_status="$(printf '%s' "$lookup_response" | tail -n1)"
 lookup_body="$(printf '%s' "$lookup_response" | sed '$d')"
@@ -163,6 +171,10 @@ release_id=""
 
 if [ "$lookup_status" = "200" ]; then
   release_id="$(printf '%s' "$lookup_body" | json_field id)"
+  if [ -n "${OPENASR_RELEASE_SOURCE_DIGEST:-}" ]; then
+    existing="$(git ls-remote "https://cnb.cool/${CNB_REPO}" "refs/tags/${tag}^{}" | cut -f1)"
+    [ "$existing" = "$OPENASR_RELEASE_SOURCE_DIGEST" ] || fail "unexpected CNB tag commit"
+  fi
   notice "found existing CNB release ${tag}"
 elif [ "$lookup_status" = "404" ]; then
   # make_latest stays false: core and desktop tags share one CNB repo; "latest"
@@ -171,17 +183,16 @@ elif [ "$lookup_status" = "404" ]; then
   cnb_push_tag
   create_body="$(python3 -c 'import json,sys; print(json.dumps({"tag_name":sys.argv[1],"name":sys.argv[1],"body":"OpenASR China mirror of GitHub "+sys.argv[1],"draft":False,"prerelease":False,"make_latest":"false","target_commitish":sys.argv[2]}))' "$tag" "$target_commitish")"
   create_response="$(
-    curl -sS --connect-timeout 15 --max-time 120 -w "\n%{http_code}" \
+    cnb_request -sS --connect-timeout 15 --max-time 120 -w "\n%{http_code}" \
       -X POST "${api_releases}" \
       -H "Accept: ${ACCEPT}" \
-      -H "Authorization: Bearer ${CNB_TOKEN}" \
       -H "Content-Type: application/json" \
       -d "$create_body" || true
   )"
   create_status="$(printf '%s' "$create_response" | tail -n1)"
   create_body_json="$(printf '%s' "$create_response" | sed '$d')"
   if [ "$create_status" != "201" ]; then
-    fail "create CNB release ${tag} HTTP ${create_status}: ${create_body_json:0:240}"
+    fail "create CNB release ${tag} HTTP ${create_status}"
   fi
   release_id="$(printf '%s' "$create_body_json" | json_field id)"
   notice "created CNB release ${tag}"
@@ -227,30 +238,29 @@ upload_one() {
   fi
 
   upload_response="$(
-    curl -sS --connect-timeout 15 --max-time 120 -w "\n%{http_code}" \
+    cnb_request -sS --connect-timeout 15 --max-time 120 -w "\n%{http_code}" \
       -X POST "${CNB_API}/${CNB_REPO}/-/releases/${release_id}/asset-upload-url" \
       -H "Accept: ${ACCEPT}" \
-      -H "Authorization: Bearer ${CNB_TOKEN}" \
       -H "Content-Type: application/json" \
-      -d "$(python3 -c 'import json,sys; print(json.dumps({"asset_name":sys.argv[1],"size":int(sys.argv[2]),"overwrite":True,"ttl":0}))' "$name" "$size")"
+      -d "$(python3 -c 'import json,os,sys; print(json.dumps({"asset_name":sys.argv[1],"size":int(sys.argv[2]),"overwrite":not bool(os.environ.get("OPENASR_RELEASE_SOURCE_DIGEST")),"ttl":0}))' "$name" "$size")"
   )"
   upload_status="$(printf '%s' "$upload_response" | tail -n1)"
   upload_body="$(printf '%s' "$upload_response" | sed '$d')"
   if [ "$upload_status" != "201" ] && [ "$upload_status" != "200" ]; then
-    echo "CNB asset-upload-url failed for ${name} (HTTP ${upload_status}): ${upload_body}" >&2
+    echo "CNB asset-upload-url failed for ${name} (HTTP ${upload_status})" >&2
     return 1
   fi
   upload_url="$(printf '%s' "$upload_body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["upload_url"])')"
   verify_url="$(printf '%s' "$upload_body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["verify_url"])')"
-  curl --fail-with-body --show-error --location --progress-bar \
+  [[ "$verify_url" == "${CNB_API}/"* ]] || fail "untrusted verification URL"
+  curl -q --proto '=https' --fail --show-error --location --progress-bar \
     --connect-timeout 30 --max-time 7200 \
     --retry 3 --retry-delay 5 --retry-all-errors \
     -X PUT --upload-file "$path" "$upload_url"
   verify_status="$(
-    curl -sS --connect-timeout 15 --max-time 120 -o /dev/null -w "%{http_code}" \
+    cnb_request -sS --connect-timeout 15 --max-time 120 -o /dev/null -w "%{http_code}" \
       -X POST "$verify_url" \
-      -H "Accept: ${ACCEPT}" \
-      -H "Authorization: Bearer ${CNB_TOKEN}"
+      -H "Accept: ${ACCEPT}"
   )"
   case "$verify_status" in
     200|201|204) ;;

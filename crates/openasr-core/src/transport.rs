@@ -2,7 +2,7 @@
 //!
 //! Signed catalog bytes, pack URLs, and `files[].url` stay on their canonical
 //! hosts. This module is the only place that may swap the *fetch* host for
-//! availability (China catalog replica, ModelScope, `dl.bug.im`). Callers
+//! availability (China catalog replica, ModelScope, `dl.openasr.cn`). Callers
 //! must not construct ModelScope or CNB URLs themselves.
 
 use std::env;
@@ -12,7 +12,7 @@ use std::fs;
 pub const CANONICAL_CATALOG_ENDPOINT: &str = "https://catalog.openasr.org";
 pub const CHINA_CATALOG_ENDPOINT: &str = "https://catalog.openasr.cn";
 pub const CANONICAL_DL_ENDPOINT: &str = "https://dl.openasr.org";
-pub const CHINA_DL_ENDPOINT: &str = "https://dl.bug.im";
+pub const CHINA_DL_ENDPOINT: &str = "https://dl.openasr.cn";
 pub const GITHUB_RELEASE_DOWNLOAD: &str =
     "https://github.com/QuintinShaw/openasr/releases/download";
 
@@ -109,7 +109,7 @@ pub(crate) fn apply_dl_endpoint(url: &str) -> String {
 /// Ordered fetch URLs for a signed release artifact. Identity stays the
 /// catalog/GitHub URL; this list is transportation only.
 ///
-/// China: `dl.bug.im` → official → GitHub.
+/// China: `dl.openasr.cn` → official → GitHub.
 /// Overseas: GitHub → official. An explicit `OPENASR_DL_ENDPOINT` pins one host.
 pub(crate) fn artifact_fetch_urls(url: &str) -> Vec<String> {
     if url.starts_with("file://") {
@@ -592,7 +592,7 @@ mod tests {
         let core = "https://dl.openasr.org/core/v0.1.36/plugin.dll";
         assert_eq!(
             rewrite_origin_prefix(core, CANONICAL_DL_ENDPOINT, CHINA_DL_ENDPOINT, ""),
-            "https://dl.bug.im/core/v0.1.36/plugin.dll"
+            "https://dl.openasr.cn/core/v0.1.36/plugin.dll"
         );
         assert_eq!(
             rewrite_origin_prefix(HF_PACK, CANONICAL_DL_ENDPOINT, CHINA_DL_ENDPOINT, ""),
@@ -749,7 +749,7 @@ mod tests {
         use std::ffi::OsString;
         let core = "https://dl.openasr.org/core/v0.1.36/plugin.dll";
         let github = format!("{GITHUB_RELEASE_DOWNLOAD}/v0.1.36/plugin.dll");
-        let china = "https://dl.bug.im/core/v0.1.36/plugin.dll";
+        let china = "https://dl.openasr.cn/core/v0.1.36/plugin.dll";
         crate::test_process_env::with_test_process_env(
             [
                 (DL_ENDPOINT_ENV, None),

@@ -60,6 +60,7 @@ pub(crate) const HF_MIRROR_ENDPOINT: &str = "https://hf-mirror.com";
 /// `/resolve/...` endpoint and transparently passes through the 302 into the Xet
 /// CDN. Used by [`DownloadSource::Weights`](crate::DownloadSource::Weights) as a
 /// China-chain fallback after ModelScope, and as an overseas fallback.
+pub(crate) const CHINA_WEIGHTS_ENDPOINT: &str = "https://weights.openasr.cn";
 pub(crate) const WEIGHTS_ENDPOINT: &str = "https://weights.openasr.org";
 
 pub(crate) fn apply_default_hf_mirror(url: &str) -> String {

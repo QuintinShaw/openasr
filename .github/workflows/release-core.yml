@@ -23,6 +23,10 @@ on:
         description: "Workspace release version, or 0.1.41 for recover-0493"
         required: true
         type: string
+      publish_cnb_assets:
+        description: "sync-cdn only: publicly create the CNB tag/release and upload verified GPU assets"
+        type: boolean
+        default: false
       stage:
         description: "Build a draft, stage its CDN assets, publish, or recover the historical catalog"
         type: choice
@@ -294,7 +298,16 @@ jobs:
       - name: Sync signed backend packs to B2
         env:
           OPENASR_RELEASE_SOURCE_DIGEST: ${{ needs.resolve.outputs.tag_commit }}
-        run: scripts/sync-windows-backend-cdn.sh "${{ needs.resolve.outputs.tag }}" --allow-ci
+          PUBLISH_CNB: ${{ inputs.publish_cnb_assets }}
+          CNB_TOKEN: ${{ inputs.publish_cnb_assets && secrets.CNB_TOKEN || '' }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          args=(--allow-ci)
+          if [[ "$PUBLISH_CNB" == true ]]; then
+            : "${CNB_TOKEN:?missing CNB credential}"
+            args+=(--publish-cnb-assets)
+          fi
+          scripts/sync-windows-backend-cdn.sh "$TAG" "${args[@]}"
 
   verify-draft-completeness:
     name: Verify draft release completeness
@@ -363,6 +376,14 @@ jobs:
           [[ "$APPROVED_SHA" =~ ^[0-9a-f]{64}$ ]]
           printf '%s  %s\n' "$APPROVED_SHA" model-registry/catalog.public.json | sha256sum --check
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+
+      - uses: actions/checkout@v7
+        if: needs.resolve.outputs.should_finalize == 'true'
+        with:
+          persist-credentials: false
+      - name: Verify public CNB redirects, range support and signed GPU bytes
+        if: needs.resolve.outputs.should_finalize == 'true'
+        run: python3 tooling/release-manifest/verify_china.py model-registry/catalog.public.json "${TAG#v}"
 
   deploy-catalog:
     name: ${{ needs.resolve.outputs.catalog_transition == 'published-inert' && 'Deploy PublishedInert candidate catalog' || 'Deploy initial release catalog' }}
