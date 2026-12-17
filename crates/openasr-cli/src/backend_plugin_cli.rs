@@ -20,14 +20,22 @@ fn isolated_provider_command(as_json: bool) -> Result<()> {
 }
 
 // Stop a wedged driver even during initial discovery. Downloads reset the
-// deadline on progress. Each transcription child has its own 90s timeout.
-fn driver_watchdog(machine: bool, preparing: bool) -> std::sync::mpsc::SyncSender<()> {
+// deadline on progress. Only local verification needs room for a GPU check
+// (90s), four CPU passes (90s each) and cleanup (30s).
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(480);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(240);
+
+fn driver_watchdog(machine: bool, preparing: bool) -> std::sync::mpsc::SyncSender<Duration> {
     let (pulse, rx) = std::sync::mpsc::sync_channel(1);
-    let timeout = Duration::from_secs(if preparing { 240 } else { 60 });
+    let mut timeout = if preparing {
+        PREPARE_TIMEOUT
+    } else {
+        Duration::from_secs(60)
+    };
     std::thread::spawn(move || {
         loop {
             match rx.recv_timeout(timeout) {
-                Ok(()) => continue,
+                Ok(next) => timeout = next,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if machine {
@@ -200,7 +208,7 @@ fn run_provider(
         check_cached_plan(&info, &plan_id)?;
     }
     let progress = |event| {
-        let _ = pulse.try_send(());
+        let _ = pulse.try_send(PREPARE_TIMEOUT);
         if !as_json {
             match event {
                 PullProgress::DownloadStarted { bytes_total, .. } => {
@@ -220,11 +228,16 @@ fn run_provider(
             &plan_id,
             progress,
             || {
+                // Do not drop the phase change behind a queued download pulse.
+                let _ = pulse.send(VERIFY_TIMEOUT);
                 if !as_json {
                     eprintln!("Checking the GPU offline with an installed model…");
                 }
             },
-            |report| measurements = Some(local_check_summary(report)),
+            |report| {
+                let _ = pulse.send(PREPARE_TIMEOUT);
+                measurements = Some(local_check_summary(report));
+            },
         )?;
         let (mut record, summary) = if enable {
             let active =
@@ -320,7 +333,7 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
     };
     let print_progress = |event| {
         if let Some(pulse) = &watchdog {
-            let _ = pulse.try_send(());
+            let _ = pulse.try_send(PREPARE_TIMEOUT);
         }
         self::print_progress(event);
     };
@@ -362,12 +375,19 @@ pub(crate) fn backend_plugin_command(command: BackendPluginCommand) -> Result<()
                     &id,
                     print_progress,
                     || {
+                        if let Some(pulse) = &watchdog {
+                            let _ = pulse.send(VERIFY_TIMEOUT);
+                        }
                         println!(
                             "{}",
                             json!({"schema_version":1,"event":"local_verification_started"})
                         );
                     },
-                    |_| {},
+                    |_| {
+                        if let Some(pulse) = &watchdog {
+                            let _ = pulse.send(PREPARE_TIMEOUT);
+                        }
+                    },
                 ),
                 Some(id) => openasr_core::prepare_confirmed_backend_provider(
                     &catalog,

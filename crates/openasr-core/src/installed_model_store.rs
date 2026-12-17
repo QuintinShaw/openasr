@@ -311,7 +311,7 @@ pub(crate) fn validate_legacy_record(pack: &InstalledPack, quant_dir: &Path) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
     use tempfile::TempDir;
@@ -319,7 +319,13 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
-    fn write_ref(home: &Path, model_id: &str, quant: &str, digest: &str, size: u64) -> PathBuf {
+    pub(crate) fn write_ref(
+        home: &Path,
+        model_id: &str,
+        quant: &str,
+        digest: &str,
+        size: u64,
+    ) -> PathBuf {
         let object = home
             .join("models/objects/sha256")
             .join(digest)

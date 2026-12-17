@@ -251,6 +251,50 @@ pub(super) fn sample(
         .ok_or(Error::LocalModelRequired)
 }
 
+// One cold and three warm passes can exceed a single driver timeout (#505).
+// A marker only extends the CPU deadline. It cannot stand in for a receipt.
+struct WorkerDeadline {
+    cpu: bool,
+    completed: usize,
+    deadline: Duration,
+}
+
+impl WorkerDeadline {
+    fn new(cpu: bool) -> Self {
+        Self {
+            cpu,
+            completed: 0,
+            deadline: PROBE_TIMEOUT,
+        }
+    }
+
+    fn pending(&mut self, scratch: &Path, elapsed: Duration) -> bool {
+        if elapsed >= self.deadline {
+            return false;
+        }
+        if self.cpu && self.completed < WARM_RUNS && pass_marker(scratch, self.completed).is_file()
+        {
+            self.completed += 1;
+            self.deadline = (elapsed + PROBE_TIMEOUT).min(PROBE_TIMEOUT * (WARM_RUNS as u32 + 1));
+        }
+        true
+    }
+}
+
+fn pass_marker(scratch: &Path, index: usize) -> PathBuf {
+    scratch.join(format!("cpu-pass-{index}"))
+}
+
+fn forward_thread_limit(command: &mut Command, raw: Option<&str>, available: usize) {
+    use crate::GgmlCpuGraphConfig;
+    if let Some(count) = GgmlCpuGraphConfig::parse_thread_count_env(raw) {
+        command.env(
+            GgmlCpuGraphConfig::THREADS_ENV,
+            count.min(available).to_string(),
+        );
+    }
+}
+
 fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Reading>> {
     let route = if scoped_home.is_some() {
         "accelerated"
@@ -277,6 +321,15 @@ fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Re
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Keep the environment isolated. Apply the same explicit GGML limit to
+    // CPU-only work and the CPU portions of a hybrid graph.
+    if let Ok(raw) = std::env::var(crate::GgmlCpuGraphConfig::THREADS_ENV) {
+        forward_thread_limit(
+            &mut command,
+            Some(&raw),
+            thread::available_parallelism().map_or(1, usize::from),
+        );
+    }
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
         command.env("SystemRoot", root);
@@ -319,6 +372,7 @@ fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Re
         .spawn()
         .map_err(|e| format!("Could not start {route} local check: {e}"))?;
     let started = Instant::now();
+    let mut deadline = WorkerDeadline::new(scoped_home.is_none());
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -329,7 +383,7 @@ fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Re
                 }
                 break;
             }
-            Ok(None) if started.elapsed() < PROBE_TIMEOUT => {
+            Ok(None) if deadline.pending(&scratch, started.elapsed()) => {
                 thread::sleep(Duration::from_millis(20))
             }
             state => {
@@ -495,7 +549,10 @@ fn measure(scratch: &Path, job: &Job) -> Result<ChildReply> {
 
         let mut warm = [0.0; WARM_RUNS];
         let mut first: Option<(f64, [u8; 32], ExecutionPlacement)> = None;
-        for sample in std::iter::once(None).chain(warm.iter_mut().map(Some)) {
+        for (index, sample) in std::iter::once(None)
+            .chain(warm.iter_mut().map(Some))
+            .enumerate()
+        {
             let receipt = NativeExecutionReceiptCollector::new();
             let attempt =
                 RequestAttemptId::generate().map_err(|_| "Missing local check request identity")?;
@@ -582,6 +639,9 @@ fn measure(scratch: &Path, job: &Job) -> Result<ChildReply> {
                     }
                 }
                 None => first = Some((seconds, text_sha256, placement)),
+            }
+            if selected.is_none() && index < WARM_RUNS {
+                File::create_new(pass_marker(scratch, index))?;
             }
             if let Some(sample) = sample {
                 *sample = seconds;
@@ -814,6 +874,121 @@ pub(super) fn sample_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_passes_can_outlive_the_original_timeout_without_extending_gpu_checks() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cpu = WorkerDeadline::new(true);
+        let mut gpu = WorkerDeadline::new(false);
+        for index in 0..WARM_RUNS {
+            File::create_new(pass_marker(scratch.path(), index)).unwrap();
+            let elapsed = Duration::from_secs(37 * (index as u64 + 1));
+            assert!(cpu.pending(scratch.path(), elapsed));
+            assert_eq!(
+                gpu.pending(scratch.path(), elapsed),
+                elapsed < PROBE_TIMEOUT
+            );
+        }
+        assert!(cpu.pending(scratch.path(), Duration::from_secs(148)));
+        // A fourth marker cannot buy another extension.
+        File::create_new(pass_marker(scratch.path(), WARM_RUNS)).unwrap();
+        assert!(!cpu.pending(scratch.path(), Duration::from_secs(201)));
+    }
+
+    #[test]
+    fn stalled_cpu_cannot_reuse_a_marker_or_skip_a_pass() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut cpu = WorkerDeadline::new(true);
+        assert!(!cpu.pending(scratch.path(), PROBE_TIMEOUT));
+        let mut cpu = WorkerDeadline::new(true);
+        File::create_new(pass_marker(scratch.path(), 0)).unwrap();
+        assert!(cpu.pending(scratch.path(), Duration::from_secs(10)));
+        File::create_new(pass_marker(scratch.path(), 2)).unwrap();
+        assert!(cpu.pending(scratch.path(), Duration::from_secs(99)));
+        assert!(!cpu.pending(scratch.path(), Duration::from_secs(100)));
+    }
+
+    #[test]
+    fn late_progress_cannot_revive_an_expired_cpu_check() {
+        let scratch = tempfile::tempdir().unwrap();
+        File::create_new(pass_marker(scratch.path(), 0)).unwrap();
+        assert!(!WorkerDeadline::new(true).pending(scratch.path(), PROBE_TIMEOUT));
+        let mut cpu = WorkerDeadline::new(true);
+        for index in 0..WARM_RUNS {
+            if index > 0 {
+                File::create_new(pass_marker(scratch.path(), index)).unwrap();
+            }
+            assert!(cpu.pending(scratch.path(), Duration::from_secs(89 * (index as u64 + 1))));
+        }
+        assert!(!cpu.pending(scratch.path(), Duration::from_secs(360)));
+    }
+
+    #[test]
+    fn only_forward_bounded_numeric_ggml_threads() {
+        for (raw, expected) in [
+            (" 4 ", Some("4")),
+            ("24", Some("8")),
+            ("0", None),
+            ("-2", None),
+            ("4;extra", None),
+            ("2147483648", None),
+        ] {
+            let mut command = Command::new("unused");
+            command.env_clear();
+            forward_thread_limit(&mut command, Some(raw), 8);
+            assert_eq!(
+                command.get_envs().collect::<Vec<_>>(),
+                expected
+                    .map(|value| (
+                        std::ffi::OsStr::new(crate::GgmlCpuGraphConfig::THREADS_ENV),
+                        Some(std::ffi::OsStr::new(value))
+                    ))
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn smallest_eligible_installed_pack_wins_regardless_of_default() {
+        let vendor = CatalogBackendVendor::Cuda;
+        let mut catalog = super::super::tests::provider_catalog(vendor);
+        let home = tempfile::tempdir().unwrap();
+        let large = "moss-transcribe-diarize";
+        let small = "moonshine-tiny";
+        // Match catalog metadata to tiny local objects, without downloading weights.
+        for (id, size) in [(large, 64), (small, 16)] {
+            let model = catalog.models.iter_mut().find(|m| m.id == id).unwrap();
+            let quant = model.quants.iter_mut().find(|q| q.quant == "q8_0").unwrap();
+            quant.size_bytes = size;
+            crate::installed_model_store::tests::write_ref(
+                home.path(),
+                id,
+                &quant.quant,
+                &quant.sha256,
+                size,
+            );
+            let pack = sample(home.path(), &catalog, vendor).unwrap().0;
+            assert_eq!(pack.model_id, id);
+        }
+        for pack in InstalledModelStore::read(home.path()).unwrap().packs() {
+            crate::persist_default_pack_pointer(home.path(), pack).unwrap();
+            assert_eq!(
+                sample(home.path(), &catalog, vendor).unwrap().0.model_id,
+                small
+            );
+        }
+        catalog
+            .models
+            .iter_mut()
+            .find(|m| m.id == small)
+            .unwrap()
+            .experimental = true;
+        assert_eq!(
+            sample(home.path(), &catalog, vendor).unwrap().0.model_id,
+            large
+        );
+    }
 
     #[test]
     fn transcript_parity_ignores_case_and_punctuation_but_rejects_missing_speech() {
