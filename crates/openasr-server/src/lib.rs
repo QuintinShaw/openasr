@@ -76,7 +76,7 @@ use openasr_core::{
     resolve_installed_pack_reference_with_catalog, resolve_launch_pack, resolve_runtime_catalog,
     runtime_registry,
 };
-use rcgen::{Certificate, CertificateParams};
+use rcgen::{CertificateParams, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -565,15 +565,15 @@ fn self_signed_tls_identity(subject_alt_names: &[String]) -> anyhow::Result<TlsI
 fn generate_self_signed_tls_material(
     subject_alt_names: &[String],
 ) -> anyhow::Result<(Vec<u8>, Vec<u8>, u64, u64)> {
-    let mut params = CertificateParams::new(subject_alt_names.to_vec());
+    let mut params = CertificateParams::new(subject_alt_names.to_vec())?;
     let now = OffsetDateTime::now_utc();
     let not_before = now - time::Duration::hours(TLS_IDENTITY_CLOCK_SKEW_BACKDATE_HOURS);
     let not_after = now + time::Duration::days(TLS_IDENTITY_VALIDITY_DAYS);
     params.not_before = not_before;
     params.not_after = not_after;
-    let certified = Certificate::from_params(params)?;
-    let certificate_der = certified.serialize_der()?;
-    let private_key_der = certified.serialize_private_key_der();
+    let key = KeyPair::generate()?;
+    let certificate_der = params.self_signed(&key)?.der().to_vec();
+    let private_key_der = key.serialize_der();
     Ok((
         certificate_der,
         private_key_der,
@@ -594,12 +594,10 @@ fn tls_identity_from_der(
     let certificate_der = CertificateDer::from(certificate_der);
     let private_key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(private_key_der));
     let certificate_sha256 = certificate_fingerprint_sha256(certificate_der.as_ref());
-    let config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()?
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate_der.clone()], private_key_der)?;
+    let config = rustls::ServerConfig::builder_with_provider(openasr_core::tls_provider().into())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate_der.clone()], private_key_der)?;
     Ok(TlsIdentity {
         acceptor: TlsAcceptor::from(Arc::new(config)),
         pairing_safety_code: pairing_safety_code_for_certificate_fingerprint(&certificate_sha256),

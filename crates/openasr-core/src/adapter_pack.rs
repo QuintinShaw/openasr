@@ -957,7 +957,7 @@ pub fn file_sha256_hex(path: impl AsRef<Path>) -> Result<String, String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn parse_manifest(

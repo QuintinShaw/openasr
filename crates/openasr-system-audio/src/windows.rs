@@ -50,28 +50,14 @@ pub fn run_loopback_capture(
     on_frame: impl FnMut(Vec<i16>) -> Result<(), String> + Send,
     on_diagnostic: impl FnMut(&str) -> Result<(), String> + Send,
 ) -> Result<String, CaptureBackendError> {
-    wasapi::initialize_mta()
-        .ok()
-        .map_err(|error| CaptureBackendError {
-            code: "capture_backend_failed",
-            message: "Could not initialize COM for WASAPI".to_string(),
-            diagnostic: error.to_string(),
-        })?;
-
-    // Pair the CoInitializeEx above with CoUninitialize on EVERY exit path. Each
-    // `?` below would otherwise skip teardown and leave COM initialized with an
-    // unbalanced refcount; the guard also runs last (after the IAudioClient /
-    // capture-client COM pointers drop), fixing the prior ordering where
-    // deinitialize() ran while those interfaces were still alive. Mirrors the
-    // RAII the macOS arm uses.
-    let _com = ComUninitGuard;
+    let _com = ComUninitGuard::initialize()?;
 
     let enumerator = DeviceEnumerator::new().map_err(map_wasapi_error(
         "capture_backend_failed",
         "Could not create WASAPI device enumerator",
     ))?;
     let device = enumerator
-        .get_default_device(&Direction::Render)
+        .get_default_device(Direction::Render)
         .map_err(map_wasapi_error(
             "no_default_render_endpoint",
             "No default render endpoint is available",
@@ -114,18 +100,7 @@ pub fn run_process_loopback_capture(
 ) -> Result<String, CaptureBackendError> {
     ensure_process_exists(process_id)?;
 
-    wasapi::initialize_mta()
-        .ok()
-        .map_err(|error| CaptureBackendError {
-            code: "capture_backend_failed",
-            message: "Could not initialize COM for WASAPI".to_string(),
-            diagnostic: error.to_string(),
-        })?;
-
-    // See ComUninitGuard's doc comment on run_loopback_capture: pairs this
-    // initialize_mta() with deinitialize() on every exit path, including the
-    // early returns inside run_wasapi_loopback_session.
-    let _com = ComUninitGuard;
+    let _com = ComUninitGuard::initialize()?;
 
     let client = AudioClient::new_application_loopback_client(
         process_id,
@@ -184,14 +159,7 @@ pub fn process_loopback_support() -> ProcessLoopbackSupport {
 }
 
 fn probe_process_loopback_activation() -> Result<(), CaptureBackendError> {
-    wasapi::initialize_mta()
-        .ok()
-        .map_err(|error| CaptureBackendError {
-            code: "capture_backend_failed",
-            message: "Could not initialize COM for WASAPI".to_string(),
-            diagnostic: error.to_string(),
-        })?;
-    let _com = ComUninitGuard;
+    let _com = ComUninitGuard::initialize()?;
 
     AudioClient::new_application_loopback_client(std::process::id(), false)
         .map(|_client| ())
@@ -310,7 +278,7 @@ fn run_wasapi_loopback_session(
     let desired = WaveFormat::new(
         16,
         16,
-        &SampleType::Int,
+        SampleType::Int,
         TARGET_SAMPLE_RATE_HZ,
         TARGET_CHANNELS,
         None,
@@ -322,7 +290,7 @@ fn run_wasapi_loopback_session(
     };
 
     client
-        .initialize_client(&desired, &Direction::Capture, &stream_mode)
+        .initialize_client(&desired, Direction::Capture, stream_mode, None)
         .map_err(map_wasapi_error(
             "format_unsupported",
             "Could not initialize WASAPI loopback capture in PCM16 mono 16k mode",
@@ -559,13 +527,28 @@ fn callback_error(message: &'static str) -> impl FnOnce(String) -> CaptureBacken
     }
 }
 
-/// RAII guard that calls `wasapi::deinitialize()` (CoUninitialize) on drop, so
-/// COM is always balanced however `run_loopback_capture` returns.
-struct ComUninitGuard;
+/// Keep the apartment on its initializing thread. Declare this guard before
+/// any WASAPI objects so that they drop first, including on early returns.
+struct ComUninitGuard(std::marker::PhantomData<*mut ()>);
+
+impl ComUninitGuard {
+    fn initialize() -> Result<Self, CaptureBackendError> {
+        wasapi::initialize_mta()
+            .ok()
+            .map_err(|error| CaptureBackendError {
+                code: "capture_backend_failed",
+                message: "Could not initialize COM for WASAPI".to_string(),
+                diagnostic: error.to_string(),
+            })?;
+        Ok(Self(std::marker::PhantomData))
+    }
+}
 
 impl Drop for ComUninitGuard {
     fn drop(&mut self) {
-        wasapi::deinitialize();
+        // SAFETY: the non-Send guard balances exactly one successful
+        // initialization (including S_FALSE) after all local COM users drop.
+        unsafe { wasapi::deinitialize() };
     }
 }
 

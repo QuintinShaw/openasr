@@ -60,6 +60,7 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hex.workspace = true
 sha2.workspace = true
 libc.workspace = true
 libopus_sys.workspace = true
@@ -67,6 +68,8 @@ memmap2.workspace = true
 rayon.workspace = true
 realfft.workspace = true
 reqwest.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
+webpki-roots = "1"
 rusqlite.workspace = true
 rubato.workspace = true
 symphonia.workspace = true
@@ -86,17 +89,16 @@ ts-rs = { version = "12.0.1", features = ["no-serde-warnings"], optional = true 
 [build-dependencies]
 # Locate the MSVC `cl` toolchain (path + vcvars env) so build.rs can pin it for
 # non-HIP Windows ggml builds instead of the ROCm clang that Ninja picks off PATH.
-cc = "1"
+cc = "1.14.0"
 # Fingerprint every build-relevant vendored ggml input before reusing the private
 # CMake tree. This is also a normal dependency above, so it adds no new package to
 # the workspace lockfile.
 serde_json.workspace = true
+hex.workspace = true
 sha2.workspace = true
 
-# RustCrypto 0.10 gates ARMv8 SHA-256 dispatch behind its asm feature.
-# Local pack admission hashes the complete mapping on its first use.
-[target.'cfg(all(target_arch = "aarch64", target_vendor = "apple"))'.dependencies]
-sha2 = { workspace = true, features = ["asm"] }
+[target.'cfg(target_os = "ios")'.dependencies]
+mach2 = "0.6.0"
 
 [target.'cfg(windows)'.dependencies]
 # Probe whether a pull-lock's owning pid is still alive (Win32 OpenProcess), so a
@@ -105,7 +107,7 @@ sha2 = { workspace = true, features = ["asm"] }
 windows-sys = { workspace = true, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Globalization"] }
 # System AAC (including HE-AAC SBR/PS) via Media Foundation. Same role as
 # macOS `/usr/bin/afconvert`: no FDK, not linked into the public ABI.
-windows = { version = "0.62", default-features = false, features = [
+windows = { version = "0.101.0", default-features = false, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Media_MediaFoundation",
@@ -114,7 +116,7 @@ windows = { version = "0.62", default-features = false, features = [
 
 [dev-dependencies]
 tempfile.workspace = true
-syn = { version = "2", features = ["full", "visit"] }
+syn = { version = "3.0.10", features = ["full", "visit"] }
 # TS binding codegen for the realtime WebSocket wire types (crate::realtime).
 # Dev-only: the derive is gated behind `#[cfg_attr(test, derive(ts_rs::TS))]`
 # on the wire structs, so this never becomes part of the shipped rlib -- it
@@ -126,4 +128,4 @@ syn = { version = "2", features = ["full", "visit"] }
 # attribute; the warning is pure proc-macro noise and would otherwise trip
 # `cargo clippy --all-targets -- -D warnings`.
 ts-rs = { version = "12.0.1", features = ["no-serde-warnings"] }
-proptest = "1.11.0"
+proptest = "1.12.0"

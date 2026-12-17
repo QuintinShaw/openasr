@@ -39,11 +39,12 @@ rayon.workspace = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
-hound = "3.5"
+hound = "3.5.1"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

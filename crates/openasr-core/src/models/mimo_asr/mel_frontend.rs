@@ -8,7 +8,6 @@
 //! recomputing (so filter construction can never drift between the converter
 //! and the runtime).
 
-use rubato::{FftFixedIn, Resampler};
 use thiserror::Error;
 
 use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
@@ -101,7 +100,7 @@ pub(crate) enum MimoMelFrontendError {
 }
 
 /// Resample mono `input` from `from_hz` to `to_hz` with the same pure-Rust FFT
-/// resampler (`rubato::FftFixedIn`) `audio::symphonia_decode`'s own
+/// resampler (`rubato::Fft`) `audio::symphonia_decode`'s own
 /// 16kHz-target path uses, flushing the resampler's internal delay at the end
 /// so no trailing audio is dropped. The whole OpenASR pipeline delivers 16kHz
 /// mono to every executor, but MiMo's audio tokenizer is trained at 24kHz
@@ -117,40 +116,7 @@ pub(crate) fn resample_mono(input: &[f32], from_hz: u32, to_hz: u32) -> Option<V
     if input.is_empty() {
         return Some(Vec::new());
     }
-    let mut resampler = FftFixedIn::<f32>::new(
-        from_hz as usize,
-        to_hz as usize,
-        RESAMPLE_CHUNK_FRAMES,
-        RESAMPLE_SUB_CHUNKS,
-        1,
-    )
-    .ok()?;
-    let mut output: Vec<f32> = Vec::with_capacity(
-        input.len() * to_hz as usize / from_hz.max(1) as usize + RESAMPLE_CHUNK_FRAMES,
-    );
-    let mut position = 0usize;
-    let mut input_buffer = resampler.input_buffer_allocate(true);
-    let mut output_buffer = resampler.output_buffer_allocate(true);
-    while position + RESAMPLE_CHUNK_FRAMES <= input.len() {
-        input_buffer[0].copy_from_slice(&input[position..position + RESAMPLE_CHUNK_FRAMES]);
-        let (_, out_len) = resampler
-            .process_into_buffer(&input_buffer, &mut output_buffer, None)
-            .ok()?;
-        output.extend_from_slice(&output_buffer[0][..out_len]);
-        position += RESAMPLE_CHUNK_FRAMES;
-    }
-    if position < input.len() {
-        let remainder = [input[position..].to_vec()];
-        let (_, out_len) = resampler
-            .process_partial_into_buffer(Some(&remainder), &mut output_buffer, None)
-            .ok()?;
-        output.extend_from_slice(&output_buffer[0][..out_len]);
-    } else {
-        let (_, out_len) = resampler
-            .process_partial_into_buffer(Option::<&[Vec<f32>]>::None, &mut output_buffer, None)
-            .ok()?;
-        output.extend_from_slice(&output_buffer[0][..out_len]);
-    }
+    let output = crate::audio::resample_fixed_input(input, from_hz, to_hz)?;
     (output.len() == expected_output_samples).then_some(output)
 }
 

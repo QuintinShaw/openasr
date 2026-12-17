@@ -207,7 +207,7 @@ fn local_import_fixture_with_license(
     write_tiny_gguf_runtime_source(&pack_path, &spec)
         .expect("write moonshine local import fixture");
     let pack_bytes = fs::read(&pack_path).expect("read local import fixture");
-    let pack_sha256 = format!("{:x}", Sha256::digest(&pack_bytes));
+    let pack_sha256 = hex::encode(Sha256::digest(&pack_bytes));
 
     let source_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../model-registry/catalog.json");
@@ -490,7 +490,7 @@ fn write_valid_installed_pack_with_runtime_id_for_test(
     let bytes = fs::read(&staged).expect("read installed pack fixture");
     fs::remove_dir_all(&scratch).expect("drop fixture staging dir");
 
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let path = models.join("objects/sha256").join(&sha256).join("content");
     fs::create_dir_all(path.parent().expect("object parent")).expect("create object dir");
     fs::write(&path, &bytes).expect("write object");
@@ -586,13 +586,12 @@ async fn try_connect_loopback_realtime_websocket(
     let verifier = Arc::new(TestTofuVerifier {
         fingerprint: fingerprint.clone(),
     });
-    let config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(openasr_core::tls_provider().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let stream = TcpStream::connect(server.addr).await.unwrap();
     let server_name = ServerName::try_from("localhost").unwrap().to_owned();
     let tls = TlsConnector::from(Arc::new(config))
@@ -747,7 +746,7 @@ pub(crate) fn signed_native_alias_test_distribution(
         .iter_mut()
         .find(|quant| quant.quant == "q8_0")
         .unwrap();
-    q8.sha256 = format!("{:x}", Sha256::digest(&bytes));
+    q8.sha256 = hex::encode(Sha256::digest(&bytes));
     q8.size_bytes = bytes.len() as u64;
     let mut q4 = q8.clone();
     q4.quant = "q4_k".to_owned();
@@ -5063,7 +5062,7 @@ fn write_installed_pack_ref(
     write_mock_gguf_runtime_source(&staging, Some(metadata_model_id));
     let bytes = std::fs::read(&staging).unwrap();
     std::fs::remove_file(&staging).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let object = home
         .join("models")
         .join("objects")
@@ -5962,7 +5961,7 @@ async fn resume_pull_job_restarts_interrupted_job_to_completion() {
     let bytes = std::fs::read(&pack_path).unwrap();
 
     let mut resolved = resolved_pull_fixture();
-    resolved.sha256 = format!("{:x}", Sha256::digest(&bytes));
+    resolved.sha256 = hex::encode(Sha256::digest(&bytes));
     resolved.size_bytes = bytes.len() as u64;
 
     let pulls_dir = temp.path().join("pulls");

@@ -12,7 +12,7 @@ use crate::ggml_runtime::{
 };
 
 use super::graph_config::{DEVICE_HEAD_GRAPH_SIZE, xasr_zipformer_device_head_graph_config};
-use super::greedy::{XasrGreedyDecodeBackend, XasrSelectionEvidence, argmax};
+use super::greedy::{XasrGreedyDecodeBackend, XasrSelectionEvidence, argmax, blank_wins};
 use super::package_import::compact_xasr_name;
 use super::runtime_contract::{
     XASR_DECODER_CONV_GROUPS, XASR_OUTPUT_DOWNSAMPLING_FACTOR, XasrRuntimeTensorContract,
@@ -496,15 +496,19 @@ impl XasrGreedyDecodeBackend for XasrDeviceHead {
         };
         let token = argmax(&logits)
             .ok_or_else(|| "xasr device head produced no finite logits".to_string())?;
-        let probability = crate::models::seq2seq_greedy_decode::token_softmax_probability(
-            &logits,
-            token as usize,
-        );
-        if !probability.is_finite() {
-            return Err("xasr device head selected a non-finite probability".to_string());
+        // Greedy emits probabilities only for non-blank tokens. Always keep
+        // selection evidence, including blank rows.
+        if token != self.blank_id {
+            let probability = crate::models::seq2seq_greedy_decode::token_softmax_probability(
+                &logits,
+                token as usize,
+            );
+            if !probability.is_finite() {
+                return Err("xasr device head selected a non-finite probability".to_string());
+            }
+            self.last_token = Some(token);
+            self.last_probability = probability;
         }
-        self.last_token = Some(token);
-        self.last_probability = probability;
         if retain_evidence {
             self.last_selection_evidence = evidence
                 .map(|rows| XasrSelectionEvidence::new(rows, logits, self.vocab_size, 1))
@@ -584,10 +588,10 @@ impl XasrGreedyDecodeBackend for XasrDeviceHead {
         };
         let mut first_non_blank = speculative.frames;
         for (frame, frame_logits) in logits.chunks_exact(self.vocab_size).enumerate() {
-            let token = argmax(frame_logits).ok_or_else(|| {
+            let blank = blank_wins(frame_logits, self.blank_id).ok_or_else(|| {
                 format!("xasr speculative device head produced no finite logits for frame {frame}")
             })?;
-            if token != self.blank_id {
+            if !blank {
                 first_non_blank = frame;
                 break;
             }

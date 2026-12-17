@@ -1984,7 +1984,7 @@ fn download_response(
         source,
     })?;
 
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     write_partial_meta(
         &paths.partial_meta_path,
         &PartialMeta::for_target(target, response.etag, bytes_done),
@@ -3936,7 +3936,7 @@ pub(crate) fn file_size_and_sha256(path: &Path) -> Result<(u64, String), PullErr
         path: path.to_path_buf(),
         source,
     })?;
-    Ok((total, format!("{:x}", hasher.finalize())))
+    Ok((total, hex::encode(hasher.finalize())))
 }
 
 fn hash_file_range(file: &mut File, hasher: &mut Sha256, max: Option<u64>) -> io::Result<u64> {
@@ -4768,6 +4768,11 @@ pub fn preflight_backend_file(path: &Path, format: BackendFileFormat) -> Result<
         path: path.to_path_buf(),
         source,
     })?;
+    let head = backend_head(path, file)?;
+    check_backend_head(path, format, &head)
+}
+
+fn backend_head(path: &Path, file: impl Read) -> Result<Vec<u8>, PullError> {
     let mut head = Vec::with_capacity(BACKEND_PREFLIGHT_HEAD_BYTES as usize);
     file.take(BACKEND_PREFLIGHT_HEAD_BYTES)
         .read_to_end(&mut head)
@@ -4775,9 +4780,36 @@ pub fn preflight_backend_file(path: &Path, format: BackendFileFormat) -> Result<
             path: path.to_path_buf(),
             source,
         })?;
+    Ok(head)
+}
+
+// Read the header from the very same stream as the signed digest. Keep
+// verification independent on every activation, including after locking.
+fn hashed_backend_image(path: &Path) -> Result<(u64, String, Vec<u8>), PullError> {
+    let io = |source| PullError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io)?;
+    let head = backend_head(path, &mut file)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&head);
+    let rest = hash_file_range(&mut file, &mut hasher, None).map_err(io)?;
+    Ok((
+        rest.saturating_add(head.len() as u64),
+        hex::encode(hasher.finalize()),
+        head,
+    ))
+}
+
+fn check_backend_head(
+    path: &Path,
+    format: BackendFileFormat,
+    head: &[u8],
+) -> Result<(), PullError> {
     let recognized = match format {
-        BackendFileFormat::NativeLibrary => is_native_shared_library(&head),
-        BackendFileFormat::ZipArchive => is_zip_archive(&head),
+        BackendFileFormat::NativeLibrary => is_native_shared_library(head),
+        BackendFileFormat::ZipArchive => is_zip_archive(head),
     };
     if recognized {
         return Ok(());
@@ -5143,7 +5175,7 @@ pub fn backend_artifact_fingerprint(resolved: &ResolvedCatalogBackendPull) -> St
         hasher.update(file.size_bytes.to_le_bytes());
         hasher.update([backend_file_role_tag(file.role)]);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) fn backend_pack_install_dir(
@@ -5231,7 +5263,7 @@ fn materialized_tree_sha256(files: &[InstalledBackendMaterializedFile]) -> Strin
         hasher.update(file.size_bytes.to_le_bytes());
         hasher.update(file.sha256.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 pub(crate) fn installed_backend_relative_path(
@@ -5963,6 +5995,7 @@ pub fn verify_installed_backend_with_scope(
             });
         }
         let mut seen = std::collections::BTreeSet::new();
+        let mut image_head = None;
         for materialized in &installed_file.materialized_files {
             validate_safe_relative_path(
                 "backend.json.materialized_files.relative_path",
@@ -5987,7 +6020,16 @@ pub fn verify_installed_backend_with_scope(
                 continue;
             }
             let path = dir.join(&materialized.relative_path);
-            let (actual_size, actual_sha256) = file_size_and_sha256(&path)?;
+            let (actual_size, actual_sha256) = if matches!(
+                catalog_file.role,
+                CatalogBackendFileRole::Plugin | CatalogBackendFileRole::Runtime
+            ) {
+                let (size, digest, head) = hashed_backend_image(&path)?;
+                image_head = Some(head);
+                (size, digest)
+            } else {
+                file_size_and_sha256(&path)?
+            };
             if actual_size != materialized.size_bytes {
                 return Err(PullError::SizeMismatch {
                     path,
@@ -6020,10 +6062,13 @@ pub fn verify_installed_backend_with_scope(
                         ),
                     });
                 }
-                preflight_backend_file(
-                    &dir.join(&catalog_file.filename),
-                    backend_file_format(catalog_file.role)?,
-                )?;
+                let path = dir.join(&catalog_file.filename);
+                let format = backend_file_format(catalog_file.role)?;
+                if let Some(head) = image_head {
+                    check_backend_head(&path, format, &head)?;
+                } else {
+                    preflight_backend_file(&path, format)?;
+                }
             }
             CatalogBackendFileRole::Archive => {
                 let expected_tree = catalog_file.extracted_tree_sha256.as_deref().ok_or(
@@ -8099,7 +8144,7 @@ fn download_backend_file_attempt<C: DownloadClient>(
     })?;
     drop(out);
     write_backend_partial_meta(partial_meta, file, expected_etag.clone(), bytes_done)?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = hex::encode(hasher.finalize());
     if actual != file.sha256 {
         discard_backend_partial(partial, partial_meta);
         *expected_etag = None;

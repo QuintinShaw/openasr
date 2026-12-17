@@ -547,7 +547,7 @@ mod tests {
             ALLOWED_CATALOG_ENDPOINTS
         ));
         assert!(!is_allowed_https_endpoint(
-            "https://catalog.bug.im",
+            "https://catalog.openasr.cn.invalid",
             ALLOWED_CATALOG_ENDPOINTS
         ));
         assert!(!is_allowed_https_endpoint(

@@ -276,7 +276,7 @@ mod tests {
         bytes: &[u8],
     ) -> PathBuf {
         let models = home.join("models");
-        let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+        let digest = hex::encode(sha2::Sha256::digest(bytes));
         let object = models.join("objects/sha256").join(&digest).join("content");
         fs::create_dir_all(object.parent().unwrap()).unwrap();
         fs::write(&object, bytes).unwrap();

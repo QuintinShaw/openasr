@@ -349,7 +349,7 @@ pub fn file_device_fingerprint(devices: &[EnumeratedComputeDevice]) -> String {
             )
         ));
     }
-    format!("{:x}", digest.finalize())
+    hex::encode(digest.finalize())
 }
 
 /// A host-local timing preference for a verified pack. This can only

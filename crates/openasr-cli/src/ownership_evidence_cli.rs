@@ -64,7 +64,7 @@ fn read_bound_artifact(
 ) -> Result<Vec<u8>> {
     let path = artifact_dir.join(&binding.label);
     let bytes = read_regular_file(&path, &binding.label)?;
-    let actual_sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let actual_sha256 = hex::encode(Sha256::digest(&bytes));
     if actual_sha256 != binding.sha256 {
         bail!("ownership artifact hash mismatch: {}", binding.label);
     }

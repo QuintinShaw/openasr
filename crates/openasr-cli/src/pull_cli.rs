@@ -668,7 +668,7 @@ mod tests {
         resolved.suffix = "q8".to_string();
         resolved.pull = "moonshine-tiny:q8".to_string();
         resolved.filename = "moonshine-tiny-q8_0.oasr".to_string();
-        resolved.sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
+        resolved.sha256 = hex::encode(sha2::Sha256::digest(&bytes));
         resolved.size_bytes = bytes.len() as u64;
         let services = NativeExecutionServices::for_local_process()
             .expect("construct local execution services");

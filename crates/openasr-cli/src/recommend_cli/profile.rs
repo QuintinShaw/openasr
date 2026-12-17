@@ -137,8 +137,10 @@ pub(super) fn fingerprint(devices: &[EnumeratedComputeDevice]) -> Result<String>
 }
 
 fn cache_path(home: &Path, pull: &str) -> PathBuf {
-    home.join("calibration")
-        .join(format!("v1-{:x}.json", Sha256::digest(pull.as_bytes())))
+    home.join("calibration").join(format!(
+        "v1-{}.json",
+        hex::encode(Sha256::digest(pull.as_bytes()))
+    ))
 }
 
 fn positive(value: f64) -> bool {

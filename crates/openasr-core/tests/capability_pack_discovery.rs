@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 /// absence is the whole point.
 fn install_content_addressed(home: &Path, model_id: &str, quant: &str, bytes: &[u8]) {
     let models = home.join("models");
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = hex::encode(Sha256::digest(bytes));
     let object = models.join("objects/sha256").join(&digest).join("content");
     fs::create_dir_all(object.parent().expect("object parent")).unwrap();
     fs::write(&object, bytes).unwrap();

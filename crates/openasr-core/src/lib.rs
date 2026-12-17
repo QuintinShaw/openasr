@@ -16,6 +16,7 @@ mod catalog_series;
 mod cuda_targets;
 mod file_identity;
 mod http;
+pub use http::{tls_provider, webpki_client_config};
 mod pe_image_identity;
 mod qualification_manifest_security;
 mod transcript_text;

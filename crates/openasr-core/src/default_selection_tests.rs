@@ -26,7 +26,7 @@ fn write_installed_pack(home: &Path, model_id: &str, quant: &str, suffix: &str) 
     let bytes = fs::read(&staged).expect("read fixture pack");
     fs::remove_dir_all(models.join("fixture-source")).expect("drop fixture staging dir");
 
-    let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
+    let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
     let path = models.join("objects/sha256").join(&sha256).join("content");
     fs::create_dir_all(path.parent().expect("object parent")).expect("create object dir");
     fs::write(&path, &bytes).expect("write object");

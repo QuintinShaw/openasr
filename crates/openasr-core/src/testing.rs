@@ -211,7 +211,7 @@ pub(crate) fn benchmark_sha256_bytes(chunks: impl IntoIterator<Item = impl AsRef
     for chunk in chunks {
         hasher.update(chunk.as_ref());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 #[cfg(test)]

@@ -162,7 +162,7 @@ fn sha256_hex_reader(reader: &mut impl std::io::Read) -> std::io::Result<String>
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(hex::encode(hasher.finalize()))
 }
 
 #[cfg(test)]

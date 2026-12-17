@@ -36,6 +36,7 @@ rcgen.workspace = true
 rustls = { workspace = true, features = ["logging", "tls12"] }
 serde.workspace = true
 serde_json.workspace = true
+hex.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true

@@ -404,7 +404,7 @@ impl ActiveModelSelectionV2 {
 
     pub fn checksum_for_record(&self) -> Result<String, serde_json::Error> {
         let bytes = self.checksum_payload()?;
-        Ok(format!("{:x}", Sha256::digest(bytes)))
+        Ok(hex::encode(Sha256::digest(bytes)))
     }
 
     pub fn with_checksum(mut self) -> Result<Self, serde_json::Error> {

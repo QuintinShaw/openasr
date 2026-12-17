@@ -6,13 +6,8 @@ set -euo pipefail
 expected="${1:?expected public catalog}"
 signature="${2:?expected catalog signature}"
 hosts=(catalog.openasr.org catalog.openasr.cn)
-if [[ ${3:-} == --legacy && $# == 3 ]]; then
-  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-  python3 "$script_dir/../tooling/publish-model/scripts/check_catalog_consistency.py" \
-    --catalog-pair "$expected" "$signature"
-  hosts=(catalog.bug.im)
-elif [[ $# != 2 ]]; then
-  echo "usage: $0 <catalog> <signature> [--legacy]" >&2
+if [[ $# != 2 ]]; then
+  echo "usage: $0 <catalog> <signature>" >&2
   exit 2
 fi
 work=$(mktemp -d)

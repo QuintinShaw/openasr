@@ -2193,7 +2193,7 @@ mod tests {
         let bytes = fs::read(&source).unwrap();
         fs::remove_file(&source).unwrap();
 
-        let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
+        let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
         let object = home
             .join("models/objects/sha256")
             .join(&sha256)
@@ -2394,7 +2394,7 @@ mod tests {
             openasr_core::testing::write_tiny_gguf_runtime_source(&source, &spec).unwrap();
             let bytes = std::fs::read(&source).unwrap();
             std::fs::remove_file(&source).unwrap();
-            let sha256 = format!("{:x}", sha2::Sha256::digest(&bytes));
+            let sha256 = hex::encode(sha2::Sha256::digest(&bytes));
             let object = home
                 .join("models/objects/sha256")
                 .join(&sha256)

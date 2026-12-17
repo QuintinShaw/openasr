@@ -142,7 +142,7 @@ impl EmbeddingSpace {
             json_string(&self.pack_fingerprint),
         );
         let digest = Sha256::digest(canonical.as_bytes());
-        format!("space_sha256:{digest:x}")
+        format!("space_sha256:{}", hex::encode(digest))
     }
 }
 

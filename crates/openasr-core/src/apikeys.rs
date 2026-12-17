@@ -211,7 +211,7 @@ fn generate_key_id() -> String {
     hasher.update(realtime_timestamp_now().as_bytes());
     hasher.update(counter.to_le_bytes());
     hasher.update(std::process::id().to_le_bytes());
-    let digest = format!("{:x}", hasher.finalize());
+    let digest = hex::encode(hasher.finalize());
     format!("{API_KEY_ID_PREFIX}{}", &digest[..16])
 }
 

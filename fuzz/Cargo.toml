@@ -8,7 +8,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
-libfuzzer-sys = "0.4"
+libfuzzer-sys = "0.4.13"
 openasr-core = { path = "../crates/openasr-core" }
 openasr-server = { path = "../crates/openasr-server" }
 

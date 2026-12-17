@@ -35,21 +35,20 @@ async fn spawn_test_tls_json_server(
     wait_for_body: bool,
 ) -> TestTlsJsonServer {
     let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-    let certificate_der_vec = certified.serialize_der().unwrap();
+    let certificate_der_vec = certified.cert.der().to_vec();
     let certificate_fingerprint = certificate_fingerprint_sha256(&certificate_der_vec);
     let safety_code = pairing_safety_code_for_certificate_fingerprint(&certificate_fingerprint);
     let certificate_der = CertificateDer::from(certificate_der_vec);
     let private_key_der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(
-        certified.serialize_private_key_der(),
+        certified.signing_key.serialize_der(),
     ));
-    let tls_config = rustls::ServerConfig::builder_with_provider(
-        rustls::crypto::ring::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate_der], private_key_der)
-    .unwrap();
+    let tls_config =
+        rustls::ServerConfig::builder_with_provider(openasr_core::tls_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate_der], private_key_der)
+            .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
