@@ -1,5 +1,5 @@
-import { createExecutionContext, fetchMock, waitOnExecutionContext } from "cloudflare:test";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
+import { afterEach, beforeEach, vi, describe, expect, it } from "vitest";
 
 import worker, { RESOLVE_PATH } from "../src/index.js";
 
@@ -13,17 +13,25 @@ async function call(method, path) {
     ctx,
   );
   await waitOnExecutionContext(ctx);
+  if (response.status < 300 || response.status === 403 || response.status === 404 || response.status === 405) expect(upstream).not.toHaveBeenCalled();
   return response;
 }
 
-beforeAll(() => {
-  fetchMock.activate();
-  fetchMock.disableNetConnect();
+let upstream;
+beforeEach(() => {
+  upstream = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network request"));
 });
 
 afterEach(() => {
-  fetchMock.assertNoPendingInterceptors();
+  upstream.mockRestore();
 });
+
+function expectResolve() {
+  expect(upstream).toHaveBeenCalledExactlyOnceWith(
+    "https://huggingface.co/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr",
+    expect.objectContaining({ method: "GET", redirect: "manual" }),
+  );
+}
 
 describe("weights resolve proxy gating", () => {
   it("answers the version endpoint without touching the network", async () => {
@@ -63,15 +71,10 @@ describe("weights resolve proxy gating", () => {
 
   it("passes a legit resolve redirect through verbatim (does not follow the blob)", async () => {
     const blobUrl = "https://cas-bridge.xethub.hf.co/xet-blob/deadbeef";
-    fetchMock
-      .get("https://huggingface.co")
-      .intercept({
-        path: "/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr",
-        method: "GET",
-      })
-      .reply(302, "", { headers: { location: blobUrl } });
+    upstream.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: blobUrl } }));
 
     const response = await call("GET", "/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr");
+    expectResolve();
     expect(response.status).toBe(302);
     expect(response.headers.get("Location")).toBe(blobUrl);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
@@ -81,28 +84,18 @@ describe("weights resolve proxy gating", () => {
   });
 
   it("fails closed (does not hang) when upstream returns 5xx", async () => {
-    fetchMock
-      .get("https://huggingface.co")
-      .intercept({
-        path: "/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr",
-        method: "GET",
-      })
-      .reply(503, "service unavailable");
+    upstream.mockResolvedValueOnce(new Response("service unavailable", { status: 503 }));
 
     const response = await call("GET", "/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr");
+    expectResolve();
     expect(response.status).toBe(503);
   });
 
   it("fails closed on an upstream network error", async () => {
-    fetchMock
-      .get("https://huggingface.co")
-      .intercept({
-        path: "/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr",
-        method: "GET",
-      })
-      .replyWithError(new Error("simulated network failure"));
+    upstream.mockRejectedValueOnce(new Error("simulated network failure"));
 
     const response = await call("GET", "/OpenASR/qwen3-asr-1.7b/resolve/main/model.oasr");
+    expectResolve();
     expect(response.status).toBe(502);
   });
 });
