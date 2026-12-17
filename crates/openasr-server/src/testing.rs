@@ -109,7 +109,7 @@ impl ServerCertVerifier for TestTofuVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        openasr_core::tls_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -206,13 +206,12 @@ pub async fn https_request(
     let verifier = Arc::new(TestTofuVerifier {
         fingerprint: fingerprint.clone(),
     });
-    let config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(openasr_core::tls_provider().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let stream = TcpStream::connect(addr).await.unwrap();
     let server_name = ServerName::try_from("localhost").unwrap().to_owned();
     let mut tls = TlsConnector::from(Arc::new(config))
@@ -261,13 +260,12 @@ pub async fn https_request_status(
     let verifier = Arc::new(TestTofuVerifier {
         fingerprint: fingerprint.clone(),
     });
-    let config =
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth();
+    let config = ClientConfig::builder_with_provider(openasr_core::tls_provider().into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
     let stream = TcpStream::connect(addr).await.unwrap();
     let server_name = ServerName::try_from("localhost").unwrap().to_owned();
     let mut tls = TlsConnector::from(Arc::new(config))

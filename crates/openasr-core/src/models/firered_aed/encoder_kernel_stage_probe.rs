@@ -63,7 +63,7 @@ struct QuadrantRun {
 
 fn sha256_file(path: &Path) -> String {
     let bytes = std::fs::read(path).unwrap_or_default();
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn class_name(class: DecodeFirstDivergenceClass) -> &'static str {

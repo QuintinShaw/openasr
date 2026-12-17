@@ -4,6 +4,7 @@ mod opus_decode;
 mod prepare;
 mod probe;
 mod symphonia_decode;
+pub(crate) use symphonia_decode::resample_fixed_input;
 mod types;
 mod validation;
 #[cfg(windows)]

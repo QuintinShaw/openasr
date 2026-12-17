@@ -2008,12 +2008,9 @@ mod tests {
         assert_eq!(diarizer.selected_segmenter(), expected_provider);
 
         std::fs::create_dir_all(&output).expect("create native diarization output directory");
-        let manifest_sha256 = format!(
-            "{:x}",
-            sha2::Sha256::digest(
-                std::fs::read(&manifest).expect("read fixture manifest for provenance")
-            )
-        );
+        let manifest_sha256 = hex::encode(sha2::Sha256::digest(
+            std::fs::read(&manifest).expect("read fixture manifest for provenance"),
+        ));
         let provenance = serde_json::json!({
             "schema": "openasr.native-diarization-emitter.v1",
             "core_revision": core_revision,

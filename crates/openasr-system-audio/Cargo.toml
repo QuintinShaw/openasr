@@ -13,20 +13,20 @@ authors.workspace = true
 serde.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-libloading = "0.8"
-objc2 = { version = "0.6.2", features = ["exception"] }
+libloading = "0.9.1"
+objc2 = { version = "0.6.5", features = ["exception"] }
 objc2-core-audio = { version = "0.3.2", default-features = false, features = ["std", "AudioHardware", "objc2", "objc2-core-audio-types", "objc2-foundation"] }
 objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["std", "CoreAudioBaseTypes"] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFNumber", "CFString"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSException", "NSObject", "NSObjCRuntime", "NSString", "NSUUID", "NSValue"] }
 
 [target.'cfg(windows)'.dependencies]
-wasapi = "0.25.0"
+wasapi = "0.28.0"
 # Only for the process-enumeration and OpenProcess existence checks that back
 # per-process loopback capture; the loopback activation itself goes through
 # wasapi::AudioClient::new_application_loopback_client, which already wraps
 # ActivateAudioInterfaceAsync / AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK.
-windows = { version = "0.62", default-features = false, features = [
+windows = { version = "0.101.0", default-features = false, features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",

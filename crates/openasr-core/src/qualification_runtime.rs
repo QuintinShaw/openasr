@@ -449,7 +449,7 @@ fn qualification_device_id(
         .chain_update(manifest_sha256)
         .chain_update(uuid)
         .finalize();
-    Some(format!("vulkan:sha256:{digest:x}"))
+    Some(format!("vulkan:sha256:{}", hex::encode(digest)))
 }
 
 fn prepare_attested_backend_qualification(
@@ -1229,7 +1229,7 @@ fn verify_github_attestation(
             .unwrap_or("<subject>")
             .to_string(),
         sha256: subject.sha256.clone(),
-        verification_sha256: format!("{:x}", Sha256::digest(&output.stdout)),
+        verification_sha256: hex::encode(Sha256::digest(&output.stdout)),
     })
 }
 
@@ -1282,7 +1282,7 @@ mod tests {
                 fs::write(&path, bytes).unwrap();
                 InstalledBackendMaterializedFile {
                     relative_path: relative.to_string(),
-                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                    sha256: hex::encode(Sha256::digest(bytes)),
                     size_bytes: bytes.len() as u64,
                 }
             })
@@ -1293,7 +1293,7 @@ mod tests {
             source: PreparedQualificationFile {
                 path: source_path,
                 size_bytes: 3,
-                sha256: format!("{:x}", Sha256::digest(b"zip")),
+                sha256: hex::encode(Sha256::digest(b"zip")),
             },
             payload_root,
             materialized_files,
@@ -1322,7 +1322,7 @@ mod tests {
         fs::write(extracted.join("docs").join("FAQ.md"), b"docs").unwrap();
         let binary = QualificationBinaryArtifact {
             file_name: "openasr.exe".to_string(),
-            sha256: format!("{:x}", Sha256::digest(b"host")),
+            sha256: hex::encode(Sha256::digest(b"host")),
             size_bytes: 4,
             bundle: crate::QualificationArtifact {
                 file_name: "host.zip".to_string(),

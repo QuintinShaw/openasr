@@ -133,12 +133,12 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
     fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
         if !is_test_only(&node.attrs) {
             if node.unsafety.is_some()
-                && let Some((_, trait_path, _)) = &node.trait_
+                && let Some((trait_path, _)) = &node.trait_
                 && let Some(trait_name) = trait_path.segments.last()
             {
                 self.unsafe_impl_traits.insert(trait_name.ident.to_string());
             }
-            if let Some((_, path, _)) = &node.trait_
+            if let Some((path, _)) = &node.trait_
                 && path
                     .segments
                     .last()

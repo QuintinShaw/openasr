@@ -587,7 +587,7 @@ fn ctc_prefix_beam_search(
                 .expect("serializing a list of u32 token IDs is infallible");
             beam_frames.push(BeamFrame {
                 shortlist: top,
-                survivors_sha256: format!("{:x}", Sha256::digest(bytes)),
+                survivors_sha256: hex::encode(Sha256::digest(bytes)),
             });
         }
         if let Some(observer) = decode_work_progress {

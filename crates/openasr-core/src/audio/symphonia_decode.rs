@@ -40,19 +40,16 @@
 
 use std::{fs::File, io::ErrorKind, panic::catch_unwind, path::Path};
 
-use rubato::{FftFixedIn, Resampler};
+use rubato::{
+    Fft, FixedSync, Resampler, WindowFunction, audioadapter_buffers::direct::SequentialSliceOfVecs,
+};
 use symphonia::core::{
-    audio::{AudioBufferRef, Signal},
-    codecs::{
-        CODEC_TYPE_AAC, CODEC_TYPE_ADPCM_IMA_WAV, CODEC_TYPE_ADPCM_MS, CODEC_TYPE_ALAC,
-        CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL, CODEC_TYPE_OPUS, CODEC_TYPE_PCM_ALAW,
-        CODEC_TYPE_PCM_MULAW, CODEC_TYPE_VORBIS, CodecType, DecoderOptions,
-    },
+    codecs::audio::{AudioCodecId, AudioDecoderOptions, CODEC_ID_NULL_AUDIO, well_known::*},
     errors::Error as SymphoniaError,
+    formats::probe::Hint,
     formats::{FormatOptions, FormatReader},
     io::MediaSourceStream,
     meta::MetadataOptions,
-    probe::Hint,
     units::TimeBase,
 };
 
@@ -161,7 +158,7 @@ pub(crate) enum ProbeOutcome {
 
 /// Probes `path` far enough to name the audio codec of its first real track,
 /// without requiring a decoder for that codec to be compiled in. Symphonia's
-/// codec type registry (`CODEC_TYPE_*`) is populated by every demuxer
+/// codec type registry (`CODEC_ID_*`) is populated by every demuxer
 /// regardless of which decoder features this build enables, so this can name
 /// codecs the in-process decode path does not handle (e.g. HE-AAC) -- letting
 /// callers report a precise "this codec is unsupported" error instead of an
@@ -187,20 +184,23 @@ fn probe_codec_label_inner(path: &Path, extension: Option<&str>) -> Option<Strin
     }
 
     let probed = symphonia::default::get_probe()
-        .format(
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .ok()?;
-    let track = probed
-        .format
-        .tracks()
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)?;
+    let track = probed.tracks().iter().find(|track| {
+        track
+            .codec_params
+            .as_ref()
+            .and_then(|c| c.audio())
+            .is_some_and(|a| a.codec != CODEC_ID_NULL_AUDIO)
+    })?;
+    let params = track.codec_params.as_ref()?.audio()?;
 
-    Some(codec_type_label(track.codec_params.codec))
+    Some(codec_type_label(params.codec))
 }
 
 /// Human-readable name for the codecs symphonia's format registry can
@@ -212,18 +212,18 @@ fn probe_codec_label_inner(path: &Path, extension: Option<&str>) -> Option<Strin
 /// entirely and only ever names the codec via [`probe_codec_label`], so a
 /// diagnostic naming these tags is the only way a user configuring a broken
 /// or wrong ffmpeg binary learns *which* codec it failed to convert.
-fn codec_type_label(codec: CodecType) -> String {
+fn codec_type_label(codec: AudioCodecId) -> String {
     match codec {
-        CODEC_TYPE_OPUS => "Opus".to_string(),
-        CODEC_TYPE_VORBIS => "Vorbis".to_string(),
-        CODEC_TYPE_AAC => "AAC".to_string(),
-        CODEC_TYPE_MP3 => "MP3".to_string(),
-        CODEC_TYPE_FLAC => "FLAC".to_string(),
-        CODEC_TYPE_ALAC => "ALAC".to_string(),
-        CODEC_TYPE_ADPCM_MS => "MS ADPCM".to_string(),
-        CODEC_TYPE_ADPCM_IMA_WAV => "IMA ADPCM".to_string(),
-        CODEC_TYPE_PCM_ALAW => "A-law PCM".to_string(),
-        CODEC_TYPE_PCM_MULAW => "mu-law PCM".to_string(),
+        CODEC_ID_OPUS => "Opus".to_string(),
+        CODEC_ID_VORBIS => "Vorbis".to_string(),
+        CODEC_ID_AAC => "AAC".to_string(),
+        CODEC_ID_MP3 => "MP3".to_string(),
+        CODEC_ID_FLAC => "FLAC".to_string(),
+        CODEC_ID_ALAC => "ALAC".to_string(),
+        CODEC_ID_ADPCM_MS => "MS ADPCM".to_string(),
+        CODEC_ID_ADPCM_IMA_WAV => "IMA ADPCM".to_string(),
+        CODEC_ID_PCM_ALAW => "A-law PCM".to_string(),
+        CODEC_ID_PCM_MULAW => "mu-law PCM".to_string(),
         other => format!("codec {other}"),
     }
 }
@@ -270,24 +270,28 @@ fn decode_to_mono_f32(
     }
 
     let probed = symphonia::default::get_probe()
-        .format(
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .ok()?;
-    let mut format = probed.format;
+    let mut format = probed;
 
-    let track = format
-        .tracks()
-        .iter()
-        .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)?;
+    let track = format.tracks().iter().find(|track| {
+        track
+            .codec_params
+            .as_ref()
+            .and_then(|c| c.audio())
+            .is_some_and(|a| a.codec != CODEC_ID_NULL_AUDIO)
+    })?;
+    let params = track.codec_params.as_ref()?.audio()?;
     let track_id = track.id;
-    *codec_label = Some(codec_type_label(track.codec_params.codec));
+    *codec_label = Some(codec_type_label(params.codec));
 
-    if let Some(extra_data) = track.codec_params.extra_data.as_deref()
-        && is_unsupported_aac_extension(&track.codec_params.codec, extra_data)
+    if let Some(extra_data) = params.extra_data.as_deref()
+        && is_unsupported_aac_extension(&params.codec, extra_data)
     {
         return None;
     }
@@ -299,10 +303,12 @@ fn decode_to_mono_f32(
     // back-derived from the page granule), which together with each packet's
     // duration enables the end-trim; mkv/webm timecodes are not sample
     // counts, so the flag stays false there.
-    if track.codec_params.codec == CODEC_TYPE_OPUS {
-        let extra_data = track.codec_params.extra_data.clone();
-        let timestamps_are_samples = track.codec_params.time_base
-            == Some(TimeBase::new(1, opus_decode::OPUS_DECODE_RATE_HZ));
+    if params.codec == CODEC_ID_OPUS {
+        let extra_data = params.extra_data.clone();
+        let timestamps_are_samples = track.time_base
+            == Some(TimeBase::from_recip(
+                opus_decode::OPUS_DECODE_RATE_HZ.try_into().ok()?,
+            ));
         return decode_opus_track(
             &mut format,
             track_id,
@@ -312,16 +318,18 @@ fn decode_to_mono_f32(
     }
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make_audio_decoder(params, &AudioDecoderOptions::default())
         .ok()?;
 
     let mut samples: Vec<f32> = Vec::new();
+    let mut interleaved = Vec::<f32>::new();
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u16> = None;
 
     loop {
         let packet = match format.next_packet() {
-            Ok(packet) => packet,
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                 break;
             }
@@ -329,16 +337,26 @@ fn decode_to_mono_f32(
             Err(_) => return None,
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
                 let spec = decoded.spec();
-                sample_rate.get_or_insert(spec.rate);
-                channels.get_or_insert(spec.channels.count() as u16);
-                push_downmixed_samples(&decoded, &mut samples);
+                sample_rate.get_or_insert(spec.rate());
+                let count = spec.channels().count();
+                if count == 0 {
+                    return None;
+                }
+                channels.get_or_insert(count.try_into().ok()?);
+                interleaved.resize(decoded.samples_interleaved(), 0.0);
+                decoded.copy_to_slice_interleaved(&mut interleaved);
+                samples.extend(
+                    interleaved
+                        .chunks_exact(count)
+                        .map(|frame| frame.iter().sum::<f32>() / count as f32),
+                );
             }
             // A single corrupt/undecodable packet does not doom the whole
             // stream; skip it and keep decoding (matches symphonia's own
@@ -388,7 +406,8 @@ fn decode_opus_track(
         // decoded so far), anything else fails the stream closed; a corrupt
         // individual packet is skipped inside `push_packet` itself.
         let packet = match format.next_packet() {
-            Ok(packet) => packet,
+            Ok(Some(packet)) => packet,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                 break;
             }
@@ -396,11 +415,17 @@ fn decode_opus_track(
             Err(_) => return None,
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
-        if !stream.push_packet(&packet.data, packet.ts(), packet.dur()) {
+        if !stream.push_packet(
+            &packet.data,
+            // Matroska subtracts codec delay and may start before zero.
+            // Such timestamps do not bound the decoded sample count.
+            packet.pts.get().try_into().unwrap_or(u64::MAX),
+            packet.dur.get(),
+        ) {
             return None;
         }
     }
@@ -431,8 +456,8 @@ fn decode_opus_track(
 /// (`channelConfiguration == 0`) or extra GASpecificConfig fields
 /// (`extensionFlag == 1`, AOT 6 `layerNr`): those stay on the in-process
 /// AAC-LC path, same class as implicit ADTS SBR.
-fn is_unsupported_aac_extension(codec: &CodecType, extra_data: &[u8]) -> bool {
-    *codec == CODEC_TYPE_AAC && asc_signals_he_aac(extra_data)
+fn is_unsupported_aac_extension(codec: &AudioCodecId, extra_data: &[u8]) -> bool {
+    *codec == CODEC_ID_AAC && asc_signals_he_aac(extra_data)
 }
 
 /// ISO 14496-3 `syncExtensionType` for SBR (11 bits).
@@ -532,123 +557,50 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn push_downmixed_samples(decoded: &AudioBufferRef<'_>, out: &mut Vec<f32>) {
-    let channels = decoded.spec().channels.count().max(1);
-    let frames = decoded.frames();
-    out.reserve(frames);
-    // Every symphonia sample type (including the 24-bit `i24`/`u24` wrappers)
-    // has a `FromSample<S> for f32` conversion, so a single generic path
-    // covers both the fast mono case and the multi-channel downmix (a plain
-    // arithmetic mean across channels).
-    match decoded {
-        AudioBufferRef::U8(buf) => downmix(buf, channels, out),
-        AudioBufferRef::U16(buf) => downmix(buf, channels, out),
-        AudioBufferRef::U24(buf) => downmix(buf, channels, out),
-        AudioBufferRef::U32(buf) => downmix(buf, channels, out),
-        AudioBufferRef::S8(buf) => downmix(buf, channels, out),
-        AudioBufferRef::S16(buf) => downmix(buf, channels, out),
-        AudioBufferRef::S24(buf) => downmix(buf, channels, out),
-        AudioBufferRef::S32(buf) => downmix(buf, channels, out),
-        AudioBufferRef::F32(buf) => downmix(buf, channels, out),
-        AudioBufferRef::F64(buf) => downmix(buf, channels, out),
-    }
-}
-
-fn downmix<S>(buf: &symphonia::core::audio::AudioBuffer<S>, channels: usize, out: &mut Vec<f32>)
-where
-    S: symphonia::core::sample::Sample,
-    f32: symphonia::core::conv::FromSample<S>,
-{
-    let frames = buf.frames();
-    if channels == 1 {
-        out.extend(
-            buf.chan(0)
-                .iter()
-                .map(|&s| <f32 as symphonia::core::conv::FromSample<S>>::from_sample(s)),
-        );
-        return;
-    }
-    for frame in 0..frames {
-        let sum: f32 = (0..channels)
-            .map(|channel| {
-                <f32 as symphonia::core::conv::FromSample<S>>::from_sample(buf.chan(channel)[frame])
-            })
-            .sum();
-        out.push(sum / channels as f32);
-    }
-}
-
-/// Resamples mono `input` at `input_rate` Hz to 16 kHz using a pure-Rust FFT
-/// resampler (rubato), processing fixed-size chunks and flushing the
-/// resampler's internal delay at the end so no trailing audio is dropped.
-///
-/// The main loop uses `process_into_buffer` with a pair of buffers allocated
-/// once up front (`Resampler::input_buffer_allocate` /
-/// `output_buffer_allocate`, sized to what `FftFixedIn` needs per call) and
-/// reused across every chunk, instead of the convenience `process()` +
-/// `chunk.to_vec()` pairing that used to allocate a fresh input `Vec` and a
-/// fresh output `Vec<Vec<f32>>` for every `RESAMPLE_CHUNK_FRAMES` chunk (a
-/// 10-minute 48 kHz input is ~2160 chunks). The numeric path is unchanged --
-/// `process_into_buffer` is what `process()` itself calls internally after
-/// allocating its buffers (see `Resampler::process` in rubato); only the
-/// buffer lifetime moved from per-chunk to per-call.
-///
-/// Non-finite samples (NaN, +/-inf) are refused up front: rubato's
-/// `FftFixedIn` `unwrap`s inside its IFFT on them and would abort the whole
-/// process on a single corrupt decoded frame.
 fn resample_mono_to_16k(input: &[f32], input_rate: u32) -> Option<Vec<f32>> {
-    if input.iter().any(|sample| !sample.is_finite()) {
+    resample_fixed_input(input, input_rate, TARGET_SAMPLE_RATE_HZ)
+}
+
+/// Keep the original FFT window, sub-chunk geometry and single padded tail.
+/// Mimo's output length oracle depends on a flush even for exact multiples.
+pub(crate) fn resample_fixed_input(input: &[f32], from: u32, to: u32) -> Option<Vec<f32>> {
+    // Untrusted media can declare a huge prime rate, or an extreme ratio.
+    // Bound both FFT dimensions before rubato allocates its scratch buffers.
+    if !(1_000..=768_000).contains(&from)
+        || !(1_000..=768_000).contains(&to)
+        || to > from * 16
+        || input.iter().any(|x| !x.is_finite())
+    {
         return None;
     }
-    let mut resampler = FftFixedIn::<f32>::new(
-        input_rate as usize,
-        TARGET_SAMPLE_RATE_HZ as usize,
+    let mut fft = Fft::<f32>::new_custom(
+        from as usize,
+        to as usize,
         RESAMPLE_CHUNK_FRAMES,
         RESAMPLE_SUB_CHUNKS,
         1,
+        WindowFunction::BlackmanHarris2,
+        FixedSync::Input,
     )
     .ok()?;
-
-    let mut output: Vec<f32> = Vec::with_capacity(
-        input.len() * TARGET_SAMPLE_RATE_HZ as usize / input_rate.max(1) as usize
-            + RESAMPLE_CHUNK_FRAMES,
-    );
-    let mut position = 0usize;
-
-    // `FftFixedIn::input_frames_max()` is the fixed `RESAMPLE_CHUNK_FRAMES`
-    // chunk size, so this input buffer is reused verbatim (only its contents
-    // change) across every full-chunk iteration below.
-    let mut input_buffer = resampler.input_buffer_allocate(true);
-    let mut output_buffer = resampler.output_buffer_allocate(true);
-
-    while position + RESAMPLE_CHUNK_FRAMES <= input.len() {
-        input_buffer[0].copy_from_slice(&input[position..position + RESAMPLE_CHUNK_FRAMES]);
-        let (_, out_len) = resampler
-            .process_into_buffer(&input_buffer, &mut output_buffer, None)
-            .ok()?;
-        output.extend_from_slice(&output_buffer[0][..out_len]);
-        position += RESAMPLE_CHUNK_FRAMES;
+    let mut src = [vec![0.0; RESAMPLE_CHUNK_FRAMES]];
+    let capacity = fft.output_frames_max();
+    let mut dst = [vec![0.0; capacity]];
+    let mut output = Vec::new();
+    let padded = input.len().checked_add(RESAMPLE_CHUNK_FRAMES)?;
+    let upper = padded.checked_mul(to as usize)? / from as usize;
+    output.try_reserve_exact(upper).ok()?;
+    let chunks = input.chunks_exact(RESAMPLE_CHUNK_FRAMES);
+    let tail = chunks.remainder();
+    for chunk in chunks.chain(std::iter::once(tail)) {
+        src[0][..chunk.len()].copy_from_slice(chunk);
+        src[0][chunk.len()..].fill(0.0);
+        let source = SequentialSliceOfVecs::new(&src, 1, RESAMPLE_CHUNK_FRAMES).ok()?;
+        let mut dest = SequentialSliceOfVecs::new_mut(&mut dst, 1, capacity).ok()?;
+        let (_, len) = fft.process_into_buffer(&source, &mut dest, None).ok()?;
+        output.extend_from_slice(&dst[0][..len]);
     }
-
-    // Tail handling (a short final chunk, plus the zero-input flush that
-    // drains the resampler's internal delay line) runs at most twice per
-    // call regardless of input length, so it keeps using the
-    // `process_partial_into_buffer` convenience method for its zero-padding;
-    // only the *output* buffer is the shared, pre-allocated one.
-    if position < input.len() {
-        let remainder = [input[position..].to_vec()];
-        let (_, out_len) = resampler
-            .process_partial_into_buffer(Some(&remainder), &mut output_buffer, None)
-            .ok()?;
-        output.extend_from_slice(&output_buffer[0][..out_len]);
-    } else {
-        let (_, out_len) = resampler
-            .process_partial_into_buffer(Option::<&[Vec<f32>]>::None, &mut output_buffer, None)
-            .ok()?;
-        output.extend_from_slice(&output_buffer[0][..out_len]);
-    }
-
-    Some(output)
+    (!output.is_empty()).then_some(output)
 }
 
 #[cfg(test)]
@@ -669,7 +621,7 @@ mod tests {
         // (AOT 2) + syncExtensionType 0x2B7 with sbrPresentFlag = 1.
         assert!(asc_signals_he_aac(&[0x15, 0x88, 0x56, 0xe5, 0xc0]));
         assert!(is_unsupported_aac_extension(
-            &CODEC_TYPE_AAC,
+            &CODEC_ID_AAC,
             &[0x15, 0x88, 0x56, 0xe5, 0xc0]
         ));
     }
@@ -688,7 +640,7 @@ mod tests {
         // extension as HE-AAC, but sbrPresentFlag = 0.
         assert!(!asc_signals_he_aac(&[0x14, 0x08, 0x56, 0xe5, 0x00]));
         assert!(!is_unsupported_aac_extension(
-            &CODEC_TYPE_AAC,
+            &CODEC_ID_AAC,
             &[0x14, 0x08, 0x56, 0xe5, 0x00]
         ));
     }
@@ -733,6 +685,14 @@ mod tests {
             "expected ~{expected} samples, got {}",
             output.len()
         );
+    }
+
+    #[test]
+    fn reject_unbounded_fft_geometry() {
+        for rate in [0, 1, u32::MAX] {
+            assert!(resample_mono_to_16k(&[0.5], rate).is_none());
+        }
+        assert!(resample_fixed_input(&[0.5], 8_000, u32::MAX).is_none());
     }
 
     const PROP_RESAMPLE_RATES_HZ: [u32; 6] = [8_000, 16_000, 22_050, 44_100, 48_000, 96_000];

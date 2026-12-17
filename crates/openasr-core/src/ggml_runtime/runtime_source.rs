@@ -271,7 +271,7 @@ impl GgmlRuntimeSource {
                 return content_id;
             }
             resolve_content_id(&self.path, self.stat_identity, || {
-                Some(format!("{:x}", Sha256::digest(&self.mmap[..])))
+                Some(hex::encode(Sha256::digest(&self.mmap[..])))
             })
         })
     }
@@ -297,7 +297,7 @@ impl GgmlRuntimeSource {
     /// length/mtime and obtain a stale content-key hit. Large immutable model
     /// packs should continue to use [`Self::content_id`].
     pub(crate) fn freshly_hashed_content_id(&self) -> String {
-        format!("sha256:{:x}", Sha256::digest(&self.mmap[..]))
+        format!("sha256:{}", hex::encode(Sha256::digest(&self.mmap[..])))
     }
 
     /// The open mapping backing this source. Sharing this `Arc` (rather than
@@ -382,7 +382,7 @@ impl GgmlRuntimeSource {
 
     pub(crate) fn prefix_content_id(&self, byte_len: usize) -> Option<String> {
         let prefix = self.mmap.get(..byte_len)?;
-        Some(format!("sha256:{:x}", Sha256::digest(prefix)))
+        Some(format!("sha256:{}", hex::encode(Sha256::digest(prefix))))
     }
 
     pub(crate) const fn strong_file_identity(&self) -> StrongFileIdentity {
@@ -511,7 +511,7 @@ impl GgmlRuntimeSource {
                 })?;
         let content_id = OnceLock::new();
         content_id
-            .set(format!("sha256:{:x}", digest.finalize()))
+            .set(format!("sha256:{}", hex::encode(digest.finalize())))
             .expect("fresh immutable runtime snapshot content id");
         Ok(Self {
             path: self.path.clone(),
@@ -962,7 +962,7 @@ mod tests {
         write_magic_file(&path, content_b);
         set_mtime(&path, MTIME_SECONDS, MTIME_NANOS);
         let source_b = validate_ggml_runtime_source_path(&path).expect("open content b");
-        let expected_b = format!("sha256:{:x}", Sha256::digest(content_b));
+        let expected_b = format!("sha256:{}", hex::encode(Sha256::digest(content_b)));
         assert_eq!(source_b.freshly_hashed_content_id(), expected_b);
         assert_ne!(id_a, expected_b);
     }
@@ -1239,7 +1239,7 @@ mod tests {
         let object = write_object_at_layout(dir.path(), &named_digest, bytes);
         set_mode(&object, true);
         assert_ne!(
-            format!("{:x}", Sha256::digest(bytes)),
+            hex::encode(Sha256::digest(bytes)),
             named_digest,
             "the fixture must not accidentally hash to the named digest"
         );
@@ -1287,7 +1287,7 @@ mod tests {
         let source = validate_ggml_runtime_source_path(&object).expect("validate object");
         assert_eq!(
             source.content_id(),
-            format!("sha256:{:x}", Sha256::digest(bytes)),
+            format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
             "an unsealed object must be hashed, not trusted"
         );
         assert_ne!(source.content_id(), format!("sha256:{named_digest}"));
@@ -1325,8 +1325,8 @@ mod tests {
         assert_eq!(
             tampered.content_id(),
             format!(
-                "sha256:{:x}",
-                Sha256::digest(b"GGUFadmitted-identity-XXXXXXX")
+                "sha256:{}",
+                hex::encode(Sha256::digest(b"GGUFadmitted-identity-XXXXXXX"))
             )
         );
         assert_ne!(tampered.content_id(), format!("sha256:{digest}"));
@@ -1357,7 +1357,7 @@ mod tests {
         let source = validate_ggml_runtime_source_path(&object).expect("validate object");
         assert_eq!(
             source.content_id(),
-            format!("sha256:{:x}", Sha256::digest(bytes)),
+            format!("sha256:{}", hex::encode(Sha256::digest(bytes))),
             "a same-shaped sealed path outside the models root must be hashed, not trusted"
         );
         assert_ne!(source.content_id(), format!("sha256:{attacker_digest}"));

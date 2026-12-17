@@ -740,7 +740,7 @@ fn discover_bundled_cpu_modules()
         let bytes = std::fs::read(&path)
             .map_err(|error| BackendPluginActivationError::BundledDirectory(error.to_string()))?;
         if bytes.len() as u64 != file.size_bytes
-            || format!("{:x}", Sha256::digest(&bytes)) != file.sha256
+            || hex::encode(Sha256::digest(&bytes)) != file.sha256
         {
             return Err(BackendPluginActivationError::BundledDirectory(format!(
                 "bundled backend file '{}' failed integrity verification",

@@ -234,6 +234,7 @@ impl SelectedMedia {
 /// that receives the request.
 pub fn managed_daemon_http_client() -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
+        .tls_backend_preconfigured(openasr_core::webpki_client_config())
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(std::time::Duration::from_secs(10))

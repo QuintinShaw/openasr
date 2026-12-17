@@ -373,7 +373,7 @@ fn pack_fingerprint(path: &Path) -> Option<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Some(format!("sha256:{:x}", hasher.finalize()))
+    Some(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
 #[cfg(test)]
@@ -415,7 +415,7 @@ mod tests {
     }
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
+        hex::encode(Sha256::digest(bytes))
     }
 
     fn write_object_at_layout(root: &Path, digest: &str, bytes: &[u8], read_only: bool) -> PathBuf {

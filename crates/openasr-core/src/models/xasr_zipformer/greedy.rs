@@ -339,6 +339,23 @@ pub(super) fn argmax(values: &[f32]) -> Option<u32> {
         .map(|(index, _)| index as u32)
 }
 
+// Speculation needs only the blank decision. Preserve argmax's last-wins
+// total order (including signed zero) and its all-invalid error.
+pub(super) fn blank_wins(values: &[f32], blank: u32) -> Option<bool> {
+    let i = blank as usize;
+    let Some(score) = values.get(i).filter(|v| v.is_finite()) else {
+        return argmax(values).map(|id| id == blank);
+    };
+    Some(
+        !values[..i]
+            .iter()
+            .any(|v| v.is_finite() && v.total_cmp(score).is_gt())
+            && !values[i + 1..]
+                .iter()
+                .any(|v| v.is_finite() && v.total_cmp(score).is_ge()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +364,22 @@ mod tests {
     use crate::models::xasr_zipformer::weights::{
         NamedTensor, StoredLinear, XasrDecoderWeights, XasrJoinerWeights,
     };
+
+    #[test]
+    fn speculative_blank_matches_scalar_selection() {
+        let scores = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0., 0., 1., -1.];
+        for a in scores {
+            for b in scores {
+                for c in scores {
+                    for blank in 0..=3 {
+                        let row = [a, b, c];
+                        assert_eq!(blank_wins(&row, blank), argmax(&row).map(|id| id == blank));
+                    }
+                }
+            }
+        }
+        assert_eq!(blank_wins(&[], 0), None);
+    }
 
     #[test]
     fn argmax_uses_last_index_on_exact_ties() {

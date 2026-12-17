@@ -528,7 +528,7 @@ fn sha256_f32_le(values: &[f32]) -> String {
     for value in values {
         hasher.update(value.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Debug, Clone)]

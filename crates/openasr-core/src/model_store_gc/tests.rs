@@ -10,7 +10,7 @@ use crate::InstalledPack;
 use std::os::unix::fs::PermissionsExt;
 
 fn digest_of(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn models_dir_of(home: &Path) -> PathBuf {

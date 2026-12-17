@@ -586,7 +586,7 @@ mod tests {
         PreparedBackendRuntimeFile {
             path,
             size_bytes: contents.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(contents)),
+            sha256: hex::encode(Sha256::digest(contents)),
         }
     }
 

@@ -127,7 +127,7 @@ impl ServerCertVerifier for TofuServerVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &openasr_core::tls_provider().signature_verification_algorithms,
         )
     }
 
@@ -141,12 +141,12 @@ impl ServerCertVerifier for TofuServerVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &openasr_core::tls_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        openasr_core::tls_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -157,7 +157,7 @@ impl ServerCertVerifier for TofuServerVerifier {
 /// by its pinned fingerprint, plus a real signature check proving key possession.
 pub fn tls_client_config(verifier: Arc<TofuServerVerifier>) -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(
-        ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+        ClientConfig::builder_with_provider(openasr_core::tls_provider().into())
             .with_safe_default_protocol_versions()
             .map_err(|error| format!("Could not configure OpenASR TLS client: {error}"))?
             .dangerous()

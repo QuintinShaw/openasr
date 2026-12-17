@@ -524,13 +524,13 @@ fn audio_sha256(samples: &[f32]) -> String {
     for sample in samples {
         hasher.update(sample.to_le_bytes());
     }
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 fn asset_sha256(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
 fn read_dense_window_cache(

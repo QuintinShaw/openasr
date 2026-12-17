@@ -81,7 +81,7 @@ pub(crate) fn build_relevant_fingerprint(source_dir: &Path) -> io::Result<String
         digest.update(file_digest.finalize());
     }
 
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(hex::encode(digest.finalize()))
 }
 
 /// A missing or different stamp means the private CMake tree cannot be reused.

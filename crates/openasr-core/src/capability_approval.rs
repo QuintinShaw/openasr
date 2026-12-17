@@ -261,7 +261,7 @@ impl CapabilityCellKey {
             digest.update(value.as_bytes());
         }
         digest.update(self.evidence_revision.to_le_bytes());
-        format!("{:x}", digest.finalize())
+        hex::encode(digest.finalize())
     }
 }
 

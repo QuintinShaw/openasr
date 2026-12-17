@@ -18,6 +18,7 @@ vulkan = []
 openmp = []
 
 [build-dependencies]
-cc = "1"
+cc = "1.14.0"
 serde_json.workspace = true
+hex.workspace = true
 sha2.workspace = true

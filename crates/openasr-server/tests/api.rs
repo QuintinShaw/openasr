@@ -117,7 +117,7 @@ fn write_content_addressed_moonshine_ref(home: &std::path::Path) -> std::path::P
     write_tiny_gguf_runtime_source(&staging, &spec).expect("write content-addressed fixture");
     let bytes = std::fs::read(&staging).unwrap();
     std::fs::remove_file(&staging).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let object = home
         .join("models")
         .join("objects")
@@ -176,7 +176,7 @@ fn write_moonshine_pull_fixture(
     let spec = TinyGgufFixtureSpec::moonshine_oasr_v1_runtime_ready("moonshine-tiny");
     write_tiny_gguf_runtime_source(&pack_path, &spec).expect("write pull fixture");
     let bytes = std::fs::read(&pack_path).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let revision = "0123456789abcdef0123456789abcdef01234567";
     let catalog = serde_json::json!({
         "schema_version": 1,
@@ -249,7 +249,7 @@ fn pad_pull_fixture_pack_to(
     drop(file);
 
     let bytes = std::fs::read(pack_path).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let catalog_url = distribution.catalog_url.as_ref().unwrap();
     let catalog_path = std::path::Path::new(catalog_url.strip_prefix("file://").unwrap());
     let mut catalog: Value = serde_json::from_slice(&std::fs::read(catalog_path).unwrap()).unwrap();
@@ -341,7 +341,7 @@ fn assert_installed_content_object(installed_path: &str) {
 
 fn write_complete_moonshine_partial(home: &std::path::Path, source_pack: &std::path::Path) -> u64 {
     let bytes = std::fs::read(source_pack).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let revision = "0123456789abcdef0123456789abcdef01234567";
     let url = format!(
         "https://huggingface.co/OpenASR/moonshine-tiny/resolve/{revision}/moonshine-tiny-q8_0.oasr"
@@ -449,7 +449,7 @@ fn write_persisted_pull_job_with_resolved_and_source(
     source_path: Option<&std::path::Path>,
 ) {
     let bytes = std::fs::read(source_pack).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let revision = "0123456789abcdef0123456789abcdef01234567";
     let url = source_path.map_or_else(
         || {
@@ -1924,7 +1924,7 @@ fn install_native_pack(
     write_tiny_gguf_runtime_source(&staging, &spec).expect("write installed native pack");
     let bytes = std::fs::read(&staging).unwrap();
     std::fs::remove_file(&staging).unwrap();
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let object = home
         .join("models")
         .join("objects")

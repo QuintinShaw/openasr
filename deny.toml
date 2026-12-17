@@ -11,16 +11,6 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # Transitive dependency of metal 0.33.0, which is currently the latest
-    # macOS-only Metal binding used by the experimental local GPU backend.
-    # Revisit when metal-rs ships a replacement dependency path.
-    "RUSTSEC-2024-0436",
-    # number_prefix (unmaintained) is a transitive dep of indicatif, used by the
-    # CLI download progress bar for human-readable byte sizes. Tiny, stable leaf
-    # crate; revisit if indicatif drops it.
-    "RUSTSEC-2025-0119",
-]
 
 [bans]
 multiple-versions = "warn"

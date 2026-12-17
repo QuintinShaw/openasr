@@ -472,7 +472,7 @@ fn main() {
         // (src/ggml-cpu/CMakeLists.txt: "MSVC is not supported for ARM, use
         // clang"), so the arm64 cross must be compiled with clang-cl. clang-cl
         // still consumes the MSVC ARM64 headers/libs (the INCLUDE/LIB/PATH env
-        // that msvc_tool.env() exports below); CMAKE_<LANG>_COMPILER_TARGET makes
+        // that msvc_tool.get_envs() exports below); CMAKE_<LANG>_COMPILER_TARGET makes
         // CMake pass `--target=arm64-pc-windows-msvc` so clang-cl emits ARM64
         // objects. GGML_NATIVE is already OFF for a cross build, and there are no
         // check_cxx_source_runs() probes on this path (the ARM feature detection
@@ -720,7 +720,7 @@ fn main() {
                 .arg(format!("-DCMAKE_C_COMPILER={cl}"))
                 .arg(format!("-DCMAKE_CXX_COMPILER={cl}"));
         }
-        for (key, val) in tool.env() {
+        for (key, val) in tool.get_envs() {
             configure.env(key, val);
         }
     }
@@ -743,7 +743,7 @@ fn main() {
             .env("CudaToolkitDir", path);
     }
     if let Some(tool) = msvc_tool.as_ref() {
-        for (key, val) in tool.env() {
+        for (key, val) in tool.get_envs() {
             build.env(key, val);
         }
     }
@@ -1326,7 +1326,7 @@ fn hash_named_files(paths: &[PathBuf]) -> String {
         hasher.update((bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn normalize_abi_source_newlines(bytes: &[u8]) -> Vec<u8> {
@@ -1347,7 +1347,7 @@ fn normalize_abi_source_newlines(bytes: &[u8]) -> Vec<u8> {
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn parse_backend_api_version(path: &Path) -> u32 {
@@ -2253,7 +2253,7 @@ fn msvc_bin_tool(target: &str, tool: &str) -> Command {
         let path = cl.path().with_file_name(tool);
         if path.is_file() {
             let mut command = Command::new(path);
-            for (key, value) in cl.env() {
+            for (key, value) in cl.get_envs() {
                 command.env(key, value);
             }
             return command;

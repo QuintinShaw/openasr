@@ -645,7 +645,7 @@ pub(crate) fn admit_file<P>(
                 path: staging.clone(),
                 source,
             })?;
-        let digest = format!("{:x}", hash.finalize());
+        let digest = hex::encode(hash.finalize());
         let lease = ContentLease::from_file(digest.clone(), staging.clone(), output)?;
         // `digest` was updated from the exact slices successfully written to
         // this private, still-held descriptor. Re-hashing the mmap here would
@@ -818,7 +818,7 @@ pub(crate) fn stored_objects(models_root: &Path) -> Result<Vec<StoredObject>, Co
 }
 
 fn sha256_bytes(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn validate_digest(digest: &str) -> Result<(), ContentStoreError> {

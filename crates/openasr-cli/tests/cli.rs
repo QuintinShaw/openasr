@@ -454,7 +454,7 @@ fn agent_list_json_discovers_a_pack_from_a_pre_content_store_install() {
         "model_id": model, "display_name": model, "quant": "q8_0", "suffix": "q8",
         "pull": "whisper-runtime:q8", "filename": "fixture.oasr", "path": pack,
         "url": "https://example.invalid/fixture.oasr", "hf_revision": "test",
-        "sha256": format!("{:x}", Sha256::digest(&bytes)),
+        "sha256": hex::encode(Sha256::digest(&bytes)),
         "size_bytes": bytes.len(), "installed_at_unix_seconds": 1,
     });
     std::fs::write(
@@ -1985,7 +1985,7 @@ fn install_default_fixture_pack(
     write_tiny_gguf_runtime_source(&source, spec).expect("write installed-pack fixture");
     let bytes = std::fs::read(&source).expect("read installed-pack fixture");
     std::fs::remove_file(&source).expect("remove source after populating object store");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let object = home
         .join("models/objects/sha256")
         .join(&sha256)
@@ -3374,7 +3374,7 @@ fn pull_installs_local_pack_from_catalog_reference() {
     let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
     write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
     let bytes = std::fs::read(&pack).expect("read pack fixture");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let catalog = temp.path().join("catalog.json");
     write_catalog_fixture(&catalog, &sha256, bytes.len() as u64);
     let catalog_url = format!("file://{}", catalog.display());
@@ -3416,7 +3416,7 @@ fn offline_transcription_resolves_an_installed_signed_catalog_alias() {
     let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
     write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
     let bytes = std::fs::read(&pack).unwrap();
-    let sha = format!("{:x}", Sha256::digest(&bytes));
+    let sha = hex::encode(Sha256::digest(&bytes));
     let catalog = temp.path().join("catalog.json");
     write_catalog_models_fixture(
         &catalog,
@@ -3474,7 +3474,7 @@ fn pull_without_catalog_url_flag_honors_openasr_catalog_url() {
     let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
     write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
     let bytes = std::fs::read(&pack).expect("read pack fixture");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let catalog = temp.path().join("catalog.json");
     write_catalog_fixture(&catalog, &sha256, bytes.len() as u64);
     let catalog_url = format!("file://{}", catalog.display());
@@ -3501,7 +3501,7 @@ fn pull_preserves_existing_default_selection() {
     let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
     write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
     let bytes = std::fs::read(&pack).expect("read pack fixture");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let catalog = temp.path().join("catalog.json");
     write_catalog_fixture(&catalog, &sha256, bytes.len() as u64);
     let catalog_url = format!("file://{}", catalog.display());
@@ -3587,7 +3587,7 @@ fn pull_alias_with_size_and_quant_option_installs_resolved_catalog_pull() {
     let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
     write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
     let bytes = std::fs::read(&pack).expect("read pack fixture");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let catalog = temp.path().join("catalog.json");
     write_ambiguous_moonshine_catalog_fixture(&catalog, &sha256, bytes.len() as u64);
     let catalog_url = format!("file://{}", catalog.display());
@@ -3686,7 +3686,7 @@ fn models_rm_removes_installed_pack_by_model_id() {
     let pack = temp.path().join("moonshine-tiny-q8_0.oasr");
     write_moonshine_oasr_v1_fixture(&pack, "moonshine-tiny");
     let bytes = std::fs::read(&pack).expect("read pack fixture");
-    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let sha256 = hex::encode(Sha256::digest(&bytes));
     let catalog = temp.path().join("catalog.json");
     write_catalog_fixture(&catalog, &sha256, bytes.len() as u64);
     let catalog_url = format!("file://{}", catalog.display());

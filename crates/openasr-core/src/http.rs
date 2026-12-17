@@ -5,6 +5,7 @@ pub(crate) fn blocking_client(
     timeout: Duration,
 ) -> Result<reqwest::blocking::Client, reqwest::Error> {
     reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(webpki_client_config())
         .connect_timeout(connect_timeout)
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(10))
@@ -36,6 +37,7 @@ pub(crate) fn blocking_client_no_redirect(
     connect_timeout: Duration,
 ) -> Result<reqwest::blocking::Client, reqwest::Error> {
     reqwest::blocking::Client::builder()
+        .tls_backend_preconfigured(webpki_client_config())
         .connect_timeout(connect_timeout)
         .timeout(None)
         .redirect(reqwest::redirect::Policy::none())
@@ -174,6 +176,26 @@ fn split_scheme_host(url: &str) -> Option<(&str, &str)> {
         .find('/')
         .map(|index| after_scheme + index)?;
     Some((&url[..rest_start], &url[rest_start..]))
+}
+
+/// Preserve the ring-only distribution policy without relying on process defaults.
+#[expect(
+    deprecated,
+    reason = "ring lacks PQ support; changing providers requires distribution review"
+)]
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// Keep Core downloads on Mozilla roots across reqwest's change of default verifier.
+pub fn webpki_client_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder_with_provider(tls_provider().into())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and TLS 1.3")
+        .with_root_certificates(rustls::RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth()
 }
 
 #[cfg(test)]

@@ -430,7 +430,7 @@ fn tiny_redimnet_pack_bytes() -> Vec<u8> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 
 fn resolved_for(bytes: &[u8]) -> ResolvedCatalogPull {
@@ -7130,4 +7130,18 @@ fn model_and_capability_updates_preserve_the_last_verified_pack() {
     assert_eq!(packs.len(), 1);
     assert_eq!(packs[0].pull, "redimnet2-b6-cn:fp16");
     assert_eq!(fs::read(&packs[0].path).unwrap(), speaker);
+}
+
+#[test]
+fn hashed_backend_image_includes_header_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.dll");
+    for length in [0, 1, 4095, 4096, 4097, 70000] {
+        let bytes: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let (size, digest, head) = hashed_backend_image(&path).unwrap();
+        assert_eq!((size, digest), file_size_and_sha256(&path).unwrap());
+        assert_eq!(head, &bytes[..length.min(4096)]);
+        assert!(check_backend_head(&path, BackendFileFormat::NativeLibrary, &head).is_err());
+    }
 }

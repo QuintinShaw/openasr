@@ -8,17 +8,21 @@
     "build:assets": "mkdir -p public && cp ../../model-registry/catalog.public.json public/catalog.json && cp ../../model-registry/catalog.public.signature.json public/catalog.signature.json",
     "predev": "npm run build:assets",
     "pretest": "npm run build:assets",
-    "dev": "wrangler dev",
+    "dev": "cf dev",
     "predeploy": "npm run build:assets",
-    "deploy": "wrangler deploy",
+    "deploy": "cf deploy",
     "build:edgeone": "node scripts/build-edgeone.mjs",
-    "test": "node --test scripts/check-edgeone.mjs && vitest run"
+    "test": "node --test scripts/check-edgeone.mjs && vitest run",
+    "build": "cf build",
+    "prebuild": "npm run build:assets"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.5.0",
-    "edgeone": "1.7.8",
-    "esbuild": "^0.25.0",
-    "vitest": "^2.1.0",
-    "wrangler": "^4.0.0"
+    "@cloudflare/vite-plugin": "2.1.1",
+    "@cloudflare/vitest-plugin": "1.12.1",
+    "cf": "1.1.0",
+    "edgeone": "1.7.10",
+    "esbuild": "0.28.2",
+    "vite": "8.4.4",
+    "vitest": "5.1.2"
   }
 }

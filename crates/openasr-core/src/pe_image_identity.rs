@@ -101,7 +101,7 @@ pub(crate) fn pe_image_identity(bytes: &[u8]) -> Result<PeImageIdentity, String>
     hasher.update(&bytes[security + 8..certificate_range.start]);
     hasher.update(&bytes[certificate_range.end..]);
     Ok(PeImageIdentity {
-        sha256: format!("{:x}", hasher.finalize()),
+        sha256: hex::encode(hasher.finalize()),
         size_bytes: u64::try_from(bytes.len() - certificate_range.len())
             .map_err(|_| "PE image size does not fit u64".to_string())?,
     })
@@ -127,7 +127,7 @@ pub(crate) fn backend_bundle_contract_sha256(
         update_field(&mut hasher, entry.image_sha256.as_bytes());
         hasher.update(entry.image_size_bytes.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 fn update_field(hasher: &mut Sha256, value: &[u8]) {

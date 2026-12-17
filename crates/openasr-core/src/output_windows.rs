@@ -351,7 +351,7 @@ fn discard_staging(mut temp: tempfile::NamedTempFile) -> Option<String> {
 }
 
 fn mark_staging_for_deletion(file: &fs::File) -> io::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the live file owns DELETE access. Mark that exact file for
     // deletion before closing it; never delete by a reusable staging pathname.
     if unsafe {
@@ -691,6 +691,20 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
+    }
+
+    #[test]
+    fn pinned_windows_discards_only_the_held_staging_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("staged");
+        let file = open_staging_file(&source).unwrap();
+        let moved = temp.path().join("moved-staging");
+        fs::rename(&source, &moved).unwrap();
+        fs::write(&source, "replacement bytes").unwrap();
+        mark_staging_for_deletion(&file).unwrap();
+        drop(file);
+        assert!(!moved.exists());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "replacement bytes");
     }
 
     #[test]
