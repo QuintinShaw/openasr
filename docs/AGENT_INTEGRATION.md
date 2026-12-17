@@ -83,6 +83,15 @@ Check a new CLI process and an actual transcription to confirm execution.
 The shared DLL can include multiple GPU targets. A signed `local-trial`
 entry permits a local test with an installed model and a bundled recording.
 Obtain consent and add `--allow-local-verification` to the reviewed command.
+The check picks the smallest eligible installed pack by byte size, independently
+of the default model. It does not download a smaller model. Both routes run
+one cold pass and three warm passes. The GPU worker has 90 seconds in total.
+The CPU worker has 90 seconds to finish its first pass and another 90 seconds
+after each validated pass, up to six minutes total. A hung pass still times out.
+A positive `OPENASR_GGML_CPU_THREADS` override applies to GGML on both routes,
+capped at available parallelism. This does not limit all process threads or
+force a fresh benchmark on a valid cache hit.
+
 A successful local check does not certify other devices. Changes to the
 artifact, device or driver require verification again. Inert and revoked
 entries cannot use this path. A previously selected Vulkan backend can

@@ -1068,7 +1068,7 @@ impl GgmlCpuGraphConfig {
         scaled.clamp(min_threads, available)
     }
 
-    fn parse_thread_count_env(raw: Option<&str>) -> Option<usize> {
+    pub(crate) fn parse_thread_count_env(raw: Option<&str>) -> Option<usize> {
         let raw = raw?.trim();
         if raw.is_empty() {
             return None;
