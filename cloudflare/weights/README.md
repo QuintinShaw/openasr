@@ -55,8 +55,8 @@ Custom Domain provisions TLS for `weights.openasr.org` automatically).
 ```sh
 npm install
 npm test              # gating unit tests (vitest-pool-workers; no real network)
-npx wrangler login
-npx wrangler deploy --var BUILD_COMMIT:"$(git rev-parse HEAD)"
+npx cf auth login
+BUILD_COMMIT="$(git rev-parse HEAD)" npm run deploy
 ```
 
 In CI, `.github/workflows/deploy-weights.yml` runs this on every push to `main`

@@ -24,11 +24,12 @@ jobs:
     if: github.repository == 'QuintinShaw/openasr'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          node-version: 24
+          package-manager-cache: false
 
       - name: Install dependencies
         working-directory: cloudflare/weights
@@ -38,15 +39,21 @@ jobs:
         working-directory: cloudflare/weights
         run: npm test
 
+      - name: Build the tested revision
+        working-directory: cloudflare/weights
+        env:
+          BUILD_COMMIT: ${{ github.sha }}
+        run: npm run build
+
       - name: Deploy to Cloudflare
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          wranglerVersion: "4.108.0"
-          workingDirectory: cloudflare/weights
-          # Stamp the live BUILD_COMMIT var with the commit being deployed, so
-          # GET /_version proves which open-source revision is running.
-          command: deploy --var BUILD_COMMIT:${{ github.sha }}
+        working-directory: cloudflare/weights
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          : "${CLOUDFLARE_ACCOUNT_ID:?Missing Cloudflare account ID}"
+          : "${CLOUDFLARE_API_TOKEN:?Missing Cloudflare API token}"
+          ./node_modules/.bin/cf deploy --prebuilt
 
       - name: Verify live endpoint reports this commit
         run: |
@@ -67,11 +74,12 @@ jobs:
           exit 1
 
 # First-time setup (maintainer-only, not automated here):
-#   1. Add repo secret CLOUDFLARE_API_TOKEN (Workers Scripts:Edit + a scope
+#   1. Set the repository variable CLOUDFLARE_ACCOUNT_ID for the target account.
+#      Add repo secret CLOUDFLARE_API_TOKEN (Workers Scripts:Edit + a scope
 #      covering the `openasr.org` zone for the Custom Domain route), same
 #      account/token used by deploy-catalog.yml can be reused if scoped widely
 #      enough, or mint a narrower dedicated token.
-#   2. First deploy from a maintainer machine (`npx wrangler login && npx
-#      wrangler deploy` from cloudflare/weights/) to create the Worker and
+#   2. First deploy from a maintainer machine (`npx cf auth login && npx
+#      cf deploy` from cloudflare/weights/) to create the Worker and
 #      provision the weights.openasr.org Custom Domain route; after that this
 #      workflow keeps it updated.

@@ -2,3 +2,5 @@ node_modules/
 .wrangler/
 dist/
 *.log
+
+.cloudflare/
