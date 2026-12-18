@@ -326,6 +326,8 @@ jobs:
           # failing closed on the pull step until that flip -- matches
           # dolphin's own staged-then-flipped onboarding history.
           - { name: firered, ref: "firered-aed-l-v2:q4", mode: transcribe, strategy: exact }
+          # This auxiliary pack emits activity, not a standalone transcript.
+          - { name: nemotron-diarization, ref: "nemotron-3-diarization:fp16", mode: verify, strategy: exact }
           # Speaker separation is exercised end to end through --diarize on the
           # whisper-tiny pack; the golden asserts the transcript, not speaker
           # labels. Pull both required packs explicitly so the test works on
