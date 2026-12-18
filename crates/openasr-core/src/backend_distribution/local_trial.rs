@@ -247,15 +247,20 @@ pub fn verify_local_provider(
     };
     let pack = &proven.resolved;
     let previous = cached(home, pack).ok().filter(|report| {
-        !std::env::var(DaemonRecovery::RECHECK_ENV).is_ok_and(|failed| {
-            failed
-                .split(',')
-                .any(|id| id == backend_artifact_fingerprint(pack))
-        }) && report["model_sha256"] == sample.0.sha256
+        report["model_sha256"] == sample.0.sha256
             && report["model"] == sample.0.pull
             && report["audio_fixture"] == sample.1.audio().0
             && validate(pack, &proven.device_target, &proven.driver_version, report).is_ok()
     });
+    let recheck = std::env::var(DaemonRecovery::RECHECK_ENV).is_ok_and(|failed| {
+        failed
+            .split(',')
+            .any(|id| id == backend_artifact_fingerprint(pack))
+    });
+    let previous = previous.filter(|_| !recheck);
+    #[cfg(windows)]
+    let vulkan_trial = previous.is_none() && vendor == CatalogBackendVendor::Vulkan;
+    let gpu_dir = tempfile::tempdir().map_err(|e| Error::LocalVerification(e.to_string()))?;
     // A failed or interrupted retest must not revive a stale pass.
     let receipt = check_path(home, pack);
     if let Err(source) = fs::remove_file(&receipt)
@@ -268,7 +273,20 @@ pub fn verify_local_provider(
     }
     started();
     let report = with_scope(home, catalog, &proven, &digest, |scope, backend| {
-        local_check::verify(home, scope, backend, sample, previous)
+        // Do not add a probe to ordinary receipt hits. Daemon recovery
+        // always exercises a cold driver, even if a snapshot is available.
+        #[cfg(windows)]
+        if vulkan_trial {
+            super::vulkan_cache::restore(
+                home,
+                gpu_dir.path(),
+                scope,
+                &backend,
+                &sample.0.sha256,
+                recheck,
+            );
+        }
+        local_check::verify(home, scope, backend, sample, previous, &gpu_dir)
     })?;
     validate(pack, &proven.device_target, &proven.driver_version, &report)?;
     let path = receipt;
@@ -280,6 +298,10 @@ pub fn verify_local_provider(
     })?;
     let bytes = serde_json::to_vec(&report).map_err(|e| Error::LocalVerification(e.to_string()))?;
     write_file_atomically(&path, &bytes).map_err(|source| Error::Write { path, source })?;
+    #[cfg(windows)]
+    if vulkan_trial {
+        super::vulkan_cache::save(home, gpu_dir.path(), &report);
+    }
     measured(&report);
     prepared_summary(home, proven, true)
 }

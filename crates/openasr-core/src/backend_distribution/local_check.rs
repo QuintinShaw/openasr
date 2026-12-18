@@ -125,7 +125,13 @@ pub(super) fn confirm_device(
         backend: Some(backend),
         cached_device: Some(fingerprint.to_owned()),
     };
-    if run_worker(Some((&home.canonicalize()?, scope)), &job)?.is_some() {
+    if run_worker(
+        Some((&home.canonicalize()?, scope)),
+        &job,
+        &tempfile::tempdir()?,
+    )?
+    .is_some()
+    {
         return Err("Unexpected inference during device confirmation".into());
     }
     Ok(())
@@ -137,6 +143,7 @@ pub(super) fn verify(
     backend: QualificationBackendPack,
     sample: (InstalledPack, Fixture),
     cached: Option<Value>,
+    gpu_dir: &tempfile::TempDir,
 ) -> Result<Value> {
     let home = home.canonicalize()?;
     let provider = accelerated_provider(backend.vendor)?;
@@ -156,6 +163,7 @@ pub(super) fn verify(
             backend: Some(backend.clone()),
             cached_device,
         },
+        gpu_dir,
     )?
     else {
         return cached.ok_or_else(|| "Unexpected device cache hit".into());
@@ -169,6 +177,7 @@ pub(super) fn verify(
             backend: None,
             cached_device: None,
         },
+        &tempfile::tempdir()?,
     )?
     .ok_or("Unexpected CPU cache hit")?;
     validate_reading(&cpu, &pack_sha256, ExecutionProvider::Cpu, None)?;
@@ -295,13 +304,16 @@ fn forward_thread_limit(command: &mut Command, raw: Option<&str>, available: usi
     }
 }
 
-fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Reading>> {
+fn run_worker(
+    scoped_home: Option<(&Path, &str)>,
+    job: &Job,
+    temp: &tempfile::TempDir,
+) -> Result<Option<Reading>> {
     let route = if scoped_home.is_some() {
         "accelerated"
     } else {
         "CPU"
     };
-    let temp = tempfile::tempdir()?;
     let scratch = temp.path().canonicalize()?;
     write_wire(&scratch.join("job.json"), job)?;
     let mut command = Command::new(std::env::current_exe()?);
