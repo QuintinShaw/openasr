@@ -2,6 +2,86 @@
   "0.2.4": {
     "source": "0.2.3",
     "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
-    "review": null
+    "review": {
+      "host_abi": "05a46862c8f6dbf86fe6e16707b205a43b22e7300af0acbe34a51f3a1f585271",
+      "inputs_sha256": "11690efbb59855e4f1a82b09baf44f89c8411e425f0d297ef001fa35aaaa6b12",
+      "runs": {
+        "cuda": {
+          "receipt": {
+            "inputs_sha256": "11690efbb59855e4f1a82b09baf44f89c8411e425f0d297ef001fa35aaaa6b12",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.4",
+            "files": {
+              "plugin": "257049c7e248dbef7ad3ab3cd70067f278169488ba3ad1100ab01b33e8e0c3de",
+              "archive": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "ca558777b994ce771176245e3f55a19e18b8d9698994f374f96b0673a4c16fa9",
+            "backend_id": "cuda-windows-x86_64-05a46862c8f6-sm_86",
+            "device": "NVIDIA GeForce RTX 3060",
+            "driver": "610.47",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "3906b061cc0f873e09f2638adf645c7730677328d37f319559e90d34d2fc5777"
+          },
+          "sha256": "35243df707c6db874c8b028b974b6ac26e41b0d962c11beca9a8f37d51b37de3"
+        },
+        "hip": {
+          "receipt": {
+            "inputs_sha256": "11690efbb59855e4f1a82b09baf44f89c8411e425f0d297ef001fa35aaaa6b12",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.4",
+            "files": {
+              "plugin": "3114a6955e57d99ae952005f2cc845ac29c30ebdaeec49784d697fa6dbc5123f",
+              "archive": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "d743ddc30764fdc92fc4029687af9a4dd54d4e1eb18c2803c6bd7dc8a66eba42",
+            "backend_id": "hip-windows-x86_64-05a46862c8f6-gfx1200",
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "3906b061cc0f873e09f2638adf645c7730677328d37f319559e90d34d2fc5777"
+          },
+          "sha256": "1aa7d491754255409dcc9c3f5f9a885818804e17115cc7797694cf8e34fe6b49"
+        },
+        "vulkan": {
+          "receipt": {
+            "inputs_sha256": "11690efbb59855e4f1a82b09baf44f89c8411e425f0d297ef001fa35aaaa6b12",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.4",
+            "files": {
+              "plugin": "eaa946ceca8a793a436888adaa80ff970dc608a12d7aec72b9dcba6a1cef2a83",
+              "archive": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "bdcfe0bc4119a70a647998e53c720a105cd885a3f55159d6755684f6b3dfff5d",
+            "backend_id": "vulkan-windows-x86_64-05a46862c8f6-generic",
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "3906b061cc0f873e09f2638adf645c7730677328d37f319559e90d34d2fc5777"
+          },
+          "sha256": "d08e8bd18320029527cf096b728105e6f3ac54a250cb53bb23cec34d45d1dd6f"
+        }
+      }
+    }
   }
 }
