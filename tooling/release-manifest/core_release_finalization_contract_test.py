@@ -261,7 +261,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("--allow-ci", release)
         sync_job = release.split("\n  sync-backend-cdn:\n", 1)[1].split("\n  verify-draft-completeness:\n", 1)[0]
         self.assertIn("needs: [resolve, verify-draft-completeness]", sync_job)
-        self.assertIn("if: needs.resolve.outputs.should_sync == 'true' && success()", sync_job)
+        self.assertIn("if: needs.resolve.outputs.should_sync == 'true' && needs.resolve.outputs.backend_version == needs.resolve.outputs.version && success()", sync_job)
         self.assertIn("environment: core-release", sync_job)
         self.assertIn("publish-release:", release)
         self.assertIn("finalize-core-release.sh", release)
@@ -341,7 +341,7 @@ class CoreReleaseFinalizationContractTests(unittest.TestCase):
         self.assertIn("resolve_tag_commit", finalize)
         self.assertIn("git/tags/${object_sha}", finalize)
         self.assertIn("gh attestation verify", finalize)
-        self.assertIn("--source-digest \"$tag_commit\"", finalize)
+        self.assertIn("--source-digest \"$backend_commit\"", finalize)
         self.assertIn("OPENASR_DEPLOY_CATALOG_RUN_ID", finalize)
         self.assertIn("gh run view", finalize)
         self.assertIn('"Deploy PublishedInert candidate catalog"', finalize)

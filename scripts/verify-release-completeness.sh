@@ -30,6 +30,16 @@ repository="${2:-${GITHUB_REPOSITORY:-QuintinShaw/openasr}}"
 command -v gh >/dev/null 2>&1 || { echo "gh is required" >&2; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "python3 is required" >&2; exit 1; }
 
+backend_version="$(python3 tooling/release-manifest/hosted_backend.py source "$tag")"
+if [ "$backend_version" != "$version" ]; then
+  [ "$repository" = "QuintinShaw/openasr" ] || exit 1
+  python3 tooling/release-manifest/hosted_backend.py verify "$tag"
+  # Check the complete original release, including detached signatures.
+  version="$backend_version"
+  tag="v$version"
+  REQUIRE_QUALIFICATION_SIGNATURES=true
+fi
+
 pack_dir="$(mktemp -d)"
 actual_file="$(mktemp)"
 cleanup() { rm -rf -- "$pack_dir" "$actual_file"; }

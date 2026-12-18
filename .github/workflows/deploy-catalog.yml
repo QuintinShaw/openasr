@@ -64,13 +64,24 @@ concurrency:
 
 jobs:
   gate-activation:
+    outputs:
+      backend_tag: ${{ steps.backend.outputs.version && format('v{0}', steps.backend.outputs.version) || inputs.release_tag }}
     name: Verify release-bound catalog activation state
     if: github.repository == 'QuintinShaw/openasr'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 3
+          fetch-depth: 0
+      - name: Resolve the original GPU release
+        id: backend
+        if: inputs.activation_transition == 'initial-publication' || inputs.activation_transition == 'published-inert'
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version="$(python3 tooling/release-manifest/hosted_backend.py source "$TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify initial catalog state against exact release entries
         if: inputs.activation_transition == 'initial-publication' || inputs.activation_transition == 'published-inert'
         env:
@@ -83,9 +94,10 @@ jobs:
           version="${{ inputs.release_tag }}"; version="${version#v}"
           expected="$(python3 tooling/release-manifest/backend_catalog.py release-transition --version "$version")"
           [ "$expected" = "$TRANSITION" ]
+          version="${{ steps.backend.outputs.version }}"
           mkdir -p staging/release
           python3 tooling/release-manifest/gh_release.py download-packs \
-            "${{ inputs.release_tag }}" staging/release
+            "v$version" staging/release
           mapfile -t entries < <(find staging/release -name 'backend-pack-*.json' -type f | sort)
           entry_args=(); for item in "${entries[@]}"; do entry_args+=(--entry "$item"); done
           python3 tooling/release-manifest/backend_catalog.py verify-catalog \
@@ -421,6 +433,7 @@ jobs:
           cmp ../../candidate-catalog.signature.json "$assets/catalog.signature.json"
 
       - name: Deploy the signed pair to Tencent EdgeOne Makers
+        if: needs.gate-activation.outputs.backend_tag == inputs.release_tag
         id: edgeone
         env:
           EDGEONE_PAGES_API_TOKEN: ${{ secrets.EDGEONE_PAGES_API_TOKEN }}
@@ -428,6 +441,7 @@ jobs:
         run: scripts/deploy-catalog-edgeone.sh "$RUNNER_TEMP/catalog-cn"
 
       - name: Deploy to Cloudflare
+        if: needs.gate-activation.outputs.backend_tag == inputs.release_tag
         working-directory: cloudflare/catalog
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

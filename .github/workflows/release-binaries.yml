@@ -63,6 +63,7 @@ jobs:
       contents: read
     outputs:
       include: ${{ steps.select.outputs.include }}
+      reuse: ${{ steps.select.outputs.reuse }}
       mode: ${{ steps.select.outputs.mode }}
       selected_target: ${{ steps.select.outputs.selected_target }}
       source_digest: ${{ steps.source_identity.outputs.source_digest }}
@@ -70,6 +71,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
       - name: Bind aggregation and provenance to one source commit
         id: source_identity
         env:
@@ -129,6 +131,13 @@ jobs:
             }
           fi
           include="$(python3 tooling/release-manifest/select_release_matrix.py --only-target "${ONLY_TARGET}")"
+          if [ "$FORMAL_RELEASE" = "true" ]; then
+            backend="$(python3 tooling/release-manifest/hosted_backend.py source "$RELEASE_REF")"
+            if [ "v$backend" != "$RELEASE_REF" ]; then
+              include="$(python3 tooling/release-manifest/hosted_backend.py matrix "$RELEASE_REF" <<< "$include")"
+              echo "reuse=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
           {
             echo "include<<INCLUDE_EOF"
             echo "${include}"
@@ -1382,6 +1391,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.select-matrix.outputs.source_digest }}
+          fetch-depth: 0
       - name: Download archives
         uses: actions/download-artifact@v8
         with:
@@ -1396,8 +1406,18 @@ jobs:
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Bind existing signed packs to the staged neutral host
+        if: needs.select-matrix.outputs.reuse == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          python3 tooling/release-manifest/hosted_backend.py prepare "$RELEASE_REF"
+          (cd dist && sha256sum windows-backend-reference.json >> SHA256SUMS)
+
       - name: Compile ABI-scoped backend catalog candidate
-        if: inputs.only_target == ''
+        if: inputs.only_target == '' && needs.select-matrix.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           pack_names=$(python3 tooling/release-manifest/release_completeness.py pack-names --pack-dir dist)
@@ -1421,6 +1441,7 @@ jobs:
         with:
           name: backend-catalog-candidate
           path: |
+            dist/windows-backend-reference.json
             dist/backend-pack-cuda-sm_*.json
             dist/backend-pack-hip-gfx*.json
             dist/backend-pack-vulkan-generic.json
@@ -1517,6 +1538,11 @@ jobs:
           bundle_asset="dist/openasr-${version}-build-provenance.bundle.json"
           cp -- "$bundle_path" "$bundle_asset"
           python3 -m json.tool "$bundle_asset" >/dev/null
+          # Source qualification remains bound to the original release.
+          if [ "${{ needs.select-matrix.outputs.reuse }}" = true ]; then
+            test -s dist/windows-backend-reference.json
+            exit 0
+          fi
 
           shopt -s nullglob
           backend_entries=(
@@ -1686,7 +1712,11 @@ jobs:
           # nullglob drops optional unmatched artifact patterns instead of
           # passing them to `gh` as literal paths.
           shopt -s nullglob
-          assets=(staging/*.tar.gz staging/*.zip staging/*.dll staging/backend-plugin-hints.json staging/catalog.backends.candidate.json staging/openasr-*-build-provenance.bundle.json staging/openasr-*-windows-qualification-index.json staging/*.sha256 staging/SHA256SUMS)
+          gpu_assets=(staging/backend-plugin-hints.json staging/catalog.backends.candidate.json)
+          if [ -f staging/windows-backend-reference.json ]; then
+            gpu_assets=(staging/windows-backend-reference.json)
+          fi
+          assets=(staging/*.tar.gz staging/*.zip staging/*.dll "${gpu_assets[@]}" staging/openasr-*-build-provenance.bundle.json staging/openasr-*-windows-qualification-index.json staging/*.sha256 staging/SHA256SUMS)
           # --clobber so a re-run (retrying a flaky leg) replaces stale assets
           # instead of failing on "asset already exists".
           [ "$(gh release view "$tag" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)" = "true" ] || {
@@ -1712,6 +1742,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.checksums.outputs.source_digest }}
+          fetch-depth: 0
 
       - name: Resolve workspace version
         run: |

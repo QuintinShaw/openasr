@@ -64,6 +64,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
+      backend_version: ${{ steps.v.outputs.backend_version }}
       tag_commit: ${{ steps.v.outputs.tag_commit }}
       catalog_transition: ${{ steps.v.outputs.catalog_transition }}
       should_build: ${{ steps.v.outputs.should_build }}
@@ -137,6 +138,8 @@ jobs:
             echo "::error::workflow source is not the current origin/main commit" >&2; exit 1;
           }
 
+          backend_version="$(python3 tooling/release-manifest/hosted_backend.py source "$version")"
+          echo "backend_version=$backend_version" >> "$GITHUB_OUTPUT"
           echo "tag_commit=${tag_commit}" >> "${GITHUB_OUTPUT}"
           case "$STAGE" in
             draft)
@@ -275,7 +278,7 @@ jobs:
   sync-backend-cdn:
     name: Sync Windows backend bytes to CDN
     needs: [resolve, verify-draft-completeness]
-    if: needs.resolve.outputs.should_sync == 'true' && success()
+    if: needs.resolve.outputs.should_sync == 'true' && needs.resolve.outputs.backend_version == needs.resolve.outputs.version && success()
     runs-on: ubuntu-latest
     timeout-minutes: 180
     environment: core-release
@@ -320,6 +323,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Assert the draft still has the complete attested subject set
         env:
           REQUIRE_QUALIFICATION_SIGNATURES: ${{ needs.resolve.outputs.should_finalize }}
@@ -383,7 +388,9 @@ jobs:
           persist-credentials: false
       - name: Verify public CNB redirects, range support and signed GPU bytes
         if: needs.resolve.outputs.should_finalize == 'true'
-        run: python3 tooling/release-manifest/verify_china.py model-registry/catalog.public.json "${TAG#v}"
+        env:
+          BACKEND_VERSION: ${{ needs.resolve.outputs.backend_version }}
+        run: python3 tooling/release-manifest/verify_china.py model-registry/catalog.public.json "$BACKEND_VERSION"
 
   deploy-catalog:
     name: ${{ needs.resolve.outputs.catalog_transition == 'published-inert' && 'Deploy PublishedInert candidate catalog' || 'Deploy initial release catalog' }}
