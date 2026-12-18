@@ -60,6 +60,8 @@ pub struct TranscriptAssembler {
     /// a redundant re-read (or a weak-model hallucination of partial audio) and
     /// is trimmed by time before it can survive into the transcript.
     committed_end_original: Option<f32>,
+    // Includes right padding, unlike the committed content frontier.
+    prior_input_end: f32,
     approximate_word_timestamps: bool,
 }
 
@@ -72,6 +74,7 @@ impl TranscriptAssembler {
             speaker_scope_by_segment: Vec::new(),
             stats: LongFormAssembleStats::default(),
             committed_end_original: None,
+            prior_input_end: 0.0,
             approximate_word_timestamps: false,
         }
     }
@@ -108,6 +111,11 @@ impl TranscriptAssembler {
         // slice's own span is folded into the boundary afterwards so the next
         // slice trims against it (even if this slice is silent / emits nothing).
         let trim_boundary = self.committed_end_original;
+        let prior_input_end = self.prior_input_end;
+        self.prior_input_end = prior_input_end.max(
+            self.timeline
+                .map_processed_to_original_seconds(transcript.slice.end_sample as f32 / 16_000.0),
+        );
         let slice_start_original = self.timeline.map_processed_to_original_seconds(
             transcript.slice.content_start_sample as f32 / 16_000.0,
         );
@@ -166,12 +174,29 @@ impl TranscriptAssembler {
                 continue;
             }
             let mut mapped = self.map_segment_time(&segment, &slice, time_domain);
+            // Input padding may overlap even though the repeated speech
+            // does not. A native onset beyond the previous input and its
+            // last word is independent evidence against a textual replay.
+            let mut distinct_onset = false;
+            if cross_slice_seam
+                && overlaps_prior_audio
+                && !self.approximate_word_timestamps
+                && let Some(previous) = self.segments.last()
+                && let Some((last, first)) = previous.words.last().zip(mapped.words.first())
+                && first.end > first.start
+                && first.start <= mapped.end
+                && first.start > prior_input_end.max(previous.end).max(last.end) + 0.1
+            {
+                distinct_onset = true;
+                mapped.start = mapped.start.max(previous.end);
+            }
             // Cross-slice stitch first. DecodeInvariant families (qwen/moss/
             // firered/mimo) force interpolated words for cue splitting; those
             // words make a midpoint trim eat the textual re-read prefix and
             // would skip stitch if we required `words.is_empty()`. Same-slice
             // adjacent cues still skip stitch via `cross_slice_seam`.
             if cross_slice_seam
+                && !distinct_onset
                 && (overlaps_prior_audio || padded_wordless_seam)
                 && self.try_stitch_seam_overlap(&mut mapped, padded_wordless_seam)
             {
@@ -195,7 +220,10 @@ impl TranscriptAssembler {
                 self.stats.duplicate_merge_count += 1;
                 continue;
             }
-            if cross_slice_seam && overlaps_prior_audio && self.try_drop_redundant_segment(&mapped)
+            if cross_slice_seam
+                && !distinct_onset
+                && overlaps_prior_audio
+                && self.try_drop_redundant_segment(&mapped)
             {
                 self.stats.duplicate_merge_count += 1;
                 continue;
@@ -2369,6 +2397,41 @@ mod tests {
             "native words in previous segment must not be dropped during seam stitch"
         );
         assert_eq!(out.segments[1].text, "今天天气非常好");
+    }
+
+    #[test]
+    fn repeated_native_sentence_after_input_end_survives_shared_padding() {
+        for (extra_padding, expected) in [(0, 2), (16_000, 1)] {
+            let mut assembler =
+                TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default())
+                    .with_approximate_word_timestamps(false);
+            let text = "Ask not what your country can do for you.";
+            for (index, start, onset) in [(0, 0, 1.0), (1, 10, 1.5)] {
+                let mut slice = energy_slice(index, start * 16_000, (start + 11) * 16_000);
+                slice.content_start_sample += 4_000;
+                slice.content_end_sample -= 4_000;
+                if index == 0 {
+                    slice.end_sample += extra_padding;
+                }
+                assembler.push_slice_result(SliceTranscript {
+                    slice,
+                    text: text.into(),
+                    segments: vec![absolute_segment(
+                        text,
+                        0.0,
+                        11.0,
+                        interpolated_words(text, onset, 10.9),
+                    )],
+                    time_domain: SegmentTimeDomain::RelativeToSliceInput,
+                });
+            }
+            let out = assembler.into_transcription();
+            assert_eq!(out.text.matches("Ask not").count(), expected);
+            if expected == 2 {
+                assert!(out.segments[1].start >= out.segments[0].end);
+                assert!(out.segments[1].words[0].start > out.segments[0].end);
+            }
+        }
     }
 
     #[test]
