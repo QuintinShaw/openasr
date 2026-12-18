@@ -275,6 +275,21 @@ validation commands.
 
 ## Reusing a signed Windows backend set
 
+Core and Windows accelerator releases have separate identities. For a new
+Windows pack set, omit the target from `tooling/release-manifest/backend_reuse.json`.
+For reuse, pin the target to a previous stable release that owns the original
+assets and its peeled commit. Never point to another reference. Review this
+decision before tagging. A pending review blocks a changed recipe before draft
+creation. A failed check must not silently start a replacement build.
+
+The normal Windows compile job compares the pre-release neutral host ABI with
+the signed source pack set. This does not test a physical GPU. For unchanged
+plugin inputs the original recipe comparison is sufficient to select reuse.
+For changed inputs, review the diff and collect compatibility evidence before
+authorizing a reference. See [the release tooling guide](tooling/release-manifest/README.md).
+Do not use this path to deliver changed accelerator code or a security fix in
+a plugin. A conflicting same-ABI replacement requires a separate migration.
+
 For a CLI or Skill update, compare two annotated tags before spending GPU
 build time. Both tags must be available locally and in the canonical
 repository. Use Python 3.11 or newer, authenticated GitHub CLI, a clean
@@ -310,8 +325,18 @@ the target host and its own release attestation independently, rechecks the
 live catalog and compares the complete reference including both host hashes.
 An unverified plan grants no permission to install, load or publish. The
 reference check covers GPU assets only. Keep the full release, qualification,
-signing and deployment gates. The hosted workflow still selects the full
-matrix by default. A missing target attestation blocks final verification.
+signing and deployment gates. The hosted workflow selects the full matrix by default. Reuse removes only
+the three Windows plugin builds and publishes `windows-backend-reference.json`
+under the new host build attestation. Keep the original URLs, filenames, pack
+versions, qualification manifests and signatures. Do not sign new manifests,
+sync GPU bytes or bump the catalog epoch for a reference. The catalog job still
+checks the current signed pair and records the release binding without pushing
+a new deployment. A missing target attestation blocks final verification.
+
+Before publication, stop on failure and retain the last stable release. Fix the
+review or build in a new candidate according to the release policy. After
+publication, preserve both tags and handle revocations through the signed
+catalog process. Do not replace assets in either stable release.
 
 ## Legacy backends manifests
 

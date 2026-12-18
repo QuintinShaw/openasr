@@ -34,7 +34,25 @@ def git(*args):
     return subprocess.check_output(["git", "--no-replace-objects", *args])
 
 
-def inputs(commit, version):
+POLICY = "tooling/release-manifest/backend_reuse.json"
+REFERENCE = "windows-backend-reference.json"
+
+
+def policy(target, commit=None):
+    version_tuple(target)
+    rules = json.loads(git("show", f"{commit}:{POLICY}") if commit else Path(POLICY).read_bytes(),
+                       object_pairs_hook=metadata._unique)
+    row = rules.get(target)
+    if target in rules:
+        require(isinstance(row, dict) and set(row) == {"source", "source_commit", "review"},
+                "invalid backend reuse policy")
+        require((0, 2, 3) <= version_tuple(row["source"]) < version_tuple(target),
+                "invalid backend source")
+        require(re.fullmatch("[0-9a-f]{40}", row["source_commit"]), "invalid source commit")
+    return row
+
+
+def inputs(commit, version, *, reviewed=False):
     # Compare the complete release recipe, not a hand-picked list of C++ files.
     # Ignore only non-plugin content and the workspace's own version fields.
     rows = {}
@@ -43,9 +61,13 @@ def inputs(commit, version):
             continue
         meta, raw = row.split(b"\t", 1)
         name = raw.decode()
-        if name.startswith(("skills/openasr/", "crates/openasr-cli/src/")):
+        # A review cannot hash itself. Changed-input reviews also bind CLI
+        # and catalog changes that the stricter plugin recipe comparison ignores.
+        if name == POLICY:
             continue
-        if name in {"model-registry/" + n for n in (
+        if not reviewed and name.startswith(("skills/openasr/", "crates/openasr-cli/src/")):
+            continue
+        if not reviewed and name in {"model-registry/" + n for n in (
             "catalog.json", "catalog.signature.json", "catalog.public.json",
             "catalog.public.signature.json", "catalog.epoch",
         )}:
@@ -64,6 +86,59 @@ def inputs(commit, version):
     policy = re.findall(rb'"(local-trial-v[^"]+)"', git("show", f"{commit}:crates/openasr-core/build.rs"))
     require(policy == [b"local-trial-v2-rescue"], "unsupported activation contract")
     return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
+def validate_review(review, digest, source_commit, target, entries):
+    """Review is a protected-tree maintainer decision, not an automated hardware attestation."""
+    require(isinstance(review, dict) and set(review) == {"inputs_sha256", "host_abi", "runs"}
+            and review["inputs_sha256"] == digest, "missing or stale compatibility review")
+    runs = review["runs"]
+    require(isinstance(runs, dict) and set(runs) == {"cuda", "hip", "vulkan"},
+            "incomplete device coverage")
+    for provider, run in runs.items():
+        require(isinstance(run, dict) and set(run) == {"receipt", "sha256"},
+                "missing device receipt")
+        receipt = run["receipt"]
+        require(hashlib.sha256(catalog.json_bytes(receipt)).hexdigest() == run["sha256"],
+                "device receipt digest mismatch")
+        entry = entries.get(receipt["backend_id"])
+        require(entry and entry["vendor"] == provider and entry["activation"] == {"state": "local-trial"}
+                and entry["host_abi"]["fingerprint"] == review["host_abi"], "wrong device pack")
+        require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9 .()_+-]{2,95}", receipt["device"])
+                and re.fullmatch(r"[0-9]+(?:[.][0-9]+)+", receipt["driver"]),
+                "invalid device identity")
+        for key in ("tested_exe_sha256", "transcript_sha256", "log_sha256"):
+            require(re.fullmatch("[0-9a-f]{64}", receipt[key]), "invalid evidence digest")
+        require(receipt == {
+            "inputs_sha256": digest,
+            "source_commit": source_commit,
+            "target": target,
+            "backend_id": entry["id"],
+            "files": {f["role"]: f["sha256"] for f in entry["files"]},
+            "device": receipt["device"],
+            "driver": receipt["driver"],
+            "tested_exe_sha256": receipt["tested_exe_sha256"],
+            "transcript_sha256": receipt["transcript_sha256"],
+            "log_sha256": receipt["log_sha256"],
+            "checks": ["load", "local-check", "transcribe", "reuse-installed", "reject-tamper"],
+        }, "device receipt differs from reviewed inputs")
+    require(len({r["receipt"]["log_sha256"] for r in runs.values()}) == 3, "duplicate device log")
+
+
+def check_inputs(source, target, commits, row):
+    before = inputs(commits[source], source)
+    after = inputs(commits[target], target)
+    if row is not None:
+        require((row["source"], row["source_commit"]) == (source, commits[source]),
+                "unexpected backend source")
+    if before == after:
+        return before, after, None
+    require(row is not None and row["review"], "plugin build inputs changed without reviewed compatibility")
+    review = row["review"]
+    entries = catalog.backend_entries(metadata._read(Path("model-registry/catalog.public.json")))
+    validate_review(review, inputs(commits[target], target, reviewed=True), commits[source], target,
+                    {k: v for k, v in entries.items() if v["version"] == source})
+    return before, after, review
 
 
 def current_catalog(work):
@@ -92,8 +167,15 @@ def resolve(source, target, root, staged_host=None):
         sha = git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}").decode().strip()
         require(re.fullmatch("[0-9a-f]{40}", sha), "missing release commit")
         commits[version] = sha
-    fingerprint = inputs(commits[source], source)
-    require(fingerprint == inputs(commits[target], target), "plugin build inputs changed")
+    tracked = git("ls-tree", commits[target], "--", POLICY)
+    row = policy(target, commits[target]) if tracked else None
+    fingerprint, target_inputs, review = check_inputs(source, target, commits, row)
+    status = json.loads(subprocess.check_output([
+        "gh", "release", "view", "v" + source, "--repo", qualification.ATTESTATION_REPOSITORY,
+        "--json", "isDraft,isPrerelease,tagName",
+    ]))
+    require(status == {"tagName": "v" + source, "isDraft": False, "isPrerelease": False},
+            "backend source must be a published stable release")
     hosts, host_digests = {}, {}
     for version in (source, target):
         name = f"openasr-{version}-windows-x86_64-neutral.zip"
@@ -115,6 +197,8 @@ def resolve(source, target, root, staged_host=None):
         if version == source:
             source_subjects = subjects
     require(hosts[source] == hosts[target], "incompatible BackendHostAbi")
+    if review:
+        require(review["host_abi"] == hosts[target]["fingerprint"], "reviewed ABI differs from release host")
     gh_release.download_asset("v" + source, metadata.CANDIDATE, root,
                               repository=qualification.ATTESTATION_REPOSITORY)
     candidate = root / metadata.CANDIDATE
@@ -135,7 +219,12 @@ def resolve(source, target, root, staged_host=None):
         require(row["host_abi"] == hosts[target], "pack ABI differs from host")
         require(entries.get(row["id"]) == row and row["activation"] == {"state": "local-trial"},
                 "missing, revoked or changed backend")
+    if review:
+        ids = {metadata._read(path)["id"] for path in paths}
+        require(all(r["receipt"]["backend_id"] in ids for r in review["runs"].values()),
+                "reviewed pack missing from original release")
     return {
+        "target_inputs_sha256": target_inputs, "compatibility_review": review,
         "neutral_sha256": host_digests,
         "source_version": source, "target_version": target, "commits": commits,
         "activation_contract": "local-trial-v2-rescue", "host_abi": hosts[target],

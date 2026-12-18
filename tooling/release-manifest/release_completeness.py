@@ -302,15 +302,28 @@ def check_locked_layout(
     version = tag.removeprefix("v")
     assets = gh_release.list_assets(tag, repository)
     remote = {row["name"]: row for row in assets}
-    entries = load_pack_entries(root)
-    missing, extra, lock = compare_assets(
-        version=version, actual=set(remote), matrix=load_matrix(), pack_entries=entries
-    )
-    if len(remote) != len(assets) or missing or extra or not lock:
-        raise CompletenessError(f"unexpected locked draft layout: missing={missing}, extra={extra}, lock={lock}")
-    signatures = optional_qualification_signatures(version, entries)
-    if publishing and not signatures <= remote.keys():
-        raise CompletenessError("draft is missing qualification signatures")
+    if publishing and (root / "windows-backend-reference.json").is_file():
+        import hosted_backend
+
+        if not hosted_backend.plan(version):
+            raise CompletenessError("unexpected backend reference")
+        lock = f"openasr-{version}{LOCK_ASSET_SUFFIX}"
+        names = hosted_backend.expected(version, {p.name for p in root.iterdir()}) | {
+            lock, "SHA256SUMS", f"openasr-{version}-build-provenance.bundle.json",
+        }
+        if len(remote) != len(assets) or remote.keys() != names:
+            raise CompletenessError("unexpected locked reference layout")
+        signatures = set()
+    else:
+        entries = load_pack_entries(root)
+        missing, extra, lock = compare_assets(
+            version=version, actual=set(remote), matrix=load_matrix(), pack_entries=entries
+        )
+        if len(remote) != len(assets) or missing or extra or not lock:
+            raise CompletenessError(f"unexpected locked draft layout: missing={missing}, extra={extra}, lock={lock}")
+        signatures = optional_qualification_signatures(version, entries)
+        if publishing and not signatures <= remote.keys():
+            raise CompletenessError("draft is missing qualification signatures")
     for name, record in remote.items():
         if not publishing and name in signatures:
             continue  # The signer is about to replace just the detached signatures.

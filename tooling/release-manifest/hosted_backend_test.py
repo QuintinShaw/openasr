@@ -1,0 +1,118 @@
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+import backend_reference as ref
+import hosted_backend as hosted
+import release_completeness as release
+import select_release_matrix as matrix
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class HostedBackendTests(unittest.TestCase):
+    def test_only_windows_plugins_removed(self):
+        rows = matrix.select_matrix(matrix.load_matrix(), "")
+        kept = hosted.select(rows)
+        self.assertEqual([r for r in rows if r["archive_ext"] != "dll"], kept)
+        self.assertEqual(len(rows) - len(kept), 3)
+        with self.assertRaises(ValueError):
+            hosted.select(kept)
+        with self.assertRaises(ValueError):
+            hosted.select([r for r in rows if r["asset"] != "windows-x86_64-neutral"])
+
+    def test_reference_layout_accepts_each_optional_subset(self):
+        version = "0.2.4"
+        optional = sorted(release.optional_experimental_archives(version, release.load_matrix()))
+        for mask in range(1 << len(optional)):
+            included = {name for i, name in enumerate(optional) if mask & (1 << i)}
+            names = release.required_cli_archives(version, release.load_matrix()) | included | {ref.REFERENCE}
+            subjects = {n: digest(n.encode()) for n in names}
+            actual = names | {"SHA256SUMS", f"openasr-{version}-build-provenance.bundle.json"}
+            sums = "".join(f"{sha}  {n}\n" for n, sha in subjects.items())
+            hosted.verify_set(version, actual, subjects, sums)
+            for wrong in [actual - {ref.REFERENCE}, actual | {"extra.dll"}, actual | {"catalog.backends.candidate.json"}]:
+                with self.assertRaises(ValueError):
+                    hosted.verify_set(version, wrong, subjects, sums)
+            for changed in [sums + sums, sums[:-8]]:
+                with self.assertRaises(ValueError):
+                    hosted.verify_set(version, actual, subjects, changed)
+            with self.assertRaises(ValueError):
+                hosted.verify_set(version, actual, {}, sums)
+
+    def test_locked_reference_checks_token_and_optional_assets(self):
+        version = "0.2.4"
+        lock = f"openasr-{version}{release.LOCK_ASSET_SUFFIX}"
+        optional = release.optional_experimental_archives(version, release.load_matrix())
+        names = hosted.expected(version, optional) | {"SHA256SUMS", f"openasr-{version}-build-provenance.bundle.json"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hosted, "plan", return_value="0.2.3"):
+            root = Path(tmp)
+            token = root / "token"
+            token.write_bytes(b"locked")
+            assets = []
+            for name in names | {lock}:
+                data = b"locked" if name == lock else name.encode()
+                if name != lock:
+                    (root / name).write_bytes(data)
+                assets.append(dict(name=name, digest="sha256:" + digest(data), size=len(data)))
+
+            def check(layout):
+                with mock.patch.object(hosted.gh, "list_assets", return_value=layout):
+                    release.check_locked_layout("v" + version, "repo", root, token, publishing=True)
+
+            check(assets)
+            for missing in optional | {lock}:
+                with self.assertRaises(ValueError):
+                    check([a for a in assets if a["name"] != missing])
+            token.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                check(assets)
+
+    def test_input_drift_never_falls_back_to_rebuild(self):
+        commits = {"0.2.3": "a" * 40, "0.2.4": "b" * 40}
+        row = dict(source="0.2.3", source_commit=commits["0.2.3"], review=None)
+        with mock.patch.object(ref, "inputs", return_value="same"):
+            self.assertEqual(ref.check_inputs(*commits, commits, row), ("same", "same", None))
+            with self.assertRaises(ValueError):
+                ref.check_inputs(*commits, commits, dict(row, source_commit="d" * 40))
+        for rule in [None, row]:
+            with mock.patch.object(ref, "inputs", side_effect=["original", "changed"]):
+                with self.assertRaisesRegex(ValueError, "without reviewed"):
+                    ref.check_inputs(*commits, commits, rule)
+
+    def test_review_binds_device_receipts_and_pack(self):
+        inputs = digest(b"inputs")
+        commit = "c" * 40
+        entries = {}
+        review = dict(inputs_sha256=inputs, host_abi=digest(b"abi"), runs={})
+        for provider in ("cuda", "hip", "vulkan"):
+            files = {role: digest((provider + role).encode()) for role in ("plugin", "archive")}
+            entries[provider] = dict(id=provider, vendor=provider, activation={"state": "local-trial"},
+                                     host_abi={"fingerprint": review["host_abi"]},
+                                     files=[dict(role=k, sha256=v) for k, v in files.items()])
+            receipt = dict(inputs_sha256=inputs, source_commit=commit, target="0.2.4", backend_id=provider,
+                           files=files, device="Test adapter", driver="1.2", tested_exe_sha256=digest(b"exe"),
+                           transcript_sha256=digest(b"text"), log_sha256=digest(provider.encode()),
+                           checks=["load", "local-check", "transcribe", "reuse-installed", "reject-tamper"])
+            review["runs"][provider] = dict(receipt=receipt, sha256=digest(ref.catalog.json_bytes(receipt)))
+
+        def verify():
+            ref.validate_review(review, inputs, commit, "0.2.4", entries)
+
+        verify()
+        run = review["runs"]["hip"]
+        with mock.patch.dict(run, sha256="a" * 64), self.assertRaises(ValueError):
+            verify()
+        for key, wrong in [("checks", []), ("target", "0.2.5"), ("files", {}), ("device", "?"),
+                           ("driver", "?"), ("backend_id", "cuda"), ("source_commit", "d" * 40)]:
+            with mock.patch.dict(run["receipt"], {key: wrong}):
+                with mock.patch.dict(run, sha256=digest(ref.catalog.json_bytes(run["receipt"]))):
+                    with self.assertRaises(ValueError):
+                        verify()
+        entries["hip"]["activation"]["state"] = "revoked"
+        with self.assertRaises(ValueError):
+            verify()

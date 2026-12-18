@@ -227,6 +227,9 @@ jobs:
             throw 'The Windows backend bundle changed between check and test'
           }
 
+      - name: Compare native host ABI with the planned Windows pack source
+        run: python tooling/release-manifest/hosted_backend.py probe target/debug/openasr-backend-host-abi-v1.json
+
   system-audio-macos:
     needs: inputs
     if: needs.inputs.outputs.no_core != 'true'

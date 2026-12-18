@@ -86,7 +86,18 @@ scripts/qualification-release-lock.sh acquire "$tag" "$lock_token"
 lock_acquired=true
 [ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
   || fail "release ${tag} stopped being a draft while acquiring the finalization lock"
-python3 - "$tag" "$repository" "$workdir" "$version" <<'PY'
+# Keep the mutation lock and deployment binding on the target. Only the
+# original release can authorize the GPU payloads and qualification manifests.
+backend_version="$(python3 tooling/release-manifest/hosted_backend.py source "$tag")"
+backend_commit="$tag_commit"
+publication_dir="$workdir"
+if [ "$backend_version" != "$version" ]; then
+  [ "$repository" = "QuintinShaw/openasr" ] || fail "unexpected repository"
+  backend_commit="$(git rev-parse "refs/tags/v${backend_version}^{commit}")"
+  publication_dir="$workdir/target"
+  python3 tooling/release-manifest/hosted_backend.py final "$tag" --directory "$publication_dir"
+fi
+python3 - "v$backend_version" "$repository" "$workdir" "$backend_version" <<'PY'
 import sys
 from pathlib import Path
 
@@ -140,13 +151,13 @@ while read -r _checksum asset_name || [ -n "${asset_name:-}" ]; do
 done < <(tr -d '\r' < "$checksums")
 # The release was attested in one multi-subject statement. Verify its
 # signature once, then match the complete set and every individual digest.
-qualification_bundle="openasr-$version-build-provenance.bundle.json"
+qualification_bundle="openasr-$backend_version-build-provenance.bundle.json"
 gh attestation verify "$workdir/catalog.backends.candidate.json" \
   --repo "$repository" --signer-workflow "$release_signer" \
-  --source-digest "$tag_commit" --predicate-type "https://slsa.dev/provenance/v1" \
+  --source-digest "$backend_commit" --predicate-type "https://slsa.dev/provenance/v1" \
   --deny-self-hosted-runners --bundle "$workdir/$qualification_bundle" \
   --format json > "$workdir/verified-build.json"
-python3 - "$workdir" "$version" "$repository" <<'PY_VERIFY'
+python3 - "$workdir" "$backend_version" "$repository" <<'PY_VERIFY'
 import json
 import sys
 from pathlib import Path
@@ -168,14 +179,14 @@ done
 
 python3 tooling/release-manifest/backend_catalog.py verify-assets \
   "${all_backend_entry_args[@]}" \
-  --asset-directory "$workdir" --version "$version"
+  --asset-directory "$workdir" --version "$backend_version"
 
 candidate="$workdir/catalog.backends.candidate.json"
 [ -f "$candidate" ] || fail "release ${tag} has no backend catalog candidate"
 python3 tooling/release-manifest/backend_catalog.py verify-catalog \
   --catalog "$candidate" "${all_backend_entry_args[@]}"
 python3 tooling/release-manifest/backend_hardware_evidence.py \
-  "${all_backend_entry_args[@]}" --catalog "$candidate" --version "$version" >/dev/null
+  "${all_backend_entry_args[@]}" --catalog "$candidate" --version "$backend_version" >/dev/null
 
 # The reusable deploy workflow is the only catalog publication path. Initial
 # release publication accepts only its already-verified initial catalog epoch.
@@ -241,7 +252,7 @@ IFS=$'\t' read -r remote_target_type locked_tag_commit < <(
 # rather than pretending to be one of that statement's subjects. Rebuild the
 # exact set from the release's backend packs, re-hash every referenced release
 # byte, and verify both signature domains before publication.
-python3 - "$workdir" "$version" "$tag_commit" <<'PY'
+python3 - "$workdir" "$backend_version" "$backend_commit" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -437,9 +448,9 @@ verify_live_catalog_cdn() {
     --catalog "$workdir/catalog.json" "${all_backend_entry_args[@]}" || return 1
   python3 tooling/release-manifest/backend_hardware_evidence.py \
     "${all_backend_entry_args[@]}" \
-    --catalog "$workdir/catalog.json" --version "$version" >/dev/null || return 1
+    --catalog "$workdir/catalog.json" --version "$backend_version" >/dev/null || return 1
   python3 tooling/release-manifest/backend_catalog.py verify-cdn \
-    --catalog "$workdir/catalog.json" --version "$version" || return 1
+    --catalog "$workdir/catalog.json" --version "$backend_version" || return 1
   if ! cmp -s model-registry/catalog.public.json "$workdir/catalog.json"; then
     echo "live catalog bytes differ from the deploy run's committed catalog" >&2
     return 1
@@ -469,7 +480,7 @@ done
 echo "==> signed catalog exposes ${tag} provider bytes in their initial state; publishing release"
 [ "$(gh release view "$tag" --repo "$repository" --json isDraft --jq .isDraft)" = "true" ] \
   || fail "release ${tag} stopped being a draft before publication"
-python3 tooling/release-manifest/release_completeness.py check-locked "$tag" "$repository" "$workdir" "$lock_token" --publishing
+python3 tooling/release-manifest/release_completeness.py check-locked "$tag" "$repository" "$publication_dir" "$lock_token" --publishing
 gh release edit "$tag" --repo "$repository" --draft=false --latest
 scripts/qualification-release-lock.sh release "$tag" "$lock_token"
 lock_acquired=false
