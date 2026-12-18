@@ -83,5 +83,90 @@
         }
       }
     }
+  },
+  "0.2.5": {
+    "source": "0.2.3",
+    "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+    "review": {
+      "host_abi": "05a46862c8f6dbf86fe6e16707b205a43b22e7300af0acbe34a51f3a1f585271",
+      "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+      "runs": {
+        "hip": {
+          "receipt": {
+            "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.5",
+            "files": {
+              "plugin": "3114a6955e57d99ae952005f2cc845ac29c30ebdaeec49784d697fa6dbc5123f",
+              "archive": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "b39cc01b7717e840056c181bf0ede0e09e3e88322bfb361c48b133b7c6308b23",
+            "backend_id": "hip-windows-x86_64-05a46862c8f6-gfx1200",
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "0121ef8198aa001c9ee759ac690d99a390b7a3d46dfd1ff96ee38a8dfcc2184e"
+          },
+          "sha256": "f7637f63216a352a90400d9f6b8c7d063cbc0e6064bd3857acf64fe53cd5464f"
+        },
+        "vulkan": {
+          "receipt": {
+            "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.5",
+            "files": {
+              "plugin": "eaa946ceca8a793a436888adaa80ff970dc608a12d7aec72b9dcba6a1cef2a83",
+              "archive": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "337650256b2ace004556bf77a3779da049459df4d07108ccc9e9dc4353a7359c",
+            "backend_id": "vulkan-windows-x86_64-05a46862c8f6-generic",
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "0121ef8198aa001c9ee759ac690d99a390b7a3d46dfd1ff96ee38a8dfcc2184e"
+          },
+          "sha256": "2ada29d123667b83890421301d32fbca7a6bbe298ba4c68d73395944bc8c8d10"
+        },
+        "cuda": {
+          "receipt": {
+            "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.5",
+            "files": {
+              "plugin": "257049c7e248dbef7ad3ab3cd70067f278169488ba3ad1100ab01b33e8e0c3de",
+              "archive": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "3b13467864eb32f256e77e6de50ce21637a70e028b74918012d1a2fe6897e07e",
+            "backend_id": "cuda-windows-x86_64-05a46862c8f6-sm_86",
+            "device": "NVIDIA GeForce RTX 3060",
+            "driver": "610.47",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "0121ef8198aa001c9ee759ac690d99a390b7a3d46dfd1ff96ee38a8dfcc2184e"
+          },
+          "sha256": "2cdf6407d94115e899170720a3330c0843eaeded9d839c34b3645c6b7670d9ea"
+        }
+      }
+    }
   }
 }
