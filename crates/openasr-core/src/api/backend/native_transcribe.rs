@@ -270,6 +270,7 @@ fn request_may_need_align(request: &TranscriptionRequest) -> bool {
         )
         || request.needs_subtitle_export
         || request.voice_id
+        || request.anonymous_diarize
 }
 
 fn progress_backend_class(intent: &ExecutionIntent) -> ProgressBackendClass {
@@ -1311,6 +1312,13 @@ fn run_native_transcription_fallible_with_input(
     execution_intent: Option<ExecutionIntent>,
     runtime_pack_input: NativeRuntimePackInput,
 ) -> Result<Transcription, BackendError> {
+    // These flags are independently settable by SDKs and request adapters.
+    // Reject ambiguous consent before resolving packs or opening Voice ID.
+    if request.voice_id && request.anonymous_diarize {
+        return Err(BackendError::NativeFailClosed {
+            reason: "voice_id and anonymous_diarize are mutually exclusive.".to_string(),
+        });
+    }
     if let Some(requested) = request.diarize_speakers {
         let max = crate::diarize::contract::MAX_DIARIZATION_SPEAKERS;
         if !(1..=max).contains(&requested) {
@@ -1321,7 +1329,11 @@ fn run_native_transcription_fallible_with_input(
             });
         }
     }
-    if request.voice_id && !request.source.supports_recording_voice_id() {
+    if (request.voice_id
+        || (request.anonymous_diarize
+            && request.voice_id_segmenter == crate::config::VoiceIdSegmenterPreference::Nemotron))
+        && !request.source.supports_recording_voice_id()
+    {
         return Err(BackendError::VoiceIdUnsupportedForRealtime {
             request_source: request.source.as_log_label(),
         });
@@ -1357,7 +1369,7 @@ fn run_native_transcription_fallible_with_input(
     let timeline_precision = request.timeline_precision;
     let needs_subtitle_export = request.needs_subtitle_export;
     let request_word_timestamps = request.word_timestamps;
-    let voice_id = request.voice_id;
+    let voice_id = request.voice_id || request.anonymous_diarize;
     let may_align = request_may_need_align(&request);
     let segmenter_kind = ProgressSegmenterKind::from_preference(request.voice_id_segmenter);
     // Every independent native model stage resolves from this same immutable
@@ -2350,6 +2362,14 @@ enum SpeakerPlan {
 }
 
 impl SpeakerPlan {
+    fn needs_embedder(self, nemotron: bool, name_enrolled: bool, export: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::InDecoder => true,
+            Self::External => !nemotron || name_enrolled || export,
+        }
+    }
+
     fn resolve(voice_id: bool, source: SpeakerSegmentationSource) -> Self {
         match (voice_id, source) {
             (false, _) => Self::Off,
@@ -2357,6 +2377,34 @@ impl SpeakerPlan {
             (true, SpeakerSegmentationSource::External) => Self::External,
         }
     }
+}
+
+fn validate_nemotron_plan(
+    plan: SpeakerPlan,
+    speakers: Option<u8>,
+    adapter: &'static str,
+) -> Result<(), BackendError> {
+    if plan == SpeakerPlan::InDecoder {
+        return Err(BackendError::RequestOptionUnsupportedByModel {
+            adapter,
+            option: "speaker_segmenter",
+            reason: "Nemotron cannot replace in-decoder speaker segmentation.",
+        });
+    }
+    if plan == SpeakerPlan::External
+        && let Some(count) = speakers
+    {
+        return Err(BackendError::RequestOptionUnsupportedByModel {
+            adapter,
+            option: "speakers hint",
+            reason: if !(1..=8).contains(&count) {
+                "Nemotron supports one to eight speakers with automatic detection only."
+            } else {
+                "Nemotron detects speakers automatically and cannot enforce an exact speaker count."
+            },
+        });
+    }
+    Ok(())
 }
 
 fn reject_return_speaker_embeddings_for_plan(
@@ -2518,6 +2566,15 @@ fn run_native_transcription_impl(
         request.voice_id || request.anonymous_diarize,
         selected_family.speaker_segmentation,
     );
+    let selected_nemotron =
+        request.voice_id_segmenter == crate::config::VoiceIdSegmenterPreference::Nemotron;
+    if selected_nemotron {
+        validate_nemotron_plan(
+            speaker_plan,
+            request.diarize_speakers,
+            selected_family.adapter_id,
+        )?;
+    }
     if request.diarize_speakers.is_some() {
         // Fail closed instead of silently ignoring the clustering hint: it
         // needs Voice ID on, and only the external clustering path clusters.
@@ -2612,18 +2669,30 @@ fn run_native_transcription_impl(
     // both packs are absent, avoids constructing either runtime on a known
     // incomplete stack, and still lets valid empty audio follow the family's
     // established empty-input behavior without auxiliary models.
-    if speaker_plan != SpeakerPlan::Off
-        && !super::recording_embedder_installed(request.voice_id_embedder)?
-    {
+    let nemotron = selected_nemotron && speaker_plan == SpeakerPlan::External;
+    let needs_embedder = speaker_plan.needs_embedder(
+        nemotron,
+        request.voice_id,
+        request.return_speaker_embeddings,
+    );
+    if needs_embedder && !super::recording_embedder_installed(request.voice_id_embedder)? {
         return Err(BackendError::DiarizationNotSupported { backend: "native" });
     }
+    if nemotron && !crate::diarize::nemotron::pack_installed() {
+        return Err(BackendError::ExternalDiarizationFailed {
+            reason:
+                "The selected nemotron-3-diarization pack is missing. Install it before retrying."
+                    .to_string(),
+        });
+    }
     if speaker_plan == SpeakerPlan::External
+        && !nemotron
         && crate::diarize::segment::selected_segmenter_pack(request.voice_id_segmenter).is_none()
     {
         return Err(BackendError::DiarizationSegmenterUnavailable);
     }
 
-    let external_diarizer_plan = if speaker_plan == SpeakerPlan::External {
+    let external_diarizer_plan = if speaker_plan == SpeakerPlan::External && !nemotron {
         Some(
             crate::diarize::external::PreparedExternalDiarizer::prepare(request.voice_id_segmenter)
                 .map_err(external_diarization_error_to_backend)?,
@@ -2665,7 +2734,7 @@ fn run_native_transcription_impl(
             execution_services.as_ref(),
         )
     });
-    let speaker_runtime = if speaker_plan == SpeakerPlan::Off {
+    let speaker_runtime = if !needs_embedder {
         None
     } else {
         Some(
@@ -2680,13 +2749,12 @@ fn run_native_transcription_impl(
             .ok_or(BackendError::DiarizationNotSupported { backend: "native" })?,
         )
     };
-    let external_diarizer = if speaker_plan == SpeakerPlan::External {
+    let external_diarizer = if let Some(prepared) = external_diarizer_plan {
         let speaker_runtime = speaker_runtime
             .as_ref()
             .expect("external speaker plan materialized speaker runtime");
         Some(
-            external_diarizer_plan
-                .expect("external speaker plan prepared a segmenter")
+            prepared
                 .materialize(
                     Arc::clone(execution_services),
                     request_execution_intent.clone(),
@@ -2707,7 +2775,34 @@ fn run_native_transcription_impl(
     // Compute speaker turns up front (independent of the transcript) so they can
     // be attributed onto whichever transcription path runs below.
     let voice_id_audio = voice_id_audio_view(&prepared_audio, speaker_plan);
-    let speaker_turns = if let Some(diarizer) = external_diarizer.as_ref() {
+    let speaker_turns = if nemotron {
+        let started = Instant::now();
+        progress.enter_stage(TranscriptionStage::Diarize);
+        let segment_progress = progress.clone();
+        let observer = crate::api::backend::WorkProgressObserver::new(move |done, total| {
+            segment_progress.report_fraction(completed_work_fraction(done, total));
+        });
+        let samples = prepared_audio.full_slice();
+        let (timeline, budget) = crate::diarize::nemotron::diarize(
+            samples.clone(),
+            Arc::clone(execution_services),
+            request_execution_intent.clone(),
+            &|| execution_context.is_canceled(),
+            &observer,
+        )?;
+        let mut attribution = finish_speaker_attribution(
+            timeline,
+            samples,
+            voice_id_embedder.as_deref(),
+            request.voice_id,
+            request.return_speaker_embeddings,
+            &execution_context,
+            progress,
+            started,
+        )?;
+        attribution._turn_budget = budget;
+        attribution
+    } else if let Some(diarizer) = external_diarizer.as_ref() {
         let hint = match request.diarize_speakers {
             Some(speakers) => crate::diarize::contract::DiarizeHint::NumSpeakers(speakers),
             None => crate::diarize::contract::DiarizeHint::Auto,
@@ -4053,6 +4148,7 @@ struct SpeakerAttribution {
         crate::diarize::enrollment::SpeakerDisplayAssignment,
     >,
     unnamed_speakers: Vec<crate::diarize::voice_id::UnnamedSpeaker>,
+    _turn_budget: crate::diarize::nemotron::TurnBudget,
 }
 
 /// Diarize the prepared audio into recording-local speaker turns, then match
@@ -4070,7 +4166,6 @@ fn compute_speaker_attribution(
     progress: &ProgressReporter,
 ) -> Result<SpeakerAttribution, BackendError> {
     let total_started = Instant::now();
-    let diarize_debug = crate::diarize::debug::diarize_debug_enabled();
     if execution_context.is_canceled() {
         return Err(BackendError::TranscriptionCanceled);
     }
@@ -4094,7 +4189,6 @@ fn compute_speaker_attribution(
             total,
         ));
     });
-    let diarization_started = Instant::now();
     let timeline = diarizer
         .diarize_with_progress(
             samples.clone(),
@@ -4107,20 +4201,49 @@ fn compute_speaker_attribution(
             ),
         )
         .map_err(external_diarization_error_to_backend)?;
+    finish_speaker_attribution(
+        timeline,
+        samples,
+        Some(embedder),
+        name_enrolled,
+        false,
+        execution_context,
+        progress,
+        total_started,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_speaker_attribution(
+    mut timeline: crate::diarize::contract::SpeakerTimeline,
+    samples: PcmSlice,
+    embedder: Option<&dyn crate::diarize::embed::SpeakerEmbedder>,
+    name_enrolled: bool,
+    export_clean_centroids: bool,
+    execution_context: &crate::RequestExecutionContext,
+    progress: &ProgressReporter,
+    total_started: Instant,
+) -> Result<SpeakerAttribution, BackendError> {
     progress.complete_stage();
     crate::stage_timing::log_detail_stage(
         "speaker_attribution",
         "diarization",
-        diarization_started.elapsed(),
+        total_started.elapsed(),
     );
     if execution_context.is_canceled() {
         return Err(BackendError::TranscriptionCanceled);
     }
-    if diarize_debug {
+    let speaker_count = timeline
+        .turns
+        .iter()
+        .map(|t| t.speaker)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    if crate::diarize::debug::diarize_debug_enabled() {
         eprintln!(
             "openasr_diarize_debug stage=batch turns={} speakers={}",
             timeline.turns.len(),
-            timeline.centroids.len()
+            speaker_count
         );
         for turn in &timeline.turns {
             eprintln!(
@@ -4132,17 +4255,18 @@ fn compute_speaker_attribution(
             );
         }
     }
-    if !name_enrolled {
+    if !name_enrolled && !export_clean_centroids {
         crate::stage_timing::log_detail_event(
             "speaker_attribution",
             format_args!(
                 "stage=complete speakers={} named=0 unnamed={} duration_ms={:.3}",
-                timeline.centroids.len(),
-                timeline.centroids.len(),
+                speaker_count,
+                speaker_count,
                 total_started.elapsed().as_secs_f64() * 1000.0,
             ),
         );
         return Ok(SpeakerAttribution {
+            _turn_budget: Default::default(),
             timeline,
             identities: BTreeMap::new(),
             unnamed_speakers: Vec::new(),
@@ -4156,12 +4280,17 @@ fn compute_speaker_attribution(
     let identity_started = Instant::now();
     let identity =
         crate::diarize::voice_id::resolve_timeline_identities_with_embedder_and_progress(
-            embedder,
+            embedder.ok_or(BackendError::DiarizationNotSupported { backend: "native" })?,
             &timeline,
             samples.as_slice(),
+            name_enrolled,
+            export_clean_centroids,
             Some(&identity_observer),
         )
         .map_err(speaker_identity_error_to_backend)?;
+    if export_clean_centroids {
+        timeline.centroids = identity.export_centroids;
+    }
     progress.complete_stage();
     crate::stage_timing::log_detail_stage(
         "speaker_attribution",
@@ -4172,7 +4301,7 @@ fn compute_speaker_attribution(
         "speaker_attribution",
         format_args!(
             "stage=complete speakers={} named={} unnamed={} duration_ms={:.3}",
-            timeline.centroids.len(),
+            speaker_count,
             identity
                 .assignments
                 .len()
@@ -4182,6 +4311,7 @@ fn compute_speaker_attribution(
         ),
     );
     Ok(SpeakerAttribution {
+        _turn_budget: Default::default(),
         timeline,
         identities: identity.assignments,
         unnamed_speakers: identity.unnamed_speakers,
@@ -4216,6 +4346,7 @@ fn external_diarization_segment_share(segmenter: ProgressSegmenterKind) -> f32 {
         // and embedding completion, not wall-clock interpolation, moves them.
         ProgressSegmenterKind::Segmentation3_0 | ProgressSegmenterKind::Auto => 0.34,
         ProgressSegmenterKind::DiariZen => 0.51,
+        ProgressSegmenterKind::Nemotron => 1.0,
     }
 }
 
@@ -5939,6 +6070,22 @@ mod tests {
     }
 
     #[test]
+    fn native_boundary_rejects_conflicting_speaker_modes_in_either_order() {
+        let services = native_execution_services_for_test();
+        let request = || TranscriptionRequest::new("unused.wav", "unused-model");
+        for conflicting in [
+            request().with_voice_id(true).with_anonymous_diarize(true),
+            request().with_anonymous_diarize(true).with_voice_id(true),
+        ] {
+            assert!(matches!(
+                run_native_transcription_fallible(conflicting, &services, None),
+                Err(BackendError::NativeFailClosed { reason })
+                    if reason.contains("voice_id and anonymous_diarize")
+            ));
+        }
+    }
+
+    #[test]
     fn native_boundary_rejects_speaker_embeddings_without_diarization() {
         let services = native_execution_services_for_test();
         let mut request = TranscriptionRequest::new("unused.wav", "unused-model");
@@ -7271,6 +7418,25 @@ mod tests {
             ),
             "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
         );
+    }
+
+    #[test]
+    fn nemotron_requires_external_automatic_detection() {
+        assert!(validate_nemotron_plan(SpeakerPlan::Off, None, "moss").is_ok());
+        assert!(validate_nemotron_plan(SpeakerPlan::InDecoder, None, "moss").is_err());
+        assert!(validate_nemotron_plan(SpeakerPlan::External, None, "whisper").is_ok());
+        for count in [0, 1, 8, 9] {
+            assert!(validate_nemotron_plan(SpeakerPlan::External, Some(count), "whisper").is_err());
+        }
+    }
+
+    #[test]
+    fn only_anonymous_sortformer_avoids_the_external_embedder() {
+        assert!(!SpeakerPlan::External.needs_embedder(true, false, false));
+        assert!(SpeakerPlan::External.needs_embedder(true, true, false));
+        assert!(SpeakerPlan::External.needs_embedder(true, false, true));
+        assert!(SpeakerPlan::External.needs_embedder(false, false, false));
+        assert!(!SpeakerPlan::Off.needs_embedder(true, true, true));
     }
 
     /// The full user-intent x family-capability matrix, pinned because every

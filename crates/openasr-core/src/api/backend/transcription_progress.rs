@@ -161,11 +161,14 @@ pub enum ProgressSegmenterKind {
     Segmentation3_0,
     /// DiariZen-class heavier windowed segmenter (when selected by Auto/install).
     DiariZen,
+    /// End-to-end Sortformer activity without clustering.
+    Nemotron,
 }
 
 impl ProgressSegmenterKind {
     pub fn from_preference(preference: VoiceIdSegmenterPreference) -> Self {
         match preference {
+            VoiceIdSegmenterPreference::Nemotron => ProgressSegmenterKind::Nemotron,
             VoiceIdSegmenterPreference::Auto => ProgressSegmenterKind::Auto,
             VoiceIdSegmenterPreference::Segmentation3_0 => ProgressSegmenterKind::Segmentation3_0,
         }
@@ -295,7 +298,9 @@ impl ProgressPlan {
                         1.31
                     }
                 }
-                ProgressSegmenterKind::Segmentation3_0 | ProgressSegmenterKind::Auto => {
+                ProgressSegmenterKind::Nemotron
+                | ProgressSegmenterKind::Segmentation3_0
+                | ProgressSegmenterKind::Auto => {
                     // Segmentation3 and ReDimNet are fixed-CPU stages even if
                     // the primary ASR request later resolves an accelerator.
                     0.66

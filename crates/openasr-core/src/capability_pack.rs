@@ -319,6 +319,7 @@ mod tests {
     /// once when discovery only understood the legacy layout, so the coverage
     /// has to be per-feature rather than "redimnet works".
     const SUPPORTED_CAPABILITY_PACKS: &[CapabilityPackPreference] = &[
+        crate::diarize::nemotron::pack::NEMOTRON_PACK_PREFERENCE,
         crate::diarize::embed::REDIMNET_PACK_PREFERENCE,
         crate::diarize::segment::PYANNOTE_PACK_PREFERENCE,
         crate::diarize::segment::DIARIZEN_PACK_PREFERENCE,

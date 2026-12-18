@@ -105,6 +105,8 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) backend_kind: Option<BackendKind>,
     pub(crate) runtime_paths: RuntimePathOverrides,
     pub(crate) diarize: bool,
+    pub(crate) anonymous_diarize: bool,
+    pub(crate) speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     pub(crate) speakers: Option<u8>,
     /// Opt-out of the auto-gated punctuation-restoration stage (`--no-punctuate`).
     pub(crate) punctuate: bool,
@@ -148,6 +150,7 @@ pub(crate) struct BatchRunContext<'a> {
     pub(crate) ffmpeg_bin_explicit: bool,
     pub(crate) longform: Option<openasr_core::LongFormOptions>,
     pub(crate) diarize: bool,
+    pub(crate) anonymous_diarize: bool,
     pub(crate) voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference,
     pub(crate) voice_id_segmenter: openasr_core::config::VoiceIdSegmenterPreference,
     pub(crate) speakers: Option<u8>,
@@ -515,10 +518,16 @@ pub(crate) enum Command {
         /// Path to an existing ffmpeg binary for preparing recognized non-WAV inputs with the native backend.
         #[arg(hide_short_help = true, long)]
         ffmpeg_bin: Option<PathBuf>,
-        /// Label segments with anonymous speakers (SPEAKER_00, SPEAKER_01, ...).
+        /// Separate speakers and match locally enrolled voices when available.
         /// Missing speaker packs require download approval.
         #[arg(long)]
         diarize: bool,
+        /// Separate speakers without looking up locally enrolled voices.
+        #[arg(long, conflicts_with = "diarize")]
+        anonymous_diarize: bool,
+        /// Override the file diarizer (auto, segmentation_3_0, nemotron-3-diarization).
+        #[arg(long, value_parser = parse_speaker_segmenter)]
+        speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
         /// Force an exact speaker count during diarization clustering.
         #[arg(hide_short_help = true, long, requires = "diarize", value_parser = clap::value_parser!(u8).range(1..))]
         speakers: Option<u8>,
@@ -1653,4 +1662,32 @@ pub(crate) enum ImportMossQuantization {
     Q8_0,
     Q3_K,
     Q4_K,
+}
+
+fn parse_speaker_segmenter(
+    value: &str,
+) -> Result<openasr_core::config::VoiceIdSegmenterPreference, String> {
+    serde_json::from_value(serde_json::Value::String(value.to_owned())).map_err(|e| e.to_string())
+}
+
+#[test]
+fn nemotron_selection_is_explicit_and_anonymous_mode_excludes_voice_id() {
+    let args = [
+        "openasr",
+        "transcribe",
+        "input.wav",
+        "--anonymous-diarize",
+        "--speaker-segmenter",
+        "nemotron-3-diarization",
+    ];
+    assert!(matches!(
+        Cli::try_parse_from(args).unwrap().command,
+        Command::Transcribe {
+            diarize: false,
+            anonymous_diarize: true,
+            speaker_segmenter: Some(openasr_core::config::VoiceIdSegmenterPreference::Nemotron),
+            ..
+        }
+    ));
+    assert!(Cli::try_parse_from(args.into_iter().chain(["--diarize"])).is_err());
 }

@@ -12,7 +12,7 @@ from the architecture registry:
 | Speaker source | Families | Recording-local speaker path | Identity path |
 | --- | --- | --- | --- |
 | `native` | `moss-transcribe-diarize` | Decoder `[Sxx]` turns | Selected speaker embedder + shared Voice ID evidence/matching |
-| `external` | Every other built-in ASR family | FireRed Stream-VAD + selected segmenter + selected speaker embedder + automatic AHC/spectral clustering + overlap reconstruction | Shared Voice ID evidence/matching |
+| `external` | Every other built-in ASR family | Default local-activity segmentation + speaker embedding + clustering, or explicit Nemotron end-to-end diarization | Optional Voice ID evidence/matching |
 
 Exactly one recording-local source runs for a request. Native turns do not run
 the external segmenter/clusterer, but they do not bypass the speaker embedder:
@@ -42,6 +42,7 @@ file-pipeline design.
 | `wespeaker-voxceleb-resnet{34,152,221,293}-lm` | Optional speaker embedder and identity space (explicit `voice_id_embedder=wespeaker`) | fp16 | CC BY 4.0; not the default capability pack |
 | `pyannote-segmentation-3.0` | Default external local-activity segmenter | f32 | MIT, published |
 | `diarizen-large-s80-v2` | Optional external local-activity segmenter | fp16 | CC BY-NC 4.0, published; explicit non-commercial acceptance required |
+| `nemotron-3-diarization` | Explicit end-to-end file diarizer, up to eight speakers including overlap | fp16 candidate | OpenMDW-1.1, local qualification only |
 
 FireRed Stream-VAD is a vendored Apache-2.0 runtime asset rather than a separate
 user-installed capability pack.
@@ -197,6 +198,30 @@ The local override remains available for controlled qualification:
 ```bash
 export OPENASR_DIARIZEN_PACK=/path/to/diarizen-large-s80-v2-fp16.oasr
 ```
+
+### Nemotron 3 Diarization (local candidate)
+
+The existing `speaker-segmenter` catalog role selects the file provider.
+Nemotron predicts recording-local speaker activity directly. It preserves
+speaker state across chunks and needs neither FireRed VAD nor clustering.
+Use anonymous mode to omit voice embeddings. Matching enrolled speakers with
+`--diarize` additionally needs a compatible local speaker embedder.
+
+Follow the [offline converter instructions](../tooling/nemotron/README.md) for
+pinned sources and SHA-256 verification. The FP16 candidate uses the audio.cpp
+BF16 export of NVIDIA's [OpenMDW-1.1 checkpoint](https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/52a432672732425e4c19765b9fec9b5810e6f4ba/README.md).
+Run with a compatible Core CLI and a previously installed ASR model:
+
+```bash
+export OPENASR_NEMOTRON_PACK=/path/to/nemotron-3-diarization-fp16.oasr
+openasr verify "$OPENASR_NEMOTRON_PACK"
+openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize \
+    --speaker-segmenter nemotron-3-diarization
+```
+
+The authoring entry has `release_public = false`. It is excluded from the
+release lane and signed catalogs. Keep BF16 and NVIDIA Q8_0 as local comparison
+variants. No catalog signing, upload or pull is part of this procedure.
 
 ## Catalog signing
 

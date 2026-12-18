@@ -170,6 +170,7 @@ pub(super) fn transcribe_many(
         ffmpeg_bin_explicit: prepared_run.ffmpeg_bin_explicit,
         longform,
         diarize: options.diarize,
+        anonymous_diarize: options.anonymous_diarize,
         voice_id_embedder: preferences.voice_id_embedder,
         voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
@@ -208,6 +209,7 @@ pub(super) fn transcribe_many(
     };
     let eligible = native_batch_dispatch.is_some()
         && !context.diarize
+        && !context.anonymous_diarize
         && context.longform.is_none()
         && !context
             .formats
@@ -391,6 +393,7 @@ fn batch_item_transcription_request(
                 .map(str::to_string),
         )
         .with_voice_id(context.diarize)
+        .with_anonymous_diarize(context.anonymous_diarize)
         .with_voice_id_embedder(context.voice_id_embedder)
         .with_voice_id_segmenter(context.voice_id_segmenter)
         .with_diarize_speakers(context.speakers)
@@ -1454,6 +1457,7 @@ pub(super) fn ensure_diarization_supported(
     backend: BackendKind,
     path: Option<&Path>,
     request: openasr_core::RecordingRequirements,
+    anonymous: bool,
 ) -> Result<()> {
     use openasr_core::CatalogCapabilityRole::{SpeakerEmbedder, SpeakerSegmenter};
     if !request.diarize {
@@ -1461,7 +1465,7 @@ pub(super) fn ensure_diarization_supported(
     }
     let supported = if backend == BackendKind::Native {
         !request
-            .missing(path, None)?
+            .missing_for_recording(path, None, anonymous)?
             .iter()
             .any(|role| matches!(role, SpeakerEmbedder | SpeakerSegmenter))
     } else {
@@ -1801,6 +1805,7 @@ pub(super) fn align_plain_transcript_command(
             alignment: true,
             ..Default::default()
         },
+        false,
         &options.consent,
         false,
     )?;
@@ -2065,6 +2070,7 @@ mod tests {
             ffmpeg_bin_explicit: false,
             longform: None,
             diarize: false,
+            anonymous_diarize: false,
             voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
             voice_id_segmenter: Default::default(),
             speakers: None,
@@ -2095,6 +2101,7 @@ mod tests {
                 ffmpeg_bin_explicit: false,
                 longform: None,
                 diarize: false,
+                anonymous_diarize: false,
                 voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
                 voice_id_segmenter: Default::default(),
                 speakers: None,
@@ -2660,6 +2667,27 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_nemotron_preview_skips_the_voice_pack() {
+        use openasr_core::CatalogCapabilityRole::{SpeakerEmbedder, SpeakerSegmenter};
+        let _guard = env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _home = EnvVarRestore::set_os("OPENASR_HOME", temp.path());
+        let _redimnet = EnvVarRestore::remove("OPENASR_REDIMNET_PACK");
+        let _nemotron = EnvVarRestore::remove("OPENASR_NEMOTRON_PACK");
+        let request = openasr_core::RecordingRequirements {
+            diarize: true,
+            segmenter: openasr_core::config::VoiceIdSegmenterPreference::Nemotron,
+            ..Default::default()
+        };
+        let anonymous = request.missing_for_recording(None, None, true).unwrap();
+        assert!(!anonymous.contains(&SpeakerEmbedder));
+        assert!(anonymous.contains(&SpeakerSegmenter));
+        let named = request.missing(None, None).unwrap();
+        assert!(named.contains(&SpeakerEmbedder));
+        assert!(named.contains(&SpeakerSegmenter));
+    }
+
+    #[test]
     fn diarization_cli_uses_backend_capabilities() {
         let _guard = env_lock();
         let temp = tempfile::tempdir().unwrap();
@@ -2673,7 +2701,7 @@ mod tests {
             diarize: true,
             ..Default::default()
         };
-        let error = ensure_diarization_supported(BackendKind::Mock, None, request)
+        let error = ensure_diarization_supported(BackendKind::Mock, None, request, false)
             .expect_err("mock diarization should fail closed")
             .to_string();
         assert!(error.contains("speaker-embedder pack"));
@@ -2688,10 +2716,14 @@ mod tests {
         openasr_core::testing::write_tiny_gguf_runtime_source(&base_runtime_path, &base_spec)
             .unwrap();
 
-        let error =
-            ensure_diarization_supported(BackendKind::Native, Some(&base_runtime_path), request)
-                .expect_err("a family with no speaker source of its own must fail closed")
-                .to_string();
+        let error = ensure_diarization_supported(
+            BackendKind::Native,
+            Some(&base_runtime_path),
+            request,
+            false,
+        )
+        .expect_err("a family with no speaker source of its own must fail closed")
+        .to_string();
         assert!(error.contains("speaker-embedder pack"));
         assert!(error.contains("redimnet2-b6-cn"));
         assert!(error.contains(backend_name(BackendKind::Native)));
@@ -2706,9 +2738,14 @@ mod tests {
             EnvVarRestore::set_os("OPENASR_REDIMNET_PACK", &redimnet_pack);
         let _installed_segmenter_pack =
             EnvVarRestore::set_os("OPENASR_PYANNOTE_PACK", &segmenter_pack);
-        ensure_diarization_supported(BackendKind::Native, Some(&base_runtime_path), request)
-            .expect("both external packs should pass the CLI gate for any native pack");
-        ensure_diarization_supported(BackendKind::Native, None, request)
+        ensure_diarization_supported(
+            BackendKind::Native,
+            Some(&base_runtime_path),
+            request,
+            false,
+        )
+        .expect("both external packs should pass the CLI gate for any native pack");
+        ensure_diarization_supported(BackendKind::Native, None, request, false)
             .expect("both external packs should pass the CLI gate without a pack path");
     }
 
@@ -2755,6 +2792,7 @@ mod tests {
             BackendKind::Native,
             None,
             recording_requirements(false, None, false, &Default::default()),
+            false,
             &crate::consent::PullConsent::default(),
             false,
         )
@@ -2769,6 +2807,7 @@ mod tests {
                 false,
                 &Default::default(),
             ),
+            false,
             &crate::consent::PullConsent::default(),
             false,
         )
@@ -2783,6 +2822,7 @@ mod tests {
                 false,
                 &Default::default(),
             ),
+            false,
             &crate::consent::PullConsent::default(),
             false,
         )
@@ -2808,6 +2848,7 @@ mod tests {
             BackendKind::Native,
             None,
             recording_requirements(true, None, true, &Default::default()),
+            false,
             &consent,
             false,
         )
@@ -2840,6 +2881,7 @@ mod tests {
             BackendKind::Native,
             None,
             recording_requirements(false, Some(WordTimestampsMode::Aligned), false, &Default::default()),
+            false,
             &consent, false,
         )
         .expect_err(
@@ -2873,6 +2915,7 @@ mod tests {
                 false,
                 &Default::default(),
             ),
+            false,
             &crate::consent::PullConsent::default(),
             false,
         )

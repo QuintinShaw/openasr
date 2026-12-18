@@ -387,6 +387,7 @@ fn name_speakers_across_scopes_with_library_state_and_progress(
 /// speaker receives an assignment; anonymous speakers additionally carry the
 /// refusal that explains why no enrolled person was attached.
 pub(crate) struct TimelineIdentityResolution {
+    pub export_centroids: Vec<(SpeakerId, SpeakerEmbedding)>,
     pub assignments: BTreeMap<SpeakerId, SpeakerDisplayAssignment>,
     pub unnamed_speakers: Vec<UnnamedSpeaker>,
 }
@@ -400,20 +401,33 @@ pub(crate) fn resolve_timeline_identities_with_embedder_and_progress(
     embedder: &dyn crate::diarize::embed::SpeakerEmbedder,
     timeline: &SpeakerTimeline,
     samples: &[f32],
+    name_enrolled: bool,
+    export_clean_centroids: bool,
     progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<TimelineIdentityResolution, SpeakerIdentityError> {
     let identity = embedder
         .identity()
         .ok_or(super::VoiceIdLibraryError::EmbedderIdentityUnavailable)?;
-    let matcher = super::load_person_matcher_for_embedder(&identity, embedder)?;
-    resolve_timeline_identities_with_matcher(embedder, timeline, samples, &matcher, progress)
+    // Anonymous exports never open the enrolled-person library.
+    let matcher = name_enrolled
+        .then(|| super::load_person_matcher_for_embedder(&identity, embedder))
+        .transpose()?;
+    resolve_timeline_identities_with_matcher(
+        embedder,
+        timeline,
+        samples,
+        matcher.as_ref(),
+        export_clean_centroids,
+        progress,
+    )
 }
 
 fn resolve_timeline_identities_with_matcher(
     embedder: &dyn crate::diarize::embed::SpeakerEmbedder,
     timeline: &SpeakerTimeline,
     samples: &[f32],
-    matcher: &super::PersonMatcher,
+    matcher: Option<&super::PersonMatcher>,
+    export_clean_centroids: bool,
     progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<TimelineIdentityResolution, SpeakerIdentityError> {
     let speakers: BTreeSet<SpeakerId> = timeline.turns.iter().map(|turn| turn.speaker).collect();
@@ -434,6 +448,30 @@ fn resolve_timeline_identities_with_matcher(
             evidence_started.elapsed().as_secs_f64() * 1000.0,
         ),
     );
+    // Sortformer emits activity, not embeddings. Reuse the same bounded,
+    // non-overlapping speech evidence as Voice ID, without a second pass.
+    let mut export_centroids = Vec::new();
+    if export_clean_centroids {
+        for speaker in &speakers {
+            let centroid = evidence
+                .get(&speaker.label())
+                .and_then(LabelEvidence::centroid_for_stitching)
+                .ok_or_else(|| SpeakerIdentityError::EmbeddingFailed {
+                    reason: format!(
+                        "insufficient clean speech to export a vector for {}",
+                        speaker.label()
+                    ),
+                })?;
+            export_centroids.push((*speaker, centroid));
+        }
+    }
+    let Some(matcher) = matcher else {
+        return Ok(TimelineIdentityResolution {
+            export_centroids,
+            assignments: BTreeMap::new(),
+            unnamed_speakers: Vec::new(),
+        });
+    };
     let matching_started = std::time::Instant::now();
     let matches = match_label_evidence(matcher, evidence, &mut refusals);
     crate::stage_timing::log_detail_event(
@@ -467,6 +505,7 @@ fn resolve_timeline_identities_with_matcher(
         });
     }
     Ok(TimelineIdentityResolution {
+        export_centroids,
         assignments,
         unnamed_speakers,
     })
@@ -1566,10 +1605,35 @@ mod tests {
         );
 
         let resolution = resolve_timeline_identities_with_matcher(
-            &embedder, &timeline, &samples, &matcher, None,
+            &embedder,
+            &timeline,
+            &samples,
+            Some(&matcher),
+            false,
+            None,
         )
         .expect("timeline identity resolution");
 
+        assert!(resolution.export_centroids.is_empty());
+        let anonymous = resolve_timeline_identities_with_embedder_and_progress(
+            &embedder, &timeline, &samples, false, true, None,
+        )
+        .expect("anonymous export from clean turns");
+        assert_eq!(anonymous.export_centroids.len(), 2);
+        assert!(anonymous.assignments.is_empty());
+        let mut overlap_only = timeline.clone();
+        overlap_only.turns.retain(|turn| turn.overlap);
+        assert!(matches!(
+            resolve_timeline_identities_with_embedder_and_progress(
+                &embedder,
+                &overlap_only,
+                &samples,
+                false,
+                true,
+                None
+            ),
+            Err(SpeakerIdentityError::EmbeddingFailed { .. })
+        ));
         assert_eq!(resolution.assignments.len(), 2);
         assert_eq!(resolution.unnamed_speakers.len(), 2);
         assert!(resolution.unnamed_speakers.iter().all(|speaker| matches!(

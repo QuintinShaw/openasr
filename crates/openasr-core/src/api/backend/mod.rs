@@ -460,8 +460,8 @@ pub struct TranscriptionRequest {
     /// One user intent, deliberately not one mechanism. Which speaker
     /// segmentation source runs is decided from the resolved model's
     /// `arch::SpeakerSegmentationSource` (in-decoder markup vs the external
-    /// VAD + segment/embed/cluster path). Both sources then converge on the
-    /// same ReDim acoustic-evidence, unknown-rejection, cross-scope stitching,
+    /// pipeline, including opt-in Nemotron). Both sources converge on the
+    /// same acoustic evidence, unknown rejection, cross-scope stitching,
     /// and enrolled-person matcher, so an explicit request fails closed when
     /// that embedder is unavailable.
     pub voice_id: bool,
@@ -469,12 +469,12 @@ pub struct TranscriptionRequest {
     /// Remote compute uses this so `diarize=true` does not open Voice ID.
     pub anonymous_diarize: bool,
     /// Opt-in per-speaker embeddings on `verbose_json`. Requires diarization
-    /// (Voice ID or anonymous diarize) and the external clustering path;
-    /// in-decoder families fail closed because they have no centroids.
+    /// (Voice ID or anonymous diarize) and an external diarizer. Nemotron
+    /// uses bounded clean speech windows to produce the requested vectors.
+    /// In-decoder families fail closed because they have no centroids.
     pub return_speaker_embeddings: bool,
-    /// Persisted recording-level segmenter preference copied into the request
-    /// by the host configuration layer. This is internal execution plumbing,
-    /// not a multipart/per-job picker.
+    /// Recording-level segmenter preference. Local callers may override the
+    /// host default. Remote device requests inherit the host policy.
     #[doc(hidden)]
     pub voice_id_segmenter: crate::config::VoiceIdSegmenterPreference,
     /// Persisted speaker-embedder preference. Default remains ReDimNet2.
@@ -1219,7 +1219,10 @@ pub(crate) fn reject_unsupported_diarization(
     request: &TranscriptionRequest,
     backend: &'static str,
 ) -> Result<(), BackendError> {
-    if request.voice_id {
+    if request.voice_id
+        || (request.anonymous_diarize
+            && request.voice_id_segmenter == crate::config::VoiceIdSegmenterPreference::Nemotron)
+    {
         return Err(BackendError::DiarizationNotSupported { backend });
     }
 

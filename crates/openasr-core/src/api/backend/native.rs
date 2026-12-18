@@ -2174,6 +2174,17 @@ impl RecordingRequirements {
         path: Option<&Path>,
         preview: Option<&crate::CatalogModel>,
     ) -> Result<Vec<crate::CatalogCapabilityRole>, BackendError> {
+        self.missing_for_recording(path, preview, false)
+    }
+
+    /// Anonymous end-to-end separation has no enrollment or vector dependency.
+    /// Call missing() instead if the caller also requests exported embeddings.
+    pub fn missing_for_recording(
+        &self,
+        path: Option<&Path>,
+        preview: Option<&crate::CatalogModel>,
+        anonymous: bool,
+    ) -> Result<Vec<crate::CatalogCapabilityRole>, BackendError> {
         use crate::CatalogCapabilityRole::*;
         let adapter = if self.diarize {
             path.and_then(native_runtime_model_adapter_for_path)
@@ -2184,11 +2195,20 @@ impl RecordingRequirements {
             (None, Some(model)) => self.roles_for_model(model),
             _ => self.roles(adapter.as_ref().map(|a| &a.descriptor)),
         };
-        let has_embedder = self.diarize && recording_embedder_installed(self.embedder)?;
-        let segmenter = roles
-            .contains(&SpeakerSegmenter)
-            .then(|| crate::diarize::segment::selected_segmenter_pack(self.segmenter))
-            .flatten();
+        let nemotron =
+            self.diarize && self.segmenter == crate::config::VoiceIdSegmenterPreference::Nemotron;
+        if nemotron && !roles.contains(&SpeakerSegmenter) {
+            return Err(BackendError::NativeFailClosed {
+                reason: "Nemotron cannot replace in-decoder speaker segmentation".into(),
+            });
+        }
+        let has_embedder = self.diarize
+            && ((nemotron && anonymous) || recording_embedder_installed(self.embedder)?);
+        let segmenter = if !nemotron && roles.contains(&SpeakerSegmenter) {
+            crate::diarize::segment::selected_segmenter_pack(self.segmenter)
+        } else {
+            None
+        };
         if let Some((_, path)) = &segmenter
             && !path.is_file()
         {
@@ -2201,6 +2221,7 @@ impl RecordingRequirements {
         }
         roles.retain(|role| match role {
             SpeakerEmbedder => !has_embedder,
+            SpeakerSegmenter if nemotron => !crate::diarize::nemotron::pack_installed(),
             SpeakerSegmenter => segmenter.is_none(),
             ForcedAligner => !crate::word_timestamp_forced_aligner_available(),
             _ => true,

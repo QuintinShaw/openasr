@@ -48,6 +48,8 @@ class PublishModelTargetsTest(unittest.TestCase):
         )
         publish.validate_scope("pyannote-segmentation-3.0", ["f32"], ["f32"])
         publish.validate_scope("diarizen-large-s80-v2", ["fp16"], ["fp16"])
+        with self.assertRaises(SystemExit):
+            publish.validate_scope("nemotron-3-diarization", ["fp16"], ["fp16"])
 
         # Published support packs (moonshine, diarization, ...) are in the lane;
         # a model the lane does not list is rejected before any quant check.

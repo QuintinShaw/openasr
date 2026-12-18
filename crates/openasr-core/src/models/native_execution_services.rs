@@ -2738,6 +2738,11 @@ pub struct NativeExecutionServices {
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         super::firered_punc::runtime::FireRedPuncRuntime,
     >,
+    nemotron_segmenter_actors:
+        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+            crate::diarize::nemotron::runtime::Runtime,
+        >,
     diarizen_segmenter_actors:
         super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
             super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
@@ -2826,6 +2831,14 @@ impl NativeExecutionServices {
             firered_punc_actors:
                 super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
                     "openasr-firered-punc-owner",
+                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(
+                        4,
+                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+                    ),
+                ),
+            nemotron_segmenter_actors:
+                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
+                    "openasr-nemotron-owner",
                     super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(
                         4,
                         crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
@@ -2953,6 +2966,15 @@ impl NativeExecutionServices {
         &self.firered_punc_actors
     }
 
+    pub(crate) fn nemotron_segmenter_actors(
+        &self,
+    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::nemotron::runtime::Runtime,
+    > {
+        &self.nemotron_segmenter_actors
+    }
+
     pub(crate) fn diarizen_segmenter_actors(
         &self,
     ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
@@ -3013,6 +3035,7 @@ impl NativeExecutionServices {
         self.dispatches.streaming.unload_all();
         self.auxiliary_runtime_owners.clear();
         self.firered_punc_actors.clear();
+        self.nemotron_segmenter_actors.clear();
         self.diarizen_segmenter_actors.clear();
         self.pyannote_segmenter_actors.clear();
         self.redimnet_runtime_actors.clear();
@@ -3035,6 +3058,8 @@ impl NativeExecutionServices {
         self.auxiliary_runtime_owners
             .evict_content_id(pack_content_id);
         self.firered_punc_actors
+            .evict_where(|key| key.has_content_id(pack_content_id));
+        self.nemotron_segmenter_actors
             .evict_where(|key| key.has_content_id(pack_content_id));
         self.diarizen_segmenter_actors
             .evict_where(|key| key.has_content_id(pack_content_id));
