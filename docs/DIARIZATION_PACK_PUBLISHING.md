@@ -199,7 +199,7 @@ The local override remains available for controlled qualification:
 export OPENASR_DIARIZEN_PACK=/path/to/diarizen-large-s80-v2-fp16.oasr
 ```
 
-### Nemotron 3 Diarization (local candidate)
+### Nemotron 3 Diarization (staged FP16 candidate)
 
 The existing `speaker-segmenter` catalog role selects the file provider.
 Nemotron predicts recording-local speaker activity directly. It preserves
@@ -222,6 +222,34 @@ openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize \
 The authoring entry has `release_public = false`. It is excluded from the
 release lane and signed catalogs. BF16 is a conversion input only. The runtime rejects BF16
 matrices at preflight. NVIDIA Q8_0 is a local comparison variant. No catalog signing, upload or pull is part of this procedure.
+
+#### Rehearse the installation offline
+
+Use a local FP16 pack and a two-reader English fixture with two distinct
+voices. For the Whisper Tiny Q8_0 path below, provide Qwen3 ForcedAligner
+0.6B Q4_K for word alignment. Anonymous mode skips the voice embedder.
+Use automatic placement on HIP hosts because this aligner rejects strict HIP.
+
+```sh
+export OPENASR_TEST_WHISPER=/path/to/whisper-tiny-q8_0.oasr
+export OPENASR_FORCED_ALIGNER_PACK=/path/to/qwen3-forced-aligner-0.6b-q4_k.oasr
+export OPENASR_TEST_WAV=/path/to/two-readers.wav
+cargo test --locked -p openasr-cli --test cli nemotron_staged_pack_lifecycle -- --ignored
+```
+
+The test signs a temporary catalog with the local development key. It uses
+a test version floor so the pre-release CLI can exercise the store. The
+authoring metadata requires Core and CLI 0.2.5. The test passes the pack
+to `pull --from`, clears the Nemotron path override, checks the installed
+route with real audio, and removes only the temporary installation. It
+also checks rejection of an edited catalog, a damaged pack, and an
+explicit offline request after removal. To return to the default pipeline,
+omit the segmenter option and supply its own required packs.
+
+For release handoff, run `onboarding_readiness.py` with the staged artifact
+root. Keep the public flag off pending a pinned hosted revision, signed
+distribution checks and release approval. Verify a real remote pull and
+the catalog alias matrix before rollout.
 
 ## Catalog signing
 

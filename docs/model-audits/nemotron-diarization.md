@@ -9,10 +9,10 @@
 | Field | Value |
 | --- | --- |
 | Family (`models-core.toml` `family`) | nemotron-diarization |
-| Models covered | nemotron-3-diarization, local auxiliary candidate only. Public distribution disabled. |
-| Auditor / date | Core integration review, 2026-12-18 |
+| Models covered | nemotron-3-diarization, staged FP16 capability pack. Public distribution disabled. |
+| Auditor / date | Core integration review, 2026-12-19 |
 | Core version + commit audited | Core 0.2.4 base b14f7115 plus the optional file diarizer in #515. |
-| Bench hardware | Apple M1, 16 GB unified memory, macOS 27.2.1. Linux Tesla T4, driver 580.82.07, CUDA 13.0. |
+| Bench hardware | Apple M1, 16 GB unified memory, macOS 27.2.1. Linux Tesla T4, driver 580.82.07, CUDA 13.0. Windows RX 9060 XT and RTX 3060. |
 
 ## 1. Graph & scheduling
 
@@ -193,6 +193,27 @@ comparison in [the integration PR](https://github.com/QuintinShaw/openasr/pull/5
 The CUDA Q8_0 result regressed on this excerpt. Retain FP16 as the local
 candidate. Recheck cold start and measure GPU memory with distribution
 builds before public promotion. No backend or model default changes here.
+
+### Windows file diarization
+
+Revision `3fac7a99` used the verified 0.2.3 acceleration packs. CPU, Vulkan
+and HIP on the RX 9060 XT host and CUDA on the RTX 3060 host each passed
+17 checks per precision. Each provider reproduced its own first-minute
+scores across processes. See [#515](https://github.com/QuintinShaw/openasr/pull/515)
+for per-provider results.
+
+| RTX 3060, driver 610.47 | Three clips, warm median (s) | Short pooled DER | Full meetings, warm (s) | Full pooled DER | Peak working set (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| FP16 | 0.0766 | 18.599% | 2.495 / 2.742 | 14.654% | 658.9 |
+| Q8_0 | 0.0814 | 19.399% | 2.597 / 2.929 | 14.694% | 671.1 |
+
+Use the median of three warm runs per clip and one warm run per full
+meeting. Load time is excluded. Working set samples at 100 ms intervals
+measure process memory. GPU memory parity remains unverified. X-ASR Q8
+returned two speakers and matched CPU text with CUDA requested and with
+automatic routing on the HIP host. This check does not compare turn edges.
+Strict HIP with Qwen3 forced alignment fails even without diarization.
+Use automatic placement for that combination.
 
 ## Known dead ends (do not re-litigate)
 | Dead end | Verdict / evidence | Date |

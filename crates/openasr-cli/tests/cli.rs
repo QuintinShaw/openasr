@@ -4215,3 +4215,126 @@ fn verify_runs_the_quant_audit_and_fails_closed() {
         .failure()
         .stderr(predicate::str::contains("audit FAILED"));
 }
+
+#[test]
+#[ignore = "requires staged FP16 OPENASR_NEMOTRON_PACK, OPENASR_TEST_WHISPER, OPENASR_FORCED_ALIGNER_PACK and OPENASR_TEST_WAV"]
+fn nemotron_staged_pack_lifecycle() {
+    let home = temp_home();
+    persist_v2_unset(home.path());
+    let selection = || {
+        std::fs::read(openasr_core::default_selection::default_selection_v2_path(
+            home.path(),
+        ))
+        .unwrap()
+    };
+    let before = selection();
+    let temp = tempfile::tempdir().unwrap();
+    let pack = PathBuf::from(std::env::var_os("OPENASR_NEMOTRON_PACK").unwrap());
+    let whisper = std::env::var("OPENASR_TEST_WHISPER").unwrap();
+    let audio = std::env::var("OPENASR_TEST_WAV").unwrap();
+    let id = "nemotron-3-diarization";
+    let pull = format!("{id}:fp16");
+    let mut bytes = std::fs::read(&pack).unwrap();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    let mut row = catalog_model_fixture(
+        id,
+        "NVIDIA Nemotron 3 Diarization",
+        "nemotron-diarization",
+        vec![],
+        "100m",
+        "OpenMDW-1.1",
+        "https://openmdw.ai/license/1-1/",
+        "permissive",
+        &digest,
+        bytes.len() as u64,
+    );
+    row["kind"] = json!("capability-pack");
+    row["vendor"] = json!("NVIDIA");
+    row["capability"] = json!({"feature":"speaker-diarization","role":"speaker-segmenter"});
+    row["recommended_quant"] = json!("fp16");
+    row["pull_recommended"] = json!(pull);
+    let variant = &mut row["quants"][0];
+    variant["quant"] = json!("fp16");
+    variant["suffix"] = json!("fp16");
+    variant["pull"] = json!(pull);
+    variant["filename"] = json!(format!("{id}-fp16.oasr"));
+    variant["url"] = json!(variant["url"].as_str().unwrap().replace("-q8_0.", "-fp16."));
+    let catalog = temp.path().join("catalog.json");
+    write_catalog_models_fixture(&catalog, vec![row]);
+    let cli = || {
+        let mut command = openasr_with_home(home.path());
+        command.env_remove("OPENASR_NEMOTRON_PACK").env(
+            "OPENASR_CATALOG_URL",
+            format!("file://{}", catalog.display()),
+        );
+        command
+    };
+    let install = |path: &Path| cli().args(["pull", &pull, "--from"]).arg(path).assert();
+    let transcribe = || {
+        cli()
+            .args([
+                "transcribe",
+                &audio,
+                "--model-pack",
+                &whisper,
+                "--anonymous-diarize",
+                "--speaker-segmenter",
+                id,
+                "--offline",
+                "--no-punctuate",
+                "-f",
+                "json",
+            ])
+            .assert()
+    };
+    let absent = || {
+        cli()
+            .arg("list")
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(&pull).not());
+    };
+    // A valid pack must not make an edited catalog trustworthy.
+    let signed = std::fs::read(&catalog).unwrap();
+    let altered = std::str::from_utf8(&signed)
+        .unwrap()
+        .replacen("NVIDIA", "Nvidia", 1);
+    std::fs::write(&catalog, altered).unwrap();
+    install(&pack)
+        .failure()
+        .stderr(predicate::str::contains("Catalog sha256 mismatch"));
+    std::fs::write(&catalog, signed).unwrap();
+    absent();
+    let corrupt = temp.path().join(format!("{id}-fp16.oasr"));
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&corrupt, bytes).unwrap();
+    install(&corrupt)
+        .failure()
+        .stderr(predicate::str::contains("sha256 mismatch"));
+    absent();
+    install(&pack)
+        .success()
+        .stdout(predicate::str::contains(&digest));
+    cli()
+        .arg("list")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&pull));
+    assert_eq!(selection(), before);
+    let output = transcribe().success();
+    let result: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    let speakers = result["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["speaker"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(speakers.len(), 2);
+    cli().args(["rm", &pull]).assert().success();
+    absent();
+    assert_eq!(selection(), before);
+    transcribe()
+        .failure()
+        .stderr(predicate::str::contains("OpenASR is offline").and(predicate::str::contains(id)));
+    absent();
+}
