@@ -36,9 +36,13 @@ to approve automatic downloads. Restricted licenses require separate consent.
 
 ### Anonymous file diarization
 
-With the signed Nemotron pack installed, use an ASR model that does not
-already separate speakers in its decoder. For example, with Whisper Small
-and its required alignment pack installed, run
+Nemotron is an optional, unpublished file diarizer. For local evaluation,
+follow the [offline conversion steps](../tooling/nemotron/README.md) and set
+`OPENASR_NEMOTRON_PACK` to the resulting `.oasr` file. Use an ASR model
+without in-decoder speaker separation. Install the forced aligner for
+models without native word timestamps. Even with native timestamps, a
+coarse segment spanning multiple speakers can require alignment after
+decoding. With Whisper Small and the aligner installed, run
 
 ```bash
 openasr transcribe audio.wav -m whisper-small --anonymous-diarize --speaker-segmenter nemotron-3-diarization --offline

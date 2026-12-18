@@ -135,3 +135,73 @@ fn replay_reference_history() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn timeline_budget_rejects_overflow_before_allocation() {
+    let mut turns = Vec::new();
+    let mut budget = TurnBudget::default();
+    assert!(budget.grow(&mut turns, usize::MAX).is_err());
+    assert!(budget.0.is_none());
+    assert_eq!(turns.capacity(), 0);
+}
+
+#[test]
+#[ignore = "requires a verified pack and multi-chunk speech in OPENASR_DIAR_PCM"]
+fn recording_isolation_and_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let bytes = std::fs::read(std::env::var("OPENASR_DIAR_PCM").unwrap()).unwrap();
+    let pcm = PcmSlice::from(
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect::<Vec<_>>(),
+    );
+    assert!(pcm.len() > CHUNK * 8 * 160);
+    let services = Arc::new(NativeExecutionServices::for_local_process().unwrap());
+    let canceled = Arc::new(AtomicBool::new(false));
+    let progress = WorkProgressObserver::new({
+        let flag = Arc::clone(&canceled);
+        move |done, total| {
+            if done > 0 && done < total {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    });
+    let intent = if std::env::var("OPENASR_GGML_BACKEND").as_deref() == Ok("metal") {
+        ExecutionIntent::AcceleratedOnly
+    } else {
+        ExecutionIntent::CpuOnly
+    };
+    let result = diarize(
+        pcm.clone(),
+        services.clone(),
+        intent.clone(),
+        &|| canceled.load(Ordering::Acquire),
+        &progress,
+    );
+    assert!(matches!(result, Err(BackendError::TranscriptionCanceled)));
+    let infer = |audio| {
+        diarize(
+            audio,
+            services.clone(),
+            intent.clone(),
+            &|| false,
+            &WorkProgressObserver::new(|_, _| {}),
+        )
+        .unwrap()
+    };
+    let expected = infer(pcm.clone());
+    assert!(!expected.0.turns.is_empty());
+    assert!(expected.1.0.is_some());
+    std::thread::scope(|scope| {
+        let quiet = scope.spawn(|| {
+            infer(PcmSlice::from(vec![0.; pcm.len()]))
+                .0
+                .turns
+                .is_empty()
+        });
+        let replay = infer(pcm.clone());
+        assert_eq!(expected.0.turns, replay.0.turns);
+        assert!(quiet.join().unwrap());
+    });
+}

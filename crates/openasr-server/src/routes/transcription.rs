@@ -1303,7 +1303,7 @@ async fn run_offline_transcription(
             "The 'stream' form field is not supported. SSE streaming on this server is the OpenASR realtime protocol, enabled with the '?stream=true' query parameter, and does not emit OpenAI transcript.text.* events -- OpenAI SDK stream=True calls cannot parse it. Retry without 'stream' for a complete response, or POST to /v1/audio/transcriptions?stream=true and handle OpenASR realtime events.".to_string(),
         ));
     }
-    parsed.apply_preferences(
+    parsed.apply_transcription_preferences(
         remote_compute_client,
         load_transcription_preferences(&home).as_ref(),
     )?;
@@ -1753,7 +1753,7 @@ pub(crate) struct ParsedTranscriptionRequest {
 }
 
 impl ParsedTranscriptionRequest {
-    pub(crate) fn apply_preferences(
+    pub(crate) fn apply_transcription_preferences(
         &mut self,
         remote_compute_client: bool,
         preferences: Option<&openasr_core::config::Preferences>,
@@ -3547,7 +3547,9 @@ mod native_runtime_tests {
             if remote {
                 super::apply_remote_compute_client_request_policy(&mut parsed.request);
             }
-            parsed.apply_preferences(remote, Some(&host)).unwrap();
+            parsed
+                .apply_transcription_preferences(remote, Some(&host))
+                .unwrap();
             assert_eq!(parsed.request.voice_id_segmenter, expected);
         }
     }
@@ -3567,7 +3569,7 @@ mod native_runtime_tests {
         .await
         .unwrap();
         parsed
-            .apply_preferences(false, Some(&Default::default()))
+            .apply_transcription_preferences(false, Some(&Default::default()))
             .unwrap();
         assert_eq!(
             parsed.request.voice_id_segmenter,

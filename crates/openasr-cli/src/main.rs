@@ -1873,6 +1873,28 @@ mod tests {
     }
 
     #[test]
+    fn nemotron_selection_is_explicit_and_anonymous_mode_excludes_voice_id() {
+        let args = [
+            "openasr",
+            "transcribe",
+            "input.wav",
+            "--anonymous-diarize",
+            "--speaker-segmenter",
+            "nemotron-3-diarization",
+        ];
+        assert!(matches!(
+            parse_cli(args).unwrap().command,
+            Command::Transcribe {
+                diarize: false,
+                anonymous_diarize: true,
+                speaker_segmenter: Some(openasr_core::config::VoiceIdSegmenterPreference::Nemotron),
+                ..
+            }
+        ));
+        assert!(parse_cli(args.into_iter().chain(["--diarize"])).is_err());
+    }
+
+    #[test]
     fn provider_preparation_accepts_an_exact_plan_without_breaking_existing_clients() {
         for plan in [None, Some("c".repeat(64))] {
             let mut args = vec![

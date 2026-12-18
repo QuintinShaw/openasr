@@ -115,7 +115,11 @@ impl Runtime {
         let mut config = GgmlCpuGraphConfig::gated_runtime_default(AutoGpuPolicy::AllBackends);
         config.graph_size = GRAPH_SIZE;
         config.context_bytes = GgmlCpuGraphConfig::metadata_context_bytes(GRAPH_SIZE);
-        config.use_scheduler = false;
+        // On Apple Silicon the CPU scheduler can route large projections to
+        // Accelerate. Keep GPU placements direct so a missing kernel fails closed.
+        config.use_scheduler = cfg!(target_os = "macos")
+            && backend == GgmlCpuGraphBackend::Cpu
+            && GgmlCpuGraphConfig::cpu_accelerator_enabled_for_backend(backend);
         config.backend = backend;
         config.n_threads = GgmlCpuGraphConfig::resolve_runtime_thread_count_for(
             backend,

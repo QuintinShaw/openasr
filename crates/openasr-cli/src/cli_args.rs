@@ -1669,25 +1669,3 @@ fn parse_speaker_segmenter(
 ) -> Result<openasr_core::config::VoiceIdSegmenterPreference, String> {
     serde_json::from_value(serde_json::Value::String(value.to_owned())).map_err(|e| e.to_string())
 }
-
-#[test]
-fn nemotron_selection_is_explicit_and_anonymous_mode_excludes_voice_id() {
-    let args = [
-        "openasr",
-        "transcribe",
-        "input.wav",
-        "--anonymous-diarize",
-        "--speaker-segmenter",
-        "nemotron-3-diarization",
-    ];
-    assert!(matches!(
-        Cli::try_parse_from(args).unwrap().command,
-        Command::Transcribe {
-            diarize: false,
-            anonymous_diarize: true,
-            speaker_segmenter: Some(openasr_core::config::VoiceIdSegmenterPreference::Nemotron),
-            ..
-        }
-    ));
-    assert!(Cli::try_parse_from(args.into_iter().chain(["--diarize"])).is_err());
-}

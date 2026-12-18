@@ -57,6 +57,14 @@ impl<'a> Encoder<'_, 'a> {
         let context = if g.backend_kind() == GgmlCpuGraphBackend::Metal {
             g.flash_attn_ext(q, k, g.permute(v, 0, 2, 1, 3)?, None, 0.125, 0., 0.)?
         } else {
+            // The CPU BLAS backend accepts contiguous operands. A view of
+            // transposed heads would send both quadratic products to scalar kernels.
+            let (k, q) =
+                if cfg!(target_os = "macos") && g.backend_kind() == GgmlCpuGraphBackend::Cpu {
+                    (g.cont(k)?, g.cont(q)?)
+                } else {
+                    (k, q)
+                };
             let scores = g.scale(g.mul_mat(k, q)?, 0.125)?;
             let probabilities = g.soft_max(scores)?;
             let values = g.cont(g.permute(v, 1, 2, 0, 3)?)?;
