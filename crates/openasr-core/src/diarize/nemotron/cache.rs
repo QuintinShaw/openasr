@@ -1,0 +1,123 @@
+//! Recording-local arrival-order speaker cache. Only full, non-final
+//! offline chunks advance the cache. Lookahead never enters the FIFO.
+use std::f32::consts::LN_2;
+
+pub(super) const CHUNK: usize = 340;
+pub(super) const RIGHT: usize = 40;
+const CACHE: usize = 264;
+const FIFO: usize = 40;
+const WIDTH: usize = 512;
+type Scores = [f32; 8];
+
+#[derive(Default)]
+pub(super) struct History {
+    pub embeddings: Vec<f32>,
+    stored: Vec<Scores>,
+}
+
+impl History {
+    pub fn advance(&mut self, fresh: &[f32], probabilities: &[f32], silence: &[f32]) {
+        // Scores of compressed frames stay fixed. Re-score FIFO frames
+        // together with the new chunk, pooling eight 10 ms predictions.
+        let previous = self.stored.len();
+        let count = self.embeddings.len() / WIDTH + CHUNK - FIFO;
+        let mut pooled = std::mem::take(&mut self.stored);
+        for frames in probabilities[previous * 64..count * 64].chunks_exact(64) {
+            let mut row = [0.; 8];
+            for frame in frames.chunks_exact(8) {
+                for (score, p) in row.iter_mut().zip(frame) {
+                    *score += p * 0.125;
+                }
+            }
+            pooled.push(row);
+        }
+        let mut source = std::mem::take(&mut self.embeddings);
+        source.extend_from_slice(&fresh[..CHUNK * WIDTH]);
+        let mut next = Vec::with_capacity((CACHE + FIFO) * WIDTH);
+        self.stored.reserve(CACHE);
+        for frame in select(&pooled) {
+            if frame < count {
+                next.extend_from_slice(&source[frame * WIDTH..(frame + 1) * WIDTH]);
+                self.stored.push(pooled[frame]);
+            } else {
+                next.extend_from_slice(silence);
+                self.stored.push([0.; 8]);
+            }
+        }
+        next.extend_from_slice(&source[count * WIDTH..]);
+        self.embeddings = next;
+    }
+}
+
+// Rank speaker-specific evidence independently before selecting globally.
+// A forced separator follows each channel. Fill unused slots with silence.
+fn select(rows: &[Scores]) -> Vec<usize> {
+    let end = rows.len();
+    let mut channels: [Vec<(f32, usize)>; 8] = std::array::from_fn(|_| Vec::new());
+    for (i, row) in rows.iter().enumerate() {
+        let complement = row.map(|p| (1. - p).max(0.25).ln());
+        let sum = complement.iter().sum::<f32>();
+        for (s, &p) in row.iter().enumerate() {
+            if p > 0.5 {
+                channels[s].push((p.ln() - complement[s] + sum + LN_2, i));
+            }
+        }
+    }
+    let mut ranked = Vec::new();
+    for (s, mut scores) in channels.into_iter().enumerate() {
+        if scores.iter().filter(|(score, _)| *score > 0.).count() >= 16 {
+            scores.retain(|(score, _)| *score > 0.);
+        }
+        for (score, i) in &mut scores {
+            if *i >= CACHE {
+                *score += 0.05;
+            }
+        }
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.push((f32::INFINITY, s, end));
+        for (rank, (score, i)) in scores.into_iter().enumerate() {
+            let boost = match rank {
+                0..24 => 3. * LN_2,
+                24..48 => LN_2,
+                _ => 0.,
+            };
+            ranked.push((score + boost, s, i));
+        }
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    ranked.truncate(CACHE);
+    ranked.sort_unstable_by_key(|&(_, s, i)| (s, i));
+    let mut indices: Vec<_> = ranked.into_iter().map(|(_, _, i)| i).collect();
+    indices.resize(CACHE, end);
+    indices
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_excludes_lookahead_and_keeps_fifo_order() {
+        let mut h = History::default();
+        for offset in [0, CHUNK, 2 * CHUNK] {
+            let fresh: Vec<_> = (offset..offset + CHUNK + RIGHT)
+                .flat_map(|i| std::iter::repeat_n(i as f32, WIDTH))
+                .collect();
+            let probs = vec![0.; (h.embeddings.len() / WIDTH + CHUNK + RIGHT) * 64];
+            h.advance(&fresh, &probs, &[-1.; WIDTH]);
+            assert_eq!(h.embeddings.len(), (CACHE + FIFO) * WIDTH);
+            assert!(h.embeddings[..CACHE * WIDTH].iter().all(|&x| x == -1.));
+            assert_eq!(
+                &h.embeddings[CACHE * WIDTH..],
+                &fresh[(CHUNK - FIFO) * WIDTH..CHUNK * WIDTH]
+            );
+        }
+    }
+    #[test]
+    fn evidence_grouped_by_channel_with_silence() {
+        let mut rows = [[0.; 8]; 300];
+        rows[27][0] = 0.9;
+        rows[2][1] = 0.8;
+        rows[1][1] = 0.5;
+        assert_eq!(&select(&rows)[..4], &[27, 300, 2, 300]);
+    }
+}

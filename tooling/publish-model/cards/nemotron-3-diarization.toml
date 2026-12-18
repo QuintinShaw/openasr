@@ -1,0 +1,35 @@
+pipeline_tag = "speaker-diarization"
+import_command = "python3 tooling/nemotron/convert_nemotron.py --source nemotron-3-diarization-bf16.gguf --out nemotron-3-diarization-fp16.oasr --quant fp16"
+local_quickstart = """
+# Local candidate only. Use a compatible CLI and an installed ASR model.
+export OPENASR_NEMOTRON_PACK="$PWD/nemotron-3-diarization-fp16.oasr"
+openasr verify "$OPENASR_NEMOTRON_PACK"
+openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize --speaker-segmenter nemotron-3-diarization
+"""
+tagline = "Nemotron 3 Diarization for local recordings"
+highlights = [
+  "**Speaker turns** — Sortformer tracks up to 8 speakers, including overlap.",
+  "**Anonymous mode** — Local speaker labels require no voice enrollment or speaker embedder.",
+  "**Local candidate** — FP16 projections are converted from the audio.cpp BF16 export.",
+]
+intro = """
+Select this pack explicitly for local files. It produces speaker activity.
+Transcription requires a separate ASR model. Voice ID matching additionally
+requires a speaker embedder and enough clean speech.
+"""
+acknowledgement = """
+NVIDIA trained [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization).
+The OpenASR candidate uses the audio.cpp BF16 GGUF conversion, renames tensors,
+omits the extra auxiliary head and stores projection matrices as FP16.
+See the [OpenMDW 1.1 terms](https://openmdw.ai/license/1-1/).
+"""
+
+[prose_locales."zh-CN"]
+tagline = "Nemotron 3 Diarization 本地录音说话人区分"
+highlights = [
+  "**说话人时间线** — Sortformer 最多区分 8 人，支持重叠语音。",
+  "**匿名模式** — 录音内的说话人标签无需注册声纹或加载声纹模型。",
+  "**本地候选包** — FP16 投影权重由 audio.cpp 的 BF16 导出文件转换而来。",
+]
+
+source_sha256 = "f0f382395006525be02b676cb5ff3d750d5c3533a9348ab55697c7a53b9d2b3e"

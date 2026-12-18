@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import struct
 import tempfile
 import unittest
 from pathlib import Path
 
+from _catalog import load
 from materialize_result_sidecars import (
     ResultSidecarError,
     build_sidecar,
@@ -162,6 +165,66 @@ class MaterializeResultSidecarsTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ResultSidecarError, "legacy qwen"):
             build_sidecar(MODEL, "fp16", pack)
+
+    def test_nemotron_sidecar_binds_candidate_provenance(self) -> None:
+        model = "nemotron-3-diarization"
+        entry = load()[model]
+        fields = {
+            "general.architecture": model,
+            "openasr.model.id": model,
+            "openasr.model.family": "nemotron-diarization",
+            "openasr.quantization": "fp16",
+            "openasr.source.name": entry["upstream_repo"],
+            "openasr.source.revision": entry["source_revision"],
+            "openasr.source.sha256": entry["source_sha256"],
+            "openasr.license.name": "OpenMDW-1.1",
+            "openasr.license.source": entry["license_source"],
+        }
+        candidate = self.root / f"{model}.oasr"
+        header = b"GGUF" + struct.pack("<IQQ", 3, 360, len(fields))
+        for key, value in fields.items():
+            header += struct.pack("<Q", len(key)) + key.encode()
+            header += struct.pack("<IQ", 8, len(value)) + value.encode()
+        candidate.write_bytes(header)
+        self.assertEqual(build_sidecar(model, "fp16", candidate)["model"], model)
+        with self.assertRaises(ResultSidecarError):
+            build_sidecar(model, "q8_0", candidate)
+        for field in ("openasr.source.sha256", "openasr.license.name", "openasr.quantization"):
+            value = fields[field].encode()
+            candidate.write_bytes(header.replace(value, b"x" * len(value)) + value)
+            with self.assertRaisesRegex(ResultSidecarError, field):
+                build_sidecar(model, "fp16", candidate)
+
+        # All of the original pairs still occur as bytes in these forged
+        # headers. Only top-level, unique and correctly typed values count.
+        key = b"openasr.source.sha256"
+        prefix = struct.pack("<Q", len(key)) + key
+        digest = entry["source_sha256"].encode()
+        pair = prefix + struct.pack("<IQ", 8, len(digest)) + digest
+        nested = struct.pack("<Q", 4) + b"note" + struct.pack("<IQ", 8, len(pair)) + pair
+        extra = header[:16] + struct.pack("<Q", len(fields) + 1) + header[24:]
+        cases = {
+            "duplicate": extra + pair,
+            "nested": header.replace(pair, nested),
+            "wrong_type": extra.replace(pair, prefix + struct.pack("<II", 4, 0)) + nested,
+            "array": header.replace(pair, prefix + struct.pack("<I", 9) + pair),
+            "trailing": header.replace(pair, b"") + nested + pair,
+            "truncated": header[:-1],
+            "key_length": header[:24] + struct.pack("<Q", 2**64 - 1) + header[32:],
+            "count": header[:16] + struct.pack("<Q", 2**64 - 1) + header[24:],
+            "version": header[:4] + struct.pack("<I", 2) + header[8:],
+        }
+        for label, malformed in cases.items():
+            with self.subTest(label=label), self.assertRaises(ResultSidecarError):
+                candidate.write_bytes(malformed)
+                build_sidecar(model, "fp16", candidate)
+
+    @unittest.skipUnless(os.getenv("OPENASR_NEMOTRON_PACK"), "local FP16 candidate required")
+    def test_nemotron_real_candidate_sidecar(self) -> None:
+        candidate = Path(os.environ["OPENASR_NEMOTRON_PACK"])
+        result = build_sidecar("nemotron-3-diarization", "fp16", candidate)
+        self.assertEqual(result["size_bytes"], candidate.stat().st_size)
+        self.assertEqual(result["quant"], "fp16")
 
     def test_diarizen_sidecar_requires_pinned_license_provenance(self) -> None:
         model = "diarizen-large-s80-v2"

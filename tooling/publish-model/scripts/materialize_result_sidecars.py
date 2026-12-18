@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import struct
 import sys
 from pathlib import Path
 from typing import Iterable
@@ -112,6 +114,65 @@ def result_path(repo_root: Path, model: str, quant: str) -> Path:
     return repo_root / "tmp" / "publish" / model / "packs" / f"{model}.{quant}.result.json"
 
 
+def validate_nemotron_header(pack: Path, quant: str) -> None:
+    # A local comparison pack (BF16 or NVIDIA Q8_0) cannot stand in for the
+    # FP16 candidate. Match typed GGUF metadata pairs, including string sizes.
+    # Full tensor validation remains the CLI verifier's responsibility.
+    entry = load_publish_catalog()["nemotron-3-diarization"]
+    if quant not in entry["quants"]:
+        raise ResultSidecarError(f"undeclared Nemotron candidate quant: {quant}")
+    fields = {
+        "general.architecture": entry["registry_id"],
+        "openasr.model.id": entry["registry_id"],
+        "openasr.model.family": entry["family"],
+        "openasr.quantization": quant,
+        "openasr.source.name": entry["upstream_repo"],
+        "openasr.source.revision": entry["source_revision"],
+        "openasr.source.sha256": entry["source_sha256"],
+        "openasr.license.name": entry["license_name"],
+        "openasr.license.source": entry["license_source"],
+    }
+    # The pinned converter emits GGUF v3 with only STRING and UINT32
+    # metadata. Bound both bytes and iterations independently of file claims.
+    metadata_limit = 16 * 1024
+    with pack.open("rb") as handle:
+        header = io.BytesIO(handle.read(metadata_limit))
+
+    def read(size: int) -> bytes:
+        if size > metadata_limit:
+            raise ResultSidecarError(f"oversized Nemotron GGUF string: {pack}")
+        data = header.read(size)
+        if len(data) != size:
+            raise ResultSidecarError(f"truncated or oversized Nemotron GGUF metadata: {pack}")
+        return data
+
+    def string() -> str:
+        (length,) = struct.unpack("<Q", read(8))
+        try:
+            return read(length).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ResultSidecarError(f"invalid Nemotron GGUF UTF-8: {pack}") from exc
+
+    magic, version, tensors, count = struct.unpack("<4sIQQ", read(24))
+    if (magic, version, tensors) != (b"GGUF", 3, 360) or count > 64:
+        raise ResultSidecarError(f"invalid Nemotron GGUF header: {pack}")
+    metadata: dict[str, str | int] = {}
+    for _ in range(count):
+        key = string()
+        if not key or key in metadata:
+            raise ResultSidecarError(f"empty or duplicate Nemotron GGUF key: {pack}")
+        (kind,) = struct.unpack("<I", read(4))
+        if kind == 8:
+            metadata[key] = string()
+        elif kind == 4:
+            metadata[key] = struct.unpack("<I", read(4))[0]
+        else:
+            raise ResultSidecarError(f"unsupported Nemotron GGUF metadata type {kind}: {pack}")
+    for key, value in fields.items():
+        if metadata.get(key) != value:
+            raise ResultSidecarError(f"missing or invalid Nemotron {key}: {pack}")
+
+
 def build_sidecar(model: str, quant: str, pack: Path) -> dict:
     if quant not in QUANT_METADATA:
         raise ResultSidecarError(f"unsupported quant id: {quant}")
@@ -125,6 +186,8 @@ def build_sidecar(model: str, quant: str, pack: Path) -> dict:
     if size <= 0:
         raise ResultSidecarError(f"pack is empty: {pack}")
     validate_pack_runtime_metadata(model, pack)
+    if model == "nemotron-3-diarization":
+        validate_nemotron_header(pack, quant)
     return {
         "model": model,
         "quant": quant,

@@ -295,6 +295,21 @@ const AUX_PACK_DESCRIPTORS: &[AuxPackDescriptor] = &[
         validate: validate_pyannote,
     },
     AuxPackDescriptor {
+        architecture_id: crate::diarize::nemotron::pack::ARCH,
+        catalog_family_id: crate::diarize::nemotron::pack::FAMILY,
+        kind: AuxPackKind::Diarization,
+        execution_policy: AuxiliaryExecutionPolicy::RequestScoped {
+            capabilities: AUX_CPU_AND_FULL_DEVICE_EXECUTION,
+            auto_gpu_policy: AutoGpuPolicy::AllBackends,
+        },
+        ownership: AuxiliaryRuntimeOwnership::AdmittedPinnedActor,
+        quantization_classification:
+            crate::models::pack_quant::TensorQuantizationContract::EntireAcousticPack {
+                model_architecture: crate::diarize::nemotron::pack::ARCH,
+            },
+        validate: crate::diarize::nemotron::pack::validate_pack,
+    },
+    AuxPackDescriptor {
         architecture_id: crate::diarize::segment::DIARIZEN_GGML_ARCHITECTURE_ID,
         catalog_family_id: "diarizen-segmentation",
         kind: AuxPackKind::Diarization,

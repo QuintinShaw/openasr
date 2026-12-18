@@ -34,6 +34,34 @@ unless you request a different model or a specific language. Add
 before asking for approval. Use `--offline` to prevent downloads or `--yes`
 to approve automatic downloads. Restricted licenses require separate consent.
 
+### Anonymous file diarization
+
+Nemotron is an optional, unpublished file diarizer. For local evaluation,
+follow the [offline conversion steps](../tooling/nemotron/README.md) and set
+`OPENASR_NEMOTRON_PACK` to the resulting `.oasr` file. Use an ASR model
+without in-decoder speaker separation. Install the forced aligner for
+models without native word timestamps. Even with native timestamps, a
+coarse segment spanning multiple speakers can require alignment after
+decoding. With Whisper Small and the aligner installed, run
+
+```bash
+openasr transcribe audio.wav -m whisper-small --anonymous-diarize --speaker-segmenter nemotron-3-diarization --offline
+```
+
+Rust callers matching `VoiceIdSegmenterPreference` exhaustively must handle
+the new `Nemotron` variant. The automatic selection is unchanged.
+
+Nemotron detects up to eight speakers automatically. Omit `--speakers`.
+Anonymous Nemotron labels require no voice embedder. Use `--diarize` instead
+to match locally enrolled voices with an installed speaker embedder.
+
+For local file uploads to `/v1/audio/transcriptions`, set
+`anonymous_diarize=true` and `speaker_segmenter=nemotron-3-diarization`.
+Use only one of `anonymous_diarize` and `diarize`. Explicit vector export
+(`return_speaker_embeddings=true` with `response_format=verbose_json`)
+requires a speaker embedder and sufficient clean speech from each speaker.
+Remote device tokens cannot request vectors or override the host diarizer.
+
 ## 3. Pick a model, a format, an output
 
 ```bash

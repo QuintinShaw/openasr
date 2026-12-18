@@ -213,6 +213,12 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     ),
     (
         ResidentSurface::Auxiliary,
+        "diarize/nemotron/policy.rs",
+        "PinnedRuntimeActor",
+        ResidentSiteStatus::Active,
+    ),
+    (
+        ResidentSurface::Auxiliary,
         "diarize/segment/policy_runtime.rs",
         "AuxiliaryRuntimeCacheKey",
         ResidentSiteStatus::Active,
@@ -243,6 +249,9 @@ const LEASE_CONSTRUCTION_METHODS: &[&str] = &[
 const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("diarize/embed/policy_family.rs", "try_allocate"),
     ("diarize/external.rs", "try_reserve_invocation"),
+    ("diarize/nemotron/mod.rs", "try_reserve_invocation"),
+    ("diarize/nemotron/policy.rs", "try_reserve_invocation"),
+    ("diarize/nemotron/policy.rs", "try_allocate_transaction"),
     (
         "diarize/segment/diarizen/runtime.rs",
         "try_allocate_transaction",
@@ -790,6 +799,7 @@ fn auxiliary_resident_footprints_are_complete() {
         "redimnet2",
         "pyannote-segmentation",
         "diarizen-segmentation",
+        "nemotron-diarization",
         "firered-punc",
         "qwen3-forced-aligner",
     ] {
@@ -1140,6 +1150,10 @@ fn k4_persistent_auxiliary_families_reference_their_declared_owner_shape() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     for (relative, required) in [
         ("diarize/embed/policy_family.rs", "AuxiliaryRuntimeCacheKey"),
+        (
+            "diarize/nemotron/policy.rs",
+            "AuxiliaryPinnedRuntimeCacheKey",
+        ),
         (
             "diarize/segment/policy_runtime.rs",
             "AuxiliaryRuntimeCacheKey",

@@ -20,6 +20,7 @@ from _file_loaders import load_toml
 
 EXPECTED_CAPABILITY_PACKS = {
     "diarizen-large-s80-v2": "speaker-segmenter",
+    "nemotron-3-diarization": "speaker-segmenter",
     "firered-punc": "punctuation-restorer",
     "pyannote-segmentation-3.0": "speaker-segmenter",
     "qwen3-forced-aligner-0.6b": "forced-aligner",
@@ -35,6 +36,7 @@ EXPECTED_CAPABILITY_PACKS = {
 # firered-punc serves the punctuation feature (CATALOG_FEATURE_PUNCTUATION).
 EXPECTED_CAPABILITY_FEATURES = {
     "diarizen-large-s80-v2": "speaker-diarization",
+    "nemotron-3-diarization": "speaker-diarization",
     "firered-punc": "punctuation",
     "pyannote-segmentation-3.0": "speaker-diarization",
     "qwen3-forced-aligner-0.6b": "word-timestamps",

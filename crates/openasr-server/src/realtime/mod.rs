@@ -186,8 +186,8 @@ pub(crate) async fn stream_transcription(
             "The 'stream' form field is not supported. SSE streaming on this server is the OpenASR realtime protocol, enabled with the '?stream=true' query parameter, and does not emit OpenAI transcript.text.* events -- OpenAI SDK stream=True calls cannot parse it. Retry without 'stream' for a complete response, or POST to /v1/audio/transcriptions?stream=true and handle OpenASR realtime events.".to_string(),
         ));
     }
-    super::apply_transcription_preferences(
-        &mut parsed.request,
+    parsed.apply_transcription_preferences(
+        remote_compute_client,
         super::load_transcription_preferences(&home).as_ref(),
     )?;
     if let Some(task) = task_override {

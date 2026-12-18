@@ -956,6 +956,8 @@ pub(crate) const REDIMNET_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
 pub(crate) const PYANNOTE_SEGMENT_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
+pub(crate) const NEMOTRON_DIARIZATION_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
 pub(crate) const DIARIZEN_SEGMENT_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
 pub(crate) const FIRERED_PUNC_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
@@ -1019,6 +1021,10 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
     ("redimnet2", REDIMNET_RESIDENT_FOOTPRINT),
     ("pyannote-segmentation", PYANNOTE_SEGMENT_RESIDENT_FOOTPRINT),
     ("diarizen-segmentation", DIARIZEN_SEGMENT_RESIDENT_FOOTPRINT),
+    (
+        crate::diarize::nemotron::pack::FAMILY,
+        NEMOTRON_DIARIZATION_RESIDENT_FOOTPRINT,
+    ),
     ("firered-punc", FIRERED_PUNC_RESIDENT_FOOTPRINT),
     (
         "qwen3-forced-aligner",

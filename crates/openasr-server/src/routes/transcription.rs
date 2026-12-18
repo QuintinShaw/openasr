@@ -1303,8 +1303,8 @@ async fn run_offline_transcription(
             "The 'stream' form field is not supported. SSE streaming on this server is the OpenASR realtime protocol, enabled with the '?stream=true' query parameter, and does not emit OpenAI transcript.text.* events -- OpenAI SDK stream=True calls cannot parse it. Retry without 'stream' for a complete response, or POST to /v1/audio/transcriptions?stream=true and handle OpenASR realtime events.".to_string(),
         ));
     }
-    apply_transcription_preferences(
-        &mut parsed.request,
+    parsed.apply_transcription_preferences(
+        remote_compute_client,
         load_transcription_preferences(&home).as_ref(),
     )?;
     // The translations alias forces translate over the body/preferences.
@@ -1624,6 +1624,7 @@ pub(crate) fn apply_remote_compute_client_request_policy(request: &mut Transcrip
         request.voice_id = false;
         request.anonymous_diarize = true;
     }
+    request.voice_id_segmenter = Default::default();
     request.inference_threads = None;
     request.execution_target = None;
 }
@@ -1697,7 +1698,7 @@ pub(crate) fn record_file_transcription_history(
             }),
             duration_seconds: transcription_duration_seconds(transcription),
             output_format: Some(output_format),
-            diarization_active: Some(request.voice_id),
+            diarization_active: Some(request.voice_id || request.anonymous_diarize),
             provenance: Some(DaemonHistoryProvenance::Recorded),
             // Persist the per-segment timing so exports can rebuild SRT/VTT/JSON
             // later; the store derives the advertised `formats` from these so we
@@ -1732,6 +1733,7 @@ pub(crate) struct TranscriptionQuery {
 }
 
 pub(crate) struct ParsedTranscriptionRequest {
+    speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     pub(crate) request: TranscriptionRequest,
     pub(crate) response_format: ResponseFormat,
     /// Optional client-supplied id for this transcription. When present, the
@@ -1750,6 +1752,22 @@ pub(crate) struct ParsedTranscriptionRequest {
     pub(crate) _uploaded_file: tempfile::TempPath,
 }
 
+impl ParsedTranscriptionRequest {
+    pub(crate) fn apply_transcription_preferences(
+        &mut self,
+        remote_compute_client: bool,
+        preferences: Option<&openasr_core::config::Preferences>,
+    ) -> Result<(), ApiError> {
+        apply_transcription_preferences(&mut self.request, preferences)?;
+        // Explicit Auto is a local choice. Only omission inherits the daemon
+        // default. Paired devices always use the daemon's segmenter policy.
+        if !remote_compute_client && let Some(segmenter) = self.speaker_segmenter {
+            self.request.voice_id_segmenter = segmenter;
+        }
+        Ok(())
+    }
+}
+
 struct TranscriptionRequestBuilder {
     file_name: Option<String>,
     saw_file: bool,
@@ -1765,6 +1783,8 @@ struct TranscriptionRequestBuilder {
     /// Optional request-layer timeline precision (`auto` / `always` / `off`).
     timeline_precision: Option<openasr_core::TimelinePrecisionPolicy>,
     diarize: bool,
+    anonymous_diarize: bool,
+    speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     return_speaker_embeddings: bool,
     speakers: Option<u8>,
     punctuate: bool,
@@ -1799,6 +1819,8 @@ impl Default for TranscriptionRequestBuilder {
             timestamp_granularities: Vec::new(),
             timeline_precision: None,
             diarize: false,
+            anonymous_diarize: false,
+            speaker_segmenter: None,
             return_speaker_embeddings: false,
             speakers: None,
             // Auto-on, mirroring `TranscriptionRequest::new`'s default: this
@@ -1869,6 +1891,18 @@ impl TranscriptionRequestBuilder {
             "diarize" => {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
                 self.diarize = parse_bool_field("diarize", &value)?;
+            }
+            "anonymous_diarize" => {
+                let value = field.text().await.map_err(ApiError::Multipart)?;
+                self.anonymous_diarize = parse_bool_field("anonymous_diarize", &value)?;
+            }
+            "speaker_segmenter" => {
+                let value = field.text().await.map_err(ApiError::Multipart)?;
+                self.speaker_segmenter = Some(
+                    serde_json::from_value(serde_json::Value::String(value)).map_err(|_| {
+                        ApiError::BadRequest("Unknown speaker_segmenter.".to_string())
+                    })?,
+                );
             }
             "return_speaker_embeddings" => {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
@@ -1981,6 +2015,8 @@ impl TranscriptionRequestBuilder {
             timestamp_granularities,
             timeline_precision,
             diarize,
+            anonymous_diarize,
+            speaker_segmenter,
             return_speaker_embeddings,
             speakers,
             punctuate,
@@ -2001,14 +2037,24 @@ impl TranscriptionRequestBuilder {
 
         validate_timestamp_granularities(&timestamp_granularities)?;
 
-        if speakers.is_some() && !diarize {
+        if diarize && anonymous_diarize {
             return Err(ApiError::BadRequest(
-                "Form field speakers requires diarize=true.".to_string(),
+                "Choose either diarize or anonymous_diarize.".to_string(),
             ));
         }
-        if return_speaker_embeddings && !diarize {
+        if speaker_segmenter.is_some() && !diarize && !anonymous_diarize {
             return Err(ApiError::BadRequest(
-                "Form field return_speaker_embeddings requires diarize=true.".to_string(),
+                "speaker_segmenter requires diarize=true or anonymous_diarize=true.".to_string(),
+            ));
+        }
+        if speakers.is_some() && !diarize && !anonymous_diarize {
+            return Err(ApiError::BadRequest(
+                "Form field speakers requires diarize=true or anonymous_diarize=true.".to_string(),
+            ));
+        }
+        if return_speaker_embeddings && !diarize && !anonymous_diarize {
+            return Err(ApiError::BadRequest(
+                "Form field return_speaker_embeddings requires diarize=true or anonymous_diarize=true.".to_string(),
             ));
         }
         if return_speaker_embeddings && response_format != ResponseFormat::VerboseJson {
@@ -2097,6 +2143,7 @@ impl TranscriptionRequestBuilder {
             .with_needs_subtitle_export(needs_subtitle_export)
             .with_display_file_name(file_name)
             .with_voice_id(diarize)
+            .with_anonymous_diarize(anonymous_diarize)
             .with_diarize_speakers(speakers)
             .with_return_speaker_embeddings(return_speaker_embeddings)
             .with_punctuation(punctuate);
@@ -2105,6 +2152,7 @@ impl TranscriptionRequestBuilder {
         }
 
         Ok(ParsedTranscriptionRequest {
+            speaker_segmenter,
             request,
             response_format,
             transcription_id,
@@ -2571,6 +2619,7 @@ mod active_transcription_cleanup_tests {
         let mut request =
             openasr_core::TranscriptionRequest::new("fixtures/jfk.wav", "whisper-tiny")
                 .with_voice_id(true)
+                .with_voice_id_segmenter(openasr_core::config::VoiceIdSegmenterPreference::Nemotron)
                 .with_diarize_speakers(Some(2))
                 .with_return_speaker_embeddings(true)
                 .with_inference_threads(Some(8))
@@ -2578,6 +2627,10 @@ mod active_transcription_cleanup_tests {
         super::apply_remote_compute_client_request_policy(&mut request);
         assert!(!request.voice_id);
         assert!(request.anonymous_diarize);
+        assert_eq!(
+            request.voice_id_segmenter,
+            openasr_core::config::VoiceIdSegmenterPreference::Auto
+        );
         assert_eq!(request.diarize_speakers, Some(2));
         assert!(
             request.return_speaker_embeddings,
@@ -3427,6 +3480,16 @@ mod native_runtime_tests {
     /// goes through -- so the resulting `ParsedTranscriptionRequest.request.input_path`
     /// reflects exactly what the server would hand to `prepare_audio_input`.
     async fn parse_uploaded_file(file_name: &str, bytes: &[u8]) -> ParsedTranscriptionRequest {
+        parse_uploaded_file_with_fields(file_name, bytes, &[])
+            .await
+            .unwrap()
+    }
+
+    async fn parse_uploaded_file_with_fields(
+        file_name: &str,
+        bytes: &[u8],
+        fields: &[(&str, &str)],
+    ) -> Result<ParsedTranscriptionRequest, super::ApiError> {
         let boundary = "openasr-extension-test-boundary";
         let mut body = Vec::new();
         body.extend_from_slice(
@@ -3436,6 +3499,9 @@ mod native_runtime_tests {
             .as_bytes(),
         );
         body.extend_from_slice(bytes);
+        for (key, value) in fields {
+            body.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}").as_bytes());
+        }
         body.extend_from_slice(
             format!(
                 "\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n--{boundary}--\r\n"
@@ -3455,9 +3521,73 @@ mod native_runtime_tests {
             .await
             .expect("a well-formed multipart body must extract");
 
-        parse_transcription_multipart(Ok(multipart), openasr_core::BackendKind::Mock, None)
+        parse_transcription_multipart(Ok(multipart), openasr_core::BackendKind::Mock, None).await
+    }
+
+    #[tokio::test]
+    async fn explicit_auto_overrides_the_host_only_for_local_file_uploads() {
+        use openasr_core::config::{Preferences, VoiceIdSegmenterPreference::*};
+        let host = Preferences {
+            voice_id_segmenter: Nemotron,
+            ..Default::default()
+        };
+        for (choice, remote, expected) in [
+            (None, false, Nemotron),
+            (Some("auto"), false, Auto),
+            (Some("auto"), true, Nemotron),
+            (Some("segmentation_3_0"), true, Nemotron),
+        ] {
+            let mut fields = vec![("anonymous_diarize", "true")];
+            if let Some(choice) = choice {
+                fields.push(("speaker_segmenter", choice));
+            }
+            let mut parsed = parse_uploaded_file_with_fields("sample.wav", b"test", &fields)
+                .await
+                .unwrap();
+            if remote {
+                super::apply_remote_compute_client_request_policy(&mut parsed.request);
+            }
+            parsed
+                .apply_transcription_preferences(remote, Some(&host))
+                .unwrap();
+            assert_eq!(parsed.request.voice_id_segmenter, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_nemotron_request_survives_daemon_defaults_without_name_lookup() {
+        let mut parsed = parse_uploaded_file_with_fields(
+            "sample.wav",
+            b"test",
+            &[
+                ("anonymous_diarize", "true"),
+                ("speaker_segmenter", "nemotron-3-diarization"),
+                ("response_format", "verbose_json"),
+                ("return_speaker_embeddings", "true"),
+            ],
+        )
+        .await
+        .unwrap();
+        parsed
+            .apply_transcription_preferences(false, Some(&Default::default()))
+            .unwrap();
+        assert_eq!(
+            parsed.request.voice_id_segmenter,
+            openasr_core::config::VoiceIdSegmenterPreference::Nemotron
+        );
+        assert!(parsed.request.anonymous_diarize);
+        assert!(!parsed.request.voice_id);
+        assert!(parsed.request.return_speaker_embeddings);
+        assert!(super::reject_device_token_speaker_embeddings(&parsed.request, true).is_err());
+        assert!(
+            parse_uploaded_file_with_fields(
+                "sample.wav",
+                b"test",
+                &[("anonymous_diarize", "true"), ("diarize", "true")]
+            )
             .await
-            .expect("a multipart body with valid file+model fields must parse")
+            .is_err()
+        );
     }
 
     /// Regression test for the "the file has no extension" report that was a

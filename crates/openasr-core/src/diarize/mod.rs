@@ -36,6 +36,7 @@ pub(crate) mod debug;
 pub mod embed;
 pub mod enrollment;
 pub(crate) mod external;
+pub mod nemotron;
 mod pack;
 pub mod pipeline;
 pub mod segment;

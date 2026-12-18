@@ -244,6 +244,7 @@ pub(crate) fn ensure_asr_model_installed(
     config: &OpenAsrConfig,
     consent: &PullConsent,
     requirements: openasr_core::RecordingRequirements,
+    anonymous: bool,
     json: bool,
 ) -> Result<()> {
     let home = openasr_home()?;
@@ -336,7 +337,7 @@ pub(crate) fn ensure_asr_model_installed(
         .iter()
         .find(|m| m.id == resolved.model_id && m.kind == openasr_core::CatalogModelKind::AsrModel)
         .context("The selected pack is not a transcription model")?;
-    let missing = requirements.missing(None, Some(asr))?;
+    let missing = requirements.missing_for_recording(None, Some(asr), anonymous)?;
     if !preview && !consent.assume_yes && model.is_none() && packs.is_empty() {
         crate::recommend_cli::show_bootstrap_cost(native_execution_services, &catalog, &resolved);
     }
@@ -348,6 +349,7 @@ pub(crate) fn ensure_asr_model_installed(
         &catalog,
         Some(resolved),
         missing,
+        requirements.segmenter,
         json,
     )
 }
@@ -373,6 +375,7 @@ pub(crate) fn ensure_recording_packs(
     backend: openasr_core::BackendKind,
     path: Option<&Path>,
     requirements: openasr_core::RecordingRequirements,
+    anonymous: bool,
     consent: &PullConsent,
     json: bool,
 ) -> Result<()> {
@@ -381,9 +384,10 @@ pub(crate) fn ensure_recording_packs(
             backend,
             path,
             requirements,
+            anonymous,
         );
     }
-    let missing = requirements.missing(path, None)?;
+    let missing = requirements.missing_for_recording(path, None, anonymous)?;
     if missing.is_empty() {
         return Ok(());
     }
@@ -402,9 +406,10 @@ pub(crate) fn ensure_recording_packs(
         &catalog,
         None,
         missing,
+        requirements.segmenter,
         json,
     )?;
-    crate::native_segment_cli::ensure_diarization_supported(backend, path, requirements)
+    crate::native_segment_cli::ensure_diarization_supported(backend, path, requirements, anonymous)
 }
 
 fn download_plan(
@@ -415,6 +420,7 @@ fn download_plan(
     catalog: &ModelCatalog,
     primary: Option<ResolvedCatalogPull>,
     missing: Vec<openasr_core::CatalogCapabilityRole>,
+    segmenter: openasr_core::config::VoiceIdSegmenterPreference,
     json: bool,
 ) -> Result<()> {
     if missing.contains(&openasr_core::CatalogCapabilityRole::ForcedAligner)
@@ -432,6 +438,41 @@ fn download_plan(
     );
     let mut plan: Vec<_> = primary.into_iter().collect();
     for role in missing {
+        if role == openasr_core::CatalogCapabilityRole::SpeakerSegmenter
+            && segmenter == openasr_core::config::VoiceIdSegmenterPreference::Nemotron
+        {
+            // The default capability resolver intentionally picks the legacy
+            // segmenter. Never download that in response to a Nemotron request.
+            const ID: &str = "nemotron-3-diarization";
+            let model = catalog
+                .models
+                .iter()
+                .find(|m| {
+                    m.id == ID
+                        && m.kind == openasr_core::CatalogModelKind::CapabilityPack
+                        && m.capability.as_ref().is_some_and(|c| c.role == role)
+                })
+                .ok_or_else(|| {
+                    CliExit::new(
+                        ExitCode::ModelNotInstalled,
+                        format!("{title}: {ID} is unavailable in this catalog"),
+                    )
+                })?;
+            let resolved = resolve_catalog_pull_with_profile(
+                catalog,
+                &CatalogPullRequest {
+                    reference: model.id.clone(),
+                    quant: None,
+                    size: None,
+                },
+                None,
+            )?;
+            if resolved.model_id != model.id || resolved.quant != model.recommended_quant {
+                bail!("Inconsistent catalog selection for {ID}");
+            }
+            plan.push(resolved);
+            continue;
+        }
         plan.push(catalog.resolve_recording_pack(role).map_err(|error| {
             CliExit::new(ExitCode::ModelNotInstalled, format!("{title}: {error}"))
         })?);

@@ -69,6 +69,9 @@ pub fn segmenter_pack_installed() -> bool {
 pub(crate) fn selected_segmenter_pack(
     preference: VoiceIdSegmenterPreference,
 ) -> Option<(SegmenterProvider, PathBuf)> {
+    if preference == VoiceIdSegmenterPreference::Nemotron {
+        return None;
+    }
     if preference == VoiceIdSegmenterPreference::Auto
         && let Some(path) = super::diarizen::diarizen_pack_path()
     {

@@ -75,6 +75,14 @@ class ManifestPublicGateTest(unittest.TestCase):
         finally:
             _manifest.REPO_ROOT = old_root
 
+    def test_nemotron_remains_private_during_qualification(self) -> None:
+        model = "nemotron-3-diarization"
+        entry = _manifest.load_publish_catalog()[model]
+        self.assertIs(entry["release_public"], False)
+        self.assertEqual(entry["quants"], ["fp16"])
+        with self.assertRaises(SystemExit):
+            _manifest.ensure_release_public_allowed(model, entry, public=True)
+
     def test_build_catalog_model_emits_capability_pack_metadata(self) -> None:
         old_root = _manifest.REPO_ROOT
         model = "redimnet2-b6-cn"

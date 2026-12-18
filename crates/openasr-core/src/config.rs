@@ -79,11 +79,9 @@ pub struct Preferences {
     pub language: Option<String>,
     #[serde(default)]
     pub diarize: bool,
-    /// Global file-Voice-ID activity-model preference. This is persisted, not
-    /// a multipart/per-job picker. `Auto` resolves the preferred valid,
-    /// installed provider (DiariZen when available, otherwise
-    /// segmentation-3.0); `Segmentation3_0` explicitly pins the permissive
-    /// baseline.
+    /// File speaker separation preference, overridable per request.
+    /// Auto keeps DiariZen when available, otherwise segmentation-3.0.
+    /// Nemotron requires explicit selection and never falls back to Auto.
     #[serde(default)]
     pub voice_id_segmenter: VoiceIdSegmenterPreference,
     /// Global speaker-embedder preference. Default stays ReDimNet2-B6.
@@ -133,6 +131,8 @@ pub enum VoiceIdSegmenterPreference {
     Auto,
     #[serde(rename = "segmentation_3_0")]
     Segmentation3_0,
+    #[serde(rename = "nemotron-3-diarization")]
+    Nemotron,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
