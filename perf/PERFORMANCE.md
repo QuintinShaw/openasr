@@ -103,6 +103,24 @@ always wins. CPU stays the bit-exact parity reference -- Metal fp16 reproduces t
 golden transcript on the parity clip but is not itself the golden gate. Harness: the
 `dolphin_perf_ab` ignored test (`OPENASR_DOLPHIN_AB_BACKEND`/`_REUSE`/`_RUNS`).
 
+## Profiling X-ASR on a discrete GPU
+
+Time the normal run first. Use a separate process with
+`OPENASR_XASR_PROFILE=1` for diagnosis. Compare the first request with
+warmed requests in that same process, and check the short-audio receipt
+for actual compute placement. A fresh CLI process also pays startup costs
+that a warmed request avoids.
+
+- `runtime_checkout` includes acquiring or building the prepared runtime.
+  A build can include `encoder_weights` and `device_head_init`. A cache hit
+  can omit both.
+- On the resident encoder path, inspect `resident_reset` at a new generation,
+  then `resident_upload` and `resident_compute_readback` across chunks.
+  The last span includes waiting for the output on the host.
+- Sum repeated spans of the same stage within one request. Keep parent
+  and child spans separate. These are host elapsed times and include
+  synchronization. Use a device profiler to attribute time to kernels.
+
 ## Caveats
 
 - **Peak RSS is a process high-water mark** — isolated per entry via the
