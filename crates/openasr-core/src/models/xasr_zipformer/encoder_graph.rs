@@ -1585,6 +1585,7 @@ impl XasrZipformerEncoderGraph {
                 downsample_uploads,
                 out_combiner_uploads,
             } = session;
+            let upload_profile = xasr_encoder_profile_start();
             let needs_static_upload = !*static_uploaded;
             let graph = session.builder();
             map_ggml_stage(
@@ -1614,6 +1615,12 @@ impl XasrZipformerEncoderGraph {
                     upload_f32(graph, upload.scale, scale, "xasr_out_combiner_scale")?;
                 }
             }
+            xasr_encoder_profile_log(
+                "resident_upload",
+                upload_profile,
+                format_args!("static={needs_static_upload}"),
+            );
+            let compute_profile = xasr_encoder_profile_start();
             let computed = graph.compute_output_f32(
                 *output,
                 output_frames.checked_mul(*output_dim).ok_or_else(|| {
@@ -1624,6 +1631,11 @@ impl XasrZipformerEncoderGraph {
             );
             match computed {
                 Ok(output_rows) => {
+                    xasr_encoder_profile_log(
+                        "resident_compute_readback",
+                        compute_profile,
+                        format_args!(""),
+                    );
                     *static_uploaded = true;
                     reuse.active_bank = *write_bank;
                     reuse.expected_hop = next_hop;
@@ -2710,6 +2722,7 @@ struct XasrDeviceEncoderCacheArena {
 
 impl XasrDeviceEncoderCacheArena {
     fn reset_source_bank(&mut self) -> Result<(), GgmlCpuGraphError> {
+        let reset_profile = xasr_encoder_profile_start();
         let max_elements = self
             .layouts
             .iter()
@@ -2742,6 +2755,7 @@ impl XasrDeviceEncoderCacheArena {
         for (tensors, layout) in source.iter().copied().zip(self.layouts.iter().copied()) {
             zero_device_layer_cache_tensors(&mut self._arena, tensors, layout, &zeros)?;
         }
+        xasr_encoder_profile_log("resident_reset", reset_profile, format_args!("mode=upload"));
         Ok(())
     }
 }

@@ -269,7 +269,8 @@ pub(super) fn checkout_prepared_runtime(
     let graph_config = plan.graph_config;
     let preflight = preflight.clone();
     let pack_content_id = preflight.runtime_source.content_id().to_string();
-    pool.checkout_or_try_build_with(
+    let checkout_profile = xasr_profile_start();
+    let result = pool.checkout_or_try_build_with(
         plan.key,
         move || {
             let reader = build_runtime_tensor_reader_from_preflight(&preflight)
@@ -307,7 +308,9 @@ pub(super) fn checkout_prepared_runtime(
             }
         },
         |error| error.to_string(),
-    )
+    );
+    xasr_profile_log("runtime_checkout", checkout_profile, format_args!(""));
+    result
 }
 
 fn xasr_runtime_system_memory_quote(
@@ -516,8 +519,10 @@ impl XasrZipformerPreparedRuntime {
             parse_xasr_zipformer_execution_metadata(gguf_metadata).map_err(|e| e.to_string())?;
         let tokenizer = XasrZipformerTokenizer::from_metadata(gguf_metadata, metadata.blank_id)?;
         let backend = graph_config.backend;
+        let weights_profile = xasr_profile_start();
         let encoder_weights =
             load_xasr_encoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
+        xasr_profile_log("encoder_weights", weights_profile, format_args!(""));
         let mut retained = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         retained.add(
             metadata
@@ -563,8 +568,10 @@ impl XasrZipformerPreparedRuntime {
             XasrHeadPlan::Graph {
                 speculative_blank_batch,
             } => {
+                let head_profile = xasr_profile_start();
                 let device =
                     XasrDeviceHead::new(reader, &metadata, backend, speculative_blank_batch)?;
+                xasr_profile_log("device_head_init", head_profile, format_args!(""));
                 retained.add(
                     device.retained_system_memory_bytes(),
                     "xasr device predictor and joiner",
