@@ -23,7 +23,6 @@ use crate::device::{
     execution_route::{ExecutionProvider, enumerate_compute_devices_from_ggml},
 };
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig, RequestBackendPreference};
-#[cfg(test)]
 use crate::longform::plan_longform_slices;
 use crate::longform::{
     AudioSliceKind, LongFormMode, LongFormSliceError, LongFormSlicePlanningError,
@@ -40,6 +39,7 @@ use crate::models::graph_runtime_config::install_request_inference_threads_overr
 #[cfg(test)]
 use crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source;
 use crate::models::runtime_selection_metadata::selection_metadata_from_gguf;
+use crate::{DecodeTruncationReason, LongFormOptions};
 use crate::{
     GgmlAsrBackendPreference, GgmlAsrExecutionDispatch, GgmlAsrExecutionError,
     GgmlAsrExecutionOptions, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -3149,6 +3149,7 @@ fn run_native_transcription_impl(
                     speaker_scope_count: &mut speaker_scope_count,
                 })?;
             } else {
+                let mut retry_budget = 12usize;
                 for slice in plan.slices {
                     if execution_context.control.wait_at_slice_boundary()
                         == super::transcription_control::SliceBoundaryControl::Canceled
@@ -3233,6 +3234,82 @@ fn run_native_transcription_impl(
                             slice.content_end_sample
                         ),
                     );
+                    // Retry only serial, independent speech decodes. In-decoder
+                    // speaker IDs and token histories cannot cross retry scopes.
+                    let recovered = if speaker_plan != SpeakerPlan::InDecoder
+                        && carry_prompt_mode != LongformPromptCarryMode::TokenHistory
+                        && let Some(truncation) = &result.decode_truncation
+                    {
+                        try_recover_degenerate_repeat_slice(
+                            &plan_audio,
+                            &slice,
+                            &result.transcription.text,
+                            truncation,
+                            &mut retry_budget,
+                            |sub| {
+                                if execution_context.control.wait_at_slice_boundary()
+                                    == super::transcription_control::SliceBoundaryControl::Canceled
+                                {
+                                    return Err(BackendError::TranscriptionCanceled);
+                                }
+                                let (retry, fallback) = run_dispatch_once_with_progress_and_policy(
+                                    dispatch,
+                                    execution_services,
+                                    verified_pack.as_ref(),
+                                    &selected_family,
+                                    plan_audio.slice(sub.start_sample..sub.end_sample),
+                                    request_options.clone(),
+                                    &execution_plan,
+                                    auto_gpu_policy,
+                                    &execution_context,
+                                    &decode_progress,
+                                    0, // Parent already paid for these samples.
+                                    &format!("index={slice_index}.r{}", sub.index),
+                                )?;
+                                if let Some(fallback) = fallback {
+                                    degraded_slice_fallbacks.push((slice_index, fallback));
+                                }
+                                Ok(retry)
+                            },
+                        )?
+                    } else {
+                        None
+                    };
+                    if let Some(RepeatRecovery { parts, gap }) = recovered {
+                        if let Some(missing) = gap {
+                            // The guarded sub-decode was discarded in full. Never
+                            // reuse its local anchor as a parent-relative offset.
+                            let truncation = DecodeTruncation {
+                                reason: DecodeTruncationReason::DegenerateRepeatGuard,
+                                transcript_covers_up_to_seconds: None,
+                            };
+                            truncated_slices.push(format_truncated_slice_provenance(
+                                slice_index,
+                                &truncation,
+                                source_audio_range_for_slice(&missing, &plan.timeline),
+                            ));
+                            truncated_decodes.push(TruncatedDecode {
+                                slice_index: Some(slice_index),
+                                truncation,
+                            });
+                        }
+                        longform_provenance.push(format!(
+                            "core.native.decode.repeat-recovery:slice={slice_index},parts={}",
+                            parts.len()
+                        ));
+                        for part in parts {
+                            if carry_prompt_mode == LongformPromptCarryMode::Text {
+                                rolling_prompt = append_context_tail(
+                                    &rolling_prompt,
+                                    &part.text,
+                                    longform_options.max_context_chars,
+                                );
+                            }
+                            assembler.push_slice_result(part);
+                        }
+                        ran_any_slice = true;
+                        continue;
+                    }
                     // Destructure instead of `result.clone().into_transcription()`:
                     // the fields are consumed below and nothing needs `result`
                     // as a whole afterwards, so there is nothing left to clone.
@@ -3605,6 +3682,151 @@ fn format_truncation_anchor(truncation: &DecodeTruncation) -> String {
         .transcript_covers_up_to_seconds
         .map(|seconds| format!("{seconds:.2}s"))
         .unwrap_or_else(|| "?".to_string())
+}
+
+/// Minimum content duration (12 s at 16 kHz) for a `DegenerateRepeatGuard`
+/// longform slice to qualify for bounded 1-pass sub-slice tail recovery.
+const REPEAT_RECOVERY_MIN_SLICE_SAMPLES: usize = 12 * 16_000;
+
+fn repeat_recovery_sub_slice_options() -> LongFormOptions {
+    LongFormOptions {
+        mode: LongFormMode::Energy,
+        chunk_seconds: 6.0,
+        overlap_seconds: 0.0,
+        min_chunk_seconds: 2.0,
+        max_chunk_seconds: 8.0,
+        padding_seconds: 0.0,
+        energy_split_search_seconds: 2.0,
+        suppress_silent_slices: false,
+        carry_prompt_across_slices: false,
+        ..LongFormOptions::default()
+    }
+}
+
+struct RepeatRecovery {
+    parts: Vec<SliceTranscript>,
+    // At most one omitted window, since the public range map is keyed by parent index.
+    gap: Option<crate::longform::AudioSlice>,
+}
+
+// Never recurse. Stage all results before committing any text or provenance.
+fn try_recover_degenerate_repeat_slice(
+    audio: &[f32],
+    parent: &crate::longform::AudioSlice,
+    original: &str,
+    truncation: &DecodeTruncation,
+    budget: &mut usize,
+    mut decode: impl FnMut(&crate::longform::AudioSlice) -> Result<GgmlAsrExecutionResult, BackendError>,
+) -> Result<Option<RepeatRecovery>, BackendError> {
+    if truncation.reason != DecodeTruncationReason::DegenerateRepeatGuard
+        || *budget < 2
+        || !(REPEAT_RECOVERY_MIN_SLICE_SAMPLES..=30 * 16000)
+            .contains(&parent.content_duration_samples())
+    {
+        return Ok(None);
+    }
+    // Preserve signs, decimals, separators and units. Ignore only sentence
+    // punctuation and spacing commonly inserted at Chinese slice boundaries.
+    let normalize = |text: &str| {
+        text.chars()
+            .filter(|c| !matches!(c, ' ' | '，' | '。' | '！' | '？'))
+            .collect::<String>()
+    };
+    let prefix = normalize(original);
+    if !prefix.chars().any(char::is_alphanumeric) {
+        return Ok(None);
+    }
+    let base = parent.content_start_sample;
+    let Some(samples) = audio.get(base..parent.content_end_sample) else {
+        return Ok(None);
+    };
+    let Ok(plan) = plan_longform_slices(samples, 16000, &repeat_recovery_sub_slice_options(), None)
+    else {
+        return Ok(None);
+    };
+    if !(2..=(*budget).min(6)).contains(&plan.slices.len()) || plan.processed_audio.is_some() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut cursor = base;
+    let mut gap = None;
+    let mut tail_start = prefix.len();
+    for mut slice in plan.slices {
+        slice.start_sample += base;
+        slice.end_sample += base;
+        slice.content_start_sample += base;
+        slice.content_end_sample += base;
+        if slice.start_sample != cursor || slice.end_sample > parent.content_end_sample {
+            return Ok(None);
+        }
+        cursor = slice.end_sample;
+        *budget -= 1;
+        // Only explicitly transient dispatch failures can retain the parent.
+        // Cancellation, integrity, device and other fail-closed errors propagate.
+        let result = match decode(&slice) {
+            Err(BackendError::ServeBatchUnavailable {
+                retryable: true, ..
+            }) => return Ok(None),
+            result => result?,
+        };
+        if let Some(stop) = result.decode_truncation {
+            // A single looping middle window may be omitted only after
+            // the entire original prefix has been independently recovered.
+            if gap.is_some()
+                || stop.reason != DecodeTruncationReason::DegenerateRepeatGuard
+                || !text.starts_with(&prefix)
+            {
+                return Ok(None);
+            }
+            gap = Some(slice);
+            tail_start = text.len();
+            continue;
+        }
+        let transcription = result.transcription;
+        let part = SliceTranscript {
+            slice,
+            text: transcription.text,
+            segments: transcription.segments,
+            time_domain: SegmentTimeDomain::RelativeToSliceInput,
+        };
+        let words = if part.segments.is_empty() {
+            normalize(&part.text)
+        } else {
+            part.segments
+                .iter()
+                .map(|seg| normalize(&seg.text))
+                .collect()
+        };
+        // Across an omitted window the decodes are seconds apart. A
+        // shared single character there is not an adjacent seam replay.
+        let after_gap = gap.is_some() && text.len() == tail_start;
+        if !words.chars().any(char::is_alphanumeric)
+            || words.char_indices().skip(1).any(|(i, _)| {
+                text.ends_with(&words[..i]) && (!after_gap || words[..i].chars().nth(1).is_some())
+            })
+            || text.ends_with(&words)
+        {
+            return Ok(None);
+        }
+        text.push_str(&words);
+        if !prefix.starts_with(&text) && !text.starts_with(&prefix) {
+            return Ok(None);
+        }
+        parts.push(part);
+    }
+    if cursor != parent.content_end_sample
+        || !text.get(tail_start..).is_some_and(|tail| {
+            let mut content = tail.chars().filter(|c| c.is_alphanumeric());
+            content
+                .next()
+                .is_some_and(|first| content.any(|c| c != first))
+                && !text[..tail_start].contains(tail)
+        })
+    {
+        return Ok(None);
+    }
+    Ok(Some(RepeatRecovery { parts, gap }))
 }
 
 /// Normalize decode output before transcript-aware post-processing. Punctuation
@@ -11000,5 +11222,226 @@ mod tests {
         assert_eq!(outcome.assembled.text, "w1 w2 w3 w4");
         assert!(outcome.ran_any_slice);
         assert_eq!(outcome.suppressed, 0);
+    }
+
+    #[test]
+    fn repeat_guard_recovery_checks_prefix_boundaries_and_absolute_offset() {
+        let audio = vec![0.1; 16000 * 26];
+        let parent = crate::longform::AudioSlice {
+            index: 2,
+            kind: AudioSliceKind::Energy,
+            start_sample: 15000,
+            end_sample: audio.len(),
+            content_start_sample: 16000,
+            content_end_sample: 16000 * 25,
+        };
+        let guard = DecodeTruncation {
+            reason: DecodeTruncationReason::DegenerateRepeatGuard,
+            transcript_covers_up_to_seconds: None,
+        };
+        let mut budget = 6;
+        assert!(matches!(
+            try_recover_degenerate_repeat_slice(
+                &audio,
+                &parent,
+                "会议开头嗯",
+                &guard,
+                &mut budget,
+                |_| Err(BackendError::TranscriptionCanceled)
+            ),
+            Err(BackendError::TranscriptionCanceled)
+        ));
+        assert_eq!(budget, 5);
+        for reason in [
+            DecodeTruncationReason::DegenerateRepeatGuard,
+            DecodeTruncationReason::BudgetExhausted,
+        ] {
+            let mut budget = if reason == DecodeTruncationReason::BudgetExhausted {
+                6
+            } else {
+                1
+            };
+            let skip = DecodeTruncation {
+                reason,
+                transcript_covers_up_to_seconds: None,
+            };
+            assert!(
+                try_recover_degenerate_repeat_slice(
+                    &audio,
+                    &parent,
+                    "会议开头嗯",
+                    &skip,
+                    &mut budget,
+                    |_| panic!("unexpected retry")
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        let mut i = 0;
+        let recovered = try_recover_degenerate_repeat_slice(
+            &audio,
+            &parent,
+            "会议开头嗯",
+            &guard,
+            &mut 6,
+            |_| {
+                i += 1;
+                let text = match i {
+                    1 => "会议开头嗯。",
+                    2 => "And and",
+                    3 => "嗯嗯接下来蓝色大象",
+                    4 => "星期三的火车票",
+                    5 => "明天见",
+                    _ => "结束",
+                };
+                Ok(GgmlAsrExecutionResult {
+                    transcription: Transcription {
+                        text: text.into(),
+                        ..Default::default()
+                    },
+                    carry_context: None,
+                    decode_truncation: (i == 2).then_some(guard),
+                })
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let missing = recovered.gap.unwrap();
+        assert_eq!(missing.start_sample, recovered.parts[0].slice.end_sample);
+        assert_eq!(missing.end_sample, recovered.parts[1].slice.start_sample);
+        assert!(!recovered.parts.iter().any(|p| p.text.contains("And")));
+        assert!(recovered.parts.iter().any(|p| p.text.contains("蓝色大象")));
+        for (first, ok) in [
+            ("会议开头嗯", true),
+            ("温度35度", false),
+            ("另一个更长的故事", false),
+            ("", false),
+            ("会议开头嗯接着", false),
+        ] {
+            let mut lines = [
+                first,
+                "接着讨论",
+                "周三的火车票",
+                "蓝色大象",
+                "结束",
+                "再见",
+            ]
+            .into_iter();
+            let recovered = try_recover_degenerate_repeat_slice(
+                &audio,
+                &parent,
+                if first == "温度35度" {
+                    "温度-3.5度"
+                } else {
+                    "会议开头嗯"
+                },
+                &guard,
+                &mut 6,
+                |_| {
+                    Ok(GgmlAsrExecutionResult {
+                        transcription: Transcription {
+                            text: lines.next().unwrap().into(),
+                            ..Default::default()
+                        },
+                        carry_context: None,
+                        decode_truncation: None,
+                    })
+                },
+            )
+            .unwrap();
+            assert_eq!(recovered.is_some(), ok);
+            if let Some(RepeatRecovery { parts, gap }) = recovered {
+                assert!(gap.is_none());
+                assert_eq!(parts[0].slice.start_sample, 16000);
+                assert_eq!(parts.last().unwrap().slice.end_sample, 16000 * 25);
+                let mut assembler = TranscriptAssembler::new(
+                    TimelineMap::identity(),
+                    SegmentMergePolicy::default(),
+                );
+                for p in parts {
+                    assembler.push_slice_result(p)
+                }
+                let out = assembler.into_transcription();
+                assert!(out.text.contains("周三的火车票"));
+                assert_eq!(out.segments[0].start, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_guard_recovery_fails_closed_when_all_sub_slices_loop() {
+        let sample_rate = 16_000usize;
+        let audio = vec![0.1_f32; 24 * sample_rate];
+        let parent_slice = crate::longform::AudioSlice {
+            index: 0,
+            kind: AudioSliceKind::Energy,
+            start_sample: 0,
+            end_sample: audio.len(),
+            content_start_sample: 0,
+            content_end_sample: audio.len(),
+        };
+        let truncation = DecodeTruncation {
+            reason: DecodeTruncationReason::DegenerateRepeatGuard,
+            transcript_covers_up_to_seconds: None,
+        };
+        let recovered = try_recover_degenerate_repeat_slice(
+            &audio,
+            &parent_slice,
+            "咕咕咕",
+            &truncation,
+            &mut 12,
+            |_sub_slice| {
+                Ok(GgmlAsrExecutionResult {
+                    transcription: Transcription {
+                        text: "咕".to_string(),
+                        ..Default::default()
+                    },
+                    carry_context: None,
+                    decode_truncation: Some(DecodeTruncation {
+                        reason: DecodeTruncationReason::DegenerateRepeatGuard,
+                        transcript_covers_up_to_seconds: None,
+                    }),
+                })
+            },
+        )
+        .expect("should not error");
+        assert!(
+            recovered.is_none(),
+            "pure loop audio must fail closed and retain the original guard truncation"
+        );
+    }
+
+    #[test]
+    fn repeat_guard_recovery_skips_short_slices_and_preserves_truncation() {
+        let sample_rate = 16_000usize;
+        let audio = vec![0.1_f32; 8 * sample_rate];
+        let parent_slice = crate::longform::AudioSlice {
+            index: 0,
+            kind: AudioSliceKind::Energy,
+            start_sample: 0,
+            end_sample: audio.len(),
+            content_start_sample: 0,
+            content_end_sample: audio.len(),
+        };
+        let truncation = DecodeTruncation {
+            reason: DecodeTruncationReason::DegenerateRepeatGuard,
+            transcript_covers_up_to_seconds: None,
+        };
+        let mut called = false;
+        let recovered = try_recover_degenerate_repeat_slice(
+            &audio,
+            &parent_slice,
+            "嗯",
+            &truncation,
+            &mut 12,
+            |_sub_slice| {
+                called = true;
+                unreachable!("short slices must not be re-split");
+            },
+        )
+        .expect("should not error");
+        assert!(!called);
+        assert!(recovered.is_none());
     }
 }

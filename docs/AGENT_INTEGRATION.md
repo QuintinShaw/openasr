@@ -277,6 +277,20 @@ overlap does not establish that a neighboring decode recovered anything. The CLI
 a `warning:` line on stderr, so it is visible for `text`/`srt`/`vtt`/`markdown`
 output too.
 
+In serial native long-form transcription, a repeat guard can trigger one
+local retry of a 12–30 second content window. The retry decodes up to six
+short, non-overlapping energy slices (at most twelve extra decodes per
+request). It uses the selected model and execution policy. Token-history
+carry, in-decoder speaker labels, single-pass and parallel decodes skip
+this retry. An accepted retry records
+`core.native.decode.repeat-recovery:slice=…,parts=…` in long-form provenance.
+It requires a preserved prefix and additional speech text. If one middle
+window loops after the prefix has been confirmed, its output is discarded.
+The warning retains the parent slice number and reports the omitted
+window's source range. A second truncated sub-window or an unconfirmed
+tail retains the original transcript and warning. Cancellation and integrity
+errors propagate. Recovery does not guarantee word accuracy.
+
 `x-openasr-truncated` keeps its existing `<slice>:<reason>[@<seconds>s]`
 entries. `x-openasr-truncated-source-ranges` carries matching
 `<slice>@<start>-<end>` entries (seconds implied), for example
