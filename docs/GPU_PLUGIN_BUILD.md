@@ -44,7 +44,10 @@ do not qualify the current release bytes.
 
 A successful local differential trial can leave one optional
 `vulkan-check.dpapi` file under the OpenASR home. The AMD driver generates
-the archive inside an otherwise disposable worker profile. Only one regular
+the archive inside an otherwise disposable worker profile. AMD Vulkan
+profile variables use an ordinary drive path only if it resolves to the
+same canonical scratch directory. The worker's working directory and
+communication files retain their canonical paths. Only one regular
 `.parc` file with a 32-hex-digit stem and at most 4 MiB is eligible.
 The snapshot contains driver data and a device fingerprint. Windows DPAPI
 protects it for the current user. No profile or recording is copied.
