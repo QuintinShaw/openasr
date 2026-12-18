@@ -64,6 +64,12 @@ auto-detected at build time by glslc feature-test shaders — there are no perf
 
 ## HIP plugin (`ggml-hip.dll`, all-AMD)
 
+During activation, the host verifies the plugin and native libraries before
+and after locking the load images. Each pass can hash independent HIP files
+on up to four workers. A caller already on a Rayon worker, a single available
+CPU, or a failed pool allocation uses serial checks. Both passes read the
+files again. Installation and repair still verify the full extracted tree.
+
 Must use **Ninja with ROCm clang as the C/CXX compiler** — the VS generator
 cannot work because `ggml-hip/CMakeLists.txt` forces `CXX_IS_HIPCC=TRUE` on
 Windows (the `.cu` files compile as CXX in `-x hip` mode), and the VS generator

@@ -5946,6 +5946,71 @@ pub fn verify_installed_backend(
     verify_installed_backend_with_scope(dir, installed, resolved, InstalledBackendVerifyScope::Full)
 }
 
+fn verify_materialized_backend_file(
+    dir: &Path,
+    materialized: &InstalledBackendMaterializedFile,
+    role: CatalogBackendFileRole,
+) -> Result<(), PullError> {
+    let mut image_head = None;
+    let path = dir.join(&materialized.relative_path);
+    let (actual_size, actual_sha256) = if matches!(
+        role,
+        CatalogBackendFileRole::Plugin | CatalogBackendFileRole::Runtime
+    ) {
+        let (size, digest, head) = hashed_backend_image(&path)?;
+        image_head = Some(head);
+        (size, digest)
+    } else {
+        file_size_and_sha256(&path)?
+    };
+    if actual_size != materialized.size_bytes {
+        return Err(PullError::SizeMismatch {
+            path,
+            expected: materialized.size_bytes,
+            actual: actual_size,
+        });
+    }
+    if !actual_sha256.eq_ignore_ascii_case(&materialized.sha256) {
+        return Err(PullError::ShaMismatch {
+            path,
+            expected: materialized.sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+    if let Some(head) = image_head {
+        check_backend_head(&path, backend_file_format(role)?, &head)?;
+    }
+    Ok(())
+}
+
+// HIP ships several large, independent DLLs. Keep this pool local and bounded:
+// activation can run before inference thread configuration. Never reuse hashes
+// across the image lock. Finish every worker before returning the first error
+// in manifest order or allowing the subsequent directory walk and load.
+fn verify_hip_load_images(
+    dir: &Path,
+    images: &[(&InstalledBackendMaterializedFile, CatalogBackendFileRole)],
+) -> Result<(), PullError> {
+    use rayon::prelude::*;
+    let verify = |&(file, role): &(&InstalledBackendMaterializedFile, CatalogBackendFileRole)| {
+        verify_materialized_backend_file(dir, file, role)
+    };
+    let workers = images
+        .len()
+        .min(4)
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    // A caller already on Rayon could execute unrelated tasks while waiting
+    // for another pool, re-entering the backend initialization OnceLock.
+    if workers > 1
+        && rayon::current_thread_index().is_none()
+        && let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(workers).build()
+    {
+        let results = pool.install(|| images.par_iter().map(verify).collect::<Vec<_>>());
+        return results.into_iter().collect();
+    }
+    images.iter().try_for_each(verify)
+}
+
 pub fn verify_installed_backend_with_scope(
     dir: &Path,
     installed: &InstalledBackend,
@@ -5986,6 +6051,9 @@ pub fn verify_installed_backend_with_scope(
             reason: "installed plugin does not match the signed catalog entry".to_string(),
         });
     }
+    let parallel_images = scope == InstalledBackendVerifyScope::LoadImages
+        && resolved.vendor == CatalogBackendVendor::Hip;
+    let mut images = Vec::new();
     let mut allowed_relative_paths = BTreeSet::from(["backend.json".to_string()]);
     for (installed_file, catalog_file) in installed.files.iter().zip(&resolved.files) {
         if installed_file.materialized_files.is_empty() {
@@ -5995,7 +6063,6 @@ pub fn verify_installed_backend_with_scope(
             });
         }
         let mut seen = std::collections::BTreeSet::new();
-        let mut image_head = None;
         for materialized in &installed_file.materialized_files {
             validate_safe_relative_path(
                 "backend.json.materialized_files.relative_path",
@@ -6019,30 +6086,10 @@ pub fn verify_installed_backend_with_scope(
             ) {
                 continue;
             }
-            let path = dir.join(&materialized.relative_path);
-            let (actual_size, actual_sha256) = if matches!(
-                catalog_file.role,
-                CatalogBackendFileRole::Plugin | CatalogBackendFileRole::Runtime
-            ) {
-                let (size, digest, head) = hashed_backend_image(&path)?;
-                image_head = Some(head);
-                (size, digest)
+            if parallel_images {
+                images.push((materialized, catalog_file.role));
             } else {
-                file_size_and_sha256(&path)?
-            };
-            if actual_size != materialized.size_bytes {
-                return Err(PullError::SizeMismatch {
-                    path,
-                    expected: materialized.size_bytes,
-                    actual: actual_size,
-                });
-            }
-            if !actual_sha256.eq_ignore_ascii_case(&materialized.sha256) {
-                return Err(PullError::ShaMismatch {
-                    path,
-                    expected: materialized.sha256.clone(),
-                    actual: actual_sha256,
-                });
+                verify_materialized_backend_file(dir, materialized, catalog_file.role)?;
             }
         }
         match catalog_file.role {
@@ -6062,12 +6109,15 @@ pub fn verify_installed_backend_with_scope(
                         ),
                     });
                 }
-                let path = dir.join(&catalog_file.filename);
-                let format = backend_file_format(catalog_file.role)?;
-                if let Some(head) = image_head {
-                    check_backend_head(&path, format, &head)?;
-                } else {
-                    preflight_backend_file(&path, format)?;
+                if !should_hash_installed_backend_file(
+                    &catalog_file.filename,
+                    &installed.plugin_filename,
+                    scope,
+                ) {
+                    preflight_backend_file(
+                        &dir.join(&catalog_file.filename),
+                        backend_file_format(catalog_file.role)?,
+                    )?;
                 }
             }
             CatalogBackendFileRole::Archive => {
@@ -6096,6 +6146,9 @@ pub fn verify_installed_backend_with_scope(
                 });
             }
         }
+    }
+    if parallel_images {
+        verify_hip_load_images(dir, &images)?;
     }
     // Declared files were hashed above. Check the directory for extra files
     // without hashing the same bytes again. Activation guards load images only.

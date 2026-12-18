@@ -4170,6 +4170,62 @@ fn installed_backend_load_images_skips_tampered_non_dll_archive_payload() {
 }
 
 #[test]
+fn hip_activation_rehashes_every_image_and_reports_first_manifest_error() {
+    let home = tempfile::tempdir().unwrap();
+    let plugin = minimal_pe_bytes();
+    let entries = [
+        ("a.dll", b"first".as_slice()),
+        ("b.DLL", b"second".as_slice()),
+    ];
+    let archive = backend_zip_bytes(&entries);
+    let mut resolved = hip_pack_resolved(&plugin, &archive);
+    let files: Vec<_> = entries
+        .iter()
+        .map(|(name, data)| InstalledBackendMaterializedFile {
+            relative_path: format!("rocblas/library/{name}"),
+            size_bytes: data.len() as u64,
+            sha256: sha256_hex(data),
+        })
+        .collect();
+    resolved.files[1].extracted_tree_sha256 = Some(materialized_tree_sha256(&files));
+    let mut client = FakeClient::with_responses(vec![
+        ResponseSpec {
+            status: 200,
+            body: plugin.clone(),
+        },
+        ResponseSpec {
+            status: 200,
+            body: archive,
+        },
+    ]);
+    let installed =
+        install_backend_pack_with_client(&resolved, home.path(), &mut client, |_| {}).unwrap();
+    let check = || read_and_verify_installed_backend_for_activation(&installed.dir, &resolved);
+    check().unwrap();
+
+    // A successful pass must not authorize the next pass, even for same-size edits.
+    let last = installed.dir.join(&files[1].relative_path);
+    fs::write(&last, b"SECOND").unwrap();
+    assert!(matches!(check(), Err(PullError::ShaMismatch { path, .. }) if path == last));
+    // Backend initialization can also run inside a single-worker inference pool.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    assert!(
+        matches!(pool.install(check), Err(PullError::ShaMismatch { path, .. }) if path == last)
+    );
+    let first = installed.dir.join(&files[0].relative_path);
+    fs::write(&first, b"x").unwrap();
+    assert!(matches!(check(), Err(PullError::SizeMismatch { path, .. }) if path == first));
+    let plugin_path = installed.dir.join(&installed.plugin_filename);
+    let mut changed = plugin;
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&plugin_path, changed).unwrap();
+    assert!(matches!(check(), Err(PullError::ShaMismatch { path, .. }) if path == plugin_path));
+}
+
+#[test]
 fn installed_backend_load_images_rejects_unexpected_dll() {
     let home = tempfile::tempdir().unwrap();
     let plugin = minimal_pe_bytes();
