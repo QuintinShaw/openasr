@@ -9,6 +9,8 @@ mod local_check;
 pub use local_check::{Fixture as CalibrationFixture, maybe_run_local_check_child};
 pub(crate) mod local_trial;
 mod provider_plan;
+#[cfg(windows)]
+mod vulkan_cache;
 pub use local_trial::verify_local_provider;
 pub use provider_plan::ProviderReadiness;
 

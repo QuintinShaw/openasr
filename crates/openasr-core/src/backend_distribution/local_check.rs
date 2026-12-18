@@ -125,7 +125,13 @@ pub(super) fn confirm_device(
         backend: Some(backend),
         cached_device: Some(fingerprint.to_owned()),
     };
-    if run_worker(Some((&home.canonicalize()?, scope)), &job)?.is_some() {
+    if run_worker(
+        Some((&home.canonicalize()?, scope)),
+        &job,
+        &tempfile::tempdir()?,
+    )?
+    .is_some()
+    {
         return Err("Unexpected inference during device confirmation".into());
     }
     Ok(())
@@ -137,6 +143,7 @@ pub(super) fn verify(
     backend: QualificationBackendPack,
     sample: (InstalledPack, Fixture),
     cached: Option<Value>,
+    gpu_dir: &tempfile::TempDir,
 ) -> Result<Value> {
     let home = home.canonicalize()?;
     let provider = accelerated_provider(backend.vendor)?;
@@ -156,6 +163,7 @@ pub(super) fn verify(
             backend: Some(backend.clone()),
             cached_device,
         },
+        gpu_dir,
     )?
     else {
         return cached.ok_or_else(|| "Unexpected device cache hit".into());
@@ -169,6 +177,7 @@ pub(super) fn verify(
             backend: None,
             cached_device: None,
         },
+        &tempfile::tempdir()?,
     )?
     .ok_or("Unexpected CPU cache hit")?;
     validate_reading(&cpu, &pack_sha256, ExecutionProvider::Cpu, None)?;
@@ -295,13 +304,36 @@ fn forward_thread_limit(command: &mut Command, raw: Option<&str>, available: usi
     }
 }
 
-fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Reading>> {
+// AMD's Vulkan driver skips its archive for extended-length profile paths.
+// Keep the worker and its wire files on canonical paths. Only expose an
+// ordinary drive path to profile consumers if Windows resolves it identically.
+#[cfg(windows)]
+fn driver_profile(scratch: &Path) -> &Path {
+    if let Some(raw) = scratch.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        let path = Path::new(raw);
+        if matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+            if matches!(p.kind(), std::path::Prefix::Disk(_)))
+            && path.is_absolute()
+            && path
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == scratch)
+        {
+            return path;
+        }
+    }
+    scratch
+}
+
+fn run_worker(
+    scoped_home: Option<(&Path, &str)>,
+    job: &Job,
+    temp: &tempfile::TempDir,
+) -> Result<Option<Reading>> {
     let route = if scoped_home.is_some() {
         "accelerated"
     } else {
         "CPU"
     };
-    let temp = tempfile::tempdir()?;
     let scratch = temp.path().canonicalize()?;
     write_wire(&scratch.join("job.json"), job)?;
     let mut command = Command::new(std::env::current_exe()?);
@@ -335,6 +367,16 @@ fn run_worker(scoped_home: Option<(&Path, &str)>, job: &Job) -> Result<Option<Re
         command.env("SystemRoot", root);
     }
     if let Some((home, scope)) = scoped_home {
+        #[cfg(windows)]
+        if job.backend.as_ref().is_some_and(|b| {
+            b.vendor == CatalogBackendVendor::Vulkan
+                && b.device_target.starts_with("vk_caps_00001002_")
+        }) {
+            let profile = driver_profile(&scratch);
+            for name in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                command.env(name, profile);
+            }
+        }
         // Preserve adapter visibility, never search paths or driver overrides.
         for key in [
             "CUDA_VISIBLE_DEVICES",
@@ -874,6 +916,23 @@ pub(super) fn sample_report(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn driver_profile_preserves_the_isolated_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().canonicalize().unwrap();
+        let profile = driver_profile(&scratch);
+        assert_eq!(profile.canonicalize().unwrap(), scratch);
+        if let Some(raw) = scratch.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+            && Path::new(raw).is_absolute()
+            && Path::new(raw).canonicalize().as_ref().ok() == Some(&scratch)
+        {
+            assert_eq!(profile, Path::new(raw));
+        }
+        let missing = scratch.join("absent");
+        assert_eq!(driver_profile(&missing), missing);
+    }
 
     #[test]
     fn cpu_passes_can_outlive_the_original_timeout_without_extending_gpu_checks() {

@@ -40,6 +40,33 @@ do not qualify the current release bytes.
 > `vulkan-shaders-gen` / HIP template-instance paths trip `MAX_PATH` (C1083)
 > under a normal nested target dir.
 
+## Windows AMD Vulkan verification cache
+
+A successful local differential trial can leave one optional
+`vulkan-check.dpapi` file under the OpenASR home. The AMD driver generates
+the archive inside an otherwise disposable worker profile. AMD Vulkan
+profile variables use an ordinary drive path only if it resolves to the
+same canonical scratch directory. The worker's working directory and
+communication files retain their canonical paths. Only one regular
+`.parc` file with a 32-hex-digit stem and at most 4 MiB is eligible.
+The snapshot contains driver data and a device fingerprint. Windows DPAPI
+protects it for the current user. No profile or recording is copied.
+
+A valid receipt still takes the existing device-confirmation path.
+When a new measurement is needed, the backend store lock serializes cache
+use. The target, driver, artifact and model digest must match. Before
+seeding a fresh profile, a separate empty worker confirms the physical
+device. Cache use never authorizes a backend or skips the CPU comparison.
+The snapshot is consumed before use and replaced only after a successful
+trial. An unreadable or incompatible snapshot leaves the worker cold.
+Driver errors fail verification as usual. Crash recovery always runs cold.
+
+For a regression check, run a locally approved trial in an isolated home.
+Repeat with the same verified inputs and only the snapshot carried over
+to a fresh home without the old receipt. Compare first and warm timings
+separately from whole-command time. Repeat with a damaged snapshot and
+verify that it behaves like a cold trial. Do not clear user driver caches.
+
 ## Vulkan provider (`ggml-vulkan.dll`)
 
 This cross-vendor optional provider (AMD / NVIDIA / Intel) is not a bundled
