@@ -1,5 +1,48 @@
 use super::*;
+use crate::device::{
+    execution_policy::AcceleratedDeviceConstraint, execution_route::ExecutionProvider,
+};
+
+fn test_route() -> (
+    GgmlCpuGraphBackend,
+    ExecutionIntent,
+    Option<ExecutionProvider>,
+) {
+    use ExecutionProvider as Provider;
+    use GgmlCpuGraphBackend as Backend;
+    let value =
+        std::env::var("OPENASR_GGML_BACKEND").expect("select a benchmark backend explicitly");
+    let provider = match value.as_str() {
+        "cpu" => return (Backend::Cpu, ExecutionIntent::CpuOnly, Some(Provider::Cpu)),
+        "gpu" => return (Backend::Gpu, ExecutionIntent::AcceleratedOnly, None),
+        "metal" => Provider::Metal,
+        "cuda" => Provider::Cuda,
+        "hip" => Provider::Hip,
+        "vulkan" => Provider::Vulkan,
+        other => panic!("unsupported benchmark backend {other:?}"),
+    };
+    let backend = if provider == Provider::Metal {
+        Backend::Metal
+    } else {
+        Backend::Gpu
+    };
+    (
+        backend,
+        ExecutionIntent::ConstrainedAcceleratedOnly(AcceleratedDeviceConstraint::Provider(
+            provider,
+        )),
+        Some(provider),
+    )
+}
+
 use crate::ggml_runtime::GgmlCpuGraphBackend;
+
+#[test]
+fn request_thread_cap_is_local_and_respects_the_runtime_limit() {
+    let counts =
+        [Some(1), None, Some(7), Some(2), None].map(|limit| runtime::worker_count(4, limit));
+    assert_eq!(counts, [1, 4, 4, 2, 4]);
+}
 
 #[test]
 fn splits_overlap_without_losing_single_speaker_evidence() {
@@ -56,17 +99,27 @@ fn offline_differential() {
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    let backend = match env::var("OPENASR_GGML_BACKEND").as_deref() {
-        Ok("metal") => GgmlCpuGraphBackend::Metal,
-        Ok("gpu") => GgmlCpuGraphBackend::Gpu,
-        _ => GgmlCpuGraphBackend::Cpu,
-    };
+    drop(data);
+    let (backend, _, expected) = test_route();
     let load = Instant::now();
     let (preflight, id) = pack::prepare().unwrap();
     let snapshot = preflight
         .immutable_snapshot_matching_content_id(&id)
         .unwrap();
+    drop(preflight);
     let mut runtime = runtime::Runtime::new(&snapshot, backend).unwrap();
+    drop(snapshot);
+    let label = runtime.backend_label();
+    let actual = ExecutionProvider::from_backend_name(label.split_once(':').unwrap().1);
+    eprintln!("execution={label}");
+    if let Some(provider) = expected {
+        assert_eq!(actual, provider);
+    } else {
+        assert!(matches!(
+            actual,
+            ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan
+        ));
+    }
     eprintln!(
         "backend={backend:?} load={:.6}",
         load.elapsed().as_secs_f64()
@@ -77,7 +130,7 @@ fn offline_differential() {
         let timeline = run::<String>(
             pcm.len() / 160,
             |_, _| Ok(()),
-            |start, n, h| runtime.infer(&pcm, start, n, &h),
+            |start, n, h| runtime.infer(&pcm, start, n, &h, None),
             |p, _| {
                 scores.extend_from_slice(p);
                 Ok(())
@@ -167,15 +220,12 @@ fn recording_isolation_and_cancellation() {
             }
         }
     });
-    let intent = if std::env::var("OPENASR_GGML_BACKEND").as_deref() == Ok("metal") {
-        ExecutionIntent::AcceleratedOnly
-    } else {
-        ExecutionIntent::CpuOnly
-    };
+    let (_, intent, _) = test_route();
     let result = diarize(
         pcm.clone(),
         services.clone(),
         intent.clone(),
+        Some(1),
         &|| canceled.load(Ordering::Acquire),
         &progress,
     );
@@ -185,6 +235,7 @@ fn recording_isolation_and_cancellation() {
             audio,
             services.clone(),
             intent.clone(),
+            None,
             &|| false,
             &WorkProgressObserver::new(|_, _| {}),
         )

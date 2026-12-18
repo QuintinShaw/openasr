@@ -135,6 +135,7 @@ pub(crate) fn diarize(
     samples: PcmSlice,
     services: Arc<NativeExecutionServices>,
     intent: ExecutionIntent,
+    thread_limit: Option<u16>,
     canceled: &dyn Fn() -> bool,
     progress: &WorkProgressObserver,
 ) -> Result<(SpeakerTimeline, TurnBudget), BackendError> {
@@ -161,7 +162,7 @@ pub(crate) fn diarize(
         |turns, n| budget.grow(turns, n),
         |start, n, history| {
             checkpoint()?;
-            policy.infer(samples.clone(), start, n, history)
+            policy.infer(samples.clone(), start, n, history, thread_limit)
         },
         |_, done| {
             checkpoint()?;

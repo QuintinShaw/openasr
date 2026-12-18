@@ -20,6 +20,10 @@ class TestConverter(unittest.TestCase):
                 converter.convert(source, out, "fp16")
             self.assertFalse(out.exists())
 
+    def test_bf16_source_only(self):
+        with self.assertRaisesRegex(ValueError, "precision"):
+            converter.convert(Path("unused"), Path("unused.oasr"), "bf16")
+
     def test_only_one_extra_head_is_removed(self):
         for name in ("weight", "bias"):
             self.assertIsNone(converter.canonical_name(f"sortformer_modules.hidden_to_spks.{name}"))
@@ -34,7 +38,7 @@ class TestConverter(unittest.TestCase):
         reference = gguf.GGUFReader(directory / "q8.gguf")
         shape = {t.name: t.shape.tolist() for t in reference.tensors}
         self.assertEqual(len(shape), 360)
-        for quant in ("fp16", "bf16", "q8_0"):
+        for quant in ("fp16", "q8_0"):
             with self.subTest(quant=quant), TemporaryDirectory(dir=directory) as tmp:
                 source = directory / ("q8.gguf" if quant == "q8_0" else "bf16.gguf")
                 out = Path(tmp) / "test.oasr"

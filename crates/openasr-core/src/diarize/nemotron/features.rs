@@ -48,13 +48,45 @@ impl Features {
         Ok(Self { stft, filters })
     }
 
-    pub(super) fn block(&mut self, pcm: &[f32], start: usize, frames: usize) -> Vec<f32> {
+    pub(super) fn block(
+        &self,
+        pcm: &[f32],
+        start: usize,
+        frames: usize,
+        workers: usize,
+    ) -> Result<Vec<f32>, String> {
         let mut out = vec![0.0; frames * MELS];
         // HF masks the final centered STFT frame even at an exact hop boundary.
         let valid = (pcm.len() / HOP).saturating_sub(start).min(frames);
         if valid == 0 {
-            return out;
+            return Ok(out);
         }
+        // Each shard reads waveform context from the original recording. Only
+        // the output ranges are disjoint. Finish before starting the GGML graph.
+        let lanes = workers.clamp(1, 4).min(valid.div_ceil(512));
+        let stride = valid.div_ceil(lanes);
+        let active = &mut out[..valid * MELS];
+        if lanes == 1 {
+            self.fill(pcm, start, active);
+        } else {
+            std::thread::scope(|scope| {
+                let mut parts = active.chunks_mut(stride * MELS);
+                let first = parts.next().unwrap();
+                for (i, part) in parts.enumerate() {
+                    let offset = start + (i + 1) * stride;
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || self.fill(pcm, offset, part))
+                        .map_err(|e| e.to_string())?;
+                }
+                self.fill(pcm, start, first);
+                Ok::<_, String>(())
+            })?;
+        }
+        Ok(out)
+    }
+
+    fn fill(&self, pcm: &[f32], start: usize, out: &mut [f32]) {
+        let valid = out.len() / MELS;
         let first = start.saturating_sub((WINDOW / 2).div_ceil(HOP));
         let begin = first * HOP;
         let end = pcm.len().min((start + valid - 1) * HOP + WINDOW / 2);
@@ -84,7 +116,6 @@ impl Features {
                 *dst = (energy + LOG_GUARD).ln();
             }
         }
-        out
     }
 }
 
@@ -112,11 +143,23 @@ mod tests {
 
     #[test]
     fn distinguishes_silence_from_masked_frames() {
-        let mut features = Features::new(&unit_bank()).unwrap();
-        let out = features.block(&[0.0; 2 * HOP - 1], 0, 3);
+        let features = Features::new(&unit_bank()).unwrap();
+        let out = features.block(&[0.0; 2 * HOP - 1], 0, 3, 1).unwrap();
         assert_eq!(&out[..MELS], &[LOG_GUARD.ln(); MELS]);
         assert_eq!(&out[MELS..], &[0.0; 2 * MELS]);
-        assert_eq!(features.block(&[], usize::MAX, 1), [0.0; MELS]);
+        assert_eq!(features.block(&[], usize::MAX, 1, 1).unwrap(), [0.0; MELS]);
+    }
+
+    #[test]
+    fn sharding_is_bit_exact_including_partial_tail() {
+        let pcm: Vec<_> = (0..HOP * 2931 + 29)
+            .map(|i| (i as f32 * 0.19).sin())
+            .collect();
+        let features = Features::new(&unit_bank()).unwrap();
+        let expected = features.block(&pcm, 17, 3040, 1).unwrap();
+        for workers in [2, 3, 4] {
+            assert_eq!(features.block(&pcm, 17, 3040, workers).unwrap(), expected);
+        }
     }
 
     #[test]
@@ -124,11 +167,11 @@ mod tests {
         let pcm: Vec<_> = (0..HOP * 13 + 29)
             .map(|i| (i as f32 * 0.19).sin())
             .collect();
-        let mut features = Features::new(&unit_bank()).unwrap();
-        let all = features.block(&pcm, 0, 16);
+        let features = Features::new(&unit_bank()).unwrap();
+        let all = features.block(&pcm, 0, 16, 1).unwrap();
         for start in 0..16 {
             assert_eq!(
-                features.block(&pcm, start, 1),
+                features.block(&pcm, start, 1, 1).unwrap(),
                 all[start * MELS..(start + 1) * MELS]
             );
         }
@@ -151,8 +194,8 @@ mod tests {
         for (bank, max_limit, mean_limit) in
             [("hf.fb", 0.001, 0.00001), ("q8.gguf.fb", 0.0045, 0.001)]
         {
-            let mut features = Features::new(&load(bank)).unwrap();
-            let actual = features.block(&pcm, 0, pcm.len() / HOP + 1);
+            let features = Features::new(&load(bank)).unwrap();
+            let actual = features.block(&pcm, 0, pcm.len() / HOP + 1, 1).unwrap();
             assert_eq!(actual.len(), expected.len());
             let mut max = 0.0_f32;
             let mut sum = 0.0_f64;

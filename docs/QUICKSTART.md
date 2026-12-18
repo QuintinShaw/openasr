@@ -48,6 +48,9 @@ decoding. With Whisper Small and the aligner installed, run
 openasr transcribe audio.wav -m whisper-small --anonymous-diarize --speaker-segmenter nemotron-3-diarization --offline
 ```
 
+Rust callers matching `VoiceIdSegmenterPreference` exhaustively must handle
+the new `Nemotron` variant. The automatic selection is unchanged.
+
 Nemotron detects up to eight speakers automatically. Omit `--speakers`.
 Anonymous Nemotron labels require no voice embedder. Use `--diarize` instead
 to match locally enrolled voices with an installed speaker embedder.

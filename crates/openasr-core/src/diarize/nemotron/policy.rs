@@ -95,6 +95,7 @@ impl Policy {
         start: usize,
         frames: usize,
         history: Vec<f32>,
+        thread_limit: Option<u16>,
     ) -> Result<ChunkOutput, BackendError> {
         // The actor closure must own its inputs. Arc shares the same immutable
         // history through candidate retries without copying its tensor.
@@ -105,7 +106,7 @@ impl Policy {
                 let history = Arc::clone(&history);
                 actor
                     .call_mut_fallible(move |runtime| {
-                        runtime.infer(pcm.as_slice(), start, frames, &history)
+                        runtime.infer(pcm.as_slice(), start, frames, &history, thread_limit)
                     })
                     .map_err(|e| e.to_string())?
             })

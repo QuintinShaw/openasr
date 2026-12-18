@@ -76,7 +76,10 @@ fn schema(
     let matrix = match quant {
         "fp16" => F16,
         "q8_0" => 8,
-        "bf16" => 30,
+        "bf16" => return Err(
+            "BF16 matrix inputs are unsupported here. Convert the original BF16 source to FP16."
+                .to_string(),
+        ),
         _ => return Err(format!("unsupported {ARCH} quantization {quant}")),
     };
     check("preprocessor.fb", &[257, 128], F32)?;
@@ -147,7 +150,7 @@ mod tests {
 
     #[test]
     fn sortformer_schema_is_exact_and_quantization_is_explicit() {
-        for (q, expected) in [("fp16", 1), ("bf16", 30), ("q8_0", 8)] {
+        for (q, expected) in [("fp16", 1), ("q8_0", 8)] {
             let mut names = std::collections::BTreeSet::new();
             let mut matrices = 0;
             schema(q, |name, dims, ty| {
@@ -163,6 +166,7 @@ mod tests {
             assert_eq!(names.len(), 360);
             assert_eq!(matrices, 126);
         }
+        assert!(schema("bf16", |_, _, _| Ok(())).is_err());
         assert!(schema("q4_k", |_, _, _| Ok(())).is_err());
     }
 

@@ -48,11 +48,13 @@ def output_type(name, quant):
     if name in {"encoder.pre_encode.proj.weight", "encoder_proj.weight"} or re.fullmatch(
         r"encoder\.layers\.\d+\.(attn\.(w_qkv|out_proj)|ffn\.net\.[03])\.weight", name
     ):
-        return {"fp16": kind.F16, "bf16": kind.BF16, "q8_0": kind.Q8_0}[quant]
+        return {"fp16": kind.F16, "q8_0": kind.Q8_0}[quant]
     return kind.F32
 
 
 def convert(source: Path, out: Path, quant: str):
+    if quant not in ("fp16", "q8_0"):
+        raise ValueError("unsupported output precision")
     origin = NVIDIA if quant == "q8_0" else REFERENCE
     revision, expected = SOURCES[origin]
     if out.suffix != ".oasr" or out.exists():
@@ -127,6 +129,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--quant", required=True, choices=("fp16", "q8_0", "bf16"))
+    parser.add_argument("--quant", required=True, choices=("fp16", "q8_0"))
     args = parser.parse_args()
     convert(args.source, args.out, args.quant)

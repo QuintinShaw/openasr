@@ -2787,6 +2787,7 @@ fn run_native_transcription_impl(
             samples.clone(),
             Arc::clone(execution_services),
             request_execution_intent.clone(),
+            request.inference_threads,
             &|| execution_context.is_canceled(),
             &observer,
         )?;

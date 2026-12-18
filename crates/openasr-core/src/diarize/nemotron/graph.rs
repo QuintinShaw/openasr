@@ -65,8 +65,7 @@ impl<'a> Encoder<'_, 'a> {
                 } else {
                     (k, q)
                 };
-            let scores = g.scale(g.mul_mat(k, q)?, 0.125)?;
-            let probabilities = g.soft_max(scores)?;
+            let probabilities = g.soft_max_ext(g.mul_mat(k, q)?, None, 0.125, 0.)?;
             let values = g.cont(g.permute(v, 1, 2, 0, 3)?)?;
             g.cont(g.permute(g.mul_mat(values, probabilities)?, 0, 2, 1, 3)?)?
         };
@@ -98,7 +97,8 @@ impl<'a> Encoder<'_, 'a> {
                 self.attention(n, positions, len, &format!("{prefix}.attn"))?,
             )?;
             let n = self.norm(x, &format!("{prefix}.norm2"))?;
-            let expanded = g.gelu_erf(self.linear(n, &format!("{prefix}.ffn.net.0"))?)?;
+            let raw = self.linear(n, &format!("{prefix}.ffn.net.0"))?;
+            let expanded = g.gelu_erf(raw)?;
             x = g.add(x, self.linear(expanded, &format!("{prefix}.ffn.net.3"))?)?;
         }
         let projected = self.linear(self.norm(x, "encoder.final_norm")?, "encoder_proj")?;

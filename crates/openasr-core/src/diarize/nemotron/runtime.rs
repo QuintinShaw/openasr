@@ -16,7 +16,13 @@ pub(crate) struct Runtime {
     weights: GgmlLoadedWeightContext,
     runner: GgmlCpuGraphRunner,
     features: Features,
+    workers: usize,
+    configured_workers: Option<usize>,
     silence: Vec<f32>,
+}
+
+pub(super) fn worker_count(default: usize, limit: Option<u16>) -> usize {
+    limit.map(usize::from).unwrap_or(default).clamp(1, default)
 }
 
 struct Step {
@@ -92,6 +98,11 @@ impl Step {
 }
 
 impl Runtime {
+    #[cfg(test)]
+    pub(super) fn backend_label(&self) -> String {
+        self.runner.backend_label()
+    }
+
     pub(super) fn new(
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
@@ -125,6 +136,7 @@ impl Runtime {
             backend,
             GgmlCpuGraphThreadingWorkload::EncoderPrelude,
         );
+        let workers = config.n_threads.unwrap_or(1);
         let runner = GgmlCpuGraphRunner::new(config).map_err(|e| e.to_string())?;
         let weights = runner
             .load_gguf_weight_context_from_preflight(preflight)
@@ -133,6 +145,8 @@ impl Runtime {
             graph: None,
             weights,
             runner,
+            workers,
+            configured_workers: Some(workers),
             features,
             silence,
         })
@@ -144,12 +158,23 @@ impl Runtime {
         start: usize,
         frames: usize,
         history: &[f32],
+        thread_limit: Option<u16>,
     ) -> Result<Block, String> {
         let past = history.len() / 512;
         if !(1..=380).contains(&frames) || past > 304 || !history.len().is_multiple_of(512) {
             return Err("invalid offline block".into());
         }
-        let mel = self.features.block(pcm, start * 8, frames * 8);
+        // The actor can serve different requests between two adjacent chunks.
+        // Never use the previous request's cap as the default for a new call.
+        let workers = worker_count(self.workers, thread_limit);
+        if self.configured_workers != Some(workers) {
+            self.configured_workers = None;
+            self.runner
+                .reconfigure_cpu_thread_count(workers)
+                .map_err(|e| e.to_string())?;
+            self.configured_workers = Some(workers);
+        }
+        let mel = self.features.block(pcm, start * 8, frames * 8, workers)?;
         if self
             .graph
             .as_ref()

@@ -220,8 +220,8 @@ openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize \
 ```
 
 The authoring entry has `release_public = false`. It is excluded from the
-release lane and signed catalogs. Keep BF16 and NVIDIA Q8_0 as local comparison
-variants. No catalog signing, upload or pull is part of this procedure.
+release lane and signed catalogs. BF16 is a conversion input only. The runtime rejects BF16
+matrices at preflight. NVIDIA Q8_0 is a local comparison variant. No catalog signing, upload or pull is part of this procedure.
 
 ## Catalog signing
 
