@@ -155,9 +155,7 @@ fn load_actor(
                 // Construct the immutable source only after admission. A file
                 // replacement between prepare and construction cannot change lanes.
                 SystemMemoryOwner::try_allocate_transaction(quote, || {
-                    let snapshot = preflight
-                        .immutable_snapshot_matching_content_id(&content_id)
-                        .map_err(|e| e.to_string())?;
+                    let snapshot = pack::snapshot(&preflight, &content_id)?;
                     let runtime = Runtime::new(&snapshot, backend)?;
                     Ok(SystemMemoryAllocationOutcome::new(
                         runtime, peak, HOST_STATE,

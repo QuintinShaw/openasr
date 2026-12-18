@@ -103,9 +103,7 @@ fn offline_differential() {
     let (backend, _, expected) = test_route();
     let load = Instant::now();
     let (preflight, id) = pack::prepare().unwrap();
-    let snapshot = preflight
-        .immutable_snapshot_matching_content_id(&id)
-        .unwrap();
+    let snapshot = pack::snapshot(&preflight, &id).unwrap();
     drop(preflight);
     let mut runtime = runtime::Runtime::new(&snapshot, backend).unwrap();
     drop(snapshot);

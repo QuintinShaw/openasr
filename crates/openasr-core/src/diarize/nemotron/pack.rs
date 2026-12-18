@@ -25,15 +25,41 @@ pub(crate) fn prepare() -> Result<(GgufRuntimeSourcePreflight, String), String> 
     let verified = PackVerifier
         .verify_candidate(PackCandidate::new(&path))
         .map_err(|err| err.to_string())?;
+    let preflight = checked_diarizer(verified)?;
+    let id = preflight
+        .runtime_source
+        .content_id_for_snapshot()
+        .map_err(|e| e.to_string())?;
+    Ok((preflight, id))
+}
+
+/// Bind the tensor index to the exact immutable bytes. A same-length rewrite
+/// with restored timestamps must never pair a stale offset table with new data.
+pub(super) fn snapshot(
+    preflight: &GgufRuntimeSourcePreflight,
+    id: &str,
+) -> Result<GgufRuntimeSourcePreflight, String> {
+    let source = preflight
+        .runtime_source
+        .immutable_snapshot_matching_content_id(id)
+        .map_err(|e| e.to_string())?;
+    checked_diarizer(
+        PackVerifier
+            .verify_runtime_source(source)
+            .map_err(|e| e.to_string())?,
+    )
+}
+
+fn checked_diarizer(
+    verified: crate::models::pack_verifier::VerifiedPack,
+) -> Result<GgufRuntimeSourcePreflight, String> {
     if !matches!(verified.route(), PackRoute::Aux {
         kind: AuxPackKind::Diarization, model_architecture
     } if model_architecture == ARCH)
     {
         return Err(format!("expected {ARCH} diarization pack"));
     }
-    let preflight = verified.preflight().clone();
-    let id = preflight.runtime_source.content_id().to_string();
-    Ok((preflight, id))
+    Ok(verified.preflight().clone())
 }
 
 pub(crate) fn validate_pack(

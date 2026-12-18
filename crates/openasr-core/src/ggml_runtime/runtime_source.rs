@@ -276,6 +276,69 @@ impl GgmlRuntimeSource {
         })
     }
 
+    /// Resolve the identity of a source that will subsequently be copied by
+    /// immutable_snapshot_matching_content_id. On a cold miss read the same
+    /// held descriptor in bounded chunks instead of faulting the entire file
+    /// mapping into RSS alongside the anonymous snapshot. Never reopen a path.
+    pub(crate) fn content_id_for_snapshot(&self) -> Result<String, GgmlRuntimeSourcePathError> {
+        let Some(file) = &self.file else {
+            return Ok(self.content_id().to_owned());
+        };
+        let check_identity = |file: &File| -> std::io::Result<()> {
+            if StrongFileIdentity::of_file(file, &file.metadata()?) != Some(self.stat_identity) {
+                return Err(std::io::Error::other(
+                    "source changed during snapshot preflight",
+                ));
+            }
+            Ok(())
+        };
+        let error = |source| GgmlRuntimeSourcePathError::SnapshotFile {
+            path: self.path.clone(),
+            source,
+        };
+        if self.current_strong_file_identity() != Some(self.stat_identity) {
+            return Err(error(std::io::Error::other(
+                "source changed since preflight",
+            )));
+        }
+        if let Some(id) = self.content_id.get() {
+            return Ok(id.clone());
+        }
+        if let Some(root) = crate::content_store::default_models_root()
+            && let Some(id) = self.trusted_object_content_id(&root)
+        {
+            return Ok(id);
+        }
+        let mut failure = None;
+        let id = resolve_content_id(&self.path, self.stat_identity, || {
+            let result = (|| -> std::io::Result<_> {
+                // Only lock the cursor inside the cold hash callback. The trusted
+                // store check above independently uses this same descriptor.
+                let mut input = file
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                check_identity(&input)?;
+                input.rewind()?;
+                let mut hash = Sha256::new();
+                let mut buf = vec![0_u8; 64 * 1024];
+                let mut remaining = self.mmap.len();
+                while remaining > 0 {
+                    let n = remaining.min(buf.len());
+                    input.read_exact(&mut buf[..n])?;
+                    hash.update(&buf[..n]);
+                    remaining -= n;
+                }
+                check_identity(&input)?;
+                Ok(hex::encode(hash.finalize()))
+            })();
+            result.map_err(|error| failure = Some(error)).ok()
+        });
+        match failure {
+            Some(source) => Err(error(source)),
+            None => Ok(id),
+        }
+    }
+
     fn trusted_object_content_id(&self, models_root: &Path) -> Option<String> {
         let canonical_path = fs::canonicalize(&self.path).ok()?;
         let canonical_models_root = fs::canonicalize(models_root).ok()?;
@@ -1018,6 +1081,82 @@ mod tests {
             held_id_before,
             "a fresh resolution of the replaced path must yield a different id"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_key_uses_the_held_descriptor_across_rename_and_concurrent_reads() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("replace.gguf");
+        write_magic_file(&path, b"GGUF-original");
+        let held = validate_ggml_runtime_source_path(&path).unwrap();
+        let original = held.freshly_hashed_content_id();
+        let other = dir.path().join("new.gguf");
+        write_magic_file(&other, b"GGUF-replaced");
+        fs::rename(other, path).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let source = held.clone();
+                let expected = &original;
+                scope.spawn(move || {
+                    assert_eq!(&source.content_id_for_snapshot().unwrap(), expected)
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_key_rejects_same_length_change_even_after_memo_hit() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("changed.gguf");
+        write_magic_file(&path, b"GGUF-data");
+        let source = validate_ggml_runtime_source_path(&path).unwrap();
+        let key = source.content_id_for_snapshot().unwrap();
+        write_magic_file(&path, b"GGUF-next");
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000))
+            .unwrap();
+        assert!(source.content_id_for_snapshot().is_err());
+        assert!(source.immutable_snapshot_matching_content_id(&key).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_key_rejects_length_changes_before_memoizing() {
+        let dir = tempdir().unwrap();
+        for (name, replacement) in [
+            ("short", b"GGUF".as_slice()),
+            ("long", b"GGUF-extended".as_slice()),
+        ] {
+            let path = dir.path().join(format!("{name}.gguf"));
+            write_magic_file(&path, b"GGUF-data");
+            let source = validate_ggml_runtime_source_path(&path).unwrap();
+            write_magic_file(&path, replacement);
+            assert!(source.content_id_for_snapshot().is_err());
+            let current = validate_ggml_runtime_source_path(&path).unwrap();
+            assert_eq!(
+                current.content_id_for_snapshot().unwrap(),
+                current.freshly_hashed_content_id()
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_snapshot_hash_matches_mapping_across_a_partial_read_buffer() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("bounded.gguf");
+        let mut data = vec![37u8; 131_079];
+        data[..4].copy_from_slice(b"GGUF");
+        write_magic_file(&path, &data);
+        let source = validate_ggml_runtime_source_path(&path).unwrap();
+        let key = source.content_id_for_snapshot().unwrap();
+        assert_eq!(key, source.freshly_hashed_content_id());
+        let snapshot = source.immutable_snapshot_matching_content_id(&key).unwrap();
+        assert_eq!(key, snapshot.content_id_for_snapshot().unwrap());
     }
 
     #[test]
