@@ -1,0 +1,10 @@
+id = "nemotron-3-diarization"
+default_variant = "published"
+display_name = "NVIDIA Nemotron 3 Diarization (OpenASR pack)"
+languages = ["en", "zh"]
+size = "100m"
+license = "OpenMDW-1.1"
+source = "Published OpenASR packs: https://huggingface.co/OpenASR/nemotron-3-diarization"
+
+[variant]
+quantization = "fp16"

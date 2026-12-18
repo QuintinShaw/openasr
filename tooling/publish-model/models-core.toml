@@ -955,13 +955,11 @@ upstream_release_date = "2025-05-01"
 min_core_version = "0.1.27"
 min_cli_version = "0.1.27"
 
-# Local qualification candidate only. Keep out of the signed catalogs and
-# release lane until distribution, backend support and accuracy are qualified.
 ["nemotron-3-diarization"]
 kind = "capability-pack"
 family = "nemotron-diarization"
 hf_repo = "OpenASR/nemotron-3-diarization"
-release_public = false
+release_public = true
 size = "100m"
 display_name = "NVIDIA Nemotron 3 Diarization"
 license_name = "OpenMDW-1.1"

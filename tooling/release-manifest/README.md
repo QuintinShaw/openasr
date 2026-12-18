@@ -213,6 +213,18 @@ SHA, and signature SHA, then independently compares the live bytes and CDN.
 Activation and revocation calls replay their exact transition before the same
 deployment seam. Qualification success alone never deploys anything.
 
+For one additional public capability pack, squash the signed change on
+main and dispatch `add-capability-pack.yml` with that full commit SHA and
+model ID before main advances. This calls the same protected deployment
+job with a commit binding in place of a release tag. The parent and
+candidate must verify under production keys. Only one new unaliased pack,
+the generation time and one epoch increment may differ. Existing models
+and GPU entries must remain unchanged. The gate downloads each pinned
+file anonymously and checks its size and digest. Both replicas must
+serve either exact signed pair. For partial rollout retry the same commit
+while it is still main. Stop on any other state. Never lower the epoch.
+This operation does not authorize a binary release or GPU activation.
+
 ### Historical backend lookups
 
 Each published provider/ABI/target row retains its ID, minimum CLI and

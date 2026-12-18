@@ -1,7 +1,7 @@
 name: Deploy catalog
 
 # Deploys the signed PUBLIC catalog projection only as a reusable stage of the
-# release orchestrator. It never deploys because a catalog file changed on main;
+# release or model-addition orchestrator. It never deploys because a catalog file changed on main;
 # the caller supplies immutable candidate catalog and correctness artifacts.
 #
 # `gate-released-binary-compat` runs BEFORE `deploy` (see `needs:` below): catalog
@@ -23,8 +23,11 @@ on:
   workflow_call:
     inputs:
       activation_transition:
-        description: "initial-publication, legacy published-inert, activated, revoked, or recover-0493"
+        description: "initial-publication, legacy published-inert, activated, revoked, recover-0493, or model-addition"
         required: true
+        type: string
+      model_id:
+        required: false
         type: string
       backend_id:
         description: "Exact backend id for an activated transition"
@@ -308,8 +311,24 @@ jobs:
             diff -u - "$RUNNER_TEMP/recovery-files"
           bash scripts/gate-backend-catalog-compatibility.sh verify-recovery "$recovery^"
 
+      - name: Verify a signed capability pack addition on main
+        if: inputs.activation_transition == 'model-addition'
+        env:
+          MODEL: ${{ inputs.model_id }}
+          COMMIT: ${{ inputs.release_tag }}
+          CALLER: ${{ github.workflow_ref }}
+          RUN: ${{ inputs.orchestrator_run_id }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$CALLER" = "QuintinShaw/openasr/.github/workflows/add-capability-pack.yml@refs/heads/main"
+          test "$COMMIT" = "$GITHUB_SHA"
+          test "$RUN" = "$GITHUB_RUN_ID"
+          python3 tooling/release-manifest/model_addition.py --download "$MODEL"
+
       - name: Reject unknown activation transition
-        if: inputs.activation_transition != 'initial-publication' && inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked' && inputs.activation_transition != 'recover-0493'
+        if: inputs.activation_transition != 'initial-publication' && inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked' && inputs.activation_transition != 'recover-0493' && inputs.activation_transition != 'model-addition'
         env:
           TRANSITION: ${{ inputs.activation_transition }}
         run: |
@@ -372,6 +391,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -431,6 +453,18 @@ jobs:
           assets=.cloudflare/output/v1/workers/default/assets
           cmp ../../candidate-catalog.json "$assets/catalog.json"
           cmp ../../candidate-catalog.signature.json "$assets/catalog.signature.json"
+
+      - name: Recheck main and both replicas before adding a model
+        if: inputs.activation_transition == 'model-addition'
+        env:
+          MODEL: ${{ inputs.model_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/QuintinShaw/openasr/commits/main --jq .sha)" = "$GITHUB_SHA"
+          python3 tooling/release-manifest/model_addition.py "$MODEL"
+          cmp model-registry/catalog.public.json candidate-catalog.json
+          cmp model-registry/catalog.public.signature.json candidate-catalog.signature.json
 
       - name: Deploy the signed pair to Tencent EdgeOne Makers
         if: needs.gate-activation.outputs.backend_tag == inputs.release_tag

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-17T10:13:22+00:00",
+  "generated_at": "2026-12-18T23:36:50+00:00",
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
   "models": [
     {
@@ -4130,6 +4130,73 @@
         }
       },
       "min_core_version": "0.1.28"
+    },
+    {
+      "id": "nemotron-3-diarization",
+      "kind": "capability-pack",
+      "capability": {
+        "feature": "speaker-diarization",
+        "role": "speaker-segmenter"
+      },
+      "display_name": "NVIDIA Nemotron 3 Diarization",
+      "family": "nemotron-diarization",
+      "aliases": [],
+      "pull_alias": null,
+      "size": "100m",
+      "languages": [
+        "en",
+        "zh"
+      ],
+      "vendor": "audio-cpp",
+      "license": "OpenMDW-1.1",
+      "license_url": "https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/52a432672732425e4c19765b9fec9b5810e6f4ba/README.md",
+      "license_class": "permissive",
+      "hf_repo": "OpenASR/nemotron-3-diarization",
+      "hf_revision": "5f47bdef1236f712c84e94bbba613ea4c829d5f5",
+      "public": true,
+      "min_cli_version": "0.2.5",
+      "recommended_quant": "fp16",
+      "pull_recommended": "nemotron-3-diarization:fp16",
+      "prose": {
+        "tagline": "Nemotron 3 Diarization for local recordings",
+        "overview": [
+          "Select this pack explicitly for local files. It produces speaker activity.\nTranscription requires a separate ASR model. Voice ID matching additionally\nrequires a speaker embedder and enough clean speech."
+        ],
+        "highlights": [
+          "**Speaker turns** \u2014 Sortformer tracks up to 8 speakers, including overlap.",
+          "**Anonymous mode** \u2014 Local speaker labels require no voice enrollment or speaker embedder.",
+          "**FP16 pack** \u2014 FP16 projections are converted from the audio.cpp BF16 export."
+        ]
+      },
+      "quants": [
+        {
+          "quant": "fp16",
+          "suffix": "fp16",
+          "pull": "nemotron-3-diarization:fp16",
+          "filename": "nemotron-3-diarization-fp16.oasr",
+          "url": "https://huggingface.co/OpenASR/nemotron-3-diarization/resolve/5f47bdef1236f712c84e94bbba613ea4c829d5f5/nemotron-3-diarization-fp16.oasr",
+          "sha256": "4d99c239e87bd36896437bd9afb8da38146fcd9dba693ddce8b4a3aae00ba681",
+          "size_bytes": 199016736,
+          "recommended": true,
+          "perf": {
+            "rtf_cpu": 0.014399998311751896,
+            "rtf_metal": 0.004905826144210153,
+            "peak_rss_bytes": 522076160,
+            "jfk_wer_vs_fp16": null
+          }
+        }
+      ],
+      "prose_locales": {
+        "zh-CN": {
+          "tagline": "Nemotron 3 Diarization \u672c\u5730\u5f55\u97f3\u8bf4\u8bdd\u4eba\u533a\u5206",
+          "highlights": [
+            "**\u8bf4\u8bdd\u4eba\u65f6\u95f4\u7ebf** \u2014 Sortformer \u6700\u591a\u533a\u5206 8 \u4eba\uff0c\u652f\u6301\u91cd\u53e0\u8bed\u97f3\u3002",
+            "**\u533f\u540d\u6a21\u5f0f** \u2014 \u5f55\u97f3\u5185\u7684\u8bf4\u8bdd\u4eba\u6807\u7b7e\u65e0\u9700\u6ce8\u518c\u58f0\u7eb9\u6216\u52a0\u8f7d\u58f0\u7eb9\u6a21\u578b\u3002",
+            "**FP16 \u6a21\u578b\u5305** \u2014 FP16 \u6295\u5f71\u6743\u91cd\u7531 audio.cpp \u7684 BF16 \u5bfc\u51fa\u6587\u4ef6\u8f6c\u6362\u800c\u6765\u3002"
+          ]
+        }
+      },
+      "min_core_version": "0.2.5"
     }
   ],
   "backends": [

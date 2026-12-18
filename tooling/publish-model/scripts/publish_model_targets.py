@@ -39,6 +39,7 @@ BUILD_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
 # retain their explicit license-acceptance contract.
 RELEASE_LANE_MODELS = (
     DEFAULT_MODEL,
+    "nemotron-3-diarization",
     "qwen3-asr-1.7b",
     "moonshine-tiny",
     "xasr-zh-en",

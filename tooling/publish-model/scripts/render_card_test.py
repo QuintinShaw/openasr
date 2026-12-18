@@ -14,13 +14,13 @@ from render_card import card_type_for_catalog, pipeline_tag_for_catalog, pull_co
 
 
 class RenderCardTest(unittest.TestCase):
-    def test_nemotron_card_uses_local_pack_only(self) -> None:
+    def test_nemotron_card_uses_fp16_pull(self) -> None:
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "nemotron-3-diarization"],
             text=True, encoding="utf-8", capture_output=True, check=True,
         )
-        self.assertNotIn("openasr pull", result.stdout)
-        self.assertIn("OPENASR_NEMOTRON_PACK", result.stdout)
+        self.assertIn("openasr pull nemotron-3-diarization:fp16", result.stdout)
+        self.assertNotIn("OPENASR_NEMOTRON_PACK", result.stdout)
         self.assertIn("--anonymous-diarize --speaker-segmenter nemotron-3-diarization", result.stdout)
         self.assertIn("OpenMDW-1.1", result.stdout)
         self.assertNotIn("{{", result.stdout)

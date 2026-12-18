@@ -12,7 +12,7 @@ repair_tool="tooling/release-manifest/preview_backend_catalog_0493.py"
 compat=()
 case "$transition" in
   published-inert|initial-publication) compat+=(--release --release-version "${subject#v}") ;;
-  activated|revoked|recover-0493) ;;
+  activated|revoked|recover-0493|model-addition) ;;
   verify-recovery)
     for name in catalog catalog.public; do
       git show "$subject:model-registry/$name.json" > "$work/$name.json"
@@ -45,7 +45,7 @@ for host in catalog.openasr.org catalog.openasr.cn; do
     fi
   else
     python3 tooling/release-manifest/backend_catalog.py verify-compatibility \
-      --previous "$work/catalog.json" --candidate "$candidate" "${compat[@]}"
+      --previous "$work/catalog.json" --candidate "$candidate" ${compat[@]+"${compat[@]}"}
   fi
   python3 - "$work/catalog.signature.json" "$signature" <<'PY'
 import json
