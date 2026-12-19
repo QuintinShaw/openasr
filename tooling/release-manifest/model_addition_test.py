@@ -61,6 +61,25 @@ class AdditionTests(unittest.TestCase):
 
     @patch("model_addition.subprocess.check_output")
     @patch("model_addition.read_pair")
+    def test_transport_repair_pins_parent_and_signed_bytes(self, read, changed):
+        candidate = (b"candidate", b"signature")
+        prior = (b"prior", b"old signature")
+        sha = b"ad2c3947b3ed24dad43cfac175beb1ed5020c479"
+        path = b"scripts/deploy-catalog-edgeone.sh\0"
+        read.side_effect = [candidate, candidate, prior]
+        changed.side_effect = [path, sha]
+        self.assertEqual(previous_pair(candidate), prior)
+        read.assert_called_with("HEAD^1^1^1")
+        for paths, parent, pair in ((path, b"other", candidate),
+                                    (path, sha, prior),
+                                    (path + b"other\0", sha, candidate)):
+            changed.side_effect = [paths, parent]
+            read.side_effect = [candidate, pair]
+            with self.assertRaises(ValueError):
+                previous_pair(candidate)
+
+    @patch("model_addition.subprocess.check_output")
+    @patch("model_addition.read_pair")
     def test_only_one_delivery_repair(self, read, changed):
         candidate = (b"candidate", b"signature")
         prior = (b"prior", b"old signature")

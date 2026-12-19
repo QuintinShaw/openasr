@@ -224,7 +224,11 @@ file anonymously and checks its size and digest. Both replicas must
 serve either exact signed pair. For partial rollout retry the same commit
 while it is still main. If deployment tooling needs repair, a single
 follow-up squash restricted to the workflow, gate, tests and documentation
-listed in `previous_pair` can retry the identical signed pair. Dispatch
+listed in `previous_pair` can retry the identical signed pair. A transport
+repair on top of the exact pinned credential repair may additionally touch
+the EdgeOne script and replica tests. Both intervening catalog pairs must
+match the candidate byte for byte. Retry transient project lookups only
+before local binding. A failed upload requires checking both sites. Dispatch
 with the new main SHA. Both signatures and all live-state checks still
 apply. Stop on any other state. Never lower the epoch.
 This operation does not authorize a binary release or GPU activation.

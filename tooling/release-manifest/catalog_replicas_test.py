@@ -99,6 +99,39 @@ printf '{"status":"success","projectId":"%s"}\n' "$RESOLVED"
             self.assertNotIn(b"private-test", result.stdout + result.stderr)
             self.assertEqual("makers deploy" in self.log.read_text(), expected)
 
+    def test_transient_lookup_only_and_redacted_diagnostics(self):
+        target = ROOT / "scripts/deploy-catalog-edgeone.sh"
+        (self.base / "scripts").mkdir()
+        script = self.base / "scripts" / target.name
+        shutil.copy2(target, script)
+        (self.base / "site/edge-functions").mkdir(parents=True)
+        (self.base / "site/edge-functions/[[default]].js").touch()
+        self.executable(self.base / "cloudflare/catalog/node_modules/.bin/edgeone", r"""
+echo "$2" >>seen
+case "$RESOLVED-$2" in
+  transient-link) if [ "$(wc -l <seen)" -eq 1 ]; then echo ECONNRESET >&2; exit 1; fi ;;
+  timeout-deploy) echo "ETIMEDOUT $EDGEONE_PAGES_API_TOKEN" >&2; exit 1 ;;
+  partial-link) mkdir .edgeone; echo EAI_AGAIN >&2; exit 1 ;;
+  denied-link) echo "401 $EDGEONE_PAGES_API_TOKEN" >&2; exit 1 ;;
+  duplicate-link) echo '{"status":"success","projectId":"other","projectId":"ours"}'; exit ;;
+esac
+echo '{"status":"success","projectId":"ours"}'
+""")
+        for mode, calls, status in (("transient", ["link", "link", "deploy"], 0),
+                                    ("timeout", ["link", "deploy"], 1),
+                                    ("denied", ["link"], 1),
+                                    ("duplicate", ["link"], 1),
+                                    ("partial", ["link"], 1)):
+            self.log.write_text("")
+            result = subprocess.run(
+                [script, self.base], cwd=self.base, capture_output=True, timeout=12,
+                env=dict(self.env, PATH=os.environ["PATH"], RESOLVED=mode,
+                         EDGEONE_PAGES_API_TOKEN="private-test", EDGEONE_CATALOG_PROJECT_ID="ours")
+            )
+            self.assertEqual(result.returncode, status, mode)
+            self.assertNotIn(b"private-test", result.stdout + result.stderr)
+            self.assertEqual(self.log.read_text().splitlines(), calls, mode)
+
 
 if __name__ == "__main__":
     unittest.main()
