@@ -169,5 +169,90 @@
       }
     },
     "review_commit": "ad2c3947b3ed24dad43cfac175beb1ed5020c479"
+  },
+  "0.2.6": {
+    "source": "0.2.3",
+    "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+    "review": {
+      "host_abi": "05a46862c8f6dbf86fe6e16707b205a43b22e7300af0acbe34a51f3a1f585271",
+      "inputs_sha256": "c2630b46cbc2e076e059293f78e98d5b552fad16ba19760f10dcd8b1b98b857d",
+      "runs": {
+        "hip": {
+          "receipt": {
+            "inputs_sha256": "c2630b46cbc2e076e059293f78e98d5b552fad16ba19760f10dcd8b1b98b857d",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.6",
+            "files": {
+              "plugin": "3114a6955e57d99ae952005f2cc845ac29c30ebdaeec49784d697fa6dbc5123f",
+              "archive": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "e7effdf6703f1fc50f1e3ad963f3392bc8155fefefb752f55de74c82bef5f873",
+            "backend_id": "hip-windows-x86_64-05a46862c8f6-gfx1200",
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "cab0fdfb0d1305da06dcd42262d0432254581055405308aee68f874e5cc31f89"
+          },
+          "sha256": "a75a930f0c68b3e23be8674e8797eba6f17b89ac97bc597487b27ba4de7a1250"
+        },
+        "vulkan": {
+          "receipt": {
+            "inputs_sha256": "c2630b46cbc2e076e059293f78e98d5b552fad16ba19760f10dcd8b1b98b857d",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.6",
+            "files": {
+              "plugin": "eaa946ceca8a793a436888adaa80ff970dc608a12d7aec72b9dcba6a1cef2a83",
+              "archive": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "c28d7c3ee4ca396f6ecea8698c650ab950e82d5893b0535de33dd054c9cea7ed",
+            "backend_id": "vulkan-windows-x86_64-05a46862c8f6-generic",
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "cab0fdfb0d1305da06dcd42262d0432254581055405308aee68f874e5cc31f89"
+          },
+          "sha256": "d4effa4a7225154e4a02afe900a47ea4fd01ec88789483d484c91612701d0395"
+        },
+        "cuda": {
+          "receipt": {
+            "inputs_sha256": "c2630b46cbc2e076e059293f78e98d5b552fad16ba19760f10dcd8b1b98b857d",
+            "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
+            "target": "0.2.6",
+            "files": {
+              "plugin": "257049c7e248dbef7ad3ab3cd70067f278169488ba3ad1100ab01b33e8e0c3de",
+              "archive": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520"
+            },
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ],
+            "log_sha256": "bd7fe897a0b24122bdf4d6f6c06fb7e50b52b1404fd3e6619ae840783b776afd",
+            "backend_id": "cuda-windows-x86_64-05a46862c8f6-sm_86",
+            "device": "NVIDIA GeForce RTX 3060",
+            "driver": "610.47",
+            "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
+            "tested_exe_sha256": "cab0fdfb0d1305da06dcd42262d0432254581055405308aee68f874e5cc31f89"
+          },
+          "sha256": "7a449cb3570f7d1fcd0673411214794e0bc87d13f0744b74f69f8040c36a6c8c"
+        }
+      }
+    }
   }
 }
