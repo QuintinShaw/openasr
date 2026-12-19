@@ -24,5 +24,5 @@ jobs:
       model_id: ${{ inputs.model }}
       release_tag: ${{ inputs.commit }}
       orchestrator_run_id: ${{ github.run_id }}
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+    # Match the existing release caller. The deploy job binds catalog-cn.
+    secrets: inherit

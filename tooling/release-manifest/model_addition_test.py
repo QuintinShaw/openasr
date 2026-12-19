@@ -2,7 +2,9 @@ import copy
 import json
 import unittest
 
-from model_addition import check
+from unittest.mock import patch
+
+from model_addition import check, previous_pair
 
 
 class AdditionTests(unittest.TestCase):
@@ -56,3 +58,23 @@ class AdditionTests(unittest.TestCase):
             self.new["models"][-1] = dict(self.row, quants=[quant])
             with self.assertRaises(ValueError):
                 self.verify()
+
+    @patch("model_addition.subprocess.check_output")
+    @patch("model_addition.read_pair")
+    def test_only_one_delivery_repair(self, read, changed):
+        candidate = (b"candidate", b"signature")
+        prior = (b"prior", b"old signature")
+        read.return_value = prior
+        self.assertEqual(previous_pair(candidate), prior)
+        changed.assert_not_called()
+        read.side_effect = [candidate, prior]
+        changed.return_value = b".github/workflows/add-capability-pack.yml\0"
+        self.assertEqual(previous_pair(candidate), prior)
+        read.assert_called_with("HEAD^1^1")
+        read.side_effect = None
+        read.return_value = candidate
+        for name in (b"model-registry/catalog.json", b"scripts/deploy-catalog-edgeone.sh",
+                     b"crates/openasr-core/src/lib.rs"):
+            changed.return_value = b".github/workflows/add-capability-pack.yml\0" + name + b"\0"
+            with self.assertRaises(ValueError):
+                previous_pair(candidate)
