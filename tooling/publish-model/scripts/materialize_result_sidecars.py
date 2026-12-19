@@ -54,7 +54,7 @@ def load_catalog(path: Path) -> dict:
 def catalog_quants(catalog_path: Path, model: str) -> list[str]:
     catalog = load_catalog(catalog_path)
     try:
-        quants = catalog[model]["quants"]
+        quants = catalog[model].get("candidate_quants", catalog[model]["quants"])
     except KeyError as error:
         raise ResultSidecarError(f"unknown model in publish catalog: {model}") from error
     if not isinstance(quants, list) or not all(isinstance(quant, str) for quant in quants):
@@ -115,20 +115,26 @@ def result_path(repo_root: Path, model: str, quant: str) -> Path:
 
 
 def validate_nemotron_header(pack: Path, quant: str) -> None:
-    # A local comparison pack (BF16 or NVIDIA Q8_0) cannot stand in for the
-    # FP16 candidate. Match typed GGUF metadata pairs, including string sizes.
+    # Bind each precision to its own pinned source, even for recovered packs.
     # Full tensor validation remains the CLI verifier's responsibility.
     entry = load_publish_catalog()["nemotron-3-diarization"]
-    if quant not in entry["quants"]:
+    if quant not in entry["candidate_quants"]:
         raise ResultSidecarError(f"undeclared Nemotron candidate quant: {quant}")
+    upstream = entry["upstream_repo"]
+    revision = entry["source_revision"]
+    digest = entry["source_sha256"]
+    if quant == "q8_0":
+        (spec,) = entry["extra_sources"]
+        upstream, revision = spec.split(":", 1)[0].split("@")
+        digest = entry["q8_source_sha256"]
     fields = {
         "general.architecture": entry["registry_id"],
         "openasr.model.id": entry["registry_id"],
         "openasr.model.family": entry["family"],
         "openasr.quantization": quant,
-        "openasr.source.name": entry["upstream_repo"],
-        "openasr.source.revision": entry["source_revision"],
-        "openasr.source.sha256": entry["source_sha256"],
+        "openasr.source.name": upstream,
+        "openasr.source.revision": revision,
+        "openasr.source.sha256": digest,
         "openasr.license.name": entry["license_name"],
         "openasr.license.source": entry["license_source"],
     }

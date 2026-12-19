@@ -92,6 +92,13 @@ A positive `OPENASR_GGML_CPU_THREADS` override applies to GGML on both routes,
 capped at available parallelism. This does not limit all process threads or
 force a fresh benchmark on a valid cache hit.
 
+On a Windows host with multiple Vulkan adapters, local verification and
+subsequent execution use the unique adapter whose PCI vendor matches the
+live-probed target. Unknown or ambiguous matches prevent activation. A
+driver or device change still invalidates the physical-device receipt.
+See the [Arc B390 checks](../tooling/windows-backend-qualification/README.md#local-verification-on-a-volunteer-device)
+for a diagnostic that leaves the saved selection unchanged.
+
 A successful local check does not certify other devices. Changes to the
 artifact, device or driver require verification again. Inert and revoked
 entries cannot use this path. A previously selected Vulkan backend can

@@ -26,6 +26,10 @@ for arg in "$@"; do
   esac
 done
 
+if [[ "$MODEL" == "nemotron-3-diarization" && "$WITH_PACKS" == "1" ]]; then
+  die "use publish_model_targets.py --model $MODEL to preserve the published FP16 revision"
+fi
+
 : "${HF_TOKEN:?HF_TOKEN must be set in the environment}"
 CLI="$(hf_cli)"
 [[ "$CLI" == "ERR_NO_HF_CLI" ]] && die "no hf CLI and no uvx available"

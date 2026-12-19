@@ -10,7 +10,7 @@
 #                            (repos shipping redundant weight formats --
 #                            whisper-large-v3 ships the same model 4x over).
 #   download_excludes        extra patterns on top of the harness defaults.
-#   extra_sources            "repo@rev:subdir" lines: auxiliary upstream repos
+#   extra_sources            "repo@rev:subdir[:filename]" lines: auxiliary upstream repos
 #                            staged under the model's src dir.
 #   required_download_files  globs that must exist right after the download.
 #   prep_scripts             ordered command templates run by prep.sh between
@@ -547,12 +547,17 @@ required_source_files = [
 # The FP16 candidate is derived from the audio.cpp BF16 conversion. The
 # separate NVIDIA Q8_0 export is only used for local comparison.
 ["nemotron-3-diarization"]
+# Only the staging tools use this list. Promote Q8_0 in models-core.toml
+# together with the signed catalog after uploading and verifying both files.
+candidate_quants = ["fp16", "q8_0"]
 import_subcommand = "external: tooling/nemotron/convert_nemotron.py"
 upstream_repo = "audio-cpp/Nemotron-3-Diarization-GGUF"
 source_revision = "647d39feaa0e91dca5ce355a95403837b76dff56"
 source_sha256 = "84f6f0f12b9ecf2615548427e884534a72fedbca32d00872d95c0f72a078c953"
 needs_license_flags = false
 download_includes = ["nemotron-3-diarization-bf16.gguf"]
-required_download_files = ["nemotron-3-diarization-bf16.gguf"]
-required_source_files = ["nemotron-3-diarization-bf16.gguf"]
-external_converter = "python3 tooling/nemotron/convert_nemotron.py --source {src}/nemotron-3-diarization-bf16.gguf --out {out} --quant {quant}"
+extra_sources = ["nvidia/Nemotron-3-Diarization@52a432672732425e4c19765b9fec9b5810e6f4ba:nvidia:Nemotron-3-Diarization.q8_0.gguf"]
+q8_source_sha256 = "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1"
+required_download_files = ["nemotron-3-diarization-bf16.gguf", "nvidia/Nemotron-3-Diarization.q8_0.gguf"]
+required_source_files = ["nemotron-3-diarization-bf16.gguf", "nvidia/Nemotron-3-Diarization.q8_0.gguf"]
+external_converter = "python3 tooling/nemotron/convert_nemotron.py --source-dir {src} --out {out} --quant {quant}"

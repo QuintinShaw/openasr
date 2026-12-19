@@ -77,12 +77,19 @@ fetch "$UPSTREAM" "$REV" "$DEST" -- "${args[@]}"
 while IFS= read -r spec; do
   [[ -n "$spec" ]] || continue
   repo_rev="${spec%%:*}"
-  subdir="${spec#*:}"
+  dest_spec="${spec#*:}"
+  subdir="${dest_spec%%:*}"
   erepo="${repo_rev%%@*}"
   erev="${repo_rev#*@}"
   [[ -n "$erepo" && -n "$subdir" && "$erev" != "$repo_rev" ]] \
     || die "malformed extra_sources entry (want repo@rev:subdir): $spec"
-  fetch "$erepo" "$erev" "$DEST/$subdir"
+  if [[ "$dest_spec" == *:* ]]; then
+    include="${dest_spec#*:}"
+    [[ -n "$include" ]] || die "missing extra source filename"
+    fetch "$erepo" "$erev" "$DEST/$subdir" -- --include "$include"
+  else
+    fetch "$erepo" "$erev" "$DEST/$subdir"
+  fi
 done < <(cat_lines "$MODEL" extra_sources)
 
 # Fail-closed completeness: what the rest of the pipeline needs must be on

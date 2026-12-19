@@ -30,6 +30,30 @@ class AdditionTests(unittest.TestCase):
             return json.dumps(obj).encode(), json.dumps({"catalog_epoch": n}).encode()
         return check(pair(self.old, 1), pair(self.new, epoch), self.model)
 
+    def test_nemotron_q8_extension_retains_fp16_and_rechecks_both_files(self):
+        self.model = model = "nemotron-3-diarization"
+        def quant(name, suffix, revision, recommended):
+            filename = f"{model}-{name}.oasr"
+            return dict(quant=name, suffix=suffix, filename=filename,
+                        url=f"https://huggingface.co/OpenASR/{model}/resolve/{revision}/{filename}",
+                        pull=f"{model}:{suffix}", recommended=recommended,
+                        sha256=("0" if recommended else "1") * 64, size_bytes=100)
+        old = dict(self.row, id=model, hf_repo=f"OpenASR/{model}", recommended_quant="fp16",
+                   quants=[quant("fp16", "fp16", "a" * 40, True)])
+        self.old = copy.deepcopy(self.old)
+        self.old["models"].append(old)
+        rev = "b" * 40
+        pair = [quant("fp16", "fp16", rev, True), quant("q8_0", "q8", rev, False)]
+        self.new["models"][-1] = dict(old, hf_revision=rev, quants=pair)
+        self.assertEqual(self.verify(), pair)
+        for index, key, value in [(0, "sha256", "2" * 64), (0, "size_bytes", 111),
+                                  (0, "url", old["quants"][0]["url"]),
+                                  (1, "pull", model + ":fp16"), (1, "recommended", True),
+                                  (1, "sha256", "0" * 64), (1, "quant", "q4_k")]:
+            with self.subTest(key=key), patch.dict(pair[index], {key: value}):
+                with self.assertRaises(ValueError):
+                    self.verify()
+
     def test_one_addition(self):
         self.assertEqual(self.verify(), self.row["quants"])
         for epoch in (0, 1, 3):

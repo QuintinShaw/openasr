@@ -127,8 +127,17 @@ def convert(source: Path, out: Path, quant: str):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", required=True, type=Path)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--source", type=Path)
+    inputs.add_argument("--source-dir", type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--quant", required=True, choices=("fp16", "q8_0"))
+    parser.add_argument("--quant", required=True, choices=("fp16", "q8_0", "q8-0"))
     args = parser.parse_args()
-    convert(args.source, args.out, args.quant)
+    quant = args.quant.replace("-", "_")
+    source = args.source
+    if args.source_dir:
+        source = args.source_dir / (
+            "nvidia/Nemotron-3-Diarization.q8_0.gguf" if quant == "q8_0"
+            else "nemotron-3-diarization-bf16.gguf"
+        )
+    convert(source, args.out, quant)

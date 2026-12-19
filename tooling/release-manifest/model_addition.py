@@ -19,15 +19,36 @@ def check(previous, candidate, model):
     old, new = (json.loads(pair[1]) for pair in (previous, candidate))
     if new["catalog_epoch"] != old["catalog_epoch"] + 1:
         raise ValueError("expected the next signed epoch")
-    if any(row["id"] == model for row in before["models"]):
-        raise ValueError("model already listed")
+    existing = [row for row in before["models"] if row["id"] == model]
     added, = [row for row in after["models"] if row["id"] == model]
     if (added["kind"] != "capability-pack" or added["public"] is not True
             or added.get("aliases") or added.get("pull_alias")
             or added["hf_repo"] != "OpenASR/" + model
             or not re.fullmatch("[0-9a-f]{40}", added["hf_revision"])):
         raise ValueError("expected a public, pinned, unaliased capability pack")
-    after["models"].remove(added)
+    if existing:
+        # Extending this pack must preserve all previous bytes and metadata.
+        # Re-pin the existing FP16 URL to the new repository snapshot, then
+        # download and verify BOTH files before allowing deployment.
+        original, = existing
+        if (model != "nemotron-3-diarization" or original.get("recommended_quant") != "fp16"
+                or original.get("hf_revision") == added["hf_revision"]
+                or [q["quant"] for q in original["quants"]] != ["fp16"]
+                or [q["quant"] for q in added["quants"]] != ["fp16", "q8_0"]):
+            raise ValueError("unexpected capability pack extension")
+        fp16, q8 = added["quants"]
+        if (q8.get("recommended") is not False or q8.get("suffix") != "q8"
+                or q8.get("pull") != model + ":q8"
+                or set(q8) != set(fp16) or q8["sha256"] == fp16["sha256"]):
+            raise ValueError("expected a distinct optional Q8 pack")
+        expected = dict(original, hf_revision=added["hf_revision"], quants=[
+            dict(original["quants"][0], url=fp16["url"]), q8,
+        ])
+        if expected != added:
+            raise ValueError("existing capability pack changed")
+        after["models"][after["models"].index(added)] = original
+    else:
+        after["models"].remove(added)
     for obj in before, after:
         obj.pop("generated_at")
     if before != after:
@@ -110,7 +131,13 @@ def verify(model, download):
         rows = check(previous, candidate, model)
         if download:
             for row in rows:
-                download_quant(row, Path(tmp) / "pack")
+                pack = Path(tmp) / "pack"
+                download_quant(row, pack)
+                if model == "nemotron-3-diarization":
+                    import sys
+                    sys.path.insert(0, str(Path(tool).resolve().parent))
+                    from materialize_result_sidecars import validate_nemotron_header
+                    validate_nemotron_header(pack, row["quant"])
         for host in ("catalog.openasr.org", "catalog.openasr.cn"):
             for path, name in zip(paths, PAIR):
                 url = f"https://{host}/v1/{name.replace('.public', '')}"
