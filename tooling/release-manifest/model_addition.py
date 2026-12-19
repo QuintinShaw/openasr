@@ -79,6 +79,19 @@ def previous_pair(candidate):
     changed = subprocess.check_output([
         "git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD",
     ]).decode().rstrip("\0").split("\0")
+    # A further transport fix is valid only on the exact, reviewed
+    # credential-forwarding repair. That commit pins the full ancestry.
+    transport = {
+        "scripts/deploy-catalog-edgeone.sh",
+        "tooling/release-manifest/catalog_replicas_test.py",
+    }
+    if set(changed) & transport:
+        if (not set(changed) <= (allowed | transport)
+                or subprocess.check_output(["git", "rev-parse", "HEAD^1"]).strip()
+                != b"ad2c3947b3ed24dad43cfac175beb1ed5020c479"
+                or read_pair("HEAD^1^1") != candidate):
+            raise ValueError("unexpected transport repair lineage")
+        return read_pair("HEAD^1^1^1")
     if not set(changed) <= allowed:
         raise ValueError("only a model deployment repair may follow the signed addition")
     return read_pair("HEAD^1^1")
