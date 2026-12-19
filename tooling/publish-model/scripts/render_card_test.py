@@ -20,6 +20,8 @@ class RenderCardTest(unittest.TestCase):
             text=True, encoding="utf-8", capture_output=True, check=True,
         )
         self.assertIn("openasr pull nemotron-3-diarization:fp16", result.stdout)
+        self.assertIn("nemotron-3-diarization-q8_0.oasr", result.stdout)
+        self.assertNotIn("Single **fp16** build", result.stdout)
         self.assertNotIn("OPENASR_NEMOTRON_PACK", result.stdout)
         self.assertIn("--anonymous-diarize --speaker-segmenter nemotron-3-diarization", result.stdout)
         self.assertIn("OpenMDW-1.1", result.stdout)

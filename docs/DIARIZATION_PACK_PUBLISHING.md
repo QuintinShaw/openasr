@@ -42,7 +42,7 @@ file-pipeline design.
 | `wespeaker-voxceleb-resnet{34,152,221,293}-lm` | Optional speaker embedder and identity space (explicit `voice_id_embedder=wespeaker`) | fp16 | CC BY 4.0; not the default capability pack |
 | `pyannote-segmentation-3.0` | Default external local-activity segmenter | f32 | MIT, published |
 | `diarizen-large-s80-v2` | Optional external local-activity segmenter | fp16 | CC BY-NC 4.0, published; explicit non-commercial acceptance required |
-| `nemotron-3-diarization` | Explicit end-to-end file diarizer, up to eight speakers including overlap | fp16 | OpenMDW-1.1, Core 0.2.5 or newer |
+| `nemotron-3-diarization` | Explicit end-to-end file diarizer, up to eight speakers including overlap | fp16 (default), q8 | OpenMDW-1.1, Core 0.2.5 or newer |
 
 FireRed Stream-VAD is a vendored Apache-2.0 runtime asset rather than a separate
 user-installed capability pack.
@@ -219,8 +219,9 @@ openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize \
 ```
 
 For an offline build, set `OPENASR_NEMOTRON_PACK` to a verified local
-FP16 file instead of pulling. Unset it to test installed-pack resolution.
-BF16 is conversion input only. Q8_0 remains experimental.
+FP16 or Q8_0 file instead of pulling. Unset it to test installed-pack resolution.
+For the smaller NVIDIA Q8_0 pack, use `openasr pull nemotron-3-diarization:q8`.
+FP16 takes precedence when both are installed. BF16 is conversion input only.
 
 #### Rehearse the installation offline
 
