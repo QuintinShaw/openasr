@@ -1,0 +1,59 @@
+name: Catalog API connectivity
+on:
+  push:
+    branches: [diagnostics/catalog-connectivity]
+    paths: [.github/workflows/catalog-connectivity.yml]
+permissions: {}
+jobs:
+  transport:
+    if: github.repository == 'QuintinShaw/openasr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    strategy:
+      matrix:
+        sample: [1, 2, 3]
+    steps:
+      - name: Check read-only API transport without credentials
+        shell: bash
+        run: |
+          node --version
+          node --dns-result-order=ipv4first <<'NODE'
+          const https = require("node:https");
+          const endpoint = "https://pages-api.cloud.tencent.com/v1";
+          const data = JSON.stringify({Action:"DescribePagesProjects",Offset:0,Limit:1});
+          const headers = {"Content-Type":"application/json"};
+          function classify(error) {
+            const code = error.cause?.code || error.code;
+            return ["ECONNRESET","ETIMEDOUT","ECONNREFUSED","ENETUNREACH","ENOTFOUND","EAI_AGAIN","UND_ERR_CONNECT_TIMEOUT","ERR_TLS_CERT_ALTNAME_INVALID"].includes(code) ? code : "transport failure";
+          }
+          async function probe(method) {
+            const start = Date.now();
+            let status;
+            try {
+              const opts = {method:"POST",headers,signal:AbortSignal.timeout(15000)};
+              if (method === "https") {
+                status = await new Promise((resolve,reject)=>{
+                  const req = https.request(endpoint,opts,res=>{
+                    res.resume();
+                    res.once("end",()=>resolve(res.statusCode));
+                    res.once("error",reject);
+                  });
+                  req.once("error",reject);
+                  req.end(data);
+                });
+              } else {
+                const res = await fetch(endpoint,{...opts,redirect:"error",body:data});
+                await res.arrayBuffer();
+                status = res.status;
+              }
+            } catch(e) {status=classify(e)}
+            console.log(method,status,Date.now()-start,"ms");
+          }
+          (async()=>{
+            for(let i=0;i<3;i++){
+              await probe("https");
+              await probe("fetch");
+              await new Promise(r=>setTimeout(r,1000));
+            }
+          })();
+          NODE
