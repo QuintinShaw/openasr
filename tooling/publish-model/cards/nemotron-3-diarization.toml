@@ -3,6 +3,8 @@ import_command = "python3 tooling/nemotron/convert_nemotron.py --source nemotron
 local_quickstart = """
 # OpenASR 0.2.5 or newer, with xasr-zh-en already installed.
 openasr pull nemotron-3-diarization:fp16
+# For a smaller download, install this instead (FP16 wins if both are installed):
+# openasr pull nemotron-3-diarization:q8
 openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize --speaker-segmenter nemotron-3-diarization
 """
 tagline = "Nemotron 3 Diarization for local recordings"
@@ -18,7 +20,8 @@ requires a speaker embedder and enough clean speech.
 """
 acknowledgement = """
 NVIDIA trained [Nemotron 3 Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization).
-The OpenASR pack uses the [audio.cpp BF16 GGUF conversion](https://huggingface.co/audio-cpp/Nemotron-3-Diarization-GGUF/tree/647d39feaa0e91dca5ce355a95403837b76dff56), renames tensors,
+The Q8_0 pack uses the [NVIDIA Q8_0 export](https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/52a432672732425e4c19765b9fec9b5810e6f4ba).
+The FP16 pack uses the [audio.cpp BF16 GGUF conversion](https://huggingface.co/audio-cpp/Nemotron-3-Diarization-GGUF/tree/647d39feaa0e91dca5ce355a95403837b76dff56), renames tensors,
 omits the extra auxiliary head and stores projection matrices as FP16.
 Original model by NVIDIA. GGUF conversion for audio.cpp. Retain the license and notices of origin when redistributing.
 See the [OpenMDW 1.1 terms](https://openmdw.ai/license/1-1/).

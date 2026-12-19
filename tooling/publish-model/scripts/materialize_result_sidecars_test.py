@@ -189,6 +189,20 @@ class MaterializeResultSidecarsTest(unittest.TestCase):
         self.assertEqual(build_sidecar(model, "fp16", candidate)["model"], model)
         with self.assertRaises(ResultSidecarError):
             build_sidecar(model, "q8_0", candidate)
+        # Quant metadata alone must not let the FP16 upstream pass as Q8.
+        renamed = header.replace(b"fp16", b"q8_0")
+        candidate.write_bytes(renamed)
+        with self.assertRaises(ResultSidecarError):
+            build_sidecar(model, "q8_0", candidate)
+        source, revision = entry["extra_sources"][0].split(":")[0].split("@")
+        q8 = renamed
+        for old, new in [(entry["upstream_repo"], source),
+                         (entry["source_revision"], revision),
+                         (entry["source_sha256"], entry["q8_source_sha256"])]:
+            q8 = q8.replace(struct.pack("<Q", len(old)) + old.encode(),
+                            struct.pack("<Q", len(new)) + new.encode())
+        candidate.write_bytes(q8)
+        self.assertEqual(build_sidecar(model, "q8_0", candidate)["quant"], "q8_0")
         for field in ("openasr.source.sha256", "openasr.license.name", "openasr.quantization"):
             value = fields[field].encode()
             candidate.write_bytes(header.replace(value, b"x" * len(value)) + value)

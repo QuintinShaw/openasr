@@ -301,6 +301,40 @@ def hf_remote(repo: str, token: str) -> str:
     return f"https://oauth2:{token}@huggingface.co/{repo}.git"
 
 
+def extend_nemotron(stage: Path, repo: str, token: str, dry_run: bool) -> str:
+    """Keep the public FP16 object, license files and history on the pinned parent."""
+    from materialize_result_sidecars import validate_nemotron_header
+
+    model = "nemotron-3-diarization"
+    catalog = load_required_json(REPO_ROOT / "model-registry/catalog.public.json")
+    current, = [row for row in catalog["models"] if row["id"] == model]
+    fp16, = current["quants"]
+    parent = current["hf_revision"]
+    if (repo != f"OpenASR/{model}" or repo != current["hf_repo"]
+            or not BUILD_COMMIT_RE.fullmatch(parent) or fp16["quant"] != "fp16"):
+        raise SystemExit("expected the pinned FP16 release")
+    for quant in ("fp16", "q8_0"):
+        validate_nemotron_header(stage / f"{model}-{quant}.oasr", quant)
+    original = pack_result(model, "fp16")
+    if any(original[key] != fp16[key] for key in ("size_bytes", "sha256")):
+        raise SystemExit("reuse the published FP16 pack unchanged")
+    if dry_run:
+        return parent
+
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    names = ["README.md", f"{model}-q8_0.oasr"]
+    result = HfApi(token=token).create_commit(
+        repo_id=repo, repo_type="model", revision="main", parent_commit=parent,
+        operations=[CommitOperationAdd(path_in_repo=name, path_or_fileobj=stage / name)
+                    for name in names],
+        commit_message="Add optional Q8_0 speaker diarization pack",
+    )
+    if not BUILD_COMMIT_RE.fullmatch(result.oid) or result.oid == parent:
+        raise SystemExit("missing new Hugging Face revision")
+    return result.oid
+
+
 def publish_hf(model: str, entry: dict, quants: list[str], dry_run: bool) -> str:
     token = os.environ.get(HF_TOKEN_ENV)
     if not token and not dry_run:
@@ -309,9 +343,12 @@ def publish_hf(model: str, entry: dict, quants: list[str], dry_run: bool) -> str
     with tempfile.TemporaryDirectory(prefix=f"openasr-hf-{model}.") as tmp:
         stage = Path(tmp)
         copy_stage(model, entry, quants, hf_readme(model), stage)
-        commit_stage(stage, f"publish {model} OpenASR packs", use_lfs=not dry_run)
-        ensure_hf_repo(repo, token or "", dry_run)
-        revision = push_git(stage, hf_remote(repo, token or "DRY_RUN_TOKEN"), dry_run)
+        if model == "nemotron-3-diarization":
+            revision = extend_nemotron(stage, repo, token or "", dry_run)
+        else:
+            commit_stage(stage, f"publish {model} OpenASR packs", use_lfs=not dry_run)
+            ensure_hf_repo(repo, token or "", dry_run)
+            revision = push_git(stage, hf_remote(repo, token or "DRY_RUN_TOKEN"), dry_run)
     if not dry_run:
         atomic_write_text(work_root(model) / "hf_repo.txt", repo + "\n")
         atomic_write_text(work_root(model) / "hf_revision.txt", revision + "\n")
@@ -333,8 +370,9 @@ def main(argv: list[str]) -> int:
     if args.model not in catalog:
         raise SystemExit(f"unknown model: {args.model}")
     entry = catalog[args.model]
-    quants = args.quants or list(entry["quants"])
-    validate_scope(args.model, quants, list(entry["quants"]))
+    declared = list(entry.get("candidate_quants", entry["quants"]))
+    quants = args.quants or declared
+    validate_scope(args.model, quants, declared)
     targets = args.target or list(DEFAULT_TARGETS)
     if "hf" in targets:
         revision = publish_hf(args.model, entry, quants, args.dry_run)

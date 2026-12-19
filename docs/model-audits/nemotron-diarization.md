@@ -32,7 +32,7 @@
 | KV cache quantization | Not applicable | The retained values are pre-encoder embeddings and eight scores per speaker-cache frame. No decoder KV cache. |
 | Activation precision policy chosen deliberately (f32 vs f16) | Supported | Use float activations for layer normalization and sigmoid, native GGML matmul precision and a half-precision temporal kernel. Check threshold flips against Transformers float32. |
 | Keep-quantized matmul (native Q blocks bound, no load-time dequant; RAM orders q4 < q8 < fp16) | Supported | The Q8_0 test pack binds quantized matrices through the GGML weight context. Only the mel filter bank and silence vector need host copies. |
-| Quant tiers complete (q4_k / q8_0 / fp16) | Deferred | Only FP16 is distributed. Q8_0 is experimental. The matrix binding rejects BF16, so conversion uses it only as a source. Require measured quality, speed and placement per backend before adding another tier. |
+| Quant tiers complete (q4_k / q8_0 / fp16) | Deferred | FP16 remains the default. Q8_0 uses the pinned NVIDIA export as a separate distribution candidate. The matrix binding rejects BF16, so conversion uses it only as a source. Require measured quality, speed and placement per backend before adding another tier. |
 
 ## 3. Memory & data movement
 

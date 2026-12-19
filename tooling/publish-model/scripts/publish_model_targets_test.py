@@ -38,6 +38,31 @@ def _fake_run_with_receipts(commands: list[list[str]]):
 
 
 class PublishModelTargetsTest(unittest.TestCase):
+    def test_nemotron_adds_only_q8_and_card_on_pinned_parent(self):
+        model = "nemotron-3-diarization"
+        repo = "OpenASR/" + model
+        pack = dict(quant="fp16", sha256="0" * 64, size_bytes=123)
+        row = dict(id=model, hf_repo=repo, hf_revision="a" * 40, quants=[pack])
+        hub = mock.Mock()
+        hub.CommitOperationAdd.side_effect = lambda **kw: kw["path_in_repo"]
+        create = hub.HfApi.return_value.create_commit
+        create.return_value.oid = "b" * 40
+        with (mock.patch.dict("sys.modules", {"huggingface_hub": hub}),
+              mock.patch.object(publish, "load_required_json", return_value={"models": [row]}),
+              mock.patch("materialize_result_sidecars.validate_nemotron_header") as validate,
+              mock.patch.object(publish, "pack_result", return_value=pack) as result):
+            stage = Path("stage")
+            self.assertEqual(publish.extend_nemotron(stage, repo, "", True), row["hf_revision"])
+            create.assert_not_called()
+            self.assertEqual(publish.extend_nemotron(stage, repo, "", False), "b" * 40)
+            self.assertEqual(validate.call_count, 4)
+            self.assertEqual(create.call_args.kwargs["parent_commit"], row["hf_revision"])
+            self.assertEqual(create.call_args.kwargs["operations"], ["README.md", model + "-q8_0.oasr"])
+            result.return_value = dict(pack, sha256="1" * 64)
+            with self.assertRaises(SystemExit):
+                publish.extend_nemotron(stage, repo, "", False)
+            create.assert_called_once()
+
     def test_scope_is_limited_to_release_lane_and_full_quant_sets(self) -> None:
         publish.validate_scope(
             "qwen3-asr-0.6b", ["fp16", "q8_0", "q4_k"], ["fp16", "q8_0", "q4_k"]
@@ -48,9 +73,9 @@ class PublishModelTargetsTest(unittest.TestCase):
         )
         publish.validate_scope("pyannote-segmentation-3.0", ["f32"], ["f32"])
         publish.validate_scope("diarizen-large-s80-v2", ["fp16"], ["fp16"])
-        publish.validate_scope("nemotron-3-diarization", ["fp16"], ["fp16"])
+        publish.validate_scope("nemotron-3-diarization", ["fp16", "q8_0"], ["fp16", "q8_0"])
         with self.assertRaises(SystemExit):
-            publish.validate_scope("nemotron-3-diarization", ["q8_0"], ["fp16"])
+            publish.validate_scope("nemotron-3-diarization", ["q8_0"], ["fp16", "q8_0"])
 
         # Published support packs (moonshine, diarization, ...) are in the lane;
         # a model the lane does not list is rejected before any quant check.

@@ -49,3 +49,15 @@ file contains one row of eight little-endian f32 probabilities per complete
 Score at frame centers with a strict 0.5 threshold, no collar, overlap included
 and one speaker mapping per recording. Pool errors by reference speaker time.
 This metric measures activity, independent of ASR alignment and voice matching.
+
+## Extending the FP16 release
+
+Stage the original signed-catalog FP16 bytes and their matching metrics,
+without reconverting them. Use the pinned NVIDIA source for Q8_0.
+Run the normal conversion and preflight gates, then
+`python3 tooling/publish-model/scripts/publish_model_targets.py --model nemotron-3-diarization --dry-run`.
+The incremental path checks the original pack and both source headers. On an
+authorized upload it adds only the model card and Q8_0 against the catalog's
+parent revision. Retain FP16 as the recommended pull, preserve its metadata
+and update both pinned URLs. Verify each pack before signing the next epoch.
+Use `nemotron-3-diarization:q8` for the optional quant after publication.
