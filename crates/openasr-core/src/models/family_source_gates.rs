@@ -852,6 +852,7 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "dolphin/executor.rs",
         "wav2vec2_ctc/executor.rs",
         "parakeet_tdt/executor.rs",
+        "nemotron_streaming/executor.rs",
     ] {
         let syntax = ProductionSyntax::collect(&root.join(relative));
         for ident in forbidden {
@@ -1026,7 +1027,12 @@ fn decode_drivers_forward_request_scoped_work_progress() {
         );
     }
 
-    for module_slug in ["dolphin", "parakeet_tdt", "xasr_zipformer"] {
+    for module_slug in [
+        "dolphin",
+        "nemotron_streaming",
+        "parakeet_tdt",
+        "xasr_zipformer",
+    ] {
         let family_root = root.join(module_slug);
         let mut files = Vec::new();
         rust_files_below(&family_root, &mut files);

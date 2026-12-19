@@ -99,4 +99,5 @@ pub(crate) mod xasr_zipformer;
 
 // xtask generated model-family modules begin
 pub(crate) mod cohere_v2;
+pub(crate) mod nemotron_streaming;
 // xtask generated model-family modules end

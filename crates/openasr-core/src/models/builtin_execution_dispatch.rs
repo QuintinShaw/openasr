@@ -574,6 +574,10 @@ mod tests {
             StreamingPartialGranularity::RevisableSnapshot
         );
         assert_eq!(
+            granularity(crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID),
+            StreamingPartialGranularity::FrameSyncAppend
+        );
+        assert_eq!(
             granularity(crate::arch::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID),
             StreamingPartialGranularity::FrameSyncAppend
         );
@@ -609,7 +613,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_streaming_dispatch_registers_declared_snapshot_executors() {
+    fn builtin_streaming_dispatch_registers_declared_snapshot_and_native_executors() {
         let dispatch = build_test_streaming_dispatch().expect("builtin streaming dispatch");
         let cases = [
             (
@@ -661,6 +665,12 @@ mod tests {
                     crate::arch::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
                 ),
                 crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,
+            ),
+            (
+                crate::arch::builtin_adapter_descriptor(
+                    crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+                ),
+                crate::arch::NEMOTRON_STREAMING_SESSION_COMPONENT_ID,
             ),
         ];
 

@@ -31,9 +31,12 @@ Families are onboarded across several orchestration shapes:
   executor with its own multi-scale streaming cache topology; and Parakeet-TDT
   (FastConformer encoder + LSTM prediction network + Token-and-Duration joint,
   duration-driven frame skipping), a dedicated executor that reuses the shared
-  conformer block for its encoder.
+  conformer block for its encoder. Nemotron 3.5 ASR Streaming uses a
+  cache-aware FastConformer, a language prompt and a two-layer RNN-T
+  predictor. Its 320 ms stream and file routes share the same state machine.
+  See the [local import and qualification guide](../crates/openasr-core/src/models/nemotron_streaming/README.md).
 
-`whisper`, `moonshine`, `dolphin`, `x-asr`, `parakeet-tdt`, and `firered-aed` use
+`whisper`, `moonshine`, `dolphin`, `x-asr`, `nemotron-streaming`, `parakeet-tdt`, and `firered-aed` use
 dedicated graph strategies because their mathematical topology is not expressed
 by the current shared composer. Each row records the reason explicitly through
 `OpenAsrBlockStackStrategy::ArchitectureGraph { reason }` and still uses the

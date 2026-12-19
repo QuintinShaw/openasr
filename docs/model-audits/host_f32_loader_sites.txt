@@ -48,6 +48,8 @@ moonshine/weights.rs
 # Metal/GPU lanes bind native GGUF adaptor handles and never materialize it.
 moss_transcribe_diarize/adaptor_graph.rs
 moss_transcribe_diarize/encoder_graph.rs
+# Causal 3x3 convolution kernels and biases only.
+nemotron_streaming/subsampling.rs
 qwen/audio_encoder.rs
 qwen/frontend.rs
 qwen/llm_transformer.rs

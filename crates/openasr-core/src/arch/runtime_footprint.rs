@@ -891,6 +891,8 @@ pub(crate) const PARAKEET_TDT_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
 pub(crate) const WAV2VEC2_CTC_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
+pub(crate) const NEMOTRON_STREAMING_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, STREAM_STATE]);
 pub(crate) const XASR_ZIPFORMER_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, STREAM_STATE]);
 pub(crate) const MOONSHINE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =

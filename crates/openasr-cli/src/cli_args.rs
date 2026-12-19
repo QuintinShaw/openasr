@@ -1284,6 +1284,20 @@ pub(crate) enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportParakeetQuantization::Fp16)]
         quantization: ImportParakeetQuantization,
     },
+    /// Import one local Nemotron 3.5 Streaming RNNT HF-style source directory into one runtime pack file (`.oasr`).
+    #[command(name = "nemotron-streaming")]
+    NemotronStreaming {
+        /// Source directory containing config.json, processor_config.json, tokenizer.json, and model.safetensors.
+        source_root: PathBuf,
+        /// Output path for one runtime pack file (`.oasr`).
+        output_root: PathBuf,
+        /// Model id written to pack metadata (openasr.model.id).
+        #[arg(long)]
+        package_id: String,
+        /// Runtime tensor quantization for GGUF-backed `.oasr` output (Q4_K keeps predictor and joint matrices at Q8_0).
+        #[arg(long, value_enum, default_value_t = ImportParakeetQuantization::Fp16)]
+        quantization: ImportParakeetQuantization,
+    },
     /// Import one local Dolphin (WeNet E-Branchformer CTC + attention) source directory into one runtime pack file (`.oasr`).
     #[command(name = "dolphin")]
     Dolphin {

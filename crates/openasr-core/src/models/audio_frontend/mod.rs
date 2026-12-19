@@ -286,6 +286,33 @@ impl StftFramer {
         self.power_spectrogram_from_centered_pad(padded, n_frames)
     }
 
+    /// The caller already supplies both edges (e.g. streaming overlap).
+    /// Discard any tail shorter than a full FFT without introducing new padding.
+    pub(crate) fn power_spectrogram_unpadded(
+        &self,
+        samples: Vec<f32>,
+    ) -> Result<PowerSpectrogram, StftError> {
+        if self.n_fft == 0 || self.hop == 0 {
+            return Err(StftError::InvalidGeometry {
+                n_fft: self.n_fft,
+                hop: self.hop,
+            });
+        }
+        let span = samples
+            .len()
+            .checked_sub(self.n_fft)
+            .ok_or(StftError::TooShort {
+                samples: samples.len(),
+            })?;
+        let frames = span / self.hop + 1;
+        frames
+            .checked_mul(self.n_fft_bins())
+            .ok_or(StftError::LengthOverflow {
+                samples: samples.len(),
+            })?;
+        self.power_spectrogram_from_centered_pad(samples, frames)
+    }
+
     /// Shared frame + window + FFT loop for the two centered pad modes
     /// ([`PadMode::ReflectCenter`] and [`PadMode::ZeroCenter`]) once the
     /// caller has already produced the padded buffer -- identical arithmetic,

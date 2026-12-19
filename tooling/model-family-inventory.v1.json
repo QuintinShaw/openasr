@@ -1466,6 +1466,129 @@
       }
     },
     {
+      "catalog_family_id": "nemotron-streaming",
+      "model_family": "nemotron-streaming",
+      "model_architecture": "nemotron-streaming",
+      "runtime_architecture_aliases": [
+        "nemotron-streaming"
+      ],
+      "adapter_id": "ggml-family-nemotron-streaming-runtime-v1",
+      "module_slug": "nemotron_streaming",
+      "language": {
+        "policy": "detect-and-selects-via-prompt",
+        "default_language": null,
+        "reject_reason": null,
+        "languages": [
+          "ar",
+          "bg",
+          "cs",
+          "da",
+          "de",
+          "en",
+          "es",
+          "et",
+          "fi",
+          "fr",
+          "hi",
+          "hr",
+          "hu",
+          "it",
+          "ja",
+          "ko",
+          "nb",
+          "nl",
+          "pl",
+          "pt",
+          "ro",
+          "ru",
+          "sk",
+          "sv",
+          "tr",
+          "uk",
+          "vi",
+          "zh"
+        ],
+        "dialect_mode": "not-advertised",
+        "selectable_dialect_codes": []
+      },
+      "pack": {
+        "audio_frontend_id": "nemotron-streaming.logmel128.16khz.mono.v0",
+        "decode_policy_id": "nemotron-streaming.greedy.rnnt.v0",
+        "runtime_tensor_contract_id": "nemotron-streaming.runtime-tensors.v0",
+        "tokenizer_id": "nemotron-streaming.spm-bpe.v0",
+        "hparam_schema": [
+          "nemotron-streaming.n_layers",
+          "nemotron-streaming.hidden_size",
+          "nemotron-streaming.n_heads",
+          "nemotron-streaming.ffn_dim",
+          "nemotron-streaming.conv_kernel",
+          "nemotron-streaming.n_mels",
+          "nemotron-streaming.subsampling_factor",
+          "nemotron-streaming.subsampling_channels",
+          "nemotron-streaming.vocab_size",
+          "nemotron-streaming.blank_token_id",
+          "nemotron-streaming.pred_hidden",
+          "nemotron-streaming.pred_layers",
+          "nemotron-streaming.max_symbols_per_step",
+          "nemotron-streaming.num_prompts",
+          "nemotron-streaming.default_prompt_id",
+          "nemotron-streaming.sliding_window",
+          "nemotron-streaming.lookahead",
+          "nemotron-streaming.prompt_intermediate_size"
+        ],
+        "importer": {
+          "kind": "core-convert",
+          "symbol": "convert_local_nemotron_streaming_source_to_runtime_pack",
+          "relative_path": null
+        }
+      },
+      "execution": {
+        "executor_component_id": "nemotron-streaming.ggml-executor.v0",
+        "executor": "dedicated-runtime-executor-v1",
+        "execution_capabilities": {
+          "cpu": true,
+          "providers": []
+        },
+        "streaming_partial_granularity": "frame-sync-append",
+        "speaker_segmentation": "external",
+        "word_timestamp_source": "native",
+        "emits_punctuation": true,
+        "supports_phrase_bias": false,
+        "phrase_bias_strategy": "unsupported",
+        "phrase_bias_required_tensor": null,
+        "supports_translation_task": false,
+        "supports_source_language_hint": true,
+        "adapter_binding": "unsupported",
+        "prepared_runtime": "family-owned",
+        "word_timestamp_strategy": "decode-invariant",
+        "invocation_span": {
+          "policy": "elastic",
+          "max_seconds": null
+        }
+      },
+      "topology": {
+        "decode_driver": "dedicated",
+        "decode_driver_reason": "RNN-T blank transitions and predictor state advance independently of the acoustic frames.",
+        "block_stack": "architecture-graph",
+        "block_stack_reason": "Cache-aware FastConformer updates per-layer attention and convolution caches at each 320 ms step.",
+        "decoder_state": "none"
+      },
+      "optimization": {
+        "prefer_cpu_decoder_for_multichunk_metal": false,
+        "auto_gpu_policy": "never",
+        "encoder_attention_span": "local-chunked",
+        "encoder_attention_max_safe_chunk_seconds": null
+      },
+      "quantization": {
+        "tensor_classification": "semantic-roles-v1",
+        "quantized_axis": "first"
+      },
+      "conformance": {
+        "profile_id": "nemotron-streaming",
+        "reference_dumper_source": null
+      }
+    },
+    {
       "catalog_family_id": "parakeet",
       "model_family": "parakeet-ctc",
       "model_architecture": "parakeet-fastconformer-ctc",
