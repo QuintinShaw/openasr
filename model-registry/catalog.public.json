@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-18T23:36:50+00:00",
+  "generated_at": "2026-12-19T07:52:20+00:00",
   "catalog_url": "https://catalog.openasr.org/v1/catalog.json",
   "models": [
     {
@@ -4152,7 +4152,7 @@
       "license_url": "https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/52a432672732425e4c19765b9fec9b5810e6f4ba/README.md",
       "license_class": "permissive",
       "hf_repo": "OpenASR/nemotron-3-diarization",
-      "hf_revision": "5f47bdef1236f712c84e94bbba613ea4c829d5f5",
+      "hf_revision": "dd429387467163f96653e5f631ac731d611d0387",
       "public": true,
       "min_cli_version": "0.2.5",
       "recommended_quant": "fp16",
@@ -4174,7 +4174,7 @@
           "suffix": "fp16",
           "pull": "nemotron-3-diarization:fp16",
           "filename": "nemotron-3-diarization-fp16.oasr",
-          "url": "https://huggingface.co/OpenASR/nemotron-3-diarization/resolve/5f47bdef1236f712c84e94bbba613ea4c829d5f5/nemotron-3-diarization-fp16.oasr",
+          "url": "https://huggingface.co/OpenASR/nemotron-3-diarization/resolve/dd429387467163f96653e5f631ac731d611d0387/nemotron-3-diarization-fp16.oasr",
           "sha256": "4d99c239e87bd36896437bd9afb8da38146fcd9dba693ddce8b4a3aae00ba681",
           "size_bytes": 199016736,
           "recommended": true,
@@ -4182,6 +4182,22 @@
             "rtf_cpu": 0.014399998311751896,
             "rtf_metal": 0.004905826144210153,
             "peak_rss_bytes": 522076160,
+            "jfk_wer_vs_fp16": null
+          }
+        },
+        {
+          "quant": "q8_0",
+          "suffix": "q8",
+          "pull": "nemotron-3-diarization:q8",
+          "filename": "nemotron-3-diarization-q8_0.oasr",
+          "url": "https://huggingface.co/OpenASR/nemotron-3-diarization/resolve/dd429387467163f96653e5f631ac731d611d0387/nemotron-3-diarization-q8_0.oasr",
+          "sha256": "9c8c898b44cb264a84a5a64eb1f2325fc9a95837415beb1cdd6d681947b02f9a",
+          "size_bytes": 107010336,
+          "recommended": false,
+          "perf": {
+            "rtf_cpu": null,
+            "rtf_metal": null,
+            "peak_rss_bytes": 347226112,
             "jfk_wer_vs_fp16": null
           }
         }
