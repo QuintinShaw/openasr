@@ -222,7 +222,11 @@ the generation time and one epoch increment may differ. Existing models
 and GPU entries must remain unchanged. The gate downloads each pinned
 file anonymously and checks its size and digest. Both replicas must
 serve either exact signed pair. For partial rollout retry the same commit
-while it is still main. Stop on any other state. Never lower the epoch.
+while it is still main. If deployment tooling needs repair, a single
+follow-up squash restricted to the workflow, gate, tests and documentation
+listed in `previous_pair` can retry the identical signed pair. Dispatch
+with the new main SHA. Both signatures and all live-state checks still
+apply. Stop on any other state. Never lower the epoch.
 This operation does not authorize a binary release or GPU activation.
 
 ### Historical backend lookups

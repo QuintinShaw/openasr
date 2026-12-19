@@ -58,10 +58,35 @@ def download_quant(row, path):
         raise ValueError("hosted quant differs from signed metadata")
 
 
+def read_pair(rev):
+    return tuple(subprocess.check_output(
+        ["git", "show", rev + ":model-registry/" + name]) for name in PAIR)
+
+
+def previous_pair(candidate):
+    # A single delivery-only repair may follow the signed addition. Do not
+    # allow another release, catalog edit, or arbitrary intervening commit.
+    parent = read_pair("HEAD^1")
+    if parent != candidate:
+        return parent
+    allowed = {
+        ".github/workflows/add-capability-pack.yml",
+        ".github/workflows/deploy-catalog.yml",
+        "tooling/release-manifest/model_addition.py",
+        "tooling/release-manifest/model_addition_test.py",
+        "tooling/release-manifest/README.md",
+    }
+    changed = subprocess.check_output([
+        "git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD",
+    ]).decode().rstrip("\0").split("\0")
+    if not set(changed) <= allowed:
+        raise ValueError("only a model deployment repair may follow the signed addition")
+    return read_pair("HEAD^1^1")
+
+
 def verify(model, download):
-    previous = tuple(subprocess.check_output(
-        ["git", "show", "HEAD^:model-registry/" + name]) for name in PAIR)
     candidate = tuple((Path("model-registry") / name).read_bytes() for name in PAIR)
+    previous = previous_pair(candidate)
     tool = "tooling/publish-model/scripts/check_catalog_consistency.py"
     with tempfile.TemporaryDirectory() as tmp:
         paths = [Path(tmp) / name for name in PAIR]
