@@ -19,6 +19,9 @@ class RenderCardTest(unittest.TestCase):
             [sys.executable, str(SCRIPT), "nemotron-3-diarization"],
             text=True, encoding="utf-8", capture_output=True, check=True,
         )
+        metadata = result.stdout.split("---", 2)[1]
+        self.assertNotIn("pipeline_tag:", metadata)
+        self.assertIn("  - speaker-diarization", metadata)
         self.assertIn("openasr pull nemotron-3-diarization:fp16", result.stdout)
         self.assertIn("nemotron-3-diarization-q8_0.oasr", result.stdout)
         self.assertNotIn("Single **fp16** build", result.stdout)

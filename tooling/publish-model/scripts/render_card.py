@@ -252,8 +252,12 @@ def main(argv: list[str]) -> int:
     else:
         template = TEMPLATE
     text = template.read_text(encoding="utf-8")
+    pipeline_tag = pipeline_tag_for_catalog(catalog, prose)
     repl = {
-        "pipeline_tag": pipeline_tag_for_catalog(catalog, prose),
+        "pipeline_tag": pipeline_tag,
+        "pipeline_tag_line": (
+            "" if prose.get("omit_pipeline_tag") else f"pipeline_tag: {pipeline_tag}\n"
+        ),
         "upstream_license_id": catalog["license_name"],
         # HF requires the YAML `license:` to be a lowercase SPDX id from its
         # allowed list; the body keeps the display-cased form. Non-SPDX

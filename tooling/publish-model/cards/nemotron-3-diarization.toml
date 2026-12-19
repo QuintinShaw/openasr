@@ -1,4 +1,5 @@
-pipeline_tag = "speaker-diarization"
+# The Hub supports speaker-diarization as a search tag only.
+omit_pipeline_tag = true
 import_command = "python3 tooling/nemotron/convert_nemotron.py --source nemotron-3-diarization-bf16.gguf --out nemotron-3-diarization-fp16.oasr --quant fp16"
 local_quickstart = """
 # OpenASR 0.2.5 or newer, with xasr-zh-en already installed.
