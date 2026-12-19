@@ -484,6 +484,7 @@ enum AcceleratedDeviceSelectionRule {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActivatedBackendRuntime {
+    local_vulkan_vendor: Option<u32>,
     backend_id: String,
     device_target: String,
     driver_version: String,
@@ -1416,12 +1417,35 @@ fn load_selected_backend(
         live_backend_driver_floor(resolved.vendor, resolved.min_driver_api.as_deref()),
     )?;
     crate::stage_timing::log_stage("server_boot", "ggml_backend_load", stage_started.elapsed());
-    if let Some(expected) = local_device {
-        let devices = registered_devices();
-        if crate::local_device_fingerprint(
-            &devices,
-            execution_provider_for_catalog_vendor(resolved.vendor),
-        ) != Some(expected)
+    // The exact live target/driver probe above established that a matching
+    // adapter exists. A unique PCI vendor match in the same plugin registry
+    // identifies that adapter without trusting enumeration order or VRAM.
+    let local_vulkan_vendor = if resolved.vendor == CatalogBackendVendor::Vulkan
+        && (local_device.is_some()
+            || (qualification_record.is_some()
+                && requested.activation.state == crate::CatalogBackendActivationState::LocalTrial))
+    {
+        let vendor = local_vulkan_target_vendor(&device_target).ok_or_else(|| {
+            BackendPluginActivationError::ActivationState("Invalid Vulkan trial target".into())
+        })?;
+        Some(vendor)
+    } else {
+        None
+    };
+    if local_device.is_some() || local_vulkan_vendor.is_some() {
+        let mut devices = registered_devices();
+        if let Some(vendor) = local_vulkan_vendor
+            && !restrict_local_vulkan_devices(&mut devices, vendor)
+        {
+            return Err(BackendPluginActivationError::ActivationState(
+                "Cannot uniquely bind the verified Vulkan adapter".into(),
+            ));
+        }
+        if let Some(expected) = local_device
+            && crate::local_device_fingerprint(
+                &devices,
+                execution_provider_for_catalog_vendor(resolved.vendor),
+            ) != Some(expected)
         {
             return Err(BackendPluginActivationError::QualificationArtifactInvalid(
                 "GPU changed since the local test".into(),
@@ -1429,6 +1453,7 @@ fn load_selected_backend(
         }
     }
     Ok(Some(ActivatedBackendRuntime {
+        local_vulkan_vendor,
         backend_id,
         device_target,
         driver_version: live_driver,
@@ -1538,6 +1563,7 @@ pub(crate) fn activate_attested_qualification_backend(
     let provider = execution_provider_for_catalog_vendor(vendor);
     backend_plugin_activation_cell()
         .set(Ok(Some(ActivatedBackendRuntime {
+            local_vulkan_vendor: None,
             backend_id: backend_id.clone(),
             device_target: device_target.clone(),
             driver_version: driver_api_version.clone(),
@@ -2081,6 +2107,33 @@ pub fn ggml_runtime_boot_summary(info: &GgmlRuntimeInfo) -> String {
     summary
 }
 
+fn local_vulkan_target_vendor(target: &str) -> Option<u32> {
+    if !crate::registry::is_canonical_vulkan_qualification_target(target) {
+        return None;
+    }
+    u32::from_str_radix(target.strip_prefix("vk_caps_")?.split('_').next()?, 16)
+        .ok()
+        .filter(|id| *id != 0)
+}
+
+// Apply the same restriction in the trial child, receipt verification and
+// execution. An unknown vendor might be another match. Never guess between
+// adapters of the same vendor, even if only one is discrete.
+fn restrict_local_vulkan_devices(devices: &mut Vec<GgmlBackendDevice>, vendor: u32) -> bool {
+    let is_vk = |d: &GgmlBackendDevice| {
+        ExecutionProvider::from_backend_name(&d.name) == ExecutionProvider::Vulkan
+    };
+    let mut candidates = devices
+        .iter()
+        .filter(|d| is_vk(d) && d.pci_vendor_id.is_none_or(|id| id == vendor));
+    let unique = candidates
+        .next()
+        .is_some_and(|d| d.pci_vendor_id == Some(vendor))
+        && candidates.next().is_none();
+    devices.retain(|d| !is_vk(d) || (unique && d.pci_vendor_id == Some(vendor)));
+    unique
+}
+
 pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
     ensure_backends_loaded();
     let mut devices = registered_devices();
@@ -2088,6 +2141,11 @@ pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
         && matches!(backend_plugin_activation_cell().get(), Some(Err(_)))
     {
         devices.retain(|d| d.kind == GgmlBackendKind::Cpu);
+    }
+    if let Some(Ok(Some(runtime))) = backend_plugin_activation_cell().get()
+        && let Some(vendor) = runtime.local_vulkan_vendor
+    {
+        restrict_local_vulkan_devices(&mut devices, vendor);
     }
     devices
 }
@@ -2519,6 +2577,43 @@ mod tests {
             summary,
             "best_backend=unavailable cpu_backend=CPU devices=none"
         );
+    }
+
+    #[test]
+    fn local_vulkan_trial_binds_only_unique_verified_vendor() {
+        let target = "vk_caps_000010de_0000744c_0123456789abcdef0123456789abcdef";
+        let vendor = local_vulkan_target_vendor(target).unwrap();
+        assert_eq!(vendor, 0x10de);
+        assert_eq!(local_vulkan_target_vendor("vk_caps_000010de"), None);
+        for (other, ok) in [(Some(0x8086), true), (Some(vendor), false), (None, false)] {
+            for reverse in [true, false] {
+                let mut devices = vec![
+                    test_device("CPU", GgmlBackendKind::Cpu),
+                    test_device("Vulkan0", GgmlBackendKind::IntegratedGpu),
+                    test_device("Vulkan1", GgmlBackendKind::Gpu),
+                ];
+                devices[1].pci_vendor_id = other;
+                devices[2].pci_vendor_id = Some(vendor);
+                if reverse {
+                    devices.reverse();
+                }
+                assert_eq!(restrict_local_vulkan_devices(&mut devices, vendor), ok);
+                assert!(devices.iter().any(|d| d.name == "CPU"));
+                assert_eq!(devices.len(), 1 + usize::from(ok));
+                assert_eq!(devices.iter().any(|d| d.name == "Vulkan1"), ok);
+            }
+        }
+    }
+
+    #[test]
+    fn local_vulkan_single_adapter_requires_the_probed_vendor() {
+        for actual in [Some(0x8086), Some(0x1002), None] {
+            let mut devices = vec![test_device("Vulkan0", GgmlBackendKind::Gpu)];
+            devices[0].pci_vendor_id = actual;
+            let matches = actual == Some(0x8086);
+            assert_eq!(restrict_local_vulkan_devices(&mut devices, 0x8086), matches);
+            assert_eq!(devices.len(), usize::from(matches));
+        }
     }
 
     fn test_device(name: &str, kind: GgmlBackendKind) -> GgmlBackendDevice {

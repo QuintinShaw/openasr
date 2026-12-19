@@ -3745,6 +3745,16 @@ impl WhisperUnifiedRuntimeGeometry {
     }
 }
 
+fn prefer_shared_cuda_weights(
+    unified_enabled: bool,
+    provider: Option<ExecutionProvider>,
+    geometry: WhisperUnifiedRuntimeGeometry,
+) -> bool {
+    unified_enabled
+        && provider == Some(ExecutionProvider::Cuda)
+        && geometry.favors_cuda_unified_runtime()
+}
+
 fn whisper_loaded_f16_weight_mode(
     backend: GgmlCpuGraphBackend,
     preference: Option<&RequestBackendPreference>,
@@ -4810,20 +4820,32 @@ fn execute_whisper_with_prepared_runtime(
             .ok()
             .as_deref(),
     );
+    let unified_enabled = whisper_unified_runtime_enabled(
+        resolved_backend,
+        decoder_placement_policy,
+        runtime,
+        allow_persistent_session_reuse,
+    );
+    // A serve-batch worker loads its own pack alongside the encoder and
+    // allocates a separate decoder arena. For large CUDA requests, keep
+    // both stages on the same verified owner before either loads weights.
     let serve_batch_config =
-        whisper_serve_batch_config_from_server_policy(request_options.serve_batch);
+        whisper_serve_batch_config_from_server_policy(request_options.serve_batch).filter(|_| {
+            !prefer_shared_cuda_weights(
+                unified_enabled,
+                crate::ggml_runtime::proven_discrete_gpu_provider(
+                    request_backend_override().as_ref(),
+                ),
+                WhisperUnifiedRuntimeGeometry::from_runtime(runtime),
+            )
+        });
     let can_use_serve_batch = !skip_serve_batch
         && whisper_can_use_serve_batch(reuse_mode, request_options, allow_persistent_session_reuse);
     let will_use_serve_batch = serve_batch_config.is_some() && can_use_serve_batch;
     let use_unified_gpu_owner = whisper_should_checkout_unified_gpu_owner(
         skip_serve_batch,
         will_use_serve_batch,
-        whisper_unified_runtime_enabled(
-            resolved_backend,
-            decoder_placement_policy,
-            runtime,
-            allow_persistent_session_reuse,
-        ),
+        unified_enabled,
     );
     // Unified GPU ownership must install the only TLS Vulkan context on the
     // combined owner thread. Checking out the encoder-only actor first would

@@ -2109,3 +2109,32 @@ fn encoder_graph_upload_bytes_after_prepare_outputs_remains_supported() {
     let out = graph.compute_output_f32(output, 1).expect("compute output");
     assert_eq!(out, vec![0.0]);
 }
+
+#[test]
+fn large_cuda_server_request_shares_one_pack_before_batch_checkout() {
+    let large = WhisperUnifiedRuntimeGeometry {
+        decoder_layers: 32,
+        decoder_hidden_size: 1280,
+        tensor_storage_bytes: Some(3_090_000_000),
+    };
+    let cuda = Some(ExecutionProvider::Cuda);
+    assert!(prefer_shared_cuda_weights(true, cuda, large));
+    assert!(!prefer_shared_cuda_weights(false, cuda, large));
+    for other in [
+        None,
+        Some(ExecutionProvider::Vulkan),
+        Some(ExecutionProvider::Hip),
+    ] {
+        assert!(!prefer_shared_cuda_weights(true, other, large));
+    }
+    for bytes in [None, Some(960_000_000)] {
+        assert!(!prefer_shared_cuda_weights(
+            true,
+            cuda,
+            WhisperUnifiedRuntimeGeometry {
+                tensor_storage_bytes: bytes,
+                ..large
+            }
+        ));
+    }
+}
