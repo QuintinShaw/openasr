@@ -44,23 +44,70 @@ def policy(target, commit=None):
                        object_pairs_hook=metadata._unique)
     row = rules.get(target)
     if target in rules:
-        require(isinstance(row, dict) and set(row) == {"source", "source_commit", "review"},
+        fields = {"source", "source_commit", "review"}
+        require(isinstance(row, dict) and set(row) in (fields, fields | {"review_commit"}),
                 "invalid backend reuse policy")
+        if "review_commit" in row:
+            require(isinstance(row["review_commit"], str)
+                    and re.fullmatch("[0-9a-f]{40}", row["review_commit"])
+                    and isinstance(row["review"], dict), "invalid review commit")
         require((0, 2, 3) <= version_tuple(row["source"]) < version_tuple(target),
                 "invalid backend source")
         require(re.fullmatch("[0-9a-f]{40}", row["source_commit"]), "invalid source commit")
     return row
 
 
+# Only existing regular files with unchanged modes can differ from a
+# reviewed tree. Never exempt a directory or extension: the CLI embeds
+# Markdown, and workflows other than catalog delivery can build binaries.
+REVIEW_ONLY = frozenset({
+    POLICY,
+    "README.md",
+    "RELEASING.md",
+    ".github/workflows/deploy-catalog.yml",
+    "scripts/deploy-catalog-edgeone.sh",
+    "tooling/release-manifest/README.md",
+    "tooling/release-manifest/backend_reference.py",
+    "tooling/release-manifest/backend_reference_test.py",
+    "tooling/release-manifest/catalog_replicas_test.py",
+    "tooling/release-manifest/model_addition.py",
+    "tooling/release-manifest/model_addition_test.py",
+})
+
+
+def tree(commit):
+    result = {}
+    for row in git("ls-tree", "-rz", commit).split(b"\0"):
+        if row:
+            meta, raw = row.split(b"\t", 1)
+            result[raw.decode()] = meta
+    return result
+
+
+def review_inputs(commit, target, row):
+    anchor = row.get("review_commit")
+    if anchor is None:
+        return inputs(commit, target, reviewed=True)
+    require(git("rev-parse", "--verify", anchor + "^{commit}").decode().strip() == anchor
+            and git("merge-base", anchor, commit).decode().strip() == anchor,
+            "review commit must be an ancestor of the release")
+    original, current = tree(anchor), tree(commit)
+    for name in sorted(original.keys() | current.keys()):
+        old, new = original.get(name), current.get(name)
+        if old != new:
+            require(name in REVIEW_ONLY and old and new
+                    and old.startswith((b"100644 blob ", b"100755 blob "))
+                    and old.split()[0] == new.split()[0],
+                    f"changed input requires a new compatibility review: {name}")
+    # Verify the original receipts verbatim, never rebind them to a later digest.
+    return inputs(anchor, target, reviewed=True)
+
+
 def inputs(commit, version, *, reviewed=False):
     # Compare the complete release recipe, not a hand-picked list of C++ files.
     # Ignore only non-plugin content and the workspace's own version fields.
     rows = {}
-    for row in git("ls-tree", "-rz", commit).split(b"\0"):
-        if not row:
-            continue
-        meta, raw = row.split(b"\t", 1)
-        name = raw.decode()
+    for name, meta in tree(commit).items():
         # A review cannot hash itself. Changed-input reviews also bind CLI
         # and catalog changes that the stricter plugin recipe comparison ignores.
         if name == POLICY:
@@ -131,12 +178,12 @@ def check_inputs(source, target, commits, row):
     if row is not None:
         require((row["source"], row["source_commit"]) == (source, commits[source]),
                 "unexpected backend source")
-    if before == after:
+    if before == after and (row is None or "review_commit" not in row):
         return before, after, None
     require(row is not None and row["review"], "plugin build inputs changed without reviewed compatibility")
     review = row["review"]
     entries = catalog.backend_entries(metadata._read(Path("model-registry/catalog.public.json")))
-    validate_review(review, inputs(commits[target], target, reviewed=True), commits[source], target,
+    validate_review(review, review_inputs(commits[target], target, row), commits[source], target,
                     {k: v for k, v in entries.items() if v["version"] == source})
     return before, after, review
 

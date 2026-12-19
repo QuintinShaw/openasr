@@ -286,7 +286,10 @@ The normal Windows compile job compares the pre-release neutral host ABI with
 the signed source pack set. This does not test a physical GPU. For unchanged
 plugin inputs the original recipe comparison is sufficient to select reuse.
 For changed inputs, review the diff and collect compatibility evidence before
-authorizing a reference. See [the release tooling guide](tooling/release-manifest/README.md).
+authorizing a reference. For a later delivery-only edit to the same version,
+pin the original `review_commit` and preserve the device receipts. The
+verifier checks ancestry, the exact file list and the original digest.
+See [the release tooling guide](tooling/release-manifest/README.md).
 Do not use this path to deliver changed accelerator code or a security fix in
 a plugin. A conflicting same-ABI replacement requires a separate migration.
 

@@ -89,11 +89,11 @@
     "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
     "review": {
       "host_abi": "05a46862c8f6dbf86fe6e16707b205a43b22e7300af0acbe34a51f3a1f585271",
-      "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+      "inputs_sha256": "640446ce887c1ab429a6a5a99e1c2b043df11ab0acfb50163721eec31e3cff10",
       "runs": {
         "hip": {
           "receipt": {
-            "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+            "inputs_sha256": "640446ce887c1ab429a6a5a99e1c2b043df11ab0acfb50163721eec31e3cff10",
             "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
             "target": "0.2.5",
             "files": {
@@ -107,18 +107,18 @@
               "reuse-installed",
               "reject-tamper"
             ],
-            "log_sha256": "b39cc01b7717e840056c181bf0ede0e09e3e88322bfb361c48b133b7c6308b23",
+            "log_sha256": "4301a3108b2afc899e5520114b5eb5ddc66584c9b8bbbfee9f0affefdeabdc05",
             "backend_id": "hip-windows-x86_64-05a46862c8f6-gfx1200",
             "device": "AMD Radeon RX 9060 XT",
             "driver": "32.0.32031.5009",
             "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
-            "tested_exe_sha256": "0121ef8198aa001c9ee759ac690d99a390b7a3d46dfd1ff96ee38a8dfcc2184e"
+            "tested_exe_sha256": "bdc3e559e488008751023fd031d8aaa93076bfdd3bf5287fd79f43d1cb8f7668"
           },
-          "sha256": "f7637f63216a352a90400d9f6b8c7d063cbc0e6064bd3857acf64fe53cd5464f"
+          "sha256": "89a8147a849294c460876b04817c72e6744669ae29591a575cc4b809ea32b8eb"
         },
         "vulkan": {
           "receipt": {
-            "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+            "inputs_sha256": "640446ce887c1ab429a6a5a99e1c2b043df11ab0acfb50163721eec31e3cff10",
             "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
             "target": "0.2.5",
             "files": {
@@ -132,18 +132,18 @@
               "reuse-installed",
               "reject-tamper"
             ],
-            "log_sha256": "337650256b2ace004556bf77a3779da049459df4d07108ccc9e9dc4353a7359c",
+            "log_sha256": "d82d837d832065ee84ff233a3f9d1d2460e3fd05f6a35c51c8b7c81fe605cf74",
             "backend_id": "vulkan-windows-x86_64-05a46862c8f6-generic",
             "device": "AMD Radeon RX 9060 XT",
             "driver": "32.0.32031.5009",
             "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
-            "tested_exe_sha256": "0121ef8198aa001c9ee759ac690d99a390b7a3d46dfd1ff96ee38a8dfcc2184e"
+            "tested_exe_sha256": "bdc3e559e488008751023fd031d8aaa93076bfdd3bf5287fd79f43d1cb8f7668"
           },
-          "sha256": "2ada29d123667b83890421301d32fbca7a6bbe298ba4c68d73395944bc8c8d10"
+          "sha256": "8c0c764bef2321120d197f51c0e1dbea029bfee096e34f1708feb04eb301107b"
         },
         "cuda": {
           "receipt": {
-            "inputs_sha256": "c7221d20de7f067c3ef400f482ee2a3617ca62ea92f5985c743cb2209c70cf9a",
+            "inputs_sha256": "640446ce887c1ab429a6a5a99e1c2b043df11ab0acfb50163721eec31e3cff10",
             "source_commit": "5915c24c7ae596114d304bef4a5356f0c550f265",
             "target": "0.2.5",
             "files": {
@@ -157,16 +157,17 @@
               "reuse-installed",
               "reject-tamper"
             ],
-            "log_sha256": "3b13467864eb32f256e77e6de50ce21637a70e028b74918012d1a2fe6897e07e",
+            "log_sha256": "29bd97932e4e60448f862116168a47aa9b5eaa8c012d5674f93db116a347ff45",
             "backend_id": "cuda-windows-x86_64-05a46862c8f6-sm_86",
             "device": "NVIDIA GeForce RTX 3060",
             "driver": "610.47",
             "transcript_sha256": "9ea28374db88ab6a586f4bb6fba4b419ee73c643ed4c1ded38894bb4af144868",
-            "tested_exe_sha256": "0121ef8198aa001c9ee759ac690d99a390b7a3d46dfd1ff96ee38a8dfcc2184e"
+            "tested_exe_sha256": "bdc3e559e488008751023fd031d8aaa93076bfdd3bf5287fd79f43d1cb8f7668"
           },
-          "sha256": "2cdf6407d94115e899170720a3330c0843eaeded9d839c34b3645c6b7670d9ea"
+          "sha256": "5895cb4a1ddde2993a2ed5bb97fae2411aee2b3861fe8e0102e34a5daf04ee2a"
         }
       }
-    }
+    },
+    "review_commit": "ad2c3947b3ed24dad43cfac175beb1ed5020c479"
   }
 }
