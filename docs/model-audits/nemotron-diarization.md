@@ -9,7 +9,7 @@
 | Field | Value |
 | --- | --- |
 | Family (`models-core.toml` `family`) | nemotron-diarization |
-| Models covered | nemotron-3-diarization, staged FP16 capability pack. Public distribution disabled. |
+| Models covered | nemotron-3-diarization, optional FP16 capability pack for Core 0.2.5. |
 | Auditor / date | Core integration review, 2026-12-19 |
 | Core version + commit audited | Core 0.2.4 base b14f7115 plus the optional file diarizer in #515. |
 | Bench hardware | Apple M1, 16 GB unified memory, macOS 27.2.1. Linux Tesla T4, driver 580.82.07, CUDA 13.0. Windows RX 9060 XT and RTX 3060. |
@@ -32,7 +32,7 @@
 | KV cache quantization | Not applicable | The retained values are pre-encoder embeddings and eight scores per speaker-cache frame. No decoder KV cache. |
 | Activation precision policy chosen deliberately (f32 vs f16) | Supported | Use float activations for layer normalization and sigmoid, native GGML matmul precision and a half-precision temporal kernel. Check threshold flips against Transformers float32. |
 | Keep-quantized matmul (native Q blocks bound, no load-time dequant; RAM orders q4 < q8 < fp16) | Supported | The Q8_0 test pack binds quantized matrices through the GGML weight context. Only the mel filter bank and silence vector need host copies. |
-| Quant tiers complete (q4_k / q8_0 / fp16) | Deferred | Only FP16 is proposed in offline metadata. Q8_0 is experimental. The matrix binding rejects BF16, so conversion uses it only as a source. Require measured quality, speed and placement per backend before adding another tier. |
+| Quant tiers complete (q4_k / q8_0 / fp16) | Deferred | Only FP16 is distributed. Q8_0 is experimental. The matrix binding rejects BF16, so conversion uses it only as a source. Require measured quality, speed and placement per backend before adding another tier. |
 
 ## 3. Memory & data movement
 
@@ -41,7 +41,7 @@
 | mmap weight loading | Deferred | Bind a verified immutable snapshot, with construction memory charged before loading. Consider direct mapping only with equivalent replacement protection and peak-memory evidence. |
 | Resident pool reuse across requests (weights stay resident) | Supported | NativeExecutionServices owns content- and lane-keyed pinned actors. A changed content ID cannot reuse an earlier binding. |
 | View contiguity tradeoffs audited (`cont`/copy nodes justified) | Supported | Use strided QKV views. Materialize transposed time-major activations for convolution and restore contiguous frame-major rows before subpixel expansion. |
-| Peak RSS/VRAM per shipped quant measured (quiet host) and reconciled against the weights+KV+activations budget; unexplained excess blocks release; catalog RAM requirement matches the measured peak | Deferred | See measured process memory below. A unified-memory RSS measurement cannot isolate device allocations. Require device-specific allocation traces before public qualification. |
+| Peak RSS/VRAM per shipped quant measured (quiet host) and reconciled against the weights+KV+activations budget; unexplained excess blocks release; catalog RAM requirement matches the measured peak | Deferred | See measured process memory below. A unified-memory RSS measurement cannot isolate device allocations. Device-specific allocation and utilization remain unqualified. Do not infer GPU memory requirements from the CPU peak. |
 
 ## 4. Decode algorithms
 
@@ -64,7 +64,7 @@
 
 | Item | Status | Justification / evidence (+ unlock condition if not Supported) |
 | --- | --- | --- |
-| Metal command batching + wired memory budget respected | Deferred | The Metal runner submits one graph per block under shared admission. Verify wired-memory pressure with concurrent streams before public release. |
+| Metal command batching + wired memory budget respected | Deferred | The Metal runner submits one graph per block under shared admission. Two concurrent Metal processes reproduced the single-process scores. Same-process server concurrency is unqualified. |
 | CPU thread pool sized for P/E cores | Supported | Uses the shared encoder-prelude threading policy. Four threads for peer comparisons. |
 | Accelerate/BLAS used where it wins | Supported | On macOS only, the CPU scheduler and contiguous attention products reduced the 60 s CPU pass from about 3.93 s to 0.83 s. Keep GPU execution direct. |
 
@@ -73,16 +73,16 @@
 | --- | --- | --- | --- | --- |
 | CPU | Yes | Local differential | Not sampled | CPU model test, see the measurement section. |
 | Metal | Yes | Local differential | Pending placement audit | M1 graph, compare eight channels before thresholding. |
-| CUDA | Yes (Linux) | T4 differential | Not sampled | GPU-only CUDA0 on T4. Require Windows validation with the signed backend. |
-| Vulkan | Yes (Linux) | T4 differential | Not sampled | GPU-only Vulkan0 on T4. No coverage claim for other drivers. |
-| HIP | Pending | Pending | Pending | Require Windows HIP hardware and validation with the signed backend. |
+| CUDA | Linux and Windows | T4 and RTX 3060 differential | Not sampled | See the signed Windows backend tests below. |
+| Vulkan | Linux and Windows | T4 and RX 9060 XT differential | Not sampled | No coverage claim for other drivers. |
+| HIP | Windows | RX 9060 XT differential | Not sampled | Native diarizer tested. See the separate forced-alignment limitation below. |
 
 ## 8. Correctness & quality
 
 | Item | Status | Justification / evidence (+ unlock condition if not Supported) |
 | --- | --- | --- |
 | WER vs fp16 measured for every shipped quant tier | Not applicable | No text output. Evaluate DER and overlap, with downstream text attributed separately. |
-| Model ref alias forms resolve identically everywhere (bare family / `family:canonical` / every `quant_tag_cases.json` alias accepted by CLI and server match logic; covered by the catalog-wide alias matrix test) | Deferred | The unpublished pack uses an explicit local override. Run catalog-wide aliases on the signed candidate before enabling downloads. |
+| Model ref alias forms resolve identically everywhere (bare family / `family:canonical` / every `quant_tag_cases.json` alias accepted by CLI and server match logic; covered by the catalog-wide alias matrix test) | Deferred | Run the catalog-wide quant alias matrix against the signed candidate. No extra pack aliases are defined. |
 | Golden coverage includes long audio AND a cross-backend parity fixture | Deferred | Replay tests cover full chunks and a short tail. Require long-recording hardware comparisons before promoting a default. |
 | Official decode parameters honored (suppression, stop tokens, upstream reference settings) | Supported | Match Transformers offline chunking, strict per-channel threshold and valid frame count. See cache and mel replay tests. |
 | Long-audio degradation checked (repetition, drift, truncation) | Deferred | Global DER measured for two full recordings. All four Mac combinations preserved speech after 40 s of silence through the last complete frame. Require broader late-speaker coverage before promotion. |
@@ -94,7 +94,7 @@
 | Max audio length / context budget derived and over-limit behavior fails closed | Supported | 340 new encoder frames plus 40 lookahead, 264 speaker cache and 40 FIFO. Bound graph length to 684. Reserve growing turn capacity separately through attribution. |
 | Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | Not applicable | File-only capability. No real-time latency claim. |
 | KV growth rate per audio second known | Not applicable | No decoder cache. Speaker state is bounded independently of duration. |
-| Metal wired-memory profile captured | Deferred | Unified RSS includes other allocations. Obtain Metal wired-memory traces before public qualification. |
+| Metal wired-memory profile captured | Deferred | See the concurrent host samples below. System wired pages cannot isolate per-request GPU memory. |
 | Offline measurements per tested device and quant. Record actual file widths and joint operations, weight reuse through a partial last window, first result, end-to-end and warm RTF, peak RAM and VRAM, text and timestamp differences, WER/CER and truncation | Deferred | Record separate model and full transcription measurements before release. WER is a downstream ASR metric. |
 | Automatic selection. Compare the saved choice and actual dispatch on held-out audio. Verify the serial fallback when measurements or memory headroom are missing | Not applicable | Explicit choice only. Existing Auto preference stays on its original providers. |
 | Multi-session scaling behavior known (server concurrency) | Deferred | Actor invocation is serialized. Measure sustained simultaneous recordings and cancellation before raising capacity. |
@@ -106,8 +106,8 @@
 | --- | --- | --- |
 | `warm_up` is a real implementation, not a stub | Not applicable | The file auxiliary has no decoder warm-up hook. First inference builds the actual requested shape. |
 | Reference dumper exists for this family | Supported | The ignored offline_differential test exports frame probabilities. replay_reference_history verifies the cache using Transformers classifier outputs. |
-| Registry / catalog / docs wired (MODEL_ONBOARDING checklist done) | Deferred | Auxiliary descriptor, offline conversion, model card and unpublished metadata are present. Publication requires separate signed artifacts and release approval. |
-| Peer benchmark recorded (table below, all fields) | Deferred | See preliminary numbers below. Repeat comparisons on all targeted devices before distribution. |
+| Registry / catalog / docs wired (MODEL_ONBOARDING checklist done) | Deferred | The optional capability pack uses a pinned HF revision and a signed catalog. Live deployment is verified separately. |
+| Peer benchmark recorded (table below, all fields) | Deferred | See preliminary numbers below. Full peer parity on all devices remains unverified. No speed or memory superiority claim. |
 
 ### Peer benchmark record
 | Field | Value |
@@ -190,9 +190,20 @@ comparison in [the integration PR](https://github.com/QuintinShaw/openasr/pull/5
 | Vulkan Q8_0 | 10.58 | 1.932 | 0.142 | 30.182% |
 | Transformers CUDA FP16 | Not timed | 2.649 | 0.156 | 30.957% |
 
-The CUDA Q8_0 result regressed on this excerpt. Retain FP16 as the local
-candidate. Recheck cold start and measure GPU memory with distribution
-builds before public promotion. No backend or model default changes here.
+The CUDA Q8_0 result regressed on this excerpt. Only FP16 is in scope.
+Cold start and dedicated GPU memory remain separate from warm results. No backend or model default changes here.
+
+### Distribution build
+
+Core `13287792` produced a 199,016,736-byte FP16 pack. All 360 tensors
+match the benchmark pack in name, shape, dtype and bytes. For 1,776.99 s
+of audio the M1 first passes took 25.589 s on CPU and 8.718 s on Metal.
+Process RSS peaked at 522,076,160 and 638,746,624 bytes respectively,
+including the test harness and PCM. Two simultaneous Metal processes
+returned byte-identical score arrays to the single Metal reference.
+Three system samples showed 295,747 to 339,411 wired pages during
+startup. Neither these counts nor RSS establish dedicated GPU allocation
+or performance parity. This pack is opt-in and does not change defaults.
 
 ### Windows file diarization
 

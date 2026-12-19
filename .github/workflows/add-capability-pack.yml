@@ -1,0 +1,28 @@
+name: Add signed capability pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Reviewed main commit (full SHA)
+        required: true
+        type: string
+      model:
+        description: New capability pack ID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'QuintinShaw/openasr' && github.ref == 'refs/heads/main' && github.sha == inputs.commit
+    uses: ./.github/workflows/deploy-catalog.yml
+    with:
+      activation_transition: model-addition
+      model_id: ${{ inputs.model }}
+      release_tag: ${{ inputs.commit }}
+      orchestrator_run_id: ${{ github.run_id }}
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}

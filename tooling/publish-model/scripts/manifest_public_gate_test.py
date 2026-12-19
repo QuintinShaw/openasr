@@ -75,11 +75,13 @@ class ManifestPublicGateTest(unittest.TestCase):
         finally:
             _manifest.REPO_ROOT = old_root
 
-    def test_nemotron_remains_private_during_qualification(self) -> None:
+    def test_nemotron_allows_public_fp16_only(self) -> None:
         model = "nemotron-3-diarization"
         entry = _manifest.load_publish_catalog()[model]
-        self.assertIs(entry["release_public"], False)
+        self.assertIs(entry["release_public"], True)
         self.assertEqual(entry["quants"], ["fp16"])
+        _manifest.ensure_release_public_allowed(model, entry, public=True)
+        entry = dict(entry, release_public=False)
         with self.assertRaises(SystemExit):
             _manifest.ensure_release_public_allowed(model, entry, public=True)
 

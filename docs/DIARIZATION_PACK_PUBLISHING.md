@@ -42,7 +42,7 @@ file-pipeline design.
 | `wespeaker-voxceleb-resnet{34,152,221,293}-lm` | Optional speaker embedder and identity space (explicit `voice_id_embedder=wespeaker`) | fp16 | CC BY 4.0; not the default capability pack |
 | `pyannote-segmentation-3.0` | Default external local-activity segmenter | f32 | MIT, published |
 | `diarizen-large-s80-v2` | Optional external local-activity segmenter | fp16 | CC BY-NC 4.0, published; explicit non-commercial acceptance required |
-| `nemotron-3-diarization` | Explicit end-to-end file diarizer, up to eight speakers including overlap | fp16 candidate | OpenMDW-1.1, local qualification only |
+| `nemotron-3-diarization` | Explicit end-to-end file diarizer, up to eight speakers including overlap | fp16 | OpenMDW-1.1, Core 0.2.5 or newer |
 
 FireRed Stream-VAD is a vendored Apache-2.0 runtime asset rather than a separate
 user-installed capability pack.
@@ -199,7 +199,7 @@ The local override remains available for controlled qualification:
 export OPENASR_DIARIZEN_PACK=/path/to/diarizen-large-s80-v2-fp16.oasr
 ```
 
-### Nemotron 3 Diarization (staged FP16 candidate)
+### Nemotron 3 Diarization (FP16)
 
 The existing `speaker-segmenter` catalog role selects the file provider.
 Nemotron predicts recording-local speaker activity directly. It preserves
@@ -208,20 +208,19 @@ Use anonymous mode to omit voice embeddings. Matching enrolled speakers with
 `--diarize` additionally needs a compatible local speaker embedder.
 
 Follow the [offline converter instructions](../tooling/nemotron/README.md) for
-pinned sources and SHA-256 verification. The FP16 candidate uses the audio.cpp
+pinned sources and SHA-256 verification. The FP16 pack uses the audio.cpp
 BF16 export of NVIDIA's [OpenMDW-1.1 checkpoint](https://huggingface.co/nvidia/Nemotron-3-Diarization/blob/52a432672732425e4c19765b9fec9b5810e6f4ba/README.md).
-Run with a compatible Core CLI and a previously installed ASR model:
+Run with OpenASR 0.2.5 or newer and a previously installed ASR model:
 
 ```bash
-export OPENASR_NEMOTRON_PACK=/path/to/nemotron-3-diarization-fp16.oasr
-openasr verify "$OPENASR_NEMOTRON_PACK"
+openasr pull nemotron-3-diarization:fp16
 openasr transcribe meeting.wav --model xasr-zh-en --anonymous-diarize \
     --speaker-segmenter nemotron-3-diarization
 ```
 
-The authoring entry has `release_public = false`. It is excluded from the
-release lane and signed catalogs. BF16 is a conversion input only. The runtime rejects BF16
-matrices at preflight. NVIDIA Q8_0 is a local comparison variant. No catalog signing, upload or pull is part of this procedure.
+For an offline build, set `OPENASR_NEMOTRON_PACK` to a verified local
+FP16 file instead of pulling. Unset it to test installed-pack resolution.
+BF16 is conversion input only. Q8_0 remains experimental.
 
 #### Rehearse the installation offline
 
@@ -247,9 +246,9 @@ explicit offline request after removal. To return to the default pipeline,
 omit the segmenter option and supply its own required packs.
 
 For release handoff, run `onboarding_readiness.py` with the staged artifact
-root. Keep the public flag off pending a pinned hosted revision, signed
-distribution checks and release approval. Verify a real remote pull and
-the catalog alias matrix before rollout.
+root. Check the pinned hosted file and the catalog alias matrix. From an
+empty model store, pull via the signed candidate and transcribe offline
+without the path override. Repeat with the live catalog after deployment.
 
 ## Catalog signing
 

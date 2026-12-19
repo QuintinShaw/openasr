@@ -1,0 +1,96 @@
+"""Allow a signed, additive capability pack without republishing GPU releases."""
+
+import argparse
+import hashlib
+import json
+import secrets
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+PAIR = ("catalog.public.json", "catalog.public.signature.json")
+
+
+def check(previous, candidate, model):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", model):
+        raise ValueError("invalid model id")
+    before, after = (json.loads(pair[0]) for pair in (previous, candidate))
+    old, new = (json.loads(pair[1]) for pair in (previous, candidate))
+    if new["catalog_epoch"] != old["catalog_epoch"] + 1:
+        raise ValueError("expected the next signed epoch")
+    if any(row["id"] == model for row in before["models"]):
+        raise ValueError("model already listed")
+    added, = [row for row in after["models"] if row["id"] == model]
+    if (added["kind"] != "capability-pack" or added["public"] is not True
+            or added.get("aliases") or added.get("pull_alias")
+            or added["hf_repo"] != "OpenASR/" + model
+            or not re.fullmatch("[0-9a-f]{40}", added["hf_revision"])):
+        raise ValueError("expected a public, pinned, unaliased capability pack")
+    after["models"].remove(added)
+    for obj in before, after:
+        obj.pop("generated_at")
+    if before != after:
+        raise ValueError("existing catalog contents must be unchanged")
+
+    if not added["quants"]:
+        raise ValueError("missing quant")
+    for row in added["quants"]:
+        quant = row["quant"]
+        filename = f"{model}-{quant}.oasr"
+        url = f"https://huggingface.co/OpenASR/{model}/resolve/{added['hf_revision']}/{filename}"
+        if (not re.fullmatch("[a-z0-9_]+", quant) or row["filename"] != filename
+                or row["url"] != url or not re.fullmatch("[0-9a-f]{64}", row["sha256"])
+                or type(row["size_bytes"]) is not int or row["size_bytes"] <= 0):
+            raise ValueError("invalid hosted quant")
+    return added["quants"]
+
+
+def download_quant(row, path):
+    subprocess.run([
+        "curl", "-q", "-fsSL", "--proto", "=https", "--retry", "3",
+        "--max-time", "600", "--max-filesize", str(row["size_bytes"]),
+        "-o", str(path), row["url"],
+    ], check=True)
+    with path.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if path.stat().st_size != row["size_bytes"] or digest != row["sha256"]:
+        raise ValueError("hosted quant differs from signed metadata")
+
+
+def verify(model, download):
+    previous = tuple(subprocess.check_output(
+        ["git", "show", "HEAD^:model-registry/" + name]) for name in PAIR)
+    candidate = tuple((Path("model-registry") / name).read_bytes() for name in PAIR)
+    tool = "tooling/publish-model/scripts/check_catalog_consistency.py"
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = [Path(tmp) / name for name in PAIR]
+        for pair in previous, candidate:
+            for path, data in zip(paths, pair):
+                path.write_bytes(data)
+            subprocess.run(["python3", tool, "--catalog-pair", *paths], check=True)
+        rows = check(previous, candidate, model)
+        if download:
+            for row in rows:
+                download_quant(row, Path(tmp) / "pack")
+        for host in ("catalog.openasr.org", "catalog.openasr.cn"):
+            for path, name in zip(paths, PAIR):
+                url = f"https://{host}/v1/{name.replace('.public', '')}"
+                status = subprocess.check_output([
+                    "curl", "-q", "-fsS", "--retry", "3", "--max-time", "30",
+                    "-H", "Cache-Control: no-cache", "-o", str(path), "-w", "%{http_code}",
+                    f"{url}?addition={secrets.token_hex(12)}",
+                ])
+                if status != b"200":
+                    raise ValueError(f"{host} returned HTTP {status!r}")
+            live = tuple(path.read_bytes() for path in paths)
+            if live not in (previous, candidate):
+                raise ValueError(f"{host} does not serve an approved pair")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("model")
+    parser.add_argument("--download", action="store_true")
+    args = parser.parse_args()
+    verify(args.model, args.download)
