@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Core 0.2.6 highlights
+
+- Reduce peak GPU memory use for eligible large Whisper requests on CUDA by sharing model weights between the encoder and decoder. This avoids an extra copy in the server batch path.
+- Match Vulkan local checks to the verified adapter on multi-GPU Windows systems. OpenASR refuses ambiguous matches instead of choosing by device order or memory size.
+- Choose a smaller Nemotron 3 Diarization pack with `openasr pull nemotron-3-diarization:q8` (107 MB). FP16 remains the default when both packs are installed. The optional pack also works with Core 0.2.5.
+
 ### Security
 
 - Update the Ed25519, bundled SQLite, and URL dependencies to patched versions.
