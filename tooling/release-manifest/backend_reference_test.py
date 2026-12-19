@@ -44,6 +44,50 @@ class ReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "activation"):
             compute("0.2.5", policy="v1")
 
+    def test_review_commit_only_accepts_full_commit_with_evidence(self):
+        row = {"source": "0.2.3", "source_commit": "b" * 40, "review": {}}
+        for value in (None, 1, "HEAD", "a" * 39, "-n", "a" * 40):
+            with self.subTest(value=value), mock.patch.object(
+                ref, "git", return_value=json.dumps({"0.2.5": dict(row, review_commit=value)}).encode()
+            ):
+                if value == "a" * 40:
+                    self.assertEqual(ref.policy("0.2.5", "HEAD")["review_commit"], value)
+                else:
+                    with self.assertRaises(ValueError):
+                        ref.policy("0.2.5", "HEAD")
+
+    def test_reviewed_tree_only_allows_non_build_content_edits(self):
+        anchor = "a" * 40
+        row = {"review_commit": anchor}
+
+        def compare(before, after, ancestor=anchor):
+            with mock.patch.object(ref, "git", side_effect=[anchor.encode(), ancestor.encode()]), \
+                    mock.patch.object(ref, "tree", side_effect=[before, after]), \
+                    mock.patch.object(ref, "inputs", return_value="original") as fingerprint:
+                result = ref.review_inputs("release", "0.2.5", row)
+                fingerprint.assert_called_once_with(anchor, "0.2.5", reviewed=True)
+                return result
+
+        old, new = b"100644 blob old", b"100644 blob new"
+        allowed = ["RELEASING.md", "tooling/release-manifest/README.md",
+                   ".github/workflows/deploy-catalog.yml", "scripts/deploy-catalog-edgeone.sh"]
+        before, after = (dict.fromkeys(allowed, value) for value in (old, new))
+        self.assertEqual(compare(before, after), "original")
+        with self.assertRaisesRegex(ValueError, "ancestor"):
+            compare(before, after, "c" * 40)
+        for path in ("Cargo.lock", "Cargo.toml", "crates/openasr-core/build.rs",
+                     "crates/openasr-cli/src/main.rs", "skills/openasr/references/devices.md",
+                     "model-registry/catalog.public.json", "model-registry/catalog.signature.json",
+                     "model-registry/catalog.epoch", ".github/workflows/release-binaries.yml",
+                     "tooling/release-manifest/backend_catalog.py", "unknown"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "changed input"):
+                compare({**before, path: old}, {**after, path: new})
+        for other in ({}, {"README.md": b"120000 blob link"}, {"README.md": b"100755 blob exec"}):
+            with self.assertRaisesRegex(ValueError, "changed input"):
+                compare({"README.md": old}, other)
+            with self.assertRaisesRegex(ValueError, "changed input"):
+                compare(other, {"README.md": old})
+
     def test_plan_is_not_evidence_and_verify_recomputes_the_reference(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ref, "resolve") as resolve:
             file = Path(tmp) / "ref.json"

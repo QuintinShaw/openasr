@@ -287,7 +287,7 @@ attestation and cannot substitute for code review, build provenance or signing.
 1. From a clean candidate checkout run
    `python3 tooling/release-manifest/hosted_backend.py digest 0.2.4` with the
    pinned workspace version. This hashes tracked inputs except the policy
-   itself, normalizing workspace versions. Repeat after any other change.
+   itself, normalizing workspace versions. Record the full commit ID with the digest.
 2. Run the candidate neutral CLI on CUDA, HIP and Vulkan devices against the
    original signed catalog. Check actual GPU use, successful local check and
    transcription, a second offline run with the verified installation, and
@@ -309,3 +309,24 @@ attestation and cannot substitute for code review, build provenance or signing.
 A source revocation, a changed live pair, a missing payload, or a changed
 reviewed input requires investigation. Do not regenerate receipts from a new
 digest without retesting the affected build.
+
+### Keeping a device review across delivery-only changes
+
+For a later commit of the same target version, set the optional
+`review_commit` alongside `source_commit` to the full Git commit ID
+whose input digest the three receipts already contain. Keep the original
+review and receipts intact. Fetch the complete history before validation.
+Without this field, the review must still match the target directly.
+
+The verifier recomputes the reviewed digest from that ancestor and compares
+both Git trees. Only content edits to existing regular files named in
+`backend_reference.REVIEW_ONLY` qualify. These cover catalog delivery,
+the review helper and its tests, selected documentation and the policy
+itself. Review the complete diff before tagging. A mode change, addition,
+deletion, rename or unlisted path requires fresh evidence. In particular,
+changes to the CLI, embedded help, build workflows, lockfiles, native code,
+signed catalogs or host ABI cannot use this exception.
+
+The target retains its own recipe digest. The original source release,
+attested hosts, signed assets, live catalogs and qualification checks
+remain mandatory. Never rewrite a receipt to match a later digest.
