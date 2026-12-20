@@ -15,8 +15,7 @@ constants are transcribed from (the qwen family does not yet pin golden
 transcripts in-tree -- this dumper makes that generation reproducible rather
 than leaving it as an untracked one-off, exactly the role
 `../moss-reference-dumper/dump_golden.py` plays for moss-transcribe-diarize).
-Satisfies the "Reference dumper exists for this family" row in
-`docs/model-audits/TEMPLATE.md` section 10.
+
 
 Which field is the future golden constant? The ggml executor strips the
 `language <name><asr_text>` control prefix from the decoded token stream (see

@@ -19,9 +19,7 @@ against ground truth. Two scripts:
   output, first prefill-step logits) as `.npy` files, for diffing individual
   ggml execution stages against the reference forward pass.
 
-Both are this family's "reference dumper" required by
-[`docs/model-audits/TEMPLATE.md`](../../docs/model-audits/TEMPLATE.md)
-section 10 ("Reference dumper exists for this family").
+Use both for [reference comparisons](../../docs/MODEL_ONBOARDING.md).
 
 Nothing here is vendored into the repo: no third-party code, no weights, no
 dump output. All of that lives outside the tracked tree (see below).

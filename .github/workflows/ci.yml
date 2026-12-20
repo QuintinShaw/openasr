@@ -119,6 +119,12 @@ jobs:
         run: tooling/publish-model/scripts/regenerate_all.sh --check
       - name: Catalog consistency gate
         run: python3 tooling/publish-model/scripts/check_catalog_consistency.py
+      - name: Check measured evidence for new or changed public models
+        if: github.event_name == 'pull_request'
+        run: |
+          git diff --exit-code --diff-filter=D --no-renames HEAD^1 HEAD -- 'tooling/publish-model/qualification/*.json'
+          git show HEAD^1:model-registry/catalog.json > "$RUNNER_TEMP/base-models.json"
+          python3 tooling/publish-model/scripts/qualification.py --previous "$RUNNER_TEMP/base-models.json"
       - name: Preserve published backend catalog lookups
         if: github.event_name == 'pull_request'
         run: |

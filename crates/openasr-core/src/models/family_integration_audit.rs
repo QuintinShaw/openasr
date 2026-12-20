@@ -6,8 +6,8 @@
 //! `CARGO_MANIFEST_DIR` path walks, no docs/tooling/catalog disk I/O.
 //!
 //! **Tests only:** additional fail-closed checks that *do* read the source
-//! tree (external tooling paths, reference dumpers, public audit forms) and
-//! lock the embedded pre-audit family list to the on-disk SSOT file.
+//! tree for external tooling paths and reference dumpers. Artifact qualification
+//! belongs to the publishing tools and catalog CI, not the runtime registry.
 
 use std::collections::BTreeSet;
 
@@ -21,13 +21,6 @@ use crate::models::decode_policy_component_registry::{
     BuiltinDecodePolicyExecutionKind, resolve_builtin_decode_policy,
 };
 use crate::models::pack_import_surface::linked_core_pack_import_symbols;
-
-/// Compile-time embedded copy of `docs/model-audits/pre_audit_families.txt`.
-/// Release binaries carry this text; they never open that path at runtime.
-const PRE_AUDIT_FAMILIES_EMBEDDED: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../docs/model-audits/pre_audit_families.txt"
-));
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum FamilyIntegrationAuditError {
@@ -83,36 +76,6 @@ pub(crate) enum FamilyIntegrationAuditError {
         model_family: String,
         relative_path: String,
     },
-    #[error(
-        "native family '{model_family}' catalog id '{catalog_family_id}' requires audit form '{relative_path}' but the file is missing while the family is public"
-    )]
-    #[cfg_attr(not(test), allow(dead_code))]
-    RequiredAuditFormMissing {
-        model_family: String,
-        catalog_family_id: String,
-        relative_path: String,
-    },
-    #[error(
-        "native family '{catalog_family_id}' has an audit form at '{relative_path}' but remains in the pre-audit exemption list"
-    )]
-    #[cfg_attr(not(test), allow(dead_code))]
-    PreAuditFamilyHasAuditForm {
-        catalog_family_id: String,
-        relative_path: String,
-    },
-}
-
-/// Parse the embedded pre-audit family list (compile-time text, no disk I/O).
-pub(crate) fn embedded_pre_audit_families() -> BTreeSet<&'static str> {
-    let mut families = BTreeSet::new();
-    for raw_line in PRE_AUDIT_FAMILIES_EMBEDDED.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        families.insert(line);
-    }
-    families
 }
 
 /// In-memory runtime wiring gate. Safe to call from release binaries: never
@@ -129,10 +92,6 @@ pub(crate) fn validate_runtime_family_wiring(
     architectures: &[OpenAsrArchitectureDescriptor],
     linked_pack_symbols: &BTreeSet<&'static str>,
 ) -> Result<(), FamilyIntegrationAuditError> {
-    // Touch embedded SSOT so the include_str! payload stays linked and is
-    // available to tests without implying runtime disk access.
-    let _pre_audit = embedded_pre_audit_families();
-
     for descriptor in architectures {
         if descriptor.identity.catalog_family_id.is_empty() {
             return Err(FamilyIntegrationAuditError::EmptyCatalogFamilyId {
@@ -230,8 +189,6 @@ pub(crate) mod source_tree_audit {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    const PRE_AUDIT_FAMILIES_RELATIVE: &str = "docs/model-audits/pre_audit_families.txt";
-
     fn repository_root() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -239,77 +196,12 @@ pub(crate) mod source_tree_audit {
             .expect("repository root (test-only)")
     }
 
-    fn required_audit_form_relative_path(catalog_family_id: &str) -> String {
-        format!("docs/model-audits/{catalog_family_id}.md")
-    }
-
-    fn public_catalog_family_ids(repo_root: &Path) -> BTreeSet<String> {
-        let path = repo_root.join("model-registry/catalog.json");
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return BTreeSet::new();
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return BTreeSet::new();
-        };
-        let mut families = BTreeSet::new();
-        let models = value
-            .get("models")
-            .and_then(|value| value.as_array())
-            .map(|array| array.as_slice())
-            .unwrap_or(&[]);
-        for model in models {
-            let public = model.get("public").and_then(|value| value.as_bool()) == Some(true);
-            let kind = model
-                .get("kind")
-                .and_then(|value| value.as_str())
-                .unwrap_or("asr-model");
-            if !public || kind != "asr-model" {
-                continue;
-            }
-            if let Some(family) = model.get("family").and_then(|value| value.as_str()) {
-                families.insert(family.to_string());
-            }
-        }
-        families
-    }
-
-    fn load_pre_audit_families_from_disk(repo_root: &Path) -> BTreeSet<String> {
-        let path = repo_root.join(PRE_AUDIT_FAMILIES_RELATIVE);
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        let mut families = BTreeSet::new();
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            families.insert(line.to_string());
-        }
-        families
-    }
-
-    /// Test-only full audit: runtime wiring plus source-tree tooling/form checks.
+    /// Runtime wiring plus source-tree tooling checks.
     pub(crate) fn audit_builtin_native_family_integrations()
     -> Result<(), FamilyIntegrationAuditError> {
         validate_builtin_runtime_family_wiring()?;
 
         let repo_root = repository_root();
-        let pre_audit_families = embedded_pre_audit_families();
-        let public_families = public_catalog_family_ids(&repo_root);
-
-        // The pre-audit list is only for families whose release form is still
-        // missing. Once a form lands, keeping the family in the exemption set
-        // would silently let the source-tree audit skip it forever.
-        for catalog_family_id in &pre_audit_families {
-            let relative_path = required_audit_form_relative_path(catalog_family_id);
-            if repo_root.join(&relative_path).is_file() {
-                return Err(FamilyIntegrationAuditError::PreAuditFamilyHasAuditForm {
-                    catalog_family_id: (*catalog_family_id).to_string(),
-                    relative_path,
-                });
-            }
-        }
-
         for descriptor in OpenAsrArchitectureRegistry::with_builtins().descriptors() {
             match descriptor.pack_contract.pack_import {
                 OpenAsrPackImportSurface::CoreConvert { .. } => {}
@@ -331,34 +223,7 @@ pub(crate) mod source_tree_audit {
                     relative_path: source.to_string(),
                 });
             }
-
-            let catalog_family_id = descriptor.identity.catalog_family_id;
-            if pre_audit_families.contains(catalog_family_id) {
-                continue;
-            }
-            let relative_path = required_audit_form_relative_path(catalog_family_id);
-            if public_families.contains(catalog_family_id)
-                && !repo_root.join(&relative_path).is_file()
-            {
-                return Err(FamilyIntegrationAuditError::RequiredAuditFormMissing {
-                    model_family: descriptor.identity.model_family.to_string(),
-                    catalog_family_id: catalog_family_id.to_string(),
-                    relative_path,
-                });
-            }
         }
-
-        // Embedded include_str! payload must match the on-disk SSOT file.
-        let on_disk = load_pre_audit_families_from_disk(&repo_root);
-        let embedded: BTreeSet<String> = pre_audit_families
-            .iter()
-            .map(|family| (*family).to_string())
-            .collect();
-        assert_eq!(
-            embedded, on_disk,
-            "embedded pre-audit family list drifted from {PRE_AUDIT_FAMILIES_RELATIVE}"
-        );
-
         Ok(())
     }
 
@@ -373,26 +238,6 @@ pub(crate) mod source_tree_audit {
         // tooling/, or model-registry/. This call must succeed from any cwd.
         validate_builtin_runtime_family_wiring()
             .expect("in-memory runtime wiring must not depend on a source checkout");
-    }
-
-    #[test]
-    fn pre_audit_families_embedded_ssot_is_non_empty() {
-        let families = embedded_pre_audit_families();
-        assert!(families.contains("whisper"));
-        assert!(!families.contains("firered2-llm"));
-        assert!(!families.contains("moss-transcribe-diarize"));
-    }
-
-    #[test]
-    fn pre_audit_exemptions_do_not_have_audit_forms() {
-        let repo_root = repository_root();
-        for catalog_family_id in embedded_pre_audit_families() {
-            let relative_path = required_audit_form_relative_path(catalog_family_id);
-            assert!(
-                !repo_root.join(&relative_path).is_file(),
-                "family '{catalog_family_id}' has an audit form at '{relative_path}' but remains in the pre-audit exemption list"
-            );
-        }
     }
 
     #[test]
@@ -432,44 +277,6 @@ pub(crate) mod source_tree_audit {
         assert!(matches!(
             error,
             FamilyIntegrationAuditError::PackImportSymbolUnlinked { .. }
-        ));
-    }
-
-    #[test]
-    fn half_wired_public_required_audit_form_fails() {
-        let mut descriptor = base_descriptor();
-        descriptor.identity.model_family = "synthetic-half-wired";
-        descriptor.identity.catalog_family_id = "synthetic-new-family";
-        descriptor.topology_contract.decode_driver =
-            OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
-                policy:
-                    crate::models::decode_policy_component_registry::WHISPER_DECODE_POLICY_COMPONENT,
-            };
-        descriptor.pack_contract.pack_import = OpenAsrPackImportSurface::CoreConvert {
-            symbol: "convert_local_whisper_hf_source_to_runtime_pack",
-            force_link: || {},
-        };
-        descriptor.conformance_contract.reference_dumper_source = None;
-
-        // Source-tree audit path: inject via a local loop mirroring the public
-        // Required check so the fail-closed contract stays explicit.
-        validate_runtime_family_wiring(&[descriptor], &linked_core_pack_import_symbols())
-            .expect("runtime wiring alone must not require audit forms");
-
-        let repo_root = repository_root();
-        let relative_path = required_audit_form_relative_path("synthetic-new-family");
-        assert!(
-            !repo_root.join(&relative_path).is_file(),
-            "synthetic form must not exist"
-        );
-        let error = FamilyIntegrationAuditError::RequiredAuditFormMissing {
-            model_family: "synthetic-half-wired".to_string(),
-            catalog_family_id: "synthetic-new-family".to_string(),
-            relative_path,
-        };
-        assert!(matches!(
-            error,
-            FamilyIntegrationAuditError::RequiredAuditFormMissing { .. }
         ));
     }
 

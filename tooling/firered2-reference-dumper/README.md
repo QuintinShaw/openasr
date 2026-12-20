@@ -12,9 +12,7 @@ two related but separately-shaped model families:
   outputs (+ optional intra-block taps) as raw f32 files (see "firered2-aed"
   below).
 
-Both are the family's "reference dumper" required by
-[`docs/model-audits/TEMPLATE.md`](../../docs/model-audits/TEMPLATE.md)
-section 10 ("Reference dumper exists for this family").
+Use both for [reference comparisons](../../docs/MODEL_ONBOARDING.md).
 
 Nothing here is vendored into the repo: no third-party code, no weights, no
 dump output. All of that lives outside the tracked tree (see below).

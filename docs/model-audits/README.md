@@ -1,45 +1,38 @@
-# Model release audits
+# Model qualification
 
-One completed audit form per model family, named `<family>.md` where
-`<family>` is the `family` value from
-`tooling/publish-model/models-core.toml`. Start every form by copying
-[TEMPLATE.md](TEMPLATE.md).
+The reports here preserve historical results. No new Markdown audit is required.
+The loader inventory is still a source-test input. The old migration ledger
+grants no release exemption.
 
-## Why
+For a complete integration, run from Core with the pack sidecars, measurements
+and pinned repository revision available:
 
-The form exists so every model release ships in its best known state --
-maximum performance, complete backend coverage, verified correctness -- and so
-every consciously skipped optimization is on the record with a justification
-and an unlock condition instead of silently forgotten. It is a means to peak
-release quality, not paperwork: filling one should take an afternoon.
+```sh
+python3 tooling/publish-model/scripts/qualification.py --model MODEL_ID
+```
 
-## The rules
+Keep raw logs outside the repository. Export one sanitized JSON result per
+registry ID to `tooling/publish-model/qualification/<id>.json`. The executable
+[fixture](../../tooling/publish-model/scripts/qualification_test.py) shows the
+shape. Never copy synthetic measurements into production evidence.
 
-- **When to fill:** before a new model family enters the release flow, i.e.
-  before its first catalog entry flips `public:true`. Effective 2026-07, this
-  is mandatory for every new family.
-- **Enforcement:** the publish pipeline fails closed.
-  `tooling/publish-model/scripts/_manifest.py --public` (also reached via
-  `regenerate_all.sh --public`) refuses to write a public catalog entry when
-  `docs/model-audits/<family>.md` is missing, still contains `<!-- TODO:fill -->`
-  markers, or lost any of the ten numbered sections. See
-  `tooling/publish-model/scripts/audit_form.py`.
-- **Ships with the release:** the completed form is part of the release; keep
-  it updated when a dimension's status changes (e.g. a Deferred item lands).
-- **Existing families:** `PRE_AUDIT_FAMILIES` is retained only as a migration
-  ledger for source-tree reporting. It is not a release exemption: a missing
-  form fails closed. For every public family/provider lane that the architecture
-  inventory marks Auto-eligible or explicitly selectable, the structured backend
-  table must contain current positive Supported, Golden-verified, and utilization
-  answers (CPU may use `N/A` for utilization). `Untested`, `Deferred`, `No`,
-  missing, or stale cells never approve a lane. An explicit `No` remains useful
-  only when the inventory does not advertise that provider, and must include the
-  non-activation reason and unlock condition.
+- Bind `id`, `family`, `kind`, `hf_revision` to the candidate. Use the family
+  or model ID as `case` and hash the actual regression output reference at
+  `tooling/family-regression/goldens/<case>/golden.txt` into `golden_sha256`.
+  Include a domain-specific golden for auxiliary packs even if the download
+  smoke test only verifies the file.
+- Key `quants` by exact quant ID. Each result records the pack `sha256`,
+  `runs` by OS/backend (see `REQUIRED` in the checker), a `comparison_lane`,
+  a named `peer` and pre-agreed upper bounds under `comparison.<metric>.limit`.
+  At minimum compare quality error, RTF and peak bytes. Include any additional
+  latency or quality requirements in the same units as the measured lane.
+- Record a sanitized device description, actual backend, real-weight and
+  golden-match flags, fallback flag, positive RTF and peak bytes, GPU utilization
+  percentage on GPU runs and a distinct log digest per measurement. Report
+  comparisons on the same inputs and hardware. Keep the underlying logs for
+  review. The checker validates consistency, not the provenance of a benchmark.
 
-## Filling guidance
-
-Each item is `Supported` / `Not applicable` / `Deferred`. Should-support items
-MUST be `Supported`; `Not applicable` and `Deferred` both require a detailed
-justification, and `Deferred` additionally requires the unlock condition that
-flips it. Cite evidence (test names, bench runs, gate scripts) rather than
-asserting -- the form is only as useful as its audit trail.
+The public manifest gate checks the candidate before network validation.
+Catalog CI and signing check new or changed artifacts and revalidate present
+results. Existing unchanged entries are not retroactively certified. A passing
+result does not authorize uploads, signing or distribution.

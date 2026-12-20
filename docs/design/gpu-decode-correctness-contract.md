@@ -1044,8 +1044,8 @@ Current evidence has different scopes:
   is CPU-only;
 - several model audit forms explicitly mark CUDA, Vulkan, or HIP as untested or
   deferred;
-- the audit-form parser checks document structure and unfinished placeholders,
-  not the semantic evidence in each backend cell;
+- historical form checks did not replay measurements. Current
+  [qualification](../model-audits/README.md) checks lane results and artifact identity;
 - the Qwen GPU parity workflow is a manual raw diagnostic, not a release gate,
   and has no completed passing historical run at this evidence baseline;
 - backend hardware evidence can prove artifact identity, fresh-process

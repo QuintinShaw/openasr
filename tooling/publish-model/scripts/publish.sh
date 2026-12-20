@@ -359,6 +359,8 @@ run_step \
   -- \
   python3 "$SCRIPT_DIR/_registry.py" "$MODEL"
 
+# Both resumable steps depend on the validator, inventory and measurement inputs.
+qualification_inputs="$SCRIPT_DIR/qualification.py $REPO_ROOT/tooling/model-family-inventory.v1.json $TOOLING_ROOT/qualification/*.json $REPO_ROOT/tooling/family-regression/goldens/*/golden.txt"
 manifest_args=("$MODEL")
 if [[ "$PUBLIC" == "1" ]]; then
   manifest_args+=(--public)
@@ -369,7 +371,7 @@ fi
 run_step \
   manifest \
   OPENASR_PUBLISH_MANIFEST_CMD \
-  --inputs "$SIDECAR_GLOB $WORK_ROOT/metrics.json $WORK_ROOT/hf_repo.txt $WORK_ROOT/hf_revision.txt $TOOLING_ROOT/cards/$MODEL.toml $REGISTRY_ROOT/catalog.json" \
+  --inputs "$qualification_inputs $SCRIPT_DIR/_manifest.py $SIDECAR_GLOB $WORK_ROOT/metrics.json $WORK_ROOT/hf_repo.txt $WORK_ROOT/hf_revision.txt $TOOLING_ROOT/cards/$MODEL.toml $REGISTRY_ROOT/catalog.json" \
   --outputs "$REGISTRY_ROOT/catalog.json" \
   -- \
   python3 "$SCRIPT_DIR/_manifest.py" "${manifest_args[@]}"
@@ -379,7 +381,7 @@ if [[ "$PUBLIC" == "1" && "$PUBLISH_CATALOG" == "1" ]]; then
   run_step \
     public_catalog \
     OPENASR_PUBLISH_CATALOG_CMD \
-    --inputs "$REGISTRY_ROOT/catalog.json $REGISTRY_ROOT/catalog.epoch" \
+    --inputs "$qualification_inputs $SCRIPT_DIR/publish_catalog.sh $REGISTRY_ROOT/catalog.json $REGISTRY_ROOT/catalog.epoch" \
     --outputs "$REGISTRY_ROOT/catalog.signature.json $REGISTRY_ROOT/catalog.public.json $REGISTRY_ROOT/catalog.public.signature.json" \
     -- \
     "$SCRIPT_DIR/publish_catalog.sh"
