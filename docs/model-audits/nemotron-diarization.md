@@ -75,7 +75,7 @@
 | Metal | Yes | Local differential | Pending placement audit | M1 graph, compare eight channels before thresholding. |
 | CUDA | Linux and Windows | T4 and RTX 3060 differential | Not sampled | See the signed Windows backend tests below. |
 | Vulkan | Linux and Windows | T4 and RX 9060 XT differential | Not sampled | No coverage claim for other drivers. |
-| HIP | Windows | RX 9060 XT differential | Not sampled | Native diarizer tested. See the separate forced-alignment limitation below. |
+| HIP | Windows | RX 9060 XT differential | Not sampled | Native diarizer tested. See the forced-alignment measurements below. |
 
 ## 8. Correctness & quality
 
@@ -223,8 +223,34 @@ meeting. Load time is excluded. Working set samples at 100 ms intervals
 measure process memory. GPU memory parity remains unverified. X-ASR Q8
 returned two speakers and matched CPU text with CUDA requested and with
 automatic routing on the HIP host. This check does not compare turn edges.
-Strict HIP with Qwen3 forced alignment fails even without diarization.
-Use automatic placement for that combination.
+
+### Forced alignment with anonymous speakers on Windows
+
+On a Radeon RX 9060 XT, HIP runs Nemotron on the GPU. Qwen3 ForcedAligner
+uses the GPU for its audio encoder and the CPU for its decoder and logits.
+This hybrid placement also applies when automatic selection chooses HIP.
+The table uses X-ASR Q8, the Q4_K aligner, a 45.15 s two-reader clip and
+four CPU threads. Each row starts a fresh server. Cold is the first HTTP
+request and warm is the median of the following three. Memory columns
+report peak process working set and sampled dedicated GPU memory in MiB.
+
+| Route | Nemotron | Cold (s) | Warm (s) | Working set | GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Auto before HIP alignment | Q8_0 | 34.34 | 21.57 | 1,825 | 929 |
+| Auto | Q8_0 | 24.49 | 15.30 | 1,488 | 2,472 |
+| HIP | Q8_0 | 24.37 | 15.26 | 1,487 | 2,471 |
+| Vulkan | Q8_0 | 21.51 | 15.64 | 1,179 | 1,422 |
+| Auto | FP16 | 25.80 | 15.84 | 1,489 | 2,396 |
+| HIP | FP16 | 25.21 | 15.99 | 1,489 | 2,560 |
+| Vulkan | FP16 | 36.82 | 16.22 | 1,252 | 1,422 |
+
+All 24 requests preserved the four speaker turns (00/01/00/01) and
+their timestamps. HIP and Auto matched the original Auto text. Vulkan
+matched its own baseline, which differed from Auto by one punctuation
+mark. A separate alignment-only check matched all 105 word spans across
+CPU, Auto and HIP. These timings include transcription and diarization
+and depend on the host and cache state. The faster Auto route used
+about 1.5 GiB more dedicated GPU memory on the Q8_0 run.
 
 ## Known dead ends (do not re-litigate)
 | Dead end | Verdict / evidence | Date |
