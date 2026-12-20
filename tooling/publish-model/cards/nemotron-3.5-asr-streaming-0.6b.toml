@@ -23,4 +23,4 @@ Redistribution under OpenMDW-1.1 requires the license agreement and applicable
 copyright and origin notices.
 """
 
-import_command = """openasr model-pack import nemotron-streaming ./checkpoint ./nemotron-q8.oasr --package-id nemotron-streaming --quantization q8-0"""
+import_command = """openasr model-pack import nemotron-streaming ./checkpoint ./nemotron-3.5-asr-streaming-0.6b-q8_0.oasr --package-id nemotron-3.5-asr-streaming-0.6b --quantization q8-0"""

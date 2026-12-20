@@ -23,7 +23,7 @@ fn real_import() {
         convert_local_nemotron_streaming_source_to_runtime_pack(&NemotronStreamingImportRequest {
             source_root: path("NEMOTRON_SOURCE"),
             output_root: path("NEMOTRON_PACK"),
-            model_id: "nemotron-streaming".into(),
+            model_id: "nemotron-3.5-asr-streaming-0.6b".into(),
             quantization,
         })
         .unwrap();
@@ -43,7 +43,12 @@ fn real_stream_metal() {
     check_stream(GgmlCpuGraphBackend::Metal);
 }
 
-#[cfg(any(feature = "cuda", feature = "vulkan", feature = "hip"))]
+#[cfg(any(
+    all(target_os = "windows", target_arch = "x86_64"),
+    feature = "cuda",
+    feature = "vulkan",
+    feature = "hip"
+))]
 #[test]
 #[ignore = "requires a discrete GPU, local .oasr pack and speech fixture"]
 fn real_stream_gpu() {
@@ -98,9 +103,12 @@ fn check_stream(backend: GgmlCpuGraphBackend) {
     let pack = PackVerifier
         .verify_candidate(PackCandidate::new(path("NEMOTRON_PACK")))
         .unwrap();
+    let verified = start.elapsed();
     let mut model = runtime::Runtime::new(pack.preflight(), backend, Some(4)).unwrap();
+    let loaded = start.elapsed();
     model.check_backend(backend);
-    eprintln!("load={:?}", start.elapsed());
+    eprintln!("verify={verified:?} runtime={:?}", loaded - verified);
+    eprintln!("load={loaded:?}");
     let mut reference = None;
     for size in [5120, 5120, 997] {
         let mut stream = runtime::Stream::new(None).unwrap();
@@ -158,6 +166,22 @@ fn real_metal_session_reset() {
     check_session_reset(crate::NativeAsrHardwareTarget::AppleSilicon);
 }
 
+#[cfg(any(
+    all(target_os = "windows", target_arch = "x86_64"),
+    feature = "cuda",
+    feature = "vulkan",
+    feature = "hip"
+))]
+#[test]
+#[ignore = "requires a discrete GPU, local .oasr pack and speech fixture"]
+fn real_gpu_session_reset() {
+    assert!(matches!(
+        requested_provider(),
+        ExecutionProvider::Cuda | ExecutionProvider::Vulkan | ExecutionProvider::Hip
+    ));
+    check_session_reset(crate::NativeAsrHardwareTarget::Accelerated);
+}
+
 fn check_session_reset(target: crate::NativeAsrHardwareTarget) {
     use crate::{
         NativeAsrExecutor, NativeAsrRequestOptions, NativeAsrSessionContext,
@@ -177,7 +201,7 @@ fn check_session_reset(target: crate::NativeAsrHardwareTarget) {
         crate::models::native_execution_services::test_native_execution_services(),
     );
     let mut targets = vec![(1, target), (4, target)];
-    if target == crate::NativeAsrHardwareTarget::AppleSilicon {
+    if target != crate::NativeAsrHardwareTarget::Cpu {
         // Reuse the same executor and pack across a placement change.
         targets.push((4, crate::NativeAsrHardwareTarget::Cpu));
         targets.push((4, target));
@@ -249,8 +273,10 @@ fn check_session_reset(target: crate::NativeAsrHardwareTarget) {
         eprintln!("target={target:?} threads={threads} output={}", results[0]);
         if target == crate::NativeAsrHardwareTarget::AppleSilicon {
             check_placement(&telemetry, ExecutionProvider::Metal);
-        } else {
+        } else if target == crate::NativeAsrHardwareTarget::Cpu {
             check_placement(&telemetry, ExecutionProvider::Cpu);
+        } else {
+            check_placement(&telemetry, requested_provider());
         }
     }
 }
@@ -341,4 +367,20 @@ fn real_interleaved_streams() {
         );
     }
     check_placement(&telemetry, provider);
+}
+
+#[test]
+#[ignore = "requires a local Nemotron pack and selected backend"]
+fn real_encoder_rebind() {
+    let backend = match requested_provider() {
+        ExecutionProvider::Cpu => GgmlCpuGraphBackend::Cpu,
+        ExecutionProvider::Metal => GgmlCpuGraphBackend::Metal,
+        _ => GgmlCpuGraphBackend::Gpu,
+    };
+    let pack = PackVerifier
+        .verify_candidate(PackCandidate::new(path("NEMOTRON_PACK")))
+        .unwrap();
+    let mut model = runtime::Runtime::new(pack.preflight(), backend, Some(4)).unwrap();
+    model.check_backend(backend);
+    model.check_encoder_rebind();
 }

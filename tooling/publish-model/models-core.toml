@@ -975,7 +975,7 @@ min_cli_version = "0.2.5"
 feature = "speaker-diarization"
 role = "speaker-segmenter"
 
-["nemotron-streaming"]
+["nemotron-3.5-asr-streaming-0.6b"]
 family = "nemotron-streaming"
 hf_repo = "OpenASR/nemotron-3.5-asr-streaming-0.6b"
 release_public = false

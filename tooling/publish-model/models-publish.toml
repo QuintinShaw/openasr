@@ -562,7 +562,7 @@ required_download_files = ["nemotron-3-diarization-bf16.gguf", "nvidia/Nemotron-
 required_source_files = ["nemotron-3-diarization-bf16.gguf", "nvidia/Nemotron-3-Diarization.q8_0.gguf"]
 external_converter = "python3 tooling/nemotron/convert_nemotron.py --source-dir {src} --out {out} --quant {quant}"
 
-["nemotron-streaming"]
+["nemotron-3.5-asr-streaming-0.6b"]
 import_subcommand = "import nemotron-streaming"
 upstream_repo = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 source_revision = "ea30d66debe3740a08b573244286791d423d6b3e"

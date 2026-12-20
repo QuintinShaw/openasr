@@ -2339,11 +2339,12 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
             // Three causal subsampling filters run on the host. Only the
-            // projected features and remaining learned graph operations use Metal.
-            execution_capabilities: ExecutionCapabilities::new(true).with_provider(
-                ExecutionProvider::Metal,
-                AcceleratedPlacementCapabilities::HYBRID,
-            ),
+            // projected features and remaining learned graph operations use the device.
+            execution_capabilities: ExecutionCapabilities::new(true)
+                .with_provider(ExecutionProvider::Metal, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Cuda, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Hip, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Vulkan, AcceleratedPlacementCapabilities::HYBRID),
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: true,
@@ -3420,10 +3421,23 @@ mod tests {
             if descriptor.identity.model_architecture == NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID {
                 assert_eq!(
                     capabilities,
-                    ExecutionCapabilities::new(true).with_provider(
-                        ExecutionProvider::Metal,
-                        AcceleratedPlacementCapabilities::HYBRID,
-                    )
+                    ExecutionCapabilities::new(true)
+                        .with_provider(
+                            ExecutionProvider::Metal,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Cuda,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Hip,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Vulkan,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
                 );
                 continue;
             }

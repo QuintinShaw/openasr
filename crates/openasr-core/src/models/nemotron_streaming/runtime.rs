@@ -16,17 +16,49 @@ use crate::models::{
     prepared_runtime_cache::PreparedRuntimeQuoteBuilder,
     system_memory_owner::SystemMemoryAllocationQuote,
 };
+const WINDOW_FRAMES: usize = 4;
+const RECOVERY_WINDOWS: usize = 6;
+const RECOVERY_FRAMES: usize = WINDOW_FRAMES * RECOVERY_WINDOWS;
+
 pub(super) struct Runtime {
     encoder: graph::Encoder,
     runner: GgmlCpuGraphRunner,
     weights: GgmlLoadedWeightContext,
     filters: Filters,
-    positions: Vec<Vec<f32>>,
     frontend: Frontend,
     pub(super) tokens: Vec<String>,
     retained: u64,
 }
 impl Runtime {
+    #[cfg(test)]
+    pub(super) fn check_encoder_rebind(&mut self) {
+        let features: Vec<_> = (0..4352 * WINDOW_FRAMES)
+            .map(|i| (i % 251) as f32 / 125. - 1.)
+            .collect();
+        let encode = |encoder: &mut graph::Encoder| {
+            encoder
+                .encode(&mut History::default(), &features, 101, 0)
+                .unwrap()
+        };
+        let before = encode(&mut self.encoder);
+        // Negative control: a missing refresh must be visible even when
+        // the scheduler happens to reuse the previous buffer untouched.
+        if self.runner.uses_scheduler() {
+            self.encoder.check_position_sensitivity(&before, &encode);
+        }
+        // Force a transient allocation between identical encoder calls.
+        {
+            let mut g = self.runner.start_graph();
+            let len = 24 * 1024 * 183;
+            let input = g.new_tensor_2d_f32(1024, len / 1024, "scratch").unwrap();
+            let output = g.relu(input).unwrap();
+            let scratch = vec![7.; len];
+            let result = graph::run(&mut g, &[(input, &scratch)], &[(output, len)]).unwrap();
+            assert!(result[0].iter().all(|&v| v == 7.));
+        }
+        assert_eq!(before, encode(&mut self.encoder));
+    }
+
     #[cfg(test)]
     pub(super) fn check_backend(&self, requested: GgmlCpuGraphBackend) {
         eprintln!(
@@ -40,12 +72,25 @@ impl Runtime {
     pub(super) fn memory_quote(
         source: &GgufRuntimeSourcePreflight,
     ) -> Result<SystemMemoryAllocationQuote, String> {
+        Self::quote_with_vocabulary(source, tokenizer::validate_metadata(source.metadata())?)
+    }
+
+    fn quote_with_vocabulary(
+        source: &GgufRuntimeSourcePreflight,
+        tokens: &[String],
+    ) -> Result<SystemMemoryAllocationQuote, String> {
         let mut q = PreparedRuntimeQuoteBuilder::new::<Self>(source.runtime_source.content_id());
         // Graph and mapped weights have separate owners. Include projected
         // positions, frontend filters, session history and the decoded vocabulary.
         q.add_owned_elements::<f32>(24 * 1024 * (63 + 120) + 65536, "stream caches")
             .map_err(|e| e.to_string())?;
-        let tokens = tokenizer::validate_metadata(source.metadata())?;
+        // During a speculative restart the old encoder state stays live
+        // until the replacement passes the label confidence checks.
+        q.add_owned_elements::<f32>(
+            24 * 1024 * 120 + RECOVERY_FRAMES as u64 * 4352,
+            "acoustic recovery",
+        )
+        .map_err(|e| e.to_string())?;
         q.add_owned_elements::<String>(tokens.len() as u64, "tokens")
             .map_err(|e| e.to_string())?;
         q.add_owned_bytes(tokens.iter().map(|s| s.len() as u64).sum(), "pieces")
@@ -60,9 +105,9 @@ impl Runtime {
         backend: GgmlCpuGraphBackend,
         threads: Option<usize>,
     ) -> Result<Self, String> {
-        super::runtime_contract::validate_runtime_pack_contract(source)?;
-        let retained = Self::memory_quote(source)?.retained_bytes;
-        let tokens = tokenizer::load_tokens(source.metadata())?;
+        let vocabulary = super::runtime_contract::validated_vocabulary(source)?;
+        let retained = Self::quote_with_vocabulary(source, vocabulary)?.retained_bytes;
+        let tokens = vocabulary.to_vec();
         let reader =
             build_runtime_tensor_reader_from_preflight(source).map_err(|e| e.to_string())?;
         let filters = Filters::load(&reader)?;
@@ -78,14 +123,12 @@ impl Runtime {
         let weights = runner
             .load_gguf_weight_context_from_preflight(source)
             .map_err(|e| e.to_string())?;
-        let positions = graph::positions(&mut runner, &weights).map_err(|e| e.to_string())?;
         let encoder = graph::Encoder::build(&mut runner, &weights).map_err(|e| e.to_string())?;
         Ok(Self {
             encoder,
             runner,
             weights,
             filters,
-            positions,
             frontend: Frontend::new(),
             tokens,
             retained,
@@ -99,6 +142,8 @@ pub(super) struct Stream {
     predictor: Predictor,
     prompt: usize,
     seen: usize,
+    history_start: usize,
+    pending_features: Vec<Vec<f32>>,
     blank_run: Vec<f32>,
     emitted: bool,
     pub(super) ids: Vec<u32>,
@@ -115,6 +160,8 @@ impl Stream {
             history: None,
             predictor: Predictor::default(),
             seen: 0,
+            history_start: 0,
+            pending_features: Vec::new(),
             emitted: false,
             blank_run: Vec::new(),
             ids: vec![],
@@ -173,12 +220,12 @@ impl Stream {
             .encoder
             .encode(
                 self.history.get_or_insert_with(History::default),
-                &r.positions,
                 &a,
                 self.prompt,
-                self.seen,
+                self.seen - self.history_start,
             )
             .map_err(|e| e.to_string())?;
+        let previous_labels = self.ids.len();
         for frame in encoded.chunks_exact(640).take(valid) {
             let mut emitted = false;
             Self::decode_frame(&mut self.predictor, r, frame, canceled, |id, prob| {
@@ -197,13 +244,12 @@ impl Stream {
                 // sustained speech. Try only uncommitted encoder frames, with
                 // an empty label history. No acoustic frames are recomputed.
                 self.blank_run.extend_from_slice(frame);
-                const GAPS: usize = 24;
-                if self.blank_run.len() == GAPS * 640 {
+                if self.blank_run.len() == RECOVERY_FRAMES * 640 {
                     let mut alt = Predictor::default();
                     let mut replay = Vec::new();
                     for (i, stored) in self.blank_run.chunks_exact(640).enumerate() {
                         Self::decode_frame(&mut alt, r, stored, canceled, |id, prob| {
-                            replay.push((self.seen + 1 - GAPS + i, id, prob))
+                            replay.push((self.seen + 1 - RECOVERY_FRAMES + i, id, prob))
                         })?;
                     }
                     self.blank_run.clear();
@@ -219,10 +265,75 @@ impl Stream {
             }
             self.seen += 1;
         }
+        // Never replay across a label, silence, an explicit language hint
+        // or a short tail. The cheaper predictor-only attempt runs first.
+        if self.emitted
+            && self.prompt == 101
+            && active
+            && valid == WINDOW_FRAMES
+            && self.ids.len() == previous_labels
+        {
+            self.pending_features.push(a);
+            if self.pending_features.len() == RECOVERY_WINDOWS {
+                let accepted = self.recover_acoustic_context(r, canceled)?;
+                self.finish_acoustic_attempt(accepted);
+            }
+        } else {
+            self.pending_features.clear();
+        }
         Ok(())
+    }
+
+    fn finish_acoustic_attempt(&mut self, accepted: bool) {
+        self.pending_features.clear();
+        // Predictor retries start at the first blank, which can be in
+        // the middle of a window. A rejected acoustic retry must keep
+        // any trailing frames already queued for the next predictor retry.
+        if accepted {
+            self.blank_run.clear();
+        }
+    }
+
+    fn recover_acoustic_context(
+        &mut self,
+        r: &mut Runtime,
+        canceled: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        let start = self.seen - RECOVERY_FRAMES;
+        let mut history = History::default();
+        let mut predictor = Predictor::default();
+        let mut labels = Vec::new();
+        for (index, features) in self.pending_features.iter().enumerate() {
+            if canceled() {
+                return Err("transcription canceled".into());
+            }
+            let offset = index * WINDOW_FRAMES;
+            let frames = r
+                .encoder
+                .encode(&mut history, features, self.prompt, offset)
+                .map_err(|e| e.to_string())?;
+            for (i, frame) in frames.chunks_exact(640).enumerate() {
+                Self::decode_frame(&mut predictor, r, frame, canceled, |id, prob| {
+                    labels.push((start + offset + i, id, prob));
+                })?;
+            }
+        }
+        let accepted = credible_recovery(&r.tokens, &labels)?;
+        if accepted {
+            self.history = Some(history);
+            self.history_start = start;
+            self.predictor = predictor;
+            for (index, id, prob) in labels {
+                self.ids.push(id);
+                self.frames.push(index);
+                self.probabilities.push(prob);
+            }
+        }
+        Ok(accepted)
     }
     pub(super) fn clear_uncommitted_frames(&mut self) {
         self.blank_run.clear();
+        self.pending_features.clear();
         self.emitted = false;
     }
     fn decode_frame(
@@ -303,13 +414,30 @@ mod tests {
         assert!(credible_recovery(&tokens, &[(1, 3, 0.8), (2, 4, 0.8), (3, 3, 0.1)]).unwrap());
     }
     #[test]
+    fn rejected_restart_keeps_unaligned_predictor_tail() {
+        for tail in 1..WINDOW_FRAMES {
+            let mut stream = Stream::new(None).unwrap();
+            stream.blank_run.resize(tail * 640, 1.);
+            stream.pending_features.resize(RECOVERY_WINDOWS, vec![]);
+            stream.finish_acoustic_attempt(false);
+            assert!(stream.pending_features.is_empty());
+            assert_eq!(stream.blank_run.len(), tail * 640);
+            stream.finish_acoustic_attempt(true);
+            assert!(stream.blank_run.is_empty());
+        }
+    }
+    #[test]
     fn split_discards_only_the_pending_blank_run() {
         let mut stream = Stream::new(None).unwrap();
         stream.blank_run.resize(640, 0.);
+        stream.pending_features.push(vec![0.; 4352 * WINDOW_FRAMES]);
         stream.seen = 4;
+        stream.history_start = 2;
         stream.emitted = true;
         stream.clear_uncommitted_frames();
         assert!(stream.blank_run.is_empty() && !stream.emitted);
+        assert!(stream.pending_features.is_empty());
+        assert_eq!(stream.history_start, 2);
         assert_eq!(stream.seen, 4);
     }
 }

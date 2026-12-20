@@ -1549,11 +1549,38 @@
           "cpu": true,
           "providers": [
             {
+              "provider": "cuda",
+              "full_device": false,
+              "hybrid": true,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "hip",
+              "full_device": false,
+              "hybrid": true,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
               "provider": "metal",
               "full_device": false,
               "hybrid": true,
               "decode_reuse_policy": {
                 "graph_mode": "fresh_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "vulkan",
+              "full_device": false,
+              "hybrid": true,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
                 "capability_evidence_revision": 2
               }
             }

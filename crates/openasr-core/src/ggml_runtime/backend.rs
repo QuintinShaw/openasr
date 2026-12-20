@@ -1433,7 +1433,7 @@ fn load_selected_backend(
         None
     };
     if local_device.is_some() || local_vulkan_vendor.is_some() {
-        let mut devices = registered_devices();
+        let mut devices = registered_devices(DeviceQuery::Inventory);
         if let Some(vendor) = local_vulkan_vendor
             && !restrict_local_vulkan_devices(&mut devices, vendor)
         {
@@ -2135,8 +2135,26 @@ fn restrict_local_vulkan_devices(devices: &mut Vec<GgmlBackendDevice>, vendor: u
 }
 
 pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
+    available_devices(DeviceQuery::Inventory)
+}
+
+#[derive(Clone, Copy)]
+enum DeviceQuery {
+    Inventory,
+    OperatorSupport,
+}
+
+// Streaming calls resolve decode capabilities for every packet. Vulkan's
+// memory and full properties queries both sample the live memory budget.
+// Operator support only needs the device handle, kind and route identity.
+// Keep the same activation filters and never reuse a stale device list.
+pub(super) fn devices_for_operator_support() -> Vec<GgmlBackendDevice> {
+    available_devices(DeviceQuery::OperatorSupport)
+}
+
+fn available_devices(query: DeviceQuery) -> Vec<GgmlBackendDevice> {
     ensure_backends_loaded();
-    let mut devices = registered_devices();
+    let mut devices = registered_devices(query);
     if ggml_backend_dl_build_enabled()
         && matches!(backend_plugin_activation_cell().get(), Some(Err(_)))
     {
@@ -2151,7 +2169,7 @@ pub fn ggml_available_devices() -> Vec<GgmlBackendDevice> {
 }
 
 // Do not recursively initialize the backend OnceLock from the load-time check.
-fn registered_devices() -> Vec<GgmlBackendDevice> {
+fn registered_devices(query: DeviceQuery) -> Vec<GgmlBackendDevice> {
     let count = unsafe { ffi::ggml_backend_dev_count() };
     let mut devices = Vec::with_capacity(count);
 
@@ -2162,38 +2180,44 @@ fn registered_devices() -> Vec<GgmlBackendDevice> {
         };
 
         let kind = unsafe { backend_kind(ffi::ggml_backend_dev_type(raw.as_ptr())) };
-        let mut free_bytes = 0usize;
-        let mut total_bytes = 0usize;
-        unsafe {
-            ffi::ggml_backend_dev_memory(raw.as_ptr(), &mut free_bytes, &mut total_bytes);
-        }
-        let memory = (total_bytes > 0).then_some(GgmlDeviceMemory {
-            free_bytes,
-            total_bytes,
-        });
-        // Generic across every backend (CPU/Metal/Vulkan/...): each backend's
-        // buffer type reports its own alignment through this one ggml call,
-        // so no backend-specific branching is needed here. On Vulkan this is
-        // `minStorageBufferOffsetAlignment`.
-        let buffer_alignment = unsafe {
-            let buft = ffi::ggml_backend_dev_buffer_type(raw.as_ptr());
-            (!buft.is_null()).then(|| ffi::ggml_backend_buft_get_alignment(buft))
-        };
+        let (memory, buffer_alignment, device_id) = match query {
+            DeviceQuery::OperatorSupport => (None, None, None),
+            DeviceQuery::Inventory => {
+                let mut free_bytes = 0usize;
+                let mut total_bytes = 0usize;
+                unsafe {
+                    ffi::ggml_backend_dev_memory(raw.as_ptr(), &mut free_bytes, &mut total_bytes);
+                }
+                let memory = (total_bytes > 0).then_some(GgmlDeviceMemory {
+                    free_bytes,
+                    total_bytes,
+                });
+                // Generic across every backend (CPU/Metal/Vulkan/...): each backend's
+                // buffer type reports its own alignment through this one ggml call,
+                // so no backend-specific branching is needed here. On Vulkan this is
+                // `minStorageBufferOffsetAlignment`.
+                let buffer_alignment = unsafe {
+                    let buft = ffi::ggml_backend_dev_buffer_type(raw.as_ptr());
+                    (!buft.is_null()).then(|| ffi::ggml_backend_buft_get_alignment(buft))
+                };
 
-        let device_id = {
-            let mut props = ffi::GgmlBackendDevProps {
-                name: ptr::null(),
-                description: ptr::null(),
-                memory_free: 0,
-                memory_total: 0,
-                type_: 0,
-                device_id: ptr::null(),
-                caps: ffi::GgmlBackendDevCaps::default(),
-            };
-            unsafe { ffi::ggml_backend_dev_get_props(raw.as_ptr(), &mut props) };
-            let raw_id = unsafe { cstr_lossy(props.device_id) };
-            let trimmed = raw_id.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
+                let device_id = {
+                    let mut props = ffi::GgmlBackendDevProps {
+                        name: ptr::null(),
+                        description: ptr::null(),
+                        memory_free: 0,
+                        memory_total: 0,
+                        type_: 0,
+                        device_id: ptr::null(),
+                        caps: ffi::GgmlBackendDevCaps::default(),
+                    };
+                    unsafe { ffi::ggml_backend_dev_get_props(raw.as_ptr(), &mut props) };
+                    let raw_id = unsafe { cstr_lossy(props.device_id) };
+                    let trimmed = raw_id.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                };
+                (memory, buffer_alignment, device_id)
+            }
         };
         let pci_vendor_id = unsafe { device_pci_vendor_id(raw) };
 
@@ -3082,6 +3106,21 @@ mod tests {
             "device {} reported no f32 mul_mat support",
             gpu.name
         );
+    }
+
+    #[test]
+    fn operator_support_preserves_visible_devices_without_budget_queries() {
+        let inventory = ggml_available_devices();
+        let operators = devices_for_operator_support();
+        assert!(!inventory.is_empty());
+        assert_eq!(inventory.len(), operators.len());
+        for (mut full, narrow) in inventory.into_iter().zip(operators) {
+            assert_eq!(full.supports_argmax_first(), narrow.supports_argmax_first());
+            full.memory = None;
+            full.buffer_alignment = None;
+            full.device_id = None;
+            assert_eq!(full, narrow);
+        }
     }
 
     #[test]
