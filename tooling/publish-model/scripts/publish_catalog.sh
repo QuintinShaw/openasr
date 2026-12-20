@@ -123,6 +123,9 @@ print(len(public_models))
 PY
 )"
 
+# Verify the exact projection to be signed, including alternate source paths.
+python3 "$SCRIPT_DIR/qualification.py" --previous "$REPO_ROOT/model-registry/catalog.public.json" --catalog "$PUBLIC_CATALOG"
+
 if [[ -n "${OPENASR_CATALOG_EPOCH:-}" ]]; then
   CATALOG_EPOCH="$OPENASR_CATALOG_EPOCH"
 else

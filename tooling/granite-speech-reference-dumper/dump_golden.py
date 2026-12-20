@@ -11,8 +11,7 @@ This is the script intended to produce the records any future
 `crates/openasr-core/src/models/granite_speech/executor.rs` `GOLDEN_*_TEXT`
 constants are transcribed from (same role `../moss-reference-dumper/dump_golden.py`
 and `../qwen-reference-dumper/dump_golden.py` play for their families).
-Satisfies the "Reference dumper exists for this family" row in
-`docs/model-audits/TEMPLATE.md` section 10.
+
 
 Default question matches the ggml executor
 (`GRANITE_SPEECH_DEFAULT_QUESTION` in `executor.rs`):

@@ -15,6 +15,10 @@ from _test_support import posix_script_command
 SCRIPT = Path(__file__).with_name("publish_catalog.sh")
 
 
+# Exercise the existing-model projection without inventing qualification evidence.
+EXISTING = json.loads((SCRIPT.parents[3] / "model-registry/catalog.public.json").read_text())["models"][0]
+
+
 def catalog_with(models: list[dict], backends: list[dict] | None = None) -> dict:
     return {
         "schema_version": 1,
@@ -95,8 +99,15 @@ class PublishCatalogTest(unittest.TestCase):
                 self.assertIn("refusing to use the production catalog seed", result.stderr)
                 self.assertFalse(self.cargo_log.exists())
 
+    def test_changed_artifact_requires_evidence_before_signing(self):
+        self.catalog.write_text(json.dumps(catalog_with([dict(EXISTING, hf_revision="a" * 40)])))
+        result = self.run_publish_catalog()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Qualification incomplete", result.stderr)
+        self.assertNotIn("__openasr-sign-catalog-manifest", self.cargo_log.read_text())
+
     def test_tracing_and_auto_export_do_not_expose_the_seed(self) -> None:
-        self.catalog.write_text(json.dumps(catalog_with([{"id": "public", "public": True}])))
+        self.catalog.write_text(json.dumps(catalog_with([EXISTING])))
         self.env["SHELLOPTS"] = "xtrace:allexport"
         result = self.run_publish_catalog()
         self.assertNotIn(self.env["OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"], result.stderr)
@@ -107,7 +118,7 @@ class PublishCatalogTest(unittest.TestCase):
             json.dumps(
                 catalog_with(
                     [
-                        {"id": "public-model", "public": True},
+                        EXISTING,
                         {"id": "private-model", "public": False},
                     ]
                 )
@@ -121,7 +132,7 @@ class PublishCatalogTest(unittest.TestCase):
         self.assertIn("1 public model(s)", result.stderr)
         self.assertIn("committed artifacts not touched", result.stderr)
         projection = json.loads((self.public_dir / "catalog.json").read_text())
-        self.assertEqual([model["id"] for model in projection["models"]], ["public-model"])
+        self.assertEqual([model["id"] for model in projection["models"]], [EXISTING["id"]])
         self.assertEqual(projection["backends"], [])
         manifest = json.loads((self.public_dir / "catalog.signature.json").read_text())
         self.assertEqual(manifest["catalog_epoch"], 2026060101)
@@ -150,7 +161,7 @@ class PublishCatalogTest(unittest.TestCase):
             "files": [],
         }
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}], [backend]))
+            json.dumps(catalog_with([EXISTING], [backend]))
         )
 
         result = self.run_publish_catalog()
@@ -174,7 +185,7 @@ class PublishCatalogTest(unittest.TestCase):
             json.dumps(
                 catalog_with(
                     [
-                        {"id": "public-model", "public": True},
+                        EXISTING,
                         {"id": "private-model", "public": False},
                     ]
                 )
@@ -200,7 +211,7 @@ class PublishCatalogTest(unittest.TestCase):
         self.assertFalse(summary["strict_evidence"])
         self.assertFalse(summary["signed"])
         self.assertEqual(summary["public_model_count"], 1)
-        self.assertEqual(summary["public_model_ids"], ["public-model"])
+        self.assertEqual(summary["public_model_ids"], [EXISTING["id"]])
         self.assertEqual(summary["catalog_epoch"], 2026060101)
         self.assertEqual(summary["catalog_file"], "catalog.json")
         self.assertEqual(summary["manifest_file"], "catalog.signature.json")
@@ -210,14 +221,14 @@ class PublishCatalogTest(unittest.TestCase):
         self.assertIn("- dry run: `True`", markdown)
         self.assertIn("- signed: `False`", markdown)
         self.assertIn("- target: `catalog.openasr.org`", markdown)
-        self.assertIn("- public models: `public-model`", markdown)
+        self.assertIn(f"- public models: `{EXISTING['id']}`", markdown)
         self.assertNotIn(self.env["OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"], rendered_summary)
         self.assertNotIn(str(self.public_dir), rendered_summary)
         self.assertNotIn(str(self.public_dir), markdown)
 
     def test_strict_evidence_rejects_dry_run_before_writing_projection(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
 
         result = self.run_publish_catalog(
@@ -233,7 +244,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_strict_evidence_rejects_markdown_only_summary_before_writing_projection(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
 
         result = subprocess.run(
@@ -257,7 +268,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_strict_evidence_requires_summary_next_to_public_artifacts(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
 
         result = subprocess.run(
@@ -281,7 +292,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_summary_output_rejects_directory_before_writing_projection(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
         summary_dir = self.root / "summary-dir"
         summary_dir.mkdir()
@@ -306,7 +317,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_dry_run_requires_signing_key_before_writing_projection(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
         self.env.pop("OPENASR_CATALOG_SIGNING_KEY_SEED_HEX", None)
 
@@ -320,7 +331,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_dry_run_rejects_malformed_signing_key_before_writing_projection(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
         self.env["OPENASR_CATALOG_SIGNING_KEY_SEED_HEX"] = "not-hex"
 
@@ -334,7 +345,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_rejects_epoch_not_greater_than_previously_committed_epoch(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
         committed_manifest = Path(self.env["OPENASR_COMMITTED_PUBLIC_MANIFEST"])
         committed_manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -348,7 +359,7 @@ class PublishCatalogTest(unittest.TestCase):
 
     def test_accepts_epoch_strictly_greater_than_previously_committed_epoch(self) -> None:
         self.catalog.write_text(
-            json.dumps(catalog_with([{"id": "public-model", "public": True}]))
+            json.dumps(catalog_with([EXISTING]))
         )
         committed_manifest = Path(self.env["OPENASR_COMMITTED_PUBLIC_MANIFEST"])
         committed_manifest.parent.mkdir(parents=True, exist_ok=True)

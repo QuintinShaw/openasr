@@ -21,9 +21,7 @@ truth. Two scripts:
   audio-spliced prefill last-position logits). Used to regenerate the
   `tmp/granite-work/golden/` fixtures the parity harness already consumes.
 
-Both are this family's "reference dumper" required by
-[`docs/model-audits/TEMPLATE.md`](../../docs/model-audits/TEMPLATE.md)
-section 10 ("Reference dumper exists for this family").
+Use both for [reference comparisons](../../docs/MODEL_ONBOARDING.md).
 
 Nothing here is vendored into the repo: no third-party code, no weights, no
 dump output. All of that lives outside the tracked tree (see below).

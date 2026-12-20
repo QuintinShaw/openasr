@@ -5,8 +5,7 @@
 Runs the *official* FireRedASR2S python modules (not a reimplementation)
 stage-by-stage on a real fixture wav and dumps every intermediate activation
 to an npz file, so the ggml side (`crates/openasr-core/src/models/firered_llm`)
-can be diffed against it. Satisfies the "Reference dumper exists for this
-family" row in `docs/model-audits/TEMPLATE.md` section 10.
+can be diffed against it.
 
 Stages (see `--stage`):
   fbank      80-dim kaldi fbank + global CMVN (ASRFeatExtractor)

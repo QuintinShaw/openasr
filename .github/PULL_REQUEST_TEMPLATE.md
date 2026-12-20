@@ -26,9 +26,9 @@
 
 - [ ] I followed the root `AGENTS.md` model-family onboarding entry point and
       ran `cargo xtask family conformance --profile-id <profile-id>`.
-- [ ] I stated `core-only`, `staged release candidate`, or `public-ready`; any
-      staged/public-ready work completes Model Onboarding Step 5 without
-      hand-editing generated catalog/registry truth.
+- [ ] I stated `core-only`, `staged release candidate`, or `public-ready`; I listed
+      remaining requirements for the agreed target. Full onboarding includes
+      [measured qualification](../docs/model-audits/README.md).
 - [ ] Real-weight quality/performance claims have artifact-backed evidence;
       otherwise they are explicitly listed as unverified.
 

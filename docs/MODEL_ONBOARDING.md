@@ -1,8 +1,13 @@
 # Model onboarding: adding or migrating an ASR architecture
 
-This is the contributor checklist for adding or migrating an ASR architecture
-to OpenASR. Read the normative [Model-family lifecycle](design/model-family-lifecycle.md)
-first; it defines the required descriptor facets, pack proof chain, optimization
+Fix the delivery target, precisions, required devices, reference implementation
+and acceptance limits before implementation. Keep these requirements across
+handoffs. A scoped PR can land independently of the overall integration.
+Full onboarding includes technical readiness for publication unless explicitly
+scoped otherwise. Only the owner can reduce the agreed target.
+
+See the [Model-family lifecycle](design/model-family-lifecycle.md)
+for the required descriptor facets, pack proof chain, optimization
 contract, generated projections, and cleanup rule. For getting OpenASR running,
 see [QUICKSTART](QUICKSTART.md). For the reviewer-facing anti-fragmentation
 checklist, see the [Model Onboarding Contract](design/model-onboarding-contract.md).
@@ -276,8 +281,7 @@ X-ASR/Zipformer's encoders shipped GPU-invisible despite passing golden/parity
 
 ## Step 5 — choose the integration scope and close the release handoff
 
-Runtime integration and public model distribution are separate scopes. Record
-one of these scopes in the change and do not silently drift from one to another:
+Report the scope reached by this change and any outstanding delivery requirements:
 
 - **Core-only:** the family, importer, runtime, fixtures, and weight-free gates
   are complete, but there is no release candidate. Do not invent a publishing
@@ -286,14 +290,13 @@ one of these scopes in the change and do not silently drift from one to another:
 - **Staged release candidate:** add the human-edited model source and publishing
   inputs under `tooling/publish-model/` with `release_public = false`, including
   `models-core.toml`, the corresponding `models-publish.toml` entry, and
-  `cards/<model-id>.toml`. Copy `docs/model-audits/TEMPLATE.md` to
-  `docs/model-audits/<family>.md` and begin recording real evidence. Generated
+  `cards/<model-id>.toml`. Collect measurements as each lane runs. Generated
   `model-registry/models/*.toml` and catalog files are outputs; never edit them
   as independent truth. A source-only staged row is valid while real artifacts
   do not yet exist.
 - **Public-ready:** in addition to the staged inputs, every shipped quant has a
   verified `.oasr` result sidecar, immutable upstream/Hugging Face revision,
-  measured C-class receipt, completed family audit, and a real regression case
+  measured C-class receipt, passing [qualification](model-audits/README.md), and a real regression case
   plus committed golden under `tooling/family-regression/`. The release tooling,
   not the model-family code, decides when those facts may project to
   `public:true`.
@@ -308,8 +311,7 @@ python3 tooling/publish-model/scripts/onboarding_readiness.py --model <model-id>
 
 For generated registry/catalog output, follow that document and use
 `tooling/publish-model/scripts/regenerate_all.sh`; `--check` is the CI-safe drift
-gate. Before the first public release, complete the audit requirements in
-[Model release audits](model-audits/README.md) and register the smallest public
+gate. Before the first public release, register the smallest public
 checkpoint/quant with a committed golden as described by
 [`tooling/family-regression/README.md`](../tooling/family-regression/README.md).
 The real-model workflow is deliberately outside PR CI because it downloads
@@ -453,8 +455,7 @@ did before it was caught.
   after verifying a single weight owner, independent rows, cancellation and
   group limits. Server concurrency has a separate contract.
 - Before publishing a new family, run the [offline ablation](design/offline-memory.md#compare-execution-strategies)
-  and record the decision and evidence in sections 1 and 9 of the
-  [family audit](model-audits/TEMPLATE.md). Choose the experiment from a
+  and record the decision with the measurement logs. Choose the experiment from a
   measured bottleneck. Serial execution is a valid outcome. For a fix,
   replay the failing case with the same pack, backend, inputs and file
   limit. Reuse measurements for unchanged paths. Expand coverage for a new

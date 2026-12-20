@@ -12,8 +12,7 @@ is the process that produced the committed
 `GOLDEN_JFK_TEXT` / `GOLDEN_EN_ZH_MIXED_TEXT` fixtures (and the
 `tmp/moss-td/golden/*.json` records those constants were transcribed from) --
 this script makes that generation process reproducible in-tree rather than
-leaving it as an untracked one-off. Satisfies the "Reference dumper exists
-for this family" row in `docs/model-audits/TEMPLATE.md` section 10.
+leaving it as an untracked one-off.
 
 Official reference source (do not vendor -- clone locally)
 ------------------------------------------------------------

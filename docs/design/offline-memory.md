@@ -41,7 +41,7 @@ With `OPENASR_TIMING=1`, compare the ceiling in `stage=offline_window`, files di
 
 ## Compare execution strategies
 
-Use the [family audit](../model-audits/TEMPLATE.md) to record a decision for
+Record the decision with the measured results for
 each distinct execution path. Pick representative packs and check another
 size or quant when it changes the kernel, memory layout or execution plan.
 

@@ -30,7 +30,7 @@ require another approval. Explain non-obvious invariants in comments.
 
 - Adding or migrating a family: start with [onboarding](docs/MODEL_ONBOARDING.md).
   Use `cargo xtask family new` and `cargo xtask family conformance` with the
-  intended profile. See [lifecycle](docs/design/model-family-lifecycle.md)
+  intended profile. Keep the agreed target across intermediate PRs. See [lifecycle](docs/design/model-family-lifecycle.md)
   for ownership and [integration](docs/design/model-onboarding-contract.md)
   for dispatch and validation. Extend the single typed architecture row,
   with all facets explicit. Use generated projections, no parallel tables,
@@ -45,7 +45,7 @@ require another approval. Explain non-obvious invariants in comments.
   Seq2SeqGreedyDecodeStepExecutor and route through the shared strategy and
   run_seq2seq_greedy_decode_loop_v0. A private argmax loop bypasses the
   long-audio repetition guard (issue #60).
-- Before a family release, complete the [audit](docs/model-audits/TEMPLATE.md)
+- For full onboarding, pass [qualification](docs/model-audits/README.md)
   and [catalog handoff](docs/MODEL_ONBOARDING.md#step-5--choose-the-integration-scope-and-close-the-release-handoff).
   Edit source metadata, not generated catalog entries. Weight-free checks
   do not qualify a release.

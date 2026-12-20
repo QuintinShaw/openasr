@@ -390,7 +390,7 @@ with a one-line structural justification for going another way):
       [Model Onboarding, Step 5](../MODEL_ONBOARDING.md#step-5--choose-the-integration-scope-and-close-the-release-handoff):
       publishing inputs are human-edited, registry/catalog files are generated,
       and no URL, digest, revision, metric, or public status is fabricated.
-- [ ] Before a first public release, the family audit is complete and the
+- [ ] Before a first public release, [qualification](../model-audits/README.md) passes and the
       smallest public checkpoint/quant has a committed real-model regression
       golden plus workflow entry. Weight-free conformance is not presented as
       WER, RTF, RSS, accelerator-utilization, or quantization-quality evidence.
