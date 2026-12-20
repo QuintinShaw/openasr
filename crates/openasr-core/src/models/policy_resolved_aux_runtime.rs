@@ -480,7 +480,10 @@ impl<R, E> PolicyResolvedStatefulAuxRuntime<R, E> {
     }
 }
 
-fn log_auxiliary_candidate_selected(stage: &'static str, candidate: &ExecutionCandidate) {
+pub(crate) fn log_auxiliary_candidate_selected(
+    stage: &'static str,
+    candidate: &ExecutionCandidate,
+) {
     crate::stage_timing::log_detail_event(
         "native_auxiliary_runtime",
         format_args!(

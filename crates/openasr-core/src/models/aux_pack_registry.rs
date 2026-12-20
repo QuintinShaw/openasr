@@ -349,14 +349,14 @@ const AUX_PACK_DESCRIPTORS: &[AuxPackDescriptor] = &[
         // Every published pack satisfies the runtime's semantic mixed-precision
         // floor: precision-sensitive matrices stay Q8_0 or higher while the
         // policy-guarded q4_k tier may quantize eligible decoder matrices.
-        // Metal retains its validated precise FullDevice graph. CUDA and Vulkan
-        // share a Hybrid topology that runs the audio encoder without flash
-        // attention on the selected GPU while retaining numerically sensitive
-        // decoder/logits state on CPU. HIP remains fail-closed until the same
-        // timestamp and performance gates have passed there. Auto stays off
-        // Metal because its near-tie timestamp drift still exceeds the envelope.
+        // Metal retains its precise FullDevice graph. Discrete providers
+        // run the non-flash audio encoder on the GPU and keep the sensitive
+        // decoder/logits on CPU. Auto avoids Metal due to timestamp drift.
         execution_policy: AuxiliaryExecutionPolicy::RequestScoped {
-            capabilities: AUX_CPU_METAL_FULL_DEVICE_CUDA_VULKAN_HYBRID_EXECUTION,
+            capabilities: AUX_CPU_METAL_FULL_DEVICE_CUDA_VULKAN_HYBRID_EXECUTION.with_provider(
+                ExecutionProvider::Hip,
+                AcceleratedPlacementCapabilities::HYBRID,
+            ),
             auto_gpu_policy: AutoGpuPolicy::ExceptMetal,
         },
         ownership: AuxiliaryRuntimeOwnership::InvocationTransient,
@@ -521,7 +521,11 @@ mod tests {
             ExecutionProvider::Metal,
             crate::device::execution_policy::ExecutionPlacement::Hybrid,
         ));
-        for provider in [ExecutionProvider::Cuda, ExecutionProvider::Vulkan] {
+        for provider in [
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Hip,
+            ExecutionProvider::Vulkan,
+        ] {
             assert!(capabilities.supports(
                 provider,
                 crate::device::execution_policy::ExecutionPlacement::Hybrid,
@@ -531,10 +535,6 @@ mod tests {
                 crate::device::execution_policy::ExecutionPlacement::FullDevice,
             ));
         }
-        assert!(!capabilities.supports(
-            ExecutionProvider::Hip,
-            crate::device::execution_policy::ExecutionPlacement::FullDevice,
-        ));
     }
 
     #[test]
@@ -611,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn only_validated_auxiliary_topologies_accept_cuda_vulkan_hybrid_compute() {
+    fn only_validated_auxiliary_topologies_accept_hybrid_compute() {
         for descriptor in AUX_PACK_DESCRIPTORS {
             let AuxiliaryExecutionPolicy::RequestScoped { capabilities, .. } =
                 descriptor.execution_policy;
@@ -621,14 +621,19 @@ mod tests {
                 ExecutionProvider::Hip,
                 ExecutionProvider::Vulkan,
             ] {
-                let expected = matches!(
-                    descriptor.architecture_id,
-                    crate::models::pyannote::PYANNOTE_GGML_ARCHITECTURE_ID
-                        | crate::models::qwen::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID
-                ) && matches!(
-                    provider,
-                    ExecutionProvider::Cuda | ExecutionProvider::Vulkan
-                );
+                let expected = match descriptor.architecture_id {
+                    crate::models::pyannote::PYANNOTE_GGML_ARCHITECTURE_ID => matches!(
+                        provider,
+                        ExecutionProvider::Cuda | ExecutionProvider::Vulkan
+                    ),
+                    crate::models::qwen::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID => matches!(
+                        provider,
+                        ExecutionProvider::Cuda
+                            | ExecutionProvider::Vulkan
+                            | ExecutionProvider::Hip
+                    ),
+                    _ => false,
+                };
                 assert_eq!(
                     capabilities.supports(
                         provider,
