@@ -1,0 +1,26 @@
+tagline = "Local streaming speech recognition with NVIDIA Nemotron 3.5 ASR"
+
+highlights = [
+  "**Streaming** uses a cache-aware FastConformer and a recurrent transducer.",
+  "**Language support** covers 32 locales across 28 languages, with automatic or explicit language conditioning.",
+  "**Local inference** accepts 16 kHz mono audio and emits word times on an 80 ms grid.",
+]
+
+intro = """
+This 0.6B model processes continuous speech in 320 ms steps after an initial
+window of 4,040 samples. First-word latency also depends on the speech and
+the device. Each session maintains its own acoustic history and prediction
+state. Finalize at the end of an utterance to drain the remaining samples.
+
+The recognizer can omit words around language switches. Check multilingual
+transcripts against the recording. The eight additional adaptation-only
+locales in the upstream model card require fine-tuning.
+"""
+
+acknowledgement = """
+The weights are converted from [NVIDIA Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e).
+Redistribution under OpenMDW-1.1 requires the license agreement and applicable
+copyright and origin notices.
+"""
+
+import_command = """openasr model-pack import nemotron-streaming ./checkpoint ./nemotron-3.5-asr-streaming-0.6b-q8_0.oasr --package-id nemotron-3.5-asr-streaming-0.6b --quantization q8-0"""

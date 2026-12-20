@@ -44,7 +44,7 @@ pub(super) fn run<'a>(
     g.compute_outputs_f32(outputs)
 }
 
-pub(super) fn positions(runner: &mut Runner, w: &Weights) -> R<Vec<Vec<f32>>> {
+fn positions(runner: &mut Runner, w: &Weights) -> R<Vec<Vec<f32>>> {
     let mut table = Vec::with_capacity(H * REL);
     for i in 0..REL {
         for j in 0..H / 2 {
@@ -167,11 +167,14 @@ impl Default for History {
 // after a session reset or a switch between interleaved clients.
 pub(super) struct Encoder {
     session: crate::ggml_runtime::GgmlPersistentGraphSession,
+    refresh_positions: Option<Vec<Vec<f32>>>,
     inputs: Vec<T<'static>>,
     outputs: Vec<(T<'static>, usize)>,
 }
 impl Encoder {
     pub(super) fn build(runner: &mut Runner, w: &Weights) -> R<Self> {
+        let positions = positions(runner, w)?;
+        let scheduled = runner.uses_scheduler();
         let mut session = runner.start_capacity_sized_persistent_graph_session()?;
         let g = session.builder();
         let input = g.new_tensor_2d_f32(4352, STEP, "subsampled")?;
@@ -184,6 +187,11 @@ impl Encoder {
             let cache = g.new_tensor_2d_f32(H, CACHE / H, "history")?;
             let rel = g.new_tensor_3d_f32(128, REL, 8, "relative")?;
             inputs.push(cache);
+            // Pin constant inputs across executions. An input flag alone
+            // lets the graph allocator recycle their storage after last use.
+            if !scheduled {
+                g.set_output(rel)?;
+            }
             inputs.push(rel);
             let layer = Block {
                 g,
@@ -211,16 +219,46 @@ impl Encoder {
             g.set_output(t)?;
         }
         g.prepare_outputs_for_upload(&outputs.iter().map(|p| p.0).collect::<Vec<_>>())?;
+        // A transient graph resets the shared scheduler. Its next allocation
+        // may have different contents even for tensors flagged as outputs.
+        let refresh_positions = if scheduled {
+            Some(positions)
+        } else {
+            for (layer, pos) in positions.iter().enumerate() {
+                g.set_f32_slice(inputs[4 + 2 * layer], pos, "relative")?;
+            }
+            None
+        };
         Ok(Self {
             session,
+            refresh_positions,
             inputs,
             outputs,
         })
     }
+    #[cfg(test)]
+    pub(super) fn check_position_sensitivity(
+        &mut self,
+        expected: &[f32],
+        encode: &impl Fn(&mut Self) -> Vec<f32>,
+    ) {
+        let positions = self.refresh_positions.take().expect("scheduled encoder");
+        let g = self.session.builder();
+        let zeros = vec![0.; H * REL];
+        for i in 0..LAYERS {
+            g.set_f32_slice(self.inputs[4 + 2 * i], &zeros, "relative")
+                .unwrap();
+        }
+        assert!(
+            encode(self) != expected,
+            "missing positions went undetected"
+        );
+        self.refresh_positions = Some(positions);
+    }
+
     pub(super) fn encode(
         &mut self,
         history: &mut History,
-        positions: &[Vec<f32>],
         features: &[f32],
         prompt: usize,
         seen: usize,
@@ -235,9 +273,11 @@ impl Encoder {
         g.set_f32_slice(self.inputs[0], features, "subsampled")?;
         g.set_f32_slice(self.inputs[1], &languages, "language")?;
         g.set_f32_slice(self.inputs[2], &values, "mask")?;
-        for (i, pos) in positions.iter().enumerate() {
-            g.set_f32_slice(self.inputs[3 + 2 * i], &history.0[i], "history")?;
-            g.set_f32_slice(self.inputs[4 + 2 * i], pos, "relative")?;
+        for (i, cache) in history.0.iter().enumerate() {
+            g.set_f32_slice(self.inputs[3 + 2 * i], cache, "history")?;
+            if let Some(pos) = &self.refresh_positions {
+                g.set_f32_slice(self.inputs[4 + 2 * i], &pos[i], "relative")?;
+            }
         }
         let mut out = g.compute_outputs_f32(&self.outputs)?;
         let result = out.pop().ok_or(Error::UnsupportedInputs {

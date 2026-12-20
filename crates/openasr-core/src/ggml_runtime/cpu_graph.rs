@@ -601,7 +601,7 @@ fn selected_backend_device(
     preference: Option<&RequestBackendPreference>,
     backend: GgmlCpuGraphBackend,
 ) -> Option<super::GgmlBackendDevice> {
-    let devices = ggml_available_devices();
+    let devices = super::backend::devices_for_operator_support();
     match preference {
         Some(RequestBackendPreference::Exact(route)) => devices.into_iter().find(|device| {
             device.name == route.stable_id
@@ -728,11 +728,13 @@ fn native_argmax_first_op_supported_for_name(
     backend: GgmlCpuGraphBackend,
     backend_name: &str,
 ) -> bool {
-    ggml_available_devices().into_iter().any(|device| {
-        device.name == backend_name
-            && graph_backend_matches_device(backend, &device)
-            && device.supports_argmax_first()
-    })
+    super::backend::devices_for_operator_support()
+        .into_iter()
+        .any(|device| {
+            device.name == backend_name
+                && graph_backend_matches_device(backend, &device)
+                && device.supports_argmax_first()
+        })
 }
 
 fn native_argmax_first_op_supported_by_guard(backend: &GgmlBackendGuard) -> bool {

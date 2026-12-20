@@ -78,9 +78,15 @@ fn validate_tensors<'a>(
 pub(crate) fn validate_runtime_pack_contract(
     preflight: &crate::GgufRuntimeSourcePreflight,
 ) -> Result<(), String> {
+    validated_vocabulary(preflight).map(|_| ())
+}
+
+pub(super) fn validated_vocabulary(
+    preflight: &crate::GgufRuntimeSourcePreflight,
+) -> Result<&[String], String> {
     let meta = preflight.metadata();
-    validate_geometry(meta)
-        .and_then(|()| super::tokenizer::validate_metadata(meta).map(|_| ()))
+    let tokens = validate_geometry(meta)
+        .and_then(|()| super::tokenizer::validate_metadata(meta))
         .map_err(|e| metadata_validation_error("nemotron-streaming", e))?;
     validate_tensors(
         preflight
@@ -89,7 +95,8 @@ pub(crate) fn validate_runtime_pack_contract(
             .iter()
             .map(|t| (t.name.as_str(), t.dims.as_slice(), t.ggml_type)),
     )
-    .map_err(tensor_validation_error)
+    .map_err(tensor_validation_error)?;
+    Ok(tokens)
 }
 
 #[cfg(test)]

@@ -83,10 +83,6 @@ pub(super) fn validate_metadata(metadata: &GgufMetadata) -> Result<&[String], St
     Ok(tokens)
 }
 
-pub(super) fn load_tokens(metadata: &GgufMetadata) -> Result<Vec<String>, String> {
-    Ok(validate_metadata(metadata)?.to_vec())
-}
-
 pub(super) fn piece(tokens: &[String], id: u32) -> Result<&str, String> {
     let token = tokens
         .get(id as usize)
