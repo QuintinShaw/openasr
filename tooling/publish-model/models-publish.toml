@@ -561,3 +561,11 @@ q8_source_sha256 = "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7
 required_download_files = ["nemotron-3-diarization-bf16.gguf", "nvidia/Nemotron-3-Diarization.q8_0.gguf"]
 required_source_files = ["nemotron-3-diarization-bf16.gguf", "nvidia/Nemotron-3-Diarization.q8_0.gguf"]
 external_converter = "python3 tooling/nemotron/convert_nemotron.py --source-dir {src} --out {out} --quant {quant}"
+
+["nemotron-streaming"]
+import_subcommand = "import nemotron-streaming"
+upstream_repo = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+source_revision = "ea30d66debe3740a08b573244286791d423d6b3e"
+needs_license_flags = false
+download_includes = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors", "README.md"]
+required_source_files = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"]

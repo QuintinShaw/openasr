@@ -1,6 +1,6 @@
 # Nemotron 3.5 ASR Streaming
 
-The native CPU path accepts a locally converted NVIDIA 0.6B checkpoint.
+The native runtime accepts a locally converted NVIDIA 0.6B checkpoint.
 It consumes mono 16 kHz samples through the shared file and streaming APIs.
 The initial window needs 4040 samples. Further windows advance by 5120
 samples (320 ms). Lookahead is three encoder frames. This is the model
@@ -25,6 +25,21 @@ test. Run real_stream with that pack and NEMOTRON_PCM (mono 16 kHz f32le
 speech). The latter verifies identical labels and emission frames after
 reset and when switching from 5120 to 997 samples per call. Both tests run
 offline. Use an optimized build for latency and RSS measurements.
+
+## Device placement
+
+Automatic selection stays on CPU. Explicit Metal requests use hybrid placement.
+The initial and two depthwise subsampling convolutions run on the host.
+The pointwise projections, encoder, prediction network and joiner run on
+the device. A missing device kernel fails the graph instead of silently
+rescheduling it on CPU.
+
+On Apple Silicon, run the ignored real_metal_session_reset test with the
+same fixture and pack as real_stream. It checks the production dispatch
+path, warm-up, reset, partial and final results, and GGML compute placement.
+For a shared-runtime isolation check, set NEMOTRON_SECOND_PCM to a different
+speech fixture and NEMOTRON_PROVIDER to cpu or metal. Run real_interleaved_streams
+to compare both streams against isolated token and frame sequences.
 
 ## Local conversion
 

@@ -27,6 +27,16 @@ pub(super) struct Runtime {
     retained: u64,
 }
 impl Runtime {
+    #[cfg(test)]
+    pub(super) fn check_backend(&self, requested: GgmlCpuGraphBackend) {
+        eprintln!(
+            "backend={} scheduler={}",
+            self.runner.backend_label(),
+            self.runner.uses_scheduler()
+        );
+        assert_eq!(self.runner.backend_kind(), requested);
+    }
+
     pub(super) fn memory_quote(
         source: &GgufRuntimeSourcePreflight,
     ) -> Result<SystemMemoryAllocationQuote, String> {
@@ -57,6 +67,11 @@ impl Runtime {
             build_runtime_tensor_reader_from_preflight(source).map_err(|e| e.to_string())?;
         let filters = Filters::load(&reader)?;
         let mut config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
+        // The host convolutions run outside GGML. Keep the remaining graph
+        // on the selected device, failing on unsupported kernels.
+        if backend.is_gpu_class() {
+            config.use_scheduler = false;
+        }
         config.n_threads = threads.or(config.n_threads);
         config.set_graph_node_capacity(4096);
         let mut runner = GgmlCpuGraphRunner::new(config).map_err(|e| e.to_string())?;

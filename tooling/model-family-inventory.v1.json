@@ -1547,7 +1547,17 @@
         "executor": "dedicated-runtime-executor-v1",
         "execution_capabilities": {
           "cpu": true,
-          "providers": []
+          "providers": [
+            {
+              "provider": "metal",
+              "full_device": false,
+              "hybrid": true,
+              "decode_reuse_policy": {
+                "graph_mode": "fresh_graph",
+                "capability_evidence_revision": 2
+              }
+            }
+          ]
         },
         "streaming_partial_granularity": "frame-sync-append",
         "speaker_segmentation": "external",
