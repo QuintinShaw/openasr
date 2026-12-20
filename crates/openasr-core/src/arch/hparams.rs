@@ -238,6 +238,27 @@ pub(crate) static PARAKEET_TDT_HPARAM_SCHEMA: &[&str] = &[
     "parakeet-tdt.max_symbols_per_step",
 ];
 
+pub(crate) static NEMOTRON_STREAMING_HPARAM_SCHEMA: &[&str] = &[
+    "nemotron-streaming.n_layers",
+    "nemotron-streaming.hidden_size",
+    "nemotron-streaming.n_heads",
+    "nemotron-streaming.ffn_dim",
+    "nemotron-streaming.conv_kernel",
+    "nemotron-streaming.n_mels",
+    "nemotron-streaming.subsampling_factor",
+    "nemotron-streaming.subsampling_channels",
+    "nemotron-streaming.vocab_size",
+    "nemotron-streaming.blank_token_id",
+    "nemotron-streaming.pred_hidden",
+    "nemotron-streaming.pred_layers",
+    "nemotron-streaming.max_symbols_per_step",
+    "nemotron-streaming.num_prompts",
+    "nemotron-streaming.default_prompt_id",
+    "nemotron-streaming.sliding_window",
+    "nemotron-streaming.lookahead",
+    "nemotron-streaming.prompt_intermediate_size",
+];
+
 // ── sensevoice (FunAudioLLM/SenseVoiceSmall, SAN-M/CTC) hparam schema ────────
 pub(crate) static SENSEVOICE_HPARAM_SCHEMA: &[&str] = &[
     "sensevoice.n_layers",

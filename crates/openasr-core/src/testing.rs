@@ -272,6 +272,9 @@ enum TinyGgufPayloadProfile {
     #[default]
     Legacy,
     NumericallyStableDeepGraphV1,
+    /// Exact large geometry for pack admission, never for inference.
+    #[cfg(test)]
+    SparseZero,
 }
 
 // No `Eq`: `metadata_f32s` carries IEEE floats. Fixtures compare with `==`.
@@ -1455,6 +1458,63 @@ impl TinyGgufFixtureSpec {
             crate::models::parakeet_tdt::runtime_contract::parakeet_tdt_runtime_tensors(&parsed)
         {
             spec = spec.with_tensor_shape(name, dims);
+        }
+        spec
+    }
+
+    /// Fixed-geometry RNN-T. Keep the real dimensions, alignment and FP16
+    /// storage recipe but leave the weight data sparse for the verifier.
+    #[cfg(test)]
+    fn nemotron_streaming_skeleton() -> Self {
+        use crate::models::nemotron_streaming::runtime_contract::{
+            HPARAMS, nemotron_streaming_runtime_tensors,
+        };
+        let metadata = [
+            (OPENASR_MODEL_ID_KEY, "nemotron-streaming-fixture"),
+            (OASR_METADATA_KEY_PACKAGE_VERSION, OASR_PACKAGE_VERSION_V1),
+            (OASR_METADATA_KEY_MODEL_FAMILY, "nemotron-streaming"),
+            (
+                OASR_METADATA_KEY_MODEL_ARCHITECTURE,
+                crate::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+            ),
+            (
+                "general.architecture",
+                crate::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
+            ),
+            (
+                OASR_METADATA_KEY_AUDIO_FRONTEND,
+                crate::NEMOTRON_STREAMING_AUDIO_FRONTEND_ID,
+            ),
+            (
+                OASR_METADATA_KEY_DECODE_POLICY,
+                crate::NEMOTRON_STREAMING_DECODE_POLICY_ID,
+            ),
+            (
+                "openasr.tokenizer.id",
+                crate::NEMOTRON_STREAMING_TOKENIZER_ID,
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let tokens = (0..13_088).map(|i| match i {
+            0 => "<unk>".to_string(),
+            2 => "▁".to_string(),
+            13_087 => "<blank>".to_string(),
+            _ => format!("piece{i}"),
+        });
+        let mut spec = Self::new(metadata)
+            .with_payload_profile(TinyGgufPayloadProfile::SparseZero)
+            .with_string_array_metadata("tokenizer.ggml.tokens", tokens);
+        spec.metadata_u32s
+            .extend(HPARAMS.iter().map(|&(key, val)| (key.to_string(), val)));
+        spec.tensor_names.clear();
+        spec.tensor_dims.clear();
+        spec.tensor_types.clear();
+        for (name, dims, kind) in nemotron_streaming_runtime_tensors() {
+            spec.tensor_dims.insert(name.clone(), dims);
+            spec.tensor_types.insert(name.clone(), kind.ggml_type());
+            spec.tensor_names.push(name);
         }
         spec
     }
@@ -3210,6 +3270,13 @@ pub fn write_tiny_gguf_runtime_source(
 
     let aligned_length = align_up(bytes.len(), GGUF_DEFAULT_ALIGNMENT);
     bytes.resize(aligned_length, 0);
+    #[cfg(test)]
+    if spec.payload_profile == TinyGgufPayloadProfile::SparseZero {
+        use std::io::Write;
+        let mut file = fs::File::create(path)?;
+        file.write_all(&bytes)?;
+        return file.set_len(aligned_length as u64 + running_offset);
+    }
     for (tensor_index, tensor) in tensor_entries.iter().enumerate() {
         let payload = deterministic_tensor_payload(tensor, tensor_index, spec.payload_profile);
         bytes.extend_from_slice(&payload);
@@ -3393,6 +3460,8 @@ fn deterministic_f32_value(
         .wrapping_add(12_345);
     let centered = (mixed % 2_049_u64) as i32 - 1_024;
     let denominator = match payload_profile {
+        #[cfg(test)]
+        TinyGgufPayloadProfile::SparseZero => return 0.0,
         TinyGgufPayloadProfile::Legacy => 256.0,
         // Deep synthetic graphs must exercise non-zero loaded tensors without
         // using the old [-4, 4] envelope, whose repeated affine products can
@@ -3448,6 +3517,9 @@ impl crate::arch::SkeletonFixtureKind {
             crate::arch::SkeletonFixtureKind::ParakeetCtc => {
                 TinyGgufFixtureSpec::parakeet_ctc_oasr_v1_runtime_ready("parakeet-ctc-fixture")
             }
+            crate::arch::SkeletonFixtureKind::NemotronStreaming => {
+                TinyGgufFixtureSpec::nemotron_streaming_skeleton()
+            }
             crate::arch::SkeletonFixtureKind::ParakeetTdt => {
                 TinyGgufFixtureSpec::parakeet_tdt_oasr_v1_runtime_ready("parakeet-tdt-fixture")
             }
@@ -3501,6 +3573,22 @@ mod tests {
                 env_var: "OPENASR_TEST_UNSET_FIXTURE".to_string(),
                 purpose: "fixture".to_string(),
             })
+        );
+    }
+
+    #[test]
+    fn nemotron_streaming_pack_rejects_unexpected_lookahead() {
+        let spec = TinyGgufFixtureSpec::nemotron_streaming_skeleton()
+            .with_u32_metadata("nemotron-streaming.lookahead", 4);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("unexpected-lookahead.oasr");
+        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let error = PackVerifier
+            .verify_candidate(PackCandidate::new(&path))
+            .expect_err("incompatible geometry must not verify");
+        assert!(
+            error.to_string().contains("nemotron-streaming.lookahead"),
+            "{error}"
         );
     }
 
