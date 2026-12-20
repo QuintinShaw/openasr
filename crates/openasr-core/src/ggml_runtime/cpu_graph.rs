@@ -3447,6 +3447,29 @@ impl GgmlCpuGraphRunner {
         })
     }
 
+    /// Transient stage weights must neither consume nor publish whole-pack
+    /// cache entries. Keep the full preflight and its held mapping intact.
+    pub(crate) fn load_transient_weight_subset(
+        &self,
+        preflight: &super::GgufRuntimeSourcePreflight,
+        prefix: &str,
+    ) -> Result<GgmlLoadedWeightContext, GgmlCpuGraphError> {
+        let reader =
+            super::build_runtime_tensor_reader_from_preflight(preflight).map_err(|error| {
+                GgmlCpuGraphError::LoadedWeightContextFailed {
+                    reason: error.to_string(),
+                }
+            })?;
+        GgmlLoadedWeightContext::from_runtime_source_with_backend_and_reader(
+            &preflight.runtime_source,
+            &reader,
+            self.backend.raw,
+            self.backend_kind,
+            self.backend_kind.is_gpu_class() && self.scheduler.is_none(),
+            Some(prefix),
+        )
+    }
+
     fn load_gguf_weight_context_with_reader(
         &self,
         source: &GgmlRuntimeSource,
@@ -3483,6 +3506,7 @@ impl GgmlCpuGraphRunner {
             self.backend.raw,
             self.backend_kind,
             require_direct_backend_matmul_support,
+            None,
         )?;
         if let Some(owners) = owners {
             let key = LoadedWeightOwnerCache::key(
@@ -3979,6 +4003,7 @@ impl GgmlLoadedWeightContext {
         backend: NonNull<c_void>,
         backend_kind: GgmlCpuGraphBackend,
         require_direct_backend_matmul_support: bool,
+        prefix: Option<&str>,
     ) -> Result<Self, GgmlCpuGraphError> {
         let path = source.path();
         let mmap = source.backing_mmap();
@@ -4025,6 +4050,12 @@ impl GgmlLoadedWeightContext {
             });
         };
         let context = GgmlContextGuard::from_raw(ggml_ctx_raw, context_memory);
+        // The backend allocator walks every tensor in its context. Filtering
+        // the subsequent upload loop alone would still reserve the full pack.
+        let context = match prefix {
+            Some(prefix) => gguf_ctx.selected_weight_metadata(prefix, context_bytes)?,
+            None => context,
+        };
         if require_direct_backend_matmul_support {
             validate_direct_backend_matmul_weight_support(context.raw, backend, path)?;
         }
@@ -10606,6 +10637,48 @@ impl Drop for GgmlContextGuard {
 
 struct GgufContextGuard {
     raw: NonNull<c_void>,
+}
+
+impl GgufContextGuard {
+    fn selected_weight_metadata(
+        &self,
+        prefix: &str,
+        context_bytes: usize,
+    ) -> Result<GgmlContextGuard, GgmlCpuGraphError> {
+        // Same upper bound as the validated skeleton, one no-alloc tensor
+        // per match at most. No pointers escape the original GGUF context.
+        let selected = GgmlContextGuard::new(context_bytes, "ggml.selected-weight-context")?;
+        let ctx = self.raw.as_ptr();
+        let mut found = false;
+        for id in 0..unsafe { ffi::gguf_get_n_tensors(ctx) } {
+            let name = unsafe { ffi::gguf_get_tensor_name(ctx, id) };
+            if !cstr_lossy(name).starts_with(prefix) {
+                continue;
+            }
+            // SAFETY: id belongs to this live bounded parse. GGUF stores
+            // GGML_MAX_DIMS extents (unused dimensions are 1) for every
+            // tensor. Both the extents and the name are copied by ggml.
+            unsafe {
+                let ty = ffi::gguf_get_tensor_type(ctx, id);
+                let ne = ffi::gguf_get_tensor_ne(ctx, id).cast::<[i64; 4]>();
+                let [x, y, z, w] = *ne;
+                let tensor = ffi::ggml_new_tensor_4d(selected.raw.as_ptr(), ty, x, y, z, w);
+                if tensor.is_null() {
+                    return Err(GgmlCpuGraphError::LoadedWeightContextFailed {
+                        reason: "failed to create selected weight metadata".to_string(),
+                    });
+                }
+                ffi::ggml_set_name(tensor, name);
+            }
+            found = true;
+        }
+        if !found {
+            return Err(GgmlCpuGraphError::LoadedWeightContextFailed {
+                reason: format!("no weights matching prefix '{prefix}'"),
+            });
+        }
+        Ok(selected)
+    }
 }
 
 impl Drop for GgufContextGuard {
@@ -17742,6 +17815,95 @@ mod tests {
         let runtime_source =
             crate::validate_ggml_runtime_source_path(&pack).expect("runtime source");
         (dir, runtime_source)
+    }
+
+    #[test]
+    fn transient_weight_subset_filters_before_allocation_and_isolates_full_pack_cache() {
+        use crate::ggml_runtime::gguf_write::{
+            GgufWriteTensor, GgufWriteTensorType, write_gguf_file_v0,
+        };
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _nes =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let dir = tempfile::tempdir().unwrap();
+        let pack = dir.path().join("mixed.gguf");
+        let tensors = [
+            "other.weight",
+            "audio.weight",
+            "audio2.weight",
+            "audio.bias",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| GgufWriteTensor {
+            name: name.to_owned(),
+            dims: vec![2, 2],
+            tensor_type: GgufWriteTensorType::F32,
+            data: ((i + 1) as f32).to_le_bytes().repeat(4),
+        })
+        .collect::<Vec<_>>();
+        write_gguf_file_v0(&pack, &Default::default(), &tensors).unwrap();
+        let source = crate::validate_ggml_runtime_source_path(&pack).unwrap();
+        let preflight =
+            crate::ggml_runtime::GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
+        let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let _force = super::force_copied_weight_binding();
+        let before = system_memory_committed(&services);
+        let subset = runner
+            .load_transient_weight_subset(&preflight, "audio.")
+            .unwrap();
+
+        assert!(subset.resident_device_copy_capability().is_some());
+        for (name, expected) in [("audio.weight", 2.0f32), ("audio.bias", 4.0f32)] {
+            let tensor = subset.tensor(name).unwrap();
+            let mut values = [0.0f32; 4];
+            // SAFETY: the fixture uses four f32 elements per live tensor.
+            unsafe {
+                ffi::ggml_backend_tensor_get(
+                    tensor.raw.as_ptr(),
+                    values.as_mut_ptr().cast(),
+                    0,
+                    std::mem::size_of_val(&values),
+                );
+            }
+            assert_eq!(values, [expected; 4]);
+        }
+        assert!(subset.tensor("audio2.weight").is_none());
+        assert!(subset.tensor("other.weight").is_none());
+        let ctx = subset.inner._context.raw.as_ptr();
+        // Count backend-visible tensors, not just the Rust lookup table.
+        unsafe {
+            let first = ffi::ggml_get_first_tensor(ctx);
+            assert!(!first.is_null());
+            let second = ffi::ggml_get_next_tensor(ctx, first);
+            assert!(!second.is_null());
+            assert!(ffi::ggml_get_next_tensor(ctx, second).is_null());
+        }
+        let full = runner
+            .load_gguf_weight_context_from_preflight(&preflight)
+            .unwrap();
+        let buffer_bytes = |loaded: &super::GgmlLoadedWeightContext| {
+            let super::GgmlWeightMaterialization::DeviceCopied { _buffer, .. } =
+                &loaded.inner.materialization
+            else {
+                panic!("expected device copy")
+            };
+            unsafe { ffi::ggml_backend_buffer_get_size(_buffer.raw().as_ptr()) }
+        };
+        assert!(buffer_bytes(&subset) < buffer_bytes(&full));
+        assert!(full.tensor("other.weight").is_some());
+        assert!(!full.shares_storage_with(&subset));
+        assert!(
+            runner
+                .load_transient_weight_subset(&preflight, "absent.")
+                .is_err()
+        );
+        let again = runner
+            .load_gguf_weight_context_from_preflight(&preflight)
+            .unwrap();
+        assert!(full.shares_storage_with(&again));
+        drop((full, again, subset));
+        assert_eq!(system_memory_committed(&services), before);
     }
 
     fn system_memory_committed(
