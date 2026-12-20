@@ -195,6 +195,23 @@ pub(crate) struct Envelope<F: Seq2SeqServeBatchFamily> {
     pub reply: mpsc::Sender<Result<F::Output, F::Error>>,
 }
 
+impl<F: Seq2SeqServeBatchFamily> Envelope<F> {
+    // Defer otherwise valid requests that cannot share this graph operation.
+    // The owner still validates the complete lane before executing a batch.
+    fn can_join(&self, job: &F::Job, native: Option<&NativeExecutionContext>) -> bool {
+        F::can_batch_with(job, &self.job)
+            && match (native, self.native_execution_context.as_ref()) {
+                (None, None) => true,
+                (Some(first), Some(next)) => first.shares_execution_lane_with(next),
+                _ => false,
+            }
+    }
+
+    fn can_batch_with(&self, next: &Self) -> bool {
+        next.can_join(&self.job, self.native_execution_context.as_ref())
+    }
+}
+
 /// A slot currently occupying a batch lane, pairing the family slot state with
 /// its execution context and the reply channel that owns its result.
 struct ActiveBatchSlot<F: Seq2SeqServeBatchFamily> {
@@ -595,7 +612,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         {
             return Ok(());
         }
-        let Some(template) = Self::first_active_job(slots) else {
+        let Some(template) = slots.iter().flatten().next() else {
             return Ok(());
         };
         let candidate_limit = max_batch.saturating_sub(active_count);
@@ -826,7 +843,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         let mut pending_refills = Vec::new();
         for slot_index in 0..slots.len() {
             while slots[slot_index].is_none() {
-                let Some(template) = Self::first_active_job(slots) else {
+                let Some(template) = slots.iter().flatten().next() else {
                     return;
                 };
                 let Some(envelope) =
@@ -938,20 +955,26 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
     fn pop_compatible_refill_candidate(
         deferred: &mut VecDeque<Envelope<F>>,
         receiver: &Receiver<Envelope<F>>,
-        template: &F::Job,
+        template: &ActiveBatchSlot<F>,
     ) -> Option<Envelope<F>> {
+        let compatible = |candidate: &Envelope<F>| {
+            candidate.can_join(
+                F::slot_job(&template.slot),
+                template.native_execution_context.as_ref(),
+            )
+        };
         let deferred_len = deferred.len();
         for _ in 0..deferred_len {
             let envelope = deferred
                 .pop_front()
                 .expect("bounded by deferred_len captured above");
-            if F::can_batch_with(template, &envelope.job) {
+            if compatible(&envelope) {
                 return Some(envelope);
             }
             deferred.push_back(envelope);
         }
         match receiver.try_recv() {
-            Ok(envelope) if F::can_batch_with(template, &envelope.job) => Some(envelope),
+            Ok(envelope) if compatible(&envelope) => Some(envelope),
             Ok(envelope) => {
                 deferred.push_back(envelope);
                 None
@@ -1590,7 +1613,7 @@ fn owner_thread_loop<F: Seq2SeqServeBatchFamily>(
             &receiver,
             config.max_batch,
             config.collect_window,
-            |first, next| F::can_batch_with(&first.job, &next.job),
+            Envelope::can_batch_with,
         ) else {
             reuse.close_and_drop();
             break;
@@ -2706,6 +2729,34 @@ mod slot_isolation_tests {
             },
         ];
 
+        let mut deferred = VecDeque::from(batch);
+        let mut batch = serve_batch_drain_compatible_batch(
+            &mut deferred,
+            &mpsc::channel().1,
+            2,
+            Duration::ZERO,
+            Envelope::<FakeFamily>::can_batch_with,
+        )
+        .expect("first request");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(deferred.len(), 1);
+        let active = ActiveBatchSlot::<FakeFamily> {
+            slot: FakeFamily::slot_new(batch[0].job.clone()).expect("active slot"),
+            context: Arc::clone(&batch[0].context),
+            native_execution_context: batch[0].native_execution_context.clone(),
+            reply: batch[0].reply.clone(),
+        };
+        assert!(
+            OwnerThreadState::<FakeFamily>::pop_compatible_refill_candidate(
+                &mut deferred,
+                &mpsc::channel().1,
+                &active
+            )
+            .is_none()
+        );
+        assert_eq!(deferred.len(), 1);
+        // Even if a caller bypasses collection, an invalid batch must fail closed.
+        batch.extend(deferred);
         let (_receiver_keepalive, receiver) = mpsc::channel();
         let mut state = OwnerThreadState::<FakeFamily>::new();
         assert!(state.run_batch(batch, &receiver, 2, false).is_empty());

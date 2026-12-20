@@ -279,6 +279,17 @@ fn validate_whisper_serve_decoder_state(
         })
 }
 
+// Both states have passed per-job validation. The self-KV schedule belongs
+// to the current window, but the graph binds the exact encoder frame count.
+fn whisper_resident_state_matches(
+    built: Seq2SeqDecoderState,
+    requested: Seq2SeqDecoderState,
+) -> bool {
+    built.self_attention.resident_positions == requested.self_attention.resident_positions
+        && built.self_attention.hard_position_cap == requested.self_attention.hard_position_cap
+        && built.cross_attention == requested.cross_attention
+}
+
 impl WhisperServeDecoderRuntime {
     fn new(job: &WhisperServeBatchJob, n_seq: usize) -> Result<Self, WhisperServeBatchError> {
         validate_whisper_serve_decoder_state(job)?;
@@ -300,7 +311,9 @@ impl WhisperServeDecoderRuntime {
             &job.decoder_weights.graph_binding,
             &job.decoder_weights.graph_materialization,
             WhisperDecoderGraphInputShape {
-                token_count: job.decode_config.initial_prompt_tokens.len().max(1),
+                // Prefill lengths can grow across windows. The plan bounds
+                // validation while each graph uses the actual prompt length.
+                token_count: job.decoder_state.self_attention.resident_positions,
                 encoder_frames: job.encoder_frames,
                 hidden_size: job.execution.encoder_hidden_size,
             },
@@ -348,15 +361,7 @@ impl WhisperServeDecoderRuntime {
         slot_index: usize,
         job: &WhisperServeBatchJob,
     ) -> Result<(), WhisperServeBatchError> {
-        if job.decoder_state != self.decoder_state {
-            return Err(WhisperServeBatchError::DecodeFailed {
-                reason: format!(
-                    "whisper serve-batch resident runtime state mismatch: built={:?}, requested={:?}",
-                    self.decoder_state, job.decoder_state
-                ),
-            });
-        }
-        validate_whisper_serve_decoder_state(job)?;
+        self.configure_for_job(job)?;
         self.persistent_weights
             .populate_cross_attention_stage_slot(
                 &mut self.runner,
@@ -451,7 +456,7 @@ impl Seq2SeqServeRuntime for WhisperServeDecoderRuntime {
 
     fn configure_for_job(&mut self, job: &Self::Job) -> Result<(), Self::Error> {
         validate_whisper_serve_decoder_state(job)?;
-        if job.decoder_state != self.decoder_state {
+        if !whisper_resident_state_matches(self.decoder_state, job.decoder_state) {
             return Err(WhisperServeBatchError::DecodeFailed {
                 reason: format!(
                     "whisper serve-batch resident runtime state mismatch: built={:?}, requested={:?}",
@@ -1610,6 +1615,29 @@ mod tests {
     }
 
     #[test]
+    fn whisper_resident_reuse_only_ignores_the_self_kv_logical_length() {
+        let (mut execution, _) = whisper_execution_and_tokenizer_fixture();
+        execution.max_target_positions = 448;
+        let mut built = decoder_state_fixture(&execution, 1500);
+        built.self_attention.logical_positions = 259;
+        built.self_attention.resident_positions = 292;
+        let mut next = built;
+        next.self_attention.logical_positions = 292;
+        assert!(whisper_resident_state_matches(built, next));
+        assert!(whisper_resident_state_matches(next, built));
+
+        let mut changed = next;
+        changed.self_attention.resident_positions += 1;
+        assert!(!whisper_resident_state_matches(built, changed));
+        changed = next;
+        changed.self_attention.hard_position_cap -= 1;
+        assert!(!whisper_resident_state_matches(built, changed));
+        changed = next;
+        changed.cross_attention.logical_positions -= 1;
+        assert!(!whisper_resident_state_matches(built, changed));
+    }
+
+    #[test]
     fn whisper_serve_batch_bucket_compatibility_allows_mixed_token_caps() {
         let (execution, tokenizer) = whisper_execution_and_tokenizer_fixture();
         let short_cap = whisper_serve_batch_decode_config(
@@ -1724,31 +1752,8 @@ mod tests {
         );
 
         let phases = [0.0_f32, 0.25, 0.5];
-        let expected_texts = with_whisper_decoder_flash_disabled_for_test(|| {
-            phases
-                .iter()
-                .map(|&encoder_phase| {
-                    let mut serial_runtime: Option<WhisperServeDecoderRuntime> = None;
-                    decode_serial_job(
-                        &mut serial_runtime,
-                        real_pack_batch_job(
-                            &runtime_path,
-                            runtime_config.backend,
-                            runtime_config.use_scheduler,
-                            execution.clone(),
-                            decoder_weights.clone(),
-                            tokenizer.clone(),
-                            encoder_phase,
-                        ),
-                    )
-                    .expect("serial decode output")
-                    .text
-                })
-                .collect::<Vec<_>>()
-        });
-        let envelope_for_phase = |encoder_phase: f32| {
-            let (reply, reply_rx) = mpsc::channel();
-            let job = real_pack_batch_job(
+        let job_for = |encoder_phase: f32, logical_positions| {
+            let mut job = real_pack_batch_job(
                 &runtime_path,
                 runtime_config.backend,
                 runtime_config.use_scheduler,
@@ -1757,6 +1762,17 @@ mod tests {
                 tokenizer.clone(),
                 encoder_phase,
             );
+            job.decoder_state.self_attention.resident_positions = 292;
+            job.decoder_state.self_attention.logical_positions = logical_positions;
+            if logical_positions == 292 {
+                // A later window carries 33 more prompt tokens.
+                job.decode_config.initial_prompt_tokens.extend(1..=33);
+            }
+            job
+        };
+        let envelope_for_phase = |phase, logical| {
+            let (reply, reply_rx) = mpsc::channel();
+            let job = job_for(phase, logical);
             let context = Arc::clone(&job.execution_context);
             (
                 WhisperServeBatchEnvelope {
@@ -1768,38 +1784,49 @@ mod tests {
                 reply_rx,
             )
         };
-        let (slot_0, slot_0_rx) = envelope_for_phase(phases[0]);
-        let (slot_1, slot_1_rx) = envelope_for_phase(phases[1]);
-        let (slot_2, slot_2_rx) = envelope_for_phase(phases[2]);
-        let batch = vec![slot_0, slot_1, slot_2];
+        let short = job_for(phases[0], 259);
+        let full = job_for(phases[0], 292);
+        assert_eq!(
+            WhisperFamily::engine_key(&short, 4),
+            WhisperFamily::engine_key(&full, 4)
+        );
+        assert_eq!(
+            whisper_serve_batch_vram_slot_bytes(&short),
+            whisper_serve_batch_vram_slot_bytes(&full)
+        );
+        for invalid in [1, 293] {
+            let job = job_for(phases[0], invalid);
+            assert!(validate_whisper_serve_decoder_state(&job).is_err());
+        }
+
         let (_queue_tx, queue_rx) = mpsc::sync_channel(0);
         let mut state = OwnerThreadState::<WhisperFamily>::new();
-        let deferred = state.run_batch(batch, &queue_rx, 4, false);
-        assert!(deferred.is_empty());
-
-        let outputs = [slot_0_rx, slot_1_rx, slot_2_rx]
-            .into_iter()
-            .map(|reply_rx| {
-                reply_rx
-                    .recv_timeout(Duration::from_secs(30))
-                    .expect("reply sent")
-                    .expect("decode output")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(outputs.len(), 3);
-        assert_eq!(
-            outputs
-                .iter()
-                .map(|output| output.text.clone())
-                .collect::<Vec<_>>(),
-            expected_texts
-        );
-        assert!(outputs.iter().all(|output| output.segments.is_empty()));
-        assert!(
-            outputs
-                .iter()
-                .all(|output| output.carry_prompt_token_ids.is_none())
-        );
+        // Reuse both owner paths across windows in the same resident bucket.
+        for logical in [259, 292, 259] {
+            let expected_texts = with_whisper_decoder_flash_disabled_for_test(|| {
+                phases.map(|phase| {
+                    decode_serial_job(&mut None, job_for(phase, logical))
+                        .expect("serial decode output")
+                        .text
+                })
+            });
+            for width in [3, 1] {
+                let (batch, replies): (Vec<_>, Vec<_>) = phases[..width]
+                    .iter()
+                    .map(|&phase| envelope_for_phase(phase, logical))
+                    .unzip();
+                assert!(state.run_batch(batch, &queue_rx, 4, false).is_empty());
+                for (reply, expected) in replies.into_iter().zip(&expected_texts) {
+                    let output = reply
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("reply sent")
+                        .expect("decode output");
+                    assert_eq!(&output.text, expected);
+                    assert!(output.segments.is_empty());
+                    assert!(output.carry_prompt_token_ids.is_none());
+                }
+            }
+        }
     }
 
     #[test]
