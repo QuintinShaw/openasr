@@ -163,6 +163,21 @@ mod tests {
     }
 
     #[test]
+    fn streaming_stride_prefix_matches_continuous_waveform() {
+        let pcm: Vec<_> = (0..HOP * 50).map(|i| (i as f32 * 0.19).sin()).collect();
+        let features = Features::new(&unit_bank()).unwrap();
+        let all = features.block(&pcm, 0, 50, 1).unwrap();
+        for start in [0usize, 1, 7, 8, 27, 32] {
+            let mut block = vec![0.; 8usize.saturating_sub(start) * HOP];
+            block.extend_from_slice(&pcm[start.saturating_sub(8) * HOP..]);
+            assert_eq!(
+                features.block(&block, 8, 16, 1).unwrap(),
+                all[start * MELS..(start + 16) * MELS]
+            );
+        }
+    }
+
+    #[test]
     fn preserves_waveform_context_across_block_edges() {
         let pcm: Vec<_> = (0..HOP * 13 + 29)
             .map(|i| (i as f32 * 0.19).sin())

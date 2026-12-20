@@ -300,6 +300,15 @@ impl<R, E> PolicyResolvedAuxRuntime<R, E> {
         &mut self,
         mut operation: impl FnMut(&R) -> Result<T, E>,
     ) -> Result<T, PolicyResolvedAuxRuntimeError<E>> {
+        self.invoke_replay_safe_with_refresh(|runtime, _| operation(runtime))
+    }
+
+    /// Allow a replay-safe caller to replace a stale shared handle through
+    /// the original admitted builder, inside the same device attempt.
+    pub(crate) fn invoke_replay_safe_with_refresh<T>(
+        &mut self,
+        mut operation: impl FnMut(&mut R, &dyn Fn() -> Result<R, E>) -> Result<T, E>,
+    ) -> Result<T, PolicyResolvedAuxRuntimeError<E>> {
         let _evidence = isolate_auxiliary_evidence();
         if self.runtime.is_none() {
             return Err(PolicyResolvedAuxRuntimeError::EmptyPlan { stage: self.stage });
@@ -313,8 +322,9 @@ impl<R, E> PolicyResolvedAuxRuntime<R, E> {
                 || {
                     operation(
                         self.runtime
-                            .as_ref()
+                            .as_mut()
                             .expect("an active auxiliary candidate owns a runtime"),
+                        &|| (self.builder)(&candidate),
                     )
                 },
             );

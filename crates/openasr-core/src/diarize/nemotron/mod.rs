@@ -1,4 +1,4 @@
-//! Optional, recording-local Nemotron 3 file diarization (16 kHz mono).
+//! Optional, recording-local Nemotron 3 file and streaming diarization (16 kHz mono).
 //! The shared runtime owns no speaker state. A recording owns its history,
 //! pending turns and time offset even when another request uses the same actor.
 mod cache;
@@ -7,6 +7,7 @@ mod graph;
 pub(crate) mod pack;
 mod policy;
 pub(crate) mod runtime;
+pub(crate) mod streaming;
 #[cfg(test)]
 mod tests;
 

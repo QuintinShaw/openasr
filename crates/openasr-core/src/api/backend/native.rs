@@ -874,13 +874,17 @@ impl NativeAsrModelAdapter for NativeRuntimeModelAdapter {
             .map_err(|error| {
                 native_ggml_streaming_error_to_asr(self.descriptor.adapter_id, error)
             })?;
+        let speaker_services = (options.anonymous_diarize
+            && self.descriptor.model_architecture
+                == crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID)
+            .then(|| Arc::clone(&execution_services));
         let factory: Arc<dyn NativeStreamingSessionCandidateBuilder> =
             Arc::new(NativeStreamingSessionCandidateFactory {
                 execution_services,
                 verified_pack: Arc::clone(verified_pack),
                 selected_family: self.descriptor.clone(),
                 request_options,
-                configured_diarize: options.voice_id,
+                configured_diarize: options.voice_id || speaker_services.is_some(),
                 session_context: context,
                 session_config: session_config.into(),
                 auto_gpu_policy: crate::arch::family_auto_gpu_policy_for_model_architecture(
@@ -888,7 +892,16 @@ impl NativeAsrModelAdapter for NativeRuntimeModelAdapter {
                 ),
                 streaming_punctuator,
             });
-        PolicyResolvedNativeStreamingSession::start(factory, execution_plan)
+        let session = PolicyResolvedNativeStreamingSession::start(factory, execution_plan)?;
+        match speaker_services {
+            Some(services) => crate::diarize::nemotron::streaming::attach(
+                session,
+                services,
+                request_intent,
+                options.inference_threads,
+            ),
+            None => Ok(session),
+        }
     }
 }
 

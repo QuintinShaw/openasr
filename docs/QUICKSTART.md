@@ -36,7 +36,7 @@ to approve automatic downloads. Restricted licenses require separate consent.
 
 ### Anonymous file diarization
 
-Nemotron is an optional, unpublished file diarizer. For local evaluation,
+Nemotron is an optional speaker diarizer. For local evaluation,
 follow the [offline conversion steps](../tooling/nemotron/README.md) and set
 `OPENASR_NEMOTRON_PACK` to the resulting `.oasr` file. Use an ASR model
 without in-decoder speaker separation. Install the forced aligner for
@@ -61,6 +61,28 @@ Use only one of `anonymous_diarize` and `diarize`. Explicit vector export
 (`return_speaker_embeddings=true` with `response_format=verbose_json`)
 requires a speaker embedder and sufficient clean speech from each speaker.
 Remote device tokens cannot request vectors or override the host diarizer.
+
+### Anonymous speakers on a local Nemotron stream
+
+With a native Nemotron streaming ASR pack active and the local diarization
+pack available, send this first message to `/v1/audio/realtime`:
+
+```json
+{"type":"session.start","session":{"model":"nemotron-streaming","diarize":true,"speaker_segmenter":"nemotron-3-diarization"}}
+```
+
+Omit `speaker_segmenter` to keep the existing behavior. An explicit Nemotron
+selection requires `diarize: true` and compatible local packs before audio
+starts. Remote device tokens cannot override the host segmenter. A resumed
+session retains its selection and speaker numbering. To change models, start
+a new session.
+
+Only finalized text receives a `speaker` such as `SPEAKER_00`. Each new
+session numbers speakers independently, with no enrollment or identity
+matching. Each utterance has at most one label. A speaker change without
+a break can therefore yield only the dominant speaker. Ties, dominant
+overlap and less than 50 ms of single-speaker evidence yield no label.
+Partial text does not wait for a speaker label.
 
 ## 3. Pick a model, a format, an output
 

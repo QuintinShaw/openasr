@@ -252,6 +252,7 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("diarize/nemotron/mod.rs", "try_reserve_invocation"),
     ("diarize/nemotron/policy.rs", "try_reserve_invocation"),
     ("diarize/nemotron/policy.rs", "try_allocate_transaction"),
+    ("diarize/nemotron/streaming.rs", "try_reserve_invocation"),
     (
         "diarize/segment/diarizen/runtime.rs",
         "try_allocate_transaction",

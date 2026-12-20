@@ -1,5 +1,5 @@
-//! Recording-local arrival-order speaker cache. Only full, non-final
-//! offline chunks advance the cache. Lookahead never enters the FIFO.
+//! Recording-local arrival-order speaker cache. Only committed embeddings
+//! advance the cache. Lookahead never enters the FIFO.
 use std::f32::consts::LN_2;
 
 pub(super) const CHUNK: usize = 340;
@@ -17,10 +17,27 @@ pub(super) struct History {
 
 impl History {
     pub fn advance(&mut self, fresh: &[f32], probabilities: &[f32], silence: &[f32]) {
+        self.commit(fresh, probabilities, silence, CHUNK);
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        fresh: &[f32],
+        probabilities: &[f32],
+        silence: &[f32],
+        frames: usize,
+    ) {
+        // Short streaming windows retain arrival order until the first
+        // compression. All of those frames are rescored, like the FIFO.
+        let total = self.embeddings.len() / WIDTH + frames;
+        if total <= CACHE + FIFO {
+            self.embeddings.extend_from_slice(&fresh[..frames * WIDTH]);
+            return;
+        }
         // Scores of compressed frames stay fixed. Re-score FIFO frames
         // together with the new chunk, pooling eight 10 ms predictions.
         let previous = self.stored.len();
-        let count = self.embeddings.len() / WIDTH + CHUNK - FIFO;
+        let count = total - FIFO;
         let mut pooled = std::mem::take(&mut self.stored);
         for frames in probabilities[previous * 64..count * 64].chunks_exact(64) {
             let mut row = [0.; 8];
@@ -32,7 +49,7 @@ impl History {
             pooled.push(row);
         }
         let mut source = std::mem::take(&mut self.embeddings);
-        source.extend_from_slice(&fresh[..CHUNK * WIDTH]);
+        source.extend_from_slice(&fresh[..frames * WIDTH]);
         let mut next = Vec::with_capacity((CACHE + FIFO) * WIDTH);
         self.stored.reserve(CACHE);
         for frame in select(&pooled) {
