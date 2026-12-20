@@ -273,6 +273,7 @@ impl Qwen3AsrAudioEncoderRuntime {
             preflight,
             backend,
             qwen_audio_encoder_flash_attention_enabled(),
+            false,
         )
     }
 
@@ -280,6 +281,7 @@ impl Qwen3AsrAudioEncoderRuntime {
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         use_flash_attention: bool,
+        audio_weights_only: bool,
     ) -> Result<Self, Qwen3AsrAudioEncoderError> {
         // Family policy may need a stricter numerical contract than the
         // process-wide default. Freeze that choice in the runtime so graph
@@ -294,9 +296,12 @@ impl Qwen3AsrAudioEncoderRuntime {
         // source. A production preflight whose native binding cannot be built
         // fails here instead of silently falling back to arena/CPU placement.
         let loaded = Some(
-            runner
-                .load_gguf_weight_context_from_preflight(preflight)
-                .map_err(build_err("loaded_weight_context"))?,
+            if audio_weights_only {
+                runner.load_transient_weight_subset(preflight, "audio.")
+            } else {
+                runner.load_gguf_weight_context_from_preflight(preflight)
+            }
+            .map_err(build_err("loaded_weight_context"))?,
         );
         Ok(Self {
             runner,

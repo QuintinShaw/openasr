@@ -229,7 +229,7 @@ automatic routing on the HIP host. This check does not compare turn edges.
 On a Radeon RX 9060 XT, HIP runs Nemotron on the GPU. Qwen3 ForcedAligner
 uses the GPU for its audio encoder and the CPU for its decoder and logits.
 This hybrid placement also applies when automatic selection chooses HIP.
-The table uses X-ASR Q8, the Q4_K aligner, a 45.15 s two-reader clip and
+The original full-pack binding measurements use X-ASR Q8, the Q4_K aligner, a 45.15 s two-reader clip and
 four CPU threads. Each row starts a fresh server. Cold is the first HTTP
 request and warm is the median of the following three. Memory columns
 report peak process working set and sampled dedicated GPU memory in MiB.
@@ -251,6 +251,34 @@ mark. A separate alignment-only check matched all 105 word spans across
 CPU, Auto and HIP. These timings include transcription and diarization
 and depend on the host and cache state. The faster Auto route used
 about 1.5 GiB more dedicated GPU memory on the Q8_0 run.
+
+#### HIP encoder-only weight binding
+
+The HIP alignment stage now copies only `audio.*` weights to the GPU.
+The Q4_K pack contains about 725 MiB of tensors, including 325 MiB for
+the audio encoder. The decoder and output layers still use the original
+CPU mapping. The pack size reported in binding logs covers the entire
+file and cannot measure a device allocation.
+
+Retesting the same two routes with the setup above gave the following
+results. Each row includes one first request and three warm requests.
+
+| Route | Nemotron | Cold (s) | Warm (s) | Working set (MiB) | GPU (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Auto | Q8_0 | 24.32 | 14.97 | 1,403 | 2,086 |
+| HIP | FP16 | 25.55 | 15.51 | 1,404 | 2,174 |
+
+The sampled GPU peaks fell by about 385 MiB on both routes. All eight
+responses matched the baseline text, speaker turns and timestamps.
+Forced HIP alignment alone matched all 105 CPU word spans. The FP16
+first request took 0.34 s longer in this run. These small timing
+differences do not establish a general latency improvement.
+
+In a separate five-request Auto Q8_0 run, sampled dedicated GPU memory
+about 30 seconds after the final request fell from 2,278 to 2,056 MiB.
+The new peaks held at 2,086 MiB from requests two through five. Process
+counters cannot distinguish active buffers from memory retained by the
+runtime or driver.
 
 ## Known dead ends (do not re-litigate)
 | Dead end | Verdict / evidence | Date |

@@ -862,6 +862,8 @@ fn align_forced_with_stage_backends(
             preflight,
             backends.audio_backend(),
             false,
+            backends.audio_lane.provider()
+                == crate::device::execution_route::ExecutionProvider::Hip,
         )
     } else {
         Qwen3AsrAudioEncoderRuntime::new_from_preflight(preflight, backends.audio_backend())
