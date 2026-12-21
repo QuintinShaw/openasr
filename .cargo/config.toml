@@ -23,3 +23,7 @@ TS_RS_LARGE_INT = { value = "number", force = false }
 
 [alias]
 xtask = "run --package openasr-xtask --"
+
+# Isolated CI experiment: force Cargo to rebuild test codegen units.
+[profile.test]
+codegen-units = 128

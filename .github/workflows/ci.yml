@@ -269,6 +269,13 @@ jobs:
             throw 'The Windows backend bundle changed between check and test'
           }
 
+      - name: Inspect object reuse and independent link times
+        run: |
+          & $env:CMAKE_CXX_COMPILER_LAUNCHER --show-stats
+          Get-ChildItem target/debug/build/openasr-core -Filter .ninja_log -Recurse -Force | ForEach-Object {
+            $rows = @(Get-Content $_.FullName | Select-Object -Skip 1 | ForEach-Object { $f = $_ -split "`t"; [PSCustomObject]@{start=[int]$f[0];end=[int]$f[1];obj=$f[3]} })
+            $rows | Where-Object obj -Match '\.dll$' | Format-Table
+          }
       - name: Compare native host ABI with the planned Windows pack source
         run: python tooling/release-manifest/hosted_backend.py probe target/debug/openasr-backend-host-abi-v1.json
 
