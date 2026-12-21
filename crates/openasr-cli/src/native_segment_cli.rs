@@ -174,6 +174,7 @@ pub(super) fn transcribe_many(
         voice_id_embedder: preferences.voice_id_embedder,
         voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
+        rumble: options.rumble,
         language: options.language.clone(),
         task: options.task,
     };
@@ -377,6 +378,7 @@ fn batch_item_transcription_request(
         // single-input path in `main.rs`, just batched.
         .with_source(openasr_core::RequestSource::CliTranscribe)
         .with_model_pack_path(context.model_pack_path.clone())
+        .with_rumble(context.rumble)
         .with_language(context.language.clone())
         .with_task(context.task)
         .with_longform(context.longform.clone())
@@ -2074,12 +2076,17 @@ mod tests {
             voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
             voice_id_segmenter: Default::default(),
             speakers: None,
+            rumble: openasr_core::RumbleOptions {
+                digits: Some(false),
+                ..Default::default()
+            },
             language: None,
             task: None,
         };
         let request =
             batch_item_transcription_request(&sample_wav_fixture_path(), &context, &prepared);
         assert_eq!(request.source, openasr_core::RequestSource::CliTranscribe);
+        assert_eq!(request.rumble.digits, Some(false));
         assert!(!request.punctuate, "batch must honor --no-punctuate");
         assert!(
             !request.needs_subtitle_export,
@@ -2105,6 +2112,10 @@ mod tests {
                 voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
                 voice_id_segmenter: Default::default(),
                 speakers: None,
+                rumble: openasr_core::RumbleOptions {
+                    digits: Some(false),
+                    ..Default::default()
+                },
                 language: None,
                 task: None,
             };

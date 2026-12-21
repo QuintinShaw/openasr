@@ -989,3 +989,25 @@ recommended_quant = "q8_0"
 upstream_release_date = "2026-06-04"
 min_core_version = "0.2.7"
 min_cli_version = "0.2.7"
+
+["rumble-2-flash"]
+family = "qwen"
+hf_repo = "OpenASR/rumble-2-flash"
+release_public = false
+size = "0.5b"
+display_name = "Reson8 Rumble-2-Flash"
+license_name = "Apache-2.0"
+license_source = "https://huggingface.co/Reson8/Rumble-2-Flash/blob/95bd5f9133a2398e5e48a98c089fe48e122bde97/LICENSE"
+license_class = "permissive"
+# The upstream model card lists 45 languages. Its inherited Qwen configuration
+# has a shorter language list, and OpenASR uses automatic detection.
+languages = [
+    "af", "ar", "bn", "bs", "ca", "ceb", "cs", "da", "de", "el", "en", "es",
+    "eu", "fa", "fi", "fil", "fr", "hi", "hr", "hu", "id", "is", "it", "ja",
+    "ko", "lt", "lv", "mk", "ms", "mt", "nb", "nl", "pl", "pt", "ro", "ru",
+    "sq", "sr", "sv", "th", "tr", "uk", "vi", "yue", "zh",
+]
+quants = ["fp16", "q8_0", "q4_k"]
+recommended_quant = "q8_0"
+min_core_version = "0.2.7"
+min_cli_version = "0.2.7"

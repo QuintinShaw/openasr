@@ -380,12 +380,16 @@ fn qwen3_asr_layer_names(layer_index: usize) -> QwenFamilyLlmLayerTensorNames {
 }
 
 pub(crate) const fn qwen3_asr_decoder_profile() -> QwenFamilyDecoderProfile {
+    decoder_profile(Some(OUTPUT_WEIGHT))
+}
+
+const fn decoder_profile(output_weight: Option<&'static str>) -> QwenFamilyDecoderProfile {
     QwenFamilyDecoderProfile::new(
         QwenDecoderVariant::Qwen3,
         qwen3_asr_layer_names,
         QwenDecoderTailTensorNames {
             output_norm: OUTPUT_NORM_WEIGHT,
-            output_weight: Some(OUTPUT_WEIGHT),
+            output_weight,
             token_embd: TOKEN_EMBD_WEIGHT,
         },
     )
@@ -423,7 +427,14 @@ pub(crate) fn qwen3_asr_decoder_contract(
         ffn_dim,
         vocab_size: metadata.vocab_size,
     };
-    QwenDecoderContract::bind(geometry, qwen3_asr_decoder_profile())
+    // Rumble ties the embedding and LM head. Keep a single mapped matrix
+    // for both consumers and retain the required output tensor on stock Qwen.
+    let profile = if metadata.audio_start_token_id == super::rumble::AUDIO_START {
+        decoder_profile(None)
+    } else {
+        qwen3_asr_decoder_profile()
+    };
+    QwenDecoderContract::bind(geometry, profile)
         .map_err(|reason| invalid_tensor_shape(&gate_name, &gate.dims, reason))
 }
 

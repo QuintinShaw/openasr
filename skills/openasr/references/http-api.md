@@ -207,6 +207,10 @@ Multipart form fields beyond the OpenAI set (all optional, all validated --
 unsupported combinations fail closed with explicit errors):
 
 - `task` (`transcribe`|`translate`), `punctuate`
+- Rumble-2-Flash file transcription accepts three boolean fields. Defaults
+  are `digits=true` (write numbers as digits), `filler=false` (omit fillers)
+  and `verbatim=true` (keep repetitions). These guide the decoder. Omit all
+  three fields for other models, which reject even explicit `false` values.
 - Choose either `diarize=true` to allow matching enrolled voices or
   `anonymous_diarize=true` to skip identity lookup. Both default to false.
   An explicit `speakers` count or `speaker_segmenter` requires one of these modes.

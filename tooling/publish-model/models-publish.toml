@@ -569,3 +569,11 @@ source_revision = "ea30d66debe3740a08b573244286791d423d6b3e"
 needs_license_flags = false
 download_includes = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors", "README.md"]
 required_source_files = ["config.json", "processor_config.json", "tokenizer.json", "model.safetensors"]
+
+["rumble-2-flash"]
+import_subcommand = "import qwen"
+upstream_repo = "Reson8/Rumble-2-Flash"
+source_revision = "95bd5f9133a2398e5e48a98c089fe48e122bde97"
+needs_license_flags = true
+download_includes = ["config.json", "generation_config.json", "tokenizer_config.json", "vocab.json", "merges.txt", "model.safetensors", "LICENSE", "README.md", "chat_template.jinja"]
+required_source_files = ["config.json", "tokenizer_config.json", "vocab.json", "merges.txt", "model.safetensors"]

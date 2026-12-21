@@ -346,7 +346,12 @@ impl Qwen3AsrAudioEncoderRuntime {
             .row_count
             .checked_mul(chunked_mel.row_count)
             .ok_or(Qwen3AsrAudioEncoderError::ShapeOverflow)?;
-        let mask = vec![0.0_f32; mask_len];
+        let mut mask = vec![0.0_f32; mask_len];
+        let mut valid = chunked_mel.row_count;
+        if metadata.audio_start_token_id == super::rumble::AUDIO_START {
+            valid = super::rumble::audio_rows(mel_features.n_frames);
+            super::rumble::mask_windows(&mut mask, chunked_mel.row_count, valid);
+        }
 
         let loaded = self.loaded.as_ref();
 
@@ -370,7 +375,7 @@ impl Qwen3AsrAudioEncoderRuntime {
 
         let mut graph = self.runner.start_graph();
 
-        encode_qwen3_audio_embeddings_with_graph(
+        let mut output = encode_qwen3_audio_embeddings_with_graph(
             &mut graph,
             &resident,
             weights,
@@ -380,7 +385,10 @@ impl Qwen3AsrAudioEncoderRuntime {
             &mask,
             self.use_flash_attention,
             profile_started,
-        )
+        )?;
+        output.row_count = valid;
+        output.rows.truncate(valid * metadata.llm_d_model);
+        Ok(output)
     }
 
     pub(crate) fn release_transient_compute_memory(

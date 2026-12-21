@@ -416,6 +416,18 @@ impl TranscriptionBackendCapabilities {
     }
 }
 
+/// Optional Rumble-2-Flash transcription controls. Explicit values, including
+/// false, require a Rumble pack. An omitted field follows the upstream template.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RumbleOptions {
+    /// Render numbers as digits (default true).
+    pub digits: Option<bool>,
+    /// Keep hesitation words (default false).
+    pub filler: Option<bool>,
+    /// Keep repeated words (default true).
+    pub verbatim: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionRequest {
     pub input_path: std::path::PathBuf,
@@ -430,6 +442,7 @@ pub struct TranscriptionRequest {
     pub language: Option<String>,
     pub task: Option<TranscriptionTask>,
     pub prompt: Option<String>,
+    pub rumble: RumbleOptions,
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<u16>,
     pub execution_target: Option<ExecutionTarget>,
@@ -549,6 +562,7 @@ impl TranscriptionRequest {
             language: None,
             task: None,
             prompt: None,
+            rumble: RumbleOptions::default(),
             phrase_bias: None,
             inference_threads: None,
             execution_target: None,
@@ -641,6 +655,11 @@ impl TranscriptionRequest {
 
     pub fn with_task(mut self, task: Option<TranscriptionTask>) -> Self {
         self.task = task;
+        self
+    }
+
+    pub fn with_rumble(mut self, controls: RumbleOptions) -> Self {
+        self.rumble = controls;
         self
     }
 

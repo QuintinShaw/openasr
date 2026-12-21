@@ -3173,6 +3173,16 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             .unwrap_or(false)
     }
 
+    /// The Rumble audio prefix is long even for a short utterance. Bound
+    /// host-KV work between cancellation checks and keep discrete GPU mask
+    /// constraints under the shared backend policy.
+    pub(crate) fn rumble_prefill_width(&self, width: usize) -> usize {
+        match self.runner.backend_kind() {
+            GgmlCpuGraphBackend::Metal | GgmlCpuGraphBackend::Cpu => 128,
+            GgmlCpuGraphBackend::Gpu => width,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn backend_is_metal(&self) -> bool {
         matches!(self.runner.backend_kind(), GgmlCpuGraphBackend::Metal)

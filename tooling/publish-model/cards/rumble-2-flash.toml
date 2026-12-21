@@ -1,0 +1,23 @@
+tagline = "Multilingual file transcription with control over numbers, fillers and repetitions"
+
+highlights = [
+  "The upstream model card lists 45 languages. The recognizer detects the language automatically.",
+  "Numbers default to digits. Fillers are omitted and repeated words are retained by default.",
+  "The Qwen3-ASR runtime runs the audio encoder and text decoder locally.",
+]
+
+intro = """
+Rumble-2-Flash is a 0.5B speech recognition model from Reson8. For file
+transcription, use `--digits false` for spelled-out numbers, `--filler true`
+to retain hesitations or `--verbatim false` to collapse repeated words.
+These options condition the model during decoding. Review important numbers
+against the recording.
+"""
+
+acknowledgement = """
+Converted from [Reson8/Rumble-2-Flash](https://huggingface.co/Reson8/Rumble-2-Flash/tree/95bd5f9133a2398e5e48a98c089fe48e122bde97)
+under the Apache License 2.0. OpenASR maps the original checkpoint to its
+native tensor layout and quantizes the Q8_0 and Q4_K variants.
+"""
+
+import_command = """openasr model-pack import qwen ./checkpoint ./rumble-2-flash-q8_0.oasr --package-id rumble-2-flash --source-name Reson8/Rumble-2-Flash --source-revision 95bd5f9133a2398e5e48a98c089fe48e122bde97 --license-source https://huggingface.co/Reson8/Rumble-2-Flash/blob/95bd5f9133a2398e5e48a98c089fe48e122bde97/LICENSE --quantization q8-0"""

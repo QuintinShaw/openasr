@@ -1909,6 +1909,11 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
                 greedy_token_hint: None,
             });
         };
+        let chunk_size = if self.metadata.audio_start_token_id == super::rumble::AUDIO_START {
+            self.whole_decoder.rumble_prefill_width(chunk_size)
+        } else {
+            chunk_size
+        };
         let result = self.prefill_prompt_chunked_and_compute_last_logits(chunk_size);
         qwen_decode_profile_log_opt("prefill_prompt_total", profile_started_at);
         result.map(|logits| Qwen3AsrPrefillStepOutput {

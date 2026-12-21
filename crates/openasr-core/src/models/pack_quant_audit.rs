@@ -308,7 +308,15 @@ pub(crate) fn runtime_tensor_index_q8_floor_violations(
     architecture: &str,
     tensor_index: &GgufTensorIndex,
 ) -> Result<Vec<QuantFloorViolation>, QuantFloorAuditError> {
-    let rule = quantization_contract_for_architecture(architecture);
+    let rule = quantization_contract_for_architecture(architecture).map(|rule| {
+        super::qwen::rumble::pack_policy(
+            rule,
+            tensor_index
+                .tensors()
+                .iter()
+                .map(|t| (t.name.as_str(), t.dims.as_slice())),
+        )
+    });
     let inspection = inspect_q8_floor(
         rule,
         tensor_index.tensors().iter().map(|tensor| {
@@ -346,7 +354,15 @@ pub fn audit_quant_floor(
     let architecture = pack_architecture(view);
     let rule = architecture
         .as_deref()
-        .and_then(quantization_contract_for_architecture);
+        .and_then(quantization_contract_for_architecture)
+        .map(|rule| {
+            super::qwen::rumble::pack_policy(
+                rule,
+                view.tensors
+                    .iter()
+                    .map(|t| (t.name.as_str(), t.dims.as_slice())),
+            )
+        });
 
     let mut report = QuantFloorReport {
         build_commit: view

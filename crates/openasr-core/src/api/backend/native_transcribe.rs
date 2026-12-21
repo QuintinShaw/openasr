@@ -2521,6 +2521,12 @@ fn run_native_transcription_impl(
         &verified_pack,
         &selection_metadata,
     )?;
+    let is_rumble = selected_family.model_architecture == crate::QWEN3_ASR_GGML_ARCHITECTURE_ID
+        && selection_metadata
+            .get(crate::arch::hparams::QWEN3_AUDIO_START_TOKEN_ID_KEY)
+            .and_then(|s| s.parse().ok())
+            == Some(crate::models::qwen::rumble::AUDIO_START);
+    crate::models::qwen::rumble::validate_controls(request.rumble, is_rumble)?;
     let emits_punctuation =
         emits_punctuation_for_model_architecture(selected_family.model_architecture);
     let request_execution_intent = execution_intent
@@ -2850,7 +2856,25 @@ fn run_native_transcription_impl(
         speaker_plan,
         selected_family.model_architecture,
     );
-    let longform_resolution = if cohere_v2_default_file {
+    let joined_audio = if is_rumble
+        && request.longform.is_none()
+        && audio_duration_seconds > DEFAULT_NATIVE_LONGFORM_AUTO_TRIGGER_SECONDS
+    {
+        crate::models::qwen::rumble::longform::plan_joined_audio(&prepared_audio, &|| {
+            execution_context.is_canceled()
+        })
+        .map_err(|error| {
+            longform_planning_error_to_backend(LongFormSlicePlanningError::Planning(error))
+        })?
+    } else {
+        None
+    };
+    let longform_resolution = if let Some((options, _)) = &joined_audio {
+        NativeLongformPolicyResolution {
+            options: options.clone(),
+            provenance: vec!["core.native.longform.policy:rumble-recording-joins".to_owned()],
+        }
+    } else if cohere_v2_default_file {
         NativeLongformPolicyResolution {
             options: crate::models::cohere_v2::longform::default_file_longform_options(
                 prepared_audio.len(),
@@ -2881,6 +2905,7 @@ fn run_native_transcription_impl(
             .offline_batching(&selected_family, None)
             .file_decoder_width(width);
     }
+    request_options.rumble = request.rumble;
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
     request_options.serve_batch = crate::models::serve_batch_env::ServeBatchPolicy {
@@ -2990,7 +3015,9 @@ fn run_native_transcription_impl(
     // short recording used to come back silently cut with a success status.
     let mut truncated_decodes: Vec<TruncatedDecode> = Vec::new();
     if run_longform {
-        let (mut plan, vad_engine_label) = if cohere_v2_default_file {
+        let (mut plan, vad_engine_label) = if let Some((_, plan)) = joined_audio {
+            (plan, None)
+        } else if cohere_v2_default_file {
             let plan = crate::models::cohere_v2::longform::plan_default_file_slices(
                 &prepared_audio,
                 &|| execution_context.is_canceled(),

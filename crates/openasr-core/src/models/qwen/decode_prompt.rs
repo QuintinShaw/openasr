@@ -100,6 +100,12 @@ pub(crate) fn build_qwen3_decode_prompt(
     audio_frame_count: usize,
     request_options: &GgmlAsrExecutionOptions,
 ) -> Result<Qwen3AsrDecodePrompt, Qwen3AsrDecodePromptError> {
+    if metadata.audio_start_token_id == super::rumble::AUDIO_START && tokenizer.is_none() {
+        return Err(Qwen3AsrDecodePromptError::UnsupportedRequestOption {
+            option: "tokenizer",
+            reason: "Rumble-2-Flash requires complete tokenizer metadata",
+        });
+    }
     if audio_frame_count == 0 {
         return Err(Qwen3AsrDecodePromptError::EmptyAudioFrames);
     }
@@ -132,13 +138,23 @@ pub(crate) fn build_qwen3_decode_prompt(
         .map(str::trim)
         .unwrap_or("");
     if let Some(tokenizer) = tokenizer {
-        let prefix = "<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>";
-        let prefix_ids = tokenizer.encode_prompt_text(prefix).map_err(|_| {
-            Qwen3AsrDecodePromptError::UnsupportedRequestOption {
-                option: "prompt",
-                reason: "ChatML prompt tokenization failed",
-            }
-        })?;
+        let encode = |text: &str| {
+            tokenizer.encode_prompt_text(text).map_err(|_| {
+                Qwen3AsrDecodePromptError::UnsupportedRequestOption {
+                    option: "prompt",
+                    reason: "ChatML prompt tokenization failed",
+                }
+            })
+        };
+        let prefix_ids = if audio_start_token_id == super::rumble::AUDIO_START {
+            // Control tags are added tokens, not ordinary GPT-2 BPE text.
+            let mut ids = encode("<|im_start|>system\n")?;
+            ids.extend(super::rumble::control_ids(request_options.rumble));
+            ids.extend(encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>")?);
+            ids
+        } else {
+            encode("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>")?
+        };
         let suffix_ids = encode_qwen3_suffix(tokenizer, normalized_prompt, request_options)?;
         let mut token_ids = Vec::with_capacity(
             prefix_ids
@@ -323,6 +339,15 @@ mod tests {
         );
         assert_eq!(prompt.audio_pad_start_index, 9);
         assert_eq!(prompt.audio_pad_count, 3);
+    }
+
+    #[test]
+    fn rumble_cannot_fall_back_to_audio_only_prompt() {
+        let mut meta = metadata();
+        meta.audio_start_token_id = 99_588;
+        assert!(
+            build_qwen3_decode_prompt(meta, None, 2, &GgmlAsrExecutionOptions::default()).is_err()
+        );
     }
 
     #[test]

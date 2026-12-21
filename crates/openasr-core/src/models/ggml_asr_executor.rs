@@ -637,6 +637,7 @@ pub struct GgmlAsrExecutionOptions {
     /// only whisper acts on `Translate` (other families reject it post-selection).
     pub task: TranscriptionTask,
     pub prompt: Option<String>,
+    pub(crate) rumble: crate::RumbleOptions,
     pub prompt_token_ids: Option<Vec<u32>>,
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<usize>,
@@ -719,6 +720,7 @@ impl GgmlAsrExecutionOptions {
             language,
             task: TranscriptionTask::default(),
             prompt,
+            rumble: crate::RumbleOptions::default(),
             prompt_token_ids: None,
             phrase_bias,
             inference_threads: None,

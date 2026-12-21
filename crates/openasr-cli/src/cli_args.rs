@@ -121,6 +121,7 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) benchmark: bool,
     pub(crate) longform: NativeLongFormCliOptions,
     pub(crate) phrase_bias: PhraseBiasCliOptions,
+    pub(crate) rumble: openasr_core::RumbleOptions,
     pub(crate) language: Option<String>,
     pub(crate) task: Option<TranscriptionTask>,
     /// Non-interactive consent for the auto-pull of a missing model.
@@ -141,6 +142,7 @@ pub(crate) struct BenchSuiteCommandOptions<'a> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BatchRunContext<'a> {
+    pub(crate) rumble: openasr_core::RumbleOptions,
     pub(crate) punctuate: bool,
     pub(crate) formats: &'a [ResponseFormat],
     pub(crate) model_id: &'a str,
@@ -244,6 +246,15 @@ pub(crate) enum WordTimestampsMode {
 
 #[derive(Debug, Default, Clone, PartialEq, Args)]
 pub(crate) struct LanguageTaskCliOptions {
+    /// Rumble-2-Flash: write numbers as digits (default true).
+    #[arg(long,action=clap::ArgAction::Set)]
+    pub(crate) digits: Option<bool>,
+    /// Rumble-2-Flash: retain fillers (default false).
+    #[arg(long,action=clap::ArgAction::Set)]
+    pub(crate) filler: Option<bool>,
+    /// Rumble-2-Flash: retain repetitions (default true).
+    #[arg(long,action=clap::ArgAction::Set)]
+    pub(crate) verbatim: Option<bool>,
     /// Source language hint (e.g. en, fr, zh). Use `auto` or omit to let the
     /// model detect the language.
     #[arg(long, short = 'l', value_name = "LANG")]

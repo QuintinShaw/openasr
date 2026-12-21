@@ -230,7 +230,12 @@ impl Qwen3DecoderStateTopology {
         invocation: InvocationShapeInput,
         fixed_prompt_tokens: usize,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let audio_tokens = qwen3_audio_token_count_for_mel_frames(self.mel_frames(invocation)?);
+        let frames = self.mel_frames(invocation)?;
+        let audio_tokens = if self.metadata.audio_start_token_id == super::rumble::AUDIO_START {
+            super::rumble::audio_rows(frames)
+        } else {
+            qwen3_audio_token_count_for_mel_frames(frames)
+        };
         let prompt_positions = fixed_prompt_tokens.checked_add(audio_tokens).ok_or(
             TopologyError::ArithmeticOverflow {
                 operation: "qwen prompt positions",
