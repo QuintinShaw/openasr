@@ -237,4 +237,72 @@ mod tests {
             LongFormOptionsError::InvalidMaxContextTokens
         );
     }
+
+    #[test]
+    fn validate_rejects_non_finite_durations_and_out_of_range_vad_threshold() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                LongFormOptions {
+                    chunk_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidChunkSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    overlap_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidOverlapSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    min_chunk_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidMinChunkSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    max_chunk_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidMaxChunkSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    padding_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidPaddingSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    energy_split_search_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidEnergySearchSeconds { .. })
+            ));
+        }
+
+        for valid_threshold in [0.0, 0.5, 1.0] {
+            let mut o = LongFormOptions::default();
+            o.vad.threshold = valid_threshold;
+            assert!(o.validate().is_ok());
+        }
+        for bad_threshold in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            let mut o = LongFormOptions::default();
+            o.vad.threshold = bad_threshold;
+            assert!(matches!(
+                o.validate(),
+                Err(LongFormOptionsError::InvalidVadThreshold { .. })
+            ));
+        }
+    }
 }

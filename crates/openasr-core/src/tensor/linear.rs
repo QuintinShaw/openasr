@@ -112,3 +112,66 @@ fn dot_f32_strided(
     }
     sum
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_f32_contiguous_with_tail_batch_and_bias() {
+        // batch=2, input_dim=9 (exercises 8-wide unroll + 1-element tail), output_dim=2.
+        let input_data: Vec<f32> = (1..=18).map(|v| v as f32).collect();
+        let weight_data: Vec<f32> = (1..=18).map(|v| (v as f32) * 0.5).collect();
+        let bias = [10.0_f32, -2.5_f32];
+
+        let input = TensorViewF32::contiguous(&input_data, &[2, 9]).unwrap();
+        let weight = TensorViewF32::contiguous(&weight_data, &[2, 9]).unwrap();
+        let out = linear_f32(&input, &weight, Some(&bias)).unwrap();
+
+        // Before bias the product is [[142.5, 345], [345, 912]].
+        assert_eq!(out, vec![152.5, 342.5, 355.0, 909.5]);
+    }
+
+    #[test]
+    fn linear_f32_strided_matches_exact_matrix_product() {
+        // Non-unit inner strides (col_stride = 2) exercise dot_f32_strided.
+        // Logical input (2x3): [[1, 2, 3], [4, 5, 6]] stored with strides [6, 2].
+        let input_buf = [
+            1.0, 99.0, 2.0, 99.0, 3.0, 99.0, // row 0
+            4.0, 99.0, 5.0, 99.0, 6.0, 99.0, // row 1
+        ];
+        // Logical weight (2x3): [[2, 0, 1], [-1, 3, 2]] stored with strides [6, 2].
+        let weight_buf = [
+            2.0, 88.0, 0.0, 88.0, 1.0, 88.0, // out 0
+            -1.0, 88.0, 3.0, 88.0, 2.0, 88.0, // out 1
+        ];
+        let input = TensorViewF32::from_strided(&input_buf, &[2, 3], &[6, 2]).unwrap();
+        let weight = TensorViewF32::from_strided(&weight_buf, &[2, 3], &[6, 2]).unwrap();
+        let dense_input = TensorViewF32::contiguous(&[1., 2., 3., 4., 5., 6.], &[2, 3]).unwrap();
+        let dense_weight = TensorViewF32::contiguous(&[2., 0., 1., -1., 3., 2.], &[2, 3]).unwrap();
+        // Either operand alone can require the strided path.
+        for x in [&input, &dense_input] {
+            for w in [&weight, &dense_weight] {
+                assert_eq!(linear_f32(x, w, None).unwrap(), [5., 11., 14., 23.]);
+            }
+        }
+    }
+
+    #[test]
+    fn linear_f32_rejects_invalid_rank_and_bias_length() {
+        let vec3 = TensorViewF32::contiguous(&[1.0, 2.0, 3.0], &[3]).unwrap();
+        let mat2x3 = TensorViewF32::contiguous(&[1.0; 6], &[2, 3]).unwrap();
+        assert!(matches!(
+            linear_f32(&vec3, &mat2x3, None),
+            Err(TensorError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            linear_f32(&mat2x3, &vec3, None),
+            Err(TensorError::ShapeMismatch(_))
+        ));
+        assert!(matches!(
+            linear_f32(&mat2x3, &mat2x3, Some(&[1.0])),
+            Err(TensorError::ShapeMismatch(_))
+        ));
+    }
+}
