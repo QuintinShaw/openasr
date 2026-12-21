@@ -2038,15 +2038,9 @@ where
     value
 }
 
-/// Cached path ingress for
-/// [`native_model_id::resolve_native_runtime_model_identity_from_source`].
-///
-/// The content id prevents same-path replacement from inheriting stale
-/// metadata. The logical path remains part of the key because its file stem is
-/// the final identity fallback; the explicit fallback is request data and must
-/// also participate. Invalid paths are not cached. Resolution errors for a
-/// valid immutable generation are deterministic and may be cached until that
-/// bounded content entry is evicted.
+/// Resolve model metadata from the current open source. Only sealed store
+/// objects have an immutable digest suitable for cross-call identity caching.
+/// Both the path stem and the explicit fallback can affect the result.
 pub fn resolve_local_native_runtime_model_identity(
     runtime_path: &Path,
     explicit_model_id_fallback: Option<&str>,
@@ -2058,9 +2052,21 @@ pub fn resolve_local_native_runtime_model_identity(
                 reason: error.to_string(),
             }
         })?;
+    let resolve = || {
+        native_model_id::resolve_native_runtime_model_identity_from_source(
+            &runtime_source,
+            explicit_model_id_fallback,
+        )
+    };
+    // An in-place rewrite can preserve inode, length and even nanosecond mtime.
+    // Read bounded metadata instead of trusting a stat-memoized digest or
+    // rehashing potentially gigabytes of weights for a model name.
+    let Some(content_id) = runtime_source.trusted_store_content_id() else {
+        return resolve();
+    };
     let cache = NATIVE_RUNTIME_MODEL_IDENTITY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cache_key = (
-        runtime_source.content_id().to_string(),
+        content_id,
         runtime_source.path().to_path_buf(),
         explicit_model_id_fallback.map(str::to_string),
     );
@@ -2068,14 +2074,7 @@ pub fn resolve_local_native_runtime_model_identity(
         cache,
         NATIVE_RUNTIME_LOOKUP_CACHE_CAPACITY,
         cache_key,
-        || {
-            Some(
-                native_model_id::resolve_native_runtime_model_identity_from_source(
-                    &runtime_source,
-                    explicit_model_id_fallback,
-                ),
-            )
-        },
+        || Some(resolve()),
     )
     .expect("identity cache builder always returns one deterministic result")
 }
@@ -4192,6 +4191,30 @@ mod tests {
         .unwrap();
         let after = resolve_local_native_runtime_model_identity(&runtime_path, None).unwrap();
         assert_eq!(after.model_id, "identity-after");
+    }
+
+    #[test]
+    fn native_runtime_identity_refreshes_after_same_stat_rewrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("same-stat.oasr");
+        let rewrite = |id| {
+            write_tiny_gguf_runtime_source(
+                &path,
+                &TinyGgufFixtureSpec::whisper_oasr_v1_non_streaming_cpu(id),
+            )
+            .unwrap();
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap();
+            crate::StrongFileIdentity::of_file(&file, &file.metadata().unwrap()).unwrap()
+        };
+        let first = rewrite("identity-a");
+        let resolve = || resolve_local_native_runtime_model_identity(&path, None).unwrap();
+        assert_eq!(resolve().model_id, "identity-a");
+        assert_eq!(rewrite("identity-b"), first);
+        assert_eq!(resolve().model_id, "identity-b");
     }
 
     #[test]
