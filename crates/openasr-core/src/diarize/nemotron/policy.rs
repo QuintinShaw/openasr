@@ -5,7 +5,10 @@ use std::sync::Arc;
 use crate::{
     NativeExecutionServices, PcmSlice,
     api::backend::BackendError,
-    device::execution_policy::{ExecutionCandidate, ExecutionIntent},
+    device::{
+        execution_policy::{ExecutionCandidate, ExecutionIntent},
+        execution_route::ExecutionProvider,
+    },
     ggml_runtime::GgufRuntimeSourcePreflight,
     models::{
         admitted_pinned_runtime_actor_pool::{PinnedRuntimeActor, PinnedRuntimeActorError},
@@ -32,7 +35,18 @@ const HOST_SCRATCH: u64 = 4 << 20;
 type Actor = PinnedRuntimeActor<Runtime>;
 type ChunkOutput = (Vec<f32>, Vec<f32>, Vec<f32>);
 
+// Choose once for the session. Replay on a different candidate must
+// never reinterpret history compressed with another window. CUDA and HIP need
+// the full history to keep speaker attribution stable after long pauses.
+fn compact_history(providers: impl Iterator<Item = ExecutionProvider>) -> bool {
+    let mut providers = providers.peekable();
+    providers.peek().is_some()
+        && providers
+            .all(|provider| matches!(provider, ExecutionProvider::Cpu | ExecutionProvider::Metal))
+}
+
 pub(super) struct Policy {
+    pub(super) compact_streaming_history: bool,
     runtime: PolicyResolvedAuxRuntime<Actor, String>,
     _scratch: SystemMemoryOwner<()>,
 }
@@ -54,6 +68,8 @@ pub(super) fn load(
 ) -> Result<Policy, BackendError> {
     let (preflight, content_id) = pack::prepare().map_err(failure)?;
     let plan = resolve_auxiliary_execution_plan(&services, pack::ARCH, &intent).map_err(failure)?;
+    let compact_streaming_history =
+        compact_history(plan.candidates().iter().map(|c| c.device.route.provider));
     let peak = preflight
         .runtime_source
         .immutable_snapshot_construction_peak_bytes(HOST_STATE)
@@ -83,6 +99,7 @@ pub(super) fn load(
     )
     .map_err(failure)?;
     Ok(Policy {
+        compact_streaming_history,
         runtime,
         _scratch: scratch,
     })
@@ -195,6 +212,17 @@ mod tests {
     use crate::models::admitted_pinned_runtime_actor_pool::{
         AdmittedPinnedRuntimeActorPool, AdmittedPinnedRuntimeActorPoolLimits,
     };
+
+    #[test]
+    fn history_geometry_is_safe_for_all_replay_candidates() {
+        use ExecutionProvider::*;
+        assert!(compact_history([Cpu].into_iter()));
+        assert!(compact_history([Metal, Cpu].into_iter()));
+        assert!(!compact_history([Cuda, Cpu].into_iter()));
+        assert!(!compact_history([Hip, Cpu].into_iter()));
+        assert!(!compact_history([Cpu, Cuda].into_iter()));
+        assert!(!compact_history([Unknown].into_iter()));
+    }
 
     #[test]
     fn cancelled_peer_does_not_end_the_surviving_speaker_session() {

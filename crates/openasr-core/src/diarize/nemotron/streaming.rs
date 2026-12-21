@@ -2,7 +2,11 @@
 //! The frame-sync decoder and the diarizer consume the same 16 kHz frames.
 //! Commit speaker activity in 10 ms units, retaining right context for the
 //! next block. A transcript boundary drains the tail without resetting IDs.
-use super::{SpeakerId, cache::History, policy};
+use super::{
+    SpeakerId,
+    cache::{CACHE, FIFO, History},
+    policy,
+};
 use crate::{
     NativeAsrError, NativeAsrSession, NativeExecutionServices, PcmSlice, RealtimeAudioFrame,
     RealtimeEvent, RealtimeEventEnvelope, RealtimeTranscriptEvent,
@@ -21,6 +25,11 @@ const HOP: usize = 160;
 const STRIDE: usize = 8 * HOP;
 const BLOCK: usize = 32;
 const LOOKAHEAD: usize = 4;
+
+// Sortformer re-encodes the entire history with each incoming block.
+// Keep ranked voice evidence plus a short contiguous tail for turn changes.
+const SLOTS: usize = 64;
+const RECENT: usize = 16;
 
 fn failure(error: impl std::fmt::Display) -> NativeAsrError {
     NativeAsrError::SessionFailed {
@@ -74,6 +83,16 @@ struct Speakers {
     _scratch: SystemMemoryOwner<()>,
 }
 
+// Preserve one stride of left context and any uncommitted lookahead.
+// A nonzero sample anywhere in that window still requires inference.
+fn drain_digital_silence(pending: &mut Vec<f32>, samples: usize) -> bool {
+    if pending.iter().any(|&x| x != 0.) {
+        return false;
+    }
+    pending.truncate(pending.len() - samples);
+    true
+}
+
 impl Speakers {
     fn push(&mut self, frame: &RealtimeAudioFrame) -> Result<(), NativeAsrError> {
         self.pending
@@ -87,6 +106,11 @@ impl Speakers {
     fn process(&mut self, samples: usize) -> Result<(), NativeAsrError> {
         let valid = samples / HOP;
         if valid == 0 {
+            return Ok(());
+        }
+        if self.policy.compact_streaming_history
+            && drain_digital_silence(&mut self.pending, samples)
+        {
             return Ok(());
         }
         let frames = (self.pending.len() - STRIDE).div_ceil(STRIDE);
@@ -110,7 +134,13 @@ impl Speakers {
         }
         self.activity
             .observe(&probs[past * 64..past * 64 + valid * 8]);
-        self.history.commit(&fresh, &probs, &silence, committed);
+        if self.policy.compact_streaming_history {
+            self.history
+                .commit::<SLOTS, RECENT>(&fresh, &probs, &silence, committed);
+        } else {
+            self.history
+                .commit::<CACHE, FIFO>(&fresh, &probs, &silence, committed);
+        }
         self.pending.drain(..samples);
         Ok(())
     }
@@ -312,6 +342,22 @@ mod tests {
     }
 
     #[test]
+    fn digital_silence_advances_the_window_but_retains_context() {
+        let length = (1 + BLOCK + LOOKAHEAD) * STRIDE;
+        let mut pending = vec![0.; length];
+        for index in [0, STRIDE, length - 1] {
+            pending[index] = 1. / 32768.;
+            assert!(!drain_digital_silence(&mut pending, BLOCK * STRIDE));
+            assert_eq!(pending.len(), length);
+            pending[index] = 0.;
+        }
+        assert!(drain_digital_silence(&mut pending, BLOCK * STRIDE));
+        assert_eq!(pending.len(), (1 + LOOKAHEAD) * STRIDE);
+        assert!(drain_digital_silence(&mut pending, LOOKAHEAD * STRIDE));
+        assert_eq!(pending.len(), STRIDE);
+    }
+
+    #[test]
     fn interleaved_session_histories_exclude_lookahead_and_bound_the_fifo() {
         let mut first = History::default();
         let mut second = History::default();
@@ -322,10 +368,15 @@ mod tests {
                     .flat_map(|i| std::iter::repeat_n((i + 1) as f32 * sign, 512))
                     .collect();
                 let rows = session.embeddings.len() / 512 + frames + LOOKAHEAD;
-                session.commit(&fresh, &scores(&[0], rows * 8), &[0.; 512], frames);
+                session.commit::<SLOTS, RECENT>(
+                    &fresh,
+                    &scores(&[0], rows * 8),
+                    &[0.; 512],
+                    frames,
+                );
                 let end = offset + frames;
-                assert_eq!(session.embeddings.len() / 512, end.min(304));
-                let n = 40.min(end);
+                assert_eq!(session.embeddings.len() / 512, end.min(SLOTS + RECENT));
+                let n = RECENT.min(end);
                 let tail = &session.embeddings[session.embeddings.len() - n * 512..];
                 for (i, row) in tail.chunks_exact(512).enumerate() {
                     assert_eq!(row[0], (end - n + i + 1) as f32 * sign);
