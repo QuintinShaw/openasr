@@ -812,6 +812,10 @@ impl WsSession {
             self.pairing_device_id.clone(),
             SystemTime::now(),
             Some(super::ParkedRealtimeControl {
+                frame_duration_ms: self.frame_duration_ms,
+                frame_byte_len: self.frame_byte_len,
+                next_frame_seq: self.next_frame_seq,
+                next_frame_start_ms: self.next_frame_start_ms,
                 native_streaming: self.native_streaming.take(),
                 controller: self.controller.take(),
                 streaming_diarizer: self.streaming_diarizer.take(),
@@ -848,6 +852,10 @@ impl WsSession {
         self.backend_control_parked = false;
         self.closed = false;
         if let Some(mut parked) = held.resources {
+            self.frame_duration_ms = parked.frame_duration_ms;
+            self.frame_byte_len = parked.frame_byte_len;
+            self.next_frame_seq = parked.next_frame_seq;
+            self.next_frame_start_ms = parked.next_frame_start_ms;
             self.native_streaming = parked.native_streaming.take();
             self.controller = parked.controller.take();
             self.streaming_diarizer = parked.streaming_diarizer.take();
@@ -935,7 +943,25 @@ impl WsSession {
             .map(str::trim)
             .filter(|id| !id.is_empty())
         {
+            if session.speaker_segmenter.is_some() {
+                self.emit_error(
+                    RealtimeErrorCode::StartupConfigError,
+                    "Resuming a session preserves its speaker segmenter. Omit speaker_segmenter.",
+                    false,
+                )
+                .await?;
+                return Err(());
+            }
             return self.resume_held_realtime(resume_id).await;
+        }
+        if self.remote_compute_client && session.speaker_segmenter.is_some() {
+            self.emit_error(
+                RealtimeErrorCode::StartupConfigError,
+                "Remote compute clients cannot override the speaker segmenter.",
+                false,
+            )
+            .await?;
+            return Err(());
         }
         let policy = self.runtime.native_execution.remote_policy();
         if !policy.admits_new_tasks() {
@@ -1102,6 +1128,20 @@ impl WsSession {
 
         let use_native_streaming =
             should_use_native_streaming_session(source_name.as_deref(), capabilities);
+        use openasr_core::config::VoiceIdSegmenterPreference;
+        let nemotron_speakers = match session.speaker_segmenter {
+            None | Some(VoiceIdSegmenterPreference::Auto) => false,
+            Some(VoiceIdSegmenterPreference::Nemotron)
+                if anonymous_diarize && use_native_streaming =>
+            {
+                true
+            }
+            Some(_) => {
+                self.emit_error(RealtimeErrorCode::StartupConfigError,
+                    "Realtime speaker_segmenter requires diarize=true and nemotron-3-diarization with Nemotron streaming ASR.", false).await?;
+                return Err(());
+            }
+        };
         let effective_partial_results = effective_session_partial_results(
             session.partial_results.unwrap_or(false),
             capabilities,
@@ -1169,6 +1209,7 @@ impl WsSession {
                     effective_partial_results,
                     word_timestamps,
                     anonymous_diarize,
+                    nemotron_speakers,
                 )
                 .await;
             if result.is_err() {
@@ -1255,6 +1296,7 @@ impl WsSession {
         partial_results: bool,
         word_timestamps: bool,
         anonymous_diarize: bool,
+        nemotron_speakers: bool,
     ) -> Result<(), ()> {
         // Boot attestation changes the active publication generation; capture
         // the served snapshot only after that transition, just like file ASR.
@@ -1282,6 +1324,17 @@ impl WsSession {
         };
         let active_model = served.snapshot;
         let adapter = served.adapter;
+        if nemotron_speakers
+            && adapter.adapter_id() != openasr_core::NEMOTRON_STREAMING_GGML_ADAPTER_ID
+        {
+            self.emit_error(
+                RealtimeErrorCode::StartupConfigError,
+                "nemotron-3-diarization requires Nemotron streaming ASR.",
+                false,
+            )
+            .await?;
+            return Err(());
+        }
         let model_id = match crate::routes::transcription::resolve_verified_native_request_ref(
             &adapter,
             &model_id,
@@ -1357,7 +1410,10 @@ impl WsSession {
         else {
             return Err(());
         };
-        if anonymous_diarize && let Err(message) = self.attach_anonymous_streaming_diarizer() {
+        if anonymous_diarize
+            && !nemotron_speakers
+            && let Err(message) = self.attach_anonymous_streaming_diarizer()
+        {
             drop(preparation);
             self.emit_error(RealtimeErrorCode::StartupConfigError, &message, false)
                 .await?;
@@ -1384,6 +1440,7 @@ impl WsSession {
             .with_phrase_bias(self.phrase_bias.clone())
             .with_inference_threads(self.inference_threads)
             .with_voice_id(false)
+            .with_anonymous_diarize(nemotron_speakers)
             .with_partial_results(partial_results)
             .with_word_timestamps(word_timestamps)
             .with_execution_target(self.execution_target.clone());
@@ -1764,7 +1821,7 @@ impl WsSession {
                 // Native ASR never enables enrolled Voice ID in realtime.
                 // Anonymous speaker separation is owned by this server
                 // session, so report the successfully attached stage here.
-                configured.diarize = self.streaming_diarizer.is_some();
+                configured.diarize |= self.streaming_diarizer.is_some();
             }
             consumed_split_slot |= self
                 .stamp_native_transcript_speaker(kind, &mut envelope)
@@ -3212,7 +3269,10 @@ impl WsSession {
                 .or_else(|| Some("Live".to_string())),
             duration_seconds: Some(self.history_duration_ms as f32 / 1000.0),
             output_format: Some(ResponseFormat::Text),
-            diarization_active: Some(self.streaming_diarizer.is_some()),
+            diarization_active: Some(
+                self.streaming_diarizer.is_some()
+                    || self.controller.as_ref().is_some_and(|c| c.config().diarize),
+            ),
             provenance: Some(DaemonHistoryProvenance::Recorded),
             // Live daemon history persists only the aggregated transcript text;
             // per-segment timing lives in the realtime transcript history. No

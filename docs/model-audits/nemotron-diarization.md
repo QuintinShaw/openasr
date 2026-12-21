@@ -92,7 +92,7 @@
 | Item | Status | Justification / evidence (+ unlock condition if not Supported) |
 | --- | --- | --- |
 | Max audio length / context budget derived and over-limit behavior fails closed | Supported | 340 new encoder frames plus 40 lookahead, 264 speaker cache and 40 FIFO. Bound graph length to 684. Reserve growing turn capacity separately through attribution. |
-| Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | Not applicable | File-only capability. No real-time latency claim. |
+| Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | Not applicable | The segmenter emits no tokens. In joint streaming mode, 32 encoder steps (2.56 s) use four steps (320 ms) of lookahead. An utterance boundary drains pending audio immediately for final attribution. |
 | KV growth rate per audio second known | Not applicable | No decoder cache. Speaker state is bounded independently of duration. |
 | Metal wired-memory profile captured | Deferred | See the concurrent host samples below. System wired pages cannot isolate per-request GPU memory. |
 | Offline measurements per tested device and quant. Record actual file widths and joint operations, weight reuse through a partial last window, first result, end-to-end and warm RTF, peak RAM and VRAM, text and timestamp differences, WER/CER and truncation | Deferred | Record separate model and full transcription measurements before release. WER is a downstream ASR metric. |

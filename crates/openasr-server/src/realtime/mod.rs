@@ -557,6 +557,11 @@ async fn handle_websocket(
 
 /// Owned by the server's reconnect policy, never a process-global registry.
 pub(crate) struct ParkedRealtimeControl {
+    // The held native decoder keeps validating the same PCM timeline.
+    frame_duration_ms: u32,
+    frame_byte_len: usize,
+    next_frame_seq: u64,
+    next_frame_start_ms: u64,
     pub(crate) native_streaming: Option<NativeStreamingDecodeWorker>,
     pub(crate) controller: Option<RealtimeSessionController>,
     pub(crate) streaming_diarizer: Option<openasr_core::diarize::streaming::StreamingDiarizer>,
@@ -641,6 +646,8 @@ pub(crate) struct StartSession {
     /// Optional installed FINAL-text punctuation stage; never changes partials.
     punctuate: Option<bool>,
     diarize: Option<bool>,
+    /// Explicit selection for anonymous separation on a new native stream.
+    speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
     /// Enrolled Voice ID matching. Realtime never supports this; anonymous
     /// speaker separation is `diarize`.
     #[serde(default)]

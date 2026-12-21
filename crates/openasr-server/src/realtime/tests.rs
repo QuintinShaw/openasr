@@ -4844,6 +4844,12 @@ async fn held_realtime_resume_restores_all_native_session_resources() {
     let runtime = ServerRuntime::default();
     let (sender, _receiver) = mpsc::channel(8);
     let mut parked = WsSession::new(runtime.clone(), test_distribution(), sender);
+    parked
+        .handle_text(r#"{"type":"audio.input.configure","frame_duration_ms":30}"#)
+        .await
+        .unwrap();
+    parked.carry = vec![0; parked.frame_byte_len];
+    let previous = parked.next_buffered_frame().await.unwrap().unwrap();
     parked.controller = Some(started_controller(
         &parked.session_id.0,
         "whisper-large-v3-turbo",
@@ -4893,6 +4899,11 @@ async fn held_realtime_resume_restores_all_native_session_resources() {
         })
         .await
         .expect("the held session must resume");
+    resumed.carry = vec![0; 960];
+    let next = resumed.next_buffered_frame().await.unwrap().unwrap();
+    assert_eq!(next.seq, previous.seq + 1);
+    assert_eq!(next.start_ms, previous.end_ms());
+    assert_eq!(next.duration_ms().unwrap(), 30);
     assert!(resumed.native_streaming.is_some());
     assert!(resumed.controller.is_some());
     assert!(resumed.streaming_diarizer.is_some());
@@ -8863,5 +8874,112 @@ async fn ssot_23_held_realtime_second_device_and_decode_error_do_not_leak() {
             .len(),
         1,
         "a backend-failed finish must not park a second held session"
+    );
+}
+
+#[tokio::test]
+async fn nemotron_segmenter_rejects_incompatible_sessions_before_audio() {
+    let _device = isolate_openasr_device();
+    let temp = tempfile::tempdir().unwrap();
+    let model = "moonshine-speaker-lifecycle-test";
+    let pack = temp.path().join("moonshine-speaker-lifecycle-test.oasr");
+    write_moonshine_streaming_fixture_pack(&pack, model);
+    for (on, remote, selector, reason) in [
+        (false, false, "nemotron-3-diarization", "diarize=true"),
+        (
+            true,
+            false,
+            "nemotron-3-diarization",
+            "Nemotron streaming ASR",
+        ),
+        (true, false, "segmentation_3_0", "speaker_segmenter"),
+        (true, true, "nemotron-3-diarization", "Remote compute"),
+    ] {
+        let runtime = ServerRuntime {
+            backend: openasr_core::BackendKind::Native,
+            native_execution: NativeExecutionSupervisor::default(),
+            ffmpeg_bin: None,
+            ffmpeg_bin_explicit: false,
+            model_pack_path: Some(pack.clone()).into(),
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut ws = WsSession::new(runtime, test_distribution(), tx);
+        ws.remote_compute_client = remote;
+        let start = serde_json::json!({"type":"session.start","session":{
+            "model":model,"diarize":on,"speaker_segmenter":selector
+        }});
+        let _ = ws.handle_text(&start.to_string()).await;
+        let event = rx.try_recv().expect("startup error");
+        assert!(
+            matches!(&event.event, RealtimeEvent::Error(e)
+            if e.code == RealtimeErrorCode::StartupConfigError && e.message.contains(reason)),
+            "{event:?}"
+        );
+        assert!(!ws.is_native_streaming());
+        assert!(ws.streaming_diarizer.is_none());
+        assert!(ws.controller.is_none());
+    }
+}
+
+/// Four alternating 3.6 s passages (A/B/A/B), mono 16 kHz signed PCM16 LE.
+/// Supply the local ASR pack and OPENASR_NEMOTRON_PACK alongside the fixture.
+#[tokio::test]
+#[ignore = "requires both Nemotron packs and OPENASR_ABAB_PCM"]
+async fn nemotron_native_session_labels_alternating_final_turns() {
+    let _device = isolate_openasr_device();
+    let runtime = ServerRuntime {
+        backend: openasr_core::BackendKind::Native,
+        native_execution: NativeExecutionSupervisor::default(),
+        ffmpeg_bin: None,
+        ffmpeg_bin_explicit: false,
+        model_pack_path: Some(required_env_path("OPENASR_NATIVE_STREAMING_SMOKE_PACK")).into(),
+    };
+    let (tx, mut rx) = mpsc::channel(2048);
+    let mut ws = WsSession::new(runtime, test_distribution(), tx);
+    let start = serde_json::json!({"type":"session.start","session":{
+        "model":"nemotron-streaming", "partial_results":true,
+        "punctuate":false, "inference_threads":4,
+        "diarize":true, "speaker_segmenter":"nemotron-3-diarization",
+        "vad":{"engine":"energy","speech_start_ms":40,"speech_stop_ms":400,
+               "pre_roll_ms":320,"energy_threshold":0.003}
+    }});
+    if ws.handle_text(&start.to_string()).await.is_err() {
+        panic!("session startup failed: {:?}", rx.try_recv());
+    }
+    ws.required_stage_readiness.ensure_audio_ready().unwrap();
+    let data = std::fs::read(required_env_path("OPENASR_ABAB_PCM")).unwrap();
+    assert_eq!(data.len(), 4 * 180 * 640);
+    for (i, turn) in data.chunks(180 * 640).enumerate() {
+        let gap = if i == 3 { 0 } else { 35 };
+        for frame in turn
+            .chunks(640)
+            .chain(std::iter::repeat_n(&[0u8; 640][..], gap))
+        {
+            ws.handle_binary(frame).await.unwrap();
+            ws.drain_native_streaming_outcomes().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    ws.finish("client_closed", true).await.unwrap();
+    let mut labels = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event.event {
+            RealtimeEvent::Error(e) => panic!("{e:?}"),
+            RealtimeEvent::Transcript(RealtimeTranscriptEvent::Final(e)) if !e.text.is_empty() => {
+                eprintln!("final {} {} {:?}", e.start_ms, e.end_ms, e.speaker);
+                labels.push(e.speaker.unwrap());
+            }
+            RealtimeEvent::Transcript(RealtimeTranscriptEvent::Revision(e))
+                if e.is_final && !e.text.is_empty() =>
+            {
+                eprintln!("revision {} {} {:?}", e.start_ms, e.end_ms, e.speaker);
+                labels.push(e.speaker.unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        labels,
+        ["SPEAKER_00", "SPEAKER_01", "SPEAKER_00", "SPEAKER_01"]
     );
 }
