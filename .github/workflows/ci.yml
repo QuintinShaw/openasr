@@ -1,12 +1,15 @@
 name: CI
 
 on:
-  # Normal changes are validated by their pull_request run. The only direct
-  # main commit allowed by RELEASING.md is the version bump, so keep a narrow
-  # push trigger for that commit without double-billing every merged PR.
+  # PR merge-ref caches are not shared with sibling PRs. Seed main on CI
+  # changes and refresh the two expensive dependency caches after eviction.
+  # Keep the original version-bump gate; don't repeat CI on every merge.
+  schedule:
+    - cron: "37 13 * * *"
   push:
     branches: [main]
     paths:
+      - ".github/workflows/ci.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "tooling/system-audio-check/Cargo.lock"
@@ -21,7 +24,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'warm' || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -87,6 +90,7 @@ jobs:
   # Each job gets its own rust-cache shared-key so they restore/save
   # independent caches and don't clobber each other's incremental artifacts.
   lint:
+    if: github.event_name != 'schedule'
     name: Rust lint (fmt, clippy, catalog, python)
     runs-on: ubuntu-latest
     container:
@@ -158,6 +162,9 @@ jobs:
     needs: inputs
     if: needs.inputs.outputs.delivery_only != 'true'
     name: Rust test (nextest, doctests, sys-audio)
+    env:
+      # Omit symbols, not debug assertions or overflow checks.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/quintinshaw/openasr-ci-linux@sha256:8ddcfdea6a758bab0c14a9108de9b3876d23f44bcf815db109593b370f8b1c29
@@ -179,7 +186,11 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test
+          shared-key: test-${{ hashFiles('.github/ci/linux-build-env.lock') }}
+          cache-bin: false
+          workspaces: |
+            .
+            tooling/system-audio-check
       - name: Desktop system-audio backend gate
         run: |
           cargo fmt --check --manifest-path tooling/system-audio-check/Cargo.toml
@@ -199,6 +210,11 @@ jobs:
     needs: inputs
     if: needs.inputs.outputs.delivery_only != 'true'
     name: Windows core compile gate
+    env:
+      # Keep check and test in distinct Cargo build trees. Setting dev debug
+      # to zero here would allow Cargo to reuse the first native link.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CMAKE_GENERATOR: Ninja
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -212,6 +228,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-core-compile
+          cache-bin: false
+      # Only reuse C/C++ object compilation within this job. Both builds
+      # still link and stage the DLLs; no native cache crosses runner jobs.
+      - name: Set up job-local MSVC compiler cache
+        run: |
+          $release = 'sccache-v0.22.0-x86_64-pc-windows-msvc'
+          $zip = "$env:RUNNER_TEMP/sccache.zip"
+          Invoke-WebRequest "https://github.com/mozilla/sccache/releases/download/v0.22.0/$release.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '4a66f4175d9492f1b8912113713a4656521f90b9b3cd0189e2ce0f5ccd16ce7d') {
+            throw 'Unexpected sccache archive digest'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $launcher = "$env:RUNNER_TEMP/$release/sccache.exe".Replace('\', '/')
+          "CMAKE_C_COMPILER_LAUNCHER=$launcher" >> $env:GITHUB_ENV
+          "CMAKE_CXX_COMPILER_LAUNCHER=$launcher" >> $env:GITHUB_ENV
       # The Linux system-audio cross-check does not compile openasr-core's
       # cfg(windows) trust and plugin-loading paths. Keep one native Windows
       # compile gate so platform-only production code cannot merge unparsed.
@@ -225,11 +256,16 @@ jobs:
           # must preserve the DLL digests embedded in earlier executables.
           $manifest = 'target/debug/openasr-backend-bundle-v1.json'
           $before = (Get-FileHash -LiteralPath $manifest).Hash
+          $hostPattern = 'target/debug/build/openasr-core/*/out/openasr-ggml-build/bin/ggml.dll'
+          $first = @(Get-Item $hostPattern -ErrorAction Stop)
+          if ($first.Count -ne 1) { throw 'Expected one native host after check' }
           cargo nextest run --locked -p openasr-core --lib `
             qualification_archive_ backend_archive_rejects_ binary_bundle_comparison_ `
             bundled_host_verification_ bundled_cpu_candidate_loading_ `
             batch_directory_ pinned_windows_ backend_distribution::
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $second = @(Get-Item $hostPattern | Where-Object FullName -ne $first[0].FullName)
+          if ($second.Count -ne 1) { throw 'Expected a separate native host link for tests' }
           if ((Get-FileHash -LiteralPath $manifest).Hash -ne $before) {
             throw 'The Windows backend bundle changed between check and test'
           }
@@ -239,7 +275,7 @@ jobs:
 
   system-audio-macos:
     needs: inputs
-    if: needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -261,7 +297,7 @@ jobs:
 
   ios-compile:
     needs: inputs
-    if: needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
     name: iOS compile gate (aarch64-apple-ios)
     runs-on: macos-latest
     steps:
@@ -288,6 +324,7 @@ jobs:
         run: cargo check -p openasr-core -p openasr-ffi --target aarch64-apple-ios
 
   dependency-policy:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

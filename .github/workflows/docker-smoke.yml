@@ -33,8 +33,10 @@ jobs:
           context: .
           load: true
           tags: openasr:ci
-          cache-from: type=gha,scope=${{ github.sha }}
-          cache-to: type=gha,mode=max,scope=${{ github.sha }},ignore-error=true
+          # BuildKit still hashes COPY inputs. Export only final image layers,
+          # not the builder's Cargo target tree, into the ref-scoped cache.
+          cache-from: type=gha,scope=docker-smoke
+          cache-to: type=gha,mode=min,scope=docker-smoke,ignore-error=true
 
       - name: Start container with image default command
         # Pins the published CMD (pairing token file + TLS). A regression to
