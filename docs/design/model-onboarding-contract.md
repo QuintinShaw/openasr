@@ -43,6 +43,13 @@ Offline/streaming dispatch, force-linking, validator routing, and eviction
 coverage are projections of this inventory. Do not add a family-specific
 central match or a second registry.
 
+Set `execution_contract.default_file_policy` to `None` for shared slicing.
+Only a processor with a distinct default file algorithm should bind its
+options, slice planner and provenance together in its family module. This
+policy applies to plain CLI and server transcription only. Explicit longform
+settings and speaker-aware requests still use the shared resolver. Declare
+fields directly rather than inheriting another family's descriptor with `..`.
+
 The descriptor also requires an `encoder_attention_span`
 (`OpenAsrEncoderAttentionSpan`, issue #68) declaring how the new
 architecture's encoder scales with chunk length -- this is a mandatory field,
