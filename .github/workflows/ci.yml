@@ -157,6 +157,8 @@ jobs:
     needs: inputs
     if: needs.inputs.outputs.delivery_only != 'true'
     name: Rust test (nextest, doctests, sys-audio)
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/quintinshaw/openasr-ci-linux@sha256:8ddcfdea6a758bab0c14a9108de9b3876d23f44bcf815db109593b370f8b1c29
@@ -179,6 +181,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: test
+          cache-bin: false
+          workspaces: |
+            .
+            tooling/system-audio-check
       - name: Desktop system-audio backend gate
         run: |
           cargo fmt --check --manifest-path tooling/system-audio-check/Cargo.toml
@@ -198,6 +204,9 @@ jobs:
     needs: inputs
     if: needs.inputs.outputs.delivery_only != 'true'
     name: Windows core compile gate
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CMAKE_GENERATOR: Ninja
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -211,6 +220,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-core-compile
+          cache-bin: false
       # The Linux system-audio cross-check does not compile openasr-core's
       # cfg(windows) trust and plugin-loading paths. Keep one native Windows
       # compile gate so platform-only production code cannot merge unparsed.
@@ -233,6 +243,13 @@ jobs:
             throw 'The Windows backend bundle changed between check and test'
           }
 
+      - name: Measure native build spans
+        run: |
+          Get-ChildItem target/debug/build -Filter .ninja_log -Recurse -Force | ForEach-Object {
+            $rows = @(Get-Content $_.FullName | Select-Object -Skip 1 | ForEach-Object { $f = $_ -split "`t"; [PSCustomObject]@{end=[int]$f[1];obj=$f[3]} })
+            $rows | Measure-Object -Property end -Maximum
+            $rows | Where-Object obj -Match '\.dll$' | Select-Object -Last 3
+          }
       - name: Compare native host ABI with the planned Windows pack source
         run: python tooling/release-manifest/hosted_backend.py probe target/debug/openasr-backend-host-abi-v1.json
 
