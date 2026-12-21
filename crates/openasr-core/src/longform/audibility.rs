@@ -315,4 +315,26 @@ mod tests {
             reference.threshold_dbfs()
         );
     }
+
+    #[test]
+    fn absolute_floor_stays_above_sub_floor_digital_noise_on_silent_recording() {
+        let silent = vec![0.0_f32; 16_000];
+        let reference = AudibilityReference::for_plan(&silent, 16_000, &[]);
+        // -60 dBFS is 1e-3 linear: -80 dBFS (1e-4) must stay inaudible, -54 dBFS (2e-3) audible.
+        assert!(!reference.is_audible(1e-4));
+        assert!(reference.is_audible(2e-3));
+        let at_floor = reference.threshold_linear;
+        assert!(!reference.is_audible(at_floor));
+        assert!(reference.find_audible_window(&[at_floor], 0, 1).is_none());
+    }
+
+    #[test]
+    fn speech_level_ignores_a_single_peak_window() {
+        // At 2 Hz each half-second window contains one sample. The 90th
+        // percentile is the ninth of ten sorted levels, not the peak.
+        let mut samples = [0.1; 10];
+        samples[0] = 1.0;
+        let reference = AudibilityReference::for_plan(&samples, 2, &[]);
+        assert!((reference.speech_level_dbfs() + 20.0).abs() < 1e-4);
+    }
 }
