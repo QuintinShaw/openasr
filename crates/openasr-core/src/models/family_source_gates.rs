@@ -79,6 +79,8 @@ pub(super) struct ProductionSyntax {
     unsafe_impl_traits: BTreeSet<String>,
     seq2seq_step_evidence: Vec<bool>,
     provider_name_parses: BTreeSet<String>,
+    architecture_literals: BTreeSet<String>,
+    descriptor_updates: BTreeSet<String>,
     block_stack_none: bool,
     creates_request_output_pack: bool,
     borrowed_field_calls: BTreeSet<(String, String, String)>,
@@ -112,12 +114,37 @@ impl ProductionSyntax {
         ))
     }
 
+    fn file_architecture_overrides(&self) -> BTreeSet<&str> {
+        // The forced aligner is an auxiliary pack, not a file ASR family.
+        self.identifiers
+            .iter()
+            .filter(|name| {
+                name.ends_with("_GGML_ARCHITECTURE_ID")
+                    && name.as_str() != "QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID"
+            })
+            .chain(&self.architecture_literals)
+            .map(String::as_str)
+            .collect()
+    }
+
     fn parses_provider_names(&self) -> bool {
         !self.provider_name_parses.is_empty()
     }
 }
 
 impl<'ast> Visit<'ast> for ProductionSyntax {
+    fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+        if !is_test_only(&node.attrs) {
+            visit::visit_item_const(self, node);
+        }
+    }
+
+    fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+        if !is_test_only(&node.attrs) {
+            visit::visit_item_static(self, node);
+        }
+    }
+
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
         if !is_test_only(&node.attrs) {
             visit::visit_item_mod(self, node);
@@ -214,6 +241,48 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
         visit::visit_expr_call(self, node);
     }
 
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        if policy_subject(&node.expr).as_deref() == Some("model_architecture") {
+            for arm in &node.arms {
+                let mut record = |pat: &syn::Pat| {
+                    if let syn::Pat::Lit(value) = pat
+                        && let syn::Lit::Str(value) = &value.lit
+                    {
+                        self.architecture_literals.insert(value.value());
+                    }
+                };
+                match &arm.pat {
+                    syn::Pat::Or(or) => or.cases.iter().for_each(record),
+                    pat => record(pat),
+                }
+            }
+        }
+        visit::visit_expr_match(self, node);
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if matches!(node.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            for (subject, literal) in [(&node.left, &node.right), (&node.right, &node.left)] {
+                let Expr::Lit(value) = literal.as_ref() else {
+                    continue;
+                };
+                let syn::Lit::Str(value) = &value.lit else {
+                    continue;
+                };
+                match policy_subject(subject).as_deref() {
+                    Some("model_architecture") => {
+                        self.architecture_literals.insert(value.value());
+                    }
+                    Some("provider_name" | "backend_name") if is_provider_label(&value.value()) => {
+                        self.provider_name_parses.insert(value.value());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        visit::visit_expr_binary(self, node);
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
         self.methods.insert(node.method.to_string());
         if matches!(
@@ -223,10 +292,7 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
             for argument in &node.args {
                 if let Expr::Lit(literal) = argument
                     && let syn::Lit::Str(value) = &literal.lit
-                    && matches!(
-                        value.value().to_ascii_lowercase().as_str(),
-                        "cpu" | "gpu" | "metal" | "hip" | "rocm" | "cuda" | "nvidia" | "vulkan"
-                    )
+                    && is_provider_label(&value.value())
                 {
                     self.provider_name_parses.insert(value.value());
                 }
@@ -236,12 +302,41 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
     }
 
     fn visit_expr_struct(&mut self, node: &'ast ExprStruct) {
+        if node.rest.is_some()
+            && let Some(part) = node.path.segments.last()
+            && matches!(
+                part.ident.to_string().as_str(),
+                "OpenAsrArchitectureDescriptor" | "OpenAsrExecutionContract"
+            )
+        {
+            self.descriptor_updates.insert(part.ident.to_string());
+        }
         self.block_stack_none |= node.fields.iter().any(|field| {
             matches!(&field.member, Member::Named(name) if name == "block_stack")
                 && matches!(&field.expr, Expr::Path(path) if path.path.is_ident("None"))
         });
         visit::visit_expr_struct(self, node);
     }
+}
+
+fn policy_subject(expr: &Expr) -> Option<String> {
+    let name = match expr {
+        Expr::Path(path) => path.path.get_ident()?,
+        Expr::Field(field) => match &field.member {
+            Member::Named(name) => name,
+            Member::Unnamed(_) => return None,
+        },
+        Expr::MethodCall(call) => &call.method,
+        _ => return None,
+    };
+    Some(name.to_string())
+}
+
+fn is_provider_label(label: &str) -> bool {
+    matches!(
+        label.to_ascii_lowercase().as_str(),
+        "cpu" | "gpu" | "metal" | "hip" | "rocm" | "cuda" | "nvidia" | "vulkan"
+    )
 }
 
 fn expr_is_request_output_pack(expr: &Expr) -> bool {
@@ -952,9 +1047,71 @@ fn granite_token_embeddings_stay_mapped_and_family_local() {
 }
 
 #[test]
-fn native_transcribe_production_does_not_match_whisper_architecture_directly() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/backend/native_transcribe.rs");
-    assert_production_does_not_reference(&path, "WHISPER_GGML_ARCHITECTURE_ID");
+fn file_transcription_uses_explicit_inventory_policies() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // Scope this to file dispatch, not native.rs's content-bound Granite
+    // compatibility shim or streaming session setup.
+    let dispatch = ProductionSyntax::collect(&root.join("api/backend/native_transcribe.rs"));
+    let overrides = dispatch.file_architecture_overrides();
+    assert!(
+        overrides.is_empty(),
+        "file ASR policy must come from the descriptor: {overrides:?}"
+    );
+    let inventory = ProductionSyntax::collect(&root.join("arch/mod.rs"));
+    assert!(
+        inventory.descriptor_updates.is_empty(),
+        "declare family policy fields explicitly: {:?}",
+        inventory.descriptor_updates
+    );
+}
+
+#[test]
+fn file_policy_gate_distinguishes_production_dispatch_from_fixtures() {
+    let mut syntax = ProductionSyntax::default();
+    syntax.visit_file(&syn::parse_quote! {
+        fn dispatch(model_architecture: &str, provider_name: &str) {
+            if model_architecture == crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID {}
+            if "whisper" != family.model_architecture {}
+            match model_architecture { "a" | "b" => true, "c" => false, _ => false };
+            if provider_name == "CUDA" {}
+            let _ = OpenAsrExecutionContract { phrase_bias: strategy, ..base.execution_contract };
+        }
+    });
+    assert_eq!(
+        syntax.file_architecture_overrides(),
+        BTreeSet::from(["COHERE_V2_GGML_ARCHITECTURE_ID", "whisper", "a", "b", "c"])
+    );
+    assert!(syntax.parses_provider_names());
+    assert!(
+        syntax
+            .descriptor_updates
+            .contains("OpenAsrExecutionContract")
+    );
+
+    let mut clean = ProductionSyntax::default();
+    clean.visit_file(&syn::parse_quote! {
+        #[cfg(test)]
+        const FAMILY: &str = WHISPER_GGML_ARCHITECTURE_ID;
+        #[cfg(test)]
+        static ROW: OpenAsrArchitectureDescriptor = OpenAsrArchitectureDescriptor { ..base };
+        fn dispatch() {
+            resolve_auxiliary_execution_plan(services, crate::models::qwen::QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID, intent);
+            if family.model_architecture == selected.model_architecture {}
+            if lane.provider() == ExecutionProvider::Cuda {}
+            let _ = LongFormOptions { mode, ..defaults };
+        }
+        #[cfg(test)]
+        mod tests {
+            fn fixture() {
+                if model_architecture == WHISPER_GGML_ARCHITECTURE_ID {}
+                if backend_name == "cuda" {}
+                let _ = OpenAsrArchitectureDescriptor { ..base };
+            }
+        }
+    });
+    assert!(clean.file_architecture_overrides().is_empty());
+    assert!(!clean.parses_provider_names());
+    assert!(clean.descriptor_updates.is_empty());
 }
 
 #[test]

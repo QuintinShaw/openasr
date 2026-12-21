@@ -9,7 +9,14 @@ const MAX_CLIP_SAMPLES: usize = MAX_CLIP_SECONDS as usize * SAMPLE_RATE_HZ as us
 const SPLIT_SEARCH_SAMPLES: usize = 5 * SAMPLE_RATE_HZ as usize;
 const ENERGY_WINDOW_SAMPLES: usize = 1_600;
 
-pub(crate) fn default_file_longform_options(sample_count: usize) -> LongFormOptions {
+pub(crate) const DEFAULT_FILE_POLICY: crate::arch::DefaultFilePolicy =
+    crate::arch::DefaultFilePolicy {
+        provenance: "core.native.longform.policy:cohere-v2-official-file",
+        options: default_file_longform_options,
+        plan: plan_default_file_slices,
+    };
+
+fn default_file_longform_options(sample_count: usize) -> LongFormOptions {
     LongFormOptions {
         mode: if sample_count > MAX_CLIP_SAMPLES {
             LongFormMode::Energy
@@ -27,7 +34,7 @@ pub(crate) fn default_file_longform_options(sample_count: usize) -> LongFormOpti
 
 /// Matches the pinned Cohere processor's energy split on prepared mono 16 kHz
 /// PCM. The five-second search context never becomes decode overlap.
-pub(crate) fn plan_default_file_slices(
+fn plan_default_file_slices(
     samples: &[f32],
     canceled: &dyn Fn() -> bool,
 ) -> Result<LongFormSlicePlan, LongFormSliceError> {
