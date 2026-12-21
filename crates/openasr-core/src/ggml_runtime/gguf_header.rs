@@ -387,6 +387,126 @@ mod tests {
         bytes.extend_from_slice(value.as_bytes());
     }
 
+    fn preamble(version: u32, tensors: u64, metadata: u64) -> Vec<u8> {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(version.to_le_bytes());
+        bytes.extend(tensors.to_le_bytes());
+        bytes.extend(metadata.to_le_bytes());
+        bytes
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x4747_5546),
+            ..Default::default()
+        })]
+
+        #[test]
+        fn property_package_metadata_round_trip(
+            version in 2u32..=3,
+            values in proptest::collection::vec("[a-z0-9中文é]{0,24}", 1..=6),
+            payload in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..128),
+        ) {
+            let mut bytes = preamble(version, 0, values.len() as u64);
+            let mut expected = std::collections::BTreeMap::new();
+            for (i, value) in values.into_iter().enumerate() {
+                let key = format!("openasr.test.{i}");
+                put_string(&mut bytes, &key);
+                bytes.extend(8u32.to_le_bytes());
+                put_string(&mut bytes, &value);
+                expected.insert(key, value);
+            }
+            let end = bytes.len();
+            bytes.extend(payload);
+            let view = parse_gguf_header(&bytes).unwrap();
+            proptest::prop_assert_eq!(view.version, version);
+            proptest::prop_assert_eq!(view.metadata_count, expected.len() as u64);
+            proptest::prop_assert_eq!(view.string_metadata, expected);
+            proptest::prop_assert_eq!(view.header_len, end);
+        }
+
+        #[test]
+        fn property_tensor_index_preserves_offsets_and_progress(
+            shapes in proptest::collection::vec(proptest::collection::vec(1u64..=32, 1..=4), 1..=5),
+            cut in proptest::prelude::any::<u16>(),
+        ) {
+            let count = shapes.len() as u64;
+            let mut bytes = preamble(3, count, 0);
+            let mut ends = Vec::new();
+            let mut offset = 0u64;
+            let mut expected = Vec::new();
+            for (i, dims) in shapes.into_iter().enumerate() {
+                let name = format!("layer.{i}.weight");
+                put_string(&mut bytes, &name);
+                bytes.extend((dims.len() as u32).to_le_bytes());
+                for dim in &dims {
+                    bytes.extend(dim.to_le_bytes());
+                }
+                bytes.extend(0u32.to_le_bytes()); // F32
+                bytes.extend(offset.to_le_bytes());
+                ends.push(bytes.len());
+                let size = dims.iter().product::<u64>() * 4;
+                expected.push(super::GgufHeaderTensor { name, dims, ggml_type: 0, data_offset: offset });
+                offset += size.next_multiple_of(32);
+            }
+            let view = parse_gguf_header(&bytes).unwrap();
+            proptest::prop_assert_eq!(view.tensor_count, count);
+            proptest::prop_assert_eq!(view.tensors, expected);
+            proptest::prop_assert_eq!(view.header_len, bytes.len());
+            let end = 24 + usize::from(cut) % (bytes.len() - 24);
+            let progress = ends.partition_point(|&complete| complete <= end);
+            proptest::prop_assert_eq!(parse_gguf_header(&bytes[..end]).unwrap_err(),
+                GgufHeaderError::Truncated { parsed_tensors: progress as u64, tensor_count: count });
+        }
+
+        #[test]
+        fn property_incomplete_metadata_needs_a_wider_window(
+            value in "[a-z中]{1,32}", missing in 1usize..=32,
+        ) {
+            let mut bytes = preamble(3, 0, 1);
+            put_string(&mut bytes, "general.name");
+            bytes.extend(8u32.to_le_bytes());
+            put_string(&mut bytes, &value);
+            let end = bytes.len() - missing.min(value.len());
+            proptest::prop_assert_eq!(parse_gguf_header(&bytes[..end]).unwrap_err(),
+                GgufHeaderError::Truncated { parsed_tensors: 0, tensor_count: 0 });
+            let view = parse_gguf_header(&bytes).unwrap();
+            proptest::prop_assert_eq!(view.metadata_string("general.name"), Some(value.as_str()));
+        }
+
+        #[test]
+        fn property_counted_tables_require_entries(
+            count in 1u64..=u64::MAX, length in (super::MAX_GGUF_STRING_BYTES + 1)..=u64::MAX,
+        ) {
+            for (tensors, metadata) in [(count, 0), (0, count)] {
+                let mut bytes = preamble(3, tensors, metadata);
+                proptest::prop_assert_eq!(parse_gguf_header(&bytes).unwrap_err(),
+                    GgufHeaderError::Truncated { parsed_tensors: 0, tensor_count: tensors });
+                // An over-limit name is a permanent error, not a request for more bytes.
+                bytes.extend(length.to_le_bytes());
+                let error = parse_gguf_header(&bytes).unwrap_err();
+                proptest::prop_assert!(matches!(error, GgufHeaderError::InvalidEncoding { .. }),
+                    "expected an invalid name length, got {:?}", error);
+            }
+        }
+
+        #[test]
+        fn property_preamble_reports_the_first_invalid_field(
+            magic in proptest::prelude::any::<[u8; 4]>(), version in 4u32..=u32::MAX,
+            tensors in proptest::prelude::any::<u64>(), metadata in proptest::prelude::any::<u64>(),
+        ) {
+            let mut bytes = preamble(version, tensors, metadata);
+            proptest::prop_assert_eq!(parse_gguf_header(&bytes).unwrap_err(),
+                GgufHeaderError::UnsupportedVersion { version });
+            if magic != *b"GGUF" {
+                bytes[..4].copy_from_slice(&magic);
+                proptest::prop_assert_eq!(parse_gguf_header(&bytes).unwrap_err(),
+                    GgufHeaderError::BadMagic { magic });
+            }
+        }
+    }
+
     #[test]
     fn parses_metadata_and_tensor_index() {
         let view = parse_gguf_header(&fixture_header()).expect("parse fixture");

@@ -2,6 +2,79 @@
 mod tests {
     use super::*;
 
+    fn submit(
+        lifecycle: &mut TranscriptLifecycle,
+        update: TranscriptUpdate,
+        final_update: bool,
+    ) -> TranscriptLifecycleResult {
+        if final_update {
+            let id = RealtimeEventId(format!("{}-{}", update.utterance_id.0, update.revision));
+            lifecycle.apply_final(update, Some(id))
+        } else {
+            lifecycle.apply_partial(update)
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(0x5254_5854),
+            ..Default::default()
+        })]
+
+        #[test]
+        fn property_interleaving_matches_independent_utterances(
+            steps in proptest::collection::vec((0usize..3, 1u64..=8, 0u8..3, proptest::bool::ANY), 10..=30),
+        ) {
+            let mut shared = TranscriptLifecycle::default();
+            let mut isolated: [TranscriptLifecycle; 3] = Default::default();
+            for (id, revision, word, is_final) in steps {
+                // Deliberately reuse the segment ID, revisions and text across utterances.
+                let update = TranscriptUpdate::new(format!("u{id}"), "s", revision, word.to_string(), 0, 100);
+                proptest::prop_assert_eq!(submit(&mut shared, update.clone(), is_final),
+                    submit(&mut isolated[id], update, is_final));
+            }
+        }
+
+        #[test]
+        fn property_committed_revisions_ignore_stale_and_unchanged_text(
+            initial in 1u64..=4,
+            steps in proptest::collection::vec((1u64..=12, 0u8..3, proptest::bool::ANY), 10..=28),
+        ) {
+            let mut lifecycle = TranscriptLifecycle::default();
+            let start = TranscriptUpdate::new("u", "s", initial, "0", 0, 100);
+            let partial = submit(&mut lifecycle, start.clone(), false);
+            let committed = submit(&mut lifecycle, start, true);
+            proptest::prop_assert!(matches!(partial, TranscriptLifecycleResult::Event(RealtimeTranscriptEvent::Partial(_))));
+            proptest::prop_assert!(matches!(committed, TranscriptLifecycleResult::Event(RealtimeTranscriptEvent::Final(_))));
+            let mut current = initial;
+            let mut text = 0;
+            for (revision, word, is_final) in steps {
+                let update = TranscriptUpdate::new("u", "s", revision, word.to_string(), 0, 100);
+                let result = submit(&mut lifecycle, update, is_final);
+                if revision <= current {
+                    proptest::prop_assert_eq!(result, TranscriptLifecycleResult::IgnoredOutOfOrder {
+                        current_revision: current, incoming_revision: revision,
+                    });
+                } else if word == text {
+                    proptest::prop_assert_eq!(result, TranscriptLifecycleResult::IgnoredNoChange {
+                        current_revision: current,
+                    });
+                } else {
+                    let TranscriptLifecycleResult::Event(RealtimeTranscriptEvent::Revision(event)) = result else {
+                        return Err(proptest::test_runner::TestCaseError::fail("expected post-final correction"));
+                    };
+                    proptest::prop_assert!(event.is_final);
+                    proptest::prop_assert_eq!(event.revision, revision);
+                    proptest::prop_assert_eq!(event.text, word.to_string());
+                    proptest::prop_assert_eq!(event.revises_event_id, Some(RealtimeEventId(format!("u-{initial}"))));
+                    current = revision;
+                    text = word;
+                }
+            }
+        }
+    }
+
     #[test]
     fn partial_partial_final_lifecycle_advances_revisions() {
         let mut lifecycle = TranscriptLifecycle::default();
