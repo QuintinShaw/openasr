@@ -66,7 +66,7 @@ jobs:
         run: |
           now=$(date +%s)
           if [[ $LEASE =~ ^[1-9][0-9]{9}$ ]] && (( LEASE > now && LEASE <= now + 300 )); then
-            echo "runner=openasr-apple-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "runner=oa-mac-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v7
         id: checkout
