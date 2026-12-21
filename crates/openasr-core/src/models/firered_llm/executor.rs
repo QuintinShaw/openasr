@@ -84,8 +84,8 @@ use super::tokenizer::FireRedLlmTokenizer;
 /// Qwen2 whole-decoder graph runner, its device-uploaded layer weights, the
 /// logits head, and the token-embedding table -- all identical across every
 /// `execute()` call against the same pack on the same backend. Without this,
-/// every request paid a full decoder-runtime rebuild (~1.8-2.0s measured,
-/// `docs/model-audits/firered2-llm.md` SS3) purely to re-derive state that
+/// every request paid a full decoder-runtime rebuild
+/// purely to re-derive state that
 /// does not change between requests. Keyed by pack content, concrete execution
 /// lane, and stable resident KV span. Unlike qwen this family has no
 /// LoRA/adapter input. The pack half is a

@@ -9,7 +9,7 @@ telemetry.
 > Building from source compiles the ggml backend, so clone recursively and have a
 > C/C++ toolchain available (`cmake`, a compiler, and on Linux `libasound2-dev`).
 > The first build takes several minutes while ggml compiles; later builds are
-> incremental. See [README](../README.md#quick-start) for the full build notes.
+> incremental. See [README](../README.md#building-from-source) for the full build notes.
 
 ## 1. Build
 
@@ -36,31 +36,27 @@ to approve automatic downloads. Restricted licenses require separate consent.
 
 ### Anonymous file diarization
 
-Nemotron is an optional speaker diarizer. For local evaluation,
-follow the [offline conversion steps](../tooling/nemotron/README.md) and set
-`OPENASR_NEMOTRON_PACK` to the resulting `.oasr` file. Use an ASR model
-without in-decoder speaker separation. Install the forced aligner for
-models without native word timestamps. Even with native timestamps, a
-coarse segment spanning multiple speakers can require alignment after
-decoding. With Whisper Small and the aligner installed, run
+`nemotron-3-diarization` is an optional Sortformer file diarizer in the public
+catalog (`openasr pull nemotron-3-diarization:fp16` or `:q8`; for offline local
+conversion, see [tooling/nemotron/README.md](../tooling/nemotron/README.md)).
+Use an ASR model without in-decoder speaker separation, plus the forced aligner
+for models without native word timestamps (or when coarse segments span multiple
+speakers). With Whisper Small and the aligner installed, run:
 
 ```bash
 openasr transcribe audio.wav -m whisper-small --anonymous-diarize --speaker-segmenter nemotron-3-diarization --offline
 ```
 
-Rust callers matching `VoiceIdSegmenterPreference` exhaustively must handle
-the new `Nemotron` variant. The automatic selection is unchanged.
-
-Nemotron detects up to eight speakers automatically. Omit `--speakers`.
-Anonymous Nemotron labels require no voice embedder. Use `--diarize` instead
-to match locally enrolled voices with an installed speaker embedder.
-
-For local file uploads to `/v1/audio/transcriptions`, set
+Nemotron detects up to eight speakers automatically (omit `--speakers`) and
+requires no voice embedder for anonymous labels; use `--diarize` to match locally
+enrolled voices. For local uploads to `/v1/audio/transcriptions`, set
 `anonymous_diarize=true` and `speaker_segmenter=nemotron-3-diarization`.
-Use only one of `anonymous_diarize` and `diarize`. Explicit vector export
-(`return_speaker_embeddings=true` with `response_format=verbose_json`)
-requires a speaker embedder and sufficient clean speech from each speaker.
-Remote device tokens cannot request vectors or override the host diarizer.
+See the [HTTP field rules](../skills/openasr/references/http-api.md#openasr-extension-fields)
+for vector export and device restrictions, and [pack setup](DIARIZATION_PACK_PUBLISHING.md)
+for offline conversion.
+
+Rust callers matching `VoiceIdSegmenterPreference` exhaustively must handle
+the `Nemotron` variant. Automatic selection is unchanged.
 
 ### Anonymous speakers on a local Nemotron stream
 

@@ -45,7 +45,7 @@ No terminal needed. Install the app, drop in an audio file, and get your transcr
 
 **Private.** In the default local mode, audio stays on your machine. Remote compute is available only when you explicitly pair and enable it; see [SECURITY.md](SECURITY.md#local-first-security-notes). No telemetry, no silent uploads, and no silent network fallback. The engine either produces a real transcript or tells you why it can't.
 
-**Broad.** Whisper, Qwen3-ASR, Parakeet, SenseVoice, FireRed, Dolphin, Moonshine, Granite Speech, Fun-ASR-Nano, and more. Pick the model that fits your language and workload, through one runtime with CPU and Apple Metal support.
+**Broad.** Whisper, Qwen3-ASR, Parakeet, Cohere Transcribe, SenseVoice, FireRed, Dolphin, Moonshine, Granite Speech, Fun-ASR-Nano, MiMo-ASR, MOSS, X-ASR, and more. Pick the model that fits your language and workload, through one runtime with CPU, Apple Metal, and optional CUDA, Vulkan, and ROCm/HIP GPU support.
 
 **Open.** The engine is Apache-2.0. Each model pack ships under its own upstream license as recorded in the registry and pack metadata. Every model download is verified against a signed catalog before it runs.
 
@@ -202,7 +202,7 @@ Benchmarks from the committed performance baseline are in [Performance](perf/PER
 
 ## Contributing
 
-Contributions welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for build setup, branch naming, the PR checklist, and DCO sign-off.
+Contributions welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for build setup, branch naming, and the PR checklist.
 
 ## License
 

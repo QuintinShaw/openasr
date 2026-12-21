@@ -275,17 +275,16 @@ unsigned diagnostics leave release qualification and activation unchanged.
 
 ## Validation boundary
 
-The formal release publishes all 21 signed provider entries only as
-`PublishedInert`. After publication, qualification runs from the exact release
-tag and a separate backend-scoped authorization may activate one new signed
-catalog epoch. See [RELEASING.md](../RELEASING.md) and
-[`tooling/release-manifest/README.md`](../tooling/release-manifest/README.md).
+Signed provider entries start uncertified for general hardware; from Core
+`0.2.3` onward, formal releases publish verified Windows provider entries in
+`local-trial` state so users can opt in to local device verification, while
+general automatic activation still requires release-bound qualification receipts
+and a backend-scoped catalog epoch update. See [RELEASING.md](../RELEASING.md)
+and [`tooling/release-manifest/README.md`](../tooling/release-manifest/README.md).
 
-The current Windows release gate builds and packages all three optional
-providers, but hardware claims remain provider- and exact-target-specific. This
-integration checkpoint has no release-bound CUDA, physical Vulkan, or HIP
-receipt, so every such entry remains `PublishedInert`. A machine without the
-matching hardware may prove only build/package/catalog/loader structure; it
+The Windows release gate builds and packages all three optional providers, and
+hardware claims remain provider- and exact-target-specific. A machine without
+the matching hardware may prove only build/package/catalog/loader structure; it
 must not report inference, placement, or token correctness as passed. Historical
 host measurements below preserve tuning context only and cannot activate a
 current release.

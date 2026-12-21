@@ -1,10 +1,7 @@
-# Model release audit: nemotron-diarization
+# Nemotron diarization measurements
 
-> **Policy.** Should-support items MUST be `Supported`; anything else requires a
-> detailed justification and an explicit unlock condition. This form ships with
-> the model release. A family without a completed form does not enter the
-> release flow: `tooling/publish-model/scripts/_manifest.py --public` fails
-> closed on a missing or half-filled form.
+This historical report describes the tested revision. See
+[model qualification](README.md) for current release requirements.
 
 | Field | Value |
 | --- | --- |

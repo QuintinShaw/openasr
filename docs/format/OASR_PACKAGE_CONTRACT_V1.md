@@ -31,9 +31,9 @@ Public producers and consumers gate on the filename extension via
 `has_openasr_runtime_pack_extension` (`OPENASR_RUNTIME_PACK_EXTENSION = "oasr"`):
 
 1. `.oasr` is the sole supported user-facing runtime-pack extension.
-2. The CLI run input (`--model-pack`) and the `import-*-local` converter output
-   accept/produce only `.oasr`. The legacy `.gguf` extension is no longer
-   accepted at any public boundary.
+2. The CLI run input (`--model-pack`) and `openasr model-pack import <family>`
+   converter output accept/produce only `.oasr`. The legacy `.gguf` extension is
+   no longer accepted at any public boundary.
 
 ## OpenASR Metadata Keys (GGUF KV)
 
@@ -47,16 +47,11 @@ from the architecture descriptor. Auxiliary envelopes omit ASR-only fields.
 The current writer does not require an `openasr.runtime.min_version` key.
 Check catalog compatibility independently of the package envelope.
 
-Optional feature metadata:
-
-- `openasr.features.diarization = "cohere-token-stream-v1"` declares that a
-  Cohere runtime pack can expose speaker diarization when the tokenizer also
-  carries the required diarization/timestamp speaker tokens. OpenASR still
-  fails closed for other families or incomplete tokenizers.
-There is no pack-level realtime/streaming feature key. Realtime capability is
-derived entirely from the built-in streaming-executor registry (the pack's
-family must have a registered streaming executor); a pack cannot self-declare
-streaming and metadata alone can never turn offline execution into streaming.
+There is no pack-level diarization or realtime/streaming self-declaration key.
+Both diarization and realtime capability are derived from the built-in
+architecture/executor registries rather than arbitrary pack metadata; metadata
+alone can never turn offline execution into streaming or grant unregistered
+capabilities.
 
 ## Runtime selection
 

@@ -73,9 +73,12 @@ credits the people who built the original.
   Granite decoder; original weights:
   <https://huggingface.co/ibm-granite/granite-speech-4.1-2b>).
 - Qwen3-ForcedAligner 0.6B (Alibaba Qwen team, Apache-2.0) --
-  <https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B> (optional word-level
-  timestamp refinement via `--word-timestamps=aligned`; OpenASR pack staged,
-  not yet public).
+  <https://huggingface.co/OpenASR/qwen3-forced-aligner-0.6b> (optional word-level
+  timestamp refinement via `--word-timestamps=aligned` and `openasr align`;
+  original weights: <https://huggingface.co/Qwen/Qwen3-ForcedAligner-0.6B>).
+- FireRedPunc (FireRedTeam, Apache-2.0) --
+  <https://huggingface.co/OpenASR/firered-punc> (optional punctuation restoration
+  capability pack).
 
 **Speaker diarization**
 
@@ -94,17 +97,18 @@ credits the people who built the original.
   paper: <https://arxiv.org/abs/2210.17016>). Loaded only on an explicit
   preference; not a silent fallback for ReDimNet2-B6.
 - DiariZen Large-s80-md-v2 (BUT Speech@FIT, CC BY-NC 4.0 weights) --
-  <https://huggingface.co/BUT-FIT/diarizen-wavlm-large-s80-md-v2> (evaluated as an
-  optional segmenter; OpenASR has not published or made this pack downloadable).
+  <https://huggingface.co/OpenASR/diarizen-large-s80-v2> (optional non-commercial
+  segmenter in the public catalog, requiring explicit license acceptance;
+  original weights: <https://huggingface.co/BUT-FIT/diarizen-wavlm-large-s80-md-v2>).
+- Nemotron 3 Diarization (NVIDIA, OpenMDW-1.1) --
+  <https://huggingface.co/OpenASR/nemotron-3-diarization> (optional Sortformer
+  file diarizer in the public catalog).
 - FireRedVAD Stream-VAD (FireRedTeam, Apache-2.0) -- the voice-activity
   detection engine, backing realtime endpointing, long-form speech slicing, and
   diarization — see [NOTICE](NOTICE).
 - The BUT Speech@FIT PLDA parameters (via the pyannote community bundle) power
   diarization refinement — see [NOTICE](NOTICE) for the vendored-asset
   attributions.
-
-**Translation (experimental)**
-
 
 ## Design and implementation references
 
@@ -144,9 +148,10 @@ credit all the same:
 
 ## Model hosting
 
-- **Hugging Face** hosts our model catalog and every `.oasr` pack we publish —
+- **OpenASR Catalog** (`https://catalog.openasr.org`, mirrored at `catalog.openasr.cn`) serves the signed catalog index.
+- **Hugging Face** hosts our published `.oasr` model packs —
   <https://huggingface.co/OpenASR>
-- **hf-mirror.com** keeps model downloads fast and reliable for users far from
+- **hf-mirror.com** and **ModelScope** keep model downloads fast and reliable for users far from
   the Hub.
 
 ## Data

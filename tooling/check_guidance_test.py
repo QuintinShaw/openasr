@@ -44,3 +44,16 @@ class GuidanceTests(unittest.TestCase):
         self.guide.unlink()
         with self.assertRaises(FileNotFoundError):
             check(self.root)
+
+    def test_broken_internal_link_and_anchor(self):
+        (self.root / "README.md").write_text("# Top\n\n## Step 1 — Setup\n\nSee [ok](#step-1--setup)\n")
+        self.assertEqual(check(self.root), [])
+
+        (self.root / "README.md").write_text("# Top\n\nSee [bad](missing.md)\n")
+        self.assertTrue(any("broken link target" in e for e in check(self.root)))
+
+        (self.root / "README.md").write_text("# Top\n\nSee [bad](#nonexistent)\n")
+        self.assertTrue(any("broken local anchor" in e for e in check(self.root)))
+
+        (self.root / "README.md").write_text("# Top\n\nSee [escape](../../issues)\n")
+        self.assertTrue(any("escapes repository root" in e for e in check(self.root)))

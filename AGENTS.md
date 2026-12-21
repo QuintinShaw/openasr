@@ -59,7 +59,9 @@ system audio and downloads. Use `cargo nextest run --workspace` for process
 isolation. Plain workspace cargo test can leak shared state and is not an
 equivalent gate. Run doctests separately. Report only measured results.
 
-Keep changes focused with tests and matching docs. Follow scoped Conventional
+Keep changes focused with tests and matching docs. Update the owning SSOT doc
+when CLI, API, model, or release behavior changes; do not commit one-off
+analysis notes, debug diaries, or completed task plans. Follow scoped Conventional
 Commits with the PR or issue number and ASCII punctuation in code and titles.
 No DCO sign-off is required. The human submitter must understand and maintain
 the change, write PR descriptions, issues and review replies personally, and

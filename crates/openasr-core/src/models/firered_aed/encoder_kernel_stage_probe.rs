@@ -439,7 +439,7 @@ fn default_out_path() -> PathBuf {
         return PathBuf::from(path);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/design/gpu-decode-correctness-evidence/firered-four-quadrant.json")
+        .join("../../target/diagnostics/firered-aed/four-quadrant.json")
 }
 
 fn core_commit_label() -> String {

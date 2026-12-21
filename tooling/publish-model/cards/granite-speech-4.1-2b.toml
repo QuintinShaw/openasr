@@ -1,6 +1,6 @@
 # Per-model card prose for openasr/granite-speech-4.1-2b. Distilled from the
 # upstream ibm-granite/granite-speech-4.1-2b Hugging Face model card and this
-# repo's own frozen en-eval measurements (docs/model-audits/granite-speech.md:
+# repo's own frozen en-eval measurements (historical report at fe6c9afd:
 # en WER 0.54% on fp16/q8_0/q4_k). Upstream license = Apache-2.0. Keep every
 # factual claim to what those two sources state.
 

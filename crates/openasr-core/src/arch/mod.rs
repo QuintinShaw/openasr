@@ -3199,9 +3199,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // #180 decode graph reuse; #212 chunked resident prefill stops 3-min
             // OOM). Post-#212 quiet-window A/B on M1 (true execution_target=
             // accelerated, fp16): Metal RTF beats CPU on jfk/en_zh/aishell4
-            // (~0.22-0.48x CPU RTF) with lower RSS and no OOM -- see
-            // docs/model-audits/moss-transcribe-diarize.md section 6 and
-            // tmp/moss-quiet-2026-07-24/. Do not re-introduce ExceptMetal without
+            // (~0.22-0.48x CPU RTF) with lower RSS and no OOM.
+            // Do not re-introduce ExceptMetal without
             // a fresh quiet-window loss on true accelerated (not env-only hybrid).
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             // The model is trained to emit `[S01]`/`[S02]`/... speaker labels

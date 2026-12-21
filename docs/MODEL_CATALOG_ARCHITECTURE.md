@@ -62,9 +62,10 @@ catalog contain no `translation-model` entries, and open core has no text-to-tex
 or realtime translation runtime/API. If that kind is implemented in the future,
 entries carry explicit `source_langs` and `target_langs` metadata and remain
 separate from capability packs so their licenses, revisions, quantization choices,
-storage/memory budgets, and release gates are explicit. Capability packs also carry
-`capability = { feature = "speaker-diarization", role = "speaker-embedder" |
-"speaker-segmenter" }`. All entries still carry ids/aliases, license metadata,
+storage/memory budgets, and release gates are explicit. Capability packs also carry `capability = { feature, role }` — for example
+`speaker-diarization` (`speaker-embedder` | `speaker-segmenter`),
+`punctuation` (`punctuation-restorer`), and `word-timestamps` (`forced-aligner`).
+All entries still carry ids/aliases, license metadata,
 public visibility, recommended quant, and per-quant pack entries with pull
 tokens, filenames, HTTPS URLs, sha256, size, and performance metadata.
 
@@ -178,9 +179,10 @@ preference is a parallel optional embedder, not a substitute for that probe.
 An `external` ASR additionally needs the default segmentation-3.0 pack and,
 when its `word_timestamp_source` is `forced_aligner`,
 Qwen3-ForcedAligner-0.6B; a `native` model such as MOSS does not need either
-attribution dependency. A future consent-installed DiariZen pack may replace
-segmentation-3.0 behind the same segmenter interface, but its staged source
-row does not authorize any current CLI/server auto-install behavior.
+attribution dependency. The public `diarizen-large-s80-v2` capability pack
+(`license_class = "noncommercial"`) can replace segmentation-3.0 behind the same
+segmenter interface once explicitly accepted, and never auto-installs without
+license-linked consent.
 
 The public anonymous distribution path is exercised by
 `tooling/public-hf-e2e/run.sh` and the manual/scheduled `public-hf-e2e` workflow,

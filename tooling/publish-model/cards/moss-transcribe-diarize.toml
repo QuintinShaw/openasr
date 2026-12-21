@@ -1,7 +1,6 @@
 # Per-model card prose for openasr/moss-transcribe-diarize. Distilled from the
 # upstream OpenMOSS-Team/MOSS-Transcribe-Diarize Hugging Face model card and
-# this repo's own frozen-eval-v1 measurements (docs/model-audits/
-# moss-transcribe-diarize.md section 8: zh CER 2.52% / en WER 2.23% on the
+# this repo's own frozen-eval-v1 measurements (historical report at e2f0062c: zh CER 2.52% / en WER 2.23% on the
 # fp16 tier). Upstream license = Apache-2.0. Keep every factual claim to what
 # those two sources state (0.9B joint transcription + diarization model,
 # Whisper-Medium-configuration encoder + Qwen3-0.6B-style decoder,

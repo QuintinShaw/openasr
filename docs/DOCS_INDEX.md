@@ -24,6 +24,7 @@ contributors -- crate relationships, the audio-to-transcript pipeline, and the
 | [Local device selection](design/local-calibration.md) | Offline estimates, opt-in calibration, memory limits and automatic file batches. |
 | [Offline weight reuse](design/offline-memory.md) | When slices can reuse resident weights and how to reproduce the cross-family memory measurements. |
 | [Default Model Resolution](default-model-resolution.md) | The single-authority `default_selection` resolver (fail-closed, `config.json` + `default.json` pointer, three-state result) that the server, CLI, and any future shell must all read/write through -- no second resolver, no fabricated defaults. |
+| [Forced-Align Confidence](forced-align-confidence.md) | Calibration record and confidence threshold contract for Qwen3-ForcedAligner word timestamps. |
 
 User-facing Docker install/run guide (tags, GPU, volumes, pull-before-serve):
 [openasr.org/docs/docker](https://openasr.org/docs/docker/). The short form lives
@@ -46,6 +47,13 @@ fixtures or baselines.
 | [Decoder State and Native Memory Planning](design/decoder-state-memory-planning.md) | Four-layer contract for family token topology, native backend physical-footprint quotes, process-wide atomic memory admission, and semantics-preserving execution fallback. Includes the 30/60-second product envelope and decoder-family onboarding checklist. |
 | [Short-audio receipt](design/short-audio-receipt.md) | Machine-readable `openasr.short-audio-receipt.v0` short-audio gate binding core commit, pack/audio digests, backend/device/OS, transcript, and optional wall-clock RTF. |
 | [Runtime Source Preflight and Provenance](design/runtime-source-preflight.md) | One-open/one-preflight construction contract for GGUF metadata, tensor indexes, readers, native weight contexts, content-keyed caches, and new-family anti-bypass gates. |
+| [GPU Decode Correctness Contract](design/gpu-decode-correctness-contract.md) | Normative capability-contract, decode-parity, receipt, and release-gate invariants for GPU execution. |
+| [Runtime Ownership and Model Activation](design/runtime-ownership-and-model-activation.md) | Normative runtime ownership, cache/pool lifecycle, and model activation contract across CLI, server, and FFI. |
+| [GPU Weight Placement](design/gpu-weight-placement.md) | Normative GPU weight placement contract enforced by `scripts/gpu-weight-placement-gate.sh`. |
+| [Graph Cancellation](design/graph-cancellation.md) | Cooperative ggml graph cancellation (`NATIVE` / `SEGMENTED` / `DISABLED`) and session-poisoning contract. |
+| [CI Build Environments](design/ci-build-environments.md) | Pinned Linux CPU/CUDA/ROCm GHCR build images, Windows non-container rationale, cache keys, and rollback. |
+| [ReDimNet2-B6 Embedder](design/redimnet2-b6-embedder.md) | Default 192-d ggml speaker embedder architecture and tensor-layout spec. |
+| [WeSpeaker ResNet Embedder](design/wespeaker-resnet-embedder.md) | Optional 256-d ggml speaker embedder architecture and VBx gating spec. |
 
 For model-family changes, the lifecycle row above is the top-level entry point;
 the onboarding and reviewer contract are its implementation and review views.

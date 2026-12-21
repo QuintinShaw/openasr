@@ -199,17 +199,22 @@ The Desktop-managed daemon does not use these manual API keys. Keep keys out of 
 
 API keys are a loopback-only convenience: binding to a non-loopback address
 always requires TLS + device pairing (`--tls-self-signed
---pairing-admin-token-env ...`); see the repo README's "Local HTTP API"
-section.
+--pairing-admin-token-env ...`); see the repo README's "Docker" section.
 
 ## OpenASR extension fields
 
 Multipart form fields beyond the OpenAI set (all optional, all validated --
 unsupported combinations fail closed with explicit errors):
 
-- `task` (`transcribe`|`translate`), `diarize`, `speakers`, `punctuate`
-- `return_speaker_embeddings` (opt-in; requires `diarize=true` and
-  `response_format=verbose_json`). Default requests omit embeddings.
+- `task` (`transcribe`|`translate`), `punctuate`
+- Choose either `diarize=true` to allow matching enrolled voices or
+  `anonymous_diarize=true` to skip identity lookup. Both default to false.
+  An explicit `speakers` count or `speaker_segmenter` requires one of these modes.
+  For local Nemotron uploads, set `speaker_segmenter=nemotron-3-diarization`
+  and omit `speakers`. Remote device tokens cannot override the host segmenter.
+- `return_speaker_embeddings=true` requires either diarization mode and
+  `response_format=verbose_json`. Export requires a speaker embedder and
+  sufficient clean speech per speaker. Default requests omit embeddings.
   When set, `verbose_json` adds a WhisperX/Speakr-compatible
   `speaker_embeddings` map (`SPEAKER_00` -> vector) plus a sibling
   `speaker_embedding_space` object (`model_id`, `pack_fingerprint`,
