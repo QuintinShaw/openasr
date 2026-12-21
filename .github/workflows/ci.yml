@@ -206,6 +206,7 @@ jobs:
     name: Windows core compile gate
     env:
       CMAKE_GENERATOR: Ninja
+      CARGO_PROFILE_TEST_DEBUG: "0"
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -224,6 +225,17 @@ jobs:
       # cfg(windows) trust and plugin-loading paths. Keep one native Windows
       # compile gate so platform-only production code cannot merge unparsed.
       - uses: taiki-e/install-action@nextest
+      - name: Measure job-local compiler cache
+        run: |
+          $release = 'sccache-v0.22.0-x86_64-pc-windows-msvc'
+          $zip = "$env:RUNNER_TEMP/sccache.zip"
+          Invoke-WebRequest "https://github.com/mozilla/sccache/releases/download/v0.22.0/$release.zip" -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '4a66f4175d9492f1b8912113713a4656521f90b9b3cd0189e2ce0f5ccd16ce7d') { throw 'Unexpected compiler cache digest' }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP/$release" >> $env:GITHUB_PATH
+          'CMAKE_C_COMPILER_LAUNCHER=sccache' >> $env:GITHUB_ENV
+          'CMAKE_CXX_COMPILER_LAUNCHER=sccache' >> $env:GITHUB_ENV
+          'RUSTC_WRAPPER=sccache' >> $env:GITHUB_ENV
       - name: Verify Windows core, backend archives and host identity across builds
         run: |
           # The CLI includes Core and owns the Windows process boundary.
@@ -231,6 +243,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Both builds stage the same neutral runtime. Re-linking it for tests
           # must preserve the DLL digests embedded in earlier executables.
+          sccache --show-stats
           $manifest = 'target/debug/openasr-backend-bundle-v1.json'
           $before = (Get-FileHash -LiteralPath $manifest).Hash
           Get-ChildItem target/debug/build -Filter ggml.dll -Recurse | Format-List FullName,LastWriteTimeUtc
@@ -246,6 +259,7 @@ jobs:
       - name: Measure native build spans
         run: |
           Get-ChildItem target/debug/build -Filter ggml.dll -Recurse | Format-List FullName,LastWriteTimeUtc
+          sccache --show-stats
           Get-ChildItem target/debug/build -Filter .ninja_log -Recurse -Force | ForEach-Object {
             Write-Host $_.FullName
             $rows = @(Get-Content $_.FullName | Select-Object -Skip 1 | ForEach-Object { $f = $_ -split "`t"; [PSCustomObject]@{end=[int]$f[1];obj=$f[3]} })
