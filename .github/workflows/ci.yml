@@ -24,7 +24,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-warm' || '' }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'warm' || github.ref }}
   cancel-in-progress: true
 
 permissions:
