@@ -11,7 +11,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum ExecutorWindowLimitError {
-    #[error("longform max_chunk_seconds must be a finite positive duration, got {value}")]
+    #[error(
+        "longform max_chunk_seconds must be finite, positive and fit in a sample count, got {value}"
+    )]
     InvalidDuration { value: String },
 }
 
@@ -46,8 +48,10 @@ pub(crate) fn executor_window_limit_samples(
         .checked_mul(u128::from(sample_rate_hz.get()))
         .ok_or_else(invalid)?;
     let samples = if exponent_two >= 0 {
+        // The largest finite f32 has exponent_two = 127 - 23 = 104, so the
+        // factor fits. checked_shl on scaled would silently discard high bits.
         scaled
-            .checked_shl(exponent_two as u32)
+            .checked_mul(1_u128 << exponent_two)
             .ok_or_else(invalid)?
     } else {
         let shift = exponent_two.unsigned_abs();
@@ -68,14 +72,42 @@ pub(crate) fn executor_window_limit_samples_checked(
 ) -> usize {
     let rate = NonZeroU32::new(sample_rate_hz)
         .expect("sample_rate_hz must be non-zero after longform planning validation");
-    executor_window_limit_samples(max_chunk_seconds, rate).expect(
-        "max_chunk_seconds must be a finite positive duration after LongFormOptions::validate",
-    )
+    executor_window_limit_samples(max_chunk_seconds, rate)
+        .expect("executor window must fit in usize after rate-specific planning validation")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_limit_rejects_shifted_out_high_bits() {
+        for (seconds, hz) in [(2_f32.powi(121), 16_000), (5.192297e33_f32, 3_221_225_472)] {
+            let result = executor_window_limit_samples(seconds, NonZeroU32::new(hz).unwrap());
+            assert!(
+                matches!(
+                    result,
+                    Err(ExecutorWindowLimitError::InvalidDuration { .. })
+                ),
+                "{seconds} at {hz} Hz: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_limit_respects_pointer_width() {
+        let rate = NonZeroU32::new(2).unwrap();
+        let boundary = 2_f32.powi(usize::BITS as i32 - 1);
+        let below = boundary.next_down();
+        assert_eq!(
+            executor_window_limit_samples(below, rate),
+            Ok((below as usize) * 2)
+        );
+        assert!(matches!(
+            executor_window_limit_samples(boundary, rate),
+            Err(ExecutorWindowLimitError::InvalidDuration { .. })
+        ));
+    }
 
     #[test]
     fn duration_boundary_ceil_uses_exact_integer_binary_rational() {

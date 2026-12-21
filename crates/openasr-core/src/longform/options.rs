@@ -1,4 +1,8 @@
+use std::num::NonZeroU32;
+
 use thiserror::Error;
+
+use super::duration::executor_window_limit_samples;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongFormMode {
@@ -120,7 +124,9 @@ pub enum LongFormOptionsError {
     },
     #[error("longform min_chunk_seconds must be finite and > 0, got {value}")]
     InvalidMinChunkSeconds { value: f32 },
-    #[error("longform max_chunk_seconds must be finite and >= chunk_seconds, got {value}")]
+    #[error(
+        "longform max_chunk_seconds must be finite, >= chunk_seconds and fit in a sample count, got {value}"
+    )]
     InvalidMaxChunkSeconds { value: f32 },
     #[error(
         "longform min_chunk_seconds {min_chunk_seconds} must be <= chunk_seconds {chunk_seconds}"
@@ -142,7 +148,12 @@ pub enum LongFormOptionsError {
 }
 
 impl LongFormOptions {
+    /// Reject windows that cannot fit even at 1 Hz. Planning checks the actual rate.
     pub fn validate(&self) -> Result<(), LongFormOptionsError> {
+        self.validate_for_rate(NonZeroU32::MIN)
+    }
+
+    pub(super) fn validate_for_rate(&self, rate: NonZeroU32) -> Result<(), LongFormOptionsError> {
         if !self.chunk_seconds.is_finite() || self.chunk_seconds <= 0.0 {
             return Err(LongFormOptionsError::InvalidChunkSeconds {
                 value: self.chunk_seconds,
@@ -170,7 +181,9 @@ impl LongFormOptions {
                 chunk_seconds: self.chunk_seconds,
             });
         }
-        if !self.max_chunk_seconds.is_finite() || self.max_chunk_seconds < self.chunk_seconds {
+        if self.max_chunk_seconds < self.chunk_seconds
+            || executor_window_limit_samples(self.max_chunk_seconds, rate).is_err()
+        {
             return Err(LongFormOptionsError::InvalidMaxChunkSeconds {
                 value: self.max_chunk_seconds,
             });
@@ -211,6 +224,18 @@ mod tests {
         options.validate().unwrap();
         assert_eq!(options.chunk_seconds, 30.0);
         assert_eq!(options.max_chunk_seconds, 60.0);
+    }
+
+    #[test]
+    fn window_limit_rejects_durations_unrepresentable_even_at_one_hz() {
+        let options = LongFormOptions {
+            max_chunk_seconds: 2_f32.powi(usize::BITS as i32),
+            ..LongFormOptions::default()
+        };
+        assert!(matches!(
+            options.validate(),
+            Err(LongFormOptionsError::InvalidMaxChunkSeconds { .. })
+        ));
     }
 
     #[test]

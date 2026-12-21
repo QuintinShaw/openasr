@@ -211,11 +211,10 @@ pub(crate) fn plan_longform_slices_with_materialization_gate<E>(
     admit_packed_samples: impl FnOnce(usize) -> Result<(), E>,
 ) -> Result<LongFormSlicePlan, LongFormSlicePlanningError<E>> {
     check_planning_canceled(canceled)?;
-    if sample_rate_hz == 0 {
-        return Err(LongFormSliceError::InvalidSampleRate.into());
-    }
+    let rate =
+        std::num::NonZeroU32::new(sample_rate_hz).ok_or(LongFormSliceError::InvalidSampleRate)?;
     options
-        .validate()
+        .validate_for_rate(rate)
         .map_err(|error| LongFormSliceError::InvalidOptions {
             reason: error.to_string(),
         })
@@ -2487,6 +2486,20 @@ mod tests {
     fn empty_audio_returns_empty_plan() {
         let plan = plan_longform_slices(&[], 16_000, &LongFormOptions::default(), None).unwrap();
         assert!(plan.slices.is_empty());
+    }
+
+    #[test]
+    fn window_limit_overflow_fails_before_slicing() {
+        let mut options = options_with_mode(LongFormMode::Fixed);
+        options.max_chunk_seconds = 2_f32.powi(usize::BITS as i32 - 1);
+        assert!(plan_longform_slices(&[0.0], 1, &options, None).is_ok());
+        for (seconds, hz) in [(options.max_chunk_seconds, 2), (2_f32.powi(121), 16_000)] {
+            options.max_chunk_seconds = seconds;
+            assert!(matches!(
+                plan_longform_slices(&[0.0], hz, &options, None),
+                Err(LongFormSliceError::InvalidOptions { .. })
+            ));
+        }
     }
 
     #[test]
