@@ -274,7 +274,7 @@ jobs:
 
   system-audio-macos:
     needs: inputs
-    if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'workflow_dispatch' && github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
@@ -296,7 +296,7 @@ jobs:
 
   ios-compile:
     needs: inputs
-    if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'workflow_dispatch' && github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
     name: iOS compile gate (aarch64-apple-ios)
     runs-on: macos-latest
     steps:
