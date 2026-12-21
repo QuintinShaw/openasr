@@ -11,9 +11,9 @@ run a shell / call a local HTTP API) at OpenASR. Two independent paths:
    request).
 
 Both paths are local-first by default: no telemetry, no silent cloud fallback,
-no implicit model download (see [SECURITY](../SECURITY.md) and the repo-root
-"Product principles"). Remote compute is available only when explicitly paired
-and enabled.
+no implicit model download (see [SECURITY](../SECURITY.md) and
+[AGENTS.md](../AGENTS.md#product-boundaries)). Remote compute is available only
+when explicitly paired and enabled.
 
 ## 1. Skill (CLI) path
 
@@ -204,9 +204,9 @@ A locally-created API key is a **loopback-only** convenience. Binding `serve`
 to a non-loopback address (remote/network access) still requires HTTPS/WSS
 and device pairing exactly as before (`--tls-self-signed
 --pairing-admin-token-env ...`); an API key never substitutes for that, and
-non-loopback binds ignore any configured keys entirely. See the "Non-loopback
-binds" section of the root [README](../README.md#local-http-api) for the
-remote-serving flow.
+non-loopback binds ignore any configured keys entirely. See the
+[Docker / remote-serving section](../README.md#docker) of the root README for
+the TLS and pairing flow.
 
 ### Endpoints an agent typically needs
 
@@ -346,8 +346,6 @@ to its individual decoder window. The helper retries plain transcription.
 If the original has speaker labels or aligned word times, check those
 annotations against the audio before incorporating any candidate text.
 
-The full parameter-by-parameter matrix lives in the Skill's
-[`references/http-api.md`](../skills/openasr/references/http-api.md); the
-root [README](../README.md#local-http-api) documents the request-field
-reference (longform/segment options, phrase-bias/hotword fields,
-streaming).
+The full parameter-by-parameter matrix and OpenASR extension fields live in the
+Skill's [`references/http-api.md`](../skills/openasr/references/http-api.md);
+see [Local API](../README.md#local-api) in the root README for the quickstart.

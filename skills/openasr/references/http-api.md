@@ -199,8 +199,7 @@ The Desktop-managed daemon does not use these manual API keys. Keep keys out of 
 
 API keys are a loopback-only convenience: binding to a non-loopback address
 always requires TLS + device pairing (`--tls-self-signed
---pairing-admin-token-env ...`); see the repo README's "Local HTTP API"
-section.
+--pairing-admin-token-env ...`); see the repo README's "Docker" section.
 
 ## OpenASR extension fields
 

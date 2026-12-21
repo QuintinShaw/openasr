@@ -97,9 +97,10 @@ the slices it cannot build, and -- if `xcodebuild` itself cannot run --
 degrades to just staging the buildable static lib(s) and header under
 `target/xcframework/slices/` instead of failing outright. Install Xcode
 (`sudo xcode-select -s /Applications/Xcode.app/Contents/Developer`) to build
-locally, or use CI: the `xcframework` job in `.github/workflows/ci.yml`
-(`workflow_dispatch`, `macos-latest`, full Xcode) always produces all three
-slices and uploads `OpenASR.xcframework` as a build artifact. It is
+locally, or use CI: `.github/workflows/xcframework-manual.yml`
+(`workflow_dispatch`, `macos-latest`, full Xcode) produces all three slices and
+uploads `OpenASR.xcframework` as a build artifact, while formal release
+packaging runs in `.github/workflows/release-binaries.yml`. It is
 intentionally not part of the per-PR gate -- `ios-compile` already covers
 `openasr-ffi`'s aarch64-apple-ios compile health on every push/PR at a
 fraction of the cost.
@@ -364,7 +365,9 @@ target.
 
 The macOS slice is directly runnable with a small C smoke test that links
 the static lib and transcribes `fixtures/jfk.wav`'s PCM through a real
-installed `.oasr` pack (e.g. anything under `~/.openasr/models/*/*/*.oasr`):
+installed `.oasr` pack (resolve its path via `openasr show <id> --json` or pass
+a local `.oasr` file directly; the store uses a content-addressed layout under
+`~/.openasr/models/`):
 
 ```bash
 clang smoke.c -I target/xcframework/slices/macos-arm64/include \
@@ -372,7 +375,7 @@ clang smoke.c -I target/xcframework/slices/macos-arm64/include \
   -framework Accelerate -framework Foundation -framework Metal -framework MetalKit \
   -framework Security -framework CoreFoundation -framework SystemConfiguration -lc++ \
   -o smoke
-./smoke ~/.openasr/models/whisper-tiny.en/q8_0/whisper-tiny.en-q8_0.oasr fixtures/jfk.wav
+./smoke /path/to/whisper-tiny.en-q8_0.oasr fixtures/jfk.wav
 ```
 
 The iOS device/simulator slices cannot run on a Mac host directly; verify

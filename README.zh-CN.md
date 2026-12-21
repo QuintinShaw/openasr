@@ -45,7 +45,7 @@
 
 **隐私。** 默认本地模式下,音频留在你的设备上。远程算力仅在你显式配对并启用后可用,详见 [SECURITY.md](SECURITY.md#local-first-security-notes)。没有遥测、没有静默上传、没有静默联网回退。引擎要么给你一份真实的转写结果,要么明确告诉你哪里出了问题。
 
-**广度。** 支持 Whisper、Qwen3-ASR、Parakeet、SenseVoice、FireRed、Dolphin、Moonshine 等模型家族。按语言和工作负载选模型，通过同一运行时使用 CPU 或 Apple Metal。
+**广度。** 支持 Whisper、Qwen3-ASR、Parakeet、Cohere Transcribe、SenseVoice、FireRed、Dolphin、Moonshine、Granite Speech、Fun-ASR-Nano、MiMo-ASR、MOSS、X-ASR 等模型家族。按语言和工作负载选模型，通过同一运行时使用 CPU、Apple Metal 及可选 CUDA / Vulkan / ROCm（HIP）GPU 加速。
 
 **开源。** 引擎代码 Apache-2.0。每个模型包的许可证以 registry 条目和 pack metadata 为准。每次模型下载都经过签名目录的完整性校验,装到本地的就是发布者打包的原件。
 
@@ -97,7 +97,7 @@ curl http://127.0.0.1:8080/v1/audio/transcriptions \
   -F file=@audio.wav -F model=qwen3-asr-0.6b
 ```
 
-转写与 OpenAI SDK 直接兼容(`base_url="http://127.0.0.1:8080/v1"`)。把已有逐字稿打轴是 OpenASR 原生命名：`POST /v1/audio/precise-timeline`（`file` + `transcript`），OpenAI 没有对应端点。API Key 和 Agent 集成见 [Agent Integration](docs/AGENT_INTEGRATION.md)。
+转写与 OpenAI SDK 直接兼容（`base_url="http://127.0.0.1:8080/v1"`）。把已有逐字稿打轴是 OpenASR 原生命名：`POST /v1/audio/precise-timeline`（`file` + `transcript`），OpenAI 没有对应端点。离线原生请求默认串行；运维侧可设置 `--max-native-sessions-per-model N`，`N` 同时作为准入上限，并在符合条件的直连 GPU Cohere、Moonshine、Qwen、Whisper 任务中作为内部批处理宽度来源（上限 8）；CPU、调度器、adapter、实时、FireRed-AED 与 FireRed2 路径保持串行，翻译沿用离线策略。API Key 和 Agent 集成见 [Agent Integration](docs/AGENT_INTEGRATION.md)。
 
 ### Docker
 
@@ -186,7 +186,7 @@ openasr pull whisper-small    # 安装一个试试
 
 ## 参与贡献
 
-欢迎贡献。分支命名、PR 规范、DCO 签名等开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+欢迎贡献。分支命名、PR 清单等开发流程见 [CONTRIBUTING.md](CONTRIBUTING.md)（不需要 DCO 签名）。
 
 ## 许可证
 
@@ -210,4 +210,4 @@ OpenASR 还在早期，「早鸟营」微信群是离我们最近的地方——
   <img src="https://openasr.org/assets/wechat-group.png" width="240" alt="OpenASR 早鸟营微信群二维码">
 </p>
 
-<sub>二维码每几天更新一次。如果扫码显示过期，来 [Issues](../../issues) 说一声，我们会尽快换新。</sub>
+<sub>二维码每几天更新一次。如果扫码显示过期，来 [Issues](https://github.com/QuintinShaw/openasr/issues) 说一声，我们会尽快换新。</sub>

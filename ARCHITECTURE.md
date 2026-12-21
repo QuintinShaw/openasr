@@ -8,7 +8,7 @@ must not regress, read [AGENTS.md](AGENTS.md); for contributor setup, read
 
 ## Crates
 
-OpenASR is a Rust workspace of five crates centered on the engine crate,
+OpenASR is a Rust workspace of eight crates centered on the engine crate,
 `openasr-core`, which links a vendored [ggml](https://github.com/ggml-org/ggml)
 fork compiled from source.
 
@@ -19,11 +19,11 @@ fork compiled from source.
       openasr-system-audio  |   openasr-server (local OpenAI-compatible HTTP API,
        (mic / loopback)     |    |             pairing + remote compute)
                             v    v
-                        openasr-core  <---- openasr-client
-                     (engine: families,      (client trust primitives:
-                      ggml runtime, .oasr      TOFU pinning, pairing
-                      packs, catalog,          safety codes)
-                      trust boundaries)
+                        openasr-core  <---- openasr-client  (TOFU pinning, pairing)
+                     (engine: families, <--- openasr-ffi    (C ABI / XCFramework)
+                      ggml runtime, .oasr
+                      packs, catalog,       openasr-plugin-build (GPU plugin builds)
+                      trust boundaries)     xtask                (family codegen/gates)
                             |
                             v
         crates/openasr-core/third_party/openasr-ggml   (ggml fork; C/C++/Metal,
@@ -44,6 +44,12 @@ fork compiled from source.
   pinning, pairing safety codes) for callers that talk to a remote server.
 - **`openasr-system-audio`** -- platform system-audio / loopback capture
   backends (macOS / Windows / Linux).
+- **`openasr-ffi`** -- C ABI surface and `OpenASR.xcframework` static library
+  for iOS/macOS native consumers (see [docs/SDK_IOS_MACOS.md](docs/SDK_IOS_MACOS.md)).
+- **`openasr-plugin-build`** -- build/packaging harness for optional GPU backend
+  plugin packs (CUDA, Vulkan, ROCm/HIP; see [docs/GPU_PLUGIN_BUILD.md](docs/GPU_PLUGIN_BUILD.md)).
+- **`xtask`** -- workspace automation for model-family scaffolding, generated
+  projections, and conformance gates (`cargo xtask family new` / `conformance`).
 
 ## Transcription pipeline
 
@@ -83,9 +89,10 @@ MOSS is the only built-in family whose speaker segmentation is `InDecoder`;
 every other family declares `External` and reuses the shared pipeline. ReDimNet
 is still required on both routes because native speaker turns answer "who spoke
 when", while the shared identity stage answers whether that voice matches an
-enrolled person. segmentation-3.0 is the permissive default segmenter. The
-optional DiariZen provider is isolated behind the same local-activity interface;
-its CC BY-NC 4.0 pack is staged but not published.
+enrolled person. segmentation-3.0 is the permissive default segmenter. Optional segmenters
+(DiariZen Large-s80-md-v2 under explicit CC BY-NC 4.0 consent, and Nemotron 3
+Diarization) sit behind the same local-activity interface; see
+[docs/DIARIZATION_PACK_PUBLISHING.md](docs/DIARIZATION_PACK_PUBLISHING.md).
 
 The whole path is **fail-closed by stage**: each step (pack path, metadata,
 tensor index, encoder binding, encoder graph, tokenizer, decoder binding,
@@ -102,23 +109,20 @@ Adding or reading a family means understanding two directories under
 
 - **`arch/`** -- the data-driven **architecture registry**. Descriptors declare
   each family's block stack, hyperparameter schema, and component ids
-  (frontend / tokenizer / decode policy / executor). Composer families (Cohere,
-  Qwen) are materialized from these descriptors; dedicated-executor families
-  (Whisper, Moonshine, Parakeet-CTC, Parakeet-TDT, wav2vec2-CTC, Dolphin,
-  SenseVoice, FireRedASR-AED, X-ASR)
-  are routed by
-  them. This is the "what does this pack need" layer and stays model-agnostic.
+  (frontend / tokenizer / decode policy / executor), routing both composed and
+  dedicated-executor families uniformly. This is the "what does this pack need"
+  layer and stays model-agnostic.
 - **`models/`** -- the executors and shared building blocks. Reusable neural
   blocks live in the sibling top-level `nn/` module (attention, conv, ffn,
-  norm, encoder, decoder). Each family has its own subdirectory (`models/whisper/`, `models/qwen/`,
-  `models/cohere/`, `models/parakeet_ctc/`, `models/parakeet_tdt/`,
-  `models/wav2vec2_ctc/`,
-  `models/moonshine/`, `models/dolphin/`, `models/sensevoice/`,
-  `models/firered_aed/`, `models/xasr_zipformer/`, plus the
-  diarization capability packs under `diarize/{embed,segment}/` and
-  `models/pyannote/`) that
-  assembles those blocks into a graph and owns family-specific tensor binding,
-  frontend, decode, and local-source import.
+  norm, encoder, decoder). Each ASR family has its own subdirectory under
+  `crates/openasr-core/src/models/` (`cohere`, `cohere_v2`, `dolphin`,
+  `fastconformer`, `firered_aed`, `firered_llm`, `firered_punc`, `funasr_nano`,
+  `granite_speech`, `mimo_asr`, `moonshine`, `moss_transcribe_diarize`,
+  `nemotron_streaming`, `parakeet_ctc`, `parakeet_tdt`, `pyannote`, `qwen`,
+  `sensevoice`, `wav2vec2_ctc`, `whisper`, `xasr_zipformer`, plus diarization
+  embedders/segmenters under `diarize/{embed,segment}/`) that assembles those
+  blocks into a graph and owns family-specific tensor binding, frontend,
+  decode, and local-source import.
 
 A typical family subdirectory (e.g. `models/whisper/`) contains `frontend.rs`,
 `ggml_encoder_graph.rs` / `ggml_decoder_graph.rs`, `*_weights.rs` /

@@ -5,15 +5,16 @@ platform, under active native ggml-backed ASR development. Contributions are
 welcome — issues, docs, and focused PRs alike.
 
 Before writing code, skim [AGENTS.md](AGENTS.md): it lists the load-bearing
-invariants (fail-closed `native`, deterministic `mock` default, `.oasr`-only pack
-format, no auto-download, open-core trust boundary) that a PR must not regress.
+invariants (fail-closed `native` default, explicit `--backend mock` test stub,
+`.oasr`-only pack format, no silent downloads, open-core trust boundary) that a
+PR must not regress.
 
 Keep contributions aligned with active behavior and the [roadmap](docs/ROADMAP.md):
 
 - the default executable backend is `native` (local ggml, fail-closed); `mock` is a deterministic opt-in stub (`--backend mock`) used in tests;
 - `native` runs local `.oasr` packs and is fail-closed by staged boundaries;
 - the only user-facing pack format is `.oasr` (GGUF-backed internally);
-- there is no model/runtime auto-download command surface.
+- no silent downloads: missing packs are installed only via explicit `openasr pull`, an interactive consent prompt (never under `--offline` or non-interactive runs), or the operator-only server pull API.
 
 ## Building from source
 
@@ -101,10 +102,9 @@ Update docs whenever behavior changes.
 
 User-facing docs must stay explicit about:
 
-- `mock` default behavior;
-- `native` local-pack execution and fail-closed boundaries;
+- `native` default local-pack execution and fail-closed boundaries (`mock` is opt-in only);
 - `.oasr`-only user-facing pack format;
-- no model/runtime auto-download surface;
+- explicit consent before any model or capability download (no silent downloads);
 - local-first, no-cloud-by-default posture.
 
 ## Safety and artifact policy
