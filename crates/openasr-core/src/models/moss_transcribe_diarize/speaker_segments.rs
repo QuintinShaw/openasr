@@ -67,8 +67,7 @@
 //!
 //! # Grammar
 //!
-//! Observed from the reference HF decode (`docs/model-audits/
-//! moss-transcribe-diarize.md`, pinned in `executor.rs`'s golden fixtures): a
+//! The reference HF decode in `executor.rs`'s golden fixtures shows that a
 //! segment opens with a numeric time anchor `[t]`, a speaker tag `[Sxx]`, then
 //! free text. The anchor that closes one segment doubles as the opener of the
 //! next, so two anchors appear back to back between segments, e.g.

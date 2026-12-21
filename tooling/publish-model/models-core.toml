@@ -974,3 +974,18 @@ min_cli_version = "0.2.5"
 ["nemotron-3-diarization".capability]
 feature = "speaker-diarization"
 role = "speaker-segmenter"
+
+["nemotron-3.5-asr-streaming-0.6b"]
+family = "nemotron-streaming"
+hf_repo = "OpenASR/nemotron-3.5-asr-streaming-0.6b"
+release_public = false
+size = "0.6b"
+display_name = "NVIDIA Nemotron 3.5 ASR Streaming 0.6B"
+license_name = "OpenMDW-1.1"
+license_source = "https://openmdw.ai/license/1-1/"
+license_class = "permissive"
+quants = ["fp16", "q8_0", "q4_k"]
+recommended_quant = "q8_0"
+upstream_release_date = "2026-06-04"
+min_core_version = "0.2.7"
+min_cli_version = "0.2.7"

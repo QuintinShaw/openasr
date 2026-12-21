@@ -1977,9 +1977,10 @@ fn forced_aligner_session_plan(
         (ExecutionPlacement::FullDevice, ExecutionProvider::Metal) => {
             Ok(ForcedAlignerSessionPlan::Uniform)
         }
-        (ExecutionPlacement::Hybrid, ExecutionProvider::Cuda | ExecutionProvider::Vulkan) => {
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid)
-        }
+        (
+            ExecutionPlacement::Hybrid,
+            ExecutionProvider::Cuda | ExecutionProvider::Hip | ExecutionProvider::Vulkan,
+        ) => Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
         _ => Err("forced-aligner execution topology is not validated for this provider"),
     }
 }
@@ -5206,7 +5207,12 @@ fn run_auxiliary_stage_with_policy<T>(
             ));
         }
         match (attempt.result, attempt.candidate_failure) {
-            (Ok(value), None) => return Ok(value),
+            (Ok(value), None) => {
+                crate::models::policy_resolved_aux_runtime::log_auxiliary_candidate_selected(
+                    stage, candidate,
+                );
+                return Ok(value);
+            }
             (Err(error), None) => {
                 return Err(PolicyResolvedAuxRuntimeError::Operation(error));
             }
@@ -5648,19 +5654,20 @@ mod tests {
             forced_aligner_session_plan(ExecutionPlacement::FullDevice, ExecutionProvider::Metal),
             Ok(ForcedAlignerSessionPlan::Uniform),
         );
-        assert_eq!(
-            forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Cuda),
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
-        );
-        assert_eq!(
-            forced_aligner_session_plan(ExecutionPlacement::Hybrid, ExecutionProvider::Vulkan),
-            Ok(ForcedAlignerSessionPlan::GpuAudioHybrid),
-        );
+        for provider in [
+            ExecutionProvider::Cuda,
+            ExecutionProvider::Hip,
+            ExecutionProvider::Vulkan,
+        ] {
+            assert_eq!(
+                forced_aligner_session_plan(ExecutionPlacement::Hybrid, provider),
+                Ok(ForcedAlignerSessionPlan::GpuAudioHybrid)
+            );
+        }
         for (placement, provider) in [
             (ExecutionPlacement::Hybrid, ExecutionProvider::Metal),
             (ExecutionPlacement::FullDevice, ExecutionProvider::Cuda),
             (ExecutionPlacement::FullDevice, ExecutionProvider::Vulkan),
-            (ExecutionPlacement::Hybrid, ExecutionProvider::Hip),
             (ExecutionPlacement::FullDevice, ExecutionProvider::Hip),
         ] {
             assert!(
@@ -5671,13 +5678,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: needs the installed Qwen3-ForcedAligner q8 pack and an exact CUDA or Vulkan device"]
+    #[ignore = "host-local: needs the installed Qwen3-ForcedAligner q8 pack and an exact CUDA, HIP or Vulkan device"]
     fn forced_aligner_exact_hybrid_q8_matches_cpu_on_jfk() {
-        let provider = asr_exact_smoke_provider(
-            &std::env::var("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER")
-                .expect("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER must be cuda or vulkan"),
-        );
-        let exact_intent = asr_exact_smoke_intent(provider, None);
+        let raw = std::env::var("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER")
+            .expect("OPENASR_FORCED_ALIGNER_SMOKE_PROVIDER must be cuda, hip or vulkan");
+        let provider = match raw.to_ascii_lowercase().as_str() {
+            "cuda" => ExecutionProvider::Cuda,
+            "hip" => ExecutionProvider::Hip,
+            "vulkan" => ExecutionProvider::Vulkan,
+            _ => panic!("unsupported forced-aligner smoke provider {raw}"),
+        };
+        let exact_intent =
+            asr_exact_smoke_intent(provider, std::env::var(ASR_EXACT_SMOKE_STABLE_ID_ENV).ok());
         let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
         let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
             wav,
@@ -5727,19 +5739,10 @@ mod tests {
             !observed.observed_compute_nodes_by_backend.is_empty(),
             "Exact Hybrid aligner must execute backend graph nodes"
         );
-        let expected_backend_fragment = match provider {
-            ExecutionProvider::Cuda => "cuda",
-            ExecutionProvider::Vulkan => "vulkan",
-            _ => unreachable!("provider parser accepts only CUDA/Vulkan"),
-        };
         let observed_target_gpu = observed
             .observed_compute_nodes_by_backend
             .iter()
-            .filter(|(backend, _)| {
-                backend
-                    .to_ascii_lowercase()
-                    .contains(expected_backend_fragment)
-            })
+            .filter(|(backend, _)| ExecutionProvider::from_backend_name(backend) == provider)
             .map(|(_, nodes)| nodes)
             .sum::<u64>();
         let observed_cpu = observed
@@ -5758,8 +5761,8 @@ mod tests {
                 .observed_compute_nodes_by_backend
                 .keys()
                 .all(|backend| {
-                    let backend = backend.to_ascii_lowercase();
-                    backend.contains(expected_backend_fragment) || backend.contains("cpu")
+                    let observed_provider = ExecutionProvider::from_backend_name(backend);
+                    observed_provider == provider || observed_provider == ExecutionProvider::Cpu
                 }),
             "Exact {provider:?} Hybrid aligner observed an unrelated backend: {:?}",
             observed.observed_compute_nodes_by_backend,

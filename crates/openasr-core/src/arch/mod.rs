@@ -2338,7 +2338,13 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                     crate::models::nemotron_streaming::executor::NemotronStreamingGgmlExecutor,
                 >,
             execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: ExecutionCapabilities::new(true),
+            // Three causal subsampling filters run on the host. Only the
+            // projected features and remaining learned graph operations use the device.
+            execution_capabilities: ExecutionCapabilities::new(true)
+                .with_provider(ExecutionProvider::Metal, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Cuda, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Hip, AcceleratedPlacementCapabilities::HYBRID)
+                .with_provider(ExecutionProvider::Vulkan, AcceleratedPlacementCapabilities::HYBRID),
             phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
             supports_translation_task: false,
             supports_source_language_hint: true,
@@ -3193,9 +3199,8 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // #180 decode graph reuse; #212 chunked resident prefill stops 3-min
             // OOM). Post-#212 quiet-window A/B on M1 (true execution_target=
             // accelerated, fp16): Metal RTF beats CPU on jfk/en_zh/aishell4
-            // (~0.22-0.48x CPU RTF) with lower RSS and no OOM -- see
-            // docs/model-audits/moss-transcribe-diarize.md section 6 and
-            // tmp/moss-quiet-2026-07-24/. Do not re-introduce ExceptMetal without
+            // (~0.22-0.48x CPU RTF) with lower RSS and no OOM.
+            // Do not re-introduce ExceptMetal without
             // a fresh quiet-window loss on true accelerated (not env-only hybrid).
             auto_gpu_policy: AutoGpuPolicy::AllBackends,
             // The model is trained to emit `[S01]`/`[S02]`/... speaker labels
@@ -3413,7 +3418,26 @@ mod tests {
             let capabilities = descriptor.execution_contract.execution_capabilities;
             assert!(capabilities.supports_cpu());
             if descriptor.identity.model_architecture == NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID {
-                assert_eq!(capabilities, ExecutionCapabilities::new(true));
+                assert_eq!(
+                    capabilities,
+                    ExecutionCapabilities::new(true)
+                        .with_provider(
+                            ExecutionProvider::Metal,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Cuda,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Hip,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                        .with_provider(
+                            ExecutionProvider::Vulkan,
+                            AcceleratedPlacementCapabilities::HYBRID
+                        )
+                );
                 continue;
             }
             for provider in [

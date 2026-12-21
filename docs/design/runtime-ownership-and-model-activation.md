@@ -19,12 +19,6 @@ authority. This document now serves as both the governing contract and the
 release checklist for the transaction from a verified pack and execution intent
 to one admitted resident owner and one durable active model selection.
 
-
-> Note: This document retains the normative runtime ownership, footprint
-> contract, atomic model activation, layer ownership, and validation criteria.
-> Pre-implementation incident logs, RX 9060 XT checkpoint diaries, completed
-> Phases 0-6 migration checklists, and review Q&A are preserved in Git history.
-
 ## Accepted completion program
 
 The remaining work completes the release and real-host portions of this
@@ -372,7 +366,7 @@ This design does not change these product policies:
 13. Advisory forecast never replaces the final race-safe reservation.
 14. Receipts describe decisions but never become an error-string policy side
     channel.
-15. After the planned-topology migration gate, production family code may
+15. Production family code may
     materialize declared components on demand but may not allocate, retry,
     publish, or fall back through an unplanned family-local JIT path.
 16. A persistent graph's raw backend and scheduler handles are covered by the
@@ -582,10 +576,8 @@ only until the first externally visible semantic output or decision commits the
 lane. Raw PCM arrival is not itself the frontier. After commit, replay and
 cross-lane fallback are forbidden.
 
-During migration, existing JIT allocation may remain only behind an explicit
-tracked compatibility seam. The Phase 3 exit gate forbids production family code
-from constructing any component, checkout instance, cache entry, retry, or
-fallback that was absent from the prepared topology. Declared components may
+Production family code must not construct any component, checkout instance,
+cache entry, retry, or fallback absent from the prepared topology. Declared components may
 still be materialized on demand for request-dependent shapes; “planned” does not
 mean “eagerly allocate everything.”
 
@@ -892,7 +884,7 @@ The design is implemented only when all of the following are true:
 4. family facets contain no provider bytes, while the ggml/backend adapter alone
    expands physical allocation specifications;
 5. production code has no unplanned family-local JIT owner, retry, publication,
-   or fallback path after the Phase 3 gate;
+   or fallback path outside the prepared topology;
 6. model activation is admitted, materialized, attested, reconciled, persisted,
    and published as one recoverable transaction that deepens existing modules;
 7. `default_selection` V2 is the only durable authority, preserves

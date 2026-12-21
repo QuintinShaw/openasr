@@ -1,6 +1,6 @@
 # Per-model card prose for openasr/funasr-nano. Distilled from the upstream
 # FunAudioLLM/Fun-ASR-Nano-2512 Hugging Face model card and this repo's own
-# frozen-eval-v1 measurements (docs/model-audits/funasr-nano.md: zh CER 3.03% /
+# frozen-eval-v1 measurements (historical report at b0289eb9: zh CER 3.03% /
 # en WER 2.57% on the fp16 tier). Upstream license = Apache-2.0. Keep every
 # factual claim to what those two sources state; the runtime ships a fixed
 # zh+en set (arch FixedMultilingual), not the full upstream marketing list.

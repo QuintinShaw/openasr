@@ -1,11 +1,11 @@
-//! Recording-local arrival-order speaker cache. Only full, non-final
-//! offline chunks advance the cache. Lookahead never enters the FIFO.
+//! Recording-local arrival-order speaker cache. Only committed embeddings
+//! advance the cache. Lookahead never enters the FIFO.
 use std::f32::consts::LN_2;
 
 pub(super) const CHUNK: usize = 340;
 pub(super) const RIGHT: usize = 40;
-const CACHE: usize = 264;
-const FIFO: usize = 40;
+pub(super) const CACHE: usize = 264;
+pub(super) const FIFO: usize = 40;
 const WIDTH: usize = 512;
 type Scores = [f32; 8];
 
@@ -17,10 +17,28 @@ pub(super) struct History {
 
 impl History {
     pub fn advance(&mut self, fresh: &[f32], probabilities: &[f32], silence: &[f32]) {
+        self.commit::<CACHE, FIFO>(fresh, probabilities, silence, CHUNK);
+    }
+
+    pub(super) fn commit<const SLOTS: usize, const RECENT: usize>(
+        &mut self,
+        fresh: &[f32],
+        probabilities: &[f32],
+        silence: &[f32],
+        frames: usize,
+    ) {
+        // Short streaming windows retain arrival order until the first
+        // compression. All of those frames are rescored, like the FIFO.
+        const { assert!(SLOTS >= 8 && SLOTS + RECENT <= CACHE + FIFO) };
+        let total = self.embeddings.len() / WIDTH + frames;
+        if total <= SLOTS + RECENT {
+            self.embeddings.extend_from_slice(&fresh[..frames * WIDTH]);
+            return;
+        }
         // Scores of compressed frames stay fixed. Re-score FIFO frames
         // together with the new chunk, pooling eight 10 ms predictions.
         let previous = self.stored.len();
-        let count = self.embeddings.len() / WIDTH + CHUNK - FIFO;
+        let count = total - RECENT;
         let mut pooled = std::mem::take(&mut self.stored);
         for frames in probabilities[previous * 64..count * 64].chunks_exact(64) {
             let mut row = [0.; 8];
@@ -32,10 +50,10 @@ impl History {
             pooled.push(row);
         }
         let mut source = std::mem::take(&mut self.embeddings);
-        source.extend_from_slice(&fresh[..CHUNK * WIDTH]);
-        let mut next = Vec::with_capacity((CACHE + FIFO) * WIDTH);
-        self.stored.reserve(CACHE);
-        for frame in select(&pooled) {
+        source.extend_from_slice(&fresh[..frames * WIDTH]);
+        let mut next = Vec::with_capacity((SLOTS + RECENT) * WIDTH);
+        self.stored.reserve(SLOTS);
+        for frame in select::<SLOTS>(&pooled) {
             if frame < count {
                 next.extend_from_slice(&source[frame * WIDTH..(frame + 1) * WIDTH]);
                 self.stored.push(pooled[frame]);
@@ -51,7 +69,7 @@ impl History {
 
 // Rank speaker-specific evidence independently before selecting globally.
 // A forced separator follows each channel. Fill unused slots with silence.
-fn select(rows: &[Scores]) -> Vec<usize> {
+fn select<const SLOTS: usize>(rows: &[Scores]) -> Vec<usize> {
     let end = rows.len();
     let mut channels: [Vec<(f32, usize)>; 8] = std::array::from_fn(|_| Vec::new());
     for (i, row) in rows.iter().enumerate() {
@@ -63,32 +81,37 @@ fn select(rows: &[Scores]) -> Vec<usize> {
             }
         }
     }
+    // Scale the two per-speaker tiers with the evidence budget. Offline
+    // keeps the original 24 and 48 ranks at 264 slots.
+    let tier = 24 * SLOTS / CACHE;
     let mut ranked = Vec::new();
     for (s, mut scores) in channels.into_iter().enumerate() {
         if scores.iter().filter(|(score, _)| *score > 0.).count() >= 16 {
             scores.retain(|(score, _)| *score > 0.);
         }
         for (score, i) in &mut scores {
-            if *i >= CACHE {
+            if *i >= SLOTS {
                 *score += 0.05;
             }
         }
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
         ranked.push((f32::INFINITY, s, end));
         for (rank, (score, i)) in scores.into_iter().enumerate() {
-            let boost = match rank {
-                0..24 => 3. * LN_2,
-                24..48 => LN_2,
-                _ => 0.,
+            let boost = if rank < tier {
+                3. * LN_2
+            } else if rank < 2 * tier {
+                LN_2
+            } else {
+                0.
             };
             ranked.push((score + boost, s, i));
         }
     }
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    ranked.truncate(CACHE);
+    ranked.truncate(SLOTS);
     ranked.sort_unstable_by_key(|&(_, s, i)| (s, i));
     let mut indices: Vec<_> = ranked.into_iter().map(|(_, _, i)| i).collect();
-    indices.resize(CACHE, end);
+    indices.resize(SLOTS, end);
     indices
 }
 
@@ -118,6 +141,6 @@ mod tests {
         rows[27][0] = 0.9;
         rows[2][1] = 0.8;
         rows[1][1] = 0.5;
-        assert_eq!(&select(&rows)[..4], &[27, 300, 2, 300]);
+        assert_eq!(&select::<CACHE>(&rows)[..4], &[27, 300, 2, 300]);
     }
 }

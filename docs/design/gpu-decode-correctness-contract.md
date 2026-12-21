@@ -9,13 +9,6 @@ first proven, not a claim about the current release candidate):
 - OpenASR source: `562f3fa7e498b3cd0e94908b99477351a0aa6ef1`
 - vendored openasr-ggml pin: `0db3a287511085fb1564fea3f86839f9e40ca39e`
 
-
-> Note: This document retains the normative GPU decode correctness contract,
-> capability model, conformance gates, receipts, and acceptance criteria.
-> Pre-implementation incident forensics, RX 9060 XT checkpoint diaries,
-> completed Phases 0-6 migration checklists, and review Q&A are preserved in
-> Git history.
-
 ## Accepted completion program
 
 The remaining work is an implementation program, not a permanent
@@ -129,6 +122,13 @@ supplied trace headers, and reuse mode cannot synthesize these events.
 Serialized lifecycle events use an exact per-kind field contract. Rust artifact
 parsers and the Python finalizer reject unknown, missing, reordered, or
 unpaired capture fields before consuming the event semantically.
+
+For full diagnostic traces on CUDA, HIP and Vulkan, observe native capture
+state before and after each direct one-shot compute. Missing observations
+cannot prove that capture is unsupported. On capture-enabled routes, a fresh
+graph with capture disallowed must have paired untracked observations, run
+exactly once and be dropped in the same trace. Another graph must prove
+executable replay. Ordinary transcription skips these extra probes.
 
 Attachment is scoped to each transactional request/candidate attempt, not only
 to collector pointer identity. A warm scope must repeat the live native capture
@@ -488,10 +488,7 @@ Current evidence has different scopes:
 
 - family regression pulls real packs and compares transcripts, but its execution
   is CPU-only;
-- several model audit forms explicitly mark CUDA, Vulkan, or HIP as untested or
-  deferred;
-- historical form checks did not replay measurements. Current
-  [qualification](../model-audits/README.md) checks lane results and artifact identity;
+- [Qualification](../model-audits/README.md) checks lane results and artifact identity;
 - the Qwen GPU parity workflow is a manual raw diagnostic, not a release gate,
   and has no completed passing historical run at this evidence baseline;
 - backend hardware evidence can prove artifact identity, fresh-process

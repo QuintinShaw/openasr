@@ -49,10 +49,36 @@ openasr transcribe audio.wav -m whisper-small --anonymous-diarize --speaker-segm
 
 Nemotron detects up to eight speakers automatically (omit `--speakers`) and
 requires no voice embedder for anonymous labels; use `--diarize` to match locally
-enrolled voices. For HTTP options (`anonymous_diarize`, `speaker_segmenter`,
-`return_speaker_embeddings`) and pack details, see
-[Diarization Pack Publishing](DIARIZATION_PACK_PUBLISHING.md) and
-[HTTP API](../skills/openasr/references/http-api.md).
+enrolled voices. For local uploads to `/v1/audio/transcriptions`, set
+`anonymous_diarize=true` and `speaker_segmenter=nemotron-3-diarization`.
+See the [HTTP field rules](../skills/openasr/references/http-api.md#openasr-extension-fields)
+for vector export and device restrictions, and [pack setup](DIARIZATION_PACK_PUBLISHING.md)
+for offline conversion.
+
+Rust callers matching `VoiceIdSegmenterPreference` exhaustively must handle
+the `Nemotron` variant. Automatic selection is unchanged.
+
+### Anonymous speakers on a local Nemotron stream
+
+With a native Nemotron streaming ASR pack active and the local diarization
+pack available, send this first message to `/v1/audio/realtime`:
+
+```json
+{"type":"session.start","session":{"model":"nemotron-streaming","diarize":true,"speaker_segmenter":"nemotron-3-diarization"}}
+```
+
+Omit `speaker_segmenter` to keep the existing behavior. An explicit Nemotron
+selection requires `diarize: true` and compatible local packs before audio
+starts. Remote device tokens cannot override the host segmenter. A resumed
+session retains its selection and speaker numbering. To change models, start
+a new session.
+
+Only finalized text receives a `speaker` such as `SPEAKER_00`. Each new
+session numbers speakers independently, with no enrollment or identity
+matching. Each utterance has at most one label. A speaker change without
+a break can therefore yield only the dominant speaker. Ties, dominant
+overlap and less than 50 ms of single-speaker evidence yield no label.
+Partial text does not wait for a speaker label.
 
 ## 3. Pick a model, a format, an output
 

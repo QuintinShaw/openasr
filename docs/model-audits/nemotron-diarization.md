@@ -1,10 +1,7 @@
-# Model release audit: nemotron-diarization
+# Nemotron diarization measurements
 
-> **Policy.** Should-support items MUST be `Supported`; anything else requires a
-> detailed justification and an explicit unlock condition. This form ships with
-> the model release. A family without a completed form does not enter the
-> release flow: `tooling/publish-model/scripts/_manifest.py --public` fails
-> closed on a missing or half-filled form.
+This historical report describes the tested revision. See
+[model qualification](README.md) for current release requirements.
 
 | Field | Value |
 | --- | --- |
@@ -75,7 +72,7 @@
 | Metal | Yes | Local differential | Pending placement audit | M1 graph, compare eight channels before thresholding. |
 | CUDA | Linux and Windows | T4 and RTX 3060 differential | Not sampled | See the signed Windows backend tests below. |
 | Vulkan | Linux and Windows | T4 and RX 9060 XT differential | Not sampled | No coverage claim for other drivers. |
-| HIP | Windows | RX 9060 XT differential | Not sampled | Native diarizer tested. See the separate forced-alignment limitation below. |
+| HIP | Windows | RX 9060 XT differential | Not sampled | Native diarizer tested. See the forced-alignment measurements below. |
 
 ## 8. Correctness & quality
 
@@ -92,7 +89,7 @@
 | Item | Status | Justification / evidence (+ unlock condition if not Supported) |
 | --- | --- | --- |
 | Max audio length / context budget derived and over-limit behavior fails closed | Supported | 340 new encoder frames plus 40 lookahead, 264 speaker cache and 40 FIFO. Bound graph length to 684. Reserve growing turn capacity separately through attribution. |
-| Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | Not applicable | File-only capability. No real-time latency claim. |
+| Streaming first-token latency floor documented (chunk accumulation math; streaming families, otherwise Not applicable) | Not applicable | The segmenter emits no tokens. In joint streaming mode, 32 encoder steps (2.56 s) use four steps (320 ms) of lookahead. An utterance boundary drains pending audio immediately for final attribution. |
 | KV growth rate per audio second known | Not applicable | No decoder cache. Speaker state is bounded independently of duration. |
 | Metal wired-memory profile captured | Deferred | See the concurrent host samples below. System wired pages cannot isolate per-request GPU memory. |
 | Offline measurements per tested device and quant. Record actual file widths and joint operations, weight reuse through a partial last window, first result, end-to-end and warm RTF, peak RAM and VRAM, text and timestamp differences, WER/CER and truncation | Deferred | Record separate model and full transcription measurements before release. WER is a downstream ASR metric. |
@@ -223,8 +220,62 @@ meeting. Load time is excluded. Working set samples at 100 ms intervals
 measure process memory. GPU memory parity remains unverified. X-ASR Q8
 returned two speakers and matched CPU text with CUDA requested and with
 automatic routing on the HIP host. This check does not compare turn edges.
-Strict HIP with Qwen3 forced alignment fails even without diarization.
-Use automatic placement for that combination.
+
+### Forced alignment with anonymous speakers on Windows
+
+On a Radeon RX 9060 XT, HIP runs Nemotron on the GPU. Qwen3 ForcedAligner
+uses the GPU for its audio encoder and the CPU for its decoder and logits.
+This hybrid placement also applies when automatic selection chooses HIP.
+The original full-pack binding measurements use X-ASR Q8, the Q4_K aligner, a 45.15 s two-reader clip and
+four CPU threads. Each row starts a fresh server. Cold is the first HTTP
+request and warm is the median of the following three. Memory columns
+report peak process working set and sampled dedicated GPU memory in MiB.
+
+| Route | Nemotron | Cold (s) | Warm (s) | Working set | GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Auto before HIP alignment | Q8_0 | 34.34 | 21.57 | 1,825 | 929 |
+| Auto | Q8_0 | 24.49 | 15.30 | 1,488 | 2,472 |
+| HIP | Q8_0 | 24.37 | 15.26 | 1,487 | 2,471 |
+| Vulkan | Q8_0 | 21.51 | 15.64 | 1,179 | 1,422 |
+| Auto | FP16 | 25.80 | 15.84 | 1,489 | 2,396 |
+| HIP | FP16 | 25.21 | 15.99 | 1,489 | 2,560 |
+| Vulkan | FP16 | 36.82 | 16.22 | 1,252 | 1,422 |
+
+All 24 requests preserved the four speaker turns (00/01/00/01) and
+their timestamps. HIP and Auto matched the original Auto text. Vulkan
+matched its own baseline, which differed from Auto by one punctuation
+mark. A separate alignment-only check matched all 105 word spans across
+CPU, Auto and HIP. These timings include transcription and diarization
+and depend on the host and cache state. The faster Auto route used
+about 1.5 GiB more dedicated GPU memory on the Q8_0 run.
+
+#### HIP encoder-only weight binding
+
+The HIP alignment stage now copies only `audio.*` weights to the GPU.
+The Q4_K pack contains about 725 MiB of tensors, including 325 MiB for
+the audio encoder. The decoder and output layers still use the original
+CPU mapping. The pack size reported in binding logs covers the entire
+file and cannot measure a device allocation.
+
+Retesting the same two routes with the setup above gave the following
+results. Each row includes one first request and three warm requests.
+
+| Route | Nemotron | Cold (s) | Warm (s) | Working set (MiB) | GPU (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Auto | Q8_0 | 24.32 | 14.97 | 1,403 | 2,086 |
+| HIP | FP16 | 25.55 | 15.51 | 1,404 | 2,174 |
+
+The sampled GPU peaks fell by about 385 MiB on both routes. All eight
+responses matched the baseline text, speaker turns and timestamps.
+Forced HIP alignment alone matched all 105 CPU word spans. The FP16
+first request took 0.34 s longer in this run. These small timing
+differences do not establish a general latency improvement.
+
+In a separate five-request Auto Q8_0 run, sampled dedicated GPU memory
+about 30 seconds after the final request fell from 2,278 to 2,056 MiB.
+The new peaks held at 2,086 MiB from requests two through five. Process
+counters cannot distinguish active buffers from memory retained by the
+runtime or driver.
 
 ## Known dead ends (do not re-litigate)
 | Dead end | Verdict / evidence | Date |
