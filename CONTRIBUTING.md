@@ -58,6 +58,12 @@ cargo nextest run --workspace   # or: cargo test
 Do not require model weights, runtime binaries, private data, or network access in
 default test paths. Tests default to the CPU ggml backend.
 
+On pull requests, [platform selection](.github/ci/platforms.sh) skips a native
+job only if every changed path is known to be independent of it. CoreAudio
+is checked separately from the iOS engine and Windows CLI. Changes to CI
+selection, workspace manifests or unknown paths retain all three jobs.
+Run `python3 .github/ci/test_platforms.py` when changing these rules.
+
 ## Useful local smoke checks
 
 ```bash
