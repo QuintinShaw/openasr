@@ -1497,7 +1497,10 @@ mod tests {
     fn with_fresh_voice_id_home<T>(run: impl FnOnce() -> T) -> T {
         let dir = tempfile::tempdir().expect("isolated voice-id home");
         crate::test_process_env::with_test_process_env(
-            [("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string()))],
+            [
+                ("OPENASR_HOME", Some(dir.path().as_os_str().to_os_string())),
+                (super::super::VOICE_ID_DB_ENV, None),
+            ],
             run,
         )
     }

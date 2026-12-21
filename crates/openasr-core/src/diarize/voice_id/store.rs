@@ -1579,6 +1579,24 @@ mod tests {
     use crate::diarize::voice_id::space::{MATCHER_POLICY_VERSION, REDIMNET_FRONTEND_VERSION};
     use tempfile::tempdir;
 
+    // An explicit home does not override OPENASR_VOICE_ID_DB. Coordinate with
+    // the service test's override only while resolving the path, never during
+    // enrollment or while waiting for concurrent writers.
+    fn test_store(home: &Path) -> VoiceIdStore {
+        let store =
+            crate::test_process_env::with_test_process_env([(VOICE_ID_DB_ENV, None)], || {
+                VoiceIdStore::open(home)
+            });
+        assert_eq!(store.db_path(), home.join("diarize/voice-id.db"));
+        store
+    }
+
+    fn checked_test_store(home: &Path) -> Result<VoiceIdStore, VoiceIdStoreError> {
+        crate::test_process_env::with_test_process_env([(VOICE_ID_DB_ENV, None)], || {
+            VoiceIdStore::open_checked(home)
+        })
+    }
+
     fn test_space(fp: &str) -> EmbeddingSpace {
         EmbeddingSpace::from_parts(
             2,
@@ -1631,7 +1649,7 @@ mod tests {
     #[test]
     fn fresh_database_is_complete_v1_schema() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open_checked(dir.path()).unwrap();
+        let store = checked_test_store(dir.path()).unwrap();
         let conn = Connection::open(store.db_path()).unwrap();
         let user_version: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1700,7 +1718,7 @@ mod tests {
             .unwrap();
         drop(conn);
 
-        let error = VoiceIdStore::open_checked(dir.path()).unwrap_err();
+        let error = checked_test_store(dir.path()).unwrap_err();
         assert!(matches!(
             error,
             VoiceIdStoreError::UnreleasedSchema { found: 4 }
@@ -1719,7 +1737,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let space = test_space("sha256:idempotency");
         let request = idempotency("key-hash", "request-hash");
-        let first = VoiceIdStore::open(dir.path())
+        let first = test_store(dir.path())
             .enroll_person_idempotent(
                 "Alice",
                 consent(),
@@ -1728,7 +1746,7 @@ mod tests {
                 request.clone(),
             )
             .unwrap();
-        let replay = VoiceIdStore::open(dir.path())
+        let replay = test_store(dir.path())
             .enroll_person_idempotent(
                 "Alice",
                 consent(),
@@ -1742,7 +1760,7 @@ mod tests {
         assert!(replay.replayed);
         assert_eq!(first.person, replay.person);
         assert_eq!(first.etag, replay.etag);
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         assert_eq!(store.list_persons(Some(&space)).unwrap().len(), 1);
         assert_eq!(
             store.metadata_value("global_revision").unwrap().as_deref(),
@@ -1753,7 +1771,7 @@ mod tests {
     #[test]
     fn idempotency_conflict_and_expiry_are_handled_in_the_mutation_transaction() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:idempotency-expiry");
         store
             .enroll_person_idempotent(
@@ -1793,7 +1811,7 @@ mod tests {
     #[test]
     fn idempotent_add_sample_replays_person_view_without_a_second_write() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:idempotency-add-sample");
         let enrolled = store
             .enroll_person(
@@ -1813,7 +1831,7 @@ mod tests {
                 idempotency("add-key", "add-request"),
             )
             .unwrap();
-        let replay = VoiceIdStore::open(dir.path())
+        let replay = test_store(dir.path())
             .add_sample_idempotent(
                 &person_id,
                 Some(enrolled.revision),
@@ -1834,7 +1852,7 @@ mod tests {
     #[test]
     fn concurrent_idempotent_enrollment_advances_global_revision_once() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:idempotency-concurrent");
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -1863,7 +1881,7 @@ mod tests {
     #[test]
     fn enroll_match_rename_and_revision_conflict() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:a");
         let person = store
             .enroll_person(
@@ -1910,7 +1928,7 @@ mod tests {
     #[test]
     fn person_metadata_update_is_atomic_validated_and_persistent() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:person-metadata");
         let person = store
             .enroll_person(
@@ -1973,7 +1991,7 @@ mod tests {
             Some("4")
         );
 
-        let reopened = VoiceIdStore::open(dir.path());
+        let reopened = test_store(dir.path());
         let persisted = reopened
             .get_person(&PersonId::parse(&person.person_id).unwrap(), None)
             .unwrap();
@@ -2027,7 +2045,7 @@ mod tests {
     #[test]
     fn sample_label_update_preserves_biometric_data_and_persists() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:sample-label");
         let person = store
             .enroll_person(
@@ -2091,7 +2109,7 @@ mod tests {
         assert_eq!(after_embedding, before_embedding);
         assert_eq!(after_prototype, before_prototype);
 
-        let reopened = VoiceIdStore::open(dir.path());
+        let reopened = test_store(dir.path());
         let persisted = reopened
             .get_person(&PersonId::parse(&person.person_id).unwrap(), None)
             .unwrap();
@@ -2112,7 +2130,7 @@ mod tests {
     #[test]
     fn enrollment_preserves_client_sample_labels_and_validates_shared_limit() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:initial-labels");
         let mut first = sample_input(&space, vec![1.0, 0.0]);
         first.capture_context.sample_label = Some("  First take  ".into());
@@ -2156,7 +2174,7 @@ mod tests {
     #[test]
     fn sample_label_update_preserves_unknown_capture_context_fields() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:future-context");
         let person = store
             .enroll_person(
@@ -2199,7 +2217,7 @@ mod tests {
         let space = test_space("sha256:sample-order");
         for _ in 0..20 {
             let dir = tempdir().unwrap();
-            let store = VoiceIdStore::open(dir.path());
+            let store = test_store(dir.path());
             let mut samples = vec![
                 sample_input(&space, vec![1.0, 0.0]),
                 sample_input(&space, vec![0.0, 1.0]),
@@ -2226,7 +2244,7 @@ mod tests {
     #[test]
     fn two_same_name_persons_remain_distinct_for_margin() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:b");
         let a = store
             .enroll_person(
@@ -2257,7 +2275,7 @@ mod tests {
     #[test]
     fn consent_revoke_purges_and_blocks_match() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:c");
         let person = store
             .enroll_person(
@@ -2286,7 +2304,7 @@ mod tests {
     #[test]
     fn empty_scope_disables_matcher() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space = test_space("sha256:d");
         store
             .enroll_person(
@@ -2306,7 +2324,7 @@ mod tests {
     #[test]
     fn needs_reenrollment_is_relative_to_active_space() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let space_a = test_space("sha256:space-a");
         let space_b = test_space("sha256:space-b");
         let person = store
@@ -2344,7 +2362,7 @@ mod tests {
     #[test]
     fn no_raw_audio_columns_exist() {
         let dir = tempdir().unwrap();
-        let store = VoiceIdStore::open(dir.path());
+        let store = test_store(dir.path());
         let conn = store.connection().unwrap();
         let mut stmt = conn
             .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
