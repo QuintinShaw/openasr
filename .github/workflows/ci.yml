@@ -47,7 +47,27 @@ jobs:
     outputs:
       delivery_only: ${{ steps.diff.outputs.delivery_only }}
       no_core: ${{ steps.diff.outputs.no_core }}
+      apple: ${{ steps.apple.outputs.runner }}
     steps:
+      # The local dispatcher renews a short lease. New runs use hosted Macs
+      # when it is offline. Routing is not a security boundary: use isolated,
+      # single-job VMs and require approval for all external contributors.
+      - id: apple
+        if: >-
+          github.repository == 'QuintinShaw/openasr' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.login == github.repository_owner))
+        env:
+          LEASE: ${{ vars.OPENASR_APPLE_LEASE }}
+        run: |
+          now=$(date +%s)
+          if [[ $LEASE =~ ^[1-9][0-9]{9}$ ]] && (( LEASE > now && LEASE <= now + 300 )); then
+            echo "runner=oa-mac-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v7
         id: checkout
         if: github.event_name == 'pull_request'
@@ -276,15 +296,19 @@ jobs:
   system-audio-macos:
     needs: inputs
     if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
-    runs-on: macos-latest
+    runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
       # The Linux gate (job `test`) compiles the Linux backend natively and
       # cross-checks Windows, but the macOS CoreAudio backend (the largest
       # system-audio module) had no compile coverage. Build + test it on a real
@@ -299,15 +323,19 @@ jobs:
     needs: inputs
     if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
     name: iOS compile gate (aarch64-apple-ios)
-    runs-on: macos-latest
+    runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
       # Phase 1: a compile-only gate for the iOS device build of the engine
       # crate -- no xcframework packaging, no app target. GitHub-hosted macOS
       # runners ship a full Xcode with the iphoneos SDK, so this exercises the
