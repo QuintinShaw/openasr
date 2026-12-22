@@ -145,6 +145,7 @@ pub(super) struct Stream {
     history_start: usize,
     pending_features: Vec<Vec<f32>>,
     blank_run: Vec<f32>,
+    pending_boundary: Option<(usize, f32)>,
     emitted: bool,
     pub(super) ids: Vec<u32>,
     pub(super) frames: Vec<usize>,
@@ -164,6 +165,7 @@ impl Stream {
             pending_features: Vec::new(),
             emitted: false,
             blank_run: Vec::new(),
+            pending_boundary: None,
             ids: vec![],
             frames: vec![],
             probabilities: vec![],
@@ -184,6 +186,7 @@ impl Stream {
         let next = framer.push(pcm, &mut emit)?;
         if finish {
             next.finish(emit)?;
+            self.flush_boundary();
         } else {
             self.framer = Some(next);
         }
@@ -225,21 +228,15 @@ impl Stream {
                 self.seen - self.history_start,
             )
             .map_err(|e| e.to_string())?;
-        let previous_labels = self.ids.len();
+        let mut labelled = false;
+        let mut labels = Vec::new();
         for frame in encoded.chunks_exact(640).take(valid) {
-            let mut emitted = false;
+            labels.clear();
             Self::decode_frame(&mut self.predictor, r, frame, canceled, |id, prob| {
-                self.ids.push(id);
-                self.frames.push(self.seen);
-                self.probabilities.push(prob);
-                emitted = true;
+                labels.push((id, prob));
             })?;
-            if emitted {
-                self.blank_run.clear();
-                self.emitted = true;
-            } else if !active {
-                self.blank_run.clear();
-            } else if self.emitted && self.prompt == 101 {
+            labelled |= !labels.is_empty();
+            if self.queue_prediction(&labels, active) {
                 // On language changes the predictor can stay blank despite
                 // sustained speech. Try only uncommitted encoder frames, with
                 // an empty label history. No acoustic frames are recomputed.
@@ -252,27 +249,14 @@ impl Stream {
                             replay.push((self.seen + 1 - RECOVERY_FRAMES + i, id, prob))
                         })?;
                     }
-                    self.blank_run.clear();
-                    if credible_recovery(&r.tokens, &replay)? {
-                        self.predictor = alt;
-                        for (index, id, prob) in replay {
-                            self.ids.push(id);
-                            self.frames.push(index);
-                            self.probabilities.push(prob);
-                        }
-                    }
+                    labelled |= self.finish_predictor_retry(&r.tokens, alt, &replay)?;
                 }
             }
             self.seen += 1;
         }
         // Never replay across a label, silence, an explicit language hint
         // or a short tail. The cheaper predictor-only attempt runs first.
-        if self.emitted
-            && self.prompt == 101
-            && active
-            && valid == WINDOW_FRAMES
-            && self.ids.len() == previous_labels
-        {
+        if self.emitted && self.prompt == 101 && active && valid == WINDOW_FRAMES && !labelled {
             self.pending_features.push(a);
             if self.pending_features.len() == RECOVERY_WINDOWS {
                 let accepted = self.recover_acoustic_context(r, canceled)?;
@@ -290,7 +274,7 @@ impl Stream {
         // the middle of a window. A rejected acoustic retry must keep
         // any trailing frames already queued for the next predictor retry.
         if accepted {
-            self.blank_run.clear();
+            self.clear_predictor_retry();
         }
     }
 
@@ -331,8 +315,80 @@ impl Stream {
         }
         Ok(accepted)
     }
-    pub(super) fn clear_uncommitted_frames(&mut self) {
+    fn emit(&mut self, frame: usize, id: u32, probability: f32) {
+        self.frames.push(frame);
+        self.ids.push(id);
+        self.probabilities.push(probability);
+    }
+
+    fn flush_boundary(&mut self) {
+        if let Some((at, probability)) = self.pending_boundary.take() {
+            self.emit(at, WORD_BOUNDARY, probability);
+        }
+    }
+
+    // A lone SentencePiece space is invisible until the next piece. Defer it
+    // across packets so a restart can recover speech just before the space
+    // without rewriting any committed text or moving token timestamps.
+    fn queue_prediction(&mut self, labels: &[(u32, f32)], active: bool) -> bool {
+        let eligible = active && self.emitted && self.prompt == 101;
+        if eligible {
+            if labels.is_empty() {
+                return true;
+            }
+            if let [(WORD_BOUNDARY, prob)] = labels
+                && self.pending_boundary.is_none()
+                && !self.blank_run.is_empty()
+            {
+                self.pending_boundary = Some((self.seen, *prob));
+                return true;
+            }
+        }
+        self.flush_boundary();
         self.blank_run.clear();
+        self.emitted |= !labels.is_empty();
+        for &(id, prob) in labels {
+            self.emit(self.seen, id, prob);
+        }
+        false
+    }
+
+    fn finish_predictor_retry(
+        &mut self,
+        tokens: &[String],
+        alt: Predictor,
+        replay: &[Label],
+    ) -> Result<bool, String> {
+        if let Some((at, _)) = self.pending_boundary {
+            // Require the same word start within one encoder window and
+            // independent evidence of continued speech after the boundary.
+            let aligned = matches!(replay, [(first, WORD_BOUNDARY, _), ..] if *first <= at && at - first < WINDOW_FRAMES);
+            let after = replay.partition_point(|&(frame, _, _)| frame <= at);
+            if !aligned || !credible_recovery(tokens, &replay[after..])? {
+                self.flush_boundary();
+                // Retain exactly the trailing blanks for the ordinary retry.
+                self.blank_run
+                    .drain(..(RECOVERY_FRAMES - (self.seen - at)) * 640);
+                return Ok(false);
+            }
+        } else if !credible_recovery(tokens, replay)? {
+            self.blank_run.clear();
+            return Ok(false);
+        }
+        self.clear_predictor_retry();
+        self.predictor = alt;
+        for &(frame, id, prob) in replay {
+            self.emit(frame, id, prob);
+        }
+        Ok(true)
+    }
+
+    fn clear_predictor_retry(&mut self) {
+        self.blank_run.clear();
+        self.pending_boundary = None;
+    }
+    pub(super) fn clear_uncommitted_frames(&mut self) {
+        self.clear_predictor_retry();
         self.pending_features.clear();
         self.emitted = false;
     }
@@ -370,7 +426,10 @@ fn sustained_signal(pcm: &[f32]) -> bool {
         .nth(1)
         .is_some()
 }
-fn credible_recovery(tokens: &[String], replay: &[(usize, u32, f32)]) -> Result<bool, String> {
+// Token 2 is validated as the standalone word marker at pack admission.
+const WORD_BOUNDARY: u32 = 2;
+type Label = (usize, u32, f32);
+fn credible_recovery(tokens: &[String], replay: &[Label]) -> Result<bool, String> {
     let mut visible = 0;
     let mut confident = 0;
     let mut last = None;
@@ -413,6 +472,89 @@ mod tests {
         assert!(!credible_recovery(&tokens, &[(1, 3, 0.8), (1, 4, 0.8), (2, 3, 0.1)]).unwrap());
         assert!(credible_recovery(&tokens, &[(1, 3, 0.8), (2, 4, 0.8), (3, 3, 0.1)]).unwrap());
     }
+    fn pending_space() -> Stream {
+        let mut s = Stream::new(None).unwrap();
+        assert!(!s.queue_prediction(&[(3, 0.9)], true));
+        s.blank_run.resize(10 * 640, 1.);
+        s.seen = 11;
+        assert!(s.queue_prediction(&[(WORD_BOUNDARY, 0.6)], true));
+        assert_eq!(s.ids, [3]);
+        s.blank_run.resize(RECOVERY_FRAMES * 640, 2.);
+        s.seen = RECOVERY_FRAMES;
+        s
+    }
+
+    #[test]
+    fn retry_keeps_original_frames_across_output_drains() {
+        let tokens = ["<unk>", "!", "▁", "a"].map(String::from);
+        for drain in [false, true] {
+            let mut s = pending_space();
+            if drain {
+                s.ids.clear();
+                s.frames.clear();
+                s.probabilities.clear();
+            }
+            let mut replay = [9, 9, 12, 15, 18].map(|f| (f, 3, 0.9));
+            replay[0].1 = WORD_BOUNDARY;
+            assert!(
+                s.finish_predictor_retry(&tokens, Predictor::default(), &replay)
+                    .unwrap()
+            );
+            s.flush_boundary();
+            let start = usize::from(!drain);
+            assert_eq!(&s.ids[start..], &[2, 3, 3, 3, 3]);
+            assert_eq!(&s.frames[start..], &[9, 9, 12, 15, 18]);
+            assert_eq!(&s.probabilities[start..], &[0.9; 5]);
+            assert!(s.blank_run.is_empty());
+        }
+    }
+
+    #[test]
+    fn rejected_boundary_retry_preserves_space_and_blank_suffix() {
+        let tokens = ["<unk>", "!", "▁", "a"].map(String::from);
+        for (start, id, frames) in [
+            (1, 2, [2, 3, 4]),
+            (9, 2, [9, 10, 11]),
+            (7, 2, [12, 13, 14]),
+            (12, 2, [13, 14, 15]),
+            (11, 3, [12, 13, 14]),
+        ] {
+            let mut s = pending_space();
+            let mut replay = vec![(start, id, 0.8)];
+            replay.extend(frames.map(|f| (f, 3, 0.9)));
+            assert!(
+                !s.finish_predictor_retry(&tokens, Predictor::default(), &replay)
+                    .unwrap()
+            );
+            assert_eq!(s.blank_run, vec![2.; 13 * 640]);
+            assert_eq!(s.ids, [3, WORD_BOUNDARY]);
+            assert_eq!(s.frames, [0, 11]);
+            assert_eq!(s.probabilities, [0.9, 0.6]);
+            assert!(s.pending_boundary.is_none());
+        }
+    }
+
+    #[test]
+    fn deferred_space_flushes_before_speech_or_silence_but_not_after_split() {
+        let mut s = pending_space();
+        assert!(!s.queue_prediction(&[(3, 0.7)], true));
+        assert_eq!(s.ids, [3, 2, 3]);
+        assert_eq!(s.frames, [0, 11, 24]);
+        let mut s = pending_space();
+        assert!(!s.queue_prediction(&[], false));
+        assert_eq!(s.ids, [3, 2]);
+        assert!(s.blank_run.is_empty());
+        let mut s = pending_space();
+        s.clear_uncommitted_frames();
+        s.flush_boundary();
+        assert_eq!(s.ids, [3]);
+        let mut s = Stream::new(Some("en")).unwrap();
+        s.emitted = true;
+        s.blank_run.resize(640, 0.);
+        assert!(!s.queue_prediction(&[(WORD_BOUNDARY, 0.8)], true));
+        assert_eq!(s.ids, [WORD_BOUNDARY]);
+    }
+
     #[test]
     fn rejected_restart_keeps_unaligned_predictor_tail() {
         for tail in 1..WINDOW_FRAMES {
