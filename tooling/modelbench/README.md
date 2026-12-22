@@ -32,4 +32,16 @@ Counters are per log, not additive. They may include different requests and cold
 - `summary PLAN --state DIR [--json | --details]` never runs measurements. Coverage counts candidates with intact measured records, including older fingerprints; valid evidence also requires current fingerprints and required fields. Comparison requires every declared peer. Before measuring, set `conditions.tolerance_rel` by metric from independent variability evidence (fractions; zero means strict). Changes invalidate prior jobs. Performance gaps count adverse metric/peer pairs beyond those bounds; without a bound, adverse differences are **unrated**, not confirmed regressions. Never use speed tolerance to waive quality gates. A transcript digest change is separate. Recorded time sums current job durations, not project elapsed time. No current evidence means unknown or incomplete, never project approval.
 - Optional local verification jobs: `check` is `Implementation`, `Quantization` or `Private delivery`. Supply actual evidence files and verifier code as `inputs`; require zero exit and a final `{"passed":true}` from the verifier. Do not use self-attestation. These jobs are outside coverage. Force fresh checks when external facts change; do not cache live visibility, signing or deployment actions. `summary ... --pr-json FILE --repo CHECKOUT` reads a local `gh pr view ... --json headRefOid,state,statusCheckRollup` snapshot. Use a fresh snapshot of the intended PR. CI is shown only for the clean matching PR head; a snapshot does not prove required approvals or target-branch integration.
 
-Keep the [qualification checks](../../docs/model-audits/README.md) separate. Run local tests with `python3 -B -m unittest discover -s tooling/modelbench`.
+## Hand off measurements without rerunning them
+
+A `quick` probe is for exploration. Before a formal run, match each planned case and reference to the [qualification evidence](../../docs/model-audits/README.md) you need. Record the build, pack and input identities, actual device, driver, execution conditions and measurement boundaries. Check one result for actual placement and fallback, quality, resource metrics and a distinct measurement log before scaling out. A requested backend or a transcript digest alone cannot supply these facts.
+
+Before releasing the machine, inspect the plan on the original host with its inputs still in place. For the example above, use a fresh output path:
+
+```sh
+python3 "$b" summary "$work/ab.json" --state results --json > "$work/summary.json"
+```
+
+Check `pending`, `pending_retests` and `unjudged` against the intended cases and peers. Preserve the plan, snapshot, relevant `record`, `stdout`, `stderr`, failure history and separate measurement evidence privately. Verify file digests after transfer. Recomputing on another host can mark records stale; the snapshot describes the original run, not eligibility for reuse on the new host. Reuse matching evidence, not the summary as a qualification result.
+
+Run local tests with `python3 -B -m unittest discover -s tooling/modelbench`.
