@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::ggml_runtime::GgmlCpuGraphBackend;
+use crate::models::parity::{TensorDiff, tensor_diff};
 
 use super::decoder_graph::{GraniteSpeechDecoderConfig, prefill_logits};
 use super::encoder_graph::{GraniteSpeechEncoderConfig, encode};
@@ -134,24 +135,6 @@ fn load_npy_f32(path: &Path) -> (Vec<usize>, Vec<f32>) {
     (shape, values)
 }
 
-fn diff(actual: &[f32], expected: &[f32]) -> (f32, f32) {
-    assert_eq!(actual.len(), expected.len(), "length mismatch");
-    let mut max = 0.0f32;
-    let mut sum = 0.0f64;
-    for (a, e) in actual.iter().zip(expected.iter()) {
-        let d = (a - e).abs();
-        max = max.max(d);
-        sum += d as f64;
-    }
-    (max, (sum / actual.len() as f64) as f32)
-}
-
-fn relative_max_diff(actual: &[f32], expected: &[f32]) -> f32 {
-    let (max, _) = diff(actual, expected);
-    let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    if scale > 0.0 { max / scale } else { max }
-}
-
 #[test]
 #[ignore = "requires local 4.6GB granite-speech-4.1-2b weights + golden fixtures under tmp/ (not committed)"]
 fn granite_speech_encoder_parity() {
@@ -192,8 +175,11 @@ fn granite_speech_encoder_parity() {
         vec![1, frames, config.hidden_dim],
         "golden mid shape"
     );
-    let (m_mid, mean_mid) = diff(&output.mid_block_out, &golden_mid);
-    let rel_mid = relative_max_diff(&output.mid_block_out, &golden_mid);
+    let TensorDiff {
+        max_abs: m_mid,
+        mean_abs: mean_mid,
+        relative_max: rel_mid,
+    } = tensor_diff(&output.mid_block_out, &golden_mid);
     println!(
         "mid_block_out (post layer 8, pre-CTC-tap): max {m_mid:.3e}  mean {mean_mid:.3e}  rel {rel_mid:.3e}"
     );
@@ -204,8 +190,11 @@ fn granite_speech_encoder_parity() {
         vec![1, frames, config.hidden_dim],
         "golden encoder_out shape"
     );
-    let (m_final, mean_final) = diff(&output.encoder_out, &golden_out);
-    let rel_final = relative_max_diff(&output.encoder_out, &golden_out);
+    let TensorDiff {
+        max_abs: m_final,
+        mean_abs: mean_final,
+        relative_max: rel_final,
+    } = tensor_diff(&output.encoder_out, &golden_out);
     println!("encoder_out: max {m_final:.3e}  mean {mean_final:.3e}  rel {rel_final:.3e}");
 
     assert!(
@@ -267,8 +256,11 @@ fn granite_speech_projector_parity() {
     assert_eq!(out_shape[1], output.tokens, "token count mismatch");
     assert_eq!(out_shape[2], output.dim, "dim mismatch");
 
-    let (m, mean) = diff(&output.projected, &golden_out);
-    let rel = relative_max_diff(&output.projected, &golden_out);
+    let TensorDiff {
+        max_abs: m,
+        mean_abs: mean,
+        relative_max: rel,
+    } = tensor_diff(&output.projected, &golden_out);
     println!("projector_out: max {m:.3e}  mean {mean:.3e}  rel {rel:.3e}");
 
     assert!(
@@ -353,8 +345,11 @@ fn granite_speech_decoder_prefill_parity() {
         vec![1, n_tokens, config.hidden_size],
         "golden hidden shape"
     );
-    let (m_hidden, mean_hidden) = diff(&output.hidden_out, &golden_hidden);
-    let rel_hidden = relative_max_diff(&output.hidden_out, &golden_hidden);
+    let TensorDiff {
+        max_abs: m_hidden,
+        mean_abs: mean_hidden,
+        relative_max: rel_hidden,
+    } = tensor_diff(&output.hidden_out, &golden_hidden);
     println!("hidden_out: max {m_hidden:.3e}  mean {mean_hidden:.3e}  rel {rel_hidden:.3e}");
 
     let (logits_shape, golden_logits) = load_npy_f32(&golden.join("decoder_logits.npy"));
@@ -363,8 +358,11 @@ fn granite_speech_decoder_prefill_parity() {
         vec![1, n_tokens, config.vocab_size],
         "golden logits shape"
     );
-    let (m_logits, mean_logits) = diff(&output.logits, &golden_logits);
-    let rel_logits = relative_max_diff(&output.logits, &golden_logits);
+    let TensorDiff {
+        max_abs: m_logits,
+        mean_abs: mean_logits,
+        relative_max: rel_logits,
+    } = tensor_diff(&output.logits, &golden_logits);
     println!("logits:     max {m_logits:.3e}  mean {mean_logits:.3e}  rel {rel_logits:.3e}");
 
     // Last-position top-10 by argmax-set agreement (order-sensitive logit
@@ -464,8 +462,11 @@ fn granite_speech_frontend_parity() {
         "element count mismatch"
     );
 
-    let (m, mean) = diff(&actual, &golden_features);
-    let rel = relative_max_diff(&actual, &golden_features);
+    let TensorDiff {
+        max_abs: m,
+        mean_abs: mean,
+        relative_max: rel,
+    } = tensor_diff(&actual, &golden_features);
     println!("== Granite Speech mel frontend parity ==");
     println!("frames {frames}: max {m:.3e}  mean {mean:.3e}  rel {rel:.3e}");
 

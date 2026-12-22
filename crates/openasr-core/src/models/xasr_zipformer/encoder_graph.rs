@@ -10139,24 +10139,6 @@ mod tests {
         sum / frames as f32
     }
 
-    /// Scale-invariant relative max diff: max abs elementwise diff normalized by
-    /// the reference's max magnitude, so the tolerance is independent of the
-    /// (arbitrary but shared) input's absolute scale.
-    fn xasr_relative_max_diff(actual: &[f32], expected: &[f32]) -> f32 {
-        assert_eq!(
-            actual.len(),
-            expected.len(),
-            "relative_max_diff length mismatch"
-        );
-        let max = actual
-            .iter()
-            .zip(expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max);
-        let scale = expected.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-        if scale > 0.0 { max / scale } else { max }
-    }
-
     /// Keep-quantized encoder pack-parity. Builds the ggml full encoder from each
     /// staged X-ASR pack (fp16/q8_0/q4_k) and compares their `encoder_out` on one
     /// shared, deterministic embed-rows input. fp16 binds `GGML_TYPE_F16` in-graph
@@ -10242,7 +10224,8 @@ mod tests {
             if quant == "fp16" {
                 if golden.exists() {
                     let expected = read_f32_file(&golden);
-                    let rel = xasr_relative_max_diff(&output.rows, &expected);
+                    let rel =
+                        crate::models::parity::tensor_diff(&output.rows, &expected).relative_max;
                     eprintln!(
                         "xasr encoder-from-pack fp16 vs golden: rel {rel:.3e}  (gate 1.5e-2)"
                     );
@@ -10269,7 +10252,7 @@ mod tests {
                 // gate for this rung.
                 let mean_frame_cosine =
                     xasr_mean_frame_cosine_similarity(&output.rows, &fp16_out, output.dim);
-                let rel = xasr_relative_max_diff(&output.rows, &fp16_out);
+                let rel = crate::models::parity::tensor_diff(&output.rows, &fp16_out).relative_max;
                 eprintln!(
                     "xasr encoder-from-pack {quant} vs fp16: mean-frame-cosine {mean_frame_cosine:.6}  (floor {XASR_Q4K_MEAN_FRAME_COSINE_FLOOR:.2}) [rel {rel:.3e}, not gated]"
                 );
@@ -10279,7 +10262,7 @@ mod tests {
                 );
             } else {
                 let tolerance = xasr_encoder_vs_fp16_rel_tolerance(quant);
-                let rel = xasr_relative_max_diff(&output.rows, &fp16_out);
+                let rel = crate::models::parity::tensor_diff(&output.rows, &fp16_out).relative_max;
                 eprintln!(
                     "xasr encoder-from-pack {quant} vs fp16: rel {rel:.3e}  (gate {tolerance:.1e})"
                 );
@@ -10358,12 +10341,7 @@ mod tests {
     }
 
     fn assert_max_abs_diff(name: &str, lhs: &[f32], rhs: &[f32], tolerance: f32) {
-        assert_eq!(lhs.len(), rhs.len(), "{name} length mismatch");
-        let diff = lhs
-            .iter()
-            .zip(rhs)
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0_f32, f32::max);
+        let diff = crate::models::parity::tensor_diff(lhs, rhs).max_abs;
         assert!(
             diff <= tolerance,
             "{name} max abs diff {diff} exceeds tolerance {tolerance}"

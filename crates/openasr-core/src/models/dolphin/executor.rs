@@ -1332,20 +1332,6 @@ mod tests {
         (shape, values)
     }
 
-    fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
-        assert_eq!(actual.len(), expected.len(), "length mismatch");
-        actual
-            .iter()
-            .zip(expected)
-            .fold(0.0f32, |m, (a, e)| m.max((a - e).abs()))
-    }
-
-    fn relative_max_diff(actual: &[f32], expected: &[f32]) -> f32 {
-        let max = max_abs_diff(actual, expected);
-        let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-        if scale > 0.0 { max / scale } else { max }
-    }
-
     /// Char-level edit distance (Levenshtein) over Unicode scalar values.
     fn char_edit_distance(a: &str, b: &str) -> usize {
         let a: Vec<char> = a.chars().collect();
@@ -1549,13 +1535,15 @@ mod tests {
             )
             .expect("encode");
 
-            let max = max_abs_diff(&output.encoder_out, &golden_out);
-            let rel = relative_max_diff(&output.encoder_out, &golden_out);
+            let diff = crate::models::parity::tensor_diff(&output.encoder_out, &golden_out);
+            let max = diff.max_abs;
+            let rel = diff.relative_max;
             let tolerance = encoder_from_pack_rel_tolerance(quant);
             let vs_fp16 = if quant == DolphinQuantizationMode::Fp16 {
                 0.0
             } else {
-                relative_max_diff(&output.encoder_out, &fp16_encoder_out)
+                crate::models::parity::tensor_diff(&output.encoder_out, &fp16_encoder_out)
+                    .relative_max
             };
             eprintln!(
                 "dolphin encoder-from-pack ({}): size {:.1}MB  max abs {max:.3e}  rel-vs-golden {rel:.3e}  (gate {tolerance:.1e})  rel-vs-fp16 {vs_fp16:.3e}  (gate {:.1e})",

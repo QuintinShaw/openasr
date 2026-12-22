@@ -54,6 +54,8 @@ pub(crate) mod pack_verifier;
 pub(crate) mod parakeet_ctc;
 pub(crate) mod parakeet_runtime_memory;
 pub mod parakeet_tdt;
+#[cfg(test)]
+mod parity;
 pub(crate) mod phrase_bias_decode;
 pub(crate) mod policy_resolved_aux_runtime;
 pub(crate) mod prepared_runtime_cache;
