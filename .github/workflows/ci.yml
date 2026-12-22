@@ -45,6 +45,9 @@ jobs:
     permissions:
       contents: read
     outputs:
+      skip_audio: ${{ steps.diff.outputs.skip_audio }}
+      skip_ios: ${{ steps.diff.outputs.skip_ios }}
+      skip_windows: ${{ steps.diff.outputs.skip_windows }}
       delivery_only: ${{ steps.diff.outputs.delivery_only }}
       no_core: ${{ steps.diff.outputs.no_core }}
       apple: ${{ steps.apple.outputs.runner }}
@@ -75,28 +78,15 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      # Compare the entire PR merge to its base. Missing parents, renamed
-      # inputs, or any uncertainty keep the normal checks enabled.
+      # Never publish partial skip decisions if selection fails.
       - id: diff
         if: steps.checkout.outcome == 'success'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          [[ $(git rev-parse HEAD^1) == "$BASE" && $(git rev-parse HEAD^2) == "$HEAD_SHA" ]] || exit 0
-          delta=(git diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- .
-            ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md'
-            ':(exclude,glob)tooling/release-manifest/*.py'
-            ':(exclude).github/workflows/deploy-catalog.yml'
-            ':(exclude).github/workflows/release-core.yml'
-            ':(exclude)scripts/deploy-catalog-edgeone.sh'
-            ':(exclude)scripts/finalize-core-release.sh')
-          if "${delta[@]}"; then
-            echo "delivery_only=true" >> "$GITHUB_OUTPUT"
-            echo "no_core=true" >> "$GITHUB_OUTPUT"
-          elif [[ $? == 1 ]] && "${delta[@]}" ':(exclude,glob)crates/openasr-cli/src/**/*.rs' ':(exclude,glob)skills/openasr/**/*.md'; then
-            echo "no_core=true" >> "$GITHUB_OUTPUT"
-          fi
+          decisions=$(bash .github/ci/platforms.sh) || exit 0
+          printf '%s\n' "$decisions" >> "$GITHUB_OUTPUT"
 
   parity:
     needs: inputs
@@ -172,6 +162,7 @@ jobs:
           python3 -m unittest discover -s tooling/family-regression -p 'test_*.py'
           python3 -m unittest discover -s tooling/longform -p '*_test.py'
           python3 -m unittest discover -s tooling/modelbench -p 'test_*.py'
+          python3 .github/ci/test_platforms.py
           python3 -m unittest discover -s tooling/release-manifest -p '*_test.py'
       - run: cargo clippy --all-targets -- -D warnings
       - uses: ./.github/actions/setup-cbindgen
@@ -228,7 +219,7 @@ jobs:
 
   windows-core-compile:
     needs: inputs
-    if: needs.inputs.outputs.delivery_only != 'true'
+    if: needs.inputs.outputs.skip_windows != 'true'
     name: Windows core compile gate
     env:
       # Keep check and test in distinct Cargo build trees. Setting dev debug
@@ -295,7 +286,7 @@ jobs:
 
   system-audio-macos:
     needs: inputs
-    if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'schedule' && needs.inputs.outputs.skip_audio != 'true'
     runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
     permissions:
       contents: read
@@ -321,7 +312,7 @@ jobs:
 
   ios-compile:
     needs: inputs
-    if: github.event_name != 'schedule' && needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'schedule' && needs.inputs.outputs.skip_ios != 'true'
     name: iOS compile gate (aarch64-apple-ios)
     runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
     permissions:
