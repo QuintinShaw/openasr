@@ -106,9 +106,11 @@ pub(super) fn audio_rows(frames: usize) -> usize {
     frames / 100 * 13 + (frames % 100).div_ceil(8)
 }
 
+// n_window_infer covers eight 100-frame chunks of 13 encoder rows each.
+pub(super) const WINDOW_CHUNKS: usize = 8;
+
 pub(super) fn mask_windows(mask: &mut [f32], width: usize, valid: usize) {
-    // n_window_infer = 800 frames, or eight chunks of 13 encoder rows.
-    const WINDOW: usize = 8 * 13;
+    const WINDOW: usize = WINDOW_CHUNKS * 13;
     for (i, row) in mask.chunks_exact_mut(width).enumerate() {
         let start = (i.min(valid - 1) / WINDOW) * WINDOW;
         row[..start].fill(f32::NEG_INFINITY);

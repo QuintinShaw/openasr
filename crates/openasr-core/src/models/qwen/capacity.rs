@@ -39,6 +39,11 @@ pub(crate) const QWEN3_DECODER_STATE_STREAMS:
     ),
 ];
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PLANNING_TOKENIZER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn plan_qwen3_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
@@ -51,6 +56,8 @@ pub(crate) fn plan_qwen3_decoder_state(
                     reason: error.to_string(),
                 },
             )?;
+    #[cfg(test)]
+    PLANNING_TOKENIZER_BUILDS.with(|count| count.set(count.get() + 1));
     let tokenizer =
         super::tokenizer::Qwen3AsrTokenizer::from_gguf_metadata(input.preflight.metadata.as_ref())
             .ok();

@@ -1406,24 +1406,13 @@ impl Qwen3AsrLayerKvCacheState {
         position: usize,
         row: &[f32],
     ) -> Result<(), String> {
-        for kv_head in 0..kv_heads {
-            let row_start = kv_head
-                .checked_mul(head_dim)
-                .ok_or_else(|| "qwen3-asr kv-cache q8 row indexing overflowed".to_string())?;
-            let row_end = row_start
-                .checked_add(head_dim)
-                .ok_or_else(|| "qwen3-asr kv-cache q8 row indexing overflowed".to_string())?;
-            let packed = GgmlKvElementType::Q8_0.quantize_rows_from_f32(
-                &row[row_start..row_end],
-                head_dim,
-                1,
-            )?;
-            if packed.len() != row_nbytes {
-                return Err(format!(
-                    "qwen3-asr kv-cache q8 row size mismatch: got {} expected {row_nbytes}",
-                    packed.len()
-                ));
-            }
+        // Heads are contiguous in a projected token but strided in the cache.
+        // Quantize them as independent rows in one call before scattering.
+        let packed = GgmlKvElementType::Q8_0.quantize_rows_from_f32(row, head_dim, kv_heads)?;
+        if row_nbytes == 0 || row_nbytes.checked_mul(kv_heads) != Some(packed.len()) {
+            return Err("qwen3-asr kv-cache q8 row size mismatch".to_string());
+        }
+        for (kv_head, head) in packed.chunks_exact(row_nbytes).enumerate() {
             let storage_start = kv_head
                 .checked_mul(max_positions)
                 .and_then(|base| base.checked_add(position))
@@ -1432,7 +1421,7 @@ impl Qwen3AsrLayerKvCacheState {
             let storage_end = storage_start
                 .checked_add(row_nbytes)
                 .ok_or_else(|| "qwen3-asr kv-cache q8 storage indexing overflowed".to_string())?;
-            storage[storage_start..storage_end].copy_from_slice(&packed);
+            storage[storage_start..storage_end].copy_from_slice(head);
         }
         Ok(())
     }
@@ -1926,6 +1915,15 @@ mod tests {
         let history = fork.full_history_storage().expect("history");
         let keys = history.keys_q8.expect("q8 keys");
         let row_nbytes = GgmlKvElementType::Q8_0.row_nbytes(head_dim).expect("row");
+        for (position, row) in [row0.as_slice(), row1.as_slice()].into_iter().enumerate() {
+            for (head, values) in row.chunks_exact(head_dim).enumerate() {
+                let reference = GgmlKvElementType::Q8_0
+                    .quantize_rows_from_f32(values, head_dim, 1)
+                    .unwrap();
+                let start = (head * fork.max_positions() + position) * row_nbytes;
+                assert_eq!(&keys[start..start + row_nbytes], reference);
+            }
+        }
         // Dequantize head0 position0 and compare to source within q8 tolerance.
         let packed0 = &keys[0..row_nbytes];
         let restored = dequantize_q8_0_rows(packed0, head_dim, 1).expect("dequant");

@@ -5131,7 +5131,7 @@ fn run_dispatch_once(
         )
         .map_err(|error| dispatch_error_to_backend(error.into(), execution_context))?;
     let decoder_state = dispatch
-        .plan_decoder_state(selected_family, &planning_input)
+        .plan_offline_decoder_state(selected_family, &planning_input)
         .map_err(|error| dispatch_error_to_backend(error, execution_context))?;
     let execution_request = GgmlAsrExecutionViewRequest {
         decoder_state,

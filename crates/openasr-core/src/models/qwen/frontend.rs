@@ -202,20 +202,31 @@ fn project_power_spectrogram_to_mels_time(
             .checked_mul(frame_count)
             .ok_or(Qwen3AsrMelFrontendError::FrameCountOverflow)?
     ];
-    for frame_idx in 0..frame_count {
-        let power_row = &power_spectrogram[frame_idx * fft_bins..(frame_idx + 1) * fft_bins];
-        for mel_idx in 0..n_mels {
-            let mut sum = 0.0_f64;
-            for (freq_idx, power) in power_row.iter().enumerate() {
-                // GGUF stores this tensor as ggml ne=[n_mels, n_freqs], so
-                // contiguous memory is freq-major with mels as the inner axis.
-                let filter_idx = freq_idx
-                    .checked_mul(n_mels)
-                    .and_then(|value| value.checked_add(mel_idx))
-                    .ok_or(Qwen3AsrMelFrontendError::FrameCountOverflow)?;
-                sum += f64::from(*power) * f64::from(mel_filters[filter_idx]);
+    if mel_values.is_empty() || fft_bins == 0 {
+        return Ok(mel_values);
+    }
+    // GGUF is frequency-major. Gather each triangular band's few nonzero
+    // weights once, preserving frequency order and f64 accumulation. Keep
+    // zero products for non-finite spectra (e.g. infinity * 0 is NaN).
+    let finite = power_spectrogram.iter().all(|x| x.is_finite());
+    let mut band = Vec::new();
+    for (mel_idx, output) in mel_values.chunks_exact_mut(frame_count).enumerate() {
+        band.clear();
+        for (bin, weights) in mel_filters.chunks_exact(n_mels).enumerate() {
+            let weight = weights[mel_idx];
+            if weight != 0.0 || !finite {
+                band.push((bin, f64::from(weight)));
             }
-            mel_values[mel_idx * frame_count + frame_idx] = sum as f32;
+        }
+        for (value, row) in output
+            .iter_mut()
+            .zip(power_spectrogram.chunks_exact(fft_bins))
+        {
+            let mut sum = 0.0_f64;
+            for &(bin, weight) in &band {
+                sum += f64::from(row[bin]) * weight;
+            }
+            *value = sum as f32;
         }
     }
     Ok(mel_values)
@@ -262,6 +273,24 @@ mod tests {
             qwen3_mel_features_from_prepared_audio(&prepared, &plan).expect("mel features");
         assert_eq!(features.n_frames, 20);
         assert_eq!(features.data.len(), n_mels * 20);
+    }
+
+    #[test]
+    fn sparse_projection_matches_dense_with_empty_bands_and_gaps() {
+        let filters = [0.0, 0.5, 0.0, 0.0, 0.0, 0.25, 0.0, 0.125, 0.0];
+        for last in [7.25, f32::INFINITY] {
+            let power = [1.0, 2.0, 3.0, 4.5, 6.0, last];
+            let actual = project_power_spectrogram_to_mels_time(&power, 2, 3, &filters, 3).unwrap();
+            for mel in 0..3 {
+                for (frame, row) in power.chunks_exact(3).enumerate() {
+                    let expected = (0..3).fold(0.0_f64, |sum, bin| {
+                        sum + f64::from(row[bin]) * f64::from(filters[bin * 3 + mel])
+                    }) as f32;
+                    let value = actual[mel * 2 + frame];
+                    assert!(value == expected || (value.is_nan() && expected.is_nan()));
+                }
+            }
+        }
     }
 
     #[test]

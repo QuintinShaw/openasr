@@ -329,6 +329,61 @@ impl Qwen3AsrAudioEncoderRuntime {
         mel_features: &Qwen3AsrMelFeatures,
     ) -> Result<Qwen3AsrAudioEncoderOutput, Qwen3AsrAudioEncoderError> {
         validate_mel_features(metadata, mel_features)?;
+        // Changing the graph shape can change CPU kernel rounding even when
+        // attention is masked. On x86-64 this changed Q4 punctuation. Keep
+        // the original graph outside the validated Apple Silicon CPU path.
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || metadata.audio_start_token_id != super::rumble::AUDIO_START
+            || self.runner.backend_kind() != GgmlCpuGraphBackend::Cpu
+            || rumble_window_frames(mel_features.n_frames) == mel_features.n_frames
+        {
+            return self.encode_window(weights, metadata, mel_features);
+        }
+
+        self.encode_rumble_windows(weights, metadata, mel_features)
+    }
+
+    fn encode_rumble_windows(
+        &mut self,
+        weights: &Qwen3AsrAudioEncoderWeights,
+        metadata: Qwen3AsrExecutionMetadata,
+        mel_features: &Qwen3AsrMelFeatures,
+    ) -> Result<Qwen3AsrAudioEncoderOutput, Qwen3AsrAudioEncoderError> {
+        // Rumble attention cannot cross an eight-chunk boundary. Split after
+        // global mel normalization, not at the PCM boundary, so the STFT and
+        // per-chunk positions are unchanged. Keep the attention mask even
+        // when a short tail shares the last graph with a complete window.
+        let row_count = super::rumble::audio_rows(mel_features.n_frames);
+        let output_len = row_count
+            .checked_mul(metadata.llm_d_model)
+            .ok_or(Qwen3AsrAudioEncoderError::ShapeOverflow)?;
+        let mut rows = Vec::with_capacity(output_len);
+        let mut window = Qwen3AsrMelFeatures {
+            n_mels: mel_features.n_mels,
+            n_frames: 0,
+            data: Vec::new(),
+        };
+        let mut start = 0;
+        while start < mel_features.n_frames {
+            window.n_frames = rumble_window_frames(mel_features.n_frames - start);
+            window.data.clear();
+            for mel in mel_features.data.chunks_exact(mel_features.n_frames) {
+                window
+                    .data
+                    .extend_from_slice(&mel[start..start + window.n_frames]);
+            }
+            rows.extend(self.encode_window(weights, metadata, &window)?.rows);
+            start += window.n_frames;
+        }
+        Ok(Qwen3AsrAudioEncoderOutput { row_count, rows })
+    }
+
+    fn encode_window(
+        &mut self,
+        weights: &Qwen3AsrAudioEncoderWeights,
+        metadata: Qwen3AsrExecutionMetadata,
+        mel_features: &Qwen3AsrMelFeatures,
+    ) -> Result<Qwen3AsrAudioEncoderOutput, Qwen3AsrAudioEncoderError> {
         let profile_started = env_var_truthy(QWEN3_ENCODER_PROFILE_ENV).then(Instant::now);
         let chunked_mel = pack_mel_into_chunked_layout(mel_features)?;
         if metadata.audio_d_model == 0 || !metadata.audio_d_model.is_multiple_of(2) {
@@ -355,7 +410,7 @@ impl Qwen3AsrAudioEncoderRuntime {
 
         let loaded = self.loaded.as_ref();
 
-        // Resident encoder weights (conv stem, every 1D norm/bias, and any 2D
+        // Resident encoder weights (conv stem, unbound 1D norms/biases, and any 2D
         // projection the runtime pack did not materialize for a zero-copy bind)
         // live in a WEIGHTS-usage arena buffer instead of per-call graph-input
         // leaves. ggml's multi-backend scheduler only offloads an op to the
@@ -370,10 +425,16 @@ impl Qwen3AsrAudioEncoderRuntime {
             .runner
             .start_static_tensor_arena(qwen_audio_encoder_arena_context_bytes(weights))
             .map_err(build_err("static_tensor_arena"))?;
-        let resident =
-            build_qwen_audio_resident_weights(&mut arena, weights, loaded, metadata.audio_d_model)?;
-
+        let direct = use_direct_audio_weights(metadata.audio_start_token_id, self.graph_lane());
         let mut graph = self.runner.start_graph();
+        let resident = build_qwen_audio_resident_weights(
+            &mut arena,
+            &graph,
+            weights,
+            loaded,
+            metadata.audio_d_model,
+            direct,
+        )?;
 
         let mut output = encode_qwen3_audio_embeddings_with_graph(
             &mut graph,
@@ -412,10 +473,8 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
     profile_started: Option<Instant>,
 ) -> Result<Qwen3AsrAudioEncoderOutput, Qwen3AsrAudioEncoderError> {
     // Per-call graph inputs: the mel features plus the per-chunk-derived
-    // positional embedding and attention mask. Every weight is already resident
-    // in the arena's WEIGHTS-usage buffer (see
-    // `build_qwen_audio_resident_weights`), so weights carry no `set_input` and
-    // are referenced through `resident`.
+    // positional embedding and attention mask. Weights are bound from the
+    // loaded pack or the arena and are not graph inputs.
     let mel = graph
         .new_tensor_4d_f32(
             chunked_mel.chunk_frames,
@@ -440,9 +499,27 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
             .set_input(tensor)
             .map_err(build_err("ggml_set_input(audio_input)"))?;
     }
+    // With all weights bound from the pack, put the generated timescales in
+    // the graph's admitted input buffer instead of allocating a separate arena.
+    let timescales = match resident.positional_inverse_timescales {
+        Some(tensor) => tensor,
+        None => {
+            let tensor = graph
+                .new_tensor_2d_f32(
+                    1,
+                    metadata.audio_d_model / 2,
+                    "qwen_audio_position_inverse_timescales",
+                )
+                .map_err(build_err("qwen_audio_position_inverse_timescales"))?;
+            graph
+                .set_input(tensor)
+                .map_err(build_err("ggml_set_input(timescales)"))?;
+            tensor
+        }
+    };
     let positional_tensor = build_sinusoidal_position_encoding_graph(
         graph,
-        resident.positional_inverse_timescales,
+        timescales,
         position_tensor,
         metadata.audio_d_model / 2,
         chunked_mel.chunk_output_frames,
@@ -622,9 +699,15 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
         .prepare_outputs_for_upload(&[state])
         .map_err(build_err("ggml_prepare_outputs(audio_encoder_out)"))?;
 
-    // Only the genuine per-call inputs are uploaded here; every weight already
-    // resides in the arena's WEIGHTS-usage buffer (uploaded once in
-    // `build_qwen_audio_resident_weights`).
+    if resident.positional_inverse_timescales.is_none() {
+        graph
+            .set_f32_slice(
+                timescales,
+                &half_split_position_inverse_timescales(metadata.audio_d_model),
+                "qwen_audio_position_inverse_timescales",
+            )
+            .map_err(build_err("upload_qwen_audio_position_inverse_timescales"))?;
+    }
     graph
         .set_f32_slice(mel, &chunked_mel.values, "qwen_audio_mel")
         .map_err(|source| Qwen3AsrAudioEncoderError::GraphExecutionFailed {
@@ -691,6 +774,18 @@ struct AudioLayerGraphTensors<'a> {
     ffn_up_bias: crate::ggml_runtime::GgmlCpuTensor<'a>,
     ffn_down_weight: crate::ggml_runtime::GgmlCpuTensor<'a>,
     ffn_down_bias: crate::ggml_runtime::GgmlCpuTensor<'a>,
+}
+
+// Isolating a one- or two-chunk tail changes quantized CPU encoder
+// numerics (13 or 26 rows). Keep it attached to the preceding window;
+// only split at complete attention boundaries, never inside a window.
+fn rumble_window_frames(remaining: usize) -> usize {
+    const WINDOW: usize = super::rumble::WINDOW_CHUNKS * QWEN3_AUDIO_CHUNK_FRAMES;
+    if remaining <= WINDOW + 2 * QWEN3_AUDIO_CHUNK_FRAMES {
+        remaining
+    } else {
+        WINDOW
+    }
 }
 
 fn validate_mel_features(
@@ -1061,7 +1156,7 @@ fn run_audio_encoder_layer<'a>(
 /// the same arena). Only the per-call mel/positional/mask leaves are graph
 /// inputs; every field here is offload-eligible for the ggml scheduler.
 struct QwenAudioResidentTensors<'a> {
-    positional_inverse_timescales: GgmlCpuTensor<'a>,
+    positional_inverse_timescales: Option<GgmlCpuTensor<'a>>,
     conv1_weight: GgmlCpuTensor<'a>,
     conv1_bias: GgmlCpuTensor<'a>,
     conv2_weight: GgmlCpuTensor<'a>,
@@ -1093,23 +1188,31 @@ fn qwen_audio_encoder_arena_context_bytes(weights: &Qwen3AsrAudioEncoderWeights)
     GgmlCpuGraphConfig::metadata_context_bytes(count)
 }
 
+fn use_direct_audio_weights(audio_start: u32, lane: (GgmlCpuGraphBackend, bool)) -> bool {
+    audio_start == super::rumble::AUDIO_START && lane == (GgmlCpuGraphBackend::Gpu, false)
+}
+
 /// Collects `(arena handle, host f32 slice, label)` uploads while every arena
 /// tensor is allocated, then flushes them once. Allocation MUST precede the
 /// arena's first upload (the first `set_f32_slice` freezes further creation),
 /// so callers allocate every tensor first and call [`Self::upload`] last. This
 /// is the qwen audio-encoder analogue of dolphin's `WeightBuilder`.
 struct QwenAudioArenaBuilder<'w> {
+    direct_pack: Option<&'w GgmlLoadedWeightContext>,
     uploads: Vec<(GgmlStaticTensor, &'w [f32], &'static str)>,
 }
 
 impl<'w> QwenAudioArenaBuilder<'w> {
-    fn new() -> Self {
+    fn new(direct_pack: Option<&'w GgmlLoadedWeightContext>) -> Self {
         Self {
+            direct_pack,
             uploads: Vec::new(),
         }
     }
 
-    /// A 1D norm/bias: always an f32 arena tensor.
+    /// Direct GPU packs already contain the unmodified f32 norms and biases.
+    /// Avoid a separate device transfer per vector; keep converted weights
+    /// and unavailable bindings on the original arena upload path.
     fn arena_1d<'a>(
         &mut self,
         arena: &GgmlStaticTensorArena,
@@ -1123,6 +1226,13 @@ impl<'w> QwenAudioArenaBuilder<'w> {
                 reason: "expected rank-1 tensor".to_string(),
             });
         }
+        if tensor.dims[0] == tensor.values.len() as u64
+            && let Some(vector) = self
+                .direct_pack
+                .and_then(|context| context.f32_vector(&tensor.name, tensor.values.len()))
+        {
+            return Ok(vector.as_graph_tensor());
+        }
         let handle = arena
             .new_tensor_1d_f32(tensor.dims[0] as usize, step)
             .map_err(build_err(step))?;
@@ -1130,10 +1240,12 @@ impl<'w> QwenAudioArenaBuilder<'w> {
         Ok(arena.graph_tensor(handle))
     }
 
-    /// A rank-4 conv kernel: always an f32 arena tensor.
+    /// Widen native half kernels on-device to keep the convolution input f32
+    /// without transferring a dequantized host copy on each request.
     fn arena_4d<'a>(
         &mut self,
         arena: &GgmlStaticTensorArena,
+        graph: &crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
         tensor: &'w F32Tensor,
         step: &'static str,
     ) -> Result<GgmlCpuTensor<'a>, Qwen3AsrAudioEncoderError> {
@@ -1143,6 +1255,17 @@ impl<'w> QwenAudioArenaBuilder<'w> {
                 shape: render_shape(&tensor.dims),
                 reason: "expected rank-4 tensor".to_string(),
             });
+        }
+        if let Some(kernel) = self.direct_pack.and_then(|pack| {
+            pack.tensor_with_layout(
+                &tensor.name,
+                crate::ggml_runtime::GGML_TYPE_F16,
+                &tensor.dims,
+            )
+        }) {
+            return graph
+                .cast(kernel.as_graph_tensor(), crate::ggml_runtime::GGML_TYPE_F32)
+                .map_err(build_err(step));
         }
         let handle = arena
             .new_tensor_4d_f32(
@@ -1211,7 +1334,7 @@ impl<'w> QwenAudioArenaBuilder<'w> {
 
 /// Allocate every resident encoder weight in the arena and upload it once,
 /// returning the graph-tensor handles the forward graph references. The conv
-/// stem and all 1D norms/biases f32-upload into the WEIGHTS-usage arena buffer;
+/// stem and unbound norms/biases f32-upload into the WEIGHTS-usage arena buffer;
 /// the 2D projections bind zero-copy from the mmap'd pack when present (only
 /// falling back to an arena upload when the pack did not materialize them). This
 /// is what lets the ggml scheduler offload the encoder front instead of pinning
@@ -1219,12 +1342,16 @@ impl<'w> QwenAudioArenaBuilder<'w> {
 /// upload-once) build.
 fn build_qwen_audio_resident_weights<'a>(
     arena: &mut GgmlStaticTensorArena,
+    graph: &crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
     weights: &Qwen3AsrAudioEncoderWeights,
     loaded: Option<&GgmlLoadedWeightContext>,
     audio_d_model: usize,
+    direct: bool,
 ) -> Result<QwenAudioResidentTensors<'a>, Qwen3AsrAudioEncoderError> {
-    let mut builder = QwenAudioArenaBuilder::new();
-    let positional_inverse_timescales = arena
+    let mut builder = QwenAudioArenaBuilder::new(if direct { loaded } else { None });
+    // Declaration alone does not allocate a backend buffer. Keep the original
+    // arena layout for any path that still needs a host weight upload.
+    let handle = arena
         .new_tensor_2d_f32(
             1,
             audio_d_model / 2,
@@ -1232,11 +1359,11 @@ fn build_qwen_audio_resident_weights<'a>(
         )
         .map_err(build_err("qwen_audio_position_inverse_timescales"))?;
 
-    let conv1_weight = builder.arena_4d(arena, &weights.conv1_weight, "conv1_weight")?;
+    let conv1_weight = builder.arena_4d(arena, graph, &weights.conv1_weight, "conv1_weight")?;
     let conv1_bias = builder.arena_1d(arena, &weights.conv1_bias, "conv1_bias")?;
-    let conv2_weight = builder.arena_4d(arena, &weights.conv2_weight, "conv2_weight")?;
+    let conv2_weight = builder.arena_4d(arena, graph, &weights.conv2_weight, "conv2_weight")?;
     let conv2_bias = builder.arena_1d(arena, &weights.conv2_bias, "conv2_bias")?;
-    let conv3_weight = builder.arena_4d(arena, &weights.conv3_weight, "conv3_weight")?;
+    let conv3_weight = builder.arena_4d(arena, graph, &weights.conv3_weight, "conv3_weight")?;
     let conv3_bias = builder.arena_1d(arena, &weights.conv3_bias, "conv3_bias")?;
     let conv_out_weight =
         builder.loaded_or_arena_2d(arena, loaded, &weights.conv_out_weight, "conv_out_weight")?;
@@ -1265,17 +1392,22 @@ fn build_qwen_audio_resident_weights<'a>(
         )?);
     }
 
-    builder.upload(arena)?;
-    arena
-        .set_f32_slice(
-            positional_inverse_timescales,
-            &half_split_position_inverse_timescales(audio_d_model),
-            "qwen_audio_position_inverse_timescales",
-        )
-        .map_err(build_err("upload_qwen_audio_position_inverse_timescales"))?;
+    let positional_inverse_timescales = if direct && builder.uploads.is_empty() {
+        None
+    } else {
+        builder.upload(arena)?;
+        arena
+            .set_f32_slice(
+                handle,
+                &half_split_position_inverse_timescales(audio_d_model),
+                "qwen_audio_position_inverse_timescales",
+            )
+            .map_err(build_err("upload_qwen_audio_position_inverse_timescales"))?;
+        Some(arena.graph_tensor(handle))
+    };
 
     Ok(QwenAudioResidentTensors {
-        positional_inverse_timescales: arena.graph_tensor(positional_inverse_timescales),
+        positional_inverse_timescales,
         conv1_weight,
         conv1_bias,
         conv2_weight,
@@ -1296,8 +1428,8 @@ fn build_qwen_audio_resident_weights<'a>(
 
 /// Build one audio layer's arena-resident graph tensors. The 2D projection
 /// weights (`attn_{q,k,v,out}`, `ffn_{up,down}`) bind zero-copy from `loaded`
-/// (mmap'd pack, native q8/f16) when present; everything else (norms/biases, and
-/// any unmaterialized projection) f32-uploads into the arena. All handles are
+/// (mmap'd pack, native q8/f16) when present. Unbound projections and vectors
+/// use f32 uploads into the arena. The upload handles are
 /// collected into `builder` and uploaded once by the caller.
 fn build_audio_layer_tensors<'a, 'w>(
     arena: &GgmlStaticTensorArena,
@@ -1463,6 +1595,94 @@ fn render_shape(dims: &[u64]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_audio_weights_require_rumble_and_unscheduled_gpu() {
+        use GgmlCpuGraphBackend::{Cpu, Gpu, Metal};
+        let start = super::super::rumble::AUDIO_START;
+        assert!(use_direct_audio_weights(start, (Gpu, false)));
+        assert!(!use_direct_audio_weights(start, (Gpu, true)));
+        assert!(!use_direct_audio_weights(start, (Cpu, false)));
+        assert!(!use_direct_audio_weights(start, (Metal, false)));
+        assert!(!use_direct_audio_weights(start + 1, (Gpu, false)));
+    }
+
+    #[test]
+    fn direct_audio_weights_match_arena_uploads() {
+        use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, write_gguf_file_v0};
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        let services = test_native_execution_services();
+        let _guard = install_native_execution_services(&services);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audio.gguf");
+        let kernel = F32Tensor {
+            name: "kernel".into(),
+            dims: vec![2, 1, 1, 1],
+            values: vec![1.0, -2.0],
+        };
+        let bias = F32Tensor {
+            name: "bias".into(),
+            dims: vec![2],
+            values: vec![0.5, 3.0],
+        };
+        write_gguf_file_v0(
+            &path,
+            &Default::default(),
+            &[
+                GgufWriteTensor {
+                    name: kernel.name.clone(),
+                    dims: kernel.dims.clone(),
+                    tensor_type: GgufWriteTensorType::F16,
+                    data: vec![0, 0x3c, 0, 0xc0],
+                },
+                GgufWriteTensor {
+                    name: bias.name.clone(),
+                    dims: bias.dims.clone(),
+                    tensor_type: GgufWriteTensorType::F32,
+                    data: bias.values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                },
+            ],
+        )
+        .unwrap();
+        let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let loaded = runner.load_gguf_weight_context(&source).unwrap();
+        for (pack, expected) in [(None, 2), (Some(&loaded), 0)] {
+            let mut arena = runner
+                .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(3))
+                .unwrap();
+            let mut graph = runner.start_graph();
+            let mut builder = QwenAudioArenaBuilder::new(pack);
+            let x = builder.arena_4d(&arena, &graph, &kernel, "kernel").unwrap();
+            let y = builder.arena_1d(&arena, &bias, "bias").unwrap();
+            assert_eq!(builder.uploads.len(), expected);
+            builder.upload(&mut arena).unwrap();
+            let sum = graph.add(x, y).unwrap();
+            assert_eq!(graph.compute_output_f32(sum, 2).unwrap(), [1.5, 1.0]);
+        }
+    }
+
+    #[test]
+    fn rumble_window_keeps_small_cpu_tails_attached() {
+        for (frames, expected) in [
+            (800, &[800][..]),
+            (801, &[801]),
+            (1000, &[1000]),
+            (1001, &[800, 201]),
+            (1601, &[800, 801]),
+            (1800, &[800, 1000]),
+            (1801, &[800, 800, 201]),
+        ] {
+            let mut remaining = frames;
+            for &size in expected {
+                assert_eq!(rumble_window_frames(remaining), size);
+                remaining -= size;
+            }
+            assert_eq!(remaining, 0);
+        }
+    }
 
     #[test]
     fn chunked_mel_layout_pads_trailing_partial_chunk_with_zeroes() {
@@ -1746,6 +1966,38 @@ mod tests {
 
         assert!(!output.rows.is_empty());
         assert_eq!(output.rows.len(), output.row_count * metadata.llm_d_model);
+        if metadata.audio_start_token_id == super::super::rumble::AUDIO_START {
+            // Compare against the pre-split graph with all attention masks.
+            let fixture = |frames: usize| Qwen3AsrMelFeatures {
+                n_mels: metadata.n_mels,
+                n_frames: frames,
+                data: (0..metadata.n_mels)
+                    .flat_map(|band| {
+                        (0..frames).map(move |t| ((band * 17 + t * 3) % 97) as f32 / 97.0)
+                    })
+                    .collect(),
+            };
+            for frames in [801, 1001, 1601, 1799, 1801] {
+                let input = fixture(frames);
+                let masked = runtime.encode_window(&weights, metadata, &input).unwrap();
+                let windowed = runtime
+                    .encode_rumble_windows(&weights, metadata, &input)
+                    .unwrap();
+                assert_eq!(masked.row_count, windowed.row_count);
+                assert_eq!(masked.rows.len(), windowed.rows.len());
+                let mut peak = 0.0_f32;
+                for (i, (&actual, &expected)) in windowed.rows.iter().zip(&masked.rows).enumerate()
+                {
+                    let error = (actual - expected).abs() / expected.abs().max(1.0);
+                    assert!(
+                        error <= 1e-4,
+                        "frames={frames} index={i}: {actual} vs {expected}"
+                    );
+                    peak = peak.max(error);
+                }
+                eprintln!("masked comparison frames={frames} peak={peak:?}");
+            }
+        }
         let mut max_abs = 0.0_f32;
         for &value in &output.rows {
             assert!(
