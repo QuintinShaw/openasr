@@ -1,12 +1,15 @@
 name: CI
 
 on:
-  # Normal changes are validated by their pull_request run. The only direct
-  # main commit allowed by RELEASING.md is the version bump, so keep a narrow
-  # push trigger for that commit without double-billing every merged PR.
+  # PR merge-ref caches are not shared with sibling PRs. Seed main on CI
+  # changes and refresh the two expensive dependency caches after eviction.
+  # Keep the original version-bump gate; don't repeat CI on every merge.
+  schedule:
+    - cron: "37 13 * * *"
   push:
     branches: [main]
     paths:
+      - ".github/workflows/ci.yml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "tooling/system-audio-check/Cargo.lock"
@@ -21,7 +24,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'schedule' && 'warm' || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -42,9 +45,32 @@ jobs:
     permissions:
       contents: read
     outputs:
+      skip_audio: ${{ steps.diff.outputs.skip_audio }}
+      skip_ios: ${{ steps.diff.outputs.skip_ios }}
+      skip_windows: ${{ steps.diff.outputs.skip_windows }}
       delivery_only: ${{ steps.diff.outputs.delivery_only }}
       no_core: ${{ steps.diff.outputs.no_core }}
+      apple: ${{ steps.apple.outputs.runner }}
     steps:
+      # The local dispatcher renews a short lease. New runs use hosted Macs
+      # when it is offline. Routing is not a security boundary: use isolated,
+      # single-job VMs and require approval for all external contributors.
+      - id: apple
+        if: >-
+          github.repository == 'QuintinShaw/openasr' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            github.event.pull_request.user.login == github.repository_owner))
+        env:
+          LEASE: ${{ vars.OPENASR_APPLE_LEASE }}
+        run: |
+          now=$(date +%s)
+          if [[ $LEASE =~ ^[1-9][0-9]{9}$ ]] && (( LEASE > now && LEASE <= now + 300 )); then
+            echo "runner=oa-mac-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v7
         id: checkout
         if: github.event_name == 'pull_request'
@@ -52,28 +78,15 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      # Compare the entire PR merge to its base. Missing parents, renamed
-      # inputs, or any uncertainty keep the normal checks enabled.
+      # Never publish partial skip decisions if selection fails.
       - id: diff
         if: steps.checkout.outcome == 'success'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          [[ $(git rev-parse HEAD^1) == "$BASE" && $(git rev-parse HEAD^2) == "$HEAD_SHA" ]] || exit 0
-          delta=(git diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- .
-            ':(exclude,glob)*.md' ':(exclude,glob)docs/**/*.md'
-            ':(exclude,glob)tooling/release-manifest/*.py'
-            ':(exclude).github/workflows/deploy-catalog.yml'
-            ':(exclude).github/workflows/release-core.yml'
-            ':(exclude)scripts/deploy-catalog-edgeone.sh'
-            ':(exclude)scripts/finalize-core-release.sh')
-          if "${delta[@]}"; then
-            echo "delivery_only=true" >> "$GITHUB_OUTPUT"
-            echo "no_core=true" >> "$GITHUB_OUTPUT"
-          elif [[ $? == 1 ]] && "${delta[@]}" ':(exclude,glob)crates/openasr-cli/src/**/*.rs' ':(exclude,glob)skills/openasr/**/*.md'; then
-            echo "no_core=true" >> "$GITHUB_OUTPUT"
-          fi
+          decisions=$(bash .github/ci/platforms.sh) || exit 0
+          printf '%s\n' "$decisions" >> "$GITHUB_OUTPUT"
 
   parity:
     needs: inputs
@@ -87,6 +100,7 @@ jobs:
   # Each job gets its own rust-cache shared-key so they restore/save
   # independent caches and don't clobber each other's incremental artifacts.
   lint:
+    if: github.event_name != 'schedule'
     name: Rust lint (fmt, clippy, catalog, python)
     runs-on: ubuntu-latest
     container:
@@ -147,6 +161,8 @@ jobs:
           python3 -m unittest discover -s tooling/public-hf-e2e -p 'test_*.py'
           python3 -m unittest discover -s tooling/family-regression -p 'test_*.py'
           python3 -m unittest discover -s tooling/longform -p '*_test.py'
+          python3 -m unittest discover -s tooling/modelbench -p 'test_*.py'
+          python3 .github/ci/test_platforms.py
           python3 -m unittest discover -s tooling/release-manifest -p '*_test.py'
       - run: cargo clippy --all-targets -- -D warnings
       - uses: ./.github/actions/setup-cbindgen
@@ -157,6 +173,9 @@ jobs:
     needs: inputs
     if: needs.inputs.outputs.delivery_only != 'true'
     name: Rust test (nextest, doctests, sys-audio)
+    env:
+      # Omit symbols, not debug assertions or overflow checks.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/quintinshaw/openasr-ci-linux@sha256:8ddcfdea6a758bab0c14a9108de9b3876d23f44bcf815db109593b370f8b1c29
@@ -178,7 +197,11 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test
+          shared-key: test-${{ hashFiles('.github/ci/linux-build-env.lock') }}
+          cache-bin: false
+          workspaces: |
+            .
+            tooling/system-audio-check
       - name: Desktop system-audio backend gate
         run: |
           cargo fmt --check --manifest-path tooling/system-audio-check/Cargo.toml
@@ -196,8 +219,13 @@ jobs:
 
   windows-core-compile:
     needs: inputs
-    if: needs.inputs.outputs.delivery_only != 'true'
+    if: needs.inputs.outputs.skip_windows != 'true'
     name: Windows core compile gate
+    env:
+      # Keep check and test in distinct Cargo build trees. Setting dev debug
+      # to zero here would allow Cargo to reuse the first native link.
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CMAKE_GENERATOR: Ninja
     runs-on: windows-latest
     timeout-minutes: 45
     defaults:
@@ -211,6 +239,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: windows-core-compile
+          cache-bin: false
+      # Only reuse C/C++ object compilation within this job. Both builds
+      # still link and stage the DLLs; no native cache crosses runner jobs.
+      - name: Set up job-local MSVC compiler cache
+        run: |
+          $release = 'sccache-v0.22.0-x86_64-pc-windows-msvc'
+          $zip = "$env:RUNNER_TEMP/sccache.zip"
+          Invoke-WebRequest "https://github.com/mozilla/sccache/releases/download/v0.22.0/$release.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne '4a66f4175d9492f1b8912113713a4656521f90b9b3cd0189e2ce0f5ccd16ce7d') {
+            throw 'Unexpected sccache archive digest'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $launcher = "$env:RUNNER_TEMP/$release/sccache.exe".Replace('\', '/')
+          "CMAKE_C_COMPILER_LAUNCHER=$launcher" >> $env:GITHUB_ENV
+          "CMAKE_CXX_COMPILER_LAUNCHER=$launcher" >> $env:GITHUB_ENV
       # The Linux system-audio cross-check does not compile openasr-core's
       # cfg(windows) trust and plugin-loading paths. Keep one native Windows
       # compile gate so platform-only production code cannot merge unparsed.
@@ -224,11 +267,16 @@ jobs:
           # must preserve the DLL digests embedded in earlier executables.
           $manifest = 'target/debug/openasr-backend-bundle-v1.json'
           $before = (Get-FileHash -LiteralPath $manifest).Hash
+          $hostPattern = 'target/debug/build/openasr-core/*/out/openasr-ggml-build/bin/ggml.dll'
+          $first = @(Get-Item $hostPattern -ErrorAction Stop)
+          if ($first.Count -ne 1) { throw 'Expected one native host after check' }
           cargo nextest run --locked -p openasr-core --lib `
             qualification_archive_ backend_archive_rejects_ binary_bundle_comparison_ `
             bundled_host_verification_ bundled_cpu_candidate_loading_ `
             batch_directory_ pinned_windows_ backend_distribution::
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $second = @(Get-Item $hostPattern | Where-Object FullName -ne $first[0].FullName)
+          if ($second.Count -ne 1) { throw 'Expected a separate native host link for tests' }
           if ((Get-FileHash -LiteralPath $manifest).Hash -ne $before) {
             throw 'The Windows backend bundle changed between check and test'
           }
@@ -238,16 +286,20 @@ jobs:
 
   system-audio-macos:
     needs: inputs
-    if: needs.inputs.outputs.no_core != 'true'
-    runs-on: macos-latest
+    if: github.event_name != 'schedule' && needs.inputs.outputs.skip_audio != 'true'
+    runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
       # The Linux gate (job `test`) compiles the Linux backend natively and
       # cross-checks Windows, but the macOS CoreAudio backend (the largest
       # system-audio module) had no compile coverage. Build + test it on a real
@@ -260,17 +312,21 @@ jobs:
 
   ios-compile:
     needs: inputs
-    if: needs.inputs.outputs.no_core != 'true'
+    if: github.event_name != 'schedule' && needs.inputs.outputs.skip_ios != 'true'
     name: iOS compile gate (aarch64-apple-ios)
-    runs-on: macos-latest
+    runs-on: ${{ needs.inputs.outputs.apple || 'macos-latest' }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
       # Phase 1: a compile-only gate for the iOS device build of the engine
       # crate -- no xcframework packaging, no app target. GitHub-hosted macOS
       # runners ship a full Xcode with the iphoneos SDK, so this exercises the
@@ -287,6 +343,7 @@ jobs:
         run: cargo check -p openasr-core -p openasr-ffi --target aarch64-apple-ios
 
   dependency-policy:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

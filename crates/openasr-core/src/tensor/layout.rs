@@ -156,3 +156,31 @@ pub(crate) fn contiguous_layout(shape: &[usize]) -> Result<TensorLayout, TensorE
     let strides = row_major_strides(shape)?;
     validate_shape_and_strides(shape, &strides)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_element_count_enforces_exact_bounds_and_zero_dim() {
+        assert_eq!(checked_element_count(&[2, 3, 4]), Ok(24));
+        assert_eq!(checked_element_count(&[]), Ok(1));
+        assert_eq!(
+            checked_element_count(&[MAX_TENSOR_ELEMENTS]),
+            Ok(MAX_TENSOR_ELEMENTS)
+        );
+        assert!(matches!(
+            checked_element_count(&[MAX_TENSOR_ELEMENTS + 1]),
+            Err(TensorError::ElementCountExceeded { declared, limit })
+                if declared == (MAX_TENSOR_ELEMENTS as u64) + 1 && limit == MAX_TENSOR_ELEMENTS
+        ));
+        assert!(matches!(
+            checked_element_count(&[2, 0, 4]),
+            Err(TensorError::InvalidShape(_))
+        ));
+        assert_eq!(
+            checked_element_count(&[usize::MAX, usize::MAX, 2]),
+            Err(TensorError::ElementCountOverflow)
+        );
+    }
+}

@@ -507,11 +507,8 @@ impl WordTimestampSource {
 /// single declaration of the family's longform *shape*, read by
 /// `native_transcribe::resolve_native_longform_policy_for_backend`.
 ///
-/// The slicing itself (VAD cut-point search, lead-in/overlap, timeline
-/// mapping, overlap dedup, transcript assembly) is entirely model-agnostic and
-/// lives in [`crate::longform`]; a family never implements any of it. All this
-/// declares is which of those model-agnostic shapes fits, so adding a family
-/// is one field, not new slicing code.
+/// These shapes govern shared slicing. A processor-specific default file
+/// policy does not replace this shape for explicit or speaker-aware requests.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum OpenAsrLongformSliceShape {
     /// The shared slicer's generic window serves this family, and its speaker
@@ -829,6 +826,38 @@ pub(crate) enum OpenAsrPreparedRuntimeStrategy {
     SharedQwen3AsrV1,
 }
 
+/// A processor-specific cut algorithm for plain file transcription. Keep
+/// its options, planner and provenance bound as one unit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DefaultFilePolicy {
+    Fixed {
+        provenance: &'static str,
+        options: fn(usize) -> crate::LongFormOptions,
+        plan: FileSlicePlanner,
+    },
+    /// Only take over automatic longform when both the variant and audio
+    /// qualify. Returning None preserves the shared resolver and VAD.
+    Conditional {
+        provenance: &'static str,
+        matches: fn(&std::collections::BTreeMap<String, String>) -> bool,
+        plan: ConditionalFilePlanner,
+    },
+}
+
+type ConditionalFilePlanner = fn(
+    &[f32],
+    &dyn Fn() -> bool,
+) -> Result<
+    Option<(crate::LongFormOptions, crate::longform::LongFormSlicePlan)>,
+    crate::longform::LongFormSliceError,
+>;
+
+type FileSlicePlanner =
+    fn(
+        &[f32],
+        &dyn Fn() -> bool,
+    ) -> Result<crate::longform::LongFormSlicePlan, crate::longform::LongFormSliceError>;
+
 /// Runtime execution facts for one native family.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OpenAsrExecutionContract {
@@ -850,6 +879,7 @@ pub(crate) struct OpenAsrExecutionContract {
     /// Source of usable word anchors for transcript/speaker attribution.
     pub word_timestamp_source: WordTimestampSource,
     pub longform_slice_shape: OpenAsrLongformSliceShape,
+    pub default_file_policy: Option<DefaultFilePolicy>,
     pub(crate) invocation_span: OpenAsrInvocationSpan,
     pub emits_punctuation: Option<bool>,
 }
@@ -1744,6 +1774,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -1849,6 +1880,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // landing has not qualified the native alignment output in the
             // OpenASR runtime. Do not advertise it as native here.
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: Some(crate::models::cohere_v2::longform::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -1929,6 +1961,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 30.0 },
             emits_punctuation: Some(true),
@@ -2007,6 +2040,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            default_file_policy: Some(crate::models::qwen::rumble::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2099,6 +2133,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // Character/BPE CTC: whether an imported checkpoint's vocab includes
@@ -2191,6 +2226,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // Verified on the imported pack: trained on transcripts that preserve
@@ -2270,6 +2306,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::Native,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // Character CTC: same BYO-checkpoint reasoning as parakeet-ctc above.
@@ -2354,6 +2391,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeEmission,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2427,6 +2465,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::FrameSyncAppend,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeEmission,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2520,6 +2559,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2614,6 +2654,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // DataoceanAI's cn-dialect-small training corpus is transcribed
@@ -2706,6 +2747,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),
@@ -2790,6 +2832,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             // The reference tokenizer's dict.txt has no punctuation/<space>
@@ -2882,6 +2925,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
             // Qwen2's ChatML decode is a plain transcription completion -- no
@@ -2972,6 +3016,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
             // The stock Qwen3 ChatML decode emits ordinary punctuation, but no
@@ -3061,6 +3106,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::UtteranceComplete,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 30.0 },
             // No characterized punctuation behavior for this family yet (unlike
@@ -3163,6 +3209,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // remains a fail-closed safety ceiling, never the allocation request.
             // Every slice is still its own model speaker-label scope; optional
             // Voice ID may reconcile labels across slices at the product layer.
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::ScopedSlices {
                 integral_seconds: MOSS_TD_MAX_INVOCATION_SECONDS as f32,
                 target_seconds: MOSS_TD_TARGET_INVOCATION_SECONDS as f32,
@@ -3277,6 +3324,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             // are never their own speaker scope). This is not the whole-recording
             // single-prompt `ScopedSlices` case (only moss-transcribe-diarize is),
             // so no integral window is declared or consumed here.
+            default_file_policy: None,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Bounded {
                 max_seconds: GRANITE_SPEECH_MAX_INVOCATION_SECONDS as f32,

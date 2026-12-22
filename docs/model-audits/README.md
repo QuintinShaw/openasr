@@ -4,6 +4,10 @@ The reports here preserve historical results. No new Markdown audit is required.
 The loader inventory is still a source-test input. The old migration ledger
 grants no release exemption.
 
+For focused A/B probes, incremental runs and stage diagnostics, see
+[Modelbench](../../tooling/modelbench/README.md). Its summaries do not grant
+qualification or replace actual backend checks.
+
 For a complete integration, run from Core with the pack sidecars, measurements
 and pinned repository revision available:
 

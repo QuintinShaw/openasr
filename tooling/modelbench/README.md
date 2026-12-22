@@ -1,0 +1,35 @@
+# Modelbench — resumable local experiments
+
+Python 3.11+, standard library only. Run from the repository root. No install, daemon, implicit download, signing or release. Keep private inputs, trusted local plans and outputs outside public repos. Do not send credentials or user audio. Use only authorized devices, builds, model packs and test fixtures. This is an experiment aid, not the Core qualification gate.
+
+## Short feedback loop
+
+Use a dedicated directory per model and target. Pick an isolated measurement window. Start with one representative clip, one backend and one quant. `$OLD` and `$NEW` must be compatible Core binaries with `bench-suite` support, not arbitrary versions on PATH.
+
+```sh
+b=tooling/modelbench/bench.py
+python3 "$b" quick "$work/ab.json" --model "$id" --device "$device_driver_threads" \
+  --family "$family" --quant fp16 --backend cpu --pack "$pack" \
+  --audio fixtures/jfk.wav --binary "$NEW" --baseline "$OLD" --runs 3
+python3 "$b" run "$work/ab.json" --state results --resume
+python3 "$b" summary "$work/ab.json" --state results --details
+```
+
+`quick` only creates a new plan. Omit `--baseline` for a single probe. Use `--reference FILE` for WER. Set actual thread and driver settings before running; `--device` records conditions, it does not configure the hardware. Plan-relative `results` is under `$work`. Changing only the candidate binary at the same path reruns just that job. Force a new baseline with `run ... --id baseline` **without** `--resume` after noise, device or comparability changes. Do not compare experiments performed under different conditions.
+
+For diagnosis use a **separate** `quick` plan and state with `--profile`, or read existing logs offline:
+
+```sh
+python3 "$b" profile "$work"/*.log
+```
+
+Counters are per log, not additive. They may include different requests and cold/warm samples. `inference` is inclusive; a token build is nested inside the decoder loop. Empty counters mean no recognized instrumentation. Disable profiling for final measurement. [Probe protocol](PROBE.md) describes best-of-N vs median and the limits of backend claims.
+
+## Stage, run, inspect
+
+- [`stage build` / `stage send`](STAGING.md): reuse builds by explicit inputs and conditions. Restore exact bytes against a pre-positioned authorized base at the target, or send missing chunks. Pin the expected digest. Set `--min-rate` and `--grace` according to the measured link and budget. Transfer receipts report payload bytes, not protocol overhead. Use approved remote wrappers only.
+- [`run`](RUNNER.md): each job is an indivisible experiment group. Use one adapter invocation for interleaved repetitions. Give each candidate a unique descriptive ID, e.g. `linux.cpu.q4.short`. List matching job IDs in `peers`. Use `exact_output: true` for same-model parity, not different text normalization. A wrapper must verify actual backend, quality and fallback rules where required. Set `metrics` explicitly, and put throughput metrics in `higher_is_better`. Use `expected` to report a larger planned denominator; the tool cannot discover undeclared cases or missing competitors.
+- `summary PLAN --state DIR [--json | --details]` never runs measurements. Coverage counts candidates with intact measured records, including older fingerprints; valid evidence also requires current fingerprints and required fields. Comparison requires every declared peer. Before measuring, set `conditions.tolerance_rel` by metric from independent variability evidence (fractions; zero means strict). Changes invalidate prior jobs. Performance gaps count adverse metric/peer pairs beyond those bounds; without a bound, adverse differences are **unrated**, not confirmed regressions. Never use speed tolerance to waive quality gates. A transcript digest change is separate. Recorded time sums current job durations, not project elapsed time. No current evidence means unknown or incomplete, never project approval.
+- Optional local verification jobs: `check` is `Implementation`, `Quantization` or `Private delivery`. Supply actual evidence files and verifier code as `inputs`; require zero exit and a final `{"passed":true}` from the verifier. Do not use self-attestation. These jobs are outside coverage. Force fresh checks when external facts change; do not cache live visibility, signing or deployment actions. `summary ... --pr-json FILE --repo CHECKOUT` reads a local `gh pr view ... --json headRefOid,state,statusCheckRollup` snapshot. Use a fresh snapshot of the intended PR. CI is shown only for the clean matching PR head; a snapshot does not prove required approvals or target-branch integration.
+
+Keep the [qualification checks](../../docs/model-audits/README.md) separate. Run local tests with `python3 -B -m unittest discover -s tooling/modelbench`.

@@ -47,6 +47,27 @@ pub(crate) const EOS: u32 = 99_564;
 pub(crate) const PAD: u32 = 99_562;
 pub(super) const VOCAB_SIZE: usize = 99_630;
 
+pub(crate) const DEFAULT_FILE_POLICY: crate::arch::DefaultFilePolicy =
+    crate::arch::DefaultFilePolicy::Conditional {
+        provenance: "core.native.longform.policy:rumble-recording-joins",
+        matches: matches_variant,
+        plan: longform::plan_joined_audio,
+    };
+
+fn matches_variant(metadata: &std::collections::BTreeMap<String, String>) -> bool {
+    metadata
+        .get(crate::arch::hparams::QWEN3_AUDIO_START_TOKEN_ID_KEY)
+        .and_then(|s| s.parse().ok())
+        == Some(AUDIO_START)
+}
+
+pub(crate) fn supports_controls(
+    architecture: &str,
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> bool {
+    architecture == crate::QWEN3_ASR_GGML_ARCHITECTURE_ID && matches_variant(metadata)
+}
+
 pub(crate) fn validate_controls(
     options: crate::RumbleOptions,
     supported: bool,

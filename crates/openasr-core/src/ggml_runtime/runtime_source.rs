@@ -265,9 +265,7 @@ impl GgmlRuntimeSource {
     /// per process, not once per call.
     pub fn content_id(&self) -> &str {
         self.content_id.get_or_init(|| {
-            if let Some(models_root) = crate::content_store::default_models_root()
-                && let Some(content_id) = self.trusted_object_content_id(&models_root)
-            {
+            if let Some(content_id) = self.trusted_store_content_id() {
                 return content_id;
             }
             resolve_content_id(&self.path, self.stat_identity, || {
@@ -304,9 +302,7 @@ impl GgmlRuntimeSource {
         if let Some(id) = self.content_id.get() {
             return Ok(id.clone());
         }
-        if let Some(root) = crate::content_store::default_models_root()
-            && let Some(id) = self.trusted_object_content_id(&root)
-        {
+        if let Some(id) = self.trusted_store_content_id() {
             return Ok(id);
         }
         let mut failure = None;
@@ -337,6 +333,11 @@ impl GgmlRuntimeSource {
             Some(source) => Err(error(source)),
             None => Ok(id),
         }
+    }
+
+    /// Return only the sealed store identity, never a stat-memoized hash.
+    pub(crate) fn trusted_store_content_id(&self) -> Option<String> {
+        self.trusted_object_content_id(&crate::content_store::default_models_root()?)
     }
 
     fn trusted_object_content_id(&self, models_root: &Path) -> Option<String> {

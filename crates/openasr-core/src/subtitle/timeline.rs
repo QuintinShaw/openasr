@@ -224,6 +224,32 @@ mod tests {
     use crate::api::backend::{Segment, WordTimestamp};
     use crate::subtitle::anchors::{WordAnchorQuality, WordAnchorValidation};
 
+    #[test]
+    fn sanitize_export_cues_clamps_overlaps_drops_collapsed_and_preserves_disjoint() {
+        let cue = |start: f32, end: f32, text: &str| Segment {
+            start,
+            end,
+            text: text.to_string(),
+            speaker: None,
+            speaker_label: None,
+            speaker_person_id: None,
+            speaker_snapshot_label: None,
+            words: Vec::new(),
+        };
+        let sanitized = sanitize_export_cues(&[
+            cue(1.0, 4.0, "first"),
+            cue(2.0, 3.5, "collapsed-by-clamp"),
+            cue(2.5, 5.0, "clamped-overlap"),
+            cue(6.0, 7.5, "disjoint"),
+        ]);
+        assert_eq!(sanitized.len(), 3);
+        assert_eq!((sanitized[0].start, sanitized[0].end), (1.0, 4.0));
+        assert_eq!(sanitized[1].text, "clamped-overlap");
+        assert_eq!((sanitized[1].start, sanitized[1].end), (4.0, 5.0));
+        assert_eq!(sanitized[2].text, "disjoint");
+        assert_eq!((sanitized[2].start, sanitized[2].end), (6.0, 7.5));
+    }
+
     fn reliable() -> WordAnchorValidation {
         WordAnchorValidation {
             quality: WordAnchorQuality::Reliable,

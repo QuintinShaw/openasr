@@ -27,6 +27,10 @@ the live target through the Windows driver before choosing a target-specific
 vendor runtime. HIP requires one common signed discovery runtime across its
 compatible targets. Approval still has to match the actual device and driver.
 
+Desktop uses `__openasr-backend-plugin uninstall <provider>` with `cuda`,
+`hip` or `vulkan`. The host refuses to remove a provider selected as the
+active backend or saved as the Vulkan fallback.
+
 Historical whole, statically linked GPU sidecars are a legacy rollback format,
 not an alternative build or runtime switch. Current neutral hosts reject them,
 and legacy-static hosts must never load an optional provider pack.

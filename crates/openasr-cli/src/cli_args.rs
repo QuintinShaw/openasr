@@ -821,13 +821,15 @@ pub(crate) enum Command {
     },
 }
 
+const GPU_PROVIDERS: [&str; 3] = ["cuda", "hip", "vulkan"];
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum BackendCommand {
     /// Show host support and the saved selection, without loading the plugin
     Status,
     /// Check target, activation eligibility and missing bytes. Does not install files
     Plan {
-        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
         /// Update the signed catalog from the configured source before planning
         #[arg(long)]
@@ -835,7 +837,7 @@ pub(crate) enum BackendCommand {
     },
     /// Accept exactly one current plan. Keeps the existing selection unless --enable is set
     Install {
-        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
         /// Identifier returned by `openasr backend plan` after reviewing the download
         #[arg(long)]
@@ -864,13 +866,13 @@ pub(crate) enum BackendPluginCommand {
         /// Allow a previous local HIP check to estimate the initial transfer.
         #[arg(long)]
         preview: bool,
-        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
     },
     /// Discover the live GPU target and install only its signed pack without
     /// changing the activation selector.
     PrepareProvider {
-        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
         /// Require the exact plan returned by describe-provider.
         #[arg(long)]
@@ -888,7 +890,7 @@ pub(crate) enum BackendPluginCommand {
     /// Discover the current GPU target, install its signed pack, and activate
     /// it after live target proof.
     InstallActivateProvider {
-        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
     },
     /// Install and live-probe one exact inert candidate for an isolated,
@@ -923,12 +925,12 @@ pub(crate) enum BackendPluginCommand {
     List,
     /// Delete one vendor's installed library pack. Refuses if that pack is in use.
     Uninstall {
-        #[arg(value_parser = ["cuda", "hip"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
     },
     /// Import an official GPU pack from a local file or folder. Does not activate.
     Import {
-        #[arg(value_parser = ["cuda", "hip", "vulkan"])]
+        #[arg(value_parser = GPU_PROVIDERS)]
         provider: String,
         path: PathBuf,
     },

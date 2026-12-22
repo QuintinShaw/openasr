@@ -142,4 +142,26 @@ mod tests {
         assert_eq!(map.map_processed_to_original_seconds(2.5), 2.5);
         assert_eq!(map.map_processed_to_original_seconds(120.0), 120.0);
     }
+
+    #[test]
+    fn map_handles_single_anchor_extrapolation_and_nonzero_interior_interval() {
+        let single = TimelineMap::from_anchors(vec![TimelineAnchor {
+            processed_seconds: 5.0,
+            original_seconds: 12.0,
+        }]);
+        assert_eq!(single.map_processed_to_original_seconds(3.0), 10.0);
+        assert_eq!(single.map_processed_to_original_seconds(7.0), 14.0);
+
+        let multi = TimelineMap::from_anchors(vec![
+            TimelineAnchor {
+                processed_seconds: 2.0,
+                original_seconds: 10.0,
+            },
+            TimelineAnchor {
+                processed_seconds: 6.0,
+                original_seconds: 18.0,
+            },
+        ]);
+        assert_eq!(multi.map_processed_to_original_seconds(4.0), 14.0);
+    }
 }

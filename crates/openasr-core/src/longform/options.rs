@@ -1,4 +1,8 @@
+use std::num::NonZeroU32;
+
 use thiserror::Error;
+
+use super::duration::executor_window_limit_samples;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongFormMode {
@@ -120,7 +124,9 @@ pub enum LongFormOptionsError {
     },
     #[error("longform min_chunk_seconds must be finite and > 0, got {value}")]
     InvalidMinChunkSeconds { value: f32 },
-    #[error("longform max_chunk_seconds must be finite and >= chunk_seconds, got {value}")]
+    #[error(
+        "longform max_chunk_seconds must be finite, >= chunk_seconds and fit in a sample count, got {value}"
+    )]
     InvalidMaxChunkSeconds { value: f32 },
     #[error(
         "longform min_chunk_seconds {min_chunk_seconds} must be <= chunk_seconds {chunk_seconds}"
@@ -142,7 +148,12 @@ pub enum LongFormOptionsError {
 }
 
 impl LongFormOptions {
+    /// Reject windows that cannot fit even at 1 Hz. Planning checks the actual rate.
     pub fn validate(&self) -> Result<(), LongFormOptionsError> {
+        self.validate_for_rate(NonZeroU32::MIN)
+    }
+
+    pub(super) fn validate_for_rate(&self, rate: NonZeroU32) -> Result<(), LongFormOptionsError> {
         if !self.chunk_seconds.is_finite() || self.chunk_seconds <= 0.0 {
             return Err(LongFormOptionsError::InvalidChunkSeconds {
                 value: self.chunk_seconds,
@@ -170,7 +181,9 @@ impl LongFormOptions {
                 chunk_seconds: self.chunk_seconds,
             });
         }
-        if !self.max_chunk_seconds.is_finite() || self.max_chunk_seconds < self.chunk_seconds {
+        if self.max_chunk_seconds < self.chunk_seconds
+            || executor_window_limit_samples(self.max_chunk_seconds, rate).is_err()
+        {
             return Err(LongFormOptionsError::InvalidMaxChunkSeconds {
                 value: self.max_chunk_seconds,
             });
@@ -214,6 +227,18 @@ mod tests {
     }
 
     #[test]
+    fn window_limit_rejects_durations_unrepresentable_even_at_one_hz() {
+        let options = LongFormOptions {
+            max_chunk_seconds: 2_f32.powi(usize::BITS as i32),
+            ..LongFormOptions::default()
+        };
+        assert!(matches!(
+            options.validate(),
+            Err(LongFormOptionsError::InvalidMaxChunkSeconds { .. })
+        ));
+    }
+
+    #[test]
     fn overlap_must_be_less_than_chunk() {
         let options = LongFormOptions {
             overlap_seconds: 30.0,
@@ -236,5 +261,73 @@ mod tests {
             options.validate().unwrap_err(),
             LongFormOptionsError::InvalidMaxContextTokens
         );
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_durations_and_out_of_range_vad_threshold() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(matches!(
+                LongFormOptions {
+                    chunk_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidChunkSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    overlap_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidOverlapSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    min_chunk_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidMinChunkSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    max_chunk_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidMaxChunkSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    padding_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidPaddingSeconds { .. })
+            ));
+            assert!(matches!(
+                LongFormOptions {
+                    energy_split_search_seconds: bad,
+                    ..LongFormOptions::default()
+                }
+                .validate(),
+                Err(LongFormOptionsError::InvalidEnergySearchSeconds { .. })
+            ));
+        }
+
+        for valid_threshold in [0.0, 0.5, 1.0] {
+            let mut o = LongFormOptions::default();
+            o.vad.threshold = valid_threshold;
+            assert!(o.validate().is_ok());
+        }
+        for bad_threshold in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            let mut o = LongFormOptions::default();
+            o.vad.threshold = bad_threshold;
+            assert!(matches!(
+                o.validate(),
+                Err(LongFormOptionsError::InvalidVadThreshold { .. })
+            ));
+        }
     }
 }

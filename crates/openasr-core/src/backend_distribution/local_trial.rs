@@ -59,10 +59,30 @@ pub fn local_device_fingerprint(
         }
         adapters
     };
+    fingerprint_device(
+        d,
+        uuid,
+        #[cfg(windows)]
+        instances,
+    )
+}
+
+fn fingerprint_device(
+    d: &crate::GgmlBackendDevice,
+    uuid: Option<[u8; 16]>,
+    #[cfg(windows)] instances: Vec<(u32, u32, i32, u32)>,
+) -> Option<String> {
+    // ggml assigns Vulkan<N> per process. The worker and daemon can enumerate
+    // the same adapter in different slots. Keep the legacy single-GPU encoding
+    // without changing the live device name used to address it.
+    let name = match d.name.strip_prefix("Vulkan") {
+        Some(slot) if !slot.is_empty() && slot.bytes().all(|b| b.is_ascii_digit()) => "Vulkan0",
+        _ => d.name.as_str(),
+    };
     let identity = serde_json::to_vec(&(
         #[cfg(windows)]
         instances,
-        &d.name,
+        name,
         &d.description,
         &d.device_id,
         uuid,
@@ -310,6 +330,41 @@ pub fn verify_local_provider(
 mod tests {
     use super::*;
     const TARGET: &str = "vk_caps_00008086_0000744c_0123456789abcdef0123456789abcdef";
+    #[test]
+    fn vulkan_fingerprint_follows_hardware_not_registry_slot() {
+        let mut gpu = crate::GgmlBackendDevice::for_test_with_hardware_facts(
+            "Vulkan0",
+            "Discrete GPU",
+            crate::GgmlBackendKind::Gpu,
+            None,
+            Some("0000:01:00.0"),
+            Some(0x10de),
+        );
+        // Supply memory-domain and DXGI facts without querying a mock FFI handle.
+        let digest = |device: &crate::GgmlBackendDevice, uuid| {
+            fingerprint_device(
+                device,
+                uuid,
+                #[cfg(windows)]
+                vec![(0x10de, 0x2d19, 0, 1)],
+            )
+            .unwrap()
+        };
+        let uuid = Some([7; 16]);
+        let worker = digest(&gpu, uuid);
+        let pci_only = digest(&gpu, None);
+        gpu.name = "Vulkan1".into();
+        assert_eq!(worker, digest(&gpu, uuid));
+        assert_eq!(pci_only, digest(&gpu, None));
+        assert_ne!(worker, digest(&gpu, Some([8; 16])));
+        gpu.device_id = Some("0000:02:00.0".into());
+        assert_ne!(pci_only, digest(&gpu, None));
+        gpu.name = "CUDA0".into();
+        let cuda = digest(&gpu, uuid);
+        gpu.name = "CUDA1".into();
+        assert_ne!(cuda, digest(&gpu, uuid));
+    }
+
     fn record() -> ActivatedBackendPack {
         ActivatedBackendPack {
             schema_version: ACTIVATED_BACKEND_SCHEMA_VERSION,

@@ -58,6 +58,12 @@ cargo nextest run --workspace   # or: cargo test
 Do not require model weights, runtime binaries, private data, or network access in
 default test paths. Tests default to the CPU ggml backend.
 
+On pull requests, [platform selection](.github/ci/platforms.sh) skips a native
+job only if every changed path is known to be independent of it. CoreAudio
+is checked separately from the iOS engine and Windows CLI. Changes to CI
+selection, workspace manifests or unknown paths retain all three jobs.
+Run `python3 .github/ci/test_platforms.py` when changing these rules.
+
 ## Useful local smoke checks
 
 ```bash
@@ -116,6 +122,20 @@ Do not add or commit:
 - downloaded caches/temporary download files;
 - fake/unverified URL/hash metadata;
 - secrets or signing seeds, or private audio.
+
+## Apple CI routing
+
+External PRs use GitHub-hosted Macs. For owner-authored same-repository PRs
+and owner-triggered manual CI, a live `OPENASR_APPLE_LEASE` (Unix expiry in
+seconds, at most five minutes ahead) can route the two Apple checks to
+isolated single-job Macs with prewarmed dependencies. The checks are the
+same on both paths. Keep fork workflow approval enabled for all external
+contributors; review workflow changes before approving a run. Runner labels
+do not enforce access control.
+
+An absent or expired lease selects hosted Macs when CI evaluates the platform
+selector. Already queued jobs cannot migrate. If the dispatcher is unavailable,
+let the lease expire and rerun **all** CI jobs to reevaluate the selector.
 
 ## Branch naming
 

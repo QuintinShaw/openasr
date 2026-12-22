@@ -377,6 +377,27 @@ fn agent_offline_policy_extends_to_the_desktop_protocol() {
 }
 
 #[test]
+fn desktop_uninstall_accepts_all_gpu_providers_and_rejects_unknown_names() {
+    let home = tempfile::tempdir().unwrap();
+    let uninstall = |provider: &str| {
+        openasr_with_home(home.path())
+            .env("OPENASR_OFFLINE", "1")
+            .args(["__openasr-backend-plugin", "uninstall", provider])
+            .assert()
+    };
+    for provider in ["vulkan", "cuda", "hip"] {
+        let result = uninstall(provider).success();
+        let report: serde_json::Value =
+            serde_json::from_slice(&result.get_output().stdout).unwrap();
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["event"], "uninstalled");
+        assert_eq!(report["provider"], provider);
+        assert_eq!(report["removed_pack_directories"], 0);
+    }
+    uninstall("unknown").code(2);
+}
+
+#[test]
 fn agent_backend_status_is_local_and_install_requires_a_plan_even_with_assume_yes() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
