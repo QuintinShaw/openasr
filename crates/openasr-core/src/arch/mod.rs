@@ -829,11 +829,28 @@ pub(crate) enum OpenAsrPreparedRuntimeStrategy {
 /// A processor-specific cut algorithm for plain file transcription. Keep
 /// its options, planner and provenance bound as one unit.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct DefaultFilePolicy {
-    pub provenance: &'static str,
-    pub options: fn(usize) -> crate::LongFormOptions,
-    pub plan: FileSlicePlanner,
+pub(crate) enum DefaultFilePolicy {
+    Fixed {
+        provenance: &'static str,
+        options: fn(usize) -> crate::LongFormOptions,
+        plan: FileSlicePlanner,
+    },
+    /// Only take over automatic longform when both the variant and audio
+    /// qualify. Returning None preserves the shared resolver and VAD.
+    Conditional {
+        provenance: &'static str,
+        matches: fn(&std::collections::BTreeMap<String, String>) -> bool,
+        plan: ConditionalFilePlanner,
+    },
 }
+
+type ConditionalFilePlanner = fn(
+    &[f32],
+    &dyn Fn() -> bool,
+) -> Result<
+    Option<(crate::LongFormOptions, crate::longform::LongFormSlicePlan)>,
+    crate::longform::LongFormSliceError,
+>;
 
 type FileSlicePlanner =
     fn(
@@ -2023,7 +2040,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
             speaker_segmentation: SpeakerSegmentationSource::External,
             word_timestamp_source: WordTimestampSource::NativeApproximate,
-            default_file_policy: None,
+            default_file_policy: Some(crate::models::qwen::rumble::DEFAULT_FILE_POLICY),
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: Some(true),

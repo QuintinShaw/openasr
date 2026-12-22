@@ -39,6 +39,11 @@ pub(crate) const QWEN3_DECODER_STATE_STREAMS:
     ),
 ];
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PLANNING_TOKENIZER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn plan_qwen3_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
@@ -51,6 +56,8 @@ pub(crate) fn plan_qwen3_decoder_state(
                     reason: error.to_string(),
                 },
             )?;
+    #[cfg(test)]
+    PLANNING_TOKENIZER_BUILDS.with(|count| count.set(count.get() + 1));
     let tokenizer =
         super::tokenizer::Qwen3AsrTokenizer::from_gguf_metadata(input.preflight.metadata.as_ref())
             .ok();
@@ -230,7 +237,12 @@ impl Qwen3DecoderStateTopology {
         invocation: InvocationShapeInput,
         fixed_prompt_tokens: usize,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let audio_tokens = qwen3_audio_token_count_for_mel_frames(self.mel_frames(invocation)?);
+        let frames = self.mel_frames(invocation)?;
+        let audio_tokens = if self.metadata.audio_start_token_id == super::rumble::AUDIO_START {
+            super::rumble::audio_rows(frames)
+        } else {
+            qwen3_audio_token_count_for_mel_frames(frames)
+        };
         let prompt_positions = fixed_prompt_tokens.checked_add(audio_tokens).ok_or(
             TopologyError::ArithmeticOverflow {
                 operation: "qwen prompt positions",

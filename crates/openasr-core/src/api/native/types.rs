@@ -414,6 +414,7 @@ impl NativeAsrRequestOptions {
 pub struct NativeAsrOfflineRequest {
     pub input_path: PathBuf,
     pub options: NativeAsrRequestOptions,
+    pub rumble: crate::RumbleOptions,
     /// Request-specific optional postprocessing, preserved across adapter dispatch.
     pub punctuate: bool,
     pub timeline_precision: crate::subtitle::TimelinePrecisionPolicy,
@@ -479,6 +480,7 @@ impl NativeAsrOfflineRequest {
             input_path: input_path.into(),
             options: NativeAsrRequestOptions::default(),
             punctuate: true,
+            rumble: Default::default(),
             timeline_precision: crate::subtitle::TimelinePrecisionPolicy::Auto,
             needs_subtitle_export: false,
             adapter_path: None,
@@ -624,6 +626,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             voice_id_embedder,
             diarize_speakers,
             punctuate,
+            rumble,
             source,
             source_sample_rate_hz,
             source_channels,
@@ -651,6 +654,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
                 execution_target: execution_target.clone(),
             },
             punctuate,
+            rumble,
             timeline_precision,
             needs_subtitle_export,
             adapter_path,

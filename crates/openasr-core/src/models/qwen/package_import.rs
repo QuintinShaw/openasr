@@ -70,8 +70,12 @@ pub struct Qwen3AsrLocalSourceImportRuntimeResult {
 pub type Qwen3AsrRuntimeQuantizationMode = PackQuant;
 
 #[derive(Debug, Deserialize)]
-struct Qwen3AsrConfigJson {
-    thinker_config: Qwen3AsrThinkerConfigJson,
+#[serde(untagged)]
+enum Qwen3AsrConfigJson {
+    Original {
+        thinker_config: Qwen3AsrThinkerConfigJson,
+    },
+    Flat(Qwen3AsrThinkerConfigJson),
 }
 
 #[derive(Debug, Deserialize)]
@@ -88,6 +92,8 @@ struct Qwen3AsrThinkerConfigJson {
 
 #[derive(Debug, Deserialize)]
 struct Qwen3AsrAudioConfigJson {
+    n_window: Option<usize>,
+    n_window_infer: Option<usize>,
     #[serde(default)]
     num_mel_bins: Option<usize>,
     #[serde(default)]
@@ -100,6 +106,8 @@ struct Qwen3AsrAudioConfigJson {
 
 #[derive(Debug, Deserialize)]
 struct Qwen3AsrTextConfigJson {
+    #[serde(default)]
+    tie_word_embeddings: bool,
     #[serde(default)]
     num_hidden_layers: Option<usize>,
     #[serde(default)]
@@ -135,11 +143,43 @@ pub fn convert_local_qwen_source_to_runtime_pack(
         read_source_json_file(&request.source_root, SOURCE_CONFIG_JSON)?;
     let mut tokens = load_vocab_tokens(&request.source_root)?;
     let merges = load_merges(&request.source_root)?;
-    let metadata_fields = qwen_metadata_fields(&config, &tokens);
+    let (config, flat) = match config {
+        Qwen3AsrConfigJson::Original { thinker_config } => (thinker_config, false),
+        Qwen3AsrConfigJson::Flat(config) => (config, true),
+    };
+    let mut metadata_fields = qwen_metadata_fields(&config, &tokens);
+    if flat {
+        if config.audio_config.n_window != Some(50)
+            || config.audio_config.n_window_infer != Some(800)
+            || !config.text_config.tie_word_embeddings
+            || config.text_config.vocab_size != Some(super::rumble::VOCAB_SIZE)
+            || metadata_fields.vocab_size != super::rumble::VOCAB_SIZE
+            || (
+                config.audio_start_token_id,
+                config.audio_end_token_id,
+                config.audio_token_id,
+            ) != (
+                Some(super::rumble::AUDIO_START),
+                Some(super::rumble::AUDIO_END),
+                Some(super::rumble::AUDIO_PAD),
+            )
+        {
+            return Err(validate_error(
+                "unsupported flat Qwen3-ASR audio or vocabulary configuration",
+            ));
+        }
+        metadata_fields.eos_token_id = super::rumble::EOS;
+        metadata_fields.pad_token_id = super::rumble::PAD;
+    }
     if tokens.len() < metadata_fields.vocab_size {
         tokens.resize_with(metadata_fields.vocab_size, String::new);
     }
     patch_added_tokens(&request.source_root, &mut tokens)?;
+    if flat && !super::rumble::matches_vocab(&tokens) {
+        return Err(validate_error(
+            "Rumble-2-Flash special token mapping does not match the source configuration",
+        ));
+    }
     for (index, token) in tokens.iter_mut().enumerate() {
         if token.is_empty() {
             *token = format!("<unused_{index}>");
@@ -150,7 +190,11 @@ pub fn convert_local_qwen_source_to_runtime_pack(
     let tensors = build_qwen_runtime_tensors(
         &safetensor_files,
         request.quantization,
-        qwen_tensor_role,
+        if flat {
+            super::rumble::tensor_role
+        } else {
+            qwen_tensor_role
+        },
         metadata_fields.n_mels,
         metadata_fields.n_fft,
         metadata_fields.sample_rate_hz,
@@ -301,6 +345,23 @@ pub(super) fn build_qwen_runtime_tensors(
 }
 
 fn remap_qwen_tensor_name(source_name: &str) -> Result<Option<String>, LocalSourceImportError> {
+    // Transformers stores the same Qwen blocks under a flat multimodal model.
+    for (prefix, canonical) in [
+        ("model.audio_tower.", "thinker.audio_tower."),
+        ("model.language_model.", "thinker.model."),
+        (
+            "model.multi_modal_projector.linear_1.",
+            "thinker.audio_tower.proj1.",
+        ),
+        (
+            "model.multi_modal_projector.linear_2.",
+            "thinker.audio_tower.proj2.",
+        ),
+    ] {
+        if let Some(rest) = source_name.strip_prefix(prefix) {
+            return remap_qwen_tensor_name(&format!("{canonical}{rest}"));
+        }
+    }
     let direct = match source_name {
         "thinker.audio_tower.conv2d1.weight" => Some(AUDIO_CONV1_WEIGHT),
         "thinker.audio_tower.conv2d1.bias" => Some(AUDIO_CONV1_BIAS),
@@ -370,9 +431,12 @@ fn remap_qwen_tensor_name(source_name: &str) -> Result<Option<String>, LocalSour
     Ok(None)
 }
 
-fn qwen_metadata_fields(config: &Qwen3AsrConfigJson, tokens: &[String]) -> Qwen3AsrMetadataFields {
-    let audio = &config.thinker_config.audio_config;
-    let text = &config.thinker_config.text_config;
+fn qwen_metadata_fields(
+    config: &Qwen3AsrThinkerConfigJson,
+    tokens: &[String],
+) -> Qwen3AsrMetadataFields {
+    let audio = &config.audio_config;
+    let text = &config.text_config;
     let llm_d_model = text.hidden_size.unwrap_or(1024);
     let llm_heads = text.num_attention_heads.unwrap_or(16);
     let llm_head_dim = text.head_dim.unwrap_or(llm_d_model / llm_heads.max(1));
@@ -393,12 +457,9 @@ fn qwen_metadata_fields(config: &Qwen3AsrConfigJson, tokens: &[String]) -> Qwen3
         llm_head_dim,
         vocab_size,
         llm_max_positions: text.max_position_embeddings.unwrap_or(65_536),
-        audio_start_token_id: config
-            .thinker_config
-            .audio_start_token_id
-            .unwrap_or(151_669),
-        audio_end_token_id: config.thinker_config.audio_end_token_id.unwrap_or(151_670),
-        audio_pad_token_id: config.thinker_config.audio_token_id.unwrap_or(151_676),
+        audio_start_token_id: config.audio_start_token_id.unwrap_or(151_669),
+        audio_end_token_id: config.audio_end_token_id.unwrap_or(151_670),
+        audio_pad_token_id: config.audio_token_id.unwrap_or(151_676),
         eos_token_id: 151_645,
         pad_token_id: 151_643,
     }
@@ -673,7 +734,11 @@ fn should_reverse_qwen_tensor_dims(
     if source_dims.len() < 2 || !source_name.ends_with(".weight") {
         return false;
     }
-    if source_name.starts_with("thinker.audio_tower.") {
+    if source_name.starts_with("thinker.audio_tower.")
+        || source_name.starts_with("model.audio_tower.")
+        || source_name.starts_with("model.language_model.layers.")
+        || source_name.starts_with("model.multi_modal_projector.")
+    {
         return true;
     }
     if source_name.starts_with("thinker.model.layers.") {
@@ -803,6 +868,32 @@ fn slaney_mel_filterbank(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rumble_flat_source_matches_qwen_tensor_roles() {
+        for (flat, legacy) in [
+            (
+                "model.audio_tower.layers.0.fc1.weight",
+                "thinker.audio_tower.layers.0.fc1.weight",
+            ),
+            (
+                "model.language_model.layers.13.self_attn.q_proj.weight",
+                "thinker.model.layers.13.self_attn.q_proj.weight",
+            ),
+            (
+                "model.multi_modal_projector.linear_1.bias",
+                "thinker.audio_tower.proj1.bias",
+            ),
+            (
+                "model.multi_modal_projector.linear_2.weight",
+                "thinker.audio_tower.proj2.weight",
+            ),
+        ] {
+            let expected = super::remap_qwen_tensor_name(legacy).unwrap();
+            assert!(expected.is_some());
+            assert_eq!(super::remap_qwen_tensor_name(flat).unwrap(), expected);
+        }
+    }
+
     use super::{
         quantized_tensor_type_for_qwen, qwen_tensor_role, should_reverse_qwen_tensor_dims,
     };

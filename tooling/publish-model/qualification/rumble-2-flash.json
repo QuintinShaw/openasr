@@ -1,0 +1,379 @@
+{
+  "id": "rumble-2-flash",
+  "family": "qwen",
+  "kind": "asr-model",
+  "hf_revision": "34ead2cef7460e627ac96be4d0e04229fdf99b2b",
+  "case": "rumble-2-flash",
+  "golden_sha256": "8d7d44eb38e4e38626c14bbadbc28fc67c6cd8b49b688f6c4da79402eb4bcfce",
+  "quants": {
+    "fp16": {
+      "sha256": "105023f5bc2fb4a8f0aad38156d02dba8366ca4d6d76cadb8d8e7ec9403ae9f9",
+      "runs": {
+        "macos/cpu": {
+          "device": "Apple M1",
+          "log_sha256": "aea3ea2a97431c30611dfd8c542b50cf13a5ab4d5634453d958f7513a083bacb",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1601536000,
+          "rtf": 0.11746260227272726,
+          "quality_error": 0
+        },
+        "macos/metal": {
+          "device": "Apple M1",
+          "log_sha256": "8618518e755d40d793c3f38d4b5bf618faf78874ee7fab47ddb7f50485091bba",
+          "backend": "metal",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1224015872,
+          "rtf": 0.06849780681818182,
+          "quality_error": 0,
+          "utilization_pct": 94
+        },
+        "linux/cpu": {
+          "device": "AMD EPYC 9B14",
+          "log_sha256": "cf06ac128fe0275c26709c2ed86b8cad9b4e10f90a36a5630c901a217fbcd633",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1424257024,
+          "rtf": 0.17543378,
+          "quality_error": 0
+        },
+        "linux/vulkan": {
+          "device": "NVIDIA Tesla T4",
+          "log_sha256": "f26180b2701a1a9e2bb9fc5a4e48124f4dbe2efdee7e4d370d1d2fdb5fd5f77f",
+          "backend": "vulkan",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1442185216,
+          "rtf": 0.02243238409090909,
+          "quality_error": 0,
+          "utilization_pct": 89
+        },
+        "linux/cuda": {
+          "device": "NVIDIA Tesla T4",
+          "log_sha256": "7af2eb3770a7bfefa440b48d7eb1494ea0609730e487e43520dc639829eb9a92",
+          "backend": "cuda",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1562468352,
+          "rtf": 0.021087107454545454,
+          "quality_error": 0,
+          "utilization_pct": 75
+        },
+        "windows/cpu": {
+          "device": "Intel Xeon E5-2698 v3",
+          "log_sha256": "6a71d863251d0148e4f62b6f725b7715cef1988b191c6191ce60a3560deb89e5",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1389559808,
+          "rtf": 0.3541550636363637,
+          "quality_error": 0
+        },
+        "windows/vulkan": {
+          "device": "AMD Radeon RX 9060 XT",
+          "log_sha256": "588c9abe05f8d1e6f4ed4f483f3508d6b13bcecf86e3e1e2583731f228bfccf7",
+          "backend": "vulkan",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1192083456,
+          "rtf": 0.04212411818181818,
+          "quality_error": 0,
+          "utilization_pct": 38.34726197876297
+        },
+        "windows/hip": {
+          "device": "AMD Radeon RX 9060 XT",
+          "log_sha256": "4f00f61a99255cdecac8de95d7e32ddcefa8eb31475f17f8a5de0b2c61463c9c",
+          "backend": "hip",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1569292288,
+          "rtf": 0.027046036363636363,
+          "quality_error": 0,
+          "utilization_pct": 56.46922590028046
+        },
+        "windows/cuda": {
+          "device": "NVIDIA GeForce RTX 3060 12 GB",
+          "log_sha256": "8d804189f6c66c981bc4cc1f7a14c098b198b979f336c7a8841d41fb7017667d",
+          "backend": "cuda",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1705099264,
+          "rtf": 0.016748245454545455,
+          "quality_error": 0,
+          "utilization_pct": 100.0
+        }
+      },
+      "comparison_lane": "macos/cpu",
+      "peer": "Transformers 5.27.1 FP32, Apple M1 CPU, 4 threads, JFK 11 s, median of three warm runs",
+      "comparison": {
+        "quality_error": {
+          "limit": 0
+        },
+        "rtf": {
+          "limit": 0.17209216663666832
+        },
+        "peak_bytes": {
+          "limit": 2844131328
+        }
+      }
+    },
+    "q8_0": {
+      "sha256": "1f83378b9999e7228e3e2a8bcdcc586d4d4987895354af62cd9f3b6ce19b183e",
+      "runs": {
+        "macos/cpu": {
+          "device": "Apple M1",
+          "log_sha256": "8376e2a611e547803220cfd88476d3243eeca7a3d6cc051e25266276302cc9af",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1127186432,
+          "rtf": 0.09724440154545455,
+          "quality_error": 0
+        },
+        "macos/metal": {
+          "device": "Apple M1",
+          "log_sha256": "4f92ef17577bd576a014cf4fa1a7a6e248a3471801c70e109edff664056d2510",
+          "backend": "metal",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 760135680,
+          "rtf": 0.053973272727272724,
+          "quality_error": 0,
+          "utilization_pct": 93
+        },
+        "linux/cpu": {
+          "device": "AMD EPYC 9B14",
+          "log_sha256": "8b2deaf421421ccf7fb5e27e8dad1c355e7e1dce67adc0da05a3f57e88d85df8",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 952147968,
+          "rtf": 0.15198736263636364,
+          "quality_error": 0
+        },
+        "linux/vulkan": {
+          "device": "NVIDIA Tesla T4",
+          "log_sha256": "3c31badf6d39bb7f5fa32916ac9a621abe8c3168aa5d1ca31336383327f2f286",
+          "backend": "vulkan",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 990433280,
+          "rtf": 0.021815214636363635,
+          "quality_error": 0,
+          "utilization_pct": 94
+        },
+        "linux/cuda": {
+          "device": "NVIDIA Tesla T4",
+          "log_sha256": "2705162cfa4903ef509de961bbc4ea518c883e0035e5a925d20d7f98e119b31a",
+          "backend": "cuda",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1069596672,
+          "rtf": 0.016267923545454546,
+          "quality_error": 0,
+          "utilization_pct": 71
+        },
+        "windows/cpu": {
+          "device": "Intel Xeon E5-2698 v3",
+          "log_sha256": "8b78ca63f99b243cabd5ec6f2e7c2bd980b5924f82801bbe431045a2ccd47cf9",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 916578304,
+          "rtf": 0.3022327090909091,
+          "quality_error": 0
+        },
+        "windows/vulkan": {
+          "device": "AMD Radeon RX 9060 XT",
+          "log_sha256": "1d986bcf2e28440b028dddc4c77c1201ec0fa0db2813eafdfdf8661e6219ce4a",
+          "backend": "vulkan",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 702574592,
+          "rtf": 0.03941582727272727,
+          "quality_error": 0,
+          "utilization_pct": 34.05977643016709
+        },
+        "windows/hip": {
+          "device": "AMD Radeon RX 9060 XT",
+          "log_sha256": "eaf9aab033e9db996118be804d2a6e36e3b9b46b8a1da252319ae6833a1661e3",
+          "backend": "hip",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1095397376,
+          "rtf": 0.023898218181818184,
+          "quality_error": 0,
+          "utilization_pct": 42.06393833392467
+        },
+        "windows/cuda": {
+          "device": "NVIDIA GeForce RTX 3060 12 GB",
+          "log_sha256": "3dfd0966471b604c3dea4f9c99cab177961de9a295757d7ed5636979d080c393",
+          "backend": "cuda",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1211891712,
+          "rtf": 0.01625979090909091,
+          "quality_error": 0,
+          "utilization_pct": 100.0
+        }
+      },
+      "comparison_lane": "macos/cpu",
+      "peer": "Transformers 5.27.1 FP32, Apple M1 CPU, 4 threads, JFK 11 s, median of three warm runs",
+      "comparison": {
+        "quality_error": {
+          "limit": 0
+        },
+        "rtf": {
+          "limit": 0.17209216663666832
+        },
+        "peak_bytes": {
+          "limit": 2844131328
+        }
+      }
+    },
+    "q4_k": {
+      "sha256": "47802a4dea41a10164ecb7ce477c6cb920835c422814f00e6eeee21747e4a77a",
+      "runs": {
+        "macos/cpu": {
+          "device": "Apple M1",
+          "log_sha256": "d6a188cca70c4cbacb34c12d4565f5abf33394996531601e66e0b83e68f104a0",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 988594176,
+          "rtf": 0.09002918181818181,
+          "quality_error": 0
+        },
+        "macos/metal": {
+          "device": "Apple M1",
+          "log_sha256": "e49960975cad6815434f31a3d6cffaf4eb4cecf573d7fe28940af7fe369fe93d",
+          "backend": "metal",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 622592000,
+          "rtf": 0.0465867840909091,
+          "quality_error": 0,
+          "utilization_pct": 93
+        },
+        "linux/cpu": {
+          "device": "AMD EPYC 9B14",
+          "log_sha256": "7474d64a7eaaee4d2baedb9c1401f40eec5ff7f1364515beff065896e5c66a8b",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 815771648,
+          "rtf": 0.12803167045454547,
+          "quality_error": 0
+        },
+        "linux/vulkan": {
+          "device": "NVIDIA Tesla T4",
+          "log_sha256": "57ea338af907ea58b41e7c167c693b0955aee55ce477664a1adb5580c2e0878e",
+          "backend": "vulkan",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 849985536,
+          "rtf": 0.025563877818181816,
+          "quality_error": 0,
+          "utilization_pct": 69
+        },
+        "linux/cuda": {
+          "device": "NVIDIA Tesla T4",
+          "log_sha256": "d91b60841e17e5843d3373f9ec4ddeb41168d612ef0a7e86770a7be2f88ee603",
+          "backend": "cuda",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 943042560,
+          "rtf": 0.014984825636363636,
+          "quality_error": 0,
+          "utilization_pct": 69
+        },
+        "windows/cpu": {
+          "device": "Intel Xeon E5-2698 v3",
+          "log_sha256": "2c2d92e058833efa12f9b5b013bcbca89b4be701b94f19edc1119da1ecf5352b",
+          "backend": "cpu",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 780861440,
+          "rtf": 0.2671359090909091,
+          "quality_error": 0
+        },
+        "windows/vulkan": {
+          "device": "AMD Radeon RX 9060 XT",
+          "log_sha256": "c35e0bb13e2e4341cc7f3c91e24aab7d089f527037e17c13bcb78a7ccc27f82a",
+          "backend": "vulkan",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 621150208,
+          "rtf": 0.03774782727272727,
+          "quality_error": 0,
+          "utilization_pct": 28.972161844254025
+        },
+        "windows/hip": {
+          "device": "AMD Radeon RX 9060 XT",
+          "log_sha256": "a795dddbd6853d9256216359f1992cb93cf705f664b8bdc6c587dd678ea08e33",
+          "backend": "hip",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 956436480,
+          "rtf": 0.02422097272727273,
+          "quality_error": 0,
+          "utilization_pct": 47.479569508889426
+        },
+        "windows/cuda": {
+          "device": "NVIDIA GeForce RTX 3060 12 GB",
+          "log_sha256": "d3ff373d98e3b4741f1b591cafb706b0c633d02e30c9c2c538e9889cd095b185",
+          "backend": "cuda",
+          "real_weights": true,
+          "golden_match": true,
+          "fallback": false,
+          "peak_bytes": 1083711488,
+          "rtf": 0.017604009090909093,
+          "quality_error": 0,
+          "utilization_pct": 100.0
+        }
+      },
+      "comparison_lane": "macos/cpu",
+      "peer": "Transformers 5.27.1 FP32, Apple M1 CPU, 4 threads, JFK 11 s, median of three warm runs",
+      "comparison": {
+        "quality_error": {
+          "limit": 0
+        },
+        "rtf": {
+          "limit": 0.17209216663666832
+        },
+        "peak_bytes": {
+          "limit": 2844131328
+        }
+      }
+    }
+  }
+}

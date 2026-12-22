@@ -1778,6 +1778,7 @@ struct TranscriptionRequestBuilder {
     language: Option<String>,
     task: Option<TranscriptionTask>,
     prompt: Option<String>,
+    rumble: openasr_core::RumbleOptions,
     response_format: ResponseFormat,
     timestamp_granularities: Vec<String>,
     /// Optional request-layer timeline precision (`auto` / `always` / `off`).
@@ -1815,6 +1816,7 @@ impl Default for TranscriptionRequestBuilder {
             language: None,
             task: None,
             prompt: None,
+            rumble: Default::default(),
             response_format: ResponseFormat::Json,
             timestamp_granularities: Vec::new(),
             timeline_precision: None,
@@ -1884,6 +1886,15 @@ impl TranscriptionRequestBuilder {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
                 self.task =
                     Some(TranscriptionTask::from_str(&value).map_err(ApiError::BadRequest)?);
+            }
+            "digits" | "filler" | "verbatim" => {
+                let value = field.text().await.map_err(ApiError::Multipart)?;
+                let enabled = Some(parse_bool_field(&name, &value)?);
+                match name.as_str() {
+                    "digits" => self.rumble.digits = enabled,
+                    "filler" => self.rumble.filler = enabled,
+                    _ => self.rumble.verbatim = enabled,
+                }
             }
             "prompt" => {
                 self.prompt = Some(field.text().await.map_err(ApiError::Multipart)?);
@@ -2011,6 +2022,7 @@ impl TranscriptionRequestBuilder {
             language,
             task,
             prompt,
+            rumble,
             response_format,
             timestamp_granularities,
             timeline_precision,
@@ -2133,6 +2145,7 @@ impl TranscriptionRequestBuilder {
         let mut request = TranscriptionRequest::new(uploaded_path.to_path_buf(), model_id)
             .with_language(language)
             .with_task(task)
+            .with_rumble(rumble)
             .with_prompt(prompt)
             .with_longform(longform)
             .with_phrase_bias(phrase_bias)

@@ -97,6 +97,22 @@ is an alias for `transcribe`. Run `openasr --help` for the full command set, and
 see [FAQ](FAQ.md) and [Known Limitations](KNOWN_LIMITATIONS.md) for current
 scope.
 
+With a local Rumble-2-Flash pack, file transcription accepts three optional
+boolean controls. The defaults write numbers as digits, omit fillers and keep
+repeated words. To request spelled-out numbers, keep hesitations and collapse
+repetitions, run
+
+```sh
+openasr transcribe recording.wav --model-pack ./rumble-2-flash-q8_0.oasr \
+  --digits false --filler true --verbatim false
+```
+
+For HTTP, send `digits`, `filler` and `verbatim` as multipart fields to
+`/v1/audio/transcriptions`. In Rust, pass a `RumbleOptions` value to
+`TranscriptionRequest::with_rumble`. Each field accepts `Some(true)`,
+`Some(false)` or `None` for the default. These controls guide the decoder.
+Other models reject explicit values, including `false`.
+
 For Cohere Transcribe 2 and Transcribe 2 Nano, see the [model IDs, catalog
 installation commands and local checkpoint import instructions](../crates/openasr-core/src/models/cohere_v2/README.md#install-from-the-model-catalog).
 

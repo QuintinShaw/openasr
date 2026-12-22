@@ -6470,3 +6470,29 @@ mod native_quant_alias_catalog_matrix {
         }
     }
 }
+
+#[tokio::test]
+async fn rumble_controls_reject_invalid_booleans_and_non_rumble_requests() {
+    let wav = sample_wav_bytes();
+    for key in ["digits", "filler", "verbatim"] {
+        for value in ["false", "invalid"] {
+            let request = multipart_request_with_extra_fields(
+                "/v1/audio/transcriptions",
+                "whisper-large-v3-turbo",
+                "sample.wav",
+                &wav,
+                &[(key, value)],
+            );
+            let response = openasr_server::app_with_runtime(Default::default())
+                .oneshot(request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(response.into_body(), 65536).await.unwrap();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            let message = json["error"]["message"].as_str().unwrap();
+            assert!(message.contains(key), "{message}");
+            assert_eq!(message.contains("Rumble-2-Flash"), value == "false");
+        }
+    }
+}

@@ -166,13 +166,20 @@ pub fn requantize_oasr_pack(
         reason: error.to_string(),
     })?;
 
+    let quantization_contract = super::qwen::rumble::pack_policy(
+        descriptor.quantization_contract.tensor_classification,
+        preflight
+            .tensor_index()
+            .tensors()
+            .iter()
+            .map(|t| (t.name.as_str(), t.dims.as_slice())),
+    );
     let mut converted_tensor_count = 0_usize;
     let specs = preflight
         .tensor_index()
         .tensors()
         .iter()
         .map(|tensor| {
-            let quantization_contract = descriptor.quantization_contract.tensor_classification;
             let preserve_source = preserve_q8_floor_source_tensor(
                 quantization_contract,
                 &tensor.name,

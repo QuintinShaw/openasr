@@ -2541,6 +2541,19 @@ struct GgmlCpuStepBufferPool {
 }
 
 impl GgmlCpuStepBufferPool {
+    // The previous graph has already been reset. Release its allocation and
+    // admission lease before either growth or native multi-buffer fallback.
+    fn prepare_metal_step(&mut self, chunks: &[ContextBufferChunk]) -> Option<ContextBufferChunk> {
+        let [chunk] = chunks else {
+            *self = Self::new();
+            return None;
+        };
+        if chunk.requested_bytes > self.capacity_bytes {
+            *self = Self::new();
+        }
+        Some(*chunk)
+    }
+
     const fn new() -> Self {
         Self {
             buffer: None,
@@ -3556,6 +3569,17 @@ impl GgmlCpuGraphRunner {
     }
 
     pub(crate) fn start_graph(&mut self) -> GgmlCpuGraphBuilder<'_> {
+        self.start_transient_graph(false)
+    }
+
+    /// Only the backing allocation survives a step. Graph, inputs (including
+    /// the full host KV prefix), and selection evidence are rebuilt each time.
+    /// The caller must release the pool when the decode session ends.
+    pub(crate) fn start_fresh_decode_step(&mut self) -> GgmlCpuGraphBuilder<'_> {
+        self.start_transient_graph(true)
+    }
+
+    fn start_transient_graph(&mut self, decode_step: bool) -> GgmlCpuGraphBuilder<'_> {
         if let Some(scheduler) = self.scheduler.as_ref() {
             // `ggml_reset` discards the old graph metadata. Detach any
             // scheduler-owned tensor bindings first, while that graph and the
@@ -3583,12 +3607,12 @@ impl GgmlCpuGraphRunner {
                     memory_owner,
                     graph: None,
                 });
-        // Grow-to-fit CPU step buffer only applies to the plain per-token
-        // rebuild path (no scheduler); Metal/GPU already get the equivalent
-        // behavior from the scheduler's own `ggml_gallocr`.
+        // Scheduler-owned buffers must never be rebound here. Direct Metal
+        // opts in for token steps only, not for large encoders or prefill.
         let step_buffer_pool = (scheduler.is_none()
-            && matches!(self.backend_kind, GgmlCpuGraphBackend::Cpu))
-        .then_some(&mut self.cpu_step_buffer_pool);
+            && (self.backend_kind == GgmlCpuGraphBackend::Cpu
+                || (decode_step && self.backend_kind == GgmlCpuGraphBackend::Metal)))
+            .then_some(&mut self.cpu_step_buffer_pool);
         let lifecycle = super::current_graph_lifecycle_collector()
             .map(|collector| GgmlGraphLifecycleState::created(&self.execution_identity, collector));
         if let Some(lifecycle) = lifecycle.as_ref() {
@@ -3967,6 +3991,32 @@ impl Drop for GgmlCpuGraphRunner {
 impl GgmlLoadedWeightContext {
     pub(crate) fn tensor(&self, name: &str) -> Option<GgmlLoadedTensor> {
         self.inner.tensors.get(name).copied()
+    }
+
+    /// Return only a native f32 vector, never a flattened matrix or a weight
+    /// that would require the caller's host conversion.
+    pub(crate) fn f32_vector(&self, name: &str, len: usize) -> Option<GgmlLoadedTensor> {
+        self.tensor_with_layout(name, ffi::GGML_TYPE_F32, &[len as u64])
+    }
+
+    pub(crate) fn tensor_with_layout(
+        &self,
+        name: &str,
+        storage: i32,
+        dims: &[u64],
+    ) -> Option<GgmlLoadedTensor> {
+        if dims.is_empty() || dims.len() > ffi::GGML_MAX_DIMS || dims.contains(&0) {
+            return None;
+        }
+        let tensor = self.tensor(name)?;
+        let mut expected = [1; ffi::GGML_MAX_DIMS];
+        for (dst, &dim) in expected.iter_mut().zip(dims) {
+            *dst = i64::try_from(dim).ok()?;
+        }
+        // SAFETY: the borrowed context owns the immutable GGUF tensor metadata
+        // for this lookup, including the layout prefix used by graph builders.
+        let layout = unsafe { &*tensor.raw.as_ptr().cast::<ffi::GgmlTensorLayoutPrefix>() };
+        (layout.type_ == storage && layout.ne == expected).then_some(tensor)
     }
 
     pub(crate) fn record_receipt_reuse(&self) {
@@ -9267,6 +9317,22 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             return Ok(());
         }
         if let Some(pool) = self.step_buffer_pool.as_deref_mut() {
+            if self.backend_kind == GgmlCpuGraphBackend::Metal {
+                let buft = NonNull::new(unsafe {
+                    ffi::ggml_backend_get_default_buffer_type(self.backend.as_ptr())
+                })
+                .ok_or_else(|| backend_buffer_allocation_failure("metal-step-buffer"))?;
+                let chunks = measure_context_buffer_chunks(self.context, buft)?;
+                if let Some(chunk) = pool.prepare_metal_step(&chunks) {
+                    return bind_metal_step_scratch(self.context, self.backend, buft, pool, chunk);
+                }
+                // A single tallocr cannot represent a split native allocation.
+                self.buffer = Some(GgmlBackendBufferGuard::allocate(
+                    self.context,
+                    self.backend,
+                )?);
+                return Ok(());
+            }
             return bind_ctx_tensors_grow_to_fit(self.context, self.backend, pool);
         }
         let buffer = GgmlBackendBufferGuard::allocate(self.context, self.backend)?;
@@ -11626,7 +11692,7 @@ fn bind_ctx_tensors_grow_to_fit(
         // across a session whose required size grows step over step, instead
         // of the O(steps) alloc+free churn this pool replaces.
         let new_capacity = required.max(pool.capacity_bytes.saturating_mul(2));
-        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, new_capacity)?;
+        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, new_capacity, None)?;
         // ggml may round `new_capacity` up internally (allocator alignment);
         // track what it actually committed so a later step's capacity check
         // never reuses a buffer smaller than ggml believes it allocated.
@@ -11638,7 +11704,35 @@ fn bind_ctx_tensors_grow_to_fit(
         .buffer
         .as_ref()
         .expect("capacity_bytes > 0 implies buffer is populated");
-    bind_unallocated_context_tensors(context, buffer.raw())
+    bind_unallocated_context_tensors(context, buffer.raw(), "cpu-step-buffer-pool")
+}
+
+fn bind_metal_step_scratch(
+    context: NonNull<c_void>,
+    backend: NonNull<c_void>,
+    buft: NonNull<c_void>,
+    pool: &mut GgmlCpuStepBufferPool,
+    chunk: ContextBufferChunk,
+) -> Result<(), GgmlCpuGraphError> {
+    ensure_backend_device_present(backend)?;
+    if pool.buffer.is_none() {
+        let limit = unsafe { openasr_ggml_backend_buft_get_max_size(buft.as_ptr()) };
+        let size = chunk
+            .requested_bytes
+            .checked_next_multiple_of(1024 * 1024)
+            .filter(|&size| size <= limit)
+            .unwrap_or(chunk.requested_bytes);
+        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, size, Some(chunk))?;
+        pool.capacity_bytes = size;
+        pool.buffer = Some(buffer);
+    } else if let Some(buffer) = &pool.buffer {
+        buffer.record_receipt_reuse();
+    }
+    let buffer = pool
+        .buffer
+        .as_ref()
+        .ok_or_else(|| backend_buffer_allocation_failure("metal-step-buffer"))?;
+    bind_unallocated_context_tensors(context, buffer.raw(), "metal-step-buffer-pool")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11737,6 +11831,7 @@ fn measure_context_buffer_chunks(
 fn bind_unallocated_context_tensors(
     context: NonNull<c_void>,
     buffer: NonNull<c_void>,
+    operation: &'static str,
 ) -> Result<(), GgmlCpuGraphError> {
     let mut tallocr = unsafe { ffi::ggml_tallocr_new(buffer.as_ptr()) };
     let mut tensor_raw = unsafe { ffi::ggml_get_first_tensor(context.as_ptr()) };
@@ -11758,7 +11853,7 @@ fn bind_unallocated_context_tensors(
             ffi::GGML_STATUS_SUCCESS
         };
         if status != ffi::GGML_STATUS_SUCCESS {
-            return Err(backend_buffer_allocation_failure("cpu-step-buffer-pool"));
+            return Err(backend_buffer_allocation_failure(operation));
         }
         tensor_raw = unsafe { ffi::ggml_get_next_tensor(context.as_ptr(), tensor.as_ptr()) };
     }
@@ -12705,15 +12800,26 @@ impl GgmlBackendBufferGuard {
         buft: NonNull<c_void>,
         backend: NonNull<c_void>,
         size: usize,
+        metal_chunk: Option<ContextBufferChunk>,
     ) -> Result<Self, GgmlCpuGraphError> {
+        let operation = if metal_chunk.is_some() {
+            "metal-step-buffer"
+        } else {
+            "cpu-step-buffer"
+        };
         let native_allocate = || {
             let raw = unsafe { ffi::ggml_backend_buft_alloc_buffer(buft.as_ptr(), size) };
+            if !raw.is_null() && metal_chunk.is_some() {
+                unsafe {
+                    ffi::ggml_backend_buffer_set_usage(raw, ffi::GGML_BACKEND_BUFFER_USAGE_COMPUTE)
+                };
+            }
             NonNull::new(raw)
                 .map(|raw| GgmlRawBackendBufferGuard {
                     raw,
                     released: false,
                 })
-                .ok_or_else(|| backend_buffer_allocation_failure("cpu-step-buffer-pool"))
+                .ok_or_else(|| backend_buffer_allocation_failure(operation))
         };
         let request = ffi::GgmlBackendMemoryRequestV1 {
             kind: ffi::GGML_BACKEND_MEMORY_REQUEST_BUFFER,
@@ -12721,20 +12827,25 @@ impl GgmlBackendBufferGuard {
             request_id: 1,
             backend: backend.as_ptr(),
             buft: buft.as_ptr(),
+            max_tensor_bytes: u64::try_from(metal_chunk.map_or(0, |chunk| chunk.max_tensor_bytes))
+                .map_err(|_| GgmlCpuGraphError::MemoryAdmission {
+                    operation,
+                    reason: "step tensor bytes exceed u64".to_owned(),
+                })?,
             requested_bytes: u64::try_from(size).map_err(|_| {
                 GgmlCpuGraphError::MemoryAdmission {
-                    operation: "cpu-step-buffer/describe",
+                    operation,
                     reason: "step buffer bytes exceed u64".to_owned(),
                 }
             })?,
             ..Default::default()
         };
         allocate_native_buffer_with_admission(
-            "cpu-step-buffer",
+            operation,
             backend,
             request,
             NativeMemoryClaimSemantics {
-                resource_id: "cpu-step-buffer-pool".to_owned(),
+                resource_id: format!("{operation}-pool"),
                 lifetime: AllocationLifetime::SessionResident,
                 phases: PhaseSet::range(
                     crate::device::execution_memory::ExecutionPhase::DecoderPrefill,
@@ -17051,7 +17162,25 @@ mod tests {
         }
 
         #[test]
-        fn metal_or_gpu_backends_never_engage_the_cpu_step_pool() {
+        fn metal_scratch_releases_old_lease_before_requesting_more_memory() {
+            // Exercise the transition even on CI hosts without Metal. No new
+            // allocation follows prepare, as on a rejected growth request.
+            let mut runner = cpu_no_scheduler_runner();
+            runner.compute_add_f32(&[1.0], &[2.0]).unwrap();
+            drop(runner.start_graph());
+            let pool = &mut runner.cpu_step_buffer_pool;
+            assert!(pool.buffer.is_some());
+            let larger = super::super::ContextBufferChunk {
+                requested_bytes: pool.capacity_bytes + 1,
+                max_tensor_bytes: 4,
+            };
+            assert_eq!(pool.prepare_metal_step(&[larger]), Some(larger));
+            assert!(pool.buffer.is_none());
+            assert_eq!(pool.capacity_bytes, 0);
+        }
+
+        #[test]
+        fn only_fresh_metal_decode_steps_share_scratch_until_a_split_allocation() {
             // The pool is only wired up for the CPU, no-scheduler path; a
             // Metal/GPU-configured runner's `start_graph()` must leave
             // `cpu_step_buffer_pool` untouched even after computing, so this
@@ -17070,6 +17199,38 @@ mod tests {
             };
             let _ = runner.compute_add_f32(&[1.0, 2.0], &[1.0, 1.0]);
             assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
+            assert!(pool_buffer_ptr(&runner).is_none());
+
+            let mut previous = None;
+            for input in [1.0_f32, -7.0, 11.0] {
+                let mut graph = runner.start_fresh_decode_step();
+                let x = graph.new_tensor_1d_f32(1, "x").unwrap();
+                graph.set_input(x).unwrap();
+                let y = graph.add(x, x).unwrap();
+                graph.set_output(y).unwrap();
+                graph.set_f32_slice(x, &[input], "x").unwrap();
+                assert_eq!(graph.compute_output_f32(y, 1).unwrap(), vec![input * 2.0]);
+                drop(graph);
+                let ptr = pool_buffer_ptr(&runner).unwrap();
+                if let Some(old) = previous {
+                    assert_eq!(ptr, old);
+                }
+                previous = Some(ptr);
+            }
+            drop(runner.start_graph());
+            let chunk = super::super::ContextBufferChunk {
+                requested_bytes: 1024,
+                max_tensor_bytes: 512,
+            };
+            assert!(
+                runner
+                    .cpu_step_buffer_pool
+                    .prepare_metal_step(&[chunk, chunk])
+                    .is_none()
+            );
+            assert!(pool_buffer_ptr(&runner).is_none());
+            assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
+            runner.release_cpu_step_buffer_pool();
             assert!(pool_buffer_ptr(&runner).is_none());
         }
     }
@@ -17651,6 +17812,12 @@ mod tests {
                     .flat_map(f32::to_le_bytes)
                     .collect(),
             },
+            GgufWriteTensor {
+                name: "loaded.half".to_string(),
+                dims: vec![8],
+                tensor_type: GgufWriteTensorType::F16,
+                data: vec![0; 16],
+            },
         ];
         write_gguf_file_v0(&pack, &BTreeMap::new(), &tensors).expect("write tiny gguf");
 
@@ -17664,6 +17831,17 @@ mod tests {
         let loaded = runner
             .load_gguf_weight_context(&runtime_source)
             .expect("load zero-copy weight context");
+        assert!(loaded.f32_vector("loaded.v", 8).is_some());
+        assert!(loaded.f32_vector("loaded.v", 7).is_none());
+        assert!(loaded.f32_vector("loaded.half", 8).is_none());
+        assert!(loaded.f32_vector("loaded.q", 16).is_none());
+        assert!(loaded.f32_vector("missing", 8).is_none());
+        let half =
+            |dims: &[u64]| loaded.tensor_with_layout("loaded.half", ffi::GGML_TYPE_F16, dims);
+        assert!(half(&[8, 1, 1, 1]).is_some());
+        for dims in [&[][..], &[8, 0], &[4, 2], &[u64::MAX], &[8, 1, 1, 1, 1]] {
+            assert!(half(dims).is_none());
+        }
         assert!(
             loaded.resident_host_import_capability().is_some(),
             "mmap-backed host materialization must sign as host import"

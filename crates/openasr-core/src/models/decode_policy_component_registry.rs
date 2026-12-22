@@ -596,7 +596,7 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
     token_source: &dyn BuiltinSeq2SeqDecodePolicyTokenSource,
     phrase_bias: Option<&PhraseBiasConfig>,
 ) -> Result<Seq2SeqGreedyDecodeConfig, BuiltinDecodePolicyComponentRegistryError> {
-    let stop_token_ids = match descriptor.seq2seq_stop_token_kind {
+    let mut stop_token_ids = match descriptor.seq2seq_stop_token_kind {
         BuiltinDecodePolicySeq2SeqStopTokenKind::None => Vec::new(),
         BuiltinDecodePolicySeq2SeqStopTokenKind::Qwen3AsrAudioBoundaryV0 => vec![
             require_special_token(
@@ -612,6 +612,14 @@ pub(crate) fn build_builtin_seq2seq_decode_policy_config(
         ],
     };
 
+    if descriptor.seq2seq_stop_token_kind
+        == BuiltinDecodePolicySeq2SeqStopTokenKind::Qwen3AsrAudioBoundaryV0
+        && input.eot_token_id == super::qwen::rumble::EOS
+        && token_source.audio_pad_token_id() == Some(super::qwen::rumble::AUDIO_PAD)
+    {
+        // Rumble generation_config also treats <|endoftext|> as EOS.
+        stop_token_ids.push(super::qwen::rumble::PAD);
+    }
     let (suppress_first_step_token_ids, suppress_token_ids) =
         match descriptor.seq2seq_suppression_kind {
             BuiltinDecodePolicySeq2SeqSuppressionKind::None => (Vec::new(), Vec::new()),
@@ -1410,6 +1418,33 @@ mod tests {
         .expect("qwen config");
 
         assert_eq!(config.stop_token_ids, vec![8, 9]);
+    }
+
+    #[test]
+    fn rumble_accepts_both_generation_end_tokens() {
+        let descriptor = resolve_builtin_decode_policy(crate::QWEN3_ASR_DECODE_POLICY_ID)
+            .expect("qwen descriptor");
+        let config = build_builtin_seq2seq_decode_policy_config(
+            descriptor,
+            &BuiltinSeq2SeqDecodePolicyConfigInput {
+                initial_prompt_tokens: vec![1, 2],
+                eot_token_id: 99_564,
+                vocab_size: 99_630,
+                max_generated_tokens: 16,
+            },
+            &SyntheticTokenSource {
+                audio_end_token_id: Some(99_589),
+                audio_pad_token_id: Some(99_595),
+                start_of_transcript_token_id: None,
+                transcribe_token_id: None,
+                no_timestamps_token_id: None,
+                token_ids_by_content: BTreeMap::new(),
+            },
+            None,
+        )
+        .expect("qwen config");
+
+        assert_eq!(config.stop_token_ids, vec![99_595, 99_589, 99_562]);
     }
 
     #[test]

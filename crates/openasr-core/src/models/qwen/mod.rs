@@ -22,6 +22,7 @@ pub(crate) mod lora;
 mod package_import;
 mod prepared_runtime;
 mod prompt_embedding;
+pub(crate) mod rumble;
 pub(crate) mod runtime_contract;
 mod tensor_names;
 mod token_embedding;

@@ -95,6 +95,21 @@ impl GgmlAsrViewExecutor for ComposedGgmlAsrExecutor {
         executor.decoder_state_contract(selected_family)
     }
 
+    fn plan_offline_decoder_state(
+        &self,
+        selected_family: &GgmlFamilyAdapterDescriptor,
+        input: &GgmlAsrDecoderStatePlanningInput<'_>,
+    ) -> Result<GgmlAsrDecoderState, GgmlAsrExecutionError> {
+        self.executors_by_model_architecture
+            .get(selected_family.model_architecture)
+            .ok_or(GgmlAsrExecutionError::ExecutorUnavailable {
+                adapter_id: selected_family.adapter_id,
+                model_family: selected_family.model_family,
+                capability: "model-architecture-executor",
+            })?
+            .plan_offline_decoder_state(selected_family, input)
+    }
+
     fn replan_streaming_decoder_state(
         &self,
         selected_family: &GgmlFamilyAdapterDescriptor,

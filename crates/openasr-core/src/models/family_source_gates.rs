@@ -888,6 +888,8 @@ fn resident_model_actor_keys_exclude_request_capacity() {
                 "GgmlNativeGqaCapability",
                 "QwenQkvExecutionMode",
                 "GgmlDecodeOutputPlan",
+                // Fresh and reusable graphs must never share a resident owner.
+                "GgmlDecodeReuseMode",
             ][..],
         ),
     ] {

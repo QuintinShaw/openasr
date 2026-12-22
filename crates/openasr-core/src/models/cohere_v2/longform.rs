@@ -10,7 +10,7 @@ const SPLIT_SEARCH_SAMPLES: usize = 5 * SAMPLE_RATE_HZ as usize;
 const ENERGY_WINDOW_SAMPLES: usize = 1_600;
 
 pub(crate) const DEFAULT_FILE_POLICY: crate::arch::DefaultFilePolicy =
-    crate::arch::DefaultFilePolicy {
+    crate::arch::DefaultFilePolicy::Fixed {
         provenance: "core.native.longform.policy:cohere-v2-official-file",
         options: default_file_longform_options,
         plan: plan_default_file_slices,

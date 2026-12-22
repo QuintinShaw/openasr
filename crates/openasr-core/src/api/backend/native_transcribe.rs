@@ -2521,6 +2521,13 @@ fn run_native_transcription_impl(
         &verified_pack,
         &selection_metadata,
     )?;
+    crate::models::qwen::rumble::validate_controls(
+        request.rumble,
+        crate::models::qwen::rumble::supports_controls(
+            selected_family.model_architecture,
+            &selection_metadata,
+        ),
+    )?;
     let emits_punctuation =
         emits_punctuation_for_model_architecture(selected_family.model_architecture);
     let request_execution_intent = execution_intent
@@ -2845,12 +2852,39 @@ fn run_native_transcription_impl(
     drop(external_diarizer);
     drop(speaker_runtime);
     let dispatch = execution_services.offline_dispatch();
+    use crate::arch::DefaultFilePolicy;
     let file_policy =
         default_file_policy(&request, speaker_plan, selected_family.model_architecture);
-    let longform_resolution = if let Some(policy) = file_policy {
+    let planned_file = match file_policy {
+        Some(DefaultFilePolicy::Conditional {
+            provenance,
+            matches,
+            plan,
+        }) if audio_duration_seconds > DEFAULT_NATIVE_LONGFORM_AUTO_TRIGGER_SECONDS
+            && matches(&selection_metadata) =>
+        {
+            plan(&prepared_audio, &|| execution_context.is_canceled())
+                .map_err(|error| {
+                    longform_planning_error_to_backend(LongFormSlicePlanningError::Planning(error))
+                })?
+                .map(|(options, plan)| (options, plan, provenance))
+        }
+        _ => None,
+    };
+    let longform_resolution = if let Some((options, _, provenance)) = &planned_file {
         NativeLongformPolicyResolution {
-            options: (policy.options)(prepared_audio.len()),
-            provenance: vec![policy.provenance.to_owned()],
+            options: options.clone(),
+            provenance: vec![(*provenance).to_owned()],
+        }
+    } else if let Some(DefaultFilePolicy::Fixed {
+        options,
+        provenance,
+        ..
+    }) = file_policy
+    {
+        NativeLongformPolicyResolution {
+            options: options(prepared_audio.len()),
+            provenance: vec![provenance.to_owned()],
         }
     } else {
         resolve_native_longform_policy(
@@ -2876,6 +2910,7 @@ fn run_native_transcription_impl(
             .offline_batching(&selected_family, None)
             .file_decoder_width(width);
     }
+    request_options.rumble = request.rumble;
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
     request_options.serve_batch = crate::models::serve_batch_env::ServeBatchPolicy {
@@ -2985,9 +3020,11 @@ fn run_native_transcription_impl(
     // short recording used to come back silently cut with a success status.
     let mut truncated_decodes: Vec<TruncatedDecode> = Vec::new();
     if run_longform {
-        let (mut plan, vad_engine_label) = if let Some(policy) = file_policy {
-            let plan = (policy.plan)(&prepared_audio, &|| execution_context.is_canceled())
-                .map_err(|error| {
+        let (mut plan, vad_engine_label) = if let Some((_, plan, _)) = planned_file {
+            (plan, None)
+        } else if let Some(DefaultFilePolicy::Fixed { plan, .. }) = file_policy {
+            let plan =
+                plan(&prepared_audio, &|| execution_context.is_canceled()).map_err(|error| {
                     longform_planning_error_to_backend(LongFormSlicePlanningError::Planning(error))
                 })?;
             (plan, None)
@@ -5102,7 +5139,7 @@ fn run_dispatch_once(
         )
         .map_err(|error| dispatch_error_to_backend(error.into(), execution_context))?;
     let decoder_state = dispatch
-        .plan_decoder_state(selected_family, &planning_input)
+        .plan_offline_decoder_state(selected_family, &planning_input)
         .map_err(|error| dispatch_error_to_backend(error, execution_context))?;
     let execution_request = GgmlAsrExecutionViewRequest {
         decoder_state,
@@ -8730,6 +8767,34 @@ mod tests {
     }
 
     #[test]
+    fn rumble_file_policy_is_conditional_on_variant_and_plain_file_source() {
+        let mut request = TranscriptionRequest::new("fixture.wav", "rumble");
+        let architecture = crate::QWEN3_ASR_GGML_ARCHITECTURE_ID;
+        let key = crate::arch::hparams::QWEN3_AUDIO_START_TOKEN_ID_KEY.to_owned();
+        for source in [
+            crate::RequestSource::CliTranscribe,
+            crate::RequestSource::ServerTranscribe,
+        ] {
+            request.source = source;
+            let Some(crate::arch::DefaultFilePolicy::Conditional { matches, plan, .. }) =
+                default_file_policy(&request, SpeakerPlan::Off, architecture)
+            else {
+                panic!("missing conditional policy")
+            };
+            assert!(!matches(&Default::default()));
+            assert!(!matches(&[(key.clone(), "151669".to_owned())].into()));
+            assert!(matches(&[(key.clone(), "99588".to_owned())].into()));
+            assert!(plan(&[0.0; 16], &|| false).unwrap().is_none());
+            assert!(default_file_policy(&request, SpeakerPlan::External, architecture).is_none());
+        }
+        request.source = crate::RequestSource::CliLive;
+        assert!(default_file_policy(&request, SpeakerPlan::Off, architecture).is_none());
+        request.source = crate::RequestSource::CliTranscribe;
+        request.longform = Some(crate::LongFormOptions::default());
+        assert!(default_file_policy(&request, SpeakerPlan::Off, architecture).is_none());
+    }
+
+    #[test]
     fn cohere_v2_official_file_policy_keeps_live_speaker_and_explicit_paths_shared() {
         let mut request = TranscriptionRequest::new("fixture.wav", "cohere");
         let architecture = crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID;
@@ -8738,15 +8803,22 @@ mod tests {
             crate::RequestSource::ServerTranscribe,
         ] {
             request.source = source;
-            let policy = default_file_policy(&request, SpeakerPlan::Off, architecture).unwrap();
+            let Some(crate::arch::DefaultFilePolicy::Fixed {
+                provenance,
+                options,
+                plan,
+            }) = default_file_policy(&request, SpeakerPlan::Off, architecture)
+            else {
+                panic!("missing fixed policy")
+            };
             assert_eq!(
-                policy.provenance,
+                provenance,
                 "core.native.longform.policy:cohere-v2-official-file"
             );
-            assert_eq!((policy.options)(35 * 16_000).mode, LongFormMode::Off);
+            assert_eq!(options(35 * 16_000).mode, LongFormMode::Off);
             let audio = vec![0.0; 35 * 16_000 + 1];
-            assert_eq!((policy.options)(audio.len()).mode, LongFormMode::Energy);
-            let plan = (policy.plan)(&audio, &|| false).unwrap();
+            assert_eq!(options(audio.len()).mode, LongFormMode::Energy);
+            let plan = plan(&audio, &|| false).unwrap();
             assert_eq!(plan.slices.len(), 2);
             assert_eq!(plan.slices[0].end_sample, 30 * 16_000);
         }

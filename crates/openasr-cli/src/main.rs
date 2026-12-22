@@ -533,6 +533,11 @@ async fn run() -> Result<()> {
                     benchmark,
                     longform,
                     phrase_bias,
+                    rumble: openasr_core::RumbleOptions {
+                        digits: language_task.digits,
+                        filler: language_task.filler,
+                        verbatim: language_task.verbatim,
+                    },
                     language: normalize_language_hint(language_task.language),
                     task: language_task.task,
                     consent: consent::PullConsent::resolve(yes, offline),
@@ -1501,13 +1506,14 @@ fn transcribe(
         && (separate
             || options.word_timestamps_mode.is_some()
             || options.adapter.is_some()
+            || options.rumble != openasr_core::RumbleOptions::default()
             || options.language.is_some()
             || options.task.is_some()
             || !options.phrase_bias.hotwords.is_empty())
     {
         return Err(consent::CliExit::new(
             consent::ExitCode::InputError,
-            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --language, and --task.".to_string(),
+            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
         )
         .into());
     }
@@ -1748,6 +1754,7 @@ fn transcribe(
         // mutating the process env here would race the tokio workers). The
         // mock backend rejects adapters instead of silently ignoring them.
         .with_adapter_path(options.adapter.map(Path::to_path_buf))
+        .with_rumble(options.rumble)
         .with_language(options.language.clone())
         .with_task(options.task)
         .with_display_file_name(
@@ -2605,6 +2612,27 @@ mod tests {
             panic!("expected audit-quant command");
         };
         assert_eq!(quant, Some(AuditQuantTier::Q4_K));
+    }
+
+    #[test]
+    fn rumble_flags_preserve_explicit_false_and_omissions() {
+        let cli = parse_cli([
+            "openasr",
+            "transcribe",
+            "--digits",
+            "false",
+            "--filler",
+            "true",
+            "audio.wav",
+        ])
+        .unwrap();
+        let Command::Transcribe { language_task, .. } = cli.command else {
+            panic!("expected transcribe")
+        };
+        assert_eq!(language_task.digits, Some(false));
+        assert_eq!(language_task.filler, Some(true));
+        assert_eq!(language_task.verbatim, None);
+        assert!(parse_cli(["openasr", "transcribe", "--digits", "invalid", "audio.wav"]).is_err());
     }
 
     #[test]

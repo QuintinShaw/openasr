@@ -164,7 +164,27 @@ impl Qwen3AsrTokenizer {
             validate_token_id_in_range(&id_to_token, token_id)?;
             special_token_ids.insert(token_id);
         }
-        patch_known_special_tokens(&mut id_to_token, &mut token_to_id);
+        if audio_start_token_id == super::rumble::AUDIO_START {
+            if !super::rumble::matches_vocab(tokens)
+                || (
+                    audio_end_token_id,
+                    audio_pad_token_id,
+                    eos_token_id,
+                    pad_token_id,
+                ) != (
+                    super::rumble::AUDIO_END,
+                    super::rumble::AUDIO_PAD,
+                    super::rumble::EOS,
+                    super::rumble::PAD,
+                )
+            {
+                return Err(NativeAsrError::UnsupportedModelPack {
+                    reason: "invalid Rumble-2-Flash special token mapping".into(),
+                });
+            }
+        } else {
+            patch_known_special_tokens(&mut id_to_token, &mut token_to_id);
+        }
 
         Ok(Self {
             id_to_token,

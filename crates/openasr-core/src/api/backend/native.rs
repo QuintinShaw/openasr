@@ -138,6 +138,7 @@ fn same_file_command(items: &mut [TranscriptionRequest]) -> bool {
             && request.execution_context.file_preference == first.execution_context.file_preference
             && request.model_id == first.model_id
             && request.language == first.language
+            && request.rumble == first.rumble
             && request.task == first.task
             && request.inference_threads == first.inference_threads
             && request.punctuate == first.punctuate
@@ -1886,6 +1887,7 @@ fn native_offline_request_to_transcription_request(
                 execution_target: _,
             },
         punctuate,
+        rumble,
         timeline_precision,
         needs_subtitle_export,
         adapter_path,
@@ -1927,6 +1929,7 @@ fn native_offline_request_to_transcription_request(
         voice_id_embedder,
         diarize_speakers,
         punctuate,
+        rumble,
         source,
         source_sample_rate_hz,
         source_channels,
@@ -4033,6 +4036,12 @@ mod tests {
             .control
             .request_cancel();
         assert!(!same_file_command(&mut many));
+        let mut controlled_file = file_request("b");
+        controlled_file.rumble.digits = Some(false);
+        assert!(!same_file_command(&mut [
+            file_request("a"),
+            controlled_file
+        ]));
         let mut prompt = file_request("b");
         prompt.prompt = Some("initial context".into());
         let mut different = file_request("b");

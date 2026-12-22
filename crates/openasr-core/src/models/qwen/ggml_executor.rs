@@ -115,6 +115,7 @@ type Qwen3AsrDecoderRuntimeCacheKey = (
     GgmlNativeGqaCapability,
     QwenQkvExecutionMode,
     GgmlDecodeOutputPlan,
+    crate::ggml_runtime::GgmlDecodeReuseMode,
 );
 
 /// Immutable identity of one ordinary Qwen model owner. Request-sized KV is
@@ -283,14 +284,14 @@ fn qwen_unified_runtime_owner_enabled(
 }
 
 fn qwen_qkv_execution_mode(
-    unified_runtime_enabled: bool,
+    split_eligible: bool,
     split_loaded_requested: bool,
     native_gqa: GgmlNativeGqaCapability,
 ) -> QwenQkvExecutionMode {
-    // Split-loaded QKV is the CUDA/Vulkan fused-GQA packing. HIP's native GQA
+    // Split-loaded QKV requires native GQA. HIP's native GQA
     // broadcast is fail-closed, so a unified HIP owner must keep the unfused
     // arena path rather than inherit the CUDA packing.
-    if unified_runtime_enabled && split_loaded_requested && native_gqa.is_validated() {
+    if split_eligible && split_loaded_requested && native_gqa.is_validated() {
         QwenQkvExecutionMode::SplitLoaded
     } else {
         QwenQkvExecutionMode::FusedArena
@@ -584,6 +585,7 @@ impl Qwen3AsrGgmlExecutor {
             native_gqa,
             qkv_execution_mode,
             resolved_runtime.output_plan(),
+            resolved_runtime.reuse_mode(),
         );
         let preflight = preflight.clone();
         self.decoder_runtimes.checkout_or_try_build_with(
@@ -615,7 +617,7 @@ impl Qwen3AsrGgmlExecutor {
                     })?;
                 let logits_head_runtime = prepared_runtime
                     .logits_head
-                    .new_runtime(decoder_backend)
+                    .new_decoder_runtime(decoder_backend, whole_decoder.loaded_weights())
                     .map_err(|error| Qwen3AsrGgmlExecutorError::LlmLogitsHeadFailed {
                         reason: error.to_string(),
                     })?;
@@ -714,7 +716,7 @@ impl Qwen3AsrGgmlExecutor {
                     })?;
                     let logits_head_runtime = prepared_runtime
                         .logits_head
-                        .new_runtime(decoder_backend)
+                        .new_decoder_runtime(decoder_backend, whole_decoder.loaded_weights())
                         .map_err(|error| Qwen3AsrGgmlExecutorError::LlmLogitsHeadFailed {
                             reason: error.to_string(),
                         })?;
@@ -936,8 +938,16 @@ impl Qwen3AsrGgmlExecutor {
         ) && !adapter_active
             && !skip_serve_batch
             && serve_batch_config.is_none();
+        // Rumble can bind Q/K/V from its decoder's existing pack on CPU and
+        // Metal without materializing another full set of projection weights.
+        let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
+            && matches!(
+                backend,
+                GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal
+            )
+            && !adapter_active;
         let qkv_execution_mode = qwen_qkv_execution_mode(
-            unified_runtime_enabled,
+            unified_runtime_enabled || split_rumble,
             qwen_split_loaded_qkv_enabled_with_env(
                 std::env::var(QWEN3_GPU_SPLIT_LOADED_QKV_ENV)
                     .ok()
@@ -1909,6 +1919,11 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
                 greedy_token_hint: None,
             });
         };
+        let chunk_size = if self.metadata.audio_start_token_id == super::rumble::AUDIO_START {
+            self.whole_decoder.rumble_prefill_width(chunk_size)
+        } else {
+            chunk_size
+        };
         let result = self.prefill_prompt_chunked_and_compute_last_logits(chunk_size);
         qwen_decode_profile_log_opt("prefill_prompt_total", profile_started_at);
         result.map(|logits| Qwen3AsrPrefillStepOutput {
@@ -2139,7 +2154,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
         &mut self,
         hidden: Vec<f32>,
         cache_position: usize,
-    ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Seq2SeqGreedyDecodeError> {
         if self.whole_decoder.layer_count() != self.layer_kv_caches.len() {
             return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
                 reason: format!(
@@ -2193,7 +2208,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
                 step.compute_micros,
             );
         }
-        Ok(step.hidden)
+        Ok((step.hidden, step.fused_logits))
     }
 
     fn run_llm_token_with_kv(
@@ -2246,7 +2261,6 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
                 reason: error.to_string(),
             })?;
         self.run_llm_layers_with_kv(hidden, cache_position)
-            .map(|hidden| (hidden, None))
     }
 
     fn last_generated_token_id(
@@ -2291,6 +2305,15 @@ impl GgmlAsrViewExecutor for Qwen3AsrGgmlExecutor {
                 super::capacity::QWEN3_DECODER_STATE_STREAMS,
             ),
         )
+    }
+
+    fn plan_offline_decoder_state(
+        &self,
+        selected_family: &crate::GgmlFamilyAdapterDescriptor,
+        input: &crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput<'_>,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderState, GgmlAsrExecutionError> {
+        // Both planners consume the same explicit shape, options and envelope.
+        self.replan_streaming_decoder_state(selected_family, input)
     }
 
     fn replan_streaming_decoder_state(
@@ -2871,7 +2894,30 @@ mod tests {
         let executor = Qwen3AsrGgmlExecutor::default();
 
         with_forced_cpu_backend_for_test(|| {
-            for _ in 0..2 {
+            for warm in [false, true] {
+                let builds = &super::super::capacity::PLANNING_TOKENIZER_BUILDS;
+                let before = builds.get();
+                let input = crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput::for_offline_view_request(
+                    request.runtime_source_preflight(),
+                    &request.prepared_audio,
+                    &request.request_options,
+                    request.resolved_runtime.backend(),
+                )
+                .expect("offline planning input");
+                assert_eq!(
+                    executor
+                        .plan_offline_decoder_state(&request.selected_family, &input)
+                        .unwrap(),
+                    request.decoder_state,
+                );
+                assert_eq!(builds.get() - before, usize::from(!warm));
+                assert_eq!(
+                    executor
+                        .runtime_cache_by_path
+                        .ready_for_preflight(input.preflight)
+                        .is_some(),
+                    warm
+                );
                 match executor.execute_view(&request) {
                     Ok(_) => {}
                     Err(GgmlAsrExecutionError::ExecutorFailed { reason, .. })

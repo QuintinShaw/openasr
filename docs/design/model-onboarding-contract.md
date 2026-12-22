@@ -45,8 +45,10 @@ central match or a second registry.
 
 Set `execution_contract.default_file_policy` to `None` for shared slicing.
 Only a processor with a distinct default file algorithm should bind its
-options, slice planner and provenance together in its family module. This
-policy applies to plain CLI and server transcription only. Explicit longform
+options, slice planner and provenance together in its family module. Use a
+fixed policy for an unconditional processor algorithm. A conditional policy
+must match the pack variant and may decline automatic longform after checking
+the audio, leaving the shared resolver and VAD unchanged. This policy applies to plain CLI and server transcription only. Explicit longform
 settings and speaker-aware requests still use the shared resolver. Declare
 fields directly rather than inheriting another family's descriptor with `..`.
 

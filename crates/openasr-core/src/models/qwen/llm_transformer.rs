@@ -1055,13 +1055,13 @@ pub(crate) fn qwen_host_kv_mode_for_resolved_runtime(
 /// their resident host bytes + per-encode arena copy; QKV/q/k/v stay `Arena`
 /// (the fused-QKV synthetic tensor has no on-disk counterpart).
 #[derive(Clone, Copy)]
-enum LlmWeightHandle {
+pub(super) enum LlmWeightHandle {
     Arena(GgmlStaticTensor),
     Loaded(crate::ggml_runtime::GgmlLoadedTensor),
 }
 
 impl LlmWeightHandle {
-    fn as_graph_tensor<'a>(self, arena: &GgmlStaticTensorArena) -> GgmlCpuTensor<'a> {
+    pub(super) fn as_graph_tensor<'a>(self, arena: &GgmlStaticTensorArena) -> GgmlCpuTensor<'a> {
         match self {
             Self::Arena(handle) => arena.graph_tensor(handle),
             Self::Loaded(tensor) => tensor.as_graph_tensor(),
@@ -2475,6 +2475,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         Ok(())
     }
 
+    pub(super) fn loaded_weights(&self) -> Option<&crate::ggml_runtime::GgmlLoadedWeightContext> {
+        self.loaded.as_ref()
+    }
+
     pub(crate) fn loaded_weight_binding_identity(
         &self,
     ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
@@ -2696,9 +2700,13 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         }
         let dims = dims.expect("non-empty whole-decoder plan sets dimensions");
         let fused_logits_head = fused_logits_head
-            .filter(|_| {
-                resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
-                    && resolved_runtime.backend().is_gpu_class()
+            .filter(|spec| {
+                (resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
+                    && resolved_runtime.backend().is_gpu_class())
+                    || (spec.output_weight_tensor_name == super::tensor_names::TOKEN_EMBD_WEIGHT
+                        && token_embedding.as_ref().is_some_and(|embedding| {
+                            embedding.tensor_name == spec.output_weight_tensor_name
+                        }))
             })
             .map(|spec| {
                 let handles =
@@ -3151,10 +3159,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         self.reuse.as_ref().map(|reuse| reuse.n_seq)
     }
 
-    pub(crate) fn reused_graph_matches(&self, n_seq: usize, max_positions: usize) -> bool {
-        self.reused_graph_matches_input(n_seq, max_positions, QwenReusableDecodeInputKind::Hidden)
-    }
-
     fn reused_graph_matches_input(
         &self,
         n_seq: usize,
@@ -3171,6 +3175,16 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                         == matches!(input_kind, QwenReusableDecodeInputKind::TokenIds)
             })
             .unwrap_or(false)
+    }
+
+    /// The Rumble audio prefix is long even for a short utterance. Bound
+    /// host-KV work between cancellation checks and keep discrete GPU mask
+    /// constraints under the shared backend policy.
+    pub(crate) fn rumble_prefill_width(&self, width: usize) -> usize {
+        match self.runner.backend_kind() {
+            GgmlCpuGraphBackend::Metal | GgmlCpuGraphBackend::Cpu => 128,
+            GgmlCpuGraphBackend::Gpu => width,
+        }
     }
 
     #[cfg(test)]
@@ -3256,6 +3270,17 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         layer_caches: &[Qwen3AsrLayerKvCacheState],
         rope_theta: f32,
     ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+        self.run_fresh_step(hidden, cache_position, layer_caches, rope_theta, false)
+    }
+
+    fn run_fresh_step(
+        &mut self,
+        hidden: &[f32],
+        cache_position: usize,
+        layer_caches: &[Qwen3AsrLayerKvCacheState],
+        rope_theta: f32,
+        project_logits: bool,
+    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         if hidden.len() != dims.d_model {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -3288,7 +3313,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         )?;
 
         let build_started_at = std::time::Instant::now();
-        let mut graph = self.runner.start_graph();
+        let mut graph = if project_logits
+            && self.fused_logits_head.is_some()
+            && self.runner.backend_kind() == GgmlCpuGraphBackend::Metal
+        {
+            self.runner.start_fresh_decode_step()
+        } else {
+            self.runner.start_graph()
+        };
         let hidden_tensor = graph.new_tensor_2d_f32(dims.d_model, 1, "qwen_llm_whole_hidden")?;
         let row_indices = graph.new_tensor_1d_i32(1, "qwen_llm_whole_row_index")?;
         let positions = graph.new_tensor_1d_i32(1, "qwen_llm_whole_position")?;
@@ -3327,7 +3359,17 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let state = stack.state;
         let kv_inputs = stack.kv_inputs;
         let kv_outputs = stack.kv_outputs;
-        graph.set_output(state)?;
+        // Project in the same submission without changing KV ownership or
+        // enabling persistent graphs. Output zero owns the selection evidence.
+        let head = self.fused_logits_head.as_ref().filter(|_| project_logits);
+        let primary = match head {
+            Some(head) => (
+                build_fused_full_logits(&self.arena, head, &mut graph, state, 1)?,
+                head.vocab_size,
+            ),
+            None => (state, dims.d_model),
+        };
+        graph.set_output(primary.0)?;
 
         graph.set_f32_slice(hidden_tensor, hidden, "qwen_llm_whole_hidden")?;
         for (layer_index, (key_history, value_history)) in kv_inputs.iter().enumerate() {
@@ -3345,16 +3387,24 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
         let mut requested: Vec<(GgmlCpuTensor, usize)> =
             Vec::with_capacity(1 + 2 * self.layers.len());
-        requested.push((state, dims.d_model));
+        requested.push(primary);
         for (k, v) in &kv_outputs {
             requested.push((*k, dims.k_width));
             requested.push((*v, dims.v_width));
         }
         let build_micros = build_started_at.elapsed().as_micros();
         let compute_started_at = std::time::Instant::now();
-        let mut outputs = graph.compute_outputs_f32(&requested)?;
+        let (mut outputs, evidence) = graph
+            .compute_outputs_f32_with_evidence(&requested)?
+            .into_parts();
         let compute_micros = compute_started_at.elapsed().as_micros();
-        let hidden_out = outputs.remove(0);
+        let primary = outputs.remove(0);
+        self.last_fused_compute_evidence = head.and(evidence);
+        let (hidden_out, fused_logits) = if head.is_some() {
+            (Vec::new(), Some(primary))
+        } else {
+            (primary, None)
+        };
         let mut layer_kv = Vec::with_capacity(self.layers.len());
         for _ in 0..self.layers.len() {
             let k = outputs.remove(0);
@@ -3363,7 +3413,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         }
         Ok(Qwen3AsrLlmWholeStepOutput {
             hidden: hidden_out,
-            fused_logits: None,
+            fused_logits,
             layer_kv,
             build_micros,
             compute_micros,
@@ -3397,7 +3447,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 capacity.resident_positions(),
             )
         } else {
-            self.run_step(hidden, cache_position, layer_caches, rope_theta)
+            self.run_fresh_step(hidden, cache_position, layer_caches, rope_theta, true)
         }
     }
 
@@ -4218,14 +4268,16 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 }
             }
         }
-        if !self.reused_graph_matches(n_seq, max_positions) {
-            self.rebuild_reused_batched_graph(
-                n_seq,
-                max_positions,
-                rope_theta,
-                None,
-                QwenReusableDecodeInputKind::Hidden,
-            )?;
+        // Prefill writes the arena through its own graph. Prepare the decode
+        // input the caller will actually submit, rather than rebuilding a
+        // hidden-input graph before each token-ID prompt and discarding it
+        // as soon as the first generated token arrives.
+        let input_kind = match &input {
+            QwenResidentPrefillInput::Hidden(_) => QwenReusableDecodeInputKind::Hidden,
+            QwenResidentPrefillInput::TokenIds { .. } => QwenReusableDecodeInputKind::TokenIds,
+        };
+        if !self.reused_graph_matches_input(n_seq, max_positions, input_kind) {
+            self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, None, input_kind)?;
         }
         let use_flash_attention = self.llm_prefill_uses_flash_attention(token_count, max_positions);
 

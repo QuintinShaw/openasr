@@ -16,11 +16,13 @@ use crate::ggml_runtime::{
 use crate::models::device_greedy_token::device_top1_token_id;
 
 use super::graph_config::{qwen_decoder_graph_config, qwen_runtime_graph_config};
+use super::llm_transformer::LlmWeightHandle;
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tensor_names::{
     OUTPUT_NORM_WEIGHT as OUTPUT_NORM_WEIGHT_TENSOR_NAME,
     OUTPUT_WEIGHT as OUTPUT_WEIGHT_TENSOR_NAME,
 };
+use crate::ggml_runtime::GgmlLoadedWeightContext;
 pub(crate) const DEFAULT_RMS_NORM_EPSILON: f32 = 1e-6;
 // The longest graph is input -> RMS norm -> affine -> projection -> first-max
 // argmax. Keep a small structural margin for metadata-only views without
@@ -45,7 +47,6 @@ pub(crate) struct Qwen3AsrLlmLogitsHead {
     vocab_size: usize,
     rms_norm_epsilon: f32,
     output_norm_weight: Vec<f32>,
-    #[cfg(test)]
     output_weight_tensor_name: &'static str,
     output_weight_values: Option<Vec<f32>>,
     output_weight_layout: OutputWeightLayout,
@@ -241,6 +242,26 @@ impl Qwen3AsrLlmLogitsHead {
         &self,
         graph_config: GgmlCpuGraphConfig,
     ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
+        self.build_runtime(graph_config, None)
+    }
+
+    pub(super) fn new_decoder_runtime(
+        &self,
+        backend: GgmlCpuGraphBackend,
+        loaded: Option<&GgmlLoadedWeightContext>,
+    ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
+        // Only tied heads use the decoder's already validated embedding. Both
+        // graphs run serially on the same actor and share its pack and lane.
+        let tied = loaded
+            .filter(|_| self.output_weight_tensor_name == super::tensor_names::TOKEN_EMBD_WEIGHT);
+        self.build_runtime(qwen_decoder_graph_config(backend), tied)
+    }
+
+    fn build_runtime(
+        &self,
+        graph_config: GgmlCpuGraphConfig,
+        tied: Option<&GgmlLoadedWeightContext>,
+    ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
         let executor = self
             .ggml_output_weight
             .as_ref()
@@ -252,6 +273,7 @@ impl Qwen3AsrLlmLogitsHead {
                     &self.output_norm_weight,
                     output_weight,
                     graph_config,
+                    tied,
                 )
             })
             .transpose()
@@ -288,16 +310,7 @@ impl Qwen3AsrLlmLogitsHead {
             vocab_size: self.vocab_size,
             rms_norm_epsilon: self.rms_norm_epsilon,
             output_norm_weight: &self.output_norm_weight,
-            output_weight_tensor_name: {
-                #[cfg(test)]
-                {
-                    self.output_weight_tensor_name
-                }
-                #[cfg(not(test))]
-                {
-                    OUTPUT_WEIGHT_TENSOR_NAME
-                }
-            },
+            output_weight_tensor_name: self.output_weight_tensor_name,
             output_weight_ggml_type: output_weight.ggml_type,
             output_weight_dims: &output_weight.dims,
             output_weight_bytes: output_weight.payload.bytes(),
@@ -766,7 +779,6 @@ pub(crate) fn load_llm_logits_head_from_reader_with_tensor_names(
         vocab_size,
         rms_norm_epsilon,
         output_norm_weight,
-        #[cfg(test)]
         output_weight_tensor_name,
         output_weight_values,
         output_weight_layout,
@@ -813,7 +825,9 @@ struct Qwen3AsrLlmLogitsHeadGraphExecutor {
     reuse: Option<QwenReusableLogitsGraph>,
     arena: GgmlStaticTensorArena,
     output_norm_weight: GgmlStaticTensor,
-    output_weight: GgmlStaticTensor,
+    output_weight: LlmWeightHandle,
+    // Keep the native tensor alive independently of the decoder's drop order.
+    _loaded: Option<GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
 }
 
@@ -834,6 +848,7 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
         output_norm_weight: &[f32],
         output_weight: &OwnedGgmlLogitsWeight,
         graph_config: GgmlCpuGraphConfig,
+        tied: Option<&GgmlLoadedWeightContext>,
     ) -> Result<Self, GgmlCpuGraphError> {
         if !rms_norm_epsilon.is_finite() || rms_norm_epsilon <= 0.0 {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -863,22 +878,33 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
             GgmlCpuGraphConfig::metadata_context_bytes(QWEN3_LLM_LOGITS_STATIC_TENSOR_COUNT),
         )?;
         let norm = arena.new_tensor_2d_f32(d_model, 1, "qwen_llm_logits_output_norm_weight")?;
-        let weight = arena.new_matmul_weight_2d_typed(
-            d_model,
-            vocab_size,
-            output_weight.ggml_type,
-            "qwen_llm_logits_output_weight",
-        )?;
+        let weight = if let Some(owner) = tied {
+            let tensor = owner.tensor(super::tensor_names::TOKEN_EMBD_WEIGHT).ok_or(
+                GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "tied logits embedding was not bound",
+                },
+            )?;
+            LlmWeightHandle::Loaded(tensor)
+        } else {
+            LlmWeightHandle::Arena(arena.new_matmul_weight_2d_typed(
+                d_model,
+                vocab_size,
+                output_weight.ggml_type,
+                "qwen_llm_logits_output_weight",
+            )?)
+        };
         arena.set_f32_slice(
             norm,
             output_norm_weight,
             "qwen_llm_logits_output_norm_weight",
         )?;
-        arena.set_bytes_slice(
-            weight,
-            output_weight.payload.bytes(),
-            "qwen_llm_logits_output_weight",
-        )?;
+        if let LlmWeightHandle::Arena(handle) = weight {
+            arena.set_bytes_slice(
+                handle,
+                output_weight.payload.bytes(),
+                "qwen_llm_logits_output_weight",
+            )?;
+        }
         Ok(Self {
             d_model,
             vocab_size,
@@ -887,6 +913,7 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
             arena,
             output_norm_weight: norm,
             output_weight: weight,
+            _loaded: tied.cloned(),
             runner,
         })
     }
@@ -937,7 +964,7 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
         graph.set_input(hidden_tensor)?;
         let normed = graph.rms_norm(hidden_tensor, self.rms_norm_epsilon)?;
         let normed = graph.mul(normed, self.arena.graph_tensor(self.output_norm_weight))?;
-        let logits = graph.mul_mat(self.arena.graph_tensor(self.output_weight), normed)?;
+        let logits = graph.mul_mat(self.output_weight.as_graph_tensor(&self.arena), normed)?;
         graph.set_output(logits)?;
         graph.prepare_outputs_for_upload(&[logits])?;
         Ok(QwenReusableLogitsGraph {
@@ -1025,7 +1052,7 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
         graph.set_input(hidden_tensor)?;
         let normed = graph.rms_norm(hidden_tensor, self.rms_norm_epsilon)?;
         let normed = graph.mul(normed, self.arena.graph_tensor(self.output_norm_weight))?;
-        let logits = graph.mul_mat(self.arena.graph_tensor(self.output_weight), normed)?;
+        let logits = graph.mul_mat(self.output_weight.as_graph_tensor(&self.arena), normed)?;
         let top1 = graph.top1_argmax_first_max(logits)?;
         graph.set_output(top1)?;
         graph.prepare_outputs_for_upload(&[top1])?;
@@ -1203,6 +1230,30 @@ mod tests {
                     GgmlCpuGraphBackend::Cpu,
                 )
                 .expect("mapped tied logits");
+                assert_eq!(
+                    logits.fused_top1_spec().unwrap().output_weight_tensor_name,
+                    tied_weight_name
+                );
+                let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+                let loaded = runner.load_gguf_weight_context(&runtime_source).unwrap();
+                let mut tied = logits
+                    .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded))
+                    .unwrap();
+                assert!(matches!(
+                    tied.executor.as_ref().unwrap().output_weight,
+                    LlmWeightHandle::Loaded(_)
+                ));
+                drop(loaded);
+                let mut standalone = logits.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
+                for hidden in [[1.0, 2.0], [-1.0, 0.25]] {
+                    assert_eq!(
+                        tied.compute_logits_for_last_hidden(&logits, &hidden)
+                            .unwrap(),
+                        standalone
+                            .compute_logits_for_last_hidden(&logits, &hidden)
+                            .unwrap()
+                    );
+                }
                 let embedding_payload = embedding.mapped_payload().expect("mapped embedding view");
                 let logits_payload = logits
                     .mapped_output_weight_payload()

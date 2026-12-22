@@ -637,6 +637,7 @@ pub struct GgmlAsrExecutionOptions {
     /// only whisper acts on `Translate` (other families reject it post-selection).
     pub task: TranscriptionTask,
     pub prompt: Option<String>,
+    pub(crate) rumble: crate::RumbleOptions,
     pub prompt_token_ids: Option<Vec<u32>>,
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<usize>,
@@ -719,6 +720,7 @@ impl GgmlAsrExecutionOptions {
             language,
             task: TranscriptionTask::default(),
             prompt,
+            rumble: crate::RumbleOptions::default(),
             prompt_token_ids: None,
             phrase_bias,
             inference_threads: None,
@@ -1269,6 +1271,17 @@ pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
         &self,
         selected_family: &GgmlFamilyAdapterDescriptor,
     ) -> Result<GgmlAsrDecoderStateContract, GgmlAsrExecutionError>;
+    /// Families may borrow already-admitted assets for the same content, but
+    /// must recompute the plan for this invocation and never build on a miss.
+    fn plan_offline_decoder_state(
+        &self,
+        selected_family: &GgmlFamilyAdapterDescriptor,
+        input: &GgmlAsrDecoderStatePlanningInput<'_>,
+    ) -> Result<GgmlAsrDecoderState, GgmlAsrExecutionError> {
+        self.decoder_state_contract(selected_family)?
+            .plan(input)
+            .map_err(Into::into)
+    }
     fn replan_streaming_decoder_state(
         &self,
         selected_family: &GgmlFamilyAdapterDescriptor,
@@ -1674,6 +1687,19 @@ impl GgmlAsrExecutionDispatch {
             .decoder_state_contract(descriptor)?
             .plan(input)
             .map_err(Into::into)
+    }
+
+    pub(crate) fn plan_offline_decoder_state(
+        &self,
+        descriptor: &GgmlFamilyAdapterDescriptor,
+        input: &GgmlAsrDecoderStatePlanningInput<'_>,
+    ) -> Result<GgmlAsrDecoderState, GgmlAsrExecutionError> {
+        match self.executor_for(descriptor) {
+            Some(GgmlAsrExecutorSlot::SharedView(view)) => {
+                view.plan_offline_decoder_state(descriptor, input)
+            }
+            _ => self.plan_decoder_state(descriptor, input),
+        }
     }
 
     pub(crate) fn replan_streaming_decoder_state(
