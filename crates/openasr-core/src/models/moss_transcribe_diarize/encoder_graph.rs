@@ -1365,14 +1365,6 @@ mod parity_tests {
         sum / frames as f64
     }
 
-    fn max_abs_diff(actual: &[f32], expected: &[f32]) -> f32 {
-        actual
-            .iter()
-            .zip(expected)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f32, f32::max)
-    }
-
     /// Runs the tapped encoder graph once on the requested backend against
     /// the real pack + a real 30s chunk of `fixtures/jfk.wav`.
     fn run_tapped_encoder(backend: GgmlCpuGraphBackend) -> MossEncoderTapDump {
@@ -1513,7 +1505,7 @@ mod parity_tests {
             mean_frame_cosine_similarity(&metal.subsample_rows, &cpu.subsample_rows, dim);
         eprintln!(
             "moss encoder cpu-vs-metal subsample: cosine={subsample_cosine:.6} max_abs_diff={:.6}",
-            max_abs_diff(&metal.subsample_rows, &cpu.subsample_rows)
+            crate::models::parity::tensor_diff(&metal.subsample_rows, &cpu.subsample_rows).max_abs
         );
 
         for (idx, (metal_rows, cpu_rows)) in metal
@@ -1525,7 +1517,7 @@ mod parity_tests {
             let cosine = mean_frame_cosine_similarity(metal_rows, cpu_rows, dim);
             eprintln!(
                 "moss encoder cpu-vs-metal layer[{idx:02}]: cosine={cosine:.6} max_abs_diff={:.6}",
-                max_abs_diff(metal_rows, cpu_rows)
+                crate::models::parity::tensor_diff(metal_rows, cpu_rows).max_abs
             );
         }
 
@@ -1533,7 +1525,8 @@ mod parity_tests {
             mean_frame_cosine_similarity(&metal.encoder_out_rows, &cpu.encoder_out_rows, dim);
         eprintln!(
             "moss encoder cpu-vs-metal encoder_out: cosine={final_cosine:.6} max_abs_diff={:.6}",
-            max_abs_diff(&metal.encoder_out_rows, &cpu.encoder_out_rows)
+            crate::models::parity::tensor_diff(&metal.encoder_out_rows, &cpu.encoder_out_rows)
+                .max_abs
         );
     }
 

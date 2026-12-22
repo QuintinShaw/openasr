@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::ggml_runtime::GgmlCpuGraphBackend;
+use crate::models::parity::{TensorDiff, tensor_diff};
 
 use super::decoder_graph::{DolphinDecoderConfig, decode_prompt_logits};
 use super::encoder_graph::{DolphinEncoderConfig, encode};
@@ -142,32 +143,67 @@ fn load_npy_f32(path: &Path) -> (Vec<usize>, Vec<f32>) {
     (shape, values)
 }
 
-fn diff(actual: &[f32], expected: &[f32]) -> (f32, f32) {
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "length mismatch: {} vs {}",
-        actual.len(),
-        expected.len()
+// Check in execution order, with the actual gates rather than a separate
+// reporting threshold. Stop before a downstream failure masks the cause.
+fn check_encoder_taps(
+    after_subsample: &[f32],
+    blocks: &[Vec<f32>],
+    encoder_out: &[f32],
+    golden: impl Fn(&str) -> Vec<f32>,
+) {
+    let compare = |stage: &str, actual: &[f32]| {
+        println!("checking {stage}");
+        let diff = tensor_diff(actual, &golden(stage));
+        println!("{stage}: {diff:?}");
+        diff
+    };
+    // Subsampling applies sqrt(d_model) scaling without a final LayerNorm.
+    // Retain both its inclusive absolute cap and its strict relative gate.
+    let sub = compare("enc_after_subsample", after_subsample);
+    assert!(
+        sub.max_abs <= 1.0e-2 && sub.relative_max < 1.0e-4,
+        "first divergence at after_subsample: {sub:?}"
     );
-    let mut max = 0.0f32;
-    let mut sum = 0.0f64;
-    for (a, e) in actual.iter().zip(expected.iter()) {
-        let d = (a - e).abs();
-        max = max.max(d);
-        sum += d as f64;
+    for (i, block) in blocks.iter().enumerate() {
+        let diff = compare(&format!("enc_block{i}"), block);
+        assert!(
+            diff.max_abs < 1.0e-3,
+            "first divergence at block{i}: {diff:?}"
+        );
     }
-    (max, (sum / actual.len() as f64) as f32)
+    let output = compare("encoder_out", encoder_out);
+    assert!(
+        output.max_abs < 1.0e-3,
+        "first divergence at encoder_out: {output:?}"
+    );
 }
 
-/// Scale-invariant max abs diff: `max|a-e| / max|e|`. Absolute diffs scale with
-/// each tap's magnitude (the post-subsample hidden is ~80x larger than the final
-/// output because of the `sqrt(d_model)` xscale and no output LayerNorm), so the
-/// relative error is the honest cross-tap parity metric.
-fn relative_max_diff(actual: &[f32], expected: &[f32]) -> f32 {
-    let (max, _) = diff(actual, expected);
-    let scale = expected.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    if scale > 0.0 { max / scale } else { max }
+#[test]
+#[should_panic(expected = "first divergence at after_subsample")]
+fn relative_subsample_failure_precedes_a_larger_block_error() {
+    check_encoder_taps(&[1.005], &[vec![2.0]], &[1.0], |_| vec![1.0]);
+}
+
+#[test]
+#[should_panic(expected = "first divergence at after_subsample")]
+fn subsample_absolute_cap_still_applies_at_large_scale() {
+    check_encoder_taps(&[1000.02], &[vec![1000.0]], &[1000.0], |_| vec![1000.0]);
+}
+
+#[test]
+fn matching_taps_use_the_reference_fixture_names() {
+    check_encoder_taps(&[1.0], &[vec![2.0]], &[3.0], |stage| match stage {
+        "enc_after_subsample" => vec![1.0],
+        "enc_block0" => vec![2.0],
+        "encoder_out" => vec![3.0],
+        _ => panic!("unexpected tap: {stage}"),
+    });
+}
+
+#[test]
+#[should_panic(expected = "first divergence at block1")]
+fn first_failing_block_uses_the_strict_parity_bound() {
+    check_encoder_taps(&[0.0], &[vec![0.0], vec![1.0e-3]], &[1.0], |_| vec![0.0]);
 }
 
 #[test]
@@ -215,63 +251,16 @@ fn dolphin_encoder_parity() {
         output.frames, output.dim
     );
 
-    let (_, golden_sub) = load_npy_f32(&root.join("golden/enc_after_subsample.npy"));
-    let (m_sub, mean_sub) = diff(&output.after_subsample, &golden_sub);
-    let rel_sub = relative_max_diff(&output.after_subsample, &golden_sub);
-    println!("after_subsample : max {m_sub:.3e}  mean {mean_sub:.3e}  rel {rel_sub:.3e}");
-
-    let mut first_diverge: Option<String> = None;
-    let mut worst_block: f32 = 0.0;
-    for (i, block) in output.blocks.iter().enumerate() {
-        let (_, golden) = load_npy_f32(&root.join(format!("golden/enc_block{i}.npy")));
-        let (m, mean) = diff(block, &golden);
-        let rel = relative_max_diff(block, &golden);
-        println!("block{i:<2}        : max {m:.3e}  mean {mean:.3e}  rel {rel:.3e}");
-        worst_block = worst_block.max(m);
-        if first_diverge.is_none() && m > 1.0e-2 {
-            first_diverge = Some(format!("block{i}"));
-        }
-    }
-
-    let (_, golden_out) = load_npy_f32(&root.join("golden/encoder_out.npy"));
-    let (m_final, mean_final) = diff(&output.encoder_out, &golden_out);
-    let rel_final = relative_max_diff(&output.encoder_out, &golden_out);
-    println!("encoder_out     : max {m_final:.3e}  mean {mean_final:.3e}  rel {rel_final:.3e}");
-
-    if first_diverge.is_none() && m_sub > 1.0e-2 {
-        first_diverge = Some("after_subsample".to_string());
-    }
-    if first_diverge.is_none() && m_final > 1.0e-2 {
-        first_diverge = Some("encoder_out".to_string());
-    }
-    match &first_diverge {
-        Some(stage) => println!("first divergence (>1e-2 max abs): {stage}"),
-        None => println!("first divergence (>1e-2 max abs): none - full parity within 1e-2"),
-    }
-
-    // Parity gate. The E-Branchformer encoder is bit-exact with the PyTorch
-    // reference down to the f32 accumulation-order noise floor: every tap sits at
-    // ~1e-6 *relative* max diff (f32 eps is ~1.2e-7). Absolute diffs are gated at
-    // the task's cumulative 1e-3 bit-exact bound (encoder_out lands ~1e-5, ~90x of
-    // headroom for thread-order variation); after_subsample carries a larger
-    // *absolute* diff only because its values are ~80x bigger (sqrt(d_model) xscale
-    // with no output LayerNorm), so it is gated on the scale-invariant relative
-    // error instead. If any of these trip, a stage genuinely diverged.
-    assert!(
-        first_diverge.is_none(),
-        "encoder diverged from the reference (>1e-2 max abs) at {first_diverge:?}"
+    assert_eq!(
+        output.blocks.len(),
+        config.num_blocks,
+        "missing encoder taps"
     );
-    assert!(
-        rel_sub < 1.0e-4,
-        "after_subsample relative max diff {rel_sub:.3e} exceeds 1e-4 - algorithmic divergence, not f32 noise"
-    );
-    assert!(
-        worst_block < 1.0e-3,
-        "an encoder block max abs diff {worst_block:.3e} exceeds the 1e-3 parity bound"
-    );
-    assert!(
-        m_final < 1.0e-3,
-        "encoder_out max abs diff {m_final:.3e} exceeds the 1e-3 parity bound"
+    check_encoder_taps(
+        &output.after_subsample,
+        &output.blocks,
+        &output.encoder_out,
+        |stage| load_npy_f32(&root.join(format!("golden/{stage}.npy"))).1,
     );
 }
 
@@ -320,8 +309,11 @@ fn dolphin_decoder_parity() {
     let (gshape, golden) = load_npy_f32(&step0_path);
     assert_eq!(gshape, vec![config.vocab_size], "golden step0 shape");
 
-    let (max, mean) = diff(actual, &golden);
-    let rel = relative_max_diff(actual, &golden);
+    let TensorDiff {
+        max_abs: max,
+        mean_abs: mean,
+        relative_max: rel,
+    } = tensor_diff(actual, &golden);
     let argmax = |v: &[f32]| {
         v.iter()
             .enumerate()
@@ -401,8 +393,11 @@ fn dolphin_hotword_context_parity() {
 
     let (ctx_shape, golden_ctx) = load_npy_f32(&context_emb_path);
     assert_eq!(ctx_shape, vec![2, 768], "golden context_emb shape");
-    let (ctx_max, ctx_mean) = diff(&context_emb, &golden_ctx);
-    let ctx_rel = relative_max_diff(&context_emb, &golden_ctx);
+    let TensorDiff {
+        max_abs: ctx_max,
+        mean_abs: ctx_mean,
+        relative_max: ctx_rel,
+    } = tensor_diff(&context_emb, &golden_ctx);
     println!("== Dolphin hotword context_emb parity ==");
     println!("context_emb : max {ctx_max:.3e}  mean {ctx_mean:.3e}  rel {ctx_rel:.3e}");
     assert!(
@@ -421,7 +416,7 @@ fn dolphin_hotword_context_parity() {
         GgmlCpuGraphBackend::Cpu,
     )
     .expect("CPU graph context emb");
-    let (graph_ctx_max, _) = diff(&graph_context, &golden_ctx);
+    let graph_ctx_max = tensor_diff(&graph_context, &golden_ctx).max_abs;
     assert!(
         graph_ctx_max < 1.0e-3,
         "CPU graph context_emb max abs diff {graph_ctx_max:.3e} exceeds the 1e-3 parity bound"
@@ -452,8 +447,11 @@ fn dolphin_hotword_context_parity() {
         vec![58, 768],
         "golden encoder_out_biased shape"
     );
-    let (bias_max, bias_mean) = diff(&biased, &golden_biased);
-    let bias_rel = relative_max_diff(&biased, &golden_biased);
+    let TensorDiff {
+        max_abs: bias_max,
+        mean_abs: bias_mean,
+        relative_max: bias_rel,
+    } = tensor_diff(&biased, &golden_biased);
     println!("biased encoder_out : max {bias_max:.3e}  mean {bias_mean:.3e}  rel {bias_rel:.3e}");
     assert!(
         bias_max < 1.0e-3,
@@ -480,8 +478,8 @@ fn dolphin_hotword_context_parity() {
         )
         .expect("Metal hotword fusion");
         drop(guard);
-        let (metal_ctx_max, _) = diff(&metal_context, &golden_ctx);
-        let (metal_bias_max, _) = diff(&metal_biased, &golden_biased);
+        let metal_ctx_max = tensor_diff(&metal_context, &golden_ctx).max_abs;
+        let metal_bias_max = tensor_diff(&metal_biased, &golden_biased).max_abs;
         assert!(
             metal_ctx_max < 5.0e-3,
             "Metal context_emb max abs diff {metal_ctx_max:.3e} exceeds 5e-3"

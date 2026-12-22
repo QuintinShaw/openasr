@@ -1562,16 +1562,8 @@ mod tests {
         assert_max_abs_diff("stack1 combiner padded", &padded, &expected_padded, 2.0e-2);
     }
 
-    fn max_abs_diff(lhs: &[f32], rhs: &[f32]) -> f32 {
-        assert_eq!(lhs.len(), rhs.len());
-        lhs.iter()
-            .zip(rhs.iter())
-            .map(|(&lhs, &rhs)| (lhs - rhs).abs())
-            .fold(0.0_f32, f32::max)
-    }
-
     fn assert_max_abs_diff(name: &str, lhs: &[f32], rhs: &[f32], tolerance: f32) {
-        let diff = max_abs_diff(lhs, rhs);
+        let diff = crate::models::parity::tensor_diff(lhs, rhs).max_abs;
         assert!(
             diff <= tolerance,
             "{name} max abs diff {diff} exceeds tolerance {tolerance}"
