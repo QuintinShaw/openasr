@@ -25,7 +25,11 @@ def _object(raw):
 
 
 def _load(plan_path):
-    plan = _object(plan_path.read_bytes())
+    return validate_plan(_object(plan_path.read_bytes()))
+
+
+def validate_plan(plan):
+    """Normalize a fresh plan object for inspection or execution in place."""
     jobs = plan.get("jobs")
     if not isinstance(plan.get("conditions"), dict) or not isinstance(jobs, list) or not jobs:
         raise ValueError("expected conditions object and nonempty jobs array")
@@ -79,6 +83,17 @@ def _load(plan_path):
         if job['id'] in exact:
             job['exact_output'] = True
     return plan
+
+
+def summary_options(plan, count):
+    metrics = plan.get('metrics', ['rtf'])
+    higher = plan.get('higher_is_better', [])
+    if not isinstance(higher, list) or not all(k in metrics for k in higher):
+        raise ValueError('higher_is_better must be a subset of metrics')
+    expected = plan.get('expected', count)
+    if type(expected) is not int or expected < count:
+        raise ValueError('expected must be at least the number of candidate jobs')
+    return metrics, higher, expected
 
 
 def _acceptable(job, result, metrics):
@@ -157,6 +172,18 @@ def _logs(directory):
     return {key: _digest(directory / key) for key in ("stdout", "stderr")}
 
 
+def read_record(directory, job_id):
+    """Verify stored bytes without assuming this is the measurement host."""
+    checksum, data = (directory / 'record').read_bytes().split(b'\n', 1)
+    digest = hashlib.sha256(data).hexdigest()
+    if checksum != digest.encode():
+        raise ValueError('invalid record checksum')
+    record = _object(data)
+    if record['id'] != job_id or record['logs'] != _logs(directory):
+        raise ValueError('record identity or log mismatch')
+    return record, digest
+
+
 def _inspect(directory, job, fingerprint):
     row = dict(job=job, status="stale", result=None, elapsed_s=None)
     try:
@@ -164,27 +191,22 @@ def _inspect(directory, job, fingerprint):
         if not path.exists():
             row["status"] = "missing"
             return row
-        checksum, data = path.read_bytes().split(b"\n", 1)
-        if checksum != hashlib.sha256(data).hexdigest().encode():
-            return row
-        record = _object(data)
-        if record['logs'] != _logs(directory):
-            return row
+        record, digest = read_record(directory, job['id'])
         if not fingerprint or record['fingerprint'] != fingerprint:
             if isinstance(record['result'], dict):
                 row['previous_measurement'] = True
             return row
         status = "failed" if record["result"] is None else "valid"
-        row.update(status=status, result=record["result"], elapsed_s=record["elapsed_s"])
+        row.update(status=status, result=record["result"], elapsed_s=record["elapsed_s"], record_sha256=digest)
     except (OSError, ValueError, KeyError, RecursionError):
         pass  # Incomplete or corrupt evidence never authorizes reuse.
     return row
 
 
-def inspect_jobs(plan_path: Path, state: Path) -> list[dict]:
+def inspect_jobs(plan_path: Path, state: Path, *, raw=None) -> list[dict]:
     """Inspect current plan entries without creating state or launching jobs."""
     root = plan_path.absolute().parent
-    plan = _load(plan_path)
+    plan = _load(plan_path) if raw is None else validate_plan(_object(raw))
     cache = {}
     rows = []
     for job in plan["jobs"]:
