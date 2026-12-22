@@ -72,7 +72,12 @@ Local conversion verifies structure and tensor layout. It does not grant
 the pack an official catalog signature.
 
 With automatic language selection, sustained speech can produce a long
-run of blanks at a language switch. After a predictor retry, six complete
+run of blanks at a language switch. The predictor retry can span one
+standalone space that has not yet become visible. It must reproduce that
+boundary within one encoder window, no later than the original space,
+and pass the confidence check on labels after the original boundary.
+Otherwise the original space and subsequent blanks are preserved.
+After a predictor retry, six complete
 unlabelled windows can be re-encoded with fresh history. The new history
 is used only when multiple visible labels pass the confidence check.
 The retry keeps absolute frame indices, adds work on these windows and
