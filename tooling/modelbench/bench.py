@@ -2,6 +2,7 @@
 """Local model experiments. No network access unless explicitly using stage --via."""
 
 import argparse
+import hashlib
 from fractions import Fraction
 import json
 import math
@@ -54,13 +55,7 @@ def summarize(plan, rows):
     by_id = {row['job']['id']: row for row in rows if 'check' not in row['job']}
     references = {p for row in by_id.values() for p in row['job'].get('peers', [])}
     candidates = [key for key in by_id if key not in references]
-    metrics = plan.get('metrics', ['rtf'])
-    higher = plan.get('higher_is_better', [])
-    if not isinstance(higher, list) or not all(k in metrics for k in higher):
-        raise ValueError('higher_is_better must be a subset of metrics')
-    expected = plan.get('expected', len(candidates))
-    if type(expected) is not int or expected < len(candidates):
-        raise ValueError('expected must be at least the number of candidate jobs')
+    metrics, higher, expected = runner.summary_options(plan, len(candidates))
     tolerances = plan.get('conditions', {}).get('tolerance_rel', {})
     pending, gaps, changes, results, comparisons, unjudged = [], [], [], {}, [], []
     for key, row in by_id.items():
@@ -150,8 +145,15 @@ def pr_snapshot(repo, path):
 
 
 def show(args):
-    plan = json.loads(args.plan.read_text(encoding='utf-8'))
-    report = summarize(plan, runner.inspect_jobs(args.plan, args.state))
+    raw = args.plan.read_bytes()
+    plan = json.loads(raw.decode('utf-8'))
+    rows = runner.inspect_jobs(args.plan, args.state, raw=raw)
+    report = summarize(plan, rows)
+    if 'matrix' in plan and args.json:
+        report['matrix_snapshot'] = {
+            'plan_sha256': hashlib.sha256(raw).hexdigest(),
+            'records': {r['job']['id']: r['record_sha256'] for r in rows if r['status'] == 'valid'},
+        }
     if bool(args.repo) != bool(args.pr_json):
         raise ValueError('provide --repo and --pr-json together')
     if args.repo:
@@ -182,6 +184,11 @@ def show(args):
     return 0
 
 
+def coverage(args):
+    import scenario_matrix
+    return scenario_matrix.show(args)
+
+
 def main(argv):
     if argv[:1] == ['run']:
         return runner.main(argv)
@@ -204,6 +211,14 @@ def main(argv):
     p = cmds.add_parser('profile', help='extract numeric stage counters from existing Core logs')
     p.add_argument('logs', type=Path, nargs='+')
     p.set_defaults(func=profile)
+    p = cmds.add_parser('coverage', help='audit planned cases or original-host snapshots offline')
+    sources = p.add_mutually_exclusive_group(required=True)
+    sources.add_argument('--plan', action='append', type=Path, help='plan to check before measurement (repeatable)')
+    sources.add_argument('--snapshot', nargs=3, action='append', type=Path, metavar=('PLAN', 'SUMMARY', 'STATE'),
+                         help='original plan, JSON summary and plan-relative state (repeatable)')
+    p.add_argument('--lane', action='append', help='limit to an OS/backend, e.g. linux/cpu (repeatable)')
+    p.add_argument('--json', action='store_true')
+    p.set_defaults(func=coverage)
     p = cmds.add_parser('summary', help='inspect the plan without running experiments')
     p.set_defaults(func=show)
     p.add_argument('plan', type=Path)

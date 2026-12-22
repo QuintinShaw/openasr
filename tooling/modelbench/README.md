@@ -32,6 +32,23 @@ Counters are per log, not additive. They may include different requests and cold
 - `summary PLAN --state DIR [--json | --details]` never runs measurements. Coverage counts candidates with intact measured records, including older fingerprints; valid evidence also requires current fingerprints and required fields. Comparison requires every declared peer. Before measuring, set `conditions.tolerance_rel` by metric from independent variability evidence (fractions; zero means strict). Changes invalidate prior jobs. Performance gaps count adverse metric/peer pairs beyond those bounds; without a bound, adverse differences are **unrated**, not confirmed regressions. Never use speed tolerance to waive quality gates. A transcript digest change is separate. Recorded time sums current job durations, not project elapsed time. No current evidence means unknown or incomplete, never project approval.
 - Optional local verification jobs: `check` is `Implementation`, `Quantization` or `Private delivery`. Supply actual evidence files and verifier code as `inputs`; require zero exit and a final `{"passed":true}` from the verifier. Do not use self-attestation. These jobs are outside coverage. Force fresh checks when external facts change; do not cache live visibility, signing or deployment actions. `summary ... --pr-json FILE --repo CHECKOUT` reads a local `gh pr view ... --json headRefOid,state,statusCheckRollup` snapshot. Use a fresh snapshot of the intended PR. CI is shown only for the clean matching PR head; a snapshot does not prove required approvals or target-branch integration.
 
+## Aggregate coverage
+
+```sh
+python3 "$b" coverage --plan "$work/plan.json" --plan "$other/plan.json" --lane linux/cpu --json
+python3 "$b" coverage --snapshot "$work/plan.json" "$work/summary.json" results --lane linux/cpu
+```
+
+Repeat `--plan` or `--snapshot PLAN SUMMARY STATE` to aggregate plans or snapshots; `STATE` is relative to the plan directory. Repeat `--lane` to select lanes; omit it for all lanes. `--json` emits JSON.
+
+Set top-level `model` and `"matrix": {"target":"rc1"}`. Use `OS/backend/quant/workload` as the candidate ID, e.g. `linux/cpu/q4/short`. For existing IDs use `"matrix": {"target":"rc1","cases":{"candidate":"linux/cpu/q4/short"}}` instead, mapping all candidates but not peers or checks. The 81 cases are `fp16`, `q8`, `q4` × `short`, `long`, `batch` × `macos/{cpu,metal}`, `linux/{cpu,cuda,vulkan}`, `windows/{cpu,vulkan,hip,cuda}`. Use one candidate per case; keep repetitions inside the job.
+
+Use a common `target` only after verifying model version, pack set and protocol. This label does not prove identity. Top-level `matrix` does not change runner fingerprints; adding it requires a new summary on the original host, not relabeling old measurements as new ones. Supply only current, verified snapshots. Duplicate cases are not resolved by taking the latest, and the same job fingerprint cannot stand for two scenarios, even after a rerun.
+
+Generate each snapshot with `summary PLAN --state STATE --json` on the original host. Keep the plan byte-for-byte. Offline checks use the trusted summary, records and logs, not the original binaries or inputs. `covered` counts distinct declarations; `valid` counts intact, unambiguous candidates (null before measurement). Missing declared peers are separate. `unpaired` means no peers were declared, not that no comparison is required.
+
+Exit `0` means structural coverage only; `1` reports missing, duplicate or invalid cases or missing declared peer evidence; `2` indicates invalid inputs, mixed models or targets, or a plan/summary mismatch. Review regressions, output changes, undeclared competitors and actual device placement separately. This is not qualification.
+
 ## Hand off measurements without rerunning them
 
 A `quick` probe is for exploration. Before a formal run, match each planned case and reference to the [qualification evidence](../../docs/model-audits/README.md) you need. Record the build, pack and input identities, actual device, driver, execution conditions and measurement boundaries. Check one result for actual placement and fallback, quality, resource metrics and a distinct measurement log before scaling out. A requested backend or a transcript digest alone cannot supply these facts.
