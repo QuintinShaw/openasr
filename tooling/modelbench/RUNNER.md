@@ -66,6 +66,15 @@ Checksums detect damage, not deliberate tampering.
 Reuse checks the whole job including extra fields, shared `conditions`, working
 folder, platform/host, common device visibility, thread and library path variables
 (see `_identity`), executable and every declared input file by path and content.
+Inherited `OPENASR_GGML_CPU_THREADS`, `OPENASR_GGML_BACKEND`,
+`OPENASR_GGML_USE_SCHEDULER` and `OPENASR_GGML_CPU_ACCELERATOR` now affect
+reuse when set, even to an empty string. With all four absent the fingerprint
+format is unchanged. For older records, rerun affected jobs without `--resume`
+if a past override cannot be ruled out; its absence today cannot prove the
+old environment. For a sweep, pass each setting to an adapter in the job's
+`argv` and record its effective value. Declare CPU affinity, quota and outer
+concurrency explicitly; a thread count alone does not identify the CPU budget.
+
 Keep candidate-specific revisions and dependencies off the shared conditions
 and reference job. Declare **all** indirect dependencies in `inputs`, including
 scripts, wrapped binaries, libraries, weights and actual data files, not just

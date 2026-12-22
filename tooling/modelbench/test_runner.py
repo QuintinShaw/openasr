@@ -75,6 +75,32 @@ class RunnerTests(unittest.TestCase):
         with patch.dict(os.environ, CUDA_VISIBLE_DEVICES="synthetic-device"):
             self.assertEqual(self.statuses(), ["stale", "stale"])
 
+    def test_ggml_environment_invalidates_resume(self):
+        keys = ("OPENASR_GGML_CPU_THREADS", "OPENASR_GGML_BACKEND",
+                "OPENASR_GGML_USE_SCHEDULER", "OPENASR_GGML_CPU_ACCELERATOR")
+        with patch.dict(os.environ):
+            for key in keys:
+                os.environ.pop(key, None)
+            os.environ[keys[0]] = "4"
+            self.cli()
+            self.assertEqual(self.statuses(), ["valid", "valid"])
+            os.environ[keys[0]] = "8"
+            self.assertEqual(self.statuses(), ["stale", "stale"])
+            self.cli("--resume")
+            self.assertEqual(self.statuses(), ["valid", "valid"])
+            self.assertEqual(self.trace.read_text(), "candidate reference candidate reference ")
+            self.cli("--resume")
+            self.assertEqual(self.trace.read_text(), "candidate reference candidate reference ")
+            del os.environ[keys[0]]
+            self.assertEqual(self.statuses(), ["stale", "stale"])
+            os.environ[keys[0]] = "8"
+            for key in keys[1:]:
+                for value in ("1", ""):
+                    os.environ[key] = value
+                    self.assertEqual(self.statuses(), ["stale", "stale"])
+                del os.environ[key]
+                self.assertEqual(self.statuses(), ["valid", "valid"])
+
     @unittest.skipUnless(os.name == "posix", "local executable script")
     def test_executable_change_and_missing_dependency(self):
         program = self.root / "tool"

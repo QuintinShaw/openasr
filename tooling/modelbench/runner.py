@@ -148,6 +148,11 @@ def _identity(root, conditions, job, cache):
     env_keys = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
                 "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
                 "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "PYTHONPATH")
+    # Preserve fingerprints for ordinary runs without graph overrides. An
+    # explicitly empty variable can still suppress a model's automatic policy.
+    overrides = ("OPENASR_GGML_CPU_THREADS", "OPENASR_GGML_BACKEND",
+                 "OPENASR_GGML_USE_SCHEDULER", "OPENASR_GGML_CPU_ACCELERATOR")
+    env_keys += tuple(key for key in overrides if key in os.environ)
     identity = {
         "version": 1, "cwd": str(root), "conditions": conditions, "job": job,
         "host": list(machine), "program": str(program),
