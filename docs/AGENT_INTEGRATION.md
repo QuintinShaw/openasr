@@ -94,8 +94,11 @@ force a fresh benchmark on a valid cache hit.
 
 On a Windows host with multiple Vulkan adapters, local verification and
 subsequent execution use the unique adapter whose PCI vendor matches the
-live-probed target. Unknown or ambiguous matches prevent activation. A
-driver or device change still invalidates the physical-device receipt.
+live-probed target. Unknown or ambiguous matches prevent activation.
+A change in enumeration order (for example, `Vulkan1` becoming `Vulkan0`)
+does not invalidate the receipt. Older receipts recorded for nonzero slots
+require a new local check. A driver or physical device change still
+invalidates the receipt.
 See the [Arc B390 checks](../tooling/windows-backend-qualification/README.md#local-verification-on-a-volunteer-device)
 for a diagnostic that leaves the saved selection unchanged.
 
