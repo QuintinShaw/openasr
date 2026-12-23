@@ -61,6 +61,51 @@ echo 200
                 self.assertGreaterEqual(requests.count(
                     "https://catalog.openasr.cn/v1/catalog.signature.json"), 2)
 
+    def test_probe_edgeone_requires_exact_fresh_and_cached_pairs(self):
+        self.executable(self.base / "curl", r"""
+[ "$1" = --disable ]
+while [ "$1" != '--output' ]; do shift; done
+file=$2
+for url in "$@"; do :; done
+echo "$url" >>seen
+case "$url" in
+  *signature.json*) cp sig "$file" ;;
+  *) cp catalog "$file" ;;
+esac
+case "$FAULT:$url" in
+  redirect:*catalog.json) echo 302; exit 0 ;;
+  stale:*catalog.json\?*) echo previous >"$file" ;;
+  signature:*signature.json\?*) echo ' ' >>"$file" ;;
+  timeout:*signature.json) exit 28 ;;
+  missing:*signature.json) echo 404; exit 0 ;;
+  newer:*catalog.json) echo changed >"$file" ;;
+  newer:*signature.json) echo '{"catalog_epoch":11}' >"$file" ;;
+esac
+echo 200
+""")
+        (self.base / "catalog").write_text("candidate")
+        (self.base / "sig").write_text('{"catalog_epoch":10}')
+        for fault in ("none", "redirect", "stale", "signature", "timeout", "missing", "newer"):
+            with self.subTest(fault=fault):
+                self.log.write_text("")
+                result = subprocess.run(
+                    [ROOT / "scripts/verify-catalog-endpoints.sh", "catalog", "sig", "--probe-edgeone"],
+                    cwd=self.base, env=dict(self.env, FAULT=fault, GITHUB_RUN_ID="42"),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(self.log.read_text().splitlines(), [
+                    f"https://catalog.openasr.cn/v1/{name}{suffix}"
+                    for suffix in ("?cb=probe-42-1", "")
+                    for name in ("catalog.json", "catalog.signature.json")
+                ])
+                if fault == "newer":
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("higher catalog epoch", result.stderr)
+                    self.assertFalse(result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), "current" if fault == "none" else "deploy")
+
     @unittest.skipUnless(shutil.which("jq"), "release host uses jq")
     def test_deploy_never_creates_a_missing_project_or_logs_credentials(self):
         target = self.base / "scripts/deploy-catalog-edgeone.sh"

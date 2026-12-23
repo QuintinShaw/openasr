@@ -466,8 +466,19 @@ jobs:
           cmp model-registry/catalog.public.json candidate-catalog.json
           cmp model-registry/catalog.public.signature.json candidate-catalog.signature.json
 
+      - name: Check for an already published EdgeOne pair
+        id: edgeone_probe
+        if: >-
+          needs.gate-activation.outputs.backend_tag == inputs.release_tag &&
+          inputs.activation_transition == 'initial-publication' &&
+          github.workflow_ref == 'QuintinShaw/openasr/.github/workflows/release-core.yml@refs/heads/main'
+        run: |
+          set -euo pipefail
+          result=$(scripts/verify-catalog-endpoints.sh candidate-catalog.json candidate-catalog.signature.json --probe-edgeone)
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+
       - name: Deploy the signed pair to Tencent EdgeOne Makers
-        if: needs.gate-activation.outputs.backend_tag == inputs.release_tag
+        if: needs.gate-activation.outputs.backend_tag == inputs.release_tag && steps.edgeone_probe.outputs.result != 'current'
         id: edgeone
         env:
           EDGEONE_PAGES_API_TOKEN: ${{ secrets.EDGEONE_PAGES_API_TOKEN }}
@@ -485,7 +496,7 @@ jobs:
         run: scripts/verify-catalog-endpoints.sh candidate-catalog.json candidate-catalog.signature.json
 
       - name: Report interrupted catalog rollout
-        if: failure() && (steps.edgeone.outcome == 'success' || steps.edgeone.outcome == 'failure')
+        if: failure() && (steps.edgeone_probe.outputs.result == 'current' || steps.edgeone.outcome == 'success' || steps.edgeone.outcome == 'failure')
         run: |
           echo "::error::Catalog deployment incomplete. Compare both hosts and resume the approved pair from the same revision as documented in cloudflare/catalog/README.md. Never restore an older epoch."
 
