@@ -15,6 +15,9 @@ no implicit model download (see [SECURITY](../SECURITY.md) and
 [AGENTS.md](../AGENTS.md#product-boundaries)). Remote compute is available only
 when explicitly paired and enabled.
 
+For read-only access to an existing local transcript archive, see the
+[archive MCP stdio contract](ARCHIVE.md#read-only-mcp-stdio).
+
 ## 1. Skill (CLI) path
 
 The published Skill lives at [`skills/openasr/SKILL.md`](../skills/openasr/SKILL.md)

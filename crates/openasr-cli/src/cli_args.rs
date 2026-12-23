@@ -277,6 +277,8 @@ pub(crate) enum SkillTopic {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Record, transcribe and query an explicit local audio archive.
+    Archive(crate::archive_cli::Options),
     /// Print the agent guide bundled with this executable.
     Skill {
         #[arg(value_enum)]

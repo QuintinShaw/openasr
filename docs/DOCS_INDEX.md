@@ -12,6 +12,7 @@ contributors -- crate relationships, the audio-to-transcript pipeline, and the
 | Doc | What it covers |
 | --- | --- |
 | [Roadmap](ROADMAP.md) | Development priorities and qualification boundaries. |
+| [Local audio archive](ARCHIVE.md) | PCM ingestion, offline retry, retention, queries and read-only MCP stdio. |
 | [Quickstart](QUICKSTART.md) | Three commands to a real transcript: build, transcribe (native by default, consent-pull on first run), and pick a model. |
 | [Model Onboarding](MODEL_ONBOARDING.md) | Contributor checklist for adding or migrating a family: one descriptor inventory row, a narrow adapter, shared compute/runtime seams, pack proof, conformance gates, and the explicit core-only/staged/public-ready release handoff. |
 | [Model qualification](model-audits/README.md) | Measured release evidence and historical reports. |

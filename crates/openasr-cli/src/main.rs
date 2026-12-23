@@ -31,6 +31,7 @@ use openasr_core::{
     verify_catalog_signature_manifest, verify_local_catalog_signature_manifest,
 };
 
+mod archive_cli;
 mod backend_plugin_cli;
 mod bench_receipt_cli;
 mod bench_suite_cli;
@@ -252,6 +253,11 @@ async fn run() -> Result<()> {
         return result.map_err(anyhow::Error::from_boxed);
     }
     let command = match Cli::parse().command {
+        Command::Archive(options) => {
+            return tokio::task::spawn_blocking(move || archive_cli::run(options))
+                .await
+                .context("archive worker task failed")?;
+        }
         Command::Skill { topic } => {
             let guide = match topic {
                 None => include_str!("../../../skills/openasr/references/first-transcription.md"),
@@ -405,7 +411,9 @@ async fn run() -> Result<()> {
         migrate_model_store_once();
     }
     match command {
-        Command::Skill { .. } => unreachable!("handled before runtime initialization"),
+        Command::Archive(_) | Command::Skill { .. } => {
+            unreachable!("handled before runtime initialization")
+        }
         Command::List { json } => pull_cli::list_installed(json, &native_execution_services),
         Command::Recommend(options) => tokio::task::spawn_blocking(move || {
             recommend_cli::run(&native_execution_services, options)
