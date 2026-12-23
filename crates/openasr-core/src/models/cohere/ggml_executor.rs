@@ -2340,22 +2340,30 @@ mod tests {
     /// the same 60-second session envelope must land in the same resident
     /// decoder cache slot.
     #[test]
-    #[ignore = "requires the private dev-only cohere-transcribe-03-2026-q4_k.oasr pack; see module docs"]
+    #[ignore = "requires OPENASR_COHERE_REUSE_PACK or the local Cohere development pack"]
     fn differently_sized_chunks_reuse_the_same_decoder_runtime_cache_slot() {
-        let pack_path = cohere_dev_pack_path();
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return;
-        }
+        let pack_path = std::env::var_os("OPENASR_COHERE_REUSE_PACK")
+            .map(PathBuf::from)
+            .unwrap_or_else(cohere_dev_pack_path);
+        assert!(
+            pack_path.is_file(),
+            "missing real pack: {}",
+            pack_path.display()
+        );
+        let backend = crate::NativeBackend::for_pack_test();
         with_forced_cpu_backend_for_test(|| {
             let executor = CohereTranscribeGgmlExecutor::default();
             let decoder_cache_len = || executor.decoder_runtimes.usage_for_test().0;
             assert_eq!(decoder_cache_len(), 0, "cache must start empty");
 
-            let mut req_jfk = runtime_ready_request(pack_path.clone());
-            req_jfk.backend_preference = GgmlAsrBackendPreference::CpuOnly;
+            let mut req_jfk = runtime_ready_request(pack_path);
+            req_jfk.execution_services = backend.execution_services().clone();
             plan_request_decoder_state(&mut req_jfk, Some(60 * 16_000));
-            let jfk = executor.execute_view(&req_jfk).expect("jfk transcribe");
+            let jfk = {
+                let _context = backend.begin_executor_fixture_request();
+                executor.execute_view(&req_jfk).expect("jfk transcribe")
+            };
+            let first = backend.execution_services().runtime_receipts().snapshot();
             assert_eq!(jfk.transcription.text, COHERE_GOLDEN_JFK_TEXT);
             eprintln!("cohere cache slots after chunk 1: {}", decoder_cache_len());
             assert_eq!(decoder_cache_len(), 1, "first chunk must build one slot");
@@ -2366,40 +2374,16 @@ mod tests {
                 "cohere cache-reuse test",
             )
             .expect("load zh_sample.wav");
-            let runtime_source_preflight =
-                crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index(
-                    &pack_path,
-                )
-                .expect("cohere runtime fixture must pass preflight");
             let mut req_zh = GgmlAsrExecutionViewRequest {
-                execution_services:
-                    crate::models::native_execution_services::test_native_execution_services(),
-                decoder_state:
-                    crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
-                verified_pack:
-                    crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                        runtime_source_preflight,
-                        crate::arch::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
-                    ),
-                selected_family: builtin_adapter_descriptor(
-                    crate::arch::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
-                ),
                 prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(zh_samples),
-                request_options: Default::default(),
-                backend_preference: GgmlAsrBackendPreference::CpuOnly,
-                resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-                    (GgmlAsrBackendPreference::CpuOnly).request_backend_override(),
-                    crate::ggml_runtime::AutoGpuPolicy::AllBackends,
-                ),
-                execution_context: std::sync::Arc::new(
-                    crate::RequestExecutionContext::uncancellable("test fixture"),
-                ),
+                ..req_jfk
             };
             plan_request_decoder_state(&mut req_zh, Some(60 * 16_000));
             // Content/language mismatch (zh_sample.wav vs cohere's English-first
-            // prompt) is irrelevant here -- only decode-succeeds + cache-slot
-            // count matter for this structural check.
+            // prompt) is irrelevant here -- check successful decode and actor reuse.
+            let _context = backend.begin_executor_fixture_request();
             executor.execute_view(&req_zh).expect("zh transcribe");
+            backend.assert_fixture_actor_reused("openasr-cohere-decoder-owner", &first);
             eprintln!(
                 "cohere cache slots after chunk 2 (different frame count): {}",
                 decoder_cache_len()
