@@ -159,7 +159,10 @@ contract:
   `tensor_name_scope` and builds the resident layer handles. Bind matmul weights
   at their **native quantized type** — see [Runtime contract: keep quantized
   weights quantized](#runtime-contract-keep-quantized-weights-quantized).
-  Dequantizing everything to f32 here silently throws away the whole q8/q4 win.
+  For a new immutable ggml weight buffer, prefer
+  [`StaticWeights::build`](../crates/openasr-core/src/ggml_runtime/static_weights.rs).
+  Declare all tensors before the builder uploads them. Keep an existing mapped
+  projection in its original owner rather than uploading a second copy.
   Production constructors accept the shared runtime preflight, never a path or
   bare runtime source; see the
   [runtime-source provenance contract](design/runtime-source-preflight.md).
@@ -344,12 +347,23 @@ the backend buffer and the matmul runs the int8 vec-dot path.
 - Read the tensor as a native payload with
   `GgufTensorDataReader::weight_tensor_payload_by_name` (or the `owned_` variant)
   — it hands back `{ ggml_type, dims, bytes }`, not a dequantized copy.
-- Allocate + upload at the native type via `new_tensor_from_weight_payload` /
-  `new_matmul_weight_2d_typed` + `set_matmul_weight_bytes`, then pass the tensor
-  straight into `graph.mul_mat`.
+- For static weights, declare native matrices with `StaticWeightBuilder::native_matmul`
+  as in [Dolphin](../crates/openasr-core/src/models/dolphin/weights.rs).
+  Existing lower-level paths can use `new_tensor_from_weight_payload` or
+  `new_matmul_weight_2d_typed` + `set_matmul_weight_bytes`. Pass the native
+  tensor straight into `graph.mul_mat`.
 - **Reference family: `qwen`** (`models/qwen/llm_transformer.rs`,
   `models/qwen/logits_head.rs`) — every hot projection and the output head bind
   native; `dolphin` and `cohere` follow the same pattern.
+
+**Check reuse separately from type.** Compare the actual `mul_mat` operand
+with the stored tensor, not the pack label. Across two requests on the same
+runtime, check runner construction, mapped bindings and static writes (count
+and bytes) separately. The [Dolphin encoder](../crates/openasr-core/src/models/dolphin/encoder_graph.rs)
+keeps its runner and arena together, so a warm request needs no new static
+uploads. The [MOSS encoder](../crates/openasr-core/src/models/moss_transcribe_diarize/encoder_graph.rs)
+borrows a runner per call: it can reuse mapped projections while uploading
+unmapped tensors again.
 
 **Orientation rule.** ggml `mul_mat(weight, input)` wants the weight operand as
 `[ne0 = in, ne1 = out]`. Store and validate quant blocks in that **`[in, out]`**
