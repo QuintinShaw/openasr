@@ -9,6 +9,71 @@ provider from its verified, content-addressed directory under
 `activated`. It never chooses a first enumerated GPU, scans every installed
 pack, or accepts a module merely because its filename looks compatible.
 
+## Offline CUDA candidate install check (no release)
+
+This operator-only check installs **one inert sm_86 cell** in a disposable
+home using the Core local-file installer. It does not sign the DLL, load a GPU,
+change the CLI selection, issue qualification receipts or update the live
+catalog. The reserved `https://candidate.openasr.invalid/v1/catalog.json`
+identity is for signature binding only. No server, tag or release is involved.
+
+Use a reviewed checkout with cached Cargo dependencies, Python 3.11+ and
+private staging outside the checkout. Build the neutral host and shared CUDA
+plugin from the same revision. Use the neutral host's ABI JSON, the plugin's
+build JSON and final DLL bytes (including any required Authenticode signature).
+Name the DLL `openasr-<version>-windows-x86_64-cuda-shared-plugin.dll`.
+The ZIP and its unpacked tree must contain only `cudart64_12.dll`,
+`cublas64_12.dll` and `cublasLt64_12.dll` at the root. Verify their vendor
+origin and license separately. Keep just the DLL and ZIP in the payload folder.
+
+```bash
+inputs=("$version" "$build_manifest" "$host_abi" "$plugin" "$vendor_zip" "$vendor_tree")
+bash scripts/sign-private-cuda-candidate.sh review "$stage/review" "${inputs[@]}"
+# Independently check the host, target, source revision, file hashes and catalog
+# digest. Only the authorized local signer runs the next step, never CI.
+bash scripts/sign-private-cuda-candidate.sh "$reviewed_sha256" "$stage/signed" "${inputs[@]}"
+```
+
+Both output directories must be new. The second invocation uses the existing
+local catalog signer, regenerates the candidate and requires the reviewed hash.
+Never supply a seed on the command line or transfer it to the test host.
+Transfer only the signed catalog pair and the two payloads. Carry the reviewed
+digest separately. On the matching neutral Windows MSVC build, with the
+installer-owned ggml host DLLs available and an isolated temporary directory:
+
+```powershell
+cargo build --offline --locked --release -p openasr-cli --example private_cuda_install
+if ($LASTEXITCODE) { throw 'Build failed' }
+& .\target\release\examples\private_cuda_install.exe install $signed $reviewedSha256 $payloads
+if ($LASTEXITCODE) { throw 'Private install failed' }
+```
+
+Use the actual Cargo target directory if overridden. Require the
+`private_install_verified` event, matching artifact and host fingerprints,
+`activated: false` and `hardware_qualified: false`. The production catalog key
+is mandatory; neither a local development signature nor the live catalog pair
+is a candidate. Repeat review and signing if any input changes.
+
+### Optional private device probe
+
+Only on an approved Windows sm_86 test machine, use `probe` instead of
+`install` with the same three arguments and `OPENASR_OFFLINE=1`. Use an
+isolated `TEMP`/`TMP`. The probe first performs the same installation, then
+uses Core's scoped qualification API to verify the live device and driver.
+Only a successful probe retains its new temporary home for subsequent tests.
+Pass the returned `home` and `scope` as `OPENASR_HOME` and
+`OPENASR_BACKEND_QUALIFICATION_SCOPE` to offline child processes. Set
+`OPENASR_CATALOG_FILE` to that home's `catalog.json` and
+`OPENASR_CATALOG_IDENTITY` to the private HTTPS identity above. Never set a
+development override. Require an actual CUDA device and CUDA compute nodes in
+`bench-receipt short-audio` output, not just a requested placement. Compare
+against an independent CPU receipt with identical input hashes. On exit unset
+the scope variable and use `__openasr-backend-plugin clear-qualification
+--scope <scope>` in that home. Check `backend status` for no saved activation.
+This diagnostic is not a release qualification or permission to activate.
+
+## Host and plugin compatibility
+
 Every module is built from the same vendored ggml revision and generated host
 ABI contract. Activation binds provider, SM/gfx targets, minimum driver,
 plugin bytes, and vendor-tree bytes. A matching ABI string is necessary but is
@@ -84,13 +149,17 @@ cmake -G "Visual Studio 17 2022" -A x64 ^
   -DBUILD_SHARED_LIBS=ON -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_VULKAN=ON ^
   -DGGML_BUILD_TESTS=OFF -DGGML_BUILD_EXAMPLES=OFF ^
   -DVulkan_INCLUDE_DIR="C:\VulkanSDK\1.4.350.0\Include" ^
-  -DVulkan_LIBRARY="C:\VulkanSDK\1.4.350.0\Lib\vulkan-1.lib" ^
-  -DVulkan_GLSLC_EXECUTABLE="C:\VulkanSDK\1.4.350.0\Bin\glslc.exe"
+  -DVulkan_LIBRARY="C:\VulkanSDK\1.4.350.0\Lib\vulkan-1.lib"
 cmake --build E:\vk --config Release --target ggml-vulkan
 ```
 
+The build fetches pinned Shaderc, glslang, SPIRV-Tools and SPIRV-Headers sources
+according to `src/ggml-vulkan/cmake/shaderc/sources.json` and verifies their
+SHA-256 hashes. This is a build-time dependency; shader compilation does not
+download anything at runtime.
+
 Artifact: `E:\vk\bin\Release\ggml-vulkan.dll`. coopmat1 / integer-dot / bf16 are
-auto-detected at build time by glslc feature-test shaders — there are no perf
+compiled from embedded GLSL by the bundled Shaderc at runtime — there are no perf
 `-D` flags.
 
 ## HIP plugin (`ggml-hip.dll`, all-AMD)
@@ -232,8 +301,10 @@ in that directory. The CUDA build emits compressed native images for
 There is no PTX fallback. Test with the matching 12.8 runtime.
 
 HIP uses generic RDNA 2 and RDNA 4 code. For the middle generation, the
-compiler launcher selects one generic target for 125 translation units
-and eight specific targets for 29 units with device or dispatch differences.
+compiler launcher selects one generic target for common translation units
+and eight specific targets for units with device or dispatch differences.
+Keep both `mm.cu` and `ggml-cuda.cu` in the latter group: matrix dispatch
+and graph dispatch now live in separate files.
 The launcher removes unused targets before compilation and records its
 choices in `translation-units/`. Review that split again after ggml updates.
 

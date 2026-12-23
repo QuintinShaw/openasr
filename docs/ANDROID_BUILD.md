@@ -15,7 +15,7 @@ FFI. This covers the **CPU** backend (works on any Android SoC) and the
 |------|-------|
 | Android NDK (r27+) | `brew install --cask android-ndk`. The build auto-detects the Homebrew location (`/opt/homebrew/share/android-ndk`); otherwise set `ANDROID_NDK_HOME`. |
 | Rust target | `rustup target add aarch64-linux-android` |
-| Vulkan host deps (Vulkan only) | `brew install shaderc vulkan-headers spirv-headers`. All host-side / arch-neutral: `glslc` cross-compiles ggml's Vulkan shaders, `vulkan-headers` provides `vulkan.hpp` (the NDK sysroot ships only the old C `vulkan.h`), and `spirv-headers` provides the cmake config ggml-vulkan requires. The `libvulkan.so` **loader** comes from the NDK sysroot. Override discovery with `VULKAN_SDK` or `OPENASR_GLSLC`. |
+| Vulkan host deps (Vulkan only) | `brew install vulkan-headers`. The headers provide `vulkan.hpp` (the NDK sysroot ships only the old C `vulkan.h`); the NDK supplies the target Vulkan loader. Set `VULKAN_SDK` to override header discovery. ggml builds target Shaderc and its dependencies from pinned sources at build time; its metadata generator uses a host compiler. |
 
 The NDK host toolchain is `darwin-x86_64`; on Apple Silicon it runs under
 Rosetta 2 (`softwareupdate --install-rosetta`).

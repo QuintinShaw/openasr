@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "openasr-system-audio"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "libloading",
  "objc2",

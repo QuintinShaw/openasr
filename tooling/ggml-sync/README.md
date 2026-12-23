@@ -12,18 +12,19 @@ OpenASR-local patches** on top. Keeping the pin in that shape (clean base +
 reviewed delta, no merge commits) is what lets a sync be a mechanical replay
 instead of a history untangle.
 
-The current local patch stack (oldest first):
+Review the delta against `ggml-org/ggml` at `1b7fc2e968acd728a254926a97e673ce375e0942`
+by contract, not commit count. Keep a patch only while its callers require it:
 
-1. backend-dl: open plugins with `LOAD_WITH_ALTERED_SEARCH_PATH` on Windows.
+1. Load verified plugins by exact path. On Windows restrict dependency lookup
+   to the DLL directory, System32 and explicit user directories. Validate
+   provider, driver, physical device identity and ABI before dispatch.
 2. Filter `GGML_LOG_LEVEL_DEBUG` spam unless `GGML_DEBUG` / `OPENASR_GGML_DEBUG`.
 3. Precompile and embed capability-matched Metal libraries when a complete
    Metal 3.1/4.0 build toolchain is available; otherwise preserve the portable
    runtime-source fallback.
-4. Keep the additive Metal `MTLBinaryArchive` disk cache disabled by default.
-   It remains an explicit diagnostic opt-in under the isolated `openasr/`
-   cache subdir (`GGML_METAL_PIPELINE_CACHE_ENABLE=1` or an explicit
-   `GGML_METAL_PIPELINE_CACHE` directory); the in-process pipeline cache stays
-   enabled for every run.
+4. Use upstream pipeline creation and the in-process cache. The optional
+   `GGML_METAL_PIPELINE_CACHE*` disk archive is retired: it grew across models
+   and added cold-start I/O. Existing cache files are left untouched.
 5. Default Metal residency sets on for Tensor-API devices and Apple-Silicon
    macOS GPUs; keep the conservative non-Tensor default on mobile and other
    devices (`GGML_METAL_RESIDENCY_ENABLE` / `GGML_METAL_NO_RESIDENCY` override).
@@ -31,9 +32,32 @@ The current local patch stack (oldest first):
    (`GGML_OP_FLASH_ATTN_REL_POS` / `ggml_flash_attn_rel_pos`): content +
    relative scores with online softmax, no T x T materialization. Non-CPU
    backends leave the op unsupported.
+7. Decoder argmax must select the first maximum and reject non-finite rows;
+   ordinary argmax is not a substitute. X-ASR uses fused F32 Swoosh; Vulkan
+   rejects half inputs rather than exceeding the error bound. Pyannote
+   uses forward and reverse LSTM sequences. Check temporary storage, gate
+   order, precision and backend fallback before replacing these with subgraphs.
+8. Keep bounded GGUF parsing, checked graph allocation, frozen split plans,
+   memory quotes and release evidence. The scheduler uses a fixed admitted
+   capacity, not upstream automatic growth or shared child buffers. Linux CPU
+   and BLAS prefer MemAvailable and fall back to sysinfo.
+9. Preserve status propagation through async transfers, cancellation, drain
+   and teardown. Graph capture capability and memory health are device facts,
+   not properties inferred from a backend name.
 
-GGUF tensor shapes use upstream `gguf_get_tensor_ne`; do not restore local
-per-dimension accessors.
+The portable Linux x86-64 GNU CPU build also requests `OPENASR_Q8_0_SGEMM`.
+It reuses the existing llamafile kernel only after F32 activation conversion for
+multi-column Q8_0 weights, with OpenMP and the AVX2 build variant. Keep
+`GGML_LLAMAFILE=OFF`: the unrestricted switch also changes other types and
+is not an equivalent replacement. On sync, check both dispatch sites, the
+reference path, single-column fallback, and parity across thread counts. Drop
+the local selector when upstream provides equivalent dispatch and the same
+quality and performance checks pass.
+
+Use upstream `gguf_get_tensor_ne` and `ggml_prec_set_acc` directly. Check
+precision setter failures. `GGML_TYPE_COUNT` is not a dense range: reject
+unassigned IDs before touching native traits. An upstream type is not
+permission to accept a new pack format.
 
 Deliberately **not** carried on the pin:
 
@@ -66,7 +90,11 @@ After a clean replay:
    `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`), plus the
    Metal depthwise smoke and, where model packs are available, the family
    golden/parity suites.
-2. Only then record the new pin:
+2. Verify the final commit, not just the source tree. The plugin host ABI
+   fingerprint includes the ggml revision, headers and FFI. Rebuild and
+   qualify matching signed GPU artifacts; never substitute an old revision
+   or edit existing signed catalogs to make a candidate load.
+3. Only then record the new pin:
    `git add crates/openasr-core/third_party/openasr-ggml`.
 
 ## When CONV_2D_DW-style upstream ops land

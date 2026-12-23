@@ -652,6 +652,13 @@ mod tests {
     use super::*;
     use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
 
+    #[test]
+    fn sparse_ggml_ids_and_ptq1_0_are_not_pack_types() {
+        for ty in 44..=143 {
+            assert!(ggml_tensor_payload_size(ty, 128).is_err(), "type {ty}");
+        }
+    }
+
     fn scalar_tensor(name: &str) -> GgufWriteTensor {
         GgufWriteTensor {
             name: name.to_string(),

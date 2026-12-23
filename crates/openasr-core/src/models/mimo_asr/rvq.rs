@@ -471,7 +471,8 @@ mod tests {
             "Q2_0 is a quantized type with no host transient"
         );
         assert_eq!(ggml_is_quantized_checked(GGML_TYPE_Q2_0), Ok(true));
-        assert_eq!(GGML_TYPE_COUNT - 1, GGML_TYPE_F8_E4M3);
+        assert!(materialization_extra_bytes(44, 10).is_err());
+        assert!(materialization_extra_bytes(142, 10).is_err());
         assert_eq!(ggml_is_quantized_checked(GGML_TYPE_F8_E4M3), Ok(false));
         assert!(materialization_extra_bytes(GGML_TYPE_F8_E4M3, 10).is_err());
         assert!(

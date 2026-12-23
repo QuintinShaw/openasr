@@ -13,9 +13,9 @@ HERE = Path(__file__).resolve()
 ROOT = HERE.parents[2]
 MATRIX = HERE.with_name("release_binaries_matrix.json")
 GGML = ROOT / "crates/openasr-core/third_party/openasr-ggml"
-SCREENED_GGML = "a7ddcaa1b551fdfc5e5602196a6f85c252944736"
+SCREENED_GGML = "ac897188902984c1b13ec25f2441a44ab0e56187"
 # A new operator needs review before it can share generic device code.
-HIP_SOURCES = "92f245f259eadaa8baf6493ef198a40a3fd67206ceee9415953bb939631bf2b7"
+HIP_SOURCES = "849600a3994cad2918a7a1b0b9aac6eb94d6d89161505c78b1e197b0eb941180"
 GENERIC = ["gfx10-3-generic", "gfx11-generic", "gfx12-generic"]
 
 
@@ -80,6 +80,7 @@ def hip_targets(name, arches):
     # These kernels or their host dispatch distinguish RDNA 3 from 3.5.
     # Never rely on loader precedence between generic and specific code.
     if name.startswith("mmq") or name in {
+        "mm.cu",  # Matmul dispatch moved out of ggml-cuda.cu.
         "mmvq.cu",
         "mmf.cu",
         "ggml-cuda.cu",

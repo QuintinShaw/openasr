@@ -974,7 +974,9 @@ pub(crate) enum GgufQuantizedRowDequantizeError {
     Ne0Overflow { ne0: usize },
     #[error("ggml_type {ggml_type} has no to_float trait for row dequantize")]
     UnsupportedType { ggml_type: i32 },
-    #[error("ggml type {ggml_type} is outside 0..GGML_TYPE_COUNT or is a retired slot")]
+    #[error(
+        "ggml type {ggml_type} is outside 0..GGML_TYPE_COUNT or is an unassigned or retired slot"
+    )]
     InvalidGgmlType { ggml_type: i64 },
 }
 
