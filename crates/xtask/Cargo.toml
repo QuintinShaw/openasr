@@ -21,4 +21,5 @@ windows-sys.workspace = true
 [dev-dependencies]
 hex.workspace = true
 sha2.workspace = true
+syn = { version = "3.0.10", features = ["full"] }
 tempfile.workspace = true

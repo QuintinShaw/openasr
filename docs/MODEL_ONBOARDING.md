@@ -101,12 +101,17 @@ model's honest output.
 Run `cargo xtask family new <module_slug> [--profile-id <profile-id>]`, then fill
 the one `OpenAsrArchitectureDescriptor` row in `arch/mod.rs`. Every required
 facet must be explicit: `identity`, `pack_contract`, `execution_contract`,
-`topology_contract`, `optimization_contract`, `quantization_contract`, and
-`conformance_contract`. The row supplies component ids, an hparam schema in
-`arch/hparams.rs`, the runtime validator, streaming cadence, encoder attention
-span, semantic tensor classification, and named decode/block strategies.
-Ownership, content-id eviction, graph reuse, cancellation, and admission are
-shared-module invariants and are deliberately not self-declared by each family.
+`topology_contract`, `optimization_contract`, `quantization_contract`,
+`resident_footprint`, and `conformance_contract`. The row supplies component
+ids, an hparam schema in `arch/hparams.rs`, the runtime validator, streaming
+cadence, encoder attention span, semantic tensor classification, and named
+decode/block strategies.
+
+Define the resident components in `arch/runtime_footprint.rs` from their
+actual lifetimes. For example, Cohere v2 releases its attention arena after
+each view, while Whisper declares session-scoped decoder state. Do not copy
+a footprint based on the decoder type alone. Ownership, content-id eviction,
+graph reuse, cancellation, and admission remain shared-module invariants.
 
 The execution facet also requires explicit typed capability choices:
 
