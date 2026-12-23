@@ -7,6 +7,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+#[path = "src/hip_builtins.rs"]
+mod hip_builtins;
 #[path = "src/pe_image_identity.rs"]
 mod pe_image_identity;
 #[path = "src/windows_cmake_cache.rs"]
@@ -844,6 +846,28 @@ fn main() {
 
     if feat_hip && !use_backend_dl {
         println!("cargo:rustc-link-lib=static=ggml-hip");
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+            // rustc links the HIP host objects without Clang's implicit runtime
+            // (e.g. __truncsfbf2). Let the final linker extract only needed members.
+            let cache = fs::read_to_string(build_dir.join("CMakeCache.txt"))
+                .expect("read configured HIP CMake cache");
+            match hip_builtins::archive(&cache) {
+                Ok(path) => {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                    println!(
+                        "cargo:rustc-link-search=native={}",
+                        path.parent().unwrap().display()
+                    );
+                    println!(
+                        "cargo:rustc-link-lib=static:-bundle,+verbatim={}",
+                        path.file_name().unwrap().to_string_lossy()
+                    );
+                }
+                Err(error) => {
+                    println!("cargo:warning=HIP compiler-rt builtins unavailable: {error}")
+                }
+            }
+        }
         println!("cargo:rustc-link-lib=dylib=amdhip64");
         if is_windows {
             println!("cargo:rustc-link-lib=dylib=libhipblas");

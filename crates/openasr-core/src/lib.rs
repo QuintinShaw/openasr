@@ -15,6 +15,8 @@ mod catalog_series;
 #[cfg(test)]
 mod cuda_targets;
 mod file_identity;
+#[cfg(all(test, unix))]
+mod hip_builtins;
 mod http;
 pub use http::{tls_provider, webpki_client_config};
 mod pe_image_identity;
