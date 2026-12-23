@@ -1838,13 +1838,20 @@ mod tests {
     /// encoder frame counts essentially certain to differ), so this is a real
     /// cross-frame-count reuse, not a same-length coincidence.
     #[test]
-    #[ignore = "requires the private dev-only firered-aed-l-fp16.oasr pack; see module docs"]
+    #[ignore = "requires OPENASR_FIRERED_AED_REUSE_PACK or the local FireRed AED development pack"]
     fn differently_sized_chunks_reuse_the_same_decoder_runtime_cache_slot() {
-        let pack_path = dev_pack_path();
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return;
-        }
+        let pack_path = std::env::var_os("OPENASR_FIRERED_AED_REUSE_PACK")
+            .map(PathBuf::from)
+            .unwrap_or_else(dev_pack_path);
+        assert!(
+            pack_path.is_file(),
+            "missing real pack: {}",
+            pack_path.display()
+        );
+        let _backend_guard = crate::ggml_runtime::install_request_backend_override(
+            GgmlAsrBackendPreference::CpuOnly.request_backend_override(),
+        );
+        let backend = crate::NativeBackend::for_pack_test();
         let build_request = |wav_path: PathBuf| {
             let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
                 wav_path,
@@ -1853,8 +1860,7 @@ mod tests {
             )
             .expect("load wav fixture");
             let mut request = GgmlAsrExecutionViewRequest {
-                execution_services:
-                    crate::models::native_execution_services::test_native_execution_services(),
+                execution_services: backend.execution_services().clone(),
                 decoder_state:
                     crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
                 verified_pack:
@@ -1886,9 +1892,13 @@ mod tests {
         let encoder_cache_len = || executor.encoder_runtimes.usage_for_test().0;
         assert_eq!(decoder_cache_len(), 0, "cache must start empty");
 
-        let jfk = executor
-            .execute_view(&build_request(jfk_wav_path()))
-            .expect("firered-aed transcribe jfk.wav");
+        let jfk = {
+            let _context = backend.begin_executor_fixture_request();
+            executor
+                .execute_view(&build_request(jfk_wav_path()))
+                .expect("firered-aed transcribe jfk.wav")
+        };
+        let first = backend.execution_services().runtime_receipts().snapshot();
         assert_eq!(jfk.transcription.text, GOLDEN_JFK_TEXT);
         eprintln!(
             "firered-aed cache slots after chunk 1: decoder={} encoder={}",
@@ -1897,9 +1907,12 @@ mod tests {
         );
         assert_eq!(decoder_cache_len(), 1, "first chunk must build one slot");
 
+        let _context = backend.begin_executor_fixture_request();
         let zh = executor
             .execute_view(&build_request(zh_wav_path()))
             .expect("firered-aed transcribe zh_sample.wav");
+        backend.assert_fixture_actor_reused("openasr-firered-aed-encoder-owner", &first);
+        backend.assert_fixture_actor_reused("openasr-firered-aed-decoder-owner", &first);
         assert_eq!(zh.transcription.text, GOLDEN_ZH_TEXT);
         eprintln!(
             "firered-aed cache slots after chunk 2 (different frame count): decoder={} encoder={}",

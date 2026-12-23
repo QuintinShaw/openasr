@@ -1024,17 +1024,14 @@ mod tests {
         assert!(budget.transcript_covers_up_to_seconds.is_none());
     }
 
-    /// Runs one full `execute()` against `pack_path` on the requested backend and
-    /// returns the transcript. Skips (returns `None`) when the pack is absent.
-    fn transcribe_with_pack(
-        pack_path: PathBuf,
-        wav_path: PathBuf,
+    fn transcribe_twice_with_pack(
         backend_preference: GgmlAsrBackendPreference,
-    ) -> Option<String> {
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return None;
-        }
+    ) -> (String, String) {
+        let pack_path =
+            dev_pack_path().expect("Granite reuse test requires OPENASR_GRANITE_SPEECH_PACK");
+        let wav_path = jfk_wav_path();
+        let backend = crate::NativeBackend::for_pack_test();
+        let executor = GraniteSpeechGgmlExecutor::default();
         let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
             wav_path,
             "granite-speech e2e test",
@@ -1066,8 +1063,7 @@ mod tests {
             );
         }
         let mut request = GgmlAsrExecutionViewRequest {
-            execution_services:
-                crate::models::native_execution_services::test_native_execution_services(),
+            execution_services: backend.execution_services().clone(),
             decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
             verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
                 runtime_source_preflight,
@@ -1092,7 +1088,7 @@ mod tests {
                 request.resolved_runtime.backend(),
             )
             .expect("build Granite decoder-state planning input");
-            GraniteSpeechGgmlExecutor::default()
+            executor
                 .decoder_state_contract(&request.selected_family)
                 .expect("load Granite decoder-state contract")
                 .plan(&planning_input)
@@ -1102,19 +1098,26 @@ mod tests {
             request.backend_preference.request_backend_override(),
         );
 
-        let executor = GraniteSpeechGgmlExecutor::default();
-        let result = executor
-            .execute_view(&request)
-            .expect("granite-speech transcribe");
-        // Single-pass path: a clean EOT leaves decode_truncation unset. If the
-        // driver ever trips the budget/guard on short JFK audio, surface it
-        // rather than silently returning a short "success" string.
-        assert!(
-            result.decode_truncation.is_none(),
-            "short JFK fixture must finish on EOT, not truncate: {:?}",
-            result.decode_truncation
-        );
-        Some(result.transcription.text)
+        let transcribe = || {
+            let _context = backend.begin_executor_fixture_request();
+            let result = executor
+                .execute_view(&request)
+                .expect("granite-speech transcribe");
+            // Single-pass path: a clean EOT leaves decode_truncation unset. If the
+            // driver ever trips the budget/guard on short JFK audio, surface it
+            // rather than silently returning a short "success" string.
+            assert!(
+                result.decode_truncation.is_none(),
+                "short JFK fixture must finish on EOT, not truncate: {:?}",
+                result.decode_truncation
+            );
+            result.transcription.text
+        };
+        let first_text = transcribe();
+        let first = backend.execution_services().runtime_receipts().snapshot();
+        let second_text = transcribe();
+        backend.assert_fixture_actor_reused("openasr-granite-speech-runtime-owner", &first);
+        (first_text, second_text)
     }
 
     /// Count case-insensitive non-overlapping occurrences of `needle` in `hay`.
@@ -1346,25 +1349,10 @@ mod tests {
     /// the resident cache adds, which those do not exercise.
     #[test]
     #[ignore = "requires a private multi-GB granite-speech .oasr pack via \
-                OPENASR_GRANITE_SPEECH_PACK and a Metal-capable host; skips when unset"]
+                OPENASR_GRANITE_SPEECH_PACK and a Metal-capable host"]
     fn metal_prepared_runtime_matches_reference_cold_and_warm() {
-        let Some(pack_path) = dev_pack_path() else {
-            return;
-        };
-        let Some(first_text) = transcribe_with_pack(
-            pack_path.clone(),
-            jfk_wav_path(),
-            GgmlAsrBackendPreference::Accelerated,
-        ) else {
-            return;
-        };
-        let second_text = transcribe_with_pack(
-            pack_path,
-            jfk_wav_path(),
-            GgmlAsrBackendPreference::Accelerated,
-        )
-        .expect("warm Metal transcribe");
-
+        let (first_text, second_text) =
+            transcribe_twice_with_pack(GgmlAsrBackendPreference::Accelerated);
         // Metal and CPU use different parallel reduction orders, so their f32
         // logits are not expected to be bit-identical. The load-bearing external
         // equivalence is the greedy token sequence rendered as the known JFK
@@ -1439,21 +1427,10 @@ mod tests {
 
     #[test]
     #[ignore = "requires a private multi-GB granite-speech .oasr pack via \
-                OPENASR_GRANITE_SPEECH_PACK; skips silently when unset"]
+                OPENASR_GRANITE_SPEECH_PACK"]
     fn resident_prepared_runtime_reuse_across_consecutive_calls_stays_byte_identical() {
-        let Some(pack_path) = dev_pack_path() else {
-            return;
-        };
-        let Some(first_text) = transcribe_with_pack(
-            pack_path.clone(),
-            jfk_wav_path(),
-            GgmlAsrBackendPreference::CpuOnly,
-        ) else {
-            return;
-        };
-        let second_text =
-            transcribe_with_pack(pack_path, jfk_wav_path(), GgmlAsrBackendPreference::CpuOnly)
-                .expect("second transcribe");
+        let (first_text, second_text) =
+            transcribe_twice_with_pack(GgmlAsrBackendPreference::CpuOnly);
         assert!(
             !first_text.trim().is_empty(),
             "first (cache-miss/build) transcript must be non-empty"

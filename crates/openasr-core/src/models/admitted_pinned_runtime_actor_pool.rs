@@ -1686,6 +1686,31 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "second transcription must reuse the original rebuilt-owner")]
+    fn fixture_reuse_rejects_rebuilt_actor_with_same_slot_count() {
+        let backend = crate::NativeBackend::for_pack_test();
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "rebuilt-owner",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(1, 32, 1),
+        );
+        let builds = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let run = || {
+            let _context = backend.begin_executor_fixture_request();
+            let actor = checkout_actor(&pool, "same-key", builds.clone(), drops.clone()).unwrap();
+            actor.call_mut(|_| ()).unwrap();
+            drop(actor);
+            assert_eq!(pool.usage_for_test(), (1, 32));
+        };
+        run();
+        let first = backend.execution_services().runtime_receipts().snapshot();
+        pool.clear();
+        run();
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+        backend.assert_fixture_actor_reused("rebuilt-owner", &first);
+    }
+
+    #[test]
     fn pool_receipts_are_opaque_and_release_after_owner_thread_destruction() {
         let services = test_native_execution_services();
         let _context = install_native_execution_services(services.as_ref());

@@ -2427,6 +2427,28 @@ impl NativeBackend {
         (result.text, started_at.elapsed(), seconds)
     }
 
+    // Direct executor fixtures bypass dispatch. Keep the service root across
+    // requests, but give each request its own event window and reservation
+    // cohort so nested weight loads share the outer actor's admission.
+    pub(crate) fn begin_executor_fixture_request(
+        &self,
+    ) -> (
+        crate::models::native_execution_services::ActivationReservationContextGuard,
+        crate::models::native_execution_services::NativeExecutionContextGuard,
+    ) {
+        use crate::models::native_execution_services::{
+            ActivationReservationContext, install_activation_reservation_context,
+            install_native_execution_services,
+        };
+        self.execution_services
+            .runtime_receipts()
+            .begin_request_event_window();
+        let root = install_native_execution_services(&self.execution_services);
+        let cohort =
+            install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+        (cohort, root)
+    }
+
     pub(crate) fn assert_fixture_actor_reused(
         &self,
         worker: &str,

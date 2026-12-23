@@ -2031,7 +2031,12 @@ mod tests {
         backend_preference: GgmlAsrBackendPreference,
     ) -> Option<(String, Vec<Segment>, std::time::Duration, f32)> {
         let executor = MossTdGgmlExecutor::default();
-        transcribe_with_dev_pack_backend_using_executor(&executor, wav_path, backend_preference)
+        transcribe_with_dev_pack_backend_using_executor(
+            &executor,
+            crate::models::native_execution_services::test_native_execution_services(),
+            wav_path,
+            backend_preference,
+        )
     }
 
     fn plan_test_request_decoder_state(
@@ -2061,6 +2066,9 @@ mod tests {
     /// ordinary fixture helpers below still get an isolated default executor.
     fn transcribe_with_dev_pack_backend_using_executor(
         executor: &MossTdGgmlExecutor,
+        execution_services: std::sync::Arc<
+            crate::models::native_execution_services::NativeExecutionServices,
+        >,
         wav_path: PathBuf,
         backend_preference: GgmlAsrBackendPreference,
     ) -> Option<(String, Vec<Segment>, std::time::Duration, f32)> {
@@ -2101,8 +2109,7 @@ mod tests {
             )
             .expect("moss runtime must pass preflight");
         let mut request = GgmlAsrExecutionViewRequest {
-            execution_services:
-                crate::models::native_execution_services::test_native_execution_services(),
+            execution_services,
             decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
             verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
                 runtime_source_preflight,
@@ -2313,13 +2320,20 @@ mod tests {
                 tmp/moss-td/samples/*.wav; runs the CPU reference baseline outside weight-free CI"]
     fn resident_runtime_cache_hits_on_a_second_transcribe_call_for_the_same_pack() {
         let executor = MossTdGgmlExecutor::default();
-        let Some((first_text, _, _, _)) = transcribe_with_dev_pack_backend_using_executor(
-            &executor,
-            dev_sample_path("jfk.wav"),
-            GgmlAsrBackendPreference::CpuOnly,
-        ) else {
-            return;
+        let backend = crate::NativeBackend::for_pack_test();
+        let transcribe = || {
+            let _context = backend.begin_executor_fixture_request();
+            transcribe_with_dev_pack_backend_using_executor(
+                &executor,
+                backend.execution_services().clone(),
+                dev_sample_path("jfk.wav"),
+                GgmlAsrBackendPreference::CpuOnly,
+            )
+            .expect("MOSS reuse test requires the real pack and JFK fixture")
+            .0
         };
+        let first_text = transcribe();
+        let first = backend.execution_services().runtime_receipts().snapshot();
         assert_eq!(first_text, normalized_golden_text(GOLDEN_JFK_TEXT, 10.59));
         assert_eq!(
             executor.encoder_runtimes.usage_for_test().0,
@@ -2332,13 +2346,9 @@ mod tests {
             "first call must retain one idle decoder owner"
         );
 
-        let Some((second_text, _, _, _)) = transcribe_with_dev_pack_backend_using_executor(
-            &executor,
-            dev_sample_path("jfk.wav"),
-            GgmlAsrBackendPreference::CpuOnly,
-        ) else {
-            return;
-        };
+        let second_text = transcribe();
+        backend.assert_fixture_actor_reused("openasr-moss-td-encoder-owner", &first);
+        backend.assert_fixture_actor_reused("openasr-moss-td-decoder-owner", &first);
         assert_eq!(
             second_text, first_text,
             "reusing the owner-actor runtimes must not change the decode"
