@@ -179,6 +179,12 @@ fn main() {
     let openmp_unsupported_target =
         is_macos || is_ios || is_android || is_musl || is_windows_arm64 || (feat_hip && is_windows);
     let effective_openmp = openmp_requested && !openmp_unsupported_target;
+    // Only the portable Linux CPU build has paired evidence for this dispatch.
+    // The backend also checks the compiled ISA; never enable all SGEMM paths.
+    let selective_q8 = target == "x86_64-unknown-linux-gnu"
+        && effective_openmp
+        && !ggml_native
+        && !(feat_cuda || feat_vulkan || feat_hip || feat_sycl);
     if openmp_requested && !effective_openmp && feat_hip && is_windows {
         println!(
             "cargo:warning=OpenMP disabled for this build: AMD ROCm on Windows ships no libomp to \
@@ -275,6 +281,8 @@ fn main() {
             ("GGML_BUILD_TESTS", "OFF".to_owned()),
             ("GGML_BUILD_EXAMPLES", "OFF".to_owned()),
             ("GGML_NATIVE", on_off(ggml_native)),
+            ("GGML_LLAMAFILE", "OFF".to_owned()),
+            ("OPENASR_Q8_0_SGEMM", on_off(selective_q8)),
             ("GGML_OPENMP", on_off(effective_openmp)),
             ("GGML_CUDA", on_off(feat_cuda)),
             ("GGML_VULKAN", on_off(build_vulkan)),
@@ -337,6 +345,8 @@ fn main() {
         .arg("-DGGML_BUILD_TESTS=OFF")
         .arg("-DGGML_BUILD_EXAMPLES=OFF")
         .arg(cmake_flag("GGML_NATIVE", ggml_native))
+        .arg("-DGGML_LLAMAFILE=OFF")
+        .arg(cmake_flag("OPENASR_Q8_0_SGEMM", selective_q8))
         .arg(cmake_flag("GGML_OPENMP", effective_openmp))
         .arg(cmake_flag("GGML_CUDA", feat_cuda))
         // Keep CUDA Graph capture fail-closed and deterministic. A host-local
@@ -418,28 +428,6 @@ fn main() {
         .find(|candidate| candidate.is_file());
         if let Some(vulkan_lib) = vulkan_lib {
             configure.arg(format!("-DVulkan_LIBRARY={}", cmake_path(&vulkan_lib)));
-        }
-        let glslc = [
-            path.join("Bin/glslc.exe"),
-            path.join("bin/glslc"),
-            path.join("bin/glslc.exe"),
-        ]
-        .into_iter()
-        .find(|candidate| candidate.is_file());
-        if let Some(glslc) = glslc {
-            configure.arg(format!("-DVulkan_GLSLC_EXECUTABLE={}", cmake_path(&glslc)));
-        }
-        let spirv_headers_dir = [
-            path.join("Lib/cmake/SPIRV-Headers"),
-            path.join("lib/cmake/SPIRV-Headers"),
-        ]
-        .into_iter()
-        .find(|candidate| candidate.is_dir());
-        if let Some(spirv_headers_dir) = spirv_headers_dir {
-            configure.arg(format!(
-                "-DSPIRV-Headers_DIR={}",
-                cmake_path(&spirv_headers_dir)
-            ));
         }
     }
     // CUDA joins HIP/Vulkan on the Ninja generator because the default Visual
@@ -558,13 +546,8 @@ fn main() {
         // (e.g. add +i8mm for armv8.6 flagships, or "armv8-a" for the broadest floor).
         configure.arg(format!("-DGGML_CPU_ARM_ARCH={}", android_arm_arch()));
         if feat_vulkan {
-            // ggml-vulkan needs HOST Vulkan-Headers (incl. vulkan.hpp), SPIRV-Headers,
-            // and glslc at build time (all arch-neutral); the NDK sysroot supplies the
-            // libvulkan.so LOADER for the final link. The NDK sysroot only ships an old
-            // vulkan.h without the C++ bindings, so point cmake at the host headers and
-            // the sysroot loader explicitly. ggml-vulkan builds the vulkan-shaders-gen
-            // tool for the HOST itself (its CMake detects the host compiler under a cross
-            // build), so only the loader is target-specific here.
+            // The NDK supplies the target loader but not vulkan.hpp. Shaderc is
+            // built for the target; the shader metadata generator uses the host.
             let inc = android_vulkan_include_dir().unwrap_or_else(|| {
                 panic!(
                     "android --features vulkan needs Vulkan-Headers with vulkan.hpp on the \
@@ -572,20 +555,9 @@ fn main() {
                      VULKAN_SDK"
                 )
             });
-            let glslc = host_glslc().unwrap_or_else(|| {
-                panic!(
-                    "android --features vulkan needs a host glslc: install it \
-                     (`brew install shaderc`) or set VULKAN_SDK with bin/glslc"
-                )
-            });
-            configure
-                .arg(format!("-DVulkan_INCLUDE_DIR={}", cmake_path(&inc)))
-                .arg(format!("-DVulkan_GLSLC_EXECUTABLE={}", cmake_path(&glslc)));
+            configure.arg(format!("-DVulkan_INCLUDE_DIR={}", cmake_path(&inc)));
             if let Some(loader) = android_sysroot_vulkan_lib(&ndk, android_api) {
                 configure.arg(format!("-DVulkan_LIBRARY={}", cmake_path(&loader)));
-            }
-            if let Some(spirv_dir) = spirv_headers_config_dir() {
-                configure.arg(format!("-DSPIRV-Headers_DIR={}", cmake_path(&spirv_dir)));
             }
         }
     }
@@ -846,6 +818,11 @@ fn main() {
 
     if feat_vulkan && !use_backend_dl {
         println!("cargo:rustc-link-lib=static=ggml-vulkan");
+        println!(
+            "cargo:rustc-link-search=native={}",
+            build_dir.join("vk-shaderc/lib/Release").display()
+        );
+        println!("cargo:rustc-link-lib=static=shaderc_combined");
         if is_windows {
             println!("cargo:rustc-link-lib=dylib=vulkan-1");
         } else {
@@ -984,7 +961,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OPENASR_ANDROID_ABI");
     println!("cargo:rerun-if-env-changed=OPENASR_ANDROID_API");
     println!("cargo:rerun-if-env-changed=OPENASR_ANDROID_ARM_ARCH");
-    println!("cargo:rerun-if-env-changed=OPENASR_GLSLC");
     println!("cargo:rerun-if-env-changed=HIP_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_HOME");
@@ -2042,8 +2018,8 @@ fn non_empty_env(key: &str) -> Option<String> {
 }
 
 /// The NDK sysroot `libvulkan.so` loader for the target ABI/API. The Vulkan
-/// loader is target-specific (unlike the headers/glslc/SPIRV-Headers, which are
-/// host/arch-neutral), so point cmake's FindVulkan at the sysroot copy.
+/// loader is target-specific (unlike the Vulkan headers, which are
+/// arch-neutral), so point cmake's FindVulkan at the sysroot copy.
 fn android_sysroot_vulkan_lib(ndk: &Path, api: u32) -> Option<PathBuf> {
     let prebuilt = ndk.join("toolchains/llvm/prebuilt");
     let host_tag = fs::read_dir(&prebuilt)
@@ -2071,62 +2047,6 @@ fn android_vulkan_include_dir() -> Option<PathBuf> {
     candidates
         .into_iter()
         .find(|dir| dir.join("vulkan/vulkan.hpp").is_file())
-}
-
-/// Directory containing `SPIRV-HeadersConfig.cmake`, passed explicitly as
-/// `SPIRV-Headers_DIR` so `find_package(SPIRV-Headers CONFIG)` (required by
-/// ggml-vulkan) resolves under the android toolchain — which sets
-/// `CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY` and so will NOT search the host
-/// CMAKE_PREFIX_PATH. SPIRV-Headers is header-only / arch-neutral. Prefer
-/// VULKAN_SDK, then Homebrew/system prefixes.
-fn spirv_headers_config_dir() -> Option<PathBuf> {
-    let mut prefixes = Vec::new();
-    if let Some(sdk) = vulkan_sdk_path() {
-        prefixes.push(sdk);
-    }
-    prefixes.push(PathBuf::from("/opt/homebrew"));
-    prefixes.push(PathBuf::from("/usr/local"));
-    prefixes.push(PathBuf::from("/usr"));
-    prefixes
-        .into_iter()
-        .flat_map(|prefix| {
-            ["share/cmake/SPIRV-Headers", "lib/cmake/SPIRV-Headers"]
-                .into_iter()
-                .map(move |rel| prefix.join(rel))
-        })
-        .find(|dir| dir.join("SPIRV-HeadersConfig.cmake").is_file())
-}
-
-/// Locate a host `glslc` (SPIR-V shader compiler): explicit OPENASR_GLSLC, then
-/// VULKAN_SDK bin, then PATH. ggml-vulkan compiles its shaders with it at build
-/// time; for a cross build this must be the HOST compiler.
-fn host_glslc() -> Option<PathBuf> {
-    if let Some(path) = non_empty_env("OPENASR_GLSLC").map(PathBuf::from)
-        && path.is_file()
-    {
-        return Some(path);
-    }
-    if let Some(sdk) = vulkan_sdk_path() {
-        let candidate = [
-            sdk.join("bin/glslc"),
-            sdk.join("Bin/glslc.exe"),
-            sdk.join("bin/glslc.exe"),
-        ]
-        .into_iter()
-        .find(|candidate| candidate.is_file());
-        if candidate.is_some() {
-            return candidate;
-        }
-    }
-    which_on_path("glslc")
-}
-
-fn which_on_path(program: &str) -> Option<PathBuf> {
-    env::var_os("PATH").and_then(|path| {
-        env::split_paths(&path)
-            .map(|dir| dir.join(program))
-            .find(|candidate| candidate.is_file())
-    })
 }
 
 fn hip_toolkit_path() -> Option<PathBuf> {

@@ -13,7 +13,7 @@ pub(crate) type GgmlTensorRaw = *mut c_void;
 pub(crate) type GgmlCgraphRaw = *mut c_void;
 pub(crate) type GgufContextRaw = *mut c_void;
 pub(crate) const GGML_MAX_DIMS: usize = 4;
-pub(crate) const GGML_PREC_DEFAULT: c_int = 0;
+pub(crate) const GGML_PREC_UNDEFINED: c_int = 0;
 pub(crate) const GGML_PREC_F32: c_int = 10;
 pub(crate) const GGML_OP_POOL_MAX: c_int = 0;
 
@@ -381,24 +381,17 @@ pub(crate) const GGML_TYPE_Q6_K: c_int = 14;
 pub(crate) const GGML_TYPE_I32: c_int = 26;
 pub(crate) const GGML_TYPE_Q2_0: c_int = 42;
 pub(crate) const GGML_TYPE_F8_E4M3: c_int = 43;
+pub(crate) const GGML_TYPE_PTQ1_0: c_int = 143;
 /// enum ggml_tensor_flag in ggml.h.
 pub(crate) const GGML_TENSOR_FLAG_OUTPUT: i32 = 2;
 
-/// Exclusive upper bound of `enum ggml_type` in vendored
-/// `third_party/openasr-ggml/include/ggml.h` (`GGML_TYPE_COUNT = 44`).
-/// ggml indexes `type_traits[type]` without a range check, so ids outside
-/// `0..GGML_TYPE_COUNT` are an out-of-bounds read. Retired slots inside that
-/// range (removed Q4_2/Q4_3, Q4_0_*, IQ4_NL_*) keep `blck_size == 0`;
-/// NDEBUG `ggml_row_size` would then divide by zero.
-///
-/// When bumping the vendored ggml pin: copy the new `GGML_TYPE_COUNT` from
-/// ggml.h, add any new live type constants, and re-run
-/// `checked_ggml_type_matches_vendored_count` plus the retired-slot tests
-/// (type ids 4 and 31).
-pub(crate) const GGML_TYPE_COUNT: c_int = 44;
+/// Exclusive bound of `enum ggml_type` in ggml.h, not a count of live ids.
+/// Keep the sparse ranges in `checked_ggml_type_i64` in sync on pin changes.
+pub(crate) const GGML_TYPE_COUNT: c_int = 144;
 
 const _: () = assert!(GGML_TYPE_Q2_0 < GGML_TYPE_F8_E4M3);
-const _: () = assert!(GGML_TYPE_F8_E4M3 < GGML_TYPE_COUNT);
+const _: () = assert!(GGML_TYPE_F8_E4M3 < GGML_TYPE_PTQ1_0);
+const _: () = assert!(GGML_TYPE_PTQ1_0 + 1 == GGML_TYPE_COUNT);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InvalidGgmlType {
@@ -409,7 +402,7 @@ impl std::fmt::Display for InvalidGgmlType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "ggml type {} is outside 0..{GGML_TYPE_COUNT} or is a retired slot",
+            "ggml type {} is outside 0..{GGML_TYPE_COUNT} or is an unassigned or retired slot",
             self.raw
         )
     }
@@ -436,6 +429,10 @@ fn checked_ggml_type_i64(raw: i64) -> Result<c_int, InvalidGgmlType> {
         return Err(InvalidGgmlType { raw });
     }
     let ty = raw as c_int;
+    // Unassigned ids have no type name or usable traits. Never query them.
+    if ty > GGML_TYPE_F8_E4M3 && ty < GGML_TYPE_PTQ1_0 {
+        return Err(InvalidGgmlType { raw });
+    }
     // One FFI probe: retired ggml slots keep a type_traits entry with
     // blck_size == 0. Calling ggml_row_size on those is integer-divide-by-zero
     // under NDEBUG.
@@ -900,7 +897,7 @@ unsafe extern "C" {
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
-    pub(crate) fn ggml_mul_mat_set_prec(a: GgmlTensorRaw, prec: c_int);
+    pub(crate) fn ggml_prec_set_acc(a: GgmlTensorRaw, prec: c_int) -> bool;
     pub(crate) fn ggml_get_rows(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -967,7 +964,6 @@ unsafe extern "C" {
         max_bias: f32,
         logit_softcap: f32,
     ) -> GgmlTensorRaw;
-    pub(crate) fn ggml_flash_attn_ext_set_prec(a: GgmlTensorRaw, prec: c_int);
     /// OpenASR-local CPU fused Transformer-XL relative-position attention.
     /// Non-CPU backends do not implement this op.
     pub(crate) fn ggml_flash_attn_rel_pos(
@@ -1297,15 +1293,18 @@ mod ggml_type_tests {
     };
 
     #[test]
-    fn checked_ggml_type_accepts_count_minus_one() {
-        assert_eq!(
-            checked_ggml_type((GGML_TYPE_COUNT - 1) as u32),
-            Ok(GGML_TYPE_COUNT - 1)
-        );
-        assert_eq!(
-            checked_ggml_type_i32(GGML_TYPE_COUNT - 1),
-            Ok(GGML_TYPE_COUNT - 1)
-        );
+    fn checked_ggml_type_rejects_sparse_gap_between_live_types() {
+        for raw in 44..=142 {
+            let expected = Err(InvalidGgmlType {
+                raw: i64::from(raw),
+            });
+            assert_eq!(checked_ggml_type(raw as u32), expected);
+            assert_eq!(checked_ggml_type_i32(raw), expected);
+        }
+        for raw in [43, 143] {
+            assert_eq!(checked_ggml_type(raw as u32), Ok(raw));
+            assert_eq!(checked_ggml_type_i32(raw), Ok(raw));
+        }
     }
 
     #[test]
@@ -1347,10 +1346,8 @@ mod ggml_type_tests {
             "ggml_type_name(COUNT-1) must name a live type"
         );
         let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
-        let upper = name.to_ascii_uppercase();
-        assert!(
-            !upper.contains("REMOVED") && !upper.contains("DEPRECATED"),
-            "ggml_type_name(COUNT-1) was {name:?}"
-        );
+        assert_eq!(name, "ptq1_0");
+        assert_eq!(super::ggml_blck_size_checked(143), Ok(128));
+        assert_eq!(super::ggml_is_quantized_checked(143), Ok(true));
     }
 }

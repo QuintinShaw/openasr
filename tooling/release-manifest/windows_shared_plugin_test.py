@@ -49,6 +49,7 @@ class SharedPluginTest(unittest.TestCase):
         for name in (
             "mmq.cu",
             "mmq-instance-q4_0.cu",
+            "mm.cu",
             "mmvq.cu",
             "mmf.cu",
             "ggml-cuda.cu",
@@ -79,11 +80,15 @@ class SharedPluginTest(unittest.TestCase):
             patch.object(shared.subprocess, "run") as run,
         ):
             run.return_value.returncode = 7
-            for name, dropped in [
+            cases = [
                 ("host.cpp", []),
                 ("mmq.cu", ["gfx11-generic"]),
+                ("mm.cu", ["gfx11-generic"]),
+                ("fattn-tile-instance-q8_0-q8_0-dkq128-dv128.cu", self.hip[3:]),
+                ("fattn-tile-instance-q4_0-q4_0-dkq128-dv128.cu", self.hip[3:]),
                 ("add-id.cu", self.hip[3:]),
-            ]:
+            ]
+            for name, dropped in cases:
                 command = ["clang++", "-c", "path/" + name]
                 self.assertEqual(shared.launch(command), 7)
                 run.assert_called_with(
@@ -95,7 +100,7 @@ class SharedPluginTest(unittest.TestCase):
                 shared.launch(["clang++", "mmq.cu"])
             with self.assertRaises(ValueError):
                 shared.verify_units(Path(tmp), self.hip)
-            self.assertEqual(run.call_count, 3)
+            self.assertEqual(run.call_count, len(cases))
 
     def test_pack_cannot_substitute_a_different_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

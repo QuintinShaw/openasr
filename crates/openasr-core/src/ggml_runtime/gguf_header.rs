@@ -619,6 +619,11 @@ mod tests {
         let view: GgufHeaderView = parse_gguf_header(&window).expect("parse prefix");
         assert_eq!(view.tensor_count, 1);
         assert_eq!(view.tensors[0].name, "audio.weight");
+        // The wire reader preserves the writer's full rank. Requantization and
+        // inference use the logical shape from the native tensor index.
+        assert_eq!(view.tensors[0].dims, [64, 32, 1, 1]);
+        let index = crate::ggml_runtime::read_gguf_tensor_index(&path).unwrap();
+        assert_eq!(index.get("audio.weight").unwrap().dims, [64, 32]);
         assert_eq!(
             view.metadata_string("general.architecture"),
             Some("qwen3-asr-encoder-decoder")
