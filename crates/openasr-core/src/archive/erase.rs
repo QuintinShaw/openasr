@@ -7,7 +7,19 @@ use super::{
 #[cfg(test)]
 mod tests;
 
+mod text;
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct ErasureReport {
+    pub affected_segments: u64,
+    /// Untimed text-only segments removed in full at a partial boundary.
+    pub indivisible_segments: u64,
+    /// Timed units removed in full despite extending outside the window.
+    pub crossing_spans: u64,
+}
+
 struct Boundary {
+    seq: i64,
     id: String,
     session: String,
     track: Track,
@@ -21,34 +33,65 @@ impl Archive {
         check_id(id)?;
         let _guard = self.deletion_guard()?;
         self.reconcile_for_erase()?;
-        self.update(|tx| {
-            if tx.execute(
-                "DELETE FROM segments WHERE id=? AND staged=0 AND end_ms IS NOT NULL",
-                [id],
-            )? != 1
-            {
+        self.update_erasure(|tx| {
+            self.inactive_part(id)?;
+            if tx.execute("DELETE FROM segments WHERE id=? AND staged=0", [id])? != 1 {
                 return Err(Invalid("unknown segment"));
             }
             Ok(())
         })
     }
 
-    /// Erase [start_ms, end_ms) on both tracks. Returns the number of original
-    /// segments affected. Surviving audio is queued for fresh transcription:
-    /// segment-level text cannot be sliced safely. If a boundary has already
-    /// lost its audio, reject the entire window rather than guess word times.
+    /// Erase [start_ms, end_ms) on both tracks. Retained audio is clipped and
+    /// queued again. Without audio, refuse the entire window if a text unit
+    /// cannot be split exactly at a boundary.
     pub fn delete_window(&self, start_ms: i64, end_ms: i64) -> StoreResult<u64> {
+        Ok(self
+            .delete_window_report(start_ms, end_ms)?
+            .affected_segments)
+    }
+
+    pub fn delete_window_report(&self, start_ms: i64, end_ms: i64) -> StoreResult<ErasureReport> {
+        self.erase_window(start_ms, end_ms, false)
+    }
+
+    /// Only after explicit consent: erase crossing ASR units in full when audio
+    /// is unavailable. An untimed transcript is one indivisible unit.
+    pub fn delete_window_allow_text_expansion(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> StoreResult<ErasureReport> {
+        self.erase_window(start_ms, end_ms, true)
+    }
+
+    fn erase_window(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        allow_text_expansion: bool,
+    ) -> StoreResult<ErasureReport> {
         window(start_ms, end_ms)?;
         let _guard = self.deletion_guard()?;
         self.reconcile_for_erase()?;
         self.ensure_reconciled()?;
-        let boundaries = self.boundaries(start_ms, end_ms)?;
-        let mut clips = Vec::new();
         let result = (|| {
-            for source in &boundaries {
-                self.clip_boundary(source, start_ms, end_ms, &mut clips)?;
+            let mut after = 0;
+            let mut sources = 0;
+            let mut clips = 0;
+            loop {
+                // Release the read cursor before staging files on a writer.
+                let batch = boundaries(&self.connect(false)?, start_ms, end_ms, after, true)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for source in batch {
+                    after = source.seq;
+                    sources += 1;
+                    clips += self.clip_boundary(&source, start_ms, end_ms)?;
+                }
             }
-            self.publish_erasure(start_ms, end_ms, &boundaries, &clips)
+            self.publish_erasure(start_ms, end_ms, sources, clips, allow_text_expansion)
         })();
         if result.is_err() {
             // A failed encode can leave even an unfinished staged file. Never
@@ -58,42 +101,8 @@ impl Archive {
         result
     }
 
-    fn boundaries(&self, start: i64, end: i64) -> StoreResult<Vec<Boundary>> {
-        let db = self.connect(false)?;
-        let mut stmt = db.prepare(
-            "SELECT id,session,track,start_ms,end_ms,offset_minutes,audio FROM segments
-             WHERE staged=0 AND start_ms<?2 AND end_ms>?1 AND (start_ms<?1 OR end_ms>?2)",
-        )?;
-        let mut rows = stmt.query(params![start, end])?;
-        let mut sources = Vec::new();
-        while let Some(row) = rows.next()? {
-            if !row.get::<_, bool>(6)? {
-                return Err(Invalid("partial erasure requires retained audio"));
-            }
-            let track = match row.get::<_, String>(2)?.as_str() {
-                "mic" => Track::Mic,
-                "system" => Track::System,
-                _ => return Err(Invalid("archive track")),
-            };
-            sources.push(Boundary {
-                id: row.get(0)?,
-                session: row.get(1)?,
-                track,
-                start: row.get(3)?,
-                end: row.get(4)?,
-                offset: row.get(5)?,
-            });
-        }
-        Ok(sources)
-    }
-
-    fn clip_boundary(
-        &self,
-        source: &Boundary,
-        start: i64,
-        end: i64,
-        clips: &mut Vec<String>,
-    ) -> StoreResult<()> {
+    fn clip_boundary(&self, source: &Boundary, start: i64, end: i64) -> StoreResult<usize> {
+        let mut clips = 0;
         window(source.start, source.end)?;
         let pcm = decode_clip(&self.audio_path(&source.id)?)?;
         // end_ms rounds up only the final, possibly fractional millisecond.
@@ -107,61 +116,113 @@ impl Archive {
         };
         if source.start < start {
             let cut = sample_index(start - source.start)?;
-            clips.push(stage(
+            stage(
                 source.start,
                 start,
                 pcm.get(..cut).ok_or(Invalid("clip prefix"))?,
-            )?);
+            )?;
+            clips += 1;
         }
         if source.end > end {
             let cut = sample_index(end - source.start)?;
-            clips.push(stage(
+            stage(
                 end,
                 source.end,
                 pcm.get(cut..).ok_or(Invalid("clip suffix"))?,
-            )?);
+            )?;
+            clips += 1;
         }
-        Ok(())
+        Ok(clips)
     }
 
     fn publish_erasure(
         &self,
         start: i64,
         end: i64,
-        sources: &[Boundary],
-        clips: &[String],
-    ) -> StoreResult<u64> {
-        self.update(|tx| {
-            // A concurrent commit is intentionally discarded by DELETE. A
-            // concurrent reclaim must not be undone by publishing its clips.
-            for source in sources {
-                let retained: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM segments WHERE id=? AND audio AND staged=0)",
-                    [&source.id],
-                    |row| row.get(0),
-                )?;
-                if !retained {
-                    return Err(Invalid("archive boundary changed"));
+        sources: usize,
+        clips: usize,
+        allow_text_expansion: bool,
+    ) -> StoreResult<ErasureReport> {
+        self.update_erasure(|tx| {
+            // The recording guard excludes additions, other erasers and staged
+            // cleanup. Only reclaim can shrink the set of retained boundaries.
+            let retained: i64 = tx.query_row(
+                "SELECT count(*) FROM segments WHERE audio AND staged=0 AND start_ms<?2 AND end_ms>?1
+                 AND (start_ms<?1 OR end_ms>?2)",
+                params![start, end],
+                |r| r.get(0),
+            )?;
+            if usize::try_from(retained).ok() != Some(sources) {
+                return Err(Invalid("archive boundary changed"));
+            }
+            let mut report = ErasureReport::default();
+            let mut after = 0;
+            loop {
+                let batch = boundaries(tx, start, end, after, false)?;
+                if batch.is_empty() {
+                    break;
+                }
+                for source in batch {
+                    after = source.seq;
+                    text::preserve(tx, &source, start, end, &mut report)?;
                 }
             }
-            let removed = tx.execute(
+            // Check inside the publication transaction so refusal rolls back
+            // retained sides and anomaly records on every track together.
+            if !allow_text_expansion && (report.indivisible_segments != 0 || report.crossing_spans != 0) {
+                return Err(super::ArchiveError::TextExpansionRequired {
+                    indivisible_segments: report.indivisible_segments,
+                    crossing_spans: report.crossing_spans,
+                });
+            }
+            report.affected_segments = tx.execute(
                 "DELETE FROM segments WHERE staged=0 AND start_ms<?2 AND end_ms>?1",
                 params![start, end],
+            )? as u64;
+            let published = tx.execute(
+                "UPDATE segments SET staged=0 WHERE staged=1 AND audio AND end_ms IS NOT NULL",
+                [],
             )?;
-            for id in clips {
-                if tx.execute(
-                    "UPDATE segments SET staged=0
-                     WHERE id=? AND staged=1 AND audio AND end_ms IS NOT NULL",
-                    [id],
-                )? != 1
-                {
-                    return Err(Invalid("missing staged clip"));
-                }
+            if published != clips {
+                return Err(Invalid("missing staged clip"));
             }
             split_gaps(tx, start, end)?;
-            Ok(removed as u64)
+            Ok(report)
         })
     }
+}
+
+fn boundaries(
+    db: &Connection,
+    start: i64,
+    end: i64,
+    after: i64,
+    audio: bool,
+) -> StoreResult<Vec<Boundary>> {
+    let mut stmt = db.prepare(
+        "SELECT id,session,track,start_ms,end_ms,offset_minutes,seq FROM segments
+         WHERE staged=0 AND start_ms<?2 AND end_ms>?1 AND (start_ms<?1 OR end_ms>?2)
+         AND seq>?3 AND audio=?4 ORDER BY seq LIMIT 32",
+    )?;
+    let mut rows = stmt.query(params![start, end, after, audio])?;
+    let mut sources = Vec::new();
+    while let Some(row) = rows.next()? {
+        let track = match row.get::<_, String>(2)?.as_str() {
+            "mic" => Track::Mic,
+            "system" => Track::System,
+            _ => return Err(Invalid("archive track")),
+        };
+        sources.push(Boundary {
+            id: row.get(0)?,
+            session: row.get(1)?,
+            track,
+            start: row.get(3)?,
+            end: row.get(4)?,
+            offset: row.get(5)?,
+            seq: row.get(6)?,
+        });
+    }
+    Ok(sources)
 }
 
 fn sample_index(ms: i64) -> StoreResult<usize> {

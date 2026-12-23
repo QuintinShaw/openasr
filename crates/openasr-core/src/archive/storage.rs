@@ -120,8 +120,8 @@ impl Archive {
                 private_file(&archive.child(DB)?)?;
             }
             let mut db = archive.connect(true)?;
-            archive.markdown_dir()?;
-            archive.replay(&mut db)?;
+            let _ = archive.markdown_dir();
+            archive.replay_audio(&mut db)?;
             // A normal second-track open must not briefly exclude new recorders.
             let exclusive = if db
                 .prepare("SELECT 1 FROM segments WHERE staged=1")?
@@ -219,7 +219,7 @@ impl Archive {
             && version == 0
             && app == 0
             && !db.prepare("SELECT 1 FROM sqlite_schema")?.exists([])?;
-        if !fresh && (version != 1 || app != 0x4f415243) {
+        if !fresh && (version != 2 || app != 0x4f415243) {
             return Err(Invalid("archive version"));
         }
         if !fresh
@@ -251,18 +251,32 @@ impl Archive {
     pub(super) fn writer(&self) -> StoreResult<(File, Connection)> {
         let guard = self.lock()?;
         let mut db = self.connect(true)?;
-        self.replay(&mut db)?;
+        self.replay_audio(&mut db)?;
         Ok((guard, db))
     }
     pub(super) fn update<T>(
         &self,
         f: impl FnOnce(&Connection) -> StoreResult<T>,
     ) -> StoreResult<T> {
+        self.update_files(f, false)
+    }
+    pub(super) fn update_erasure<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        self.update_files(f, true)
+    }
+    fn update_files<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> StoreResult<T>,
+        require_projection: bool,
+    ) -> StoreResult<T> {
         let (_guard, mut db) = self.writer()?;
         let tx = db.transaction()?;
         let result = f(&tx)?;
         tx.commit()?;
-        self.replay(&mut db)?;
+        self.replay_audio(&mut db)?;
+        self.project_dirty(&db, require_projection)?;
         Ok(result)
     }
     // Caller owns the exclusive recording guard across recovery and publication.
@@ -295,99 +309,114 @@ impl Archive {
                 continue;
             }
             self.child(name)?;
-            found = true;
-            if record {
-                anomaly(db, id, "orphan")?;
+            if !record {
+                return Ok(true);
             }
+            found = true;
+            anomaly(db, id, "orphan")?;
         }
         Ok(found)
     }
     fn recover(&self, db: &mut Connection, exclusive: bool) -> StoreResult<()> {
         if exclusive {
             db.execute("DELETE FROM segments WHERE staged=1", [])?;
-            self.replay(db)?;
+            self.replay_audio(db)?;
         }
-        let mut stmt =
-            db.prepare("SELECT id,start_ms,end_ms FROM segments WHERE staged=0 AND audio")?;
-        let recordings = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        for (id, start, end) in recordings {
-            let sealed = self.audio(&id)?;
-            let exists = sealed.try_exists()?;
-            if end.is_some() {
-                if !exists {
-                    let tx = db.transaction()?;
-                    anomaly(&tx, &id, "missing")?;
-                    tx.execute(
-                        "UPDATE jobs SET state='failed',token=NULL,lease_ms=NULL,expires_ms=NULL
-                         WHERE segment_id=? AND state NOT IN ('committed','deleted')",
-                        [&id],
-                    )?;
-                    tx.execute("UPDATE segments SET audio=0 WHERE id=?", [&id])?;
-                    // A stray .part is not proof of the missing published audio.
-                    tx.execute("DELETE FROM garbage WHERE id=?", [&id])?;
-                    tx.commit()?;
+        // Close the read cursor before mutating the same table. Never retain
+        // metadata proportional to the lifetime of the archive.
+        let mut cursor = i64::MIN;
+        loop {
+            let mut stmt = db.prepare(
+                "SELECT seq,id,start_ms,end_ms FROM segments
+                 WHERE seq>? AND staged=0 AND audio ORDER BY seq LIMIT 128",
+            )?;
+            let recordings = stmt
+                .query_map([cursor], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            if recordings.is_empty() {
+                break;
+            }
+            for (seq, id, start, end) in recordings {
+                cursor = seq;
+                let sealed = self.audio(&id)?;
+                let exists = sealed.try_exists()?;
+                if end.is_some() {
+                    if !exists {
+                        let tx = db.transaction()?;
+                        anomaly(&tx, &id, "missing")?;
+                        tx.execute(
+                            "UPDATE jobs SET state='failed',token=NULL,lease_ms=NULL,expires_ms=NULL
+                             WHERE segment_id=? AND state NOT IN ('committed','deleted')",
+                            [&id],
+                        )?;
+                        tx.execute("UPDATE segments SET audio=0 WHERE id=?", [&id])?;
+                        // A stray .part is not proof of the missing published audio.
+                        tx.execute("DELETE FROM garbage WHERE id=?", [&id])?;
+                        tx.commit()?;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let part = self.part(&id)?;
-            if !part.try_exists()? && !exists {
-                anomaly(db, &id, "missing")?;
-                db.execute("DELETE FROM segments WHERE id=?", [&id])?;
-                continue;
-            }
-            if exists && part.try_exists()? {
-                anomaly(db, &id, "ambiguous")?;
-                continue;
-            }
-            let mut file = File::options().read(true).write(true).open(if exists {
-                &sealed
-            } else {
-                &part
-            })?;
-            match file.try_lock() {
-                Ok(()) => (),
-                Err(TryLockError::WouldBlock) => continue,
-                Err(e) => return Err(io::Error::from(e).into()),
-            }
-            if file.metadata()?.len() == 0 {
-                drop(file);
-                anomaly(db, &id, "empty")?;
-                db.execute("DELETE FROM segments WHERE id=?", [&id])?;
-                continue;
-            }
-            let samples =
-                match codec::recover(&mut file).and_then(|_| codec::decode_clip(&mut file)) {
-                    Ok(pcm) => pcm.len(),
+                let part = self.part(&id)?;
+                if !part.try_exists()? && !exists {
+                    anomaly(db, &id, "missing")?;
+                    db.execute("DELETE FROM segments WHERE id=?", [&id])?;
+                    continue;
+                }
+                if exists && part.try_exists()? {
+                    anomaly(db, &id, "ambiguous")?;
+                    continue;
+                }
+                let mut file = File::options().read(true).write(true).open(if exists {
+                    &sealed
+                } else {
+                    &part
+                })?;
+                match file.try_lock() {
+                    Ok(()) => (),
+                    Err(TryLockError::WouldBlock) => continue,
+                    Err(e) => return Err(io::Error::from(e).into()),
+                }
+                if !exists && (file.metadata()?.len() == 0 || codec::header_only(&mut file)?) {
+                    drop(file);
+                    anomaly(db, &id, "empty")?;
+                    db.execute("DELETE FROM segments WHERE id=?", [&id])?;
+                    continue;
+                }
+                let samples = match codec::recover(&mut file)
+                    .and_then(|_| codec::validated_sample_count(&mut file))
+                {
+                    Ok(samples) => samples,
                     Err(ArchiveError::Invalid(_) | ArchiveError::Codec(_)) => {
                         anomaly(db, &id, "undecodable")?;
                         continue;
                     }
                     Err(e) => return Err(e),
                 };
-            let Some(end) = start
-                .checked_add(samples.div_ceil(16) as i64)
-                .filter(|&end| window(start, end).is_ok())
-            else {
-                anomaly(db, &id, "timestamp")?;
-                continue;
-            };
-            anomaly(db, &id, "recovered")?;
-            if !exists {
-                fs::rename(part, sealed)?;
+                let Some(end) = start
+                    .checked_add(samples.div_ceil(16) as i64)
+                    .filter(|&end| window(start, end).is_ok())
+                else {
+                    anomaly(db, &id, "timestamp")?;
+                    continue;
+                };
+                anomaly(db, &id, "recovered")?;
+                if !exists {
+                    fs::rename(part, sealed)?;
+                }
+                self.sync_directory()?;
+                publish(db, &id, end)?;
             }
-            self.sync_directory()?;
-            publish(db, &id, end)?;
+            self.replay_audio(db)?;
         }
-        self.replay(db)?;
+        self.project_dirty(db, false)?;
         self.orphans(db, true)?;
         Ok(())
     }
@@ -396,7 +425,7 @@ impl Archive {
         File::open(&self.root)?.sync_all()?;
         Ok(())
     }
-    fn replay(&self, db: &mut Connection) -> StoreResult<()> {
+    fn replay_audio(&self, db: &mut Connection) -> StoreResult<()> {
         let tx = db.transaction()?;
         let mut changed = false;
         {
@@ -407,23 +436,92 @@ impl Archive {
                 remove(&self.audio(&id)?)?;
                 remove(&self.part(&id)?)?;
             }
-            let mut days = tx.prepare("SELECT day FROM dirty")?;
-            for day in days.query_map([], |r| r.get::<_, String>(0))? {
-                changed = true;
-                self.markdown(&tx, &day?)?
-            }
         }
         if !changed {
             return Ok(());
         }
         self.sync_directory()?;
-        tx.execute_batch("DELETE FROM garbage; DELETE FROM dirty;")?;
+        tx.execute_batch("DELETE FROM garbage;")?;
         tx.commit()?;
         Ok(())
     }
+    /// A failed projection stays queued even across restarts. A successful
+    /// database commit does not need the transcript to be submitted again.
+    pub fn markdown_pending(&self) -> StoreResult<bool> {
+        Ok(self
+            .connect(false)?
+            .prepare("SELECT 1 FROM dirty")?
+            .exists([])?)
+    }
+    fn project_dirty(&self, db: &Connection, required: bool) -> StoreResult<()> {
+        let mut cursor = String::new();
+        let mut failed = false;
+        loop {
+            let day = {
+                let mut stmt =
+                    db.prepare("SELECT day FROM dirty WHERE day>? ORDER BY day LIMIT 1")?;
+                let mut rows = stmt.query([&cursor])?;
+                let Some(row) = rows.next()? else { break };
+                row.get::<_, String>(0)?
+            };
+            if self
+                .markdown(db, &day)
+                .and_then(|_| self.sync_directory())
+                .is_ok()
+            {
+                db.execute("DELETE FROM dirty WHERE day=?", [&day])?;
+            } else {
+                failed = true;
+            }
+            cursor = day;
+        }
+        if failed && required {
+            return Err(Invalid(
+                "database committed; Markdown pending, retry rebuild_markdown",
+            ));
+        }
+        Ok(())
+    }
+    pub(super) fn inactive_part(&self, id: &str) -> StoreResult<PathBuf> {
+        let part = self.part(id)?;
+        if part.try_exists()? {
+            let file = File::options().read(true).write(true).open(&part)?;
+            file.try_lock().map_err(io::Error::from)?;
+        }
+        Ok(part)
+    }
+    /// Explicitly discard an unfinished recording or orphan by exact ID.
+    /// Never remove published audio, including when a stray part shares its ID.
+    pub fn discard_unresolved_audio(&self, id: &str) -> StoreResult<()> {
+        check_id(id)?;
+        let _guard = self.deletion_guard()?;
+        self.reconcile_for_erase()?;
+        self.update_erasure(|db| {
+            let part = self.inactive_part(id)?;
+            if db.execute(
+                "DELETE FROM segments WHERE id=? AND staged=0 AND end_ms IS NULL",
+                [id],
+            )? == 1
+            {
+                return Ok(());
+            }
+            let published = db
+                .prepare("SELECT 1 FROM segments WHERE id=? AND audio")?
+                .exists([id])?;
+            if published && part.try_exists()? {
+                remove(&part)?;
+                return self.sync_directory();
+            }
+            if published || !(part.try_exists()? || self.audio(id)?.try_exists()?) {
+                return Err(Invalid("unknown unresolved audio"));
+            }
+            db.execute("INSERT INTO garbage VALUES(?)", [id])?;
+            Ok(())
+        })
+    }
     /// Recreate daily projections from committed transcripts, never the reverse.
     pub fn rebuild_markdown(&self) -> StoreResult<()> {
-        self.update(|tx| {
+        self.update_erasure(|tx| {
             tx.execute("INSERT OR IGNORE INTO dirty SELECT day FROM segments WHERE staged=0 AND text IS NOT NULL",[])?;
             Ok(())
         })
@@ -457,11 +555,12 @@ impl Archive {
         {
             return Err(Invalid("archive date"));
         }
-        let _dir = self.markdown_dir()?;
-        let path = self.child(&format!("markdown/{day}.md"))?;
+
         // Fixed staging name makes stale plaintext discoverable on crash replay.
         let stage = self.child(".day.tmp")?;
         remove(&stage)?;
+        let _dir = self.markdown_dir()?;
+        let path = self.child(&format!("markdown/{day}.md"))?;
         let mut stmt = db.prepare(
             "SELECT strftime('%H:%M:%S',start_ms/1000+offset_minutes*60,'unixepoch'),
                     track,session,speaker,text,id,start_ms,end_ms,offset_minutes,audio

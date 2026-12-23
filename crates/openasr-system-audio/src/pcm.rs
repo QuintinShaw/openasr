@@ -62,6 +62,11 @@ impl Pcm16FrameChunker {
         Ok(())
     }
 
+    #[cfg(any(windows, test))]
+    pub(super) fn discard_partial_frame(&mut self) {
+        self.pending.clear();
+    }
+
     pub(super) fn flush_padded(
         &mut self,
         mut on_frame: impl FnMut(Vec<i16>) -> Result<(), String>,

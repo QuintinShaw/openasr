@@ -3,11 +3,15 @@ mod codec;
 mod erase;
 mod frames;
 mod queue;
+#[cfg(test)]
+mod search_tests;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod timed;
 
 pub use codec::{Recorder, RecordingOptions};
+pub use erase::ErasureReport;
 pub use frames::{ARCHIVE_VERSION, FrameInput, FrameTap, FrameView, FrameWorker, Gap, GapKind};
 pub use queue::{Backlog, Lease};
 use rusqlite::{Connection, params};
@@ -17,9 +21,17 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
 };
+pub use timed::TextSpan;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArchiveError {
+    #[error(
+        "window deletion refused: it would remove text outside the window ({indivisible_segments} untimed segments, {crossing_spans} crossing spans); explicit permission required"
+    )]
+    TextExpansionRequired {
+        indivisible_segments: u64,
+        crossing_spans: u64,
+    },
     #[error("invalid archive: {0}")]
     Invalid(&'static str),
     #[error("audio codec: {0}")]
@@ -148,7 +160,7 @@ impl Archive {
         if let Some(id) = &q.id {
             check_id(id)?
         }
-        for s in [&q.session, &q.speaker, &q.keyword].into_iter().flatten() {
+        for s in [&q.session, &q.speaker].into_iter().flatten() {
             label(s)?
         }
         if q.context.is_some_and(|n| n > 49 || q.id.is_none()) {
@@ -157,22 +169,36 @@ impl Archive {
         if q.keywords.len() + usize::from(q.keyword.is_some()) > 32 {
             return Err(Invalid("keyword count"));
         }
-        let words: Vec<_> = q.keyword.iter().chain(&q.keywords).collect();
-        for word in &words {
+        let mut short = Vec::new();
+        let mut phrases = Vec::new();
+        for word in q.keyword.iter().chain(&q.keywords) {
             label(word)?;
+            if word.chars().nth(2).is_none() {
+                short.push(word.to_ascii_lowercase());
+            } else {
+                phrases.push(format!("\"{}\"", word.replace('"', "\"\"")));
+            }
         }
-        let phrase = words
-            .iter()
-            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let literals = if words.is_empty() {
-            None
-        } else {
-            Some(serde_json::to_string(&words).map_err(|_| Invalid("keywords"))?)
+        short.sort_unstable();
+        short.dedup();
+        phrases.sort_unstable();
+        phrases.dedup();
+        let phrase = phrases.join(" OR ");
+        let literals = serde_json::to_string(&short).map_err(|_| Invalid("keywords"))?;
+        // Keep the indexed-only plan free of OR so SQLite can seek directly by rowid.
+        // Sub-trigram literals stream in timeline order after scope filters. Stop at
+        // the requested page, without collecting the entire window or paging each term.
+        let indexed = "rowid IN (SELECT rowid FROM words WHERE words MATCH ?9)";
+        let fallback =
+            "EXISTS(SELECT 1 FROM json_each(?8) WHERE instr(lower(segments.text),value)>0)";
+        let predicate = match (phrases.is_empty(), short.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => format!("AND {indexed}"),
+            (true, false) => format!("AND text IS NOT NULL AND {fallback}"),
+            (false, false) => format!("AND text IS NOT NULL AND ({indexed} OR {fallback})"),
         };
         let db = self.connect(false)?;
-        let mut stmt = db.prepare(
+        let mut stmt = db.prepare(&format!(
             "WITH anchor AS (
                 SELECT id,session,start_ms FROM segments WHERE id=?4 AND staged=0 AND end_ms IS NOT NULL
                 AND end_ms>?2 AND start_ms<?3
@@ -192,10 +218,9 @@ impl Archive {
                   OR (?12>0 AND (id IN preceding OR id IN following)))
              AND (?5 IS NULL OR session=?5) AND (?6 IS NULL OR track=?6)
              AND (?7 IS NULL OR speaker=?7)
-             AND (?8 IS NULL OR rowid IN (SELECT rowid FROM words WHERE words MATCH ?9)
-                  OR EXISTS(SELECT 1 FROM json_each(?8) WHERE instr(lower(segments.text),lower(value))>0))
+             {predicate}
              ORDER BY start_ms,id LIMIT ?10 OFFSET ?11",
-        )?;
+        ))?;
         let rows = stmt.query_map(
             params![
                 pending,
@@ -374,7 +399,7 @@ impl AudioFile {
             return Err(Invalid("recording state"));
         }
         self.file.sync_all()?;
-        let samples = codec::decode_clip(&mut self.file)?.len();
+        let samples = codec::validated_sample_count(&mut self.file)?;
         if samples.div_ceil(16) as i64 != end_ms - self.start_ms {
             return Err(Invalid("recording duration"));
         }

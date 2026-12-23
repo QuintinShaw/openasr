@@ -261,6 +261,12 @@ async fn run() -> Result<()> {
         Command::Skill { topic } => {
             let guide = match topic {
                 None => include_str!("../../../skills/openasr/references/first-transcription.md"),
+                Some(SkillTopic::Memory) => include_str!("../../../skills/openasr-memory/SKILL.md"),
+                Some(SkillTopic::MemoryExample) => concat!(
+                    include_str!("../../../skills/openasr-memory/examples/README.md"),
+                    "\n\n",
+                    include_str!("../../../skills/openasr-memory/examples/markdown/2024-01-01.md")
+                ),
                 Some(SkillTopic::Workflows) => {
                     include_str!("../../../skills/openasr/references/workflows.md")
                 }

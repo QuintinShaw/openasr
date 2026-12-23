@@ -19,9 +19,9 @@ use objc2_core_audio::{
     AudioObjectPropertySelector, AudioObjectSetPropertyData, CATapDescription, CATapMuteBehavior,
     kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceNameKey,
     kAudioAggregateDevicePropertyTapList, kAudioAggregateDeviceTapAutoStartKey,
-    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioHardwareNoError,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectUnknown,
-    kAudioSubTapUIDKey, kAudioTapPropertyFormat,
+    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey, kAudioDevicePermissionsError,
+    kAudioHardwareNoError, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectUnknown, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp,
@@ -1385,7 +1385,11 @@ fn check_os_status(
         return Ok(());
     }
     Err(CaptureBackendError {
-        code,
+        code: if status == kAudioDevicePermissionsError {
+            "permission_denied"
+        } else {
+            code
+        },
         message: message.to_string(),
         diagnostic: format!("Core Audio returned {}.", os_status_diagnostic(status)),
     })
@@ -1613,6 +1617,19 @@ mod tests {
             .expect("convert");
 
         assert_eq!(output, vec![0, 16384]);
+    }
+
+    #[test]
+    fn only_explicit_device_permission_errors_report_denial() {
+        for (status, expected) in [
+            (kAudioDevicePermissionsError, "permission_denied"),
+            (i32::from_be_bytes(*b"what"), "capture_backend_failed"),
+        ] {
+            let error =
+                check_os_status(status, "capture_backend_failed", "tap startup").unwrap_err();
+            assert_eq!(error.code, expected);
+            assert!(error.diagnostic.contains(&os_status_diagnostic(status)));
+        }
     }
 
     #[test]

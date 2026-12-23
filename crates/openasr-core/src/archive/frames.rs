@@ -65,15 +65,29 @@ impl Archive {
         })
     }
 
-    /// Return whole intervals intersecting the half-open UTC window.
+    /// Return the first 1000 intervals intersecting the half-open UTC window.
     pub fn gaps(&self, start_ms: i64, end_ms: i64) -> StoreResult<Vec<Gap>> {
+        self.gaps_page(start_ms, end_ms, 1000, 0)
+    }
+
+    /// Page whole intervals in timeline order, with a zero-based row offset.
+    pub fn gaps_page(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        limit: u32,
+        offset: u32,
+    ) -> StoreResult<Vec<Gap>> {
         window(start_ms, end_ms)?;
+        if !(1..=1000).contains(&limit) {
+            return Err(Invalid("limit"));
+        }
         let db = self.connect(false)?;
         let mut stmt = db.prepare(
             "SELECT session,track,start_ms,end_ms,kind FROM gaps
-             WHERE start_ms<?2 AND end_ms>?1 ORDER BY start_ms,end_ms,rowid",
+             WHERE start_ms<?2 AND end_ms>?1 ORDER BY start_ms,end_ms,rowid LIMIT ?3 OFFSET ?4",
         )?;
-        let mut rows = stmt.query(params![start_ms, end_ms])?;
+        let mut rows = stmt.query(params![start_ms, end_ms, limit, offset])?;
         let mut gaps = Vec::new();
         while let Some(row) = rows.next()? {
             let gap = Gap {

@@ -111,3 +111,33 @@ fn release_preserves_checkpoint_and_retry_budget_and_fences_old_workers() {
     assert!(a.release(&new, 1200).is_err());
     assert_eq!(a.backlog().unwrap().running, 1);
 }
+
+#[test]
+fn failed_ids_page_only_terminal_jobs_in_publication_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::open(dir.path()).unwrap();
+    let reader = Archive::open_read_only(dir.path()).unwrap();
+    let first = publish(&a, 1000);
+    let second = publish(&a, 0);
+    for now in [0, 1000, 3000] {
+        assert!(reader.failed_ids(0, 100).unwrap().is_empty());
+        for _ in 0..2 {
+            let lease = a.claim(now, 100).unwrap().unwrap();
+            a.fail(&lease, now, "private").unwrap();
+        }
+    }
+    assert!(reader.failed_ids(0, 0).is_err());
+    assert!(reader.failed_ids(0, 101).is_err());
+    assert_eq!(
+        reader.failed_ids(0, 1).unwrap(),
+        std::slice::from_ref(&first)
+    );
+    assert_eq!(
+        reader.failed_ids(1, 1).unwrap(),
+        std::slice::from_ref(&second)
+    );
+    assert!(reader.failed_ids(2, 1).unwrap().is_empty());
+    a.retry_failed(&first).unwrap();
+    a.delete_segment(&second).unwrap();
+    assert!(reader.failed_ids(0, 100).unwrap().is_empty());
+}

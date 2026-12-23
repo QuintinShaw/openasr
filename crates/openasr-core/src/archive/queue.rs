@@ -46,7 +46,7 @@ fn changed(n: usize) -> StoreResult<()> {
 
 // Failure and worker death share a budget. For expiry the delay starts at
 // the deadline, not the next poll (the archive may have been offline for days).
-fn reschedule(db: &Connection, now: i64, lease: Option<&Lease>) -> StoreResult<()> {
+fn reschedule(db: &Connection, now: i64, lease: Option<&Lease>) -> StoreResult<usize> {
     let n = db.execute(
         RESCHEDULE,
         params![
@@ -56,10 +56,7 @@ fn reschedule(db: &Connection, now: i64, lease: Option<&Lease>) -> StoreResult<(
             MAX_MS
         ],
     )?;
-    if lease.is_some() {
-        changed(n)?;
-    }
-    Ok(())
+    Ok(n)
 }
 
 impl Archive {
@@ -165,7 +162,31 @@ impl Archive {
     /// Never persist inference diagnostics: they may contain private audio paths or text.
     pub fn fail(&self, lease: &Lease, now_ms: i64, _reason: &str) -> StoreResult<()> {
         clock(now_ms)?;
-        self.update(|db| reschedule(db, now_ms, Some(lease)))
+        self.update(|db| changed(reschedule(db, now_ms, Some(lease))?))
+    }
+
+    /// A lost lease is not a storage failure. Return false if fenced out.
+    pub fn fail_if_current(&self, lease: &Lease, now_ms: i64) -> StoreResult<bool> {
+        clock(now_ms)?;
+        self.update(|db| Ok(reschedule(db, now_ms, Some(lease))? == 1))
+    }
+
+    /// Terminal failures in publication order, without worker diagnostics.
+    pub fn failed_ids(&self, offset: u32, limit: u32) -> StoreResult<Vec<String>> {
+        if !(1..=100).contains(&limit) {
+            return Err(Invalid("failed jobs limit"));
+        }
+        let db = self.connect(false)?;
+        let mut stmt = db.prepare(
+            "SELECT segment_id FROM jobs WHERE state='failed' ORDER BY rowid LIMIT ? OFFSET ?",
+        )?;
+        let ids = stmt.query_map(params![limit, offset], |r| r.get(0))?;
+        ids.map(|row| {
+            let id: String = row?;
+            check_id(&id)?;
+            Ok(id)
+        })
+        .collect()
     }
 
     pub fn retry_failed(&self, id: &str) -> StoreResult<()> {
@@ -180,7 +201,25 @@ impl Archive {
         text: &str,
         speaker: Option<&str>,
     ) -> StoreResult<()> {
-        self.finish_job(&lease.entry.id, Some(&lease.token), now_ms, text, speaker)
+        self.commit_with_spans(lease, now_ms, text, speaker, &[])
+    }
+
+    pub(super) fn commit_with_spans(
+        &self,
+        lease: &Lease,
+        now_ms: i64,
+        text: &str,
+        speaker: Option<&str>,
+        spans: &[super::TextSpan],
+    ) -> StoreResult<()> {
+        self.finish_job(
+            &lease.entry.id,
+            Some(&lease.token),
+            now_ms,
+            text,
+            speaker,
+            spans,
+        )
     }
 
     pub(super) fn complete_unleased(
@@ -198,6 +237,7 @@ impl Archive {
             i64::try_from(now.as_millis()).map_err(|_| Invalid("queue clock"))?,
             text,
             speaker,
+            &[],
         )
     }
 
@@ -208,6 +248,7 @@ impl Archive {
         now: i64,
         text: &str,
         speaker: Option<&str>,
+        spans: &[super::TextSpan],
     ) -> StoreResult<()> {
         clock(now)?;
         check_id(id)?;
@@ -221,7 +262,8 @@ impl Archive {
             changed(db.execute(TRANSCRIBE, params![text, speaker, id])?)?;
             // Read back the triggered FTS row and authoritative time range before
             // granting reclaim eligibility. Any failed fence rolls both writes back.
-            changed(db.execute(VERIFY, params![now, id, token, MAX_MS, text])?)
+            changed(db.execute(VERIFY, params![now, id, token, MAX_MS, text])?)?;
+            super::timed::save_spans(db, id, spans)
         })
     }
 

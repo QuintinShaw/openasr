@@ -267,6 +267,10 @@ pub(crate) struct LanguageTaskCliOptions {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum SkillTopic {
+    /// Read-only local transcript search and citation guide.
+    Memory,
+    /// Synthetic memory query example and its daily transcript.
+    MemoryExample,
     /// File, batch, alignment, capture, and model management examples.
     Workflows,
     /// Batch scheduling, device calibration and Windows GPU installation.

@@ -24,8 +24,24 @@ fn exact_pre_skip_and_end_trim_across_packet_and_page_boundaries() {
     for samples in [1, 215, 216, 217, 319, 320, 321, 7999, 8000, 8001, 16037] {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&encoded(samples)).unwrap();
+        assert_eq!(validated_sample_count(&mut file).unwrap(), samples as u64);
         assert_eq!(recover(&mut file).unwrap(), samples as u64);
         assert_eq!(decode_clip(&mut file).unwrap().len(), samples);
+    }
+}
+
+#[test]
+fn strict_count_rejects_damaged_and_trailing_bytes_without_repair() {
+    let bytes = encoded(16000);
+    let mut corrupt = bytes.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    for damaged in [bytes[..bytes.len() - 1].to_vec(), corrupt, trailing] {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&damaged).unwrap();
+        assert!(validated_sample_count(file.as_file_mut()).is_err());
+        assert_eq!(std::fs::read(file.path()).unwrap(), damaged);
     }
 }
 
@@ -137,6 +153,81 @@ fn voice_gate_keeps_bounded_history_and_both_margins() {
 }
 
 #[test]
+fn silence_checkpoints_survive_abort_without_claiming_pre_roll() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(temp.path()).unwrap();
+    let config = options();
+    let base = config.start_ms;
+    let period = SILENCE_CHECKPOINT_MS;
+    let mut recorder = Recorder::new(archive.clone(), config.clone()).unwrap();
+    let samples = (period + i64::from(config.padding_ms)) as usize * 16;
+    recorder.push(&vec![0; samples - 1]).unwrap();
+    assert!(archive.gaps(base, base + period).unwrap().is_empty());
+    recorder.push(&[0]).unwrap();
+    let gaps = archive.gaps(base, base + period).unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!((gaps[0].start_ms, gaps[0].end_ms), (base, base + period));
+    recorder
+        .push(&vec![0; period as usize * 16 + FRAME])
+        .unwrap();
+    drop(recorder);
+    drop(archive);
+
+    let archive = Archive::open(temp.path()).unwrap();
+    let gaps = archive.gaps(base, base + 3 * period).unwrap();
+    assert_eq!(gaps.len(), 2);
+    assert!(gaps.iter().all(|g| matches!(g.kind, GapKind::Silence)));
+    assert_eq!(gaps[1].start_ms, gaps[0].end_ms);
+    assert_eq!(gaps[1].end_ms, base + 2 * period);
+    assert!(archive.pending(10).unwrap().is_empty());
+}
+
+#[test]
+fn checkpoint_then_quiet_onset_and_speech_roll_without_overlap() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(temp.path()).unwrap();
+    let config = RecordingOptions {
+        slice_seconds: 1,
+        padding_ms: 2000,
+        ..options()
+    };
+    let base = config.start_ms;
+    let onset = SILENCE_CHECKPOINT_MS + i64::from(config.padding_ms);
+    let mut recorder = Recorder::new(archive.clone(), config).unwrap();
+    recorder.push(&vec![0; onset as usize * 16]).unwrap();
+    // A weak lead-in need not trigger the detector to be retained.
+    let pcm: Vec<_> = (0..24007)
+        .map(|i| {
+            let amplitude = if i < 8000 { 20.0 } else { 10000.0 };
+            ((i as f32 * 0.07).sin() * amplitude) as i16
+        })
+        .collect();
+    for block in pcm.chunks(137) {
+        recorder.push(block).unwrap();
+    }
+    recorder.finish().unwrap();
+    let end = base + onset + 1501;
+    let gaps = archive.gaps(base, end).unwrap();
+    assert_eq!(gaps[0].end_ms, base + SILENCE_CHECKPOINT_MS);
+    let mut cursor = base;
+    for gap in gaps {
+        assert_eq!(gap.start_ms, cursor);
+        assert!(matches!(gap.kind, GapKind::Silence));
+        cursor = gap.end_ms;
+    }
+    assert!(cursor <= base + onset);
+    let mut entries = archive.pending(10).unwrap();
+    entries.sort_by_key(|entry| entry.start_ms);
+    assert!(entries.len() >= 2);
+    for entry in entries {
+        assert_eq!(entry.start_ms, cursor);
+        assert!(entry.end_ms - cursor <= 1000);
+        cursor = entry.end_ms;
+    }
+    assert_eq!(cursor, end);
+}
+
+#[test]
 fn rejects_invalid_recording_parameters() {
     let temp = tempfile::tempdir().unwrap();
     let archive = Archive::open(temp.path()).unwrap();
@@ -233,6 +324,10 @@ fn dtx_retains_speech_position_after_silence_and_trims_partial_tail() {
     file.write_all(&stream.finish().unwrap()).unwrap();
     let samples = decode_clip(&mut file).unwrap();
     assert_eq!(samples.len(), 120 * FRAME + 23);
+    assert_eq!(
+        validated_sample_count(&mut file).unwrap(),
+        samples.len() as u64
+    );
     let onset = samples
         .iter()
         .position(|v| v.unsigned_abs() > 2000)

@@ -1,10 +1,13 @@
 use std::io::Read;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::process::{ChildStderr, Command, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::{
     CandidateProcess, CaptureBackendError, ProcessLoopbackMode, ProcessLoopbackSupport,
@@ -96,17 +99,22 @@ pub fn run_loopback_capture(
             result
         });
 
+        let mut monitor_error = None;
+        let mut next_check = Instant::now() + Duration::from_secs(1);
         let mut child_wait_error = None;
-        let mut child_exit = None;
         wait_for_stop_with_trailing(&stop, || {
             if consumer_handle.is_finished() || reader.is_finished() {
                 return true;
             }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    child_exit = Some(status);
-                    true
+            if Instant::now() >= next_check && !stop.load(Ordering::SeqCst) {
+                if let Err(error) = check_monitor(&monitor_source, default_monitor_source()) {
+                    monitor_error = Some(error);
+                    return true;
                 }
+                next_check = Instant::now() + Duration::from_secs(1);
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => true,
                 Ok(None) => false,
                 Err(error) => {
                     child_wait_error = Some(error);
@@ -131,6 +139,9 @@ pub fn run_loopback_capture(
         let consume_result = join_capture_consumer(consumer_handle.join())
             .map_err(callback_error("Could not emit Linux system-audio frame."));
 
+        if let Some(error) = monitor_error {
+            return Err(error);
+        }
         if let Some(error) = child_wait_error {
             return Err(CaptureBackendError {
                 code: "capture_backend_failed",
@@ -147,10 +158,9 @@ pub fn run_loopback_capture(
                 diagnostic: error.to_string(),
             });
         }
-        if let Some(status) = child_exit
-            && !status.success()
-            && !stopped_by_request
-        {
+        // The reader can observe EOF before try_wait sees the process exit.
+        // Losing the bound monitor without a stop request is never a clean stop.
+        if !stopped_by_request {
             return Err(CaptureBackendError {
                 code: "capture_backend_failed",
                 message: "Linux system-audio capture process exited unexpectedly.".to_string(),
@@ -218,9 +228,44 @@ fn ensure_linux_tools() -> Result<(), CaptureBackendError> {
     })
 }
 
+fn check_monitor(
+    bound: &str,
+    current: Result<String, CaptureBackendError>,
+) -> Result<(), CaptureBackendError> {
+    let current = current?;
+    if current == bound {
+        return Ok(());
+    }
+    Err(CaptureBackendError {
+        code: "default_sink_changed",
+        message: "The default Linux audio sink changed during capture.".to_string(),
+        diagnostic: format!("Expected '{bound}', found '{current}'."),
+    })
+}
+
 fn default_monitor_source() -> Result<String, CaptureBackendError> {
-    let sink = command_stdout("pactl", &["get-default-sink"])
-        .or_else(|_| default_sink_from_pactl_info())?;
+    let deadline = Instant::now() + Duration::from_millis(750);
+    let query = |arg: &str| {
+        let mut command = Command::new("pactl");
+        command.arg(arg).env("LC_ALL", "C");
+        query_stdout(command, deadline).map_err(|error| CaptureBackendError {
+            code: "capture_backend_failed",
+            message: format!("Could not query pactl {arg}."),
+            diagnostic: error.to_string(),
+        })
+    };
+    // Older pactl versions lack get-default-sink. Share one timeout across both calls.
+    let sink = match query("get-default-sink")? {
+        Some(sink) => sink,
+        None => query("info")?
+            .as_deref()
+            .and_then(parse_default_sink_from_pactl_info)
+            .ok_or_else(|| CaptureBackendError {
+                code: "no_default_render_endpoint",
+                message: "Could not determine the default Linux audio sink.".to_string(),
+                diagnostic: "pactl info did not provide a Default Sink entry.".to_string(),
+            })?,
+    };
     monitor_source_for_sink(&sink)
 }
 
@@ -240,15 +285,6 @@ fn monitor_source_for_sink(sink: &str) -> Result<String, CaptureBackendError> {
     }
 }
 
-fn default_sink_from_pactl_info() -> Result<String, CaptureBackendError> {
-    let info = command_stdout("pactl", &["info"])?;
-    parse_default_sink_from_pactl_info(&info).ok_or_else(|| CaptureBackendError {
-        code: "no_default_render_endpoint",
-        message: "Could not determine the default Linux audio sink.".to_string(),
-        diagnostic: "pactl info did not contain a Default Sink entry.".to_string(),
-    })
-}
-
 fn parse_default_sink_from_pactl_info(info: &str) -> Option<String> {
     info.lines()
         .find_map(|line| line.trim().strip_prefix("Default Sink:"))
@@ -257,24 +293,35 @@ fn parse_default_sink_from_pactl_info(info: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn command_stdout(command: &str, args: &[&str]) -> Result<String, CaptureBackendError> {
-    let output =
-        Command::new(command)
-            .args(args)
-            .output()
-            .map_err(|error| CaptureBackendError {
-                code: "capture_backend_failed",
-                message: format!("Could not run {command}."),
-                diagnostic: error.to_string(),
-            })?;
-    if !output.status.success() {
-        return Err(CaptureBackendError {
-            code: "capture_backend_failed",
-            message: format!("{command} failed."),
-            diagnostic: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        });
+fn query_stdout(mut command: Command, deadline: Instant) -> std::io::Result<Option<String>> {
+    // A descendant retaining stdout must not block the capture supervisor after exit.
+    let (output, writer) = UnixStream::pair()?;
+    output.set_nonblocking(true)?;
+    let mut child = command
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::null())
+        .spawn()?;
+    drop(command);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return Ok(None),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+            }
+        }
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let mut text = String::new();
+    const LIMIT: u64 = 16 * 1024;
+    if output.take(LIMIT).read_to_string(&mut text)? as u64 == LIMIT {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some(text))
 }
 
 fn command_available(command: &str) -> bool {
@@ -322,6 +369,45 @@ fn child_stderr(stderr: &mut Option<ChildStderr>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_change_or_loss_ends_capture() {
+        check_monitor("a.monitor", Ok("a.monitor".into())).unwrap();
+        assert_eq!(
+            check_monitor("a.monitor", Ok("b.monitor".into()))
+                .unwrap_err()
+                .code,
+            "default_sink_changed"
+        );
+        assert_eq!(
+            check_monitor("a.monitor", monitor_source_for_sink(""))
+                .unwrap_err()
+                .code,
+            "no_default_render_endpoint"
+        );
+    }
+
+    #[test]
+    fn sink_query_bounds_wait_and_distinguishes_unsupported_commands() {
+        let run = |script: &str, timeout| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            query_stdout(command, Instant::now() + timeout)
+        };
+        assert_eq!(
+            run("printf sink", Duration::from_secs(2))
+                .unwrap()
+                .as_deref(),
+            Some("sink")
+        );
+        assert_eq!(run("exit 1", Duration::from_secs(2)).unwrap(), None);
+        assert_eq!(
+            run("exec sleep 5", Duration::from_millis(30))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
 
     #[test]
     fn appends_monitor_suffix_to_default_sink() {

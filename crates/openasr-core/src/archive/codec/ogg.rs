@@ -155,7 +155,7 @@ fn decode_packets(
     decoder: &mut Decoder,
     lacing: &[u8],
     mut data: &[u8],
-    pcm: &mut Option<Vec<i16>>,
+    mut pcm: Option<&mut Vec<i16>>,
 ) -> Option<u64> {
     let mut len = 0;
     let mut count = 0;
@@ -166,7 +166,7 @@ fn decode_packets(
                 return None;
             }
             let frame = decoder.frame(data.get(..len)?)?;
-            if let Some(samples) = pcm {
+            if let Some(samples) = pcm.as_deref_mut() {
                 samples.extend_from_slice(&frame);
             }
             data = &data[len..];
@@ -177,19 +177,40 @@ fn decode_packets(
     (len == 0 && count > 0).then_some(count)
 }
 
+enum Scan<'a> {
+    Headers,
+    Recover,
+    // A missing sink discards each decoded frame, never relaxing validation.
+    Strict(Option<&'a mut Vec<i16>>),
+}
+
 pub(super) fn recover(file: &mut File) -> Result<u64> {
-    scan(file, &mut None)
+    scan(file, Scan::Recover)
+}
+
+pub(crate) fn validated_sample_count(file: &mut File) -> Result<u64> {
+    scan(file, Scan::Strict(None))
 }
 
 pub(super) fn decode_clip(file: &mut File) -> Result<Vec<i16>> {
-    let mut samples = Some(Vec::new());
-    scan(file, &mut samples)?;
-    samples.ok_or(ArchiveError::Invalid("missing decoded audio"))
+    let mut samples = Vec::new();
+    scan(file, Scan::Strict(Some(&mut samples)))?;
+    Ok(samples)
+}
+
+// Only an exact prefix of complete, validated header pages is disposable.
+pub(crate) fn header_only(file: &mut File) -> Result<bool> {
+    let size = file.metadata()?.len();
+    if size != 28 + 19 && size != 28 + 19 + 28 + TAGS.len() as u64 {
+        return Ok(false);
+    }
+    Ok(scan(file, Scan::Headers)? == size)
 }
 
 // Strict reads require a sealed stream. Recovery uses the same decoder but
 // discards PCM immediately and rewrites only the last complete valid page.
-fn scan(file: &mut File, pcm: &mut Option<Vec<i16>>) -> Result<u64> {
+fn scan(file: &mut File, mut mode: Scan<'_>) -> Result<u64> {
+    let headers_only = matches!(mode, Scan::Headers);
     let size = file.metadata()?.len();
     if size > MAX_BYTES {
         return Err(ArchiveError::Invalid("clip size"));
@@ -202,7 +223,7 @@ fn scan(file: &mut File, pcm: &mut Option<Vec<i16>>) -> Result<u64> {
     let mut granule = 0u64;
     let mut length = 0u64;
     let mut last = Vec::new();
-    for seq in 0..MAX_PAGES {
+    for seq in 0..if headers_only { 2 } else { MAX_PAGES } {
         let mut page = match read_page(&mut reader) {
             Ok(page) => page,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -241,6 +262,10 @@ fn scan(file: &mut File, pcm: &mut Option<Vec<i16>>) -> Result<u64> {
                 break;
             }
         } else {
+            let pcm = match &mut mode {
+                Scan::Strict(sink) => sink.as_deref_mut(),
+                Scan::Headers | Scan::Recover => None,
+            };
             let Some(count) = decode_packets(&mut decoder, &page[27..body], data, pcm) else {
                 break;
             };
@@ -260,13 +285,18 @@ fn scan(file: &mut File, pcm: &mut Option<Vec<i16>>) -> Result<u64> {
         }
     }
     drop(reader);
-    if let Some(samples) = pcm {
+    if headers_only {
+        return Ok(length);
+    }
+    if let Scan::Strict(pcm) = mode {
         if granule <= skip || last.get(5) != Some(&4) || length != size {
             return Err(ArchiveError::Invalid("invalid or incomplete clip"));
         }
-        samples.truncate((granule / 3) as usize);
-        samples.drain(..(skip / 3) as usize);
-        return Ok(samples.len() as u64);
+        if let Some(samples) = pcm {
+            samples.truncate((granule / 3) as usize);
+            samples.drain(..(skip / 3) as usize);
+        }
+        return Ok((granule - skip) / 3);
     }
     if granule <= skip {
         return Ok(0);
@@ -300,6 +330,7 @@ mod tests {
         stream.append(&[0x0b, 0x41, 0xff]);
         stream.page(4, pos + TICKS).unwrap();
         drop(stream);
+        assert!(validated_sample_count(&mut file).is_err());
         assert!(decode_clip(&mut file).is_err());
         assert_eq!(recover(&mut file).unwrap(), (pos - skip) / 3);
         assert_eq!(

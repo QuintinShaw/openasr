@@ -7,12 +7,14 @@ mod tests;
 
 use super::{Archive, ArchiveError, AudioFile, Gap, GapKind, Track};
 use ogg::Stream;
+pub(super) use ogg::{header_only, validated_sample_count};
 use opus::Encoder;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 const MAX_SECONDS: u32 = 300;
 const FRAME: usize = 320;
+const SILENCE_CHECKPOINT_MS: i64 = 10_000;
 type Result<T> = std::result::Result<T, ArchiveError>;
 
 pub(super) fn recover(file: &mut std::fs::File) -> Result<u64> {
@@ -185,9 +187,14 @@ impl Recorder {
                     // touch the previous tail. Keep that stream open to merge.
                     self.close()?;
                     let start = self.time()?;
-                    self.gap_start.get_or_insert(start);
+                    let gap_start = *self.gap_start.get_or_insert(start);
                     self.history.pop_front();
                     self.advance(FRAME)?;
+                    // Only evicted frames are final. Batch their SQLite writes
+                    // without committing the pre-roll needed by the next onset.
+                    if self.time()? - gap_start >= SILENCE_CHECKPOINT_MS {
+                        self.flush_gap()?;
+                    }
                 }
                 self.history.push_back(self.partial);
                 return Ok(());

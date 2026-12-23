@@ -13,6 +13,13 @@ CREATE TABLE segments(
     staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN (0,1)),
     audio INTEGER NOT NULL DEFAULT 1
 ) STRICT;
+CREATE TABLE text_spans(
+    segment_id TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
+    start_ms INTEGER NOT NULL CHECK(start_ms>=0),
+    end_ms INTEGER NOT NULL CHECK(end_ms>start_ms),
+    text TEXT NOT NULL,
+    PRIMARY KEY(segment_id,start_ms)
+) STRICT, WITHOUT ROWID;
 CREATE INDEX timeline ON segments(start_ms,id);
 CREATE INDEX daily ON segments(day,start_ms,id);
 CREATE INDEX unfinished ON segments(end_ms) WHERE end_ms IS NULL;
@@ -22,7 +29,7 @@ CREATE TABLE embeddings(
     segment_id TEXT NOT NULL REFERENCES segments(id) ON DELETE CASCADE,
     model TEXT NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(segment_id,model)
 ) STRICT;
-CREATE VIRTUAL TABLE words USING fts5(text);
+CREATE VIRTUAL TABLE words USING fts5(text, tokenize='trigram');
 INSERT INTO words(words,rank) VALUES('secure-delete',1);
 -- Commit file work alongside the authoritative change. Replaying either
 -- queue after interruption is idempotent and stores no transcript copies.
@@ -43,4 +50,4 @@ CREATE TRIGGER erased AFTER DELETE ON segments BEGIN
     INSERT OR IGNORE INTO garbage SELECT old.id WHERE old.audio;
 END;
 PRAGMA application_id=0x4f415243; -- OARC
-PRAGMA user_version=1;
+PRAGMA user_version=2;

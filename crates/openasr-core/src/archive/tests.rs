@@ -87,6 +87,9 @@ fn active_recording_blocks_erasure_and_empty_intent_is_cleaned() {
     drop(erase);
     let empty = a.begin_audio("s", Track::System, 200, 0).unwrap();
     let path = a.part(&empty.id).unwrap();
+    assert!(a.discard_unresolved_audio(&empty.id).is_err());
+    assert!(a.delete_segment(&empty.id).is_err());
+    assert!(path.exists());
     drop(empty);
     let c = Archive::open(dir.path()).unwrap();
     assert!(!path.exists());
@@ -153,7 +156,8 @@ fn rejects_linked_database_audio_and_projection() {
     symlink(&target, audio).unwrap();
     assert!(a.audio_path(&id).is_err());
     symlink(&target, root.join("markdown/1970-01-01.md")).unwrap();
-    assert!(a.complete(&id, "text", None).is_err());
+    a.complete(&id, "text", None).unwrap();
+    assert!(a.markdown_pending().unwrap());
     let other = dir.path().join("other");
     fs::create_dir(&other).unwrap();
     fs::hard_link(&target, other.join("archive.sqlite3")).unwrap();
@@ -292,9 +296,16 @@ fn replay_projection_failure_after_commit() {
     let id = pending(&a, Track::Mic, 0);
     let day = dir.path().join("markdown/1970-01-01.md");
     fs::create_dir(&day).unwrap();
-    assert!(a.complete(&id, "OpenASR 123 中英Mix", None).is_err());
+    a.complete(&id, "OpenASR 123 中英Mix", None).unwrap();
+    assert!(a.markdown_pending().unwrap());
+    let reopened = Archive::open(dir.path()).unwrap();
+    assert!(reopened.rebuild_markdown().is_err());
+    let other = pending(&reopened, Track::System, 86_400_000);
+    reopened.complete(&other, "second day", None).unwrap();
+    assert!(dir.path().join("markdown/1970-01-02.md").is_file());
     fs::remove_dir(&day).unwrap();
     let b = Archive::open(dir.path()).unwrap();
+    assert!(!b.markdown_pending().unwrap());
     assert!(fs::read_to_string(day).unwrap().contains(&id));
     for term in ["openasr", "123", "中", "中英", "英Mix"] {
         let hits = b
@@ -393,7 +404,115 @@ fn markdown_directory_cannot_redirect_projection() {
     let id = pending(&a, Track::Mic, 0);
     fs::remove_dir(root.join("markdown")).unwrap();
     std::os::unix::fs::symlink(dir.path(), root.join("markdown")).unwrap();
-    assert!(a.complete(&id, "text", None).is_err());
-    assert!(Archive::open(&root).is_err());
+    a.complete(&id, "text", None).unwrap();
+    assert!(a.markdown_pending().unwrap());
+    assert!(Archive::open(&root).unwrap().markdown_pending().unwrap());
     assert!(!dir.path().join("1970-01-01.md").exists());
+}
+
+#[test]
+fn exact_header_pages_are_empty_but_corruption_requires_explicit_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::open(dir.path()).unwrap();
+    for size in [47, 98, 99] {
+        let mut f = a.begin_audio("s", Track::Mic, 0, 0).unwrap();
+        codec::encode_clip(&mut f, &[0; 1600]).unwrap();
+        let id = f.id.clone();
+        let part = a.part(&id).unwrap();
+        f.file.set_len(size).unwrap();
+        drop(f);
+        if size == 99 {
+            assert!(a.delete_window(0, 1000).is_err());
+            assert!(part.exists());
+            a.discard_unresolved_audio(&id).unwrap();
+        }
+        assert_eq!(a.delete_window(0, 1000).unwrap(), 0);
+        assert!(!part.exists());
+    }
+    let mut f = a.begin_audio("s", Track::Mic, 0, 0).unwrap();
+    codec::encode_clip(&mut f, &[0; 1600]).unwrap();
+    let id = f.id.clone();
+    drop(f);
+    let part = a.part(&id).unwrap();
+    let mut bytes = fs::read(&part).unwrap();
+    bytes.truncate(98);
+    bytes[22] ^= 1;
+    fs::write(&part, &bytes).unwrap();
+    assert!(a.delete_window(0, 1000).is_err());
+    assert_eq!(fs::read(&part).unwrap(), bytes);
+    a.discard_unresolved_audio(&id).unwrap();
+    assert!(!part.exists());
+}
+
+#[test]
+fn discard_unresolved_audio_preserves_published_audio_and_unselected_orphans() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::open(dir.path()).unwrap();
+    let id = pending(&a, Track::Mic, 0);
+    assert!(a.discard_unresolved_audio(&id).is_err());
+    let orphan = "a".repeat(32);
+    let path = a.audio(&orphan).unwrap();
+    fs::write(&path, b"unknown").unwrap();
+    fs::write(a.part(&id).unwrap(), b"stray").unwrap();
+    a.discard_unresolved_audio(&id).unwrap();
+    assert!(a.audio_path(&id).unwrap().exists());
+    assert!(path.exists());
+    assert!(a.ensure_reconciled().is_err());
+    a.discard_unresolved_audio(&orphan).unwrap();
+    assert!(!path.exists());
+    a.ensure_reconciled().unwrap();
+}
+
+#[test]
+fn erasure_reports_stale_projection_and_rebuild_retries_after_database_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::open(dir.path()).unwrap();
+    let id = pending(&a, Track::Mic, 0);
+    a.complete(&id, "private", None).unwrap();
+    let day = dir.path().join("markdown/1970-01-01.md");
+    let stage = dir.path().join(".day.tmp");
+    fs::create_dir(&stage).unwrap();
+    assert!(a.delete_window(0, 1000).is_err());
+    assert!(a.query(&Query::default()).unwrap().is_empty());
+    assert!(!a.audio(&id).unwrap().exists());
+    assert!(day.exists());
+    let b = Archive::open(dir.path()).unwrap();
+    assert!(b.markdown_pending().unwrap());
+    assert!(b.delete_window(0, 1000).is_err());
+    fs::remove_dir(stage).unwrap();
+    b.rebuild_markdown().unwrap();
+    assert!(!day.exists());
+    assert!(!b.markdown_pending().unwrap());
+}
+
+#[test]
+fn recovery_continues_past_deleted_metadata_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Archive::open(dir.path()).unwrap();
+    a.update(|db| {
+        db.execute_batch(
+            "WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<129)
+            INSERT INTO segments(id,session,track,start_ms,offset_minutes,day)
+            SELECT printf('%032x',n),'s','mic',0,0,'1970-01-01' FROM ids",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    Archive::open(dir.path())
+        .unwrap()
+        .ensure_reconciled()
+        .unwrap();
+}
+
+#[test]
+fn unpublished_v1_databases_are_rejected_without_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = Archive::open(dir.path()).unwrap();
+    archive
+        .connect(true)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=1;")
+        .unwrap();
+    assert!(Archive::open_read_only(dir.path()).is_err());
+    assert!(Archive::open(dir.path()).is_err());
 }

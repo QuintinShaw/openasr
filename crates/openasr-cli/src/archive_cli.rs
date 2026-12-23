@@ -2,8 +2,9 @@ use crate::native_segment_cli::{resolve_model_source_for_backend, transcribe_wit
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use openasr_core::{
-    BackendKind, NativeExecutionServices, OpenAsrConfig, RequestSource, TranscriptionRequest,
-    archive::{Archive, Query, Recorder, RecordingOptions, Track},
+    BackendKind, NativeExecutionServices, OpenAsrConfig, RequestSource, Transcription,
+    TranscriptionRequest,
+    archive::{Archive, Query, Recorder, RecordingOptions, TextSpan, Track},
 };
 use std::{
     fs::File,
@@ -85,11 +86,27 @@ enum Action {
     },
     /// Show durable queue statistics.
     Backlog,
+    /// Report whether any daily Markdown projections are out of date.
+    MarkdownStatus,
+    /// Retry rebuilding daily Markdown from the authoritative database.
+    RebuildMarkdown,
+    /// Explicitly discard an unresolved recording or orphan, not published audio.
+    DiscardUnresolved { id: String },
+    /// List terminally failed segment IDs in publication order.
+    Failed {
+        #[arg(long, default_value_t = 0)]
+        offset: u32,
+        #[arg(long, default_value_t = 20, value_parser=clap::value_parser!(u32).range(1..=100))]
+        limit: u32,
+    },
     /// Requeue a failed segment.
     Retry { id: String },
     /// Pause both tracks first. Permanently erase one segment or a sample window.
     #[command(group(clap::ArgGroup::new("target").args(["id","start_ms","last_minutes"]).required(true)))]
     Delete {
+        /// Permit removing whole crossing text units when the original audio is gone.
+        #[arg(long, conflicts_with = "id")]
+        allow_text_expansion: bool,
         #[arg(long)]
         id: Option<String>,
         #[arg(long, requires = "end_ms")]
@@ -113,9 +130,12 @@ fn parse_track(s: &str) -> Result<Track, &'static str> {
 
 pub(crate) fn run(Options { root, action }: Options) -> Result<()> {
     let archive = match &action {
-        Action::Backlog | Action::Timeline(_) | Action::Search { .. } | Action::Session { .. } => {
-            Archive::open_read_only(&root)?
-        }
+        Action::Backlog
+        | Action::MarkdownStatus
+        | Action::Failed { .. }
+        | Action::Timeline(_)
+        | Action::Search { .. }
+        | Action::Session { .. } => Archive::open_read_only(&root)?,
         _ => Archive::open(&root)?,
     };
     let page = match action {
@@ -177,7 +197,7 @@ pub(crate) fn run(Options { root, action }: Options) -> Result<()> {
                     .with_model_pack_path(source.model_pack_path.clone())
                     .with_source(RequestSource::CliTranscribe)
                     .with_prepared_samples(Some(Arc::new(samples)));
-                Ok(transcribe_with_backend(&services, BackendKind::Native, request)?.text)
+                transcribe_with_backend(&services, BackendKind::Native, request)
             });
         }
         Action::Timeline(f) => f.read(&archive, vec![], None)?,
@@ -190,26 +210,39 @@ pub(crate) fn run(Options { root, action }: Options) -> Result<()> {
             filters.context = context;
             filters.read(&archive, vec![], session)?
         }
+        Action::MarkdownStatus => {
+            serde_json::json!({"markdown_pending": archive.markdown_pending()?})
+        }
+        Action::RebuildMarkdown => return archive.rebuild_markdown().map_err(Into::into),
+        Action::DiscardUnresolved { id } => {
+            return archive.discard_unresolved_audio(&id).map_err(Into::into);
+        }
         Action::Backlog => serde_json::to_value(archive.backlog()?)?,
+        Action::Failed { offset, limit } => {
+            serde_json::to_value(archive.failed_ids(offset, limit)?)?
+        }
         Action::Retry { id } => return archive.retry_failed(&id).map_err(Into::into),
         Action::Delete {
+            allow_text_expansion,
             last_minutes,
             id,
             start_ms,
             end_ms,
         } => {
-            match (id, start_ms, end_ms, last_minutes) {
-                (None, None, None, Some(minutes)) => {
-                    let (start, end) = recent_window(minutes, now_ms()?)?;
-                    archive.delete_window(start, end)?;
+            let (start, end) = match (id, start_ms, end_ms, last_minutes) {
+                (None, None, None, Some(minutes)) => recent_window(minutes, now_ms()?)?,
+                (Some(id), None, None, None) => {
+                    return archive.delete_segment(&id).map_err(Into::into);
                 }
-                (Some(id), None, None, None) => archive.delete_segment(&id)?,
-                (None, Some(start), Some(end), None) => {
-                    archive.delete_window(start, end)?;
-                }
+                (None, Some(start), Some(end), None) => (start, end),
                 _ => bail!("expected --id or both window bounds"),
-            }
-            return Ok(());
+            };
+            let report = if allow_text_expansion {
+                archive.delete_window_allow_text_expansion(start, end)?
+            } else {
+                archive.delete_window_report(start, end)?
+            };
+            serde_json::to_value(report)?
         }
         Action::Reclaim { id } => return archive.reclaim(&id).map_err(Into::into),
     };
@@ -253,12 +286,35 @@ fn record(mut input: impl Read, mut recorder: Recorder) -> Result<()> {
     recorder.finish().map_err(Into::into)
 }
 
+fn text_spans(segments: Vec<openasr_core::Segment>) -> Result<Vec<TextSpan>> {
+    segments
+        .into_iter()
+        // Native transcript assembly omits empty pieces; they carry no text
+        // to associate with a timestamp.
+        .filter(|segment| !segment.text.trim().is_empty())
+        .map(|segment| {
+            ensure!(
+                segment.start.is_finite()
+                    && segment.start >= 0.0
+                    && segment.end.is_finite()
+                    && segment.end > segment.start,
+                "invalid ASR segment timing"
+            );
+            Ok(TextSpan {
+                start_ms: (f64::from(segment.start) * 1000.0).round() as i64,
+                end_ms: (f64::from(segment.end) * 1000.0).round() as i64,
+                text: segment.text,
+            })
+        })
+        .collect()
+}
+
 // Keep inference outside the store transaction. A racing deletion or another
 // worker's completion must still pass the store's conditional commit.
 fn drain(
     archive: &Archive,
     limit: u32,
-    mut infer: impl FnMut(Vec<i16>) -> Result<String>,
+    mut infer: impl FnMut(Vec<i16>) -> Result<Transcription>,
 ) -> Result<()> {
     drain_at(archive, limit, &mut infer, now_ms)
 }
@@ -266,7 +322,7 @@ fn drain(
 fn drain_at(
     archive: &Archive,
     limit: u32,
-    mut infer: impl FnMut(Vec<i16>) -> Result<String>,
+    mut infer: impl FnMut(Vec<i16>) -> Result<Transcription>,
     clock: impl Fn() -> Result<i64>,
 ) -> Result<()> {
     let mut failed = 0;
@@ -275,13 +331,15 @@ fn drain_at(
             break;
         };
         let mut attempt = || -> Result<()> {
-            let text = infer(archive.lease_samples(&lease, clock()?)?)?;
+            let result = infer(archive.lease_samples(&lease, clock()?)?)?;
+            ensure!(!result.is_truncated(), "incomplete archive transcription");
+            let spans = text_spans(result.segments)?;
             archive
-                .commit(&lease, clock()?, &text, None)
+                .commit_timed(&lease, clock()?, &result.text, None, &spans)
                 .map_err(Into::into)
         };
         if attempt().is_err() {
-            archive.fail(&lease, clock()?, "transcription")?;
+            archive.fail_if_current(&lease, clock()?)?;
             failed += 1;
         }
     }
@@ -298,6 +356,131 @@ mod tests {
     use clap::Parser;
     use serde_json::{Value, json};
 
+    fn transcript(text: &str) -> Transcription {
+        Transcription {
+            text: text.into(),
+            segments: vec![openasr_core::Segment {
+                start: 0.125,
+                end: 0.875,
+                text: text.into(),
+                speaker: None,
+                speaker_label: None,
+                speaker_person_id: None,
+                speaker_snapshot_label: None,
+                words: vec![],
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn asr_spans_keep_clip_relative_milliseconds() -> Result<()> {
+        let mut result = transcript("real timing");
+        let spans = text_spans(result.segments.clone())?;
+        assert_eq!((spans[0].start_ms, spans[0].end_ms), (125, 875));
+        assert_eq!(spans[0].text, result.text);
+        result.segments[0].start = f32::NAN;
+        assert!(text_spans(result.segments).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn drain_preserves_english_segment_separators_and_exact_window_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let archive = Archive::open(dir.path())?;
+        let recorder = Recorder::new(
+            archive.clone(),
+            RecordingOptions {
+                start_ms: 1000,
+                continuous: true,
+                ..Default::default()
+            },
+        )?;
+        record(&[0u8; 32000][..], recorder)?;
+        let mut result = transcript("hello world. Next sentence.");
+        let template = result.segments[0].clone();
+        result.segments = [
+            (0.0, 0.25, "hello"),
+            (0.25, 0.25, " "),
+            (0.25, 0.5, "world."),
+            (0.5, 1.0, " Next sentence. "),
+        ]
+        .into_iter()
+        .map(|(start, end, text)| openasr_core::Segment {
+            start,
+            end,
+            text: text.into(),
+            ..template.clone()
+        })
+        .collect();
+        let mut result = Some(result);
+        drain(&archive, 1, |_| Ok(result.take().unwrap()))?;
+        let entry = archive.query(&Query::default())?.remove(0);
+        assert_eq!(entry.text.as_deref(), Some("hello world. Next sentence."));
+        archive.reclaim(&entry.id)?;
+        archive.delete_window(1500, 2000)?;
+        let remaining = Archive::open(dir.path())?.query(&Query::default())?;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].text.as_deref(), Some("hello world."));
+        Ok(())
+    }
+
+    #[test]
+    fn drain_continues_after_deletion_or_expiry_during_inference() -> Result<()> {
+        for delete in [true, false] {
+            let dir = tempfile::tempdir()?;
+            let archive = Archive::open(dir.path())?;
+            for start_ms in [1000, 2000] {
+                let recorder = Recorder::new(
+                    archive.clone(),
+                    RecordingOptions {
+                        session: "demo".into(),
+                        track: Track::Mic,
+                        start_ms,
+                        continuous: true,
+                        ..Default::default()
+                    },
+                )?;
+                record(&[0u8; 32000][..], recorder)?;
+            }
+            let first = archive.pending(2)?[0].id.clone();
+            let now = std::cell::Cell::new(3000);
+            let mut calls = 0;
+            let result = drain_at(
+                &archive,
+                2,
+                |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        if delete {
+                            archive.delete_segment(&first)?;
+                        } else {
+                            now.set(now.get() + 15 * 60_000);
+                        }
+                        return Ok(transcript("stale"));
+                    }
+                    Ok(transcript("next"))
+                },
+                || Ok(now.get()),
+            );
+            assert!(result.is_err());
+            assert_eq!(calls, 2);
+            let stats = archive.backlog()?;
+            assert_eq!(stats.committed, 1);
+            assert_eq!(
+                (stats.deleted, stats.retry),
+                if delete { (1, 0) } else { (0, 1) }
+            );
+            assert!(
+                archive
+                    .query(&Query::default())?
+                    .iter()
+                    .all(|e| e.text.as_deref() != Some("stale"))
+            );
+        }
+        Ok(())
+    }
+
     #[derive(Parser)]
     struct LocalParser {
         #[command(flatten)]
@@ -305,8 +488,30 @@ mod tests {
     }
 
     #[test]
+    fn window_text_expansion_requires_a_separate_flag() {
+        for allowed in [false, true] {
+            let mut args = vec![
+                "archive",
+                "--root",
+                "archive",
+                "delete",
+                "--last-minutes",
+                "5",
+            ];
+            if allowed {
+                args.push("--allow-text-expansion");
+            }
+            let parsed = LocalParser::try_parse_from(args).unwrap();
+            assert!(
+                matches!(parsed._options.action, Action::Delete { allow_text_expansion, .. } if allow_text_expansion == allowed)
+            );
+        }
+    }
+
+    #[test]
     fn archive_requires_explicit_source_and_complete_deletion_window() {
         for args in [
+            vec!["failed", "--offset", "20", "--limit", "10"],
             vec!["session", "--id", "abc", "--context", "2"],
             vec!["search", "会议", "meeting", "--limit", "2"],
         ] {
@@ -314,12 +519,14 @@ mod tests {
                 .unwrap();
         }
         for args in [
+            vec!["failed", "--limit", "101"],
             vec!["session"],
             vec!["search"],
             vec!["session", "demo", "--context", "2"],
             vec!["session", "--id", "abc", "--context", "50"],
             vec!["session", "demo", "--id", "abc"],
             vec!["delete", "--last-minutes", "5", "--id", "abc"],
+            vec!["delete", "--id", "abc", "--allow-text-expansion"],
             vec!["transcribe"],
             vec!["transcribe", "--model", "a", "--model-pack", "b.oasr"],
             vec!["delete", "--start-ms", "1"],
@@ -352,7 +559,15 @@ mod tests {
     fn archive_readers_never_create_a_root() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("absent");
-        for action in [Action::Backlog, Action::Timeline(Filters::default())] {
+        for action in [
+            Action::Backlog,
+            Action::MarkdownStatus,
+            Action::Failed {
+                offset: 0,
+                limit: 20,
+            },
+            Action::Timeline(Filters::default()),
+        ] {
             assert!(
                 run(Options {
                     root: root.clone(),
@@ -383,7 +598,7 @@ mod tests {
             )?;
             record(&[0u8; 32000][..], recorder)?;
         }
-        drain(&archive, 2, |_| Ok("demo会议".into()))?;
+        drain(&archive, 2, |_| Ok(transcript("demo会议")))?;
         let reader = Archive::open_read_only(&root)?;
         let read =
             |args: Value| serde_json::from_value::<Filters>(args)?.read(&reader, vec![], None);
@@ -435,7 +650,7 @@ mod tests {
             10,
             |samples| {
                 assert_eq!(samples.len(), 16000);
-                Ok("meeting notes".into())
+                Ok(transcript("meeting notes"))
             },
             || Ok(now + 3_600_000),
         )?;

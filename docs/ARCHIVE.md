@@ -8,6 +8,14 @@ Deleting local records updates those files but cannot retract copies. The databa
 Only ingest recordings you have permission to retain. The CLI does not open
 microphones, start system capture or request OS permissions.
 
+The current SQLite schema rejects unreleased development archives from before
+trigram indexing and timed transcripts. Use a new dedicated root; opening an old
+database does not migrate it.
+
+Run `openasr skill memory` for the bundled read-only guide and
+`openasr skill memory-example` for a synthetic query and its sample transcript.
+Neither command opens an archive.
+
 ## Record and drain separately
 
 ```sh
@@ -36,8 +44,19 @@ claims up to `--limit` jobs (1–1000, default 50), one 15-minute lease at a
 time. Inference failures enter backoff; the command continues with eligible
 jobs and exits nonzero on failures. Run `backlog` to inspect outstanding
 work, retries and failures. Rerun `transcribe` after backoff or lease expiry;
-use `retry ID` to requeue an isolated failed job. Successful entries retain
-audio. Use Core `Archive::complete` to attach
+a deletion or expired lease fences out stale results without stopping the
+rest of the batch. Successful entries retain audio and store ASR segment
+times in milliseconds relative to each clip's start, not wall-clock time.
+
+After three unsuccessful attempts, a job is isolated. List retry IDs with
+`openasr archive --root "$root" failed --offset 0 --limit 20`. This read-only
+command returns a JSON array of IDs in publication order, without transcripts
+or diagnostics. Increase the zero-based offset by the page size (1–100,
+default 20) until a short page. Pages reflect current state; finish listing
+before changing jobs. `retry ID` resets one failed job's attempt budget;
+run `transcribe` again to process it.
+
+Use Core `Archive::complete` to attach
 an optional speaker to an individual segment; the CLI does not infer speakers.
 
 ## Read and remove
@@ -76,11 +95,38 @@ The CLI returns a JSON object with:
   excerpt favors the literal hit. Use `session --id ID --max-chars 65536`
   to expand it. Additional entries that do not fit move to the next page.
 
+Use `openasr archive --root "$root" markdown-status` to check `markdown_pending`.
+If true, daily files may be missing or stale. Stop sharing them, fix the output
+path or disk issue, run `openasr archive --root "$root" rebuild-markdown`, then
+check status again. A projection error after a database commit does not mean the
+transcript should be resubmitted or the deletion repeated.
+
 **Permanent operations:** `reclaim ID` removes verified audio but keeps the
 transcript. Pause both recorders, drain and invalidate buffered frames before
-any deletion. `delete --id ID` removes one whole segment. `delete --start-ms A
---end-ms B` or `delete --last-minutes 5` erases only the window across both
-tracks and all sessions. Boundary segments are split; surviving audio gets new
+any deletion. `delete --id ID` removes one whole segment, including an
+unrecoverable unfinished segment. `discard-unresolved ID` explicitly discards
+an unfinished file or orphan by exact ID without removing published audio. `delete --start-ms A
+--end-ms B` or `delete --last-minutes 5` targets the window across both
+tracks and all sessions. Audio boundaries are split; surviving audio gets new
 IDs and is queued for fresh transcription, not assigned guessed text timings.
+If audio has already been reclaimed, the smallest removable unit is an ASR
+timing span supplied via `Archive::commit_timed`, or the entire segment for
+untimed text. By default, if a boundary cuts through such a unit, the **entire
+window deletion is refused on both tracks**. Core returns
+`ArchiveError::TextExpansionRequired` with counts; neither `delete_window` nor
+`delete_window_report` authorizes removing text outside the window. Exact
+boundaries and fully covered units need no additional consent.
+
+Only after separate, explicit user approval for the additional loss, use
+`delete --start-ms A --end-ms B --allow-text-expansion` or Core
+`delete_window_allow_text_expansion`. Never retry automatically with this flag.
+This removes the smallest intersecting text units in full, including any text
+outside the window. Audio is still clipped exactly. Window deletion prints JSON with
+`affected_segments`, `indivisible_segments` (untimed boundary losses) and
+`crossing_spans` (timed units crossing a boundary).
+Timed commits accept whitespace differences at segment boundaries only. The
+original transcript and its separators are stored verbatim; punctuation,
+case and whitespace inside each unit must match. No timing is inferred.
+
 Inspect `timeline` first. Local deletion cannot recall exported copies or
 responses already sent to clients.
