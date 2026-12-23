@@ -1,7 +1,10 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 
-use super::{ArchiveError, FRAME, Result, opus::Encoder};
+use super::{
+    ArchiveError, FRAME, MAX_SECONDS, Result,
+    opus::{Decoder, Encoder},
+};
 
 const TAGS: &[u8] = b"OpusTags\x07\0\0\0OpenASR\0\0\0\0";
 const PAGE_FRAMES: usize = 25;
@@ -62,6 +65,13 @@ impl<W: Write> Stream<W> {
         stream.append(TAGS);
         stream.page(0, 0)?;
         Ok(stream)
+    }
+
+    pub(super) fn at_page_boundary(&self) -> bool {
+        self.packets == 0
+    }
+    pub(super) fn output_mut(&mut self) -> &mut W {
+        &mut self.output
     }
 
     fn append(&mut self, packet: &[u8]) {
@@ -135,32 +145,56 @@ fn read_page(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
     Ok(page)
 }
 
-fn valid_packets(lacing: &[u8], mut data: &[u8]) -> Option<u64> {
+// One drain packet and two header pages. Each full audio page carries
+// 25 packets, each bounded by 1276 bytes plus up to six lacing bytes.
+const MAX_FRAMES: u64 = MAX_SECONDS as u64 * 50;
+const MAX_PAGES: u32 = 3 + MAX_FRAMES as u32 / PAGE_FRAMES as u32;
+const MAX_BYTES: u64 = (MAX_FRAMES + 1) * 1282 + MAX_PAGES as u64 * 27 + 64;
+
+fn decode_packets(
+    decoder: &mut Decoder,
+    lacing: &[u8],
+    mut data: &[u8],
+    pcm: &mut Option<Vec<i16>>,
+) -> Option<u64> {
     let mut len = 0;
     let mut count = 0;
     for &size in lacing {
         len += size as usize;
         if size != 255 {
-            if !(1..=1276).contains(&len) {
+            if !(1..=1276).contains(&len) || count == PAGE_FRAMES as u64 {
                 return None;
             }
-            // SAFETY: read_page allocated exactly the sum of the lacing
-            // values, and data starts at the current packet.
-            let samples = unsafe {
-                libopus_sys::opus_packet_get_nb_samples(data.as_ptr(), len as i32, 48000)
-            };
-            if samples != TICKS as i32 {
-                return None;
+            let frame = decoder.frame(data.get(..len)?)?;
+            if let Some(samples) = pcm {
+                samples.extend_from_slice(&frame);
             }
             data = &data[len..];
             count += 1;
             len = 0;
         }
     }
-    (len == 0 && (1..=PAGE_FRAMES as u64).contains(&count)).then_some(count)
+    (len == 0 && count > 0).then_some(count)
 }
 
 pub(super) fn recover(file: &mut File) -> Result<u64> {
+    scan(file, &mut None)
+}
+
+pub(super) fn decode_clip(file: &mut File) -> Result<Vec<i16>> {
+    let mut samples = Some(Vec::new());
+    scan(file, &mut samples)?;
+    samples.ok_or(ArchiveError::Invalid("missing decoded audio"))
+}
+
+// Strict reads require a sealed stream. Recovery uses the same decoder but
+// discards PCM immediately and rewrites only the last complete valid page.
+fn scan(file: &mut File, pcm: &mut Option<Vec<i16>>) -> Result<u64> {
+    let size = file.metadata()?.len();
+    if size > MAX_BYTES {
+        return Err(ArchiveError::Invalid("clip size"));
+    }
+    let mut decoder = Decoder::new()?;
     file.rewind()?;
     let mut reader = BufReader::new(&mut *file);
     let mut serial = [0; 4];
@@ -168,7 +202,7 @@ pub(super) fn recover(file: &mut File) -> Result<u64> {
     let mut granule = 0u64;
     let mut length = 0u64;
     let mut last = Vec::new();
-    for seq in 0..u32::MAX {
+    for seq in 0..MAX_PAGES {
         let mut page = match read_page(&mut reader) {
             Ok(page) => page,
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -207,12 +241,13 @@ pub(super) fn recover(file: &mut File) -> Result<u64> {
                 break;
             }
         } else {
-            let Some(count) = valid_packets(&page[27..body], data) else {
+            let Some(count) = decode_packets(&mut decoder, &page[27..body], data, pcm) else {
                 break;
             };
             let full = granule + count * TICKS;
-            if !(flags == 0 && pos == full
-                || flags == 4 && pos > full - TICKS && pos <= full && pos % 3 == 0)
+            if pos > MAX_FRAMES * TICKS + skip
+                || !(flags == 0 && pos == full
+                    || flags == 4 && pos > full - TICKS && pos <= full && pos % 3 == 0)
             {
                 break;
             }
@@ -225,6 +260,14 @@ pub(super) fn recover(file: &mut File) -> Result<u64> {
         }
     }
     drop(reader);
+    if let Some(samples) = pcm {
+        if granule <= skip || last.get(5) != Some(&4) || length != size {
+            return Err(ArchiveError::Invalid("invalid or incomplete clip"));
+        }
+        samples.truncate((granule / 3) as usize);
+        samples.drain(..(skip / 3) as usize);
+        return Ok(samples.len() as u64);
+    }
     if granule <= skip {
         return Ok(0);
     }
@@ -238,4 +281,30 @@ pub(super) fn recover(file: &mut File) -> Result<u64> {
     }
     file.sync_all()?;
     Ok((granule - skip) / 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_crc_but_invalid_opus_fails_strict_read_and_recovers_prior_page() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut stream = Stream::new(&mut file, Encoder::new(20, false).unwrap()).unwrap();
+        for _ in 0..PAGE_FRAMES {
+            stream.push(&[0; FRAME], FRAME).unwrap();
+        }
+        let skip = u64::from(stream.skip);
+        let pos = stream.samples * 3;
+        // Code 3 claims one 20 ms frame but an impossible padding length.
+        stream.append(&[0x0b, 0x41, 0xff]);
+        stream.page(4, pos + TICKS).unwrap();
+        drop(stream);
+        assert!(decode_clip(&mut file).is_err());
+        assert_eq!(recover(&mut file).unwrap(), (pos - skip) / 3);
+        assert_eq!(
+            decode_clip(&mut file).unwrap().len() as u64,
+            (pos - skip) / 3
+        );
+    }
 }

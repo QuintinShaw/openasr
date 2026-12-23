@@ -5,12 +5,13 @@ mod opus;
 #[cfg(test)]
 mod tests;
 
-use super::{Archive, ArchiveError, AudioFile, Track};
+use super::{Archive, ArchiveError, AudioFile, Gap, GapKind, Track};
 use ogg::Stream;
 use opus::Encoder;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+const MAX_SECONDS: u32 = 300;
 const FRAME: usize = 320;
 type Result<T> = std::result::Result<T, ArchiveError>;
 
@@ -42,8 +43,8 @@ impl Default for RecordingOptions {
             bitrate_kbps: 20,
             continuous: false,
             dtx: false,
-            slice_seconds: 600,
-            padding_ms: 500,
+            slice_seconds: 120,
+            padding_ms: 1500,
         }
     }
 }
@@ -60,17 +61,26 @@ pub struct Recorder {
     slice_frames: u32,
     stream: Option<Stream<AudioFile>>,
     failed: bool,
+    accepted: u64,
+    gap_start: Option<i64>,
+    // Release only after the in-flight file has been dropped.
+    _guard: std::fs::File,
 }
 
 impl Recorder {
     pub fn new(archive: Archive, options: RecordingOptions) -> Result<Self> {
-        if !(16..=24).contains(&options.bitrate_kbps)
-            || !(500..=1000).contains(&options.padding_ms)
-            || !(1..=86400).contains(&options.slice_seconds)
+        super::label(&options.session)?;
+        super::window(options.start_ms, super::MAX_MS)?;
+        if !matches!(options.bitrate_kbps, 12 | 16..=24)
+            || !(-840..=840).contains(&options.offset_minutes)
+            || options.start_ms > super::MAX_MS - i64::from(options.slice_seconds) * 1000
+            || !(1000..=2000).contains(&options.padding_ms)
+            || !(1..=MAX_SECONDS).contains(&options.slice_seconds)
             || (options.dtx && !options.continuous)
         {
             return Err(ArchiveError::Invalid("invalid recording options"));
         }
+        let guard = archive.recording_guard()?;
         let detector = if options.continuous {
             None
         } else {
@@ -95,15 +105,24 @@ impl Recorder {
             slice_frames: 0,
             stream: None,
             failed: false,
+            accepted: 0,
+            gap_start: None,
+            _guard: guard,
         })
     }
 
-    /// Accept arbitrary block boundaries. After an error, drop this recorder;
+    /// Accept arbitrary block boundaries. A timestamp limit rejects the
+    /// entire block and still permits finish. After other errors drop this recorder;
     /// only pages already persisted are eligible for recovery.
     pub fn push(&mut self, mut pcm: &[i16]) -> Result<()> {
         if self.failed {
             return Err(ArchiveError::Invalid("recording already failed"));
         }
+        let limit = (super::MAX_MS - self.options.start_ms) as u64 * 16;
+        if pcm.len() as u64 > limit - self.accepted {
+            return Err(ArchiveError::Invalid("recording exceeds time range"));
+        }
+        self.accepted += pcm.len() as u64;
         while !pcm.is_empty() {
             let n = (FRAME - self.filled).min(pcm.len());
             self.partial[self.filled..self.filled + n].copy_from_slice(&pcm[..n]);
@@ -127,7 +146,26 @@ impl Recorder {
             self.partial[self.filled..].fill(0);
             self.process(self.filled)?;
         }
-        self.close()
+        self.close()?;
+        if self.cursor < self.accepted {
+            let start = self.time()?;
+            self.gap_start.get_or_insert(start);
+            self.cursor = self.accepted;
+        }
+        self.flush_gap()
+    }
+
+    fn flush_gap(&mut self) -> Result<()> {
+        if let Some(start_ms) = self.gap_start.take() {
+            self.archive.record_gap(&Gap {
+                session: self.options.session.clone(),
+                track: self.options.track,
+                start_ms,
+                end_ms: self.time()?,
+                kind: GapKind::Silence,
+            })?;
+        }
+        Ok(())
     }
 
     fn process(&mut self, valid: usize) -> Result<()> {
@@ -137,11 +175,17 @@ impl Recorder {
                 // GET_IN_DTX first reports inactivity on the tenth quiet
                 // frame. Nine quiet frames are already included as active.
                 self.tail_frames = padding - 9;
+                self.flush_gap()?;
                 while let Some(frame) = self.history.pop_front() {
                     self.write_frame(frame, FRAME)?;
                 }
             } else if self.tail_frames == 0 {
                 if self.history.len() == padding as usize {
+                    // Until the first eviction, the next pre-roll can still
+                    // touch the previous tail. Keep that stream open to merge.
+                    self.close()?;
+                    let start = self.time()?;
+                    self.gap_start.get_or_insert(start);
                     self.history.pop_front();
                     self.advance(FRAME)?;
                 }
@@ -151,11 +195,7 @@ impl Recorder {
                 self.tail_frames -= 1;
             }
         }
-        self.write_frame(self.partial, valid)?;
-        if !self.options.continuous && self.tail_frames == 0 {
-            self.close()?;
-        }
-        Ok(())
+        self.write_frame(self.partial, valid)
     }
 
     fn advance(&mut self, count: usize) -> Result<()> {
@@ -184,6 +224,9 @@ impl Recorder {
         }
         if let Some(stream) = &mut self.stream {
             stream.push(&frame, valid)?;
+            if stream.at_page_boundary() {
+                stream.output_mut().checkpoint()?;
+            }
         }
         self.advance(valid)?;
         self.slice_frames += 1;
@@ -201,4 +244,26 @@ impl Recorder {
         }
         Ok(())
     }
+}
+
+/// Encode an already selected interval without applying the speech gate again.
+pub(super) fn encode_clip(file: &mut AudioFile, pcm: &[i16]) -> Result<()> {
+    if !(1..=MAX_SECONDS as usize * 16000).contains(&pcm.len()) {
+        return Err(ArchiveError::Invalid("clip duration"));
+    }
+    let mut stream = Stream::new(file, Encoder::new(20, false)?)?;
+    for chunk in pcm.chunks(FRAME) {
+        let mut frame = [0; FRAME];
+        frame[..chunk.len()].copy_from_slice(chunk);
+        stream.push(&frame, chunk.len())?;
+        if stream.at_page_boundary() {
+            stream.output_mut().checkpoint()?;
+        }
+    }
+    stream.finish()?;
+    Ok(())
+}
+
+pub(super) fn decode_clip(file: &mut std::fs::File) -> Result<Vec<i16>> {
+    ogg::decode_clip(file)
 }

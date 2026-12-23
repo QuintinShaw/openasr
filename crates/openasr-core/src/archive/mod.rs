@@ -1,10 +1,15 @@
 //! Local recording archive. Use a dedicated, private directory on a local filesystem.
 mod codec;
+mod erase;
+mod frames;
+mod queue;
 mod storage;
 #[cfg(test)]
 mod tests;
 
 pub use codec::{Recorder, RecordingOptions};
+pub use frames::{ARCHIVE_VERSION, FrameInput, FrameTap, FrameView, FrameWorker, Gap, GapKind};
+pub use queue::{Backlog, Lease};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,6 +58,7 @@ pub struct Entry {
     pub text: Option<String>,
     pub speaker: Option<String>,
     pub audio_available: bool,
+    pub verified_ms: Option<i64>,
 }
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,11 +66,15 @@ pub struct Query {
     pub start_ms: Option<i64>,
     pub end_ms: Option<i64>,
     pub keyword: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub context: Option<u32>,
     pub speaker: Option<String>,
     pub track: Option<Track>,
     pub session: Option<String>,
     pub id: Option<String>,
     pub limit: Option<u32>,
+    pub offset: Option<u32>,
 }
 #[derive(Clone, Debug)]
 pub struct Archive {
@@ -108,6 +118,18 @@ impl Archive {
     pub fn query(&self, q: &Query) -> StoreResult<Vec<Entry>> {
         self.select(q, false)
     }
+    /// Check the same timeline scope before transcript-only filters and pagination.
+    pub fn has_pending(&self, q: &Query) -> StoreResult<bool> {
+        let scope = Query {
+            keyword: None,
+            keywords: Vec::new(),
+            speaker: None,
+            offset: None,
+            limit: Some(1),
+            ..q.clone()
+        };
+        Ok(!self.select(&scope, true)?.is_empty())
+    }
     pub fn pending(&self, limit: u32) -> StoreResult<Vec<Entry>> {
         self.select(
             &Query {
@@ -129,20 +151,50 @@ impl Archive {
         for s in [&q.session, &q.speaker, &q.keyword].into_iter().flatten() {
             label(s)?
         }
-        let phrase = q
-            .keyword
-            .as_ref()
-            .map(|s| format!("\"{}\"", s.replace('"', "\"\"")));
+        if q.context.is_some_and(|n| n > 49 || q.id.is_none()) {
+            return Err(Invalid("context"));
+        }
+        if q.keywords.len() + usize::from(q.keyword.is_some()) > 32 {
+            return Err(Invalid("keyword count"));
+        }
+        let words: Vec<_> = q.keyword.iter().chain(&q.keywords).collect();
+        for word in &words {
+            label(word)?;
+        }
+        let phrase = words
+            .iter()
+            .map(|word| format!("\"{}\"", word.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let literals = if words.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&words).map_err(|_| Invalid("keywords"))?)
+        };
         let db = self.connect(false)?;
         let mut stmt = db.prepare(
-            "SELECT id,session,track,start_ms,end_ms,offset_minutes,text,speaker,audio
-             FROM segments WHERE end_ms IS NOT NULL AND (NOT ?1 OR text IS NULL)
-             AND end_ms>?2 AND start_ms<?3 AND (?4 IS NULL OR id=?4)
+            "WITH anchor AS (
+                SELECT id,session,start_ms FROM segments WHERE id=?4 AND staged=0 AND end_ms IS NOT NULL
+                AND end_ms>?2 AND start_ms<?3
+             ), preceding AS (
+                SELECT s.id FROM segments s JOIN anchor a USING(session)
+                WHERE s.staged=0 AND s.end_ms IS NOT NULL AND (s.start_ms,s.id)<(a.start_ms,a.id)
+                ORDER BY s.start_ms DESC,s.id DESC LIMIT ?12
+             ), following AS (
+                SELECT s.id FROM segments s JOIN anchor a USING(session)
+                WHERE s.staged=0 AND s.end_ms IS NOT NULL AND (s.start_ms,s.id)>(a.start_ms,a.id)
+                ORDER BY s.start_ms,s.id LIMIT ?12
+             )
+             SELECT id,session,track,start_ms,end_ms,offset_minutes,text,speaker,audio,
+             (SELECT verified_ms FROM jobs WHERE segment_id=segments.id)
+             FROM segments WHERE staged=0 AND end_ms IS NOT NULL AND (NOT ?1 OR text IS NULL)
+             AND end_ms>?2 AND start_ms<?3 AND (?4 IS NULL OR id=?4
+                  OR (?12>0 AND (id IN preceding OR id IN following)))
              AND (?5 IS NULL OR session=?5) AND (?6 IS NULL OR track=?6)
              AND (?7 IS NULL OR speaker=?7)
              AND (?8 IS NULL OR rowid IN (SELECT rowid FROM words WHERE words MATCH ?9)
-                  OR instr(text,?8)>0)
-             ORDER BY start_ms,id LIMIT ?10",
+                  OR EXISTS(SELECT 1 FROM json_each(?8) WHERE instr(lower(segments.text),lower(value))>0))
+             ORDER BY start_ms,id LIMIT ?10 OFFSET ?11",
         )?;
         let rows = stmt.query_map(
             params![
@@ -153,9 +205,11 @@ impl Archive {
                 q.session,
                 q.track.map(Track::label),
                 q.speaker,
-                q.keyword,
+                literals,
                 phrase,
-                limit
+                limit,
+                q.offset.unwrap_or(0),
+                q.context.unwrap_or(0)
             ],
             |r| {
                 let track = match r.get::<_, String>(2)?.as_str() {
@@ -173,6 +227,7 @@ impl Archive {
                     text: r.get(6)?,
                     speaker: r.get(7)?,
                     audio_available: r.get(8)?,
+                    verified_ms: r.get(9)?,
                 })
             },
         )?;
@@ -182,7 +237,7 @@ impl Archive {
         check_id(id)?;
         let db = self.connect(false)?;
         db.query_row(
-            "SELECT 1 FROM segments WHERE id=? AND audio AND end_ms IS NOT NULL",
+            "SELECT 1 FROM segments WHERE id=? AND staged=0 AND audio AND end_ms IS NOT NULL",
             [id],
             |_| Ok(()),
         )?;
@@ -193,30 +248,14 @@ impl Archive {
         Ok(path)
     }
     pub fn complete(&self, id: &str, text: &str, speaker: Option<&str>) -> StoreResult<()> {
-        check_id(id)?;
-        if text.len() > 65536 || text.contains('\0') {
-            return Err(Invalid("transcript"));
-        }
-        if let Some(s) = speaker {
-            label(s)?
-        }
-        self.update(|tx| {
-            let changed = tx.execute(
-                "UPDATE segments SET text=?1,speaker=?2
-                 WHERE id=?3 AND end_ms IS NOT NULL AND text IS NULL",
-                params![text, speaker, id],
-            )?;
-            if changed != 1 {
-                return Err(Invalid("not pending"));
-            }
-            Ok(())
-        })
+        self.complete_unleased(id, text, speaker)
     }
     pub fn reclaim(&self, id: &str) -> StoreResult<()> {
         check_id(id)?;
         self.update(|tx| {
             if tx.execute(
-                "UPDATE segments SET audio=0 WHERE id=? AND text IS NOT NULL AND audio",
+                "UPDATE segments SET audio=0 WHERE id=? AND staged=0 AND text IS NOT NULL AND audio
+                 AND EXISTS (SELECT 1 FROM jobs WHERE segment_id=segments.id AND verified_ms IS NOT NULL)",
                 [id],
             )? != 1
             {
@@ -225,24 +264,9 @@ impl Archive {
             Ok(())
         })
     }
-    pub fn delete_segment(&self, id: &str) -> StoreResult<()> {
+    fn part(&self, id: &str) -> StoreResult<PathBuf> {
         check_id(id)?;
-        self.update(|tx| {
-            if tx.execute("DELETE FROM segments WHERE id=?", [id])? != 1 {
-                return Err(Invalid("unknown segment"));
-            }
-            Ok(())
-        })
-    }
-    /// Open chunks have no known end; conservatively remove any that may overlap.
-    pub fn delete_window(&self, start_ms: i64, end_ms: i64) -> StoreResult<u64> {
-        window(start_ms, end_ms)?;
-        self.update(|tx| {
-            Ok(tx.execute(
-                "DELETE FROM segments WHERE start_ms<?2 AND (end_ms IS NULL OR end_ms>?1)",
-                params![start_ms, end_ms],
-            )? as u64)
-        })
+        self.child(&format!("{id}.part"))
     }
     fn audio(&self, id: &str) -> StoreResult<PathBuf> {
         check_id(id)?;
@@ -255,6 +279,25 @@ impl Archive {
         start_ms: i64,
         offset_minutes: i32,
     ) -> StoreResult<AudioFile> {
+        self.begin(session, track, start_ms, offset_minutes, false)
+    }
+    pub(super) fn begin_staged(
+        &self,
+        session: &str,
+        track: Track,
+        start_ms: i64,
+        offset_minutes: i32,
+    ) -> StoreResult<AudioFile> {
+        self.begin(session, track, start_ms, offset_minutes, true)
+    }
+    fn begin(
+        &self,
+        session: &str,
+        track: Track,
+        start_ms: i64,
+        offset_minutes: i32,
+        staged: bool,
+    ) -> StoreResult<AudioFile> {
         label(session)?;
         window(start_ms, MAX_MS)?;
         if !(-840..=840).contains(&offset_minutes) {
@@ -264,24 +307,26 @@ impl Archive {
         getrandom::fill(&mut bytes).map_err(|_| Invalid("random source"))?;
         let id = hex::encode(bytes);
         let (_guard, db) = self.writer()?;
-        let path = self.audio(&id)?;
-        if path.try_exists()? {
+        let path = self.part(&id)?;
+        if path.try_exists()? || self.audio(&id)?.try_exists()? {
             return Err(Invalid("audio collision"));
         }
         // Commit intent before creating any audio. A missing file after a crash is
         // an empty recording; a removed row must never be recreated by finish().
         db.execute(
-            "INSERT INTO segments(id,session,track,start_ms,offset_minutes,day)
-             VALUES(?1,?2,?3,?4,?5,date(?4/1000 + ?5*60,'unixepoch'))",
-            params![id, session, track.label(), start_ms, offset_minutes],
+            "INSERT INTO segments(id,session,track,start_ms,offset_minutes,day,staged)
+             VALUES(?1,?2,?3,?4,?5,date(?4/1000 + ?5*60,'unixepoch'),?6)",
+            params![id, session, track.label(), start_ms, offset_minutes, staged],
         )?;
         let file = storage::private_file(&path)?;
         file.try_lock().map_err(io::Error::from)?;
+        self.sync_directory()?;
         Ok(AudioFile {
             file,
             archive: self.clone(),
             start_ms,
             id,
+            staged,
             written: 0,
         })
     }
@@ -292,6 +337,7 @@ pub(super) struct AudioFile {
     archive: Archive,
     start_ms: i64,
     id: String,
+    staged: bool,
     written: u64,
 }
 const MAX_AUDIO: u64 = 512 * 1024 * 1024;
@@ -308,21 +354,41 @@ impl Write for AudioFile {
         self.file.flush()
     }
 }
+pub(super) fn decode_clip(path: &Path) -> StoreResult<Vec<i16>> {
+    codec::decode_clip(&mut File::open(path)?)
+}
 impl AudioFile {
+    pub(super) fn checkpoint(&mut self) -> StoreResult<()> {
+        self.file.sync_data()?;
+        Ok(())
+    }
     pub(super) fn finish(self, end_ms: i64) -> StoreResult<()> {
+        self.seal(end_ms, false).map(|_| ())
+    }
+    pub(super) fn finish_staged(self, end_ms: i64) -> StoreResult<String> {
+        self.seal(end_ms, true)
+    }
+    fn seal(mut self, end_ms: i64, staged: bool) -> StoreResult<String> {
         window(self.start_ms, end_ms)?;
-        if self.written == 0 {
-            return Err(Invalid("empty recording"));
+        if self.staged != staged || self.written == 0 {
+            return Err(Invalid("recording state"));
         }
         self.file.sync_all()?;
+        let samples = codec::decode_clip(&mut self.file)?.len();
+        if samples.div_ceil(16) as i64 != end_ms - self.start_ms {
+            return Err(Invalid("recording duration"));
+        }
         self.archive.update(|tx| {
-            let path = self.archive.audio(&self.id)?;
-            if path.metadata()?.len() != self.written {
+            let path = self.archive.part(&self.id)?;
+            let dest = self.archive.audio(&self.id)?;
+            if path.metadata()?.len() != self.written || dest.try_exists()? {
                 return Err(Invalid("audio changed"));
             }
+            std::fs::rename(path, dest)?;
             self.archive.sync_directory()?;
             publish(tx, &self.id, end_ms)
-        })
+        })?;
+        Ok(self.id)
     }
 }
 fn publish(db: &Connection, id: &str, end_ms: i64) -> StoreResult<()> {

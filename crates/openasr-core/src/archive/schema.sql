@@ -10,6 +10,7 @@ CREATE TABLE segments(
     day TEXT NOT NULL,
     text TEXT,
     speaker TEXT,
+    staged INTEGER NOT NULL DEFAULT 0 CHECK(staged IN (0,1)),
     audio INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 CREATE INDEX timeline ON segments(start_ms,id);
@@ -25,6 +26,7 @@ CREATE VIRTUAL TABLE words USING fts5(text);
 INSERT INTO words(words,rank) VALUES('secure-delete',1);
 -- Commit file work alongside the authoritative change. Replaying either
 -- queue after interruption is idempotent and stores no transcript copies.
+CREATE TABLE anomalies(id TEXT NOT NULL, kind TEXT NOT NULL, PRIMARY KEY(id,kind)) STRICT;
 CREATE TABLE dirty(day TEXT PRIMARY KEY) STRICT;
 CREATE TABLE garbage(id TEXT PRIMARY KEY) STRICT;
 CREATE TRIGGER completed AFTER UPDATE OF text ON segments BEGIN
@@ -33,6 +35,7 @@ CREATE TRIGGER completed AFTER UPDATE OF text ON segments BEGIN
 END;
 CREATE TRIGGER reclaimed AFTER UPDATE OF audio ON segments BEGIN
     INSERT INTO garbage VALUES(new.id);
+    INSERT OR IGNORE INTO dirty SELECT new.day WHERE new.text IS NOT NULL;
 END;
 CREATE TRIGGER erased AFTER DELETE ON segments BEGIN
     DELETE FROM words WHERE rowid=old.seq;
@@ -41,4 +44,3 @@ CREATE TRIGGER erased AFTER DELETE ON segments BEGIN
 END;
 PRAGMA application_id=0x4f415243; -- OARC
 PRAGMA user_version=1;
-COMMIT;

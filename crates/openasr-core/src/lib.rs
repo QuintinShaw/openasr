@@ -37,8 +37,8 @@ mod windows_cmake_cache;
 pub mod adapter_pack;
 pub mod api;
 pub mod apikeys;
-pub mod archive;
 mod arch;
+pub mod archive;
 pub use arch::{
     COHERE_TRANSCRIBE_AUDIO_FRONTEND_ID, COHERE_TRANSCRIBE_DECODE_POLICY_ID,
     COHERE_TRANSCRIBE_GGML_ADAPTER_ID, COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,

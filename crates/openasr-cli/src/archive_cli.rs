@@ -1,6 +1,4 @@
-use crate::native_segment_cli::{
-    audio_preparation_options, resolve_model_source_for_backend, transcribe_with_backend,
-};
+use crate::native_segment_cli::{resolve_model_source_for_backend, transcribe_with_backend};
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use openasr_core::{
@@ -10,11 +8,12 @@ use openasr_core::{
 use std::{
     fs::File,
     io::{self, Read, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
-mod mcp;
+mod page;
+use page::{Filters, now_ms, recent_window};
 
 #[derive(Debug, Args)]
 pub(crate) struct Options {
@@ -40,15 +39,16 @@ enum Action {
         start_ms: i64,
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         offset_minutes: i32,
+        /// Opus bitrate; 12 kbps is experimental.
         #[arg(long, default_value_t = 20)]
         bitrate_kbps: u32,
         #[arg(long)]
         continuous: bool,
         #[arg(long)]
         dtx: bool,
-        #[arg(long, default_value_t = 600)]
+        #[arg(long, default_value_t = 120)]
         slice_seconds: u32,
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 1500)]
         padding_ms: u32,
     },
     /// Attempt one pending batch using an installed model or local .oasr pack. Never pulls.
@@ -61,52 +61,46 @@ enum Action {
         model: Option<String>,
         #[arg(long)]
         model_pack: Option<PathBuf>,
-        #[arg(long, default_value_t = 50)]
+        #[arg(long, default_value_t = 50, value_parser=clap::value_parser!(u32).range(1..=1000))]
         limit: u32,
     },
     /// Print matching segments as JSON.
     Timeline(Filters),
     /// Search transcript text.
     Search {
-        keyword: String,
+        #[arg(required=true, num_args=1..=32)]
+        keyword: Vec<String>,
         #[command(flatten)]
         filters: Filters,
     },
-    /// Read one session across tracks.
+    /// Read one session across tracks or one segment by --id.
     Session {
-        session: String,
+        #[arg(required_unless_present = "id", conflicts_with = "id")]
+        session: Option<String>,
+        /// Adjacent segments on each side within the same session.
+        #[arg(long, requires="id", conflicts_with="session", value_parser=clap::value_parser!(u32).range(0..=49))]
+        context: Option<u32>,
         #[command(flatten)]
         filters: Filters,
     },
-    /// Permanently delete one segment or every segment overlapping [start-ms, end-ms).
+    /// Show durable queue statistics.
+    Backlog,
+    /// Requeue a failed segment.
+    Retry { id: String },
+    /// Pause both tracks first. Permanently erase one segment or a sample window.
+    #[command(group(clap::ArgGroup::new("target").args(["id","start_ms","last_minutes"]).required(true)))]
     Delete {
-        #[arg(long, conflicts_with_all=["start_ms","end_ms"], required_unless_present="start_ms")]
+        #[arg(long)]
         id: Option<String>,
         #[arg(long, requires = "end_ms")]
         start_ms: Option<i64>,
         #[arg(long, requires = "start_ms")]
         end_ms: Option<i64>,
+        #[arg(long)]
+        last_minutes: Option<u32>,
     },
     /// Remove completed audio while retaining the transcript.
     Reclaim { id: String },
-    /// Serve read-only MCP tools over stdio for an existing archive.
-    Mcp,
-}
-
-#[derive(Debug, Args)]
-struct Filters {
-    #[arg(long)]
-    start_ms: Option<i64>,
-    #[arg(long)]
-    end_ms: Option<i64>,
-    #[arg(long)]
-    speaker: Option<String>,
-    #[arg(long, value_parser=parse_track)]
-    track: Option<Track>,
-    #[arg(long)]
-    id: Option<String>,
-    #[arg(long)]
-    limit: Option<u32>,
 }
 
 fn parse_track(s: &str) -> Result<Track, &'static str> {
@@ -117,29 +111,14 @@ fn parse_track(s: &str) -> Result<Track, &'static str> {
     }
 }
 
-impl Filters {
-    fn query(self, keyword: Option<String>, session: Option<String>) -> Query {
-        Query {
-            start_ms: self.start_ms,
-            end_ms: self.end_ms,
-            speaker: self.speaker,
-            track: self.track,
-            id: self.id,
-            limit: self.limit,
-            keyword,
-            session,
-        }
-    }
-}
-
 pub(crate) fn run(Options { root, action }: Options) -> Result<()> {
     let archive = match &action {
-        Action::Mcp | Action::Timeline(_) | Action::Search { .. } | Action::Session { .. } => {
+        Action::Backlog | Action::Timeline(_) | Action::Search { .. } | Action::Session { .. } => {
             Archive::open_read_only(&root)?
         }
         _ => Archive::open(&root)?,
     };
-    let query = match action {
+    let page = match action {
         Action::Record {
             input,
             session,
@@ -192,29 +171,40 @@ pub(crate) fn run(Options { root, action }: Options) -> Result<()> {
                 true,
             )?;
             let services = Arc::new(NativeExecutionServices::for_local_process()?);
-            return drain(&archive, limit, |path| {
-                let audio = openasr_core::prepare_audio_input(
-                    path,
-                    &audio_preparation_options(BackendKind::Native, None, false),
-                )?;
-                let request = TranscriptionRequest::new(audio.path(), &source.model_id)
+            return drain(&archive, limit, |pcm| {
+                let samples = pcm.into_iter().map(|s| f32::from(s) / 32768.0).collect();
+                let request = TranscriptionRequest::new("archive.wav", &source.model_id)
                     .with_model_pack_path(source.model_pack_path.clone())
                     .with_source(RequestSource::CliTranscribe)
-                    .with_prepared_samples(audio.shared_samples());
+                    .with_prepared_samples(Some(Arc::new(samples)));
                 Ok(transcribe_with_backend(&services, BackendKind::Native, request)?.text)
             });
         }
-        Action::Timeline(f) => f.query(None, None),
-        Action::Search { keyword, filters } => filters.query(Some(keyword), None),
-        Action::Session { session, filters } => filters.query(None, Some(session)),
+        Action::Timeline(f) => f.read(&archive, vec![], None)?,
+        Action::Search { keyword, filters } => filters.read(&archive, keyword, None)?,
+        Action::Session {
+            session,
+            context,
+            mut filters,
+        } => {
+            filters.context = context;
+            filters.read(&archive, vec![], session)?
+        }
+        Action::Backlog => serde_json::to_value(archive.backlog()?)?,
+        Action::Retry { id } => return archive.retry_failed(&id).map_err(Into::into),
         Action::Delete {
+            last_minutes,
             id,
             start_ms,
             end_ms,
         } => {
-            match (id, start_ms, end_ms) {
-                (Some(id), None, None) => archive.delete_segment(&id)?,
-                (None, Some(start), Some(end)) => {
+            match (id, start_ms, end_ms, last_minutes) {
+                (None, None, None, Some(minutes)) => {
+                    let (start, end) = recent_window(minutes, now_ms()?)?;
+                    archive.delete_window(start, end)?;
+                }
+                (Some(id), None, None, None) => archive.delete_segment(&id)?,
+                (None, Some(start), Some(end), None) => {
                     archive.delete_window(start, end)?;
                 }
                 _ => bail!("expected --id or both window bounds"),
@@ -222,10 +212,9 @@ pub(crate) fn run(Options { root, action }: Options) -> Result<()> {
             return Ok(());
         }
         Action::Reclaim { id } => return archive.reclaim(&id).map_err(Into::into),
-        Action::Mcp => return mcp::serve(&archive, io::stdin().lock(), io::stdout().lock()),
     };
     let mut out = io::stdout().lock();
-    serde_json::to_writer(&mut out, &archive.query(&query)?)?;
+    serde_json::to_writer(&mut out, &page)?;
     writeln!(out)?;
     Ok(())
 }
@@ -247,8 +236,11 @@ fn record(mut input: impl Read, mut recorder: Recorder) -> Result<()> {
         samples.clear();
         samples.extend(
             bytes[..len]
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]])),
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(i16::from_le_bytes),
         );
         if !samples.is_empty() {
             recorder.push(&samples)?;
@@ -266,21 +258,36 @@ fn record(mut input: impl Read, mut recorder: Recorder) -> Result<()> {
 fn drain(
     archive: &Archive,
     limit: u32,
-    mut infer: impl FnMut(&Path) -> Result<String>,
+    mut infer: impl FnMut(Vec<i16>) -> Result<String>,
+) -> Result<()> {
+    drain_at(archive, limit, &mut infer, now_ms)
+}
+
+fn drain_at(
+    archive: &Archive,
+    limit: u32,
+    mut infer: impl FnMut(Vec<i16>) -> Result<String>,
+    clock: impl Fn() -> Result<i64>,
 ) -> Result<()> {
     let mut failed = 0;
-    for entry in archive.pending(limit)? {
+    for _ in 0..limit {
+        let Some(lease) = archive.claim(clock()?, 15 * 60_000)? else {
+            break;
+        };
         let mut attempt = || -> Result<()> {
-            let text = infer(&archive.audio_path(&entry.id)?)?;
-            archive.complete(&entry.id, &text, None).map_err(Into::into)
+            let text = infer(archive.lease_samples(&lease, clock()?)?)?;
+            archive
+                .commit(&lease, clock()?, &text, None)
+                .map_err(Into::into)
         };
         if attempt().is_err() {
+            archive.fail(&lease, clock()?, "transcription")?;
             failed += 1;
         }
     }
     ensure!(
         failed == 0,
-        "{failed} archive segment(s) failed; retry pending work with archive transcribe"
+        "{failed} archive segment(s) failed; check archive backlog before retrying"
     );
     Ok(())
 }
@@ -291,26 +298,45 @@ mod tests {
     use clap::Parser;
     use serde_json::{Value, json};
 
+    #[derive(Parser)]
+    struct LocalParser {
+        #[command(flatten)]
+        _options: Options,
+    }
+
     #[test]
     fn archive_requires_explicit_source_and_complete_deletion_window() {
         for args in [
+            vec!["session", "--id", "abc", "--context", "2"],
+            vec!["search", "会议", "meeting", "--limit", "2"],
+        ] {
+            LocalParser::try_parse_from(["archive", "--root", "archive"].into_iter().chain(args))
+                .unwrap();
+        }
+        for args in [
+            vec!["session"],
+            vec!["search"],
+            vec!["session", "demo", "--context", "2"],
+            vec!["session", "--id", "abc", "--context", "50"],
+            vec!["session", "demo", "--id", "abc"],
+            vec!["delete", "--last-minutes", "5", "--id", "abc"],
             vec!["transcribe"],
             vec!["transcribe", "--model", "a", "--model-pack", "b.oasr"],
             vec!["delete", "--start-ms", "1"],
             vec!["delete", "--id", "abc", "--end-ms", "10", "--start-ms", "1"],
         ] {
             assert!(
-                crate::Cli::try_parse_from(
-                    ["openasr", "archive", "--root", "archive"]
+                LocalParser::try_parse_from(
+                    ["archive", "--root", "archive"]
                         .into_iter()
-                        .chain(args)
+                        .chain(args.iter().copied())
                 )
-                .is_err()
+                .is_err(),
+                "{args:?}"
             );
         }
         assert!(
-            crate::Cli::try_parse_from([
-                "openasr",
+            LocalParser::try_parse_from([
                 "archive",
                 "--root",
                 "archive",
@@ -323,7 +349,66 @@ mod tests {
     }
 
     #[test]
-    fn archive_retry_preserves_audio_and_read_only_mcp_sees_new_commits() -> Result<()> {
+    fn archive_readers_never_create_a_root() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("absent");
+        for action in [Action::Backlog, Action::Timeline(Filters::default())] {
+            assert!(
+                run(Options {
+                    root: root.clone(),
+                    action
+                })
+                .is_err()
+            );
+            assert!(!root.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_pages_preserve_ids_and_bound_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("archive");
+        let archive = Archive::open(&root)?;
+        for track in [Track::Mic, Track::System] {
+            let recorder = Recorder::new(
+                archive.clone(),
+                RecordingOptions {
+                    session: "demo".into(),
+                    track,
+                    start_ms: 1_700_000_000_000,
+                    continuous: true,
+                    ..Default::default()
+                },
+            )?;
+            record(&[0u8; 32000][..], recorder)?;
+        }
+        drain(&archive, 2, |_| Ok("demo会议".into()))?;
+        let reader = Archive::open_read_only(&root)?;
+        let read =
+            |args: Value| serde_json::from_value::<Filters>(args)?.read(&reader, vec![], None);
+        let first = read(json!({"keyword":"会议","max_chars":2}))?;
+        assert_eq!(first["entries"][0]["text"], "会议");
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["next_offset"], 1);
+        let second = read(json!({"offset":1,"limit":1}))?;
+        assert!(second["next_offset"].is_null());
+        assert_ne!(second["entries"][0]["id"], first["entries"][0]["id"]);
+        for bad in [
+            json!({"path":"../other"}),
+            json!({"id":"../../other"}),
+            json!({"max_chars":0}),
+            json!({"limit":101}),
+            json!({"offset":u32::MAX}),
+            json!({"last_minutes":5,"start_ms":0}),
+        ] {
+            assert!(read(bad).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_retry_preserves_audio_and_read_only_reader_sees_new_commits() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("archive");
         let archive = Archive::open(&root)?;
@@ -340,47 +425,29 @@ mod tests {
         )?;
         let pcm = [0x11, 0x20, 0x11, 0xe0].repeat(8000);
         record((&pcm[..1]).chain(&pcm[1..]), recorder)?;
-        assert!(drain(&archive, 10, |_| bail!("private failure")).is_err());
+        let now = now_ms()?;
+        assert!(drain_at(&archive, 1, |_| bail!("private failure"), || Ok(now)).is_err());
+        let pending = Filters::default().read(&reader, vec!["meeting".into()], None)?;
+        assert_eq!(pending["status"], "pending");
         assert_eq!(archive.pending(10)?.len(), 1);
-        drain(&Archive::open(&root)?, 10, |path| {
-            openasr_core::prepare_audio_input(
-                path,
-                &audio_preparation_options(BackendKind::Native, None, false),
-            )?;
-            Ok("meeting notes".into())
-        })?;
+        drain_at(
+            &Archive::open(&root)?,
+            10,
+            |samples| {
+                assert_eq!(samples.len(), 16000);
+                Ok("meeting notes".into())
+            },
+            || Ok(now + 3_600_000),
+        )?;
+        let empty = Filters::default().read(&reader, vec!["missing".into()], None)?;
+        assert_eq!(empty["status"], "no_match");
         assert!(archive.pending(10)?.is_empty());
-        let requests = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}),
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"delete","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_timeline","arguments":{"root":"other"}}}),
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_memory","arguments":{"keyword":"meeting"}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_session","arguments":{"session":"demo"}}}),
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_timeline"}}),
-        ];
-        let input = requests.map(|r| r.to_string()).join("\n");
-        let mut output = Vec::new();
-        mcp::serve(&reader, input.as_bytes(), &mut output)?;
-        let wire = String::from_utf8(output)?;
-        assert!(!wire.contains(root.to_string_lossy().as_ref()));
-        let replies = wire
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<serde_json::Result<Vec<_>>>()?;
-        assert_eq!(replies.len(), 7);
-        assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
-        for reply in &replies[2..4] {
-            assert_eq!(reply["error"]["code"], -32602);
-        }
-        for reply in &replies[4..] {
-            let rows: Value =
-                serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap())?;
-            assert_eq!(rows[0]["text"], "meeting notes");
-            assert_eq!(rows[0]["audio_available"], true);
-        }
+        let id = archive.query(&Query::default())?[0].id.clone();
+        let found =
+            Filters::default().read(&reader, vec!["meeting".into(), "notes".into()], None)?;
+        assert_eq!(found["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(found["entries"][0]["id"], id);
+        assert_eq!(found["entries"][0]["audio_available"], true);
         Ok(())
     }
 }

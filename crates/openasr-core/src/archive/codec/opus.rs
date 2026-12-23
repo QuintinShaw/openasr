@@ -110,3 +110,41 @@ impl Encoder {
         Ok(inactive == 0)
     }
 }
+
+pub(super) struct Decoder(*mut opus::OpusDecoder);
+
+impl Decoder {
+    pub(super) fn new() -> Result<Self> {
+        let mut error = 0;
+        // SAFETY: supported mono output rate and a writable error pointer.
+        let ptr = unsafe { opus::opus_decoder_create(16000, 1, &mut error) };
+        if ptr.is_null() {
+            return Err(ArchiveError::Codec(format!("Opus decoder error {error}")));
+        }
+        Ok(Self(ptr))
+    }
+
+    pub(super) fn frame(&mut self, packet: &[u8]) -> Option<[i16; FRAME]> {
+        let mut pcm = [0; FRAME];
+        // SAFETY: the caller passes a complete packet of 1..=1276 bytes;
+        // one channel, FRAME writable samples, exclusive live decoder.
+        let n = unsafe {
+            opus::opus_decode(
+                self.0,
+                packet.as_ptr(),
+                packet.len() as i32,
+                pcm.as_mut_ptr(),
+                FRAME as i32,
+                0,
+            )
+        };
+        (n == FRAME as i32).then_some(pcm)
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: unique ownership of a decoder returned by opus_decoder_create.
+        unsafe { opus::opus_decoder_destroy(self.0) };
+    }
+}

@@ -16,7 +16,7 @@ no implicit model download (see [SECURITY](../SECURITY.md) and
 when explicitly paired and enabled.
 
 For read-only access to an existing local transcript archive, see the
-[archive MCP stdio contract](ARCHIVE.md#read-only-mcp-stdio).
+[archive CLI](ARCHIVE.md).
 
 ## 1. Skill (CLI) path
 

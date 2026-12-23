@@ -25,6 +25,7 @@ fn exact_pre_skip_and_end_trim_across_packet_and_page_boundaries() {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&encoded(samples)).unwrap();
         assert_eq!(recover(&mut file).unwrap(), samples as u64);
+        assert_eq!(decode_clip(&mut file).unwrap().len(), samples);
     }
 }
 
@@ -79,6 +80,9 @@ fn continuous_rolls_without_gaps_and_decodes_in_process() {
     entries.sort_by_key(|e| e.start_ms);
     assert_eq!(entries.len(), 3);
     for (i, e) in entries.iter().enumerate() {
+        let path = archive.audio_path(&e.id).unwrap();
+        let decoded = decode_clip(&mut std::fs::File::open(path).unwrap()).unwrap();
+        assert_eq!(decoded.len(), if i == 2 { 1 } else { 16000 });
         assert_eq!(e.start_ms, config.start_ms + i as i64 * 1000);
         assert_eq!(e.end_ms - e.start_ms, if i == 2 { 1 } else { 1000 });
     }
@@ -100,7 +104,7 @@ fn voice_gate_keeps_bounded_history_and_both_margins() {
     let silence = vec![0; 32000];
     recorder.push(&silence).unwrap();
     assert!(recorder.stream.is_none());
-    assert_eq!(recorder.history.len(), 25);
+    assert_eq!(recorder.history.len(), 75);
     let voiced: Vec<_> = (0..16000)
         .map(|i| {
             let phase = i as f32 * 0.07;
@@ -109,12 +113,27 @@ fn voice_gate_keeps_bounded_history_and_both_margins() {
         .collect();
     recorder.push(&voiced).unwrap();
     recorder.push(&silence).unwrap();
+    // A two-second silence separates the speech, but both 1.5 s margins overlap.
+    recorder.push(&voiced).unwrap();
+    recorder.push(&silence).unwrap();
+    recorder.push(&[0; 7]).unwrap();
     recorder.finish().unwrap();
     let entries = archive.pending(10).unwrap();
     assert_eq!(entries.len(), 1);
     let base = options().start_ms;
-    assert!((1500..=1600).contains(&(entries[0].start_ms - base)));
-    assert!((3400..=4000).contains(&(entries[0].end_ms - base)));
+    assert!((500..=600).contains(&(entries[0].start_ms - base)));
+    assert!((7400..=8000).contains(&(entries[0].end_ms - base)));
+    let gaps = archive.gaps(base, base + 9000).unwrap();
+    assert_eq!(gaps.len(), 2);
+    assert_eq!(
+        (gaps[0].start_ms, gaps[0].end_ms),
+        (base, entries[0].start_ms)
+    );
+    assert_eq!(
+        (gaps[1].start_ms, gaps[1].end_ms),
+        (entries[0].end_ms, base + 8001)
+    );
+    assert!(gaps.iter().all(|g| matches!(g.kind, GapKind::Silence)));
 }
 
 #[test]
@@ -122,6 +141,26 @@ fn rejects_invalid_recording_parameters() {
     let temp = tempfile::tempdir().unwrap();
     let archive = Archive::open(temp.path()).unwrap();
     for config in [
+        RecordingOptions {
+            session: " ".into(),
+            ..options()
+        },
+        RecordingOptions {
+            start_ms: -1,
+            ..options()
+        },
+        RecordingOptions {
+            start_ms: super::super::MAX_MS - 119999,
+            ..options()
+        },
+        RecordingOptions {
+            offset_minutes: 841,
+            ..options()
+        },
+        RecordingOptions {
+            slice_seconds: 301,
+            ..options()
+        },
         RecordingOptions {
             bitrate_kbps: 15,
             ..options()
@@ -135,11 +174,11 @@ fn rejects_invalid_recording_parameters() {
             ..options()
         },
         RecordingOptions {
-            padding_ms: 499,
+            padding_ms: 999,
             ..options()
         },
         RecordingOptions {
-            padding_ms: 1001,
+            padding_ms: 2001,
             ..options()
         },
         RecordingOptions {
@@ -149,4 +188,54 @@ fn rejects_invalid_recording_parameters() {
     ] {
         assert!(Recorder::new(archive.clone(), config).is_err());
     }
+}
+
+#[test]
+fn sample_horizon_rejects_whole_block_without_losing_partial_silence() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(temp.path()).unwrap();
+    let end = super::super::MAX_MS;
+    let start = end - 1000;
+    let mut recorder = Recorder::new(
+        archive.clone(),
+        RecordingOptions {
+            start_ms: start,
+            slice_seconds: 1,
+            bitrate_kbps: 12,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert!(archive.deletion_guard().is_err());
+    recorder.push(&[0; 15999]).unwrap();
+    assert!(recorder.push(&[0; 2]).is_err());
+    recorder.push(&[0]).unwrap();
+    assert!(recorder.push(&[0]).is_err());
+    recorder.finish().unwrap();
+    let gaps = archive.gaps(start, end).unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!((gaps[0].start_ms, gaps[0].end_ms), (start, end));
+    assert!(archive.deletion_guard().is_ok());
+}
+
+#[test]
+fn dtx_retains_speech_position_after_silence_and_trims_partial_tail() {
+    let mut stream = Stream::new(Vec::new(), Encoder::new(12, true).unwrap()).unwrap();
+    for _ in 0..100 {
+        stream.push(&[0; FRAME], FRAME).unwrap();
+    }
+    let tone = std::array::from_fn(|i| ((i as f32 * 0.1).sin() * 12000.) as i16);
+    for _ in 0..20 {
+        stream.push(&tone, FRAME).unwrap();
+    }
+    stream.push(&[0; FRAME], 23).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&stream.finish().unwrap()).unwrap();
+    let samples = decode_clip(&mut file).unwrap();
+    assert_eq!(samples.len(), 120 * FRAME + 23);
+    let onset = samples
+        .iter()
+        .position(|v| v.unsigned_abs() > 2000)
+        .unwrap();
+    assert!(onset.abs_diff(100 * FRAME) < 104, "onset: {onset}");
 }
