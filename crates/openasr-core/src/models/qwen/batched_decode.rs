@@ -30,8 +30,8 @@ use crate::models::decode_policy_component_registry::{
 };
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 use crate::models::native_execution_services::{
-    current_execution_lane, current_native_execution_context, current_runtime_receipts,
-    install_native_execution_context,
+    NativeExecutionContext, current_execution_lane, current_native_execution_context,
+    current_runtime_receipts, install_native_execution_context,
 };
 use crate::models::prepared_runtime_cache::PreparedRuntimeHandle;
 use crate::models::runtime_prepared_registry::BuiltinPreparedRuntime;
@@ -42,14 +42,15 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStopReason,
     build_seq2seq_greedy_stop_token_ids,
 };
-use crate::models::seq2seq_serve_batch::{ServeBatchActiveRegistry, ServeBatchReuseSignal};
+use crate::models::seq2seq_serve_batch::{
+    ServeBatchActiveRegistry, ServeBatchReuseSignal, drain_fifo_batch, pop_fifo_refill,
+};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::{
     OwnerAliveGuard, SERVE_BATCH_COLLECT_WINDOW, ServeBatchPolicy, serve_batch_bucket_width,
-    serve_batch_compact_active_slots, serve_batch_drain_compatible_batch,
-    serve_batch_estimate_llm_kv_slot_bytes, serve_batch_owner_alive,
-    serve_batch_select_and_apply_greedy_step, serve_batch_submit_with_timeout,
-    serve_batch_trace_enabled, serve_batch_vram_capped_max_batch,
+    serve_batch_compact_active_slots, serve_batch_estimate_llm_kv_slot_bytes,
+    serve_batch_owner_alive, serve_batch_select_and_apply_greedy_step,
+    serve_batch_submit_with_timeout, serve_batch_trace_enabled, serve_batch_vram_capped_max_batch,
 };
 use crate::{GgmlAsrExecutionResult, Segment, Transcription};
 
@@ -648,7 +649,7 @@ fn qwen_owner_thread_loop(
         {
             owner.record_reuse(attempt);
         }
-        let Some(batch) = serve_batch_drain_compatible_batch(
+        let Some(batch) = drain_fifo_batch(
             &mut deferred,
             &receiver,
             config.max_batch,
@@ -656,6 +657,10 @@ fn qwen_owner_thread_loop(
             |first, next| {
                 first.job.build_identity == next.job.build_identity
                     && first.job.runtime_cache_path == next.job.runtime_cache_path
+                    && NativeExecutionContext::can_share_graph(
+                        first.native_execution_context.as_ref(),
+                        next.native_execution_context.as_ref(),
+                    )
             },
         ) else {
             reuse.close_and_drop();
@@ -667,7 +672,7 @@ fn qwen_owner_thread_loop(
                 batch.len()
             );
         }
-        deferred.extend(state.run_batch(batch, &receiver, config));
+        deferred = state.decode_continuous_batch(batch, &receiver, deferred, config);
     }
 }
 
@@ -705,22 +710,13 @@ impl Qwen3AsrOwnerThreadState {
         )
     }
 
-    fn run_batch(
-        &mut self,
-        batch: Vec<Qwen3AsrServeBatchEnvelope>,
-        receiver: &Receiver<Qwen3AsrServeBatchEnvelope>,
-        config: Qwen3AsrServeBatchConfig,
-    ) -> VecDeque<Qwen3AsrServeBatchEnvelope> {
-        self.decode_continuous_batch(batch, receiver, config)
-    }
-
     fn decode_continuous_batch(
         &mut self,
         batch: Vec<Qwen3AsrServeBatchEnvelope>,
         receiver: &Receiver<Qwen3AsrServeBatchEnvelope>,
+        mut deferred: VecDeque<Qwen3AsrServeBatchEnvelope>,
         config: Qwen3AsrServeBatchConfig,
     ) -> VecDeque<Qwen3AsrServeBatchEnvelope> {
-        let mut deferred = VecDeque::new();
         if batch.is_empty() {
             return deferred;
         }
@@ -1363,7 +1359,7 @@ impl Qwen3AsrOwnerThreadState {
             if slots[slot_index].is_some() {
                 continue;
             }
-            let Some(envelope) = Self::pop_refill_candidate(deferred, receiver) else {
+            let Some(envelope) = Self::pop_refill_candidate(deferred, receiver, slots) else {
                 break;
             };
             let required_positions =
@@ -1509,7 +1505,7 @@ impl Qwen3AsrOwnerThreadState {
         let candidate_limit = max_batch.saturating_sub(active_count);
         let mut pending = Vec::new();
         while pending.len() < candidate_limit {
-            let Some(envelope) = Self::pop_refill_candidate(deferred, receiver) else {
+            let Some(envelope) = Self::pop_refill_candidate(deferred, receiver, slots) else {
                 break;
             };
             let required_positions =
@@ -1698,11 +1694,15 @@ impl Qwen3AsrOwnerThreadState {
     fn pop_refill_candidate(
         deferred: &mut VecDeque<Qwen3AsrServeBatchEnvelope>,
         receiver: &Receiver<Qwen3AsrServeBatchEnvelope>,
+        slots: &[Option<Qwen3AsrActiveBatchSlot>],
     ) -> Option<Qwen3AsrServeBatchEnvelope> {
-        if let Some(envelope) = deferred.pop_front() {
-            return Some(envelope);
-        }
-        receiver.try_recv().ok()
+        let active = slots.iter().flatten().next()?;
+        pop_fifo_refill(deferred, receiver, |next| {
+            NativeExecutionContext::can_share_graph(
+                active.native_execution_context.as_ref(),
+                next.native_execution_context.as_ref(),
+            )
+        })
     }
 
     fn finish_slot(
@@ -3176,6 +3176,56 @@ mod tests {
             },
             reply_rx,
         )
+    }
+
+    #[test]
+    fn inference_threads_defer_incompatible_refills_without_losing_queued_jobs() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        let (_dir, fixture) = write_qwen_tiny_serve_batch_fixture();
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let envelope = |threads| {
+            let _threads = install_request_inference_threads_override(threads);
+            let (mut request, _) = qwen_fixture_envelope(&fixture, 4);
+            request.native_execution_context = current_native_execution_context();
+            request
+        };
+        let active = || {
+            let request = envelope(Some(3));
+            let positions = request.job.kv_capacity.resident_positions();
+            Some(Qwen3AsrActiveBatchSlot {
+                slot: Qwen3AsrBatchSlot::new(request.job, positions).unwrap(),
+                native_execution_context: request.native_execution_context,
+                reply: request.reply,
+            })
+        };
+        let mut slots = [active(), active(), None];
+        let (sender, receiver) = mpsc::channel();
+        let mut deferred = VecDeque::new();
+        sender.send(envelope(Some(2))).unwrap();
+        // First try to grow the batch, then try to replace a finished slot.
+        // A steady stream of matching requests must not bypass the waiter.
+        for step in 0..4 {
+            if step == 1 {
+                slots[0] = None;
+            }
+            sender.send(envelope(Some(3))).unwrap();
+            assert!(
+                Qwen3AsrOwnerThreadState::pop_refill_candidate(&mut deferred, &receiver, &slots)
+                    .is_none()
+            );
+        }
+        assert_eq!(deferred.len(), 1);
+        assert_eq!(receiver.try_iter().count(), 4);
+        let waiter = deferred.pop_front().unwrap();
+        let _job = install_native_execution_context(waiter.native_execution_context.unwrap());
+        assert_eq!(
+            crate::models::graph_runtime_config::request_inference_threads_override(),
+            Some(2)
+        );
     }
 
     fn qwen_fixture_envelope_with_resident(

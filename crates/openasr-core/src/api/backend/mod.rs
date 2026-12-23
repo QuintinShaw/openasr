@@ -673,6 +673,9 @@ impl TranscriptionRequest {
         self
     }
 
+    /// Sets the native GGML CPU thread budget for this request, ahead of
+    /// `OPENASR_GGML_CPU_THREADS`. `None` uses the environment or workload
+    /// defaults. This does not cap process-wide concurrency.
     pub fn with_inference_threads(mut self, inference_threads: Option<u16>) -> Self {
         self.inference_threads = inference_threads;
         self

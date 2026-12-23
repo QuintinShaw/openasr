@@ -268,28 +268,21 @@ mod tests {
     }
 
     #[test]
-    fn captured_graph_config_and_identity_survive_late_request_overrides() {
-        let captured = {
-            let _request_threads = install_request_inference_threads_override(Some(2));
-            moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None)
-        };
-        let captured_identity = moonshine_graph_config_identity(captured);
-
-        let _late_request_threads = install_request_inference_threads_override(Some(8));
+    fn request_budgets_share_the_same_decoder_config_and_identity() {
         crate::test_process_env::with_test_process_env(
-            [(
-                GgmlCpuGraphConfig::THREADS_ENV,
-                Some(std::ffi::OsString::from("8")),
-            )],
+            [(GgmlCpuGraphConfig::THREADS_ENV, Some("8".into()))],
             || {
-                let late_config = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None);
-                assert_eq!(captured.n_threads, Some(2));
-                assert_eq!(moonshine_graph_config_identity(captured), captured_identity);
-                assert_eq!(late_config.n_threads, Some(8));
-                assert_ne!(
-                    moonshine_graph_config_identity(late_config),
-                    captured_identity
-                );
+                let baseline = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None);
+                assert_eq!(baseline.n_threads, Some(8));
+                for budget in [Some(2), Some(3), None] {
+                    let _request_threads = install_request_inference_threads_override(budget);
+                    let config = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu, None);
+                    assert_eq!(config, baseline);
+                    assert_eq!(
+                        moonshine_graph_config_identity(config),
+                        moonshine_graph_config_identity(baseline)
+                    );
+                }
             },
         );
     }

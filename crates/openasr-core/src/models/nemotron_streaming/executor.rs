@@ -33,7 +33,7 @@ use super::runtime::{Runtime, Stream};
 use super::streaming_decoder::IncrementalDecoder;
 use super::tokenizer;
 
-type RuntimeKey = (PackContentKey, ExecutionLaneKey, Option<usize>);
+type RuntimeKey = (PackContentKey, ExecutionLaneKey);
 type NemotronStreamingRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<RuntimeKey, Runtime>;
 pub(super) type RuntimeActor = PinnedRuntimeActorCheckout<RuntimeKey, Runtime>;
 
@@ -59,7 +59,7 @@ impl Default for NemotronStreamingGgmlExecutor {
 impl NemotronStreamingGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         self.runtime_pool
-            .evict_where(|(key, _, _)| key.pack_content_id == pack_content_id);
+            .evict_where(|(key, _)| key.pack_content_id == pack_content_id);
     }
 
     fn checkout(
@@ -67,7 +67,6 @@ impl NemotronStreamingGgmlExecutor {
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
         lane: &ExecutionLaneKey,
-        threads: Option<usize>,
     ) -> Result<RuntimeActor, String> {
         if lane.backend() != backend {
             return Err("Nemotron streaming lane disagrees with resolved backend".into());
@@ -76,7 +75,6 @@ impl NemotronStreamingGgmlExecutor {
         let key = (
             PackContentKey::for_runtime_source(&preflight.runtime_source),
             lane.clone(),
-            threads,
         );
         self.runtime_pool.checkout_or_try_build_with(
             key,
@@ -85,7 +83,7 @@ impl NemotronStreamingGgmlExecutor {
                 Ok((quote.retained_bytes, (preflight.clone(), quote)))
             },
             move |(source, quote)| match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let runtime = Runtime::new(&source, backend, threads)?;
+                let runtime = Runtime::new(&source, backend, None)?;
                 let retained = runtime.retained_system_memory_bytes()?;
                 Ok(SystemMemoryAllocationOutcome::new(
                     runtime, retained, retained,
@@ -187,7 +185,6 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
                 request.runtime_source_preflight(),
                 request.resolved_runtime.backend(),
                 lane,
-                request.request_options.inference_threads,
             )
             .map_err(fail)?;
         let samples = request.prepared_audio.samples_f32.to_vec();
@@ -260,7 +257,6 @@ impl GgmlAsrStreamingExecutor for NemotronStreamingGgmlExecutor {
                 request.runtime_source_preflight(),
                 request.resolved_runtime.backend(),
                 &request.execution_lane,
-                request.request_options.inference_threads,
             )
             .map_err(fail)?;
         let decoder = IncrementalDecoder::new(request, actor, stream);

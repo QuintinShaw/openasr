@@ -35,7 +35,6 @@ use crate::models::decode_policy_component_registry::{
 };
 use crate::models::ggml_asr_executor::OfflineBatching;
 use crate::models::ggml_family_adapter::GgmlFamilyAdapterSelectionError;
-use crate::models::graph_runtime_config::install_request_inference_threads_override;
 #[cfg(test)]
 use crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source;
 use crate::models::runtime_selection_metadata::selection_metadata_from_gguf;
@@ -5145,9 +5144,6 @@ fn run_dispatch_once(
         decoder_state,
         ..execution_request
     };
-    let _thread_override = install_request_inference_threads_override(
-        execution_request.request_options.inference_threads,
-    );
     let result = dispatch
         .execute_view(&execution_request)
         .map_err(|error| dispatch_error_to_backend(error, execution_context))?;
