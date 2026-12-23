@@ -40,9 +40,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedWeightBindingIdentity,
-    GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena, GgufTensorDataReadError,
-    GgufTensorDataReader,
+    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedWeightBindingIdentity,
+    GgmlLoadedWeightContext, GgufTensorDataReadError, GgufTensorDataReader, StaticWeightBuilder,
+    StaticWeights,
 };
 use crate::nn::conv::{
     Conv1dParams, ConvActivation, ConvBlockSteps, apply_conv_1d_bias_activation,
@@ -501,13 +501,9 @@ impl MossEncoderRuntime {
         // when bound. Only the mel input and the (per-call, always all-zero)
         // attention mask stay genuine graph inputs. Mirrors
         // `qwen::audio_encoder`'s `build_qwen_audio_resident_weights`.
-        let mut arena = self
-            .runner
-            .start_static_tensor_arena(moss_encoder_arena_context_bytes(weights))
-            .map_err(|source| map_graph_error("static_tensor_arena", source))?;
-        let resident = build_moss_encoder_resident_weights(&mut arena, weights, config, loaded)?;
-
-        let mut graph = self.runner.start_graph();
+        let mut owner =
+            build_moss_encoder_resident_weights(&mut self.runner, weights, config, loaded)?;
+        let (resident, mut graph) = owner.start_graph();
 
         let mel_tensor = graph
             .new_tensor_2d_f32(mel_frames, config.n_mels, "moss_enc_mel")
@@ -768,12 +764,8 @@ pub(crate) fn encode_with_layer_taps(
     let head_dim = config.d_model / config.n_heads;
     let output_frames = config.max_source_positions;
 
-    let mut arena = runner
-        .start_static_tensor_arena(moss_encoder_arena_context_bytes(weights))
-        .map_err(|source| map_graph_error("static_tensor_arena", source))?;
-    let resident = build_moss_encoder_resident_weights(&mut arena, weights, config, loaded)?;
-
-    let mut graph = runner.start_graph();
+    let mut owner = build_moss_encoder_resident_weights(runner, weights, config, loaded)?;
+    let (resident, mut graph) = owner.start_graph();
 
     let mel_tensor = graph
         .new_tensor_2d_f32(mel_frames, config.n_mels, "moss_enc_mel")
@@ -990,283 +982,254 @@ struct MossEncoderResidentTensors<'a> {
     layers: Vec<MossEncoderLayerGraphTensors<'a>>,
 }
 
-/// Upper bound on the arena's metadata context: the fixed conv-stem/pos-embd/
-/// out-norm tensors plus the worst-case per-layer tensor count (10 x 1D
-/// norm/bias that always land in the arena + up to 6 x 2D projection when the
-/// pack does not bind them for a zero-copy read). Over-counting only sizes the
-/// (cheap) tensor-overhead context; the real weight bytes land in a
-/// separately sized backend buffer. Mirrors
-/// `qwen::audio_encoder::qwen_audio_encoder_arena_context_bytes`.
-fn moss_encoder_arena_context_bytes(weights: &MossEncoderWeights) -> usize {
-    const FIXED_TENSORS: usize = 8;
-    const MAX_TENSORS_PER_LAYER: usize = 16;
-    let count =
-        FIXED_TENSORS.saturating_add(MAX_TENSORS_PER_LAYER.saturating_mul(weights.layers.len()));
-    GgmlCpuGraphConfig::metadata_context_bytes(count)
+fn vector<'a, 'w>(
+    builder: &mut StaticWeightBuilder<'_, 'w>,
+    values: &'w [f32],
+    step: &'static str,
+) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, MossEncoderError> {
+    Ok(builder
+        .f32(&[values.len()], values, step)
+        .map_err(|source| map_graph_error(step, source))?
+        .as_graph_tensor())
 }
 
-/// Collects `(arena handle, host slice, label)` uploads while every arena
-/// tensor is allocated, then flushes them once. Allocation MUST precede the
-/// arena's first upload (the first `set_*_slice` freezes further creation),
-/// so callers allocate every tensor first and call [`Self::upload`] last.
-/// Mirrors `qwen::audio_encoder`'s `QwenAudioArenaBuilder`.
-struct MossEncoderArenaBuilder<'w> {
-    f32_uploads: Vec<(GgmlStaticTensor, &'w [f32], &'static str)>,
-    f16_uploads: Vec<(GgmlStaticTensor, &'w [u16], &'static str)>,
-}
-
-impl<'w> MossEncoderArenaBuilder<'w> {
-    fn new() -> Self {
-        Self {
-            f32_uploads: Vec::new(),
-            f16_uploads: Vec::new(),
-        }
+fn loaded_or_arena_2d<'a, 'w>(
+    builder: &mut StaticWeightBuilder<'_, 'w>,
+    loaded: Option<&'a GgmlLoadedWeightContext>,
+    tensor: &'w MossProjectionTensor,
+    dims: [usize; 2],
+    step: &'static str,
+) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, MossEncoderError> {
+    if let Some(loaded_tensor) = loaded.and_then(|context| context.tensor(&tensor.name)) {
+        return Ok(loaded_tensor.as_graph_tensor());
     }
-
-    /// A 1D norm/bias, or the fixed positional embedding treated as one flat
-    /// f32 slice: always an f32 arena tensor.
-    fn arena_1d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        values: &'w [f32],
-        step: &'static str,
-    ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, MossEncoderError> {
-        let handle = arena
-            .new_tensor_1d_f32(values.len(), step)
-            .map_err(|source| map_graph_error(step, source))?;
-        self.f32_uploads.push((handle, values, step));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    /// The fixed positional embedding: a 2D f32 arena tensor (constant across
-    /// every chunk, unlike qwen's per-call-derived positional embedding).
-    fn arena_2d_f32<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        values: &'w [f32],
-        ne0: usize,
-        ne1: usize,
-        step: &'static str,
-    ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, MossEncoderError> {
-        let handle = arena
-            .new_tensor_2d_f32(ne0, ne1, step)
-            .map_err(|source| map_graph_error(step, source))?;
-        self.f32_uploads.push((handle, values, step));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    /// A rank-3 conv kernel: always an f16 arena tensor (the conv stem's own
-    /// native storage type; unlike the 2D projections, small enough that
-    /// zero-copy binding buys nothing worth the extra code path).
-    fn arena_3d_f16<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        values: &'w [u16],
-        ne0: usize,
-        ne1: usize,
-        ne2: usize,
-        step: &'static str,
-    ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, MossEncoderError> {
-        let handle = arena
-            .new_tensor_3d_f16(ne0, ne1, ne2, step)
-            .map_err(|source| map_graph_error(step, source))?;
-        self.f16_uploads.push((handle, values, step));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    /// A 2D attention/FFN projection weight: bound zero-copy from the mmap'd
-    /// pack (`loaded`, native f16) when present. `load_moss_encoder_weights_from_reader`
-    /// never materializes a host f32 copy for these, so an unbound tensor
-    /// with an empty `values` means the pack lacks it -- better to error than
-    /// bind an empty buffer. Mirrors `qwen::audio_encoder`'s
-    /// `loaded_or_arena_2d`.
-    fn loaded_or_arena_2d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        loaded: Option<&GgmlLoadedWeightContext>,
-        tensor: &'w MossProjectionTensor,
-        ne0: usize,
-        ne1: usize,
-        step: &'static str,
-    ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, MossEncoderError> {
-        if let Some(loaded_tensor) = loaded.and_then(|context| context.tensor(&tensor.name)) {
-            return Ok(loaded_tensor.as_graph_tensor());
-        }
-        if tensor.values.is_empty() {
-            return Err(MossEncoderError::GraphExecution {
-                reason: format!(
-                    "encoder weight '{}' is neither bound zero-copy nor f32-materialized",
-                    tensor.name
-                ),
-            });
-        }
-        let handle = arena
-            .new_tensor_2d_f32(ne0, ne1, step)
-            .map_err(|source| map_graph_error(step, source))?;
-        self.f32_uploads.push((handle, &tensor.values, step));
-        Ok(arena.graph_tensor(handle))
-    }
-
-    /// Flush every collected upload into the arena's backend buffer. The
-    /// first upload allocates the buffer and freezes further tensor
-    /// creation, so this runs after all allocation.
-    fn upload(self, arena: &mut GgmlStaticTensorArena) -> Result<(), MossEncoderError> {
-        for (handle, values, step) in self.f32_uploads {
-            arena
-                .set_f32_slice(handle, values, step)
-                .map_err(|source| MossEncoderError::GraphExecution {
-                    reason: format!("could not upload arena weight '{step}': {source}"),
-                })?;
-        }
-        for (handle, values, step) in self.f16_uploads {
-            arena
-                .set_f16_bits_slice(handle, values, step)
-                .map_err(|source| MossEncoderError::GraphExecution {
-                    reason: format!("could not upload arena weight '{step}': {source}"),
-                })?;
-        }
-        Ok(())
-    }
-}
-
-/// Allocate every resident encoder weight in the arena and upload it once,
-/// returning the graph-tensor handles the forward graph references. Mirrors
-/// `qwen::audio_encoder`'s `build_qwen_audio_resident_weights`.
-fn build_moss_encoder_resident_weights<'a>(
-    arena: &mut GgmlStaticTensorArena,
-    weights: &MossEncoderWeights,
-    config: MossEncoderConfig,
-    loaded: Option<&GgmlLoadedWeightContext>,
-) -> Result<MossEncoderResidentTensors<'a>, MossEncoderError> {
-    let mut builder = MossEncoderArenaBuilder::new();
-    let ffn_dim = MOSS_ENCODER_FFN_EXPANSION * config.d_model;
-
-    let conv1_weight = builder.arena_3d_f16(
-        arena,
-        &weights.conv1_weight_f16_bits,
-        CONV_KERNEL_SIZE,
-        config.n_mels,
-        config.d_model,
-        "moss_enc_conv1_w",
-    )?;
-    // Conv bias tensors are `[1, d_model]` (ne0=1, ne1=d_model), NOT a flat 1D
-    // `[d_model]`: `ggml_add`'s broadcast against the conv output (ne0=out_len,
-    // ne1=d_model) needs ne0=1 to repeat across `out_len`, and ne1=d_model to
-    // match channel-for-channel -- a 1D tensor would instead broadcast across
-    // channels, corrupting the result. Preserves the original per-call-input
-    // shape exactly (this is a shape-only change, not a math change).
-    let conv1_bias = builder.arena_2d_f32(
-        arena,
-        &weights.conv1_bias,
-        1,
-        config.d_model,
-        "moss_enc_conv1_b",
-    )?;
-    let conv2_weight = builder.arena_3d_f16(
-        arena,
-        &weights.conv2_weight_f16_bits,
-        CONV_KERNEL_SIZE,
-        config.d_model,
-        config.d_model,
-        "moss_enc_conv2_w",
-    )?;
-    let conv2_bias = builder.arena_2d_f32(
-        arena,
-        &weights.conv2_bias,
-        1,
-        config.d_model,
-        "moss_enc_conv2_b",
-    )?;
-    let pos_embd = builder.arena_2d_f32(
-        arena,
-        &weights.pos_embd,
-        config.d_model,
-        config.max_source_positions,
-        "moss_enc_pos_embd",
-    )?;
-    let out_norm_weight = builder.arena_1d(arena, &weights.out_norm_weight, "out_norm_w")?;
-    let out_norm_bias = builder.arena_1d(arena, &weights.out_norm_bias, "out_norm_b")?;
-
-    // Whisper's own `k_proj` carries no bias; a fresh all-zero arena tensor
-    // per layer is the exact no-op the module doc describes, just resident
-    // instead of a per-call graph input.
-    let zero_k_bias = vec![0.0_f32; config.d_model];
-    let mut layers = Vec::with_capacity(weights.layers.len());
-    for layer in &weights.layers {
-        layers.push(MossEncoderLayerGraphTensors {
-            attn_norm_weight: builder.arena_1d(arena, &layer.attn_norm_weight, "attn_norm_w")?,
-            attn_norm_bias: builder.arena_1d(arena, &layer.attn_norm_bias, "attn_norm_b")?,
-            attn_q_weight: builder.loaded_or_arena_2d(
-                arena,
-                loaded,
-                &layer.attn_q_weight,
-                config.d_model,
-                config.d_model,
-                "attn_q_w",
-            )?,
-            attn_q_bias: builder.arena_1d(arena, &layer.attn_q_bias, "attn_q_b")?,
-            attn_k_weight: builder.loaded_or_arena_2d(
-                arena,
-                loaded,
-                &layer.attn_k_weight,
-                config.d_model,
-                config.d_model,
-                "attn_k_w",
-            )?,
-            attn_k_bias: builder.arena_1d(arena, &zero_k_bias, "attn_k_b_zero")?,
-            attn_v_weight: builder.loaded_or_arena_2d(
-                arena,
-                loaded,
-                &layer.attn_v_weight,
-                config.d_model,
-                config.d_model,
-                "attn_v_w",
-            )?,
-            attn_v_bias: builder.arena_1d(arena, &layer.attn_v_bias, "attn_v_b")?,
-            attn_out_weight: builder.loaded_or_arena_2d(
-                arena,
-                loaded,
-                &layer.attn_out_weight,
-                config.d_model,
-                config.d_model,
-                "attn_out_w",
-            )?,
-            attn_out_bias: builder.arena_1d(arena, &layer.attn_out_bias, "attn_out_b")?,
-            ffn_norm_weight: builder.arena_1d(arena, &layer.ffn_norm_weight, "ffn_norm_w")?,
-            ffn_norm_bias: builder.arena_1d(arena, &layer.ffn_norm_bias, "ffn_norm_b")?,
-            ffn_up_weight: builder.loaded_or_arena_2d(
-                arena,
-                loaded,
-                &layer.ffn_up_weight,
-                config.d_model,
-                ffn_dim,
-                "ffn_up_w",
-            )?,
-            ffn_up_bias: builder.arena_1d(arena, &layer.ffn_up_bias, "ffn_up_b")?,
-            ffn_down_weight: builder.loaded_or_arena_2d(
-                arena,
-                loaded,
-                &layer.ffn_down_weight,
-                ffn_dim,
-                config.d_model,
-                "ffn_down_w",
-            )?,
-            ffn_down_bias: builder.arena_1d(arena, &layer.ffn_down_bias, "ffn_down_b")?,
+    if tensor.values.is_empty() {
+        return Err(MossEncoderError::GraphExecution {
+            reason: format!(
+                "encoder weight '{}' is neither bound zero-copy nor f32-materialized",
+                tensor.name
+            ),
         });
     }
+    Ok(builder
+        .f32(&dims, &tensor.values, step)
+        .map_err(|source| map_graph_error(step, source))?
+        .as_graph_tensor())
+}
 
-    builder.upload(arena)?;
+// The owner below owns its uploads, not the zero-copy projections. Keep
+// their mapping borrowed for as long as the returned views can be used.
+fn build_moss_encoder_resident_weights<'a, 'r>(
+    runner: &'r mut GgmlCpuGraphRunner,
+    weights: &MossEncoderWeights,
+    config: MossEncoderConfig,
+    loaded: Option<&'a GgmlLoadedWeightContext>,
+) -> Result<
+    StaticWeights<MossEncoderResidentTensors<'a>, &'r mut GgmlCpuGraphRunner>,
+    MossEncoderError,
+> {
+    // Seven stem/final tensors, plus ten vectors and up to six unbound projections per layer.
+    let count = 7usize.saturating_add(16usize.saturating_mul(weights.layers.len()));
+    // Whisper's k_proj has no bias.
+    let zero_k_bias = vec![0.0_f32; config.d_model];
+    StaticWeights::build(runner, count, map_graph_error, |builder| {
+        let ffn_dim = MOSS_ENCODER_FFN_EXPANSION * config.d_model;
 
-    Ok(MossEncoderResidentTensors {
-        conv1_weight,
-        conv1_bias,
-        conv2_weight,
-        conv2_bias,
-        pos_embd,
-        out_norm_weight,
-        out_norm_bias,
-        layers,
+        let d = config.d_model;
+        let conv1_weight = builder
+            .f16_3d(
+                [CONV_KERNEL_SIZE, config.n_mels, d],
+                &weights.conv1_weight_f16_bits,
+                "moss_enc_conv1_w",
+            )
+            .map_err(|source| map_graph_error("moss_enc_conv1_w", source))?
+            .as_graph_tensor();
+        // [1, d_model] broadcasts each channel's bias over time, not across channels.
+        let conv1_bias = builder
+            .f32(&[1, d], &weights.conv1_bias, "moss_enc_conv1_b")
+            .map_err(|source| map_graph_error("moss_enc_conv1_b", source))?
+            .as_graph_tensor();
+        let conv2_weight = builder
+            .f16_3d(
+                [CONV_KERNEL_SIZE, d, d],
+                &weights.conv2_weight_f16_bits,
+                "moss_enc_conv2_w",
+            )
+            .map_err(|source| map_graph_error("moss_enc_conv2_w", source))?
+            .as_graph_tensor();
+        let conv2_bias = builder
+            .f32(&[1, d], &weights.conv2_bias, "moss_enc_conv2_b")
+            .map_err(|source| map_graph_error("moss_enc_conv2_b", source))?
+            .as_graph_tensor();
+        let pos_embd = builder
+            .f32(
+                &[d, config.max_source_positions],
+                &weights.pos_embd,
+                "moss_enc_pos_embd",
+            )
+            .map_err(|source| map_graph_error("moss_enc_pos_embd", source))?
+            .as_graph_tensor();
+        let out_norm_weight = vector(builder, &weights.out_norm_weight, "out_norm_w")?;
+        let out_norm_bias = vector(builder, &weights.out_norm_bias, "out_norm_b")?;
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        for layer in &weights.layers {
+            layers.push(MossEncoderLayerGraphTensors {
+                attn_norm_weight: vector(builder, &layer.attn_norm_weight, "attn_norm_w")?,
+                attn_norm_bias: vector(builder, &layer.attn_norm_bias, "attn_norm_b")?,
+                attn_q_weight: loaded_or_arena_2d(
+                    builder,
+                    loaded,
+                    &layer.attn_q_weight,
+                    [d, d],
+                    "attn_q_w",
+                )?,
+                attn_q_bias: vector(builder, &layer.attn_q_bias, "attn_q_b")?,
+                attn_k_weight: loaded_or_arena_2d(
+                    builder,
+                    loaded,
+                    &layer.attn_k_weight,
+                    [d, d],
+                    "attn_k_w",
+                )?,
+                attn_k_bias: vector(builder, &zero_k_bias, "attn_k_b_zero")?,
+                attn_v_weight: loaded_or_arena_2d(
+                    builder,
+                    loaded,
+                    &layer.attn_v_weight,
+                    [d, d],
+                    "attn_v_w",
+                )?,
+                attn_v_bias: vector(builder, &layer.attn_v_bias, "attn_v_b")?,
+                attn_out_weight: loaded_or_arena_2d(
+                    builder,
+                    loaded,
+                    &layer.attn_out_weight,
+                    [d, d],
+                    "attn_out_w",
+                )?,
+                attn_out_bias: vector(builder, &layer.attn_out_bias, "attn_out_b")?,
+                ffn_norm_weight: vector(builder, &layer.ffn_norm_weight, "ffn_norm_w")?,
+                ffn_norm_bias: vector(builder, &layer.ffn_norm_bias, "ffn_norm_b")?,
+                ffn_up_weight: loaded_or_arena_2d(
+                    builder,
+                    loaded,
+                    &layer.ffn_up_weight,
+                    [d, ffn_dim],
+                    "ffn_up_w",
+                )?,
+                ffn_up_bias: vector(builder, &layer.ffn_up_bias, "ffn_up_b")?,
+                ffn_down_weight: loaded_or_arena_2d(
+                    builder,
+                    loaded,
+                    &layer.ffn_down_weight,
+                    [ffn_dim, d],
+                    "ffn_down_w",
+                )?,
+                ffn_down_bias: vector(builder, &layer.ffn_down_bias, "ffn_down_b")?,
+            });
+        }
+
+        Ok(MossEncoderResidentTensors {
+            conv1_weight,
+            conv1_bias,
+            conv2_weight,
+            conv2_bias,
+            pos_embd,
+            out_norm_weight,
+            out_norm_bias,
+            layers,
+        })
     })
+}
+
+#[cfg(test)]
+mod resident_weight_tests {
+    use super::*;
+    use crate::ggml_runtime::GgmlCpuGraphConfig;
+
+    const D: usize = 64;
+    const FF: usize = MOSS_ENCODER_FFN_EXPANSION * D;
+
+    fn tiny_weights() -> MossEncoderWeights {
+        let projection = |name: &str, len| MossProjectionTensor {
+            name: name.into(),
+            values: vec![0.; len],
+        };
+        let mut layer = MossEncoderLayerWeights {
+            attn_norm_weight: vec![1.; D],
+            attn_norm_bias: vec![0.; D],
+            attn_q_weight: projection("q", D * D),
+            attn_q_bias: vec![0.; D],
+            attn_k_weight: projection("k", D * D),
+            attn_v_weight: projection("v", D * D),
+            attn_v_bias: vec![0.; D],
+            attn_out_weight: projection("out", D * D),
+            attn_out_bias: vec![0.; D],
+            ffn_norm_weight: vec![1.; D],
+            ffn_norm_bias: vec![0.; D],
+            ffn_up_weight: projection("up", D * FF),
+            ffn_up_bias: vec![0.; FF],
+            ffn_down_weight: projection("down", FF * D),
+            ffn_down_bias: vec![0.; D],
+        };
+        layer.ffn_up_bias[0] = 4.;
+        layer.ffn_down_weight.values[0] = 2.;
+        let mut weights = MossEncoderWeights {
+            conv1_weight_f16_bits: vec![0; CONV_KERNEL_SIZE * D],
+            conv1_bias: vec![0.; D],
+            conv2_weight_f16_bits: vec![0; CONV_KERNEL_SIZE * D * D],
+            conv2_bias: vec![0.; D],
+            pos_embd: vec![0.; 2 * D],
+            layers: vec![layer],
+            out_norm_weight: vec![1.; D],
+            out_norm_bias: vec![0.; D],
+        };
+        // Unit F16 center taps pass the first mel channel through both convolutions.
+        weights.conv1_weight_f16_bits[1] = 0x3c00;
+        weights.conv2_weight_f16_bits[1] = 0x3c00;
+        weights.pos_embd[D + 1] = 3.;
+        weights
+    }
+
+    fn run(weights: &MossEncoderWeights) -> Result<MossEncoderTapDump, MossEncoderError> {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        encode_with_layer_taps(
+            &mut runner,
+            None,
+            weights,
+            MossEncoderConfig {
+                n_layers: 1,
+                d_model: D,
+                n_heads: 1,
+                n_mels: 1,
+                max_source_positions: 2,
+            },
+            &[4., 0., 0., 0.],
+            4,
+        )
+    }
+
+    #[test]
+    fn encode_with_layer_taps_uses_f16_stem_and_f32_projection() {
+        let taps = run(&tiny_weights()).unwrap();
+        assert!((taps.subsample_rows[0] - 4.).abs() < 0.01);
+        assert_eq!(taps.subsample_rows[D + 1], 3.);
+        assert_eq!(taps.layer_rows.len(), 1);
+        // Zero attention leaves the residual plus 2 * GELU(4) in channel zero.
+        assert!((taps.layer_rows[0][0] - 12.).abs() < 0.01);
+        assert!((taps.layer_rows[0][D] - 8.).abs() < 0.01);
+        assert!((taps.encoder_out_rows[0] - ((D - 1) as f32).sqrt()).abs() < 0.01);
+    }
+
+    #[test]
+    fn encode_with_layer_taps_rejects_missing_projection() {
+        let mut weights = tiny_weights();
+        weights.layers[0].ffn_down_weight.values.clear();
+        assert!(
+            matches!(run(&weights), Err(MossEncoderError::GraphExecution { reason }) if reason == "encoder weight 'down' is neither bound zero-copy nor f32-materialized")
+        );
+    }
 }
 
 #[cfg(test)]

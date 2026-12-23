@@ -17,6 +17,7 @@ pub(crate) mod joint_decode;
 pub(crate) mod language;
 pub mod package_import;
 pub(crate) mod runtime_contract;
+mod weights;
 
 pub use package_import::{
     DolphinImportRequest, DolphinImportResult, DolphinLanguageScheme, DolphinQuantizationMode,

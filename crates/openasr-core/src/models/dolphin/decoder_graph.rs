@@ -32,10 +32,11 @@
 //! the public surface is dead in a plain lib build until then.
 #![allow(dead_code)]
 
+use super::weights::{WeightBuilder, WeightError};
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
-    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlMatmulPrecision, GgmlStaticTensor,
-    GgmlStaticTensorArena,
+    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlMatmulPrecision, GgmlStaticTensor, StaticWeightBuilder,
+    StaticWeights,
 };
 use crate::nn::attn::{
     AttentionHeadLayout, AttentionReshapeSteps, AttentionValueMergeSteps,
@@ -55,14 +56,8 @@ const DOLPHIN_DECODER_GRAPH_NODE_CAPACITY: usize = 16_384;
 pub(crate) enum DolphinDecoderError {
     #[error("dolphin decoder shape error: {reason}")]
     Shape { reason: String },
-    #[error("dolphin decoder missing weight tensor '{name}'")]
-    MissingWeight { name: String },
-    #[error("dolphin decoder weight '{name}' has {actual} values, expected {expected}")]
-    WeightLen {
-        name: String,
-        expected: usize,
-        actual: usize,
-    },
+    #[error("dolphin decoder {0}")]
+    Weight(#[from] WeightError),
     #[error("dolphin decoder GGML backend failed at {stage}: {source}")]
     Ggml {
         stage: &'static str,
@@ -167,134 +162,6 @@ impl DolphinDecoderOutput {
 // etc. below) is untouched, so this is a pure execution-strategy change: same
 // ops, same numbers, golden-identical output.
 
-enum PendingUpload<'p> {
-    F32(GgmlStaticTensor, &'p [f32], &'static str),
-    Native(GgmlStaticTensor, &'p [u8], &'static str),
-}
-
-struct StaticWeightBuilder<'p> {
-    provider: &'p dyn DolphinWeightProvider,
-    uploads: Vec<PendingUpload<'p>>,
-}
-
-impl<'p> StaticWeightBuilder<'p> {
-    fn new(provider: &'p dyn DolphinWeightProvider, tensor_count: usize) -> Self {
-        Self {
-            provider,
-            uploads: Vec::with_capacity(tensor_count),
-        }
-    }
-
-    fn fetch(&self, name: &str, expected: usize) -> Result<&'p [f32], DolphinDecoderError> {
-        let data =
-            self.provider
-                .tensor(name)
-                .ok_or_else(|| DolphinDecoderError::MissingWeight {
-                    name: name.to_string(),
-                })?;
-        if data.len() != expected {
-            return Err(DolphinDecoderError::WeightLen {
-                name: name.to_string(),
-                expected,
-                actual: data.len(),
-            });
-        }
-        Ok(data)
-    }
-
-    /// A 1-D weight (bias / LayerNorm gamma-beta).
-    fn w1(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        len: usize,
-    ) -> Result<GgmlStaticTensor, DolphinDecoderError> {
-        let data = self.fetch(name, len)?;
-        let tensor = arena
-            .new_tensor_1d_f32(len, "dolphin_dec_weight")
-            .map_err(ggml_err("weight_alloc_1d"))?;
-        self.uploads
-            .push(PendingUpload::F32(tensor, data, "dolphin_dec_weight"));
-        Ok(tensor)
-    }
-
-    /// A 2-D `.weight` matmul operand bound as ggml `[ne0=in, ne1=out]` for
-    /// `mul_mat(w, x)`. When the provider keeps this weight quantized/f16
-    /// (`native_weight`) it is bound at its stored ggml type with the raw block
-    /// bytes uploaded verbatim (stays quantized in the backend buffer, fed to
-    /// `mul_mat`'s quantized-lhs path); otherwise it falls back to the f32 bind.
-    /// NOT for the token embedding -- that is a `get_rows` operand and must stay
-    /// f32 (see [`w2_embedding`]).
-    fn w2(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-    ) -> Result<GgmlStaticTensor, DolphinDecoderError> {
-        if let Some(native) = self.provider.native_weight(name) {
-            let tensor = arena
-                .new_matmul_weight_2d_typed(ne0, ne1, native.ggml_type, "dolphin_dec_weight")
-                .map_err(ggml_err("weight_alloc_2d_native"))?;
-            self.uploads.push(PendingUpload::Native(
-                tensor,
-                native.bytes,
-                "dolphin_dec_weight",
-            ));
-            return Ok(tensor);
-        }
-        let data = self.fetch(name, ne0 * ne1)?;
-        let tensor = arena
-            .new_tensor_2d_f32(ne0, ne1, "dolphin_dec_weight")
-            .map_err(ggml_err("weight_alloc_2d"))?;
-        self.uploads
-            .push(PendingUpload::F32(tensor, data, "dolphin_dec_weight"));
-        Ok(tensor)
-    }
-
-    /// The token embedding table `decoder.embed.0.weight`, always bound f32
-    /// regardless of how the pack stored it: it is consumed by `ggml_get_rows`
-    /// (row lookup), which only accepts f32/f16 embeddings, never a block-quant
-    /// tensor. Keeping it f32 also matches the invariant that only rank-2 `.weight`
-    /// *matmul* operands go native.
-    fn w2_embedding(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-    ) -> Result<GgmlStaticTensor, DolphinDecoderError> {
-        let data = self.fetch(name, ne0 * ne1)?;
-        let tensor = arena
-            .new_tensor_2d_f32(ne0, ne1, "dolphin_dec_weight")
-            .map_err(ggml_err("weight_alloc_2d"))?;
-        self.uploads
-            .push(PendingUpload::F32(tensor, data, "dolphin_dec_weight"));
-        Ok(tensor)
-    }
-
-    /// The full `[1, max_positions, d_model]` absolute sinusoidal position
-    /// table, uploaded once at its baked length. Per-call decode takes a
-    /// contiguous leading view of the first `tokens` rows (see
-    /// [`DolphinDecoderRescoreRuntime::decode_prompt_logits`]) instead of this
-    /// builder re-slicing and re-uploading a `positions`-sized copy every call.
-    fn pos_full(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        d_model: usize,
-        max_positions: usize,
-    ) -> Result<GgmlStaticTensor, DolphinDecoderError> {
-        let data = self.fetch(name, d_model * max_positions)?;
-        let tensor = arena
-            .new_tensor_2d_f32(d_model, max_positions, "dolphin_dec_weight")
-            .map_err(ggml_err("weight_alloc_pos"))?;
-        self.uploads
-            .push(PendingUpload::F32(tensor, data, "dolphin_dec_weight"));
-        Ok(tensor)
-    }
-}
-
 struct LinearWeights<'a> {
     weight: GgmlCpuTensor<'a>,
     bias: GgmlCpuTensor<'a>,
@@ -323,9 +190,9 @@ struct DecoderLayerWeights<'a> {
 
 /// Static (arena-resident) counterpart of [`LinearWeights`] / [`NormWeights`] /
 /// [`DecoderLayerWeights`]: same shapes, but the tensors live in the runtime's
-/// persistent [`GgmlStaticTensorArena`] instead of a per-call transient graph.
+/// persistent [`crate::ggml_runtime::GgmlStaticTensorArena`] instead of a per-call transient graph.
 /// `to_transient` reborrows each field into the current call's graph lifetime
-/// via [`GgmlStaticTensorArena::graph_tensor`] (mirrors `cohere::decoder_graph`).
+/// via [`GgmlStaticTensor::as_graph_tensor`] (mirrors `cohere::decoder_graph`).
 #[derive(Clone, Copy)]
 struct LinearStaticWeights {
     weight: GgmlStaticTensor,
@@ -333,10 +200,10 @@ struct LinearStaticWeights {
 }
 
 impl LinearStaticWeights {
-    fn to_transient<'a>(self, arena: &GgmlStaticTensorArena) -> LinearWeights<'a> {
+    fn to_transient<'a>(self) -> LinearWeights<'a> {
         LinearWeights {
-            weight: arena.graph_tensor(self.weight),
-            bias: arena.graph_tensor(self.bias),
+            weight: self.weight.as_graph_tensor(),
+            bias: self.bias.as_graph_tensor(),
         }
     }
 }
@@ -348,10 +215,10 @@ struct NormStaticWeights {
 }
 
 impl NormStaticWeights {
-    fn to_transient<'a>(self, arena: &GgmlStaticTensorArena) -> NormWeights<'a> {
+    fn to_transient<'a>(self) -> NormWeights<'a> {
         NormWeights {
-            weight: arena.graph_tensor(self.weight),
-            bias: arena.graph_tensor(self.bias),
+            weight: self.weight.as_graph_tensor(),
+            bias: self.bias.as_graph_tensor(),
         }
     }
 }
@@ -374,29 +241,28 @@ struct DecoderLayerStaticWeights {
 }
 
 impl DecoderLayerStaticWeights {
-    fn to_transient<'a>(self, arena: &GgmlStaticTensorArena) -> DecoderLayerWeights<'a> {
+    fn to_transient<'a>(self) -> DecoderLayerWeights<'a> {
         DecoderLayerWeights {
-            norm1: self.norm1.to_transient(arena),
-            self_q: self.self_q.to_transient(arena),
-            self_k: self.self_k.to_transient(arena),
-            self_v: self.self_v.to_transient(arena),
-            self_o: self.self_o.to_transient(arena),
-            norm2: self.norm2.to_transient(arena),
-            src_q: self.src_q.to_transient(arena),
-            src_k: self.src_k.to_transient(arena),
-            src_v: self.src_v.to_transient(arena),
-            src_o: self.src_o.to_transient(arena),
-            norm3: self.norm3.to_transient(arena),
-            ff_w1: self.ff_w1.to_transient(arena),
-            ff_w2: self.ff_w2.to_transient(arena),
+            norm1: self.norm1.to_transient(),
+            self_q: self.self_q.to_transient(),
+            self_k: self.self_k.to_transient(),
+            self_v: self.self_v.to_transient(),
+            self_o: self.self_o.to_transient(),
+            norm2: self.norm2.to_transient(),
+            src_q: self.src_q.to_transient(),
+            src_k: self.src_k.to_transient(),
+            src_v: self.src_v.to_transient(),
+            src_o: self.src_o.to_transient(),
+            norm3: self.norm3.to_transient(),
+            ff_w1: self.ff_w1.to_transient(),
+            ff_w2: self.ff_w2.to_transient(),
         }
     }
 }
 
 struct DecoderStaticWeights {
     token_embed: GgmlStaticTensor,
-    /// Full `[d_model, max_positions]` absolute position table (see
-    /// [`StaticWeightBuilder::pos_full`]); sliced per call via a graph view.
+    /// Full `[d_model, max_positions]` table; sliced per call via a graph view.
     pos_emb_full: GgmlStaticTensor,
     layers: Vec<DecoderLayerStaticWeights>,
     after_norm: NormStaticWeights,
@@ -405,33 +271,30 @@ struct DecoderStaticWeights {
 }
 
 fn build_linear_static_weights(
-    arena: &GgmlStaticTensorArena,
-    builder: &mut StaticWeightBuilder<'_>,
+    builder: &mut WeightBuilder<'_, '_, '_>,
     prefix: &str,
     d_in: usize,
     d_out: usize,
 ) -> Result<LinearStaticWeights, DolphinDecoderError> {
     Ok(LinearStaticWeights {
-        weight: builder.w2(arena, &format!("{prefix}.weight"), d_in, d_out)?,
-        bias: builder.w1(arena, &format!("{prefix}.bias"), d_out)?,
+        weight: builder.w2(&format!("{prefix}.weight"), d_in, d_out)?,
+        bias: builder.w1(&format!("{prefix}.bias"), d_out)?,
     })
 }
 
 fn build_norm_static_weights(
-    arena: &GgmlStaticTensorArena,
-    builder: &mut StaticWeightBuilder<'_>,
+    builder: &mut WeightBuilder<'_, '_, '_>,
     prefix: &str,
     d: usize,
 ) -> Result<NormStaticWeights, DolphinDecoderError> {
     Ok(NormStaticWeights {
-        weight: builder.w1(arena, &format!("{prefix}.weight"), d)?,
-        bias: builder.w1(arena, &format!("{prefix}.bias"), d)?,
+        weight: builder.w1(&format!("{prefix}.weight"), d)?,
+        bias: builder.w1(&format!("{prefix}.bias"), d)?,
     })
 }
 
 fn build_layer_static_weights(
-    arena: &GgmlStaticTensorArena,
-    builder: &mut StaticWeightBuilder<'_>,
+    builder: &mut WeightBuilder<'_, '_, '_>,
     config: &DolphinDecoderConfig,
     index: usize,
 ) -> Result<DecoderLayerStaticWeights, DolphinDecoderError> {
@@ -439,19 +302,19 @@ fn build_layer_static_weights(
     let ffn = config.ffn_units;
     let p = |suffix: &str| format!("decoder.decoders.{index}.{suffix}");
     Ok(DecoderLayerStaticWeights {
-        norm1: build_norm_static_weights(arena, builder, &p("norm1"), d)?,
-        self_q: build_linear_static_weights(arena, builder, &p("self_attn.linear_q"), d, d)?,
-        self_k: build_linear_static_weights(arena, builder, &p("self_attn.linear_k"), d, d)?,
-        self_v: build_linear_static_weights(arena, builder, &p("self_attn.linear_v"), d, d)?,
-        self_o: build_linear_static_weights(arena, builder, &p("self_attn.linear_out"), d, d)?,
-        norm2: build_norm_static_weights(arena, builder, &p("norm2"), d)?,
-        src_q: build_linear_static_weights(arena, builder, &p("src_attn.linear_q"), d, d)?,
-        src_k: build_linear_static_weights(arena, builder, &p("src_attn.linear_k"), d, d)?,
-        src_v: build_linear_static_weights(arena, builder, &p("src_attn.linear_v"), d, d)?,
-        src_o: build_linear_static_weights(arena, builder, &p("src_attn.linear_out"), d, d)?,
-        norm3: build_norm_static_weights(arena, builder, &p("norm3"), d)?,
-        ff_w1: build_linear_static_weights(arena, builder, &p("feed_forward.w_1"), d, ffn)?,
-        ff_w2: build_linear_static_weights(arena, builder, &p("feed_forward.w_2"), ffn, d)?,
+        norm1: build_norm_static_weights(builder, &p("norm1"), d)?,
+        self_q: build_linear_static_weights(builder, &p("self_attn.linear_q"), d, d)?,
+        self_k: build_linear_static_weights(builder, &p("self_attn.linear_k"), d, d)?,
+        self_v: build_linear_static_weights(builder, &p("self_attn.linear_v"), d, d)?,
+        self_o: build_linear_static_weights(builder, &p("self_attn.linear_out"), d, d)?,
+        norm2: build_norm_static_weights(builder, &p("norm2"), d)?,
+        src_q: build_linear_static_weights(builder, &p("src_attn.linear_q"), d, d)?,
+        src_k: build_linear_static_weights(builder, &p("src_attn.linear_k"), d, d)?,
+        src_v: build_linear_static_weights(builder, &p("src_attn.linear_v"), d, d)?,
+        src_o: build_linear_static_weights(builder, &p("src_attn.linear_out"), d, d)?,
+        norm3: build_norm_static_weights(builder, &p("norm3"), d)?,
+        ff_w1: build_linear_static_weights(builder, &p("feed_forward.w_1"), d, ffn)?,
+        ff_w2: build_linear_static_weights(builder, &p("feed_forward.w_2"), ffn, d)?,
     })
 }
 
@@ -464,12 +327,6 @@ fn build_layer_static_weights(
 /// decode_nbest_prompt_logits`], uploaded once per utterance.
 const DOLPHIN_DECODER_ARENA_TENSORS_PER_LAYER: usize = 26;
 const DOLPHIN_DECODER_ARENA_FIXED_TENSORS: usize = 6;
-
-fn dolphin_decoder_arena_context_bytes(num_layers: usize) -> usize {
-    let tensor_count = DOLPHIN_DECODER_ARENA_FIXED_TENSORS
-        .saturating_add(DOLPHIN_DECODER_ARENA_TENSORS_PER_LAYER.saturating_mul(num_layers));
-    GgmlCpuGraphConfig::metadata_context_bytes(tensor_count)
-}
 
 // --- graph ops -------------------------------------------------------------
 
@@ -706,7 +563,7 @@ fn dolphin_decoder_runner_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphCo
 
 /// Build-once/run-many Dolphin decoder runtime for attention rescoring.
 /// [`Self::new`] loads every decoder weight tensor into a persistent
-/// [`GgmlStaticTensorArena`] exactly once; the runtime is then reusable
+/// [`crate::ggml_runtime::GgmlStaticTensorArena`] exactly once; the runtime is then reusable
 /// across utterances (the executor caches it per `(pack, backend)`), and
 /// [`Self::decode_nbest_prompt_logits`] teacher-forces a whole CTC n-best in
 /// a single fused graph per utterance. Owns a dedicated
@@ -714,10 +571,8 @@ fn dolphin_decoder_runner_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphCo
 /// backend buffer and the per-call transient graphs agree on the same backend
 /// instance.
 pub(crate) struct DolphinDecoderRescoreRuntime {
-    runner: GgmlCpuGraphRunner,
-    arena: GgmlStaticTensorArena,
+    resident: StaticWeights<DecoderStaticWeights>,
     config: DolphinDecoderConfig,
-    weights: DecoderStaticWeights,
     matmul_precision: GgmlMatmulPrecision,
 }
 
@@ -734,7 +589,7 @@ impl DolphinDecoderRescoreRuntime {
             .and_then(|layers| layers.checked_add(DOLPHIN_DECODER_ARENA_FIXED_TENSORS))
             .ok_or_else(|| "dolphin decoder upload count overflowed".to_string())?;
         let upload_descriptors = upload_count
-            .checked_mul(std::mem::size_of::<PendingUpload<'static>>())
+            .checked_mul(StaticWeightBuilder::UPLOAD_BYTES)
             .ok_or_else(|| "dolphin decoder upload descriptor quote overflowed".to_string())?;
         let peak = retained
             .checked_add(upload_descriptors)
@@ -749,7 +604,10 @@ impl DolphinDecoderRescoreRuntime {
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        bytes.add_vec(&self.weights.layers, "dolphin decoder layer handles")?;
+        bytes.add_vec(
+            &self.resident.tensors().layers,
+            "dolphin decoder layer handles",
+        )?;
         Ok(bytes.finish())
     }
 
@@ -770,59 +628,51 @@ impl DolphinDecoderRescoreRuntime {
         let d = config.d_model;
         let runner = GgmlCpuGraphRunner::new(dolphin_decoder_runner_config(backend))
             .map_err(ggml_err("runner_init"))?;
-        let arena = runner
-            .start_static_tensor_arena(dolphin_decoder_arena_context_bytes(config.num_layers))
-            .map_err(ggml_err("static_tensor_arena"))?;
-
-        // Phase A: create every weight tensor (must precede the arena's first
-        // buffer alloc, which freezes further creation).
-        let upload_count = DOLPHIN_DECODER_ARENA_TENSORS_PER_LAYER
+        let count = DOLPHIN_DECODER_ARENA_TENSORS_PER_LAYER
             .saturating_mul(config.num_layers)
             .saturating_add(DOLPHIN_DECODER_ARENA_FIXED_TENSORS);
-        let mut builder = StaticWeightBuilder::new(provider, upload_count);
-        let token_embed =
-            builder.w2_embedding(&arena, "decoder.embed.0.weight", d, config.vocab_size)?;
-        let pos_emb_full =
-            builder.pos_full(&arena, "decoder.embed.1.pe", d, config.max_positions)?;
-        let mut layers = Vec::with_capacity(config.num_layers);
-        for index in 0..config.num_layers {
-            layers.push(build_layer_static_weights(
-                &arena,
-                &mut builder,
-                config,
-                index,
-            )?);
-        }
-        let after_norm = build_norm_static_weights(&arena, &mut builder, "decoder.after_norm", d)?;
-        let output_weight =
-            builder.w2(&arena, "decoder.output_layer.weight", d, config.vocab_size)?;
-        let output_bias = builder.w1(&arena, "decoder.output_layer.bias", config.vocab_size)?;
-
-        // Phase B: upload every weight exactly once.
-        let mut arena = arena;
-        for upload in &builder.uploads {
-            match upload {
-                PendingUpload::F32(tensor, data, name) => arena
-                    .set_f32_slice(*tensor, data, name)
-                    .map_err(ggml_err("upload_weight"))?,
-                PendingUpload::Native(tensor, bytes, name) => arena
-                    .set_bytes_slice(*tensor, bytes, name)
-                    .map_err(ggml_err("upload_weight_native"))?,
-            }
-        }
-
-        Ok(Self {
+        let resident = StaticWeights::build(
             runner,
-            arena,
-            config: *config,
-            weights: DecoderStaticWeights {
-                token_embed,
-                pos_emb_full,
-                layers,
-                after_norm,
-                output_weight,
-                output_bias,
+            count,
+            |stage, source| DolphinDecoderError::Ggml { stage, source },
+            |uploads| {
+                let mut builder = WeightBuilder {
+                    uploads,
+                    provider,
+                    label: "dolphin_dec_weight",
+                };
+                // get_rows consumes an f32 embedding, not a native matmul weight.
+                let token_embed = builder.f32(
+                    "decoder.embed.0.weight",
+                    &[d, config.vocab_size],
+                    "weight_alloc_2d",
+                )?;
+                let pos_emb_full = builder.f32(
+                    "decoder.embed.1.pe",
+                    &[d, config.max_positions],
+                    "weight_alloc_pos",
+                )?;
+                let mut layers = Vec::with_capacity(config.num_layers);
+                for index in 0..config.num_layers {
+                    layers.push(build_layer_static_weights(&mut builder, config, index)?);
+                }
+                let after_norm = build_norm_static_weights(&mut builder, "decoder.after_norm", d)?;
+                let output_weight =
+                    builder.w2("decoder.output_layer.weight", d, config.vocab_size)?;
+                let output_bias = builder.w1("decoder.output_layer.bias", config.vocab_size)?;
+                Ok(DecoderStaticWeights {
+                    token_embed,
+                    pos_emb_full,
+                    layers,
+                    after_norm,
+                    output_weight,
+                    output_bias,
+                })
             },
+        )?;
+        Ok(Self {
+            resident,
+            config: *config,
             matmul_precision,
         })
     }
@@ -895,8 +745,7 @@ impl DolphinDecoderRescoreRuntime {
             }
         }
 
-        let arena = &self.arena;
-        let mut graph = self.runner.start_graph();
+        let (resident, mut graph) = self.resident.start_graph();
 
         // Transient inputs: the encoder memory (one per utterance) plus each
         // prompt's token ids (i32) and causal mask (f32). Weights are
@@ -908,11 +757,10 @@ impl DolphinDecoderRescoreRuntime {
 
         // Shared per-layer cross-attention K/V heads, projected once from the
         // encoder memory and consumed by every prompt chain below.
-        let layer_transients: Vec<DecoderLayerWeights<'_>> = self
-            .weights
+        let layer_transients: Vec<DecoderLayerWeights<'_>> = resident
             .layers
             .iter()
-            .map(|layer| layer.to_transient(arena))
+            .map(|layer| layer.to_transient())
             .collect();
         let mut cross_heads = Vec::with_capacity(layer_transients.len());
         for layer in &layer_transients {
@@ -926,7 +774,7 @@ impl DolphinDecoderRescoreRuntime {
             )?);
         }
 
-        let after_norm = self.weights.after_norm.to_transient(arena);
+        let after_norm = resident.after_norm.to_transient();
         let row_stride = d * std::mem::size_of::<f32>();
         let mut prompt_inputs = Vec::with_capacity(prompts.len());
         let mut logits_outputs = Vec::with_capacity(prompts.len());
@@ -943,14 +791,14 @@ impl DolphinDecoderRescoreRuntime {
             // encoding, the latter a contiguous leading view (rows `0..tokens`)
             // of the arena's full position table -- no re-upload, no re-slice.
             let token_state = graph
-                .get_rows(arena.graph_tensor(self.weights.token_embed), token_ids)
+                .get_rows(resident.token_embed.as_graph_tensor(), token_ids)
                 .map_err(ggml_err("embed_get_rows"))?;
             let scaled = graph
                 .scale(token_state, (d as f32).sqrt())
                 .map_err(ggml_err("embed_xscale"))?;
             let pos_view = graph
                 .view_2d(
-                    arena.graph_tensor(self.weights.pos_emb_full),
+                    resident.pos_emb_full.as_graph_tensor(),
                     d,
                     tokens,
                     row_stride,
@@ -979,13 +827,13 @@ impl DolphinDecoderRescoreRuntime {
             )?;
             let logits = graph
                 .mul_mat_with_precision(
-                    arena.graph_tensor(self.weights.output_weight),
+                    resident.output_weight.as_graph_tensor(),
                     normed,
                     matmul_precision,
                 )
                 .map_err(ggml_err("output_layer"))?;
             let logits = graph
-                .add(logits, arena.graph_tensor(self.weights.output_bias))
+                .add(logits, resident.output_bias.as_graph_tensor())
                 .map_err(ggml_err("output_layer_bias"))?;
             graph.set_output(logits).map_err(ggml_err("set_output"))?;
             prompt_inputs.push((token_ids, causal_mask));

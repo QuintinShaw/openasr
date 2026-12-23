@@ -20,6 +20,7 @@ mod kv_element;
 mod package_probe;
 mod runtime_preflight;
 mod runtime_source;
+mod static_weights;
 
 /// Engine-wide GGUF header safety envelope. These are format/resource limits,
 /// not model-context limits; tensor payload bytes remain governed by the
@@ -195,3 +196,4 @@ pub use runtime_source::{
     GgmlRuntimeSource, GgmlRuntimeSourcePathError, validate_ggml_runtime_source_path,
 };
 pub(crate) use runtime_source::{resolve_content_id, unreadable_content_id};
+pub(crate) use static_weights::{StaticWeightBuilder, StaticWeights};
