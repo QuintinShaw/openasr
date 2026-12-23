@@ -1081,7 +1081,7 @@ impl GgmlCpuGraphConfig {
     }
 
     fn validate_thread_count(n_threads: usize) -> Option<usize> {
-        (n_threads > 0 && c_int::try_from(n_threads).is_ok()).then_some(n_threads)
+        validate_cpu_thread_count(n_threads).ok().map(|_| n_threads)
     }
 
     /// Narrowed to this module: every caller outside `ggml_runtime` must go
@@ -1828,7 +1828,7 @@ pub enum GgmlCpuGraphError {
     InvalidGraphSize,
     #[error("ggml cpu graph thread count must be positive")]
     InvalidThreadCount,
-    #[error("ggml cpu graph thread count exceeds ggml int boundary: n_threads={n_threads}")]
+    #[error("ggml cpu graph thread count exceeds ggml threadpool limit: n_threads={n_threads}")]
     ThreadCountOutOfRange { n_threads: usize },
     #[error("ggml cpu graph context initialization failed (bytes={context_bytes})")]
     ContextInitFailed { context_bytes: usize },
@@ -2020,7 +2020,47 @@ pub enum GgmlCpuGraphError {
     Canceled,
 }
 
+// Mirrors GGML_DEFAULT_N_THREADS and GGML_MAX_N_THREADS in ggml.h.
+const GGML_DEFAULT_N_THREADS: usize = 4;
+const GGML_MAX_N_THREADS: usize = 512;
+
+/// One CPU backend per runner, including scheduler fallbacks. Persistent
+/// sessions can outlive the runner and alternate with transient builders, so
+/// they must share the last successful setting, not snapshot it per graph.
+struct CpuThreadBudget {
+    cpu: GgmlBackendGuard,
+    #[cfg(target_os = "macos")]
+    accelerators: Vec<GgmlBackendGuard>,
+    baseline: Cell<usize>,
+    applied: Cell<usize>,
+    #[cfg(test)]
+    setter_calls: Cell<usize>,
+}
+
+impl CpuThreadBudget {
+    fn apply_for_compute(&self) -> Result<(), GgmlCpuGraphError> {
+        let threads = crate::models::graph_runtime_config::request_inference_threads_override()
+            .unwrap_or_else(|| self.baseline.get());
+        self.apply(threads)
+    }
+
+    fn apply(&self, threads: usize) -> Result<(), GgmlCpuGraphError> {
+        if self.applied.get() != threads {
+            self.cpu.set_n_threads(threads)?;
+            #[cfg(test)]
+            self.setter_calls.set(self.setter_calls.get() + 1);
+            #[cfg(target_os = "macos")]
+            for accelerator in &self.accelerators {
+                accelerator.set_n_threads_if_supported(threads)?;
+            }
+            self.applied.set(threads);
+        }
+        Ok(())
+    }
+}
+
 pub struct GgmlCpuGraphRunner {
+    cpu_threads: Option<Rc<CpuThreadBudget>>,
     /// `no_alloc` metadata buffer used by `start_graph`. Allocated lazily on
     /// the first `start_graph` so persistent-session and arena-only runners
     /// never commit a second full cgraph metadata arena. Parked again while a
@@ -2941,6 +2981,8 @@ pub(crate) enum GgmlCpuGraphOutputValue {
 }
 
 pub(crate) struct GgmlCpuGraphBuilder<'a> {
+    scheduler_planned_threads: usize,
+    cpu_threads: Option<Rc<CpuThreadBudget>>,
     context: NonNull<c_void>,
     backend: NonNull<c_void>,
     backend_kind: GgmlCpuGraphBackend,
@@ -3232,24 +3274,18 @@ impl GgmlCpuGraphRunner {
         // or execute CPU work before telemetry can reject the attempt).
         let use_scheduler = config.use_scheduler && scheduler_allows_cpu;
 
-        let mut backend = match config.backend {
+        let backend = match config.backend {
             GgmlCpuGraphBackend::Cpu => GgmlBackendGuard::cpu()?,
             GgmlCpuGraphBackend::Metal => GgmlBackendGuard::metal()?,
             GgmlCpuGraphBackend::Gpu => GgmlBackendGuard::gpu()?,
         };
-        if matches!(config.backend, GgmlCpuGraphBackend::Cpu)
-            && let Some(n_threads) = config.n_threads
-        {
-            backend.set_n_threads(n_threads)?;
-        }
-
         let cpu_accelerator_policy = if scheduler_allows_cpu {
             GgmlCpuGraphConfig::resolve_runtime_cpu_accelerator_policy(config.backend)
         } else {
             GgmlCpuGraphCpuAcceleratorPolicy::Disabled
         };
         let scheduler_accel_backends = if use_scheduler {
-            GgmlBackendGuard::accelerators(config.n_threads, cpu_accelerator_policy)
+            GgmlBackendGuard::accelerators(cpu_accelerator_policy)
         } else {
             Vec::new()
         };
@@ -3262,12 +3298,28 @@ impl GgmlCpuGraphRunner {
                 GgmlCpuGraphBackend::Metal | GgmlCpuGraphBackend::Gpu
             )
         {
-            let mut cpu = GgmlBackendGuard::cpu()?;
-            if let Some(n_threads) = config.n_threads {
-                cpu.set_n_threads(n_threads)?;
-            }
-            scheduler_cpu_fallback = Some(cpu);
+            scheduler_cpu_fallback = Some(GgmlBackendGuard::cpu()?);
         }
+        let cpu_threads = if let Some(cpu) = scheduler_cpu_fallback
+            .as_ref()
+            .or_else(|| (config.backend == GgmlCpuGraphBackend::Cpu).then_some(&backend))
+        {
+            let baseline = config.n_threads.unwrap_or(GGML_DEFAULT_N_THREADS);
+            validate_cpu_thread_count(baseline)?;
+            let budget = Rc::new(CpuThreadBudget {
+                cpu: cpu.clone(),
+                #[cfg(target_os = "macos")]
+                accelerators: scheduler_accel_backends.clone(),
+                baseline: Cell::new(baseline),
+                applied: Cell::new(GGML_DEFAULT_N_THREADS),
+                #[cfg(test)]
+                setter_calls: Cell::new(0),
+            });
+            budget.apply_for_compute()?;
+            Some(budget)
+        } else {
+            None
+        };
         let scheduler = if use_scheduler {
             Some(build_graph_scheduler(
                 config.backend,
@@ -3336,6 +3388,7 @@ impl GgmlCpuGraphRunner {
         Ok(Self {
             context: None,
             context_bytes: config.context_bytes,
+            cpu_threads,
             backend,
             backend_kind: config.backend,
             backend_name,
@@ -3352,6 +3405,11 @@ impl GgmlCpuGraphRunner {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn applied_cpu_threads_for_test(&self) -> usize {
+        self.cpu_threads.as_ref().unwrap().applied.get()
+    }
+
     /// Changes the CPU thread budget of an already-resident runner without
     /// rebuilding its graph or re-uploading static weights. Scheduler CPU
     /// fallbacks and tunable BLAS backends receive the same value. Some system
@@ -3362,15 +3420,9 @@ impl GgmlCpuGraphRunner {
         &mut self,
         n_threads: usize,
     ) -> Result<(), GgmlCpuGraphError> {
-        if matches!(self.backend_kind, GgmlCpuGraphBackend::Cpu) {
-            self.backend.set_n_threads(n_threads)?;
-        }
-        if let Some(cpu) = self._scheduler_cpu_fallback.as_mut() {
-            cpu.set_n_threads(n_threads)?;
-        }
-        #[cfg(target_os = "macos")]
-        for accelerator in &mut self._scheduler_accel_backends {
-            accelerator.set_n_threads_if_supported(n_threads)?;
+        if let Some(budget) = &self.cpu_threads {
+            budget.apply(n_threads)?;
+            budget.baseline.set(n_threads);
         }
         Ok(())
     }
@@ -3638,6 +3690,8 @@ impl GgmlCpuGraphRunner {
             self.last_transient_graph_generation = Some(lifecycle.observed_generation());
         }
         GgmlCpuGraphBuilder {
+            scheduler_planned_threads: 0,
+            cpu_threads: self.cpu_threads.clone(),
             context: context_raw,
             backend: self.backend.raw,
             backend_kind: self.backend_kind,
@@ -3888,6 +3942,8 @@ impl GgmlCpuGraphRunner {
             self.last_persistent_graph_generation = Some(lifecycle.observed_generation());
         }
         let builder = GgmlCpuGraphBuilder {
+            scheduler_planned_threads: 0,
+            cpu_threads: self.cpu_threads.clone(),
             context: context.raw,
             backend: self.backend.raw,
             backend_kind: self.backend_kind,
@@ -7569,11 +7625,21 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         graph: NonNull<c_void>,
     ) -> Result<(), GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
+        if let Some(budget) = &self.cpu_threads {
+            budget.apply_for_compute()?;
+        }
         let Some(memory_owner) = &self.scheduler_memory_owner else {
             return Ok(());
         };
         let graph_address = graph.as_ptr() as usize;
-        if memory_owner.active_graph_address.get() == Some(graph_address) {
+        // GGML sizes CPU graph-private workspace from the thread count. A
+        // larger budget needs a fresh admission even for the same graph.
+        if memory_owner.active_graph_address.get() == Some(graph_address)
+            && self
+                .cpu_threads
+                .as_ref()
+                .is_none_or(|budget| budget.applied.get() <= self.scheduler_planned_threads)
+        {
             return Ok(());
         }
         self.allocate_scheduler_graph(graph)
@@ -7601,6 +7667,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         // previously active graph is still bound. A conservative miss only
         // triggers a later rebind; a false hit would reuse dangling buffers.
         memory_owner.active_graph_address.set(None);
+        if let Some(budget) = &self.cpu_threads {
+            budget.apply_for_compute()?;
+            self.scheduler_planned_threads = budget.applied.get();
+        }
 
         let plan = match unsafe { SchedulerMemoryPlan::create(scheduler.as_ptr(), graph.as_ptr()) }
         {
@@ -11450,10 +11520,7 @@ impl GgmlBackendGuard {
         Err(error)
     }
 
-    fn accelerators(
-        n_threads: Option<usize>,
-        policy: GgmlCpuGraphCpuAcceleratorPolicy,
-    ) -> Vec<Self> {
+    fn accelerators(policy: GgmlCpuGraphCpuAcceleratorPolicy) -> Vec<Self> {
         if matches!(policy, GgmlCpuGraphCpuAcceleratorPolicy::Disabled) {
             return Vec::new();
         }
@@ -11463,15 +11530,10 @@ impl GgmlBackendGuard {
             let Some(raw) = NonNull::new(raw) else {
                 return Vec::new();
             };
-            let mut backend = Self::from_owned(raw, Rc::new(RefCell::new(Vec::new())));
-            if let Some(n_threads) = n_threads {
-                let _ = backend.set_n_threads_if_supported(n_threads);
-            }
-            vec![backend]
+            vec![Self::from_owned(raw, Rc::new(RefCell::new(Vec::new())))]
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = n_threads;
             Vec::new()
         }
     }
@@ -11551,12 +11613,8 @@ impl GgmlBackendGuard {
         }
     }
 
-    fn set_n_threads(&mut self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
-        if n_threads == 0 {
-            return Err(GgmlCpuGraphError::InvalidThreadCount);
-        }
-        let n_threads = c_int::try_from(n_threads)
-            .map_err(|_| GgmlCpuGraphError::ThreadCountOutOfRange { n_threads })?;
+    fn set_n_threads(&self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
+        let n_threads = validate_cpu_thread_count(n_threads)?;
         // Set threads through the backend registry's proc-address table, not the
         // ggml_backend_cpu_set_n_threads symbol: under GGML_BACKEND_DL that symbol
         // lives in the loaded ggml-cpu plugin and is not linked into the host.
@@ -11565,12 +11623,8 @@ impl GgmlBackendGuard {
     }
 
     #[cfg(target_os = "macos")]
-    fn set_n_threads_if_supported(&mut self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
-        if n_threads == 0 {
-            return Err(GgmlCpuGraphError::InvalidThreadCount);
-        }
-        let n_threads = c_int::try_from(n_threads)
-            .map_err(|_| GgmlCpuGraphError::ThreadCountOutOfRange { n_threads })?;
+    fn set_n_threads_if_supported(&self, n_threads: usize) -> Result<(), GgmlCpuGraphError> {
+        let n_threads = validate_cpu_thread_count(n_threads)?;
         let name = backend_name(self.raw).to_ascii_lowercase();
         if name.contains("blas") {
             unsafe { ffi::ggml_backend_blas_set_n_threads(self.raw.as_ptr(), n_threads) };
@@ -11623,6 +11677,14 @@ fn map_compute_status(status: c_int) -> Result<(), GgmlCpuGraphError> {
 /// on the per-node CPU hot path.
 unsafe extern "C" fn openasr_ggml_abort_trampoline(data: *mut c_void) -> bool {
     super::cancel_flag_requested_from_data(data)
+}
+
+fn validate_cpu_thread_count(n_threads: usize) -> Result<c_int, GgmlCpuGraphError> {
+    match n_threads {
+        0 => Err(GgmlCpuGraphError::InvalidThreadCount),
+        1..=GGML_MAX_N_THREADS => Ok(n_threads as c_int),
+        _ => Err(GgmlCpuGraphError::ThreadCountOutOfRange { n_threads }),
+    }
 }
 
 /// Set a backend's thread count via the registry proc-address table — the only
@@ -18337,6 +18399,71 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn inference_threads_switch_on_persistent_graph_without_redundant_setters() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _root =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        for use_scheduler in [false, true] {
+            let mut runner = {
+                let _threads = install_request_inference_threads_override(Some(2));
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig {
+                    n_threads: Some(5),
+                    use_scheduler,
+                    ..GgmlCpuGraphConfig::conservative_default()
+                })
+                .unwrap()
+            };
+            let mut session = runner.start_persistent_graph_session(1024 * 1024).unwrap();
+            let graph = session.builder();
+            let input = graph.new_tensor_1d_f32(2, "input").unwrap();
+            graph.set_input(input).unwrap();
+            let output = graph.mul(input, input).unwrap();
+            graph.set_output(output).unwrap();
+            let _initial = install_request_inference_threads_override(Some(2));
+            graph.prepare_outputs_for_upload(&[output]).unwrap();
+            let mut planned = 0;
+            for (threads, expected, calls) in [
+                (Some(2), 2, 1),
+                (Some(3), 3, 2),
+                (Some(3), 3, 2),
+                (None, 5, 3),
+                (Some(2), 2, 4),
+            ] {
+                let _threads = install_request_inference_threads_override(threads);
+                graph.set_f32_slice(input, &[2.0, 3.0], "input").unwrap();
+                assert_eq!(graph.compute_output_f32(output, 2).unwrap(), [4.0, 9.0]);
+                assert_eq!(runner.applied_cpu_threads_for_test(), expected);
+                if use_scheduler {
+                    planned = planned.max(expected);
+                    assert_eq!(graph.scheduler_planned_threads, planned);
+                }
+                assert_eq!(
+                    runner.cpu_threads.as_ref().unwrap().setter_calls.get(),
+                    calls
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inference_threads_reject_invalid_pool_sizes_before_native_compute() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let _threads =
+            install_request_inference_threads_override(Some(super::GGML_MAX_N_THREADS + 1));
+        assert!(matches!(
+            runner.compute_add_f32(&[1.0], &[2.0]),
+            Err(GgmlCpuGraphError::ThreadCountOutOfRange { .. })
+        ));
+        assert_eq!(
+            runner.applied_cpu_threads_for_test(),
+            super::GGML_DEFAULT_N_THREADS
+        );
     }
 
     #[test]

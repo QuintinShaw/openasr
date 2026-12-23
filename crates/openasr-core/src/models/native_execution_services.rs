@@ -20,6 +20,10 @@ use std::{
     },
 };
 
+use super::graph_runtime_config::{
+    RequestInferenceThreadsOverrideGuard, install_request_inference_threads_override,
+    request_inference_threads_override,
+};
 use thiserror::Error;
 
 use crate::device::{
@@ -670,6 +674,7 @@ impl Drop for NativeExecutionScopeGuard {
 /// not the dispatch tables themselves.
 #[derive(Clone)]
 pub(crate) struct NativeExecutionContext {
+    inference_threads: Option<usize>,
     scope_id: NativeExecutionScopeId,
     memory_broker: Arc<DeviceMemoryBrokerSet>,
     runtime_receipts: RuntimeReceiptCollector,
@@ -694,6 +699,14 @@ impl NativeExecutionContext {
         self.activation_reservation_cohort.is_some() && self.receipt.is_none()
     }
 
+    pub(crate) fn can_share_graph(first: Option<&Self>, next: Option<&Self>) -> bool {
+        match (first, next) {
+            (None, None) => true,
+            (Some(first), Some(next)) => first.shares_execution_lane_with(next),
+            _ => false,
+        }
+    }
+
     /// Stable execution-lane equality for a shared worker/engine key. The
     /// request-local failure sink is intentionally excluded: two jobs may
     /// share an engine only when their scope, broker, backend and placement
@@ -701,7 +714,8 @@ impl NativeExecutionContext {
     /// installed observation sink intentionally makes the lane request-local:
     /// audit evidence must never be silently attributed to another request.
     pub(crate) fn shares_execution_lane_with(&self, other: &Self) -> bool {
-        self.scope_id == other.scope_id
+        self.inference_threads == other.inference_threads
+            && self.scope_id == other.scope_id
             && Arc::ptr_eq(&self.memory_broker, &other.memory_broker)
             && self.backend_preference == other.backend_preference
             && self.placement == other.placement
@@ -755,6 +769,7 @@ impl NativeExecutionContext {
                 .filter_map(|context| context.execution_telemetry.as_ref()),
         );
         Ok(Some(Self {
+            inference_threads: first.inference_threads,
             scope_id: first.scope_id,
             memory_broker: Arc::clone(&first.memory_broker),
             runtime_receipts: first.runtime_receipts.clone(),
@@ -783,6 +798,7 @@ pub(crate) enum NativeExecutionContextError {
 
 /// Restores both dynamically scoped values when a request/worker exits.
 pub(crate) struct NativeExecutionContextGuard {
+    _threads: RequestInferenceThreadsOverrideGuard,
     scope: NativeExecutionScopeGuard,
     previous_memory_broker: Option<Arc<DeviceMemoryBrokerSet>>,
     previous_receipts: Option<RuntimeReceiptCollector>,
@@ -934,6 +950,7 @@ pub(crate) fn current_native_execution_context() -> Option<NativeExecutionContex
     let memory_broker = current_native_execution_memory_broker()?;
     let runtime_receipts = current_runtime_receipts()?;
     Some(NativeExecutionContext {
+        inference_threads: request_inference_threads_override(),
         scope_id,
         memory_broker,
         runtime_receipts,
@@ -1423,6 +1440,7 @@ pub(crate) fn install_native_execution_context(
         CURRENT_EXECUTION_RECEIPT.with(|current| current.replace(context.receipt));
     let backend = install_request_backend_override(context.backend_preference);
     NativeExecutionContextGuard {
+        _threads: install_request_inference_threads_override(context.inference_threads),
         scope,
         previous_memory_broker,
         previous_receipts,
@@ -1446,6 +1464,7 @@ pub(crate) fn install_native_execution_services(
     services: &NativeExecutionServices,
 ) -> NativeExecutionContextGuard {
     install_native_execution_context(NativeExecutionContext {
+        inference_threads: request_inference_threads_override(),
         scope_id: services.scope_id,
         memory_broker: Arc::clone(&services.memory_broker),
         runtime_receipts: services.runtime_receipts.clone(),
@@ -1499,6 +1518,7 @@ pub(crate) fn install_execution_candidate_attempt(
 ) -> NativeExecutionContextGuard {
     let (backend_preference, execution_lane) = execution_candidate_context_identity(candidate);
     install_native_execution_context(NativeExecutionContext {
+        inference_threads: request_inference_threads_override(),
         scope_id: services.scope_id,
         memory_broker: Arc::clone(&services.memory_broker),
         runtime_receipts: services.runtime_receipts.clone(),
@@ -1530,6 +1550,7 @@ pub(crate) fn run_execution_candidate_control_scope<T>(
 ) -> T {
     let (backend_preference, execution_lane) = execution_candidate_context_identity(candidate);
     let _control_scope = install_native_execution_context(NativeExecutionContext {
+        inference_threads: request_inference_threads_override(),
         scope_id: services.scope_id,
         memory_broker: Arc::clone(&services.memory_broker),
         runtime_receipts: services.runtime_receipts.clone(),
@@ -4070,6 +4091,42 @@ mod tests {
         assert!(
             !first.shares_execution_lane_with(&capture(Some(ActivationReservationContext::mint())))
         );
+    }
+
+    #[test]
+    fn inference_threads_share_resident_runners_but_not_batch_work() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        let services = test_native_execution_services();
+        let _attempt = install_execution_candidate_attempt(
+            &services,
+            &cpu_candidate(),
+            ExecutionCandidateFailureSink::new(),
+        );
+        let capture = |threads| {
+            let _threads = install_request_inference_threads_override(threads);
+            (
+                current_execution_lane_key(GgmlCpuGraphBackend::Cpu),
+                current_native_execution_context().unwrap(),
+            )
+        };
+        let (default, automatic) = capture(None);
+        let (three, first) = capture(Some(3));
+        let (two, second) = capture(Some(2));
+        assert_eq!(default, three);
+        assert_eq!(three, two);
+        assert!(!NativeExecutionContext::can_share_graph(
+            Some(&first),
+            Some(&automatic)
+        ));
+        assert!(NativeExecutionContext::shared_lane(&[first.clone(), second]).is_err());
+        let shared = NativeExecutionContext::shared_lane(&[first, capture(Some(3)).1])
+            .unwrap()
+            .unwrap();
+        {
+            let _worker = install_native_execution_context(shared);
+            assert_eq!(request_inference_threads_override(), Some(3));
+        }
+        assert_eq!(request_inference_threads_override(), None);
     }
 
     #[test]

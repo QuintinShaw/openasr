@@ -1530,6 +1530,10 @@ impl GgmlAsrExecutionDispatch {
         &self,
         request: &GgmlAsrExecutionRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
+        let _threads =
+            crate::models::graph_runtime_config::install_request_inference_threads_override(
+                request.request_options.inference_threads,
+            );
         let _execution_scope =
             crate::models::native_execution_services::install_native_execution_services(
                 request.execution_services.as_ref(),
@@ -1592,6 +1596,10 @@ impl GgmlAsrExecutionDispatch {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
+        let _threads =
+            crate::models::graph_runtime_config::install_request_inference_threads_override(
+                request.request_options.inference_threads,
+            );
         let _execution_scope =
             crate::models::native_execution_services::install_native_execution_services(
                 request.execution_services.as_ref(),
@@ -1721,6 +1729,10 @@ impl GgmlAsrExecutionDispatch {
         &self,
         request: &GgmlAsrStreamingSessionRequest,
     ) -> Result<Box<dyn NativeAsrSession>, GgmlAsrExecutionError> {
+        let _threads =
+            crate::models::graph_runtime_config::install_request_inference_threads_override(
+                request.request_options.inference_threads,
+            );
         let _execution_scope =
             crate::models::native_execution_services::install_native_execution_services(
                 request.execution_services.as_ref(),
@@ -1930,6 +1942,9 @@ mod tests {
     use super::*;
     use crate::arch::{
         QWEN3_ASR_GGML_ADAPTER_ID, WHISPER_GGML_ADAPTER_ID, builtin_adapter_descriptor,
+    };
+    use crate::models::graph_runtime_config::{
+        install_request_inference_threads_override, request_inference_threads_override,
     };
 
     #[test]
@@ -2466,7 +2481,7 @@ mod tests {
     }
 
     #[test]
-    fn native_view_slot_preserves_pcm_for_shared_and_public_owned_requests() {
+    fn native_view_slot_preserves_pcm_and_scopes_inference_threads_for_view_and_owned_requests() {
         struct ViewExecutor {
             observed_pointers: Arc<std::sync::Mutex<Vec<usize>>>,
         }
@@ -2493,6 +2508,10 @@ mod tests {
                 &self,
                 request: &GgmlAsrExecutionViewRequest<'_>,
             ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
+                assert_eq!(
+                    request_inference_threads_override(),
+                    request.request_options.inference_threads
+                );
                 self.observed_pointers
                     .lock()
                     .unwrap()
@@ -2515,18 +2534,23 @@ mod tests {
         let mut shared_request = holder.as_view();
         shared_request.prepared_audio =
             GgmlAsrPreparedAudioView::mono_16khz_shared(backing.full_slice());
-        dispatch
-            .execute_view(&shared_request)
-            .expect("shared view dispatch");
-
-        let owned_request = whisper_request(GgmlAsrBackendPreference::CpuOnly);
+        let mut owned_request = whisper_request(GgmlAsrBackendPreference::CpuOnly);
         let owned_pointer = owned_request.prepared_audio.samples_f32.as_ptr() as usize;
-        dispatch.execute(&owned_request).expect("owned dispatch");
-
-        assert_eq!(
-            observed_pointers.lock().unwrap().as_slice(),
-            &[shared_pointer, owned_pointer]
-        );
+        // An unset request must mask, not inherit, the caller's budget.
+        let _outer = install_request_inference_threads_override(Some(7));
+        for budget in [Some(3), Some(2), None] {
+            shared_request.request_options.inference_threads = budget;
+            dispatch
+                .execute_view(&shared_request)
+                .expect("shared view dispatch");
+            assert_eq!(request_inference_threads_override(), Some(7));
+            owned_request.request_options.inference_threads = budget;
+            dispatch.execute(&owned_request).expect("owned dispatch");
+            assert_eq!(request_inference_threads_override(), Some(7));
+            let mut pointers = observed_pointers.lock().unwrap();
+            assert_eq!(pointers.as_slice(), &[shared_pointer, owned_pointer]);
+            pointers.clear();
+        }
     }
 
     #[test]
@@ -3015,7 +3039,7 @@ mod tests {
     }
 
     #[test]
-    fn streaming_dispatch_routes_registered_adapter_executor() {
+    fn streaming_dispatch_scopes_inference_threads_for_registered_adapter() {
         struct StubStreamingExecutor;
         impl GgmlAsrStreamingExecutor for StubStreamingExecutor {
             fn executor_id(&self) -> &'static str {
@@ -3026,6 +3050,10 @@ mod tests {
                 &self,
                 request: &GgmlAsrStreamingSessionRequest,
             ) -> Result<Box<dyn crate::NativeAsrSession>, GgmlAsrExecutionError> {
+                assert_eq!(
+                    request_inference_threads_override(),
+                    request.request_options.inference_threads
+                );
                 assert_eq!(request.selected_family.adapter_id, WHISPER_GGML_ADAPTER_ID);
                 Ok(Box::new(StubNativeSession {
                     session_id: request.session_context.session_id.0.clone(),
@@ -3033,17 +3061,21 @@ mod tests {
             }
         }
 
-        let request = whisper_streaming_request(GgmlAsrBackendPreference::Auto);
+        let mut request = whisper_streaming_request(GgmlAsrBackendPreference::Auto);
         let dispatch = GgmlAsrExecutionDispatch::default().with_streaming_executor_for_adapter(
             WHISPER_GGML_ADAPTER_ID,
             Arc::new(StubStreamingExecutor),
         );
 
-        let session = dispatch
-            .start_streaming_session(&request)
-            .expect("registered streaming executor should dispatch");
-
-        assert_eq!(session.session_id(), "rt_ggml_streaming");
+        let _outer = install_request_inference_threads_override(Some(7));
+        for budget in [Some(3), Some(2), None] {
+            request.request_options.inference_threads = budget;
+            let session = dispatch
+                .start_streaming_session(&request)
+                .expect("registered streaming executor should dispatch");
+            assert_eq!(request_inference_threads_override(), Some(7));
+            assert_eq!(session.session_id(), "rt_ggml_streaming");
+        }
     }
 
     #[test]

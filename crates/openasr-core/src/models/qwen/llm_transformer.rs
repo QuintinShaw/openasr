@@ -2897,8 +2897,8 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         // This single resident graph is reused across the whole pack lifetime
         // for both prompt-prefill chunks and single-token autoregressive
         // decode steps (the executor-owned resident decoder actor pool);
-        // `n_threads` is fixed once here at construction, so one tier has to
-        // be picked for the whole executor rather than per call. This
+        // one automatic thread tier must cover both unless the request
+        // overrides the thread budget at compute time. This
         // test-only numerical oracle uses the same `Decoder` tier that
         // production family runtimes inherit through the shared prepared-plan
         // compile seam. See `qwen_decoder_graph_config` for the rationale.

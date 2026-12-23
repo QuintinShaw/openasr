@@ -5,7 +5,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
@@ -200,11 +200,10 @@ impl<F: Seq2SeqServeBatchFamily> Envelope<F> {
     // The owner still validates the complete lane before executing a batch.
     fn can_join(&self, job: &F::Job, native: Option<&NativeExecutionContext>) -> bool {
         F::can_batch_with(job, &self.job)
-            && match (native, self.native_execution_context.as_ref()) {
-                (None, None) => true,
-                (Some(first), Some(next)) => first.shares_execution_lane_with(next),
-                _ => false,
-            }
+            && NativeExecutionContext::can_share_graph(
+                native,
+                self.native_execution_context.as_ref(),
+            )
     }
 
     fn can_batch_with(&self, next: &Self) -> bool {
@@ -302,10 +301,22 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn run_batch(
         &mut self,
         batch: Vec<Envelope<F>>,
         receiver: &Receiver<Envelope<F>>,
+        max_batch: usize,
+        trace_batches: bool,
+    ) -> VecDeque<Envelope<F>> {
+        self.run_queued_batch(batch, receiver, VecDeque::new(), max_batch, trace_batches)
+    }
+
+    fn run_queued_batch(
+        &mut self,
+        batch: Vec<Envelope<F>>,
+        receiver: &Receiver<Envelope<F>>,
+        deferred: VecDeque<Envelope<F>>,
         max_batch: usize,
         trace_batches: bool,
     ) -> VecDeque<Envelope<F>> {
@@ -323,20 +334,20 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 let result = self.decode_serial_job(job);
                 let _ = reply.send(result);
             }
-            return VecDeque::new();
+            return deferred;
         }
 
-        self.decode_continuous_batch(batch, receiver, max_batch, trace_batches)
+        self.decode_continuous_batch(batch, receiver, deferred, max_batch, trace_batches)
     }
 
     fn decode_continuous_batch(
         &mut self,
         batch: Vec<Envelope<F>>,
         receiver: &Receiver<Envelope<F>>,
+        mut deferred: VecDeque<Envelope<F>>,
         max_batch: usize,
         trace_batches: bool,
     ) -> VecDeque<Envelope<F>> {
-        let mut deferred = VecDeque::new();
         if batch.is_empty() {
             return deferred;
         }
@@ -957,30 +968,12 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         receiver: &Receiver<Envelope<F>>,
         template: &ActiveBatchSlot<F>,
     ) -> Option<Envelope<F>> {
-        let compatible = |candidate: &Envelope<F>| {
+        pop_fifo_refill(deferred, receiver, |candidate| {
             candidate.can_join(
                 F::slot_job(&template.slot),
                 template.native_execution_context.as_ref(),
             )
-        };
-        let deferred_len = deferred.len();
-        for _ in 0..deferred_len {
-            let envelope = deferred
-                .pop_front()
-                .expect("bounded by deferred_len captured above");
-            if compatible(&envelope) {
-                return Some(envelope);
-            }
-            deferred.push_back(envelope);
-        }
-        match receiver.try_recv() {
-            Ok(envelope) if compatible(&envelope) => Some(envelope),
-            Ok(envelope) => {
-                deferred.push_back(envelope);
-                None
-            }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-        }
+        })
     }
 
     fn seed_refill_slots_prompt(
@@ -1596,6 +1589,45 @@ impl<F: Seq2SeqServeBatchFamily> ServeBatchOwner<F> {
     }
 }
 
+/// Collect a bounded FIFO window, then admit only its compatible prefix.
+/// The same deferred queue must follow the batch into refill and rebucketing:
+/// otherwise later arrivals can keep it alive indefinitely ahead of a waiter.
+pub(crate) fn drain_fifo_batch<T>(
+    deferred: &mut VecDeque<T>,
+    receiver: &Receiver<T>,
+    max_batch: usize,
+    collect_window: Duration,
+    compatible: impl Fn(&T, &T) -> bool,
+) -> Option<Vec<T>> {
+    let mut batch = serve_batch_drain_compatible_batch(
+        deferred,
+        receiver,
+        max_batch,
+        collect_window,
+        |_, _| true,
+    )?;
+    if let Some(index) = (1..batch.len()).find(|&i| !compatible(&batch[0], &batch[i])) {
+        for waiter in batch.drain(index..).rev() {
+            deferred.push_front(waiter);
+        }
+    }
+    Some(batch)
+}
+
+pub(crate) fn pop_fifo_refill<T>(
+    deferred: &mut VecDeque<T>,
+    receiver: &Receiver<T>,
+    compatible: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let next = deferred.pop_front().or_else(|| receiver.try_recv().ok())?;
+    if compatible(&next) {
+        Some(next)
+    } else {
+        deferred.push_front(next);
+        None
+    }
+}
+
 fn owner_thread_loop<F: Seq2SeqServeBatchFamily>(
     receiver: Receiver<Envelope<F>>,
     config: ServeBatchConfig,
@@ -1608,7 +1640,7 @@ fn owner_thread_loop<F: Seq2SeqServeBatchFamily>(
     let mut deferred = VecDeque::new();
     loop {
         owner.consume_receipt_reuse(&reuse);
-        let Some(batch) = serve_batch_drain_compatible_batch(
+        let Some(batch) = drain_fifo_batch(
             &mut deferred,
             &receiver,
             config.max_batch,
@@ -1625,12 +1657,13 @@ fn owner_thread_loop<F: Seq2SeqServeBatchFamily>(
                 batch.len()
             );
         }
-        deferred.extend(owner.state.run_batch(
+        deferred = owner.state.run_queued_batch(
             batch,
             &receiver,
+            deferred,
             config.max_batch,
             config.trace_batches,
-        ));
+        );
     }
 }
 
@@ -2304,7 +2337,7 @@ where
 /// Shared-layer slot isolation tests.
 ///
 /// `cohere` / `moonshine` / `whisper` are wired onto the exact
-/// `OwnerThreadState::run_batch` / `decode_continuous_batch` code in this
+/// `OwnerThreadState::run_queued_batch` / `decode_continuous_batch` code in this
 /// module (see the module doc comment), so a fake, ggml-free family here
 /// exercises the real per-slot cancellation logic those families share -- one
 /// test proves it for all of them instead of near-identical
@@ -2380,6 +2413,7 @@ mod slot_isolation_tests {
     /// just a step counter. `build_count` proves the shared "graph" is built
     /// once and never rebuilt/aborted because a sibling slot was canceled.
     struct FakeRuntime {
+        width: usize,
         step_calls: usize,
         cancel_hook: Option<(usize, Arc<RequestExecutionContext>)>,
     }
@@ -2394,17 +2428,19 @@ mod slot_isolation_tests {
         fn build_serial(_job: &Self::Job) -> Result<Self, Self::Error> {
             FAKE_RUNTIME_BUILD_COUNT.fetch_add(1, AtomicOrdering::SeqCst);
             Ok(Self {
+                width: 1,
                 step_calls: 0,
                 cancel_hook: None,
             })
         }
 
-        fn build_batched(job: &Self::Job, _n_seq: usize) -> Result<Self, Self::Error> {
+        fn build_batched(job: &Self::Job, n_seq: usize) -> Result<Self, Self::Error> {
             FAKE_RUNTIME_BUILD_COUNT.fetch_add(1, AtomicOrdering::SeqCst);
             let cancel_hook = job
                 .self_cancel_after_step
                 .map(|after_step| (after_step, Arc::clone(&job.execution_context)));
             Ok(Self {
+                width: n_seq,
                 step_calls: 0,
                 cancel_hook,
             })
@@ -2429,7 +2465,7 @@ mod slot_isolation_tests {
             &mut self,
             _prompt_tokens: &[u32],
         ) -> Result<Vec<f32>, Self::Error> {
-            Ok(vec![0.0; FAKE_VOCAB_SIZE * 2])
+            Ok(vec![0.0; FAKE_VOCAB_SIZE * self.width])
         }
 
         fn compute_reused_batched_step_logits(
@@ -2444,7 +2480,7 @@ mod slot_isolation_tests {
             {
                 context.control.request_cancel();
             }
-            Ok(vec![0.0; FAKE_VOCAB_SIZE * 2])
+            Ok(vec![0.0; FAKE_VOCAB_SIZE * self.width])
         }
     }
 
@@ -2679,6 +2715,72 @@ mod slot_isolation_tests {
     }
 
     #[test]
+    fn inference_threads_waiter_precedes_steady_refills_after_staggered_completions() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let request = |id, threads, tokens| {
+            let _threads = install_request_inference_threads_override(Some(threads));
+            let context = Arc::new(RequestExecutionContext::uncancellable("fairness"));
+            let (reply, rx) = mpsc::channel();
+            let envelope = Envelope::<FakeFamily> {
+                job: FakeJob {
+                    id,
+                    decode_config: fake_config(tokens),
+                    execution_context: Arc::clone(&context),
+                    self_cancel_after_step: None,
+                },
+                context,
+                native_execution_context: current_native_execution_context(),
+                reply,
+            };
+            (envelope, rx)
+        };
+        // The waiter can arrive either during initial collection or mid-decode.
+        for during_collection in [false, true] {
+            let (fast, fast_rx) = request(1, 3, 2);
+            let (slow, slow_rx) = request(2, 3, 5);
+            let (waiter, waiter_rx) = request(3, 2, 4);
+            let (sender, receiver) = mpsc::channel();
+            let mut deferred = VecDeque::from([fast, slow]);
+            if during_collection {
+                deferred.extend([waiter, request(4, 3, 4).0]);
+            } else {
+                sender.send(waiter).unwrap();
+                sender.send(request(4, 3, 4).0).unwrap();
+            }
+            for id in 5..12 {
+                sender.send(request(id, 3, 4).0).unwrap();
+            }
+            let mut state = OwnerThreadState::<FakeFamily>::new();
+            let collect = |queue: &mut VecDeque<_>| {
+                drain_fifo_batch(
+                    queue,
+                    &receiver,
+                    4,
+                    Duration::ZERO,
+                    Envelope::<FakeFamily>::can_batch_with,
+                )
+                .unwrap()
+            };
+            let first = collect(&mut deferred);
+            assert_eq!(first.len(), 2);
+            deferred = state.run_queued_batch(first, &receiver, deferred, 4, false);
+            assert_eq!(fast_rx.try_recv().unwrap(), Ok(1));
+            assert_eq!(slow_rx.try_recv().unwrap(), Ok(2));
+            let next = collect(&mut deferred);
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].job.id, 3);
+            deferred = state.run_queued_batch(next, &receiver, deferred, 4, false);
+            assert_eq!(waiter_rx.try_recv().unwrap(), Ok(3));
+            assert_eq!(collect(&mut deferred)[0].job.id, 4);
+        }
+    }
+
+    #[test]
     fn requests_from_different_native_execution_lanes_fail_before_runtime_build() {
         let first_services =
             crate::models::native_execution_services::test_native_execution_services();
@@ -2730,7 +2832,7 @@ mod slot_isolation_tests {
         ];
 
         let mut deferred = VecDeque::from(batch);
-        let mut batch = serve_batch_drain_compatible_batch(
+        let mut batch = drain_fifo_batch(
             &mut deferred,
             &mpsc::channel().1,
             2,

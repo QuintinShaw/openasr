@@ -40,18 +40,10 @@ pub(crate) fn request_inference_threads_override() -> Option<usize> {
     REQUEST_INFERENCE_THREADS.with(Cell::get)
 }
 
+// Graph configs describe the reusable runner's baseline. Request budgets are
+// applied at compute time, never baked into a stage default or cache key.
 pub(crate) fn has_explicit_thread_override() -> bool {
     std::env::var_os(GgmlCpuGraphConfig::THREADS_ENV).is_some()
-        || request_inference_threads_override().is_some()
-}
-
-pub(crate) fn apply_request_inference_threads_override(
-    mut config: GgmlCpuGraphConfig,
-) -> GgmlCpuGraphConfig {
-    if let Some(inference_threads) = request_inference_threads_override() {
-        config.n_threads = Some(inference_threads);
-    }
-    config
 }
 
 /// Make the policy candidate's placement an executable request contract.
@@ -109,7 +101,6 @@ pub(crate) fn configure_model_runtime_graph_config(
     metal_overrides: ModelMetalRuntimeOverrides,
 ) -> GgmlCpuGraphConfig {
     let mut config = configure_model_graph_config(base, has_explicit_scheduler_override);
-    config = apply_request_inference_threads_override(config);
     if matches!(config.backend, GgmlCpuGraphBackend::Metal) {
         if !has_explicit_scheduler_override
             && let Some(default_use_scheduler) = metal_overrides.default_use_scheduler_when_unset
@@ -279,21 +270,23 @@ mod tests {
     }
 
     #[test]
-    fn request_thread_override_beats_metal_default() {
+    fn request_thread_override_preserves_metal_runner_default() {
         let _guard = install_request_inference_threads_override(Some(3));
-        let config = configure_model_runtime_graph_config_from_env(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Metal,
-                n_threads: Some(8),
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            ModelMetalRuntimeOverrides {
-                default_use_scheduler_when_unset: None,
-                default_n_threads_when_unset: Some(1),
+        crate::test_process_env::with_test_process_env(
+            [(GgmlCpuGraphConfig::THREADS_ENV, None)],
+            || {
+                let config = configure_model_runtime_graph_config_from_env(
+                    GgmlCpuGraphConfig::runtime_default_for_resolved_backend(
+                        GgmlCpuGraphBackend::Metal,
+                    ),
+                    ModelMetalRuntimeOverrides {
+                        default_use_scheduler_when_unset: None,
+                        default_n_threads_when_unset: Some(1),
+                    },
+                );
+                assert_eq!(config.n_threads, Some(1));
             },
         );
-
-        assert_eq!(config.n_threads, Some(3));
     }
 
     #[test]
