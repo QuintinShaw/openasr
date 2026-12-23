@@ -1878,6 +1878,7 @@ dependencies = [
  "openasr-core",
  "serde_json",
  "sha2",
+ "syn 3.0.10",
  "tempfile",
  "windows-sys 0.101.0",
 ]

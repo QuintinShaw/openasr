@@ -41,6 +41,7 @@ OpenAsrArchitectureDescriptor {
     topology_contract,
     optimization_contract,
     quantization_contract,
+    resident_footprint,
     conformance_contract,
 }
 ```
@@ -62,6 +63,8 @@ Each facet owns one kind of fact:
 - **Quantization:** semantic tensor-role classification and its quantization
   policy. Tensor spelling is an importer detail, not the final eligibility
   decision.
+- **Resident footprint:** components, their lifetimes and binding alternatives,
+  defined in `arch/runtime_footprint.rs`. This does not replace memory admission.
 - **Conformance:** profile id, reference source, negative fixtures, and the
   gates a family must run.
 
@@ -286,7 +289,7 @@ The `cargo xtask family new <module_slug> [--profile-id <profile-id>]` command
 creates an intentionally incomplete skeleton under the Rust module directory:
 `mod.rs`, `architecture.rs`, `package_import.rs`, `runtime_contract.rs`, and a
 README. `mod.rs` declares the three implementation seams and contains a
-fail-closed `compile_error!`; `architecture.rs` exposes all seven facet fields
+fail-closed `compile_error!`; `architecture.rs` exposes all required facets
 as explicit `todo!` sites; the pack-import and runtime files contain only
 compile-checked seam references and a fixed validator error, never a fabricated
 contract. It does not create a machine-readable sidecar or claim to generate a

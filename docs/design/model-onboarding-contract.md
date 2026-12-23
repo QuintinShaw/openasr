@@ -32,10 +32,11 @@ Register the family as one complete
 `OpenAsrArchitectureDescriptor` row in
 `crates/openasr-core/src/arch/mod.rs::BUILTIN_ARCHITECTURE_DESCRIPTORS`.
 Every facet is required: `identity`, `pack_contract`, `execution_contract`,
-`topology_contract`, `optimization_contract`, `quantization_contract`, and
-`conformance_contract`. Each component id resolves through its narrow typed
-component registry only when materialization is needed; there is no giant
-shadow component table mirroring every architecture row.
+`topology_contract`, `optimization_contract`, `quantization_contract`,
+`resident_footprint`, and `conformance_contract`. Each component id resolves
+through its narrow typed component registry only when materialization is
+needed; there is no giant shadow component table mirroring every architecture
+row.
 
 The executor is materialized through the descriptor's typed runtime factory
 (`materialize_builtin_executor::<E>`) into the service-owned executor scope.
@@ -334,8 +335,9 @@ with a one-line structural justification for going another way):
 - [ ] New architecture is one complete `OpenAsrArchitectureDescriptor` entry
       in `arch/mod.rs` with explicit `identity`, `pack_contract`,
       `execution_contract`, `topology_contract`, `optimization_contract`,
-      `quantization_contract`, and `conformance_contract` facets. No `Default`,
-      `..base`, wildcard, parallel registry, or runtime `Deferred` escape.
+      `quantization_contract`, `resident_footprint`, and `conformance_contract`
+      facets. No `Default`, `..base`, wildcard, parallel registry, or runtime
+      `Deferred` escape.
 - [ ] Descriptor selection is covered by a test that fails closed on unknown
       and ambiguous families. The descriptor's `encoder_attention_span` is
       explicit: a `GlobalQuadratic` encoder uses
