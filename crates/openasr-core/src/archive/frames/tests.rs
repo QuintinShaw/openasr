@@ -123,7 +123,7 @@ fn ephemeral_pre_vad_observer_cleared_before_drain_revoke_or_drop() -> StoreResu
 }
 
 #[test]
-fn invalid_positions_do_not_advance_and_busy_lane_never_waits() -> StoreResult<()> {
+fn invalid_positions_do_not_advance_and_only_full_lanes_drop() -> StoreResult<()> {
     let dir = tempfile::tempdir()?;
     let a = Archive::open(dir.path())?;
     let opts = options(Track::Mic);
@@ -132,13 +132,21 @@ fn invalid_positions_do_not_advance_and_busy_lane_never_waits() -> StoreResult<(
     for sample in [1, u64::MAX - 15] {
         assert!(input.try_push(sample, &[0; 320], None).is_err());
     }
-    let lock = worker.lane.lock().unwrap();
-    assert!(!input.try_push(0, &[0; 320], None)?);
-    drop(lock);
+    assert!(input.try_push(0, &[0; 320], None)?);
     assert!(input.try_push(0, &[0; 320], None).is_err());
     assert!(input.try_push(320, &[0; 320], None)?);
+    assert_eq!((input.high_water(), input.dropped_frames()), (2, 0));
+    assert!(!input.try_push(640, &[0; 320], None)?);
+    assert!(!input.try_push(960, &[0; 320], None)?);
+    assert_eq!((input.high_water(), input.dropped_frames()), (2, 2));
     worker.finish(input)?;
-    assert_eq!(a.gaps(0, MAX_MS)?[0].kind, GapKind::Overflow);
+    let gaps = a.gaps(0, MAX_MS)?;
+    assert_eq!(gaps.len(), 1);
+    let t = options(Track::Mic).start_ms;
+    assert_eq!(
+        (gaps[0].kind, gaps[0].start_ms, gaps[0].end_ms),
+        (GapKind::Overflow, t + 40, t + 80)
+    );
     Ok(())
 }
 
@@ -162,5 +170,53 @@ fn full_lane_preserves_reconnects_and_reports_metadata_exhaustion() -> StoreResu
         );
         assert_eq!(pair[0].end_ms, pair[1].start_ms);
     }
+    Ok(())
+}
+
+#[test]
+fn concurrent_nonfull_lane_preserves_a_simulated_day_of_frames() -> StoreResult<()> {
+    // Start each round with one batch queued. Even if the producer runs the
+    // entire round first, the queue cannot fill. Rendezvous only in the test;
+    // exercise the actual frame handoff without doing a day of disk/codec work.
+    const BATCH: u64 = 32;
+    const FRAMES: u64 = 24 * 60 * 60 * 50;
+    let dir = tempfile::tempdir()?;
+    let a = Archive::open(dir.path())?;
+    let opts = options(Track::Mic);
+    let origin = opts.start_ms;
+    let (mut input, worker) = FrameWorker::new(a, opts, 100, None)?;
+    let push = |input: &mut FrameInput, i: u64| {
+        assert!(input.try_push(i * 320, &[i as i16; 320], None).unwrap());
+    };
+    for i in 0..BATCH {
+        push(&mut input, i);
+    }
+    let (done, ready) = sync_channel(0);
+    let producer = std::thread::spawn(move || {
+        for start in (BATCH..FRAMES).step_by(BATCH as usize) {
+            for i in start..start + BATCH {
+                push(&mut input, i);
+            }
+            done.send(()).unwrap();
+        }
+        input
+    });
+    for i in 0..FRAMES {
+        let frame = worker.try_receive()?.unwrap();
+        assert_eq!(frame.sequence, i);
+        assert_eq!(frame.start, origin + i as i64 * 20);
+        assert_eq!(frame.pcm[0], i as i16);
+        assert!(frame.losses.0[0].is_none());
+        if (i + 1).is_multiple_of(BATCH) && i + 1 < FRAMES {
+            ready.recv().unwrap();
+        }
+    }
+    let mut input = producer.join().unwrap();
+    assert_eq!(input.dropped_frames(), 0);
+    assert!((32..=64).contains(&input.high_water()));
+    assert_eq!(input.pending.load(Ordering::Relaxed), 0);
+    assert!(worker.try_receive()?.is_none());
+    worker.clear()?;
+    assert!(input.try_push(FRAMES * 320, &[0; 320], None).is_err());
     Ok(())
 }

@@ -4,9 +4,10 @@ use super::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex, TryLockError},
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
 };
 
 #[cfg(test)]
@@ -180,14 +181,10 @@ struct Frame {
     pcm: [i16; 320],
 }
 
-struct Lane {
-    queue: VecDeque<Frame>,
-    closed: bool,
-}
-
 /// Single producer. Never waits for the consumer and never allocates in push.
 pub struct FrameInput {
-    lane: Arc<Mutex<Lane>>,
+    sender: SyncSender<Frame>,
+    pending: Arc<AtomicUsize>,
     capacity: usize,
     origin: i64,
     next: Option<i64>,
@@ -230,27 +227,33 @@ impl FrameInput {
             return Err(Invalid("frame time"));
         }
         let end = start + 20;
-        match self.lane.try_lock() {
-            Ok(mut lane) => {
-                if lane.closed {
-                    return Err(Invalid("closed frame lane"));
-                }
-                if lane.queue.len() < self.capacity {
-                    lane.queue.push_back(Frame {
-                        sequence: self.sequence,
-                        start,
-                        discontinuity,
-                        losses: std::mem::take(&mut self.losses),
-                        pcm: *pcm,
-                    });
-                    self.high_water = self.high_water.max(lane.queue.len());
-                    self.sequence += 1;
-                    self.next = Some(end);
-                    return Ok(true);
+        let frame = Frame {
+            sequence: self.sequence,
+            start,
+            discontinuity,
+            losses: std::mem::take(&mut self.losses),
+            pcm: *pcm,
+        };
+        // Reserve the telemetry slot before publication: a fast receiver can
+        // dequeue before try_send returns. Only the channel decides fullness.
+        let depth = self.pending.fetch_add(1, Ordering::Relaxed) + 1;
+        match self.sender.try_send(frame) {
+            Ok(()) => {
+                self.high_water = self.high_water.max(depth.min(self.capacity));
+                self.sequence += 1;
+                self.next = Some(end);
+                return Ok(true);
+            }
+            Err(error) => {
+                self.pending.fetch_sub(1, Ordering::Relaxed);
+                match error {
+                    TrySendError::Disconnected(_) => return Err(Invalid("closed frame lane")),
+                    TrySendError::Full(frame) => {
+                        self.high_water = self.capacity;
+                        self.losses = frame.losses;
+                    }
                 }
             }
-            Err(TryLockError::Poisoned(_)) => return Err(Invalid("failed frame lane")),
-            Err(TryLockError::WouldBlock) => {}
         }
         self.losses.push(start, end, discontinuity)?;
         self.next = Some(end);
@@ -261,7 +264,8 @@ impl FrameInput {
 }
 
 pub struct FrameWorker {
-    lane: Arc<Mutex<Lane>>,
+    receiver: Option<Receiver<Frame>>,
+    pending: Arc<AtomicUsize>,
     capacity: usize,
     archive: Archive,
     options: RecordingOptions,
@@ -287,14 +291,13 @@ impl FrameWorker {
         }
         let guard = archive.recording_guard()?;
         let recorder = Recorder::new(archive.clone(), options.clone())?;
-        let lane = Arc::new(Mutex::new(Lane {
-            queue: VecDeque::with_capacity(capacity),
-            closed: false,
-        }));
+        let (sender, receiver) = sync_channel(capacity);
+        let pending = Arc::new(AtomicUsize::new(0));
         let next = options.start_ms;
         Ok((
             FrameInput {
-                lane: lane.clone(),
+                sender,
+                pending: pending.clone(),
                 capacity,
                 origin: next,
                 next: None,
@@ -304,7 +307,8 @@ impl FrameWorker {
                 high_water: 0,
             },
             Self {
-                lane,
+                receiver: Some(receiver),
+                pending,
                 capacity,
                 archive,
                 options,
@@ -385,17 +389,23 @@ impl FrameWorker {
         Ok(())
     }
 
+    fn try_receive(&self) -> StoreResult<Option<Frame>> {
+        let receiver = self.receiver.as_ref().ok_or(Invalid("closed frame lane"))?;
+        match receiver.try_recv() {
+            Ok(frame) => {
+                self.pending.fetch_sub(1, Ordering::Relaxed);
+                Ok(Some(frame))
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => Ok(None),
+        }
+    }
+
     /// Process at most one capacity per call. On error the lane is invalidated.
     pub fn drain(&mut self) -> StoreResult<usize> {
         for count in 0..self.capacity {
-            let frame = {
-                let mut lane = self.lane.lock().map_err(|_| Invalid("failed frame lane"))?;
-                if lane.closed {
-                    return Err(Invalid("closed frame lane"));
-                }
-                lane.queue.pop_front()
+            let Some(frame) = self.try_receive()? else {
+                return Ok(count);
             };
-            let Some(frame) = frame else { return Ok(count) };
             if let Err(error) = self.dispatch(frame) {
                 self.invalidate();
                 return Err(error);
@@ -411,18 +421,16 @@ impl FrameWorker {
     }
 
     fn invalidate(&mut self) {
-        {
-            let mut lane = self.lane.lock().unwrap_or_else(|e| e.into_inner());
-            lane.closed = true;
-            lane.queue.clear();
-        }
+        // Dropping the sole receiver discards queued audio and disconnects
+        // the input, including on a dispatch error while the worker lives.
+        self.receiver = None;
         self.clear_tap();
     }
 
     /// Stop the producer first. Disconnect the tap before draining authorized
     /// audio. Finish both tracks before deletion, pause or session replacement.
     pub fn finish(mut self, input: FrameInput) -> StoreResult<()> {
-        if !Arc::ptr_eq(&input.lane, &self.lane) {
+        if !Arc::ptr_eq(&input.pending, &self.pending) {
             return Err(Invalid("wrong frame input"));
         }
         self.clear_tap();
