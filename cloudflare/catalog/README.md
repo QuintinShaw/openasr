@@ -63,6 +63,13 @@ pair itself must change, sign the corrected public projection at a higher
 epoch and use the normal release or revocation workflow. A successful
 binding requires both hosts to match.
 
+Only Core `initial-publication` on main can omit the EdgeOne upload after
+all deployment gates pass. Both ordinary and cache-busted China URLs must
+return the exact candidate catalog and signature without redirects (HTTP 200).
+A newer observed epoch blocks rollout. Other probe misses use the normal
+project-bound upload. Cloudflare deployment and final two-host verification
+remain mandatory.
+
 ### Historical lookup recovery (#493)
 
 The one-time repair restores 21 exact published-inert 0.1.41 entries. It
