@@ -118,6 +118,78 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result['openasr_qwen_decode_profile.token.build']['sum_ms'], .042)
         self.assertEqual(len(result), 4)
 
+    def test_core_stage_formats_and_units(self):
+        result = timings.stages([
+            '[2026-01-02T03:04:05.123Z +6ms] native_transcribe: stage=inference duration_ms=56.789',
+            'model_pack_load: pack_content_id=PRIVATE duration_ms=2.500 admitted_requested_bytes=42',
+            'openasr cohere prepared-runtime: stage=weights elapsed_ms=1.50',
+            'openasr cohere timing: stage=prepared_runtime elapsed_ms=2.10',
+            'openasr cohere timing: stage=decoder elapsed_ms=2.00 generated_tokens=4 text_len=21',
+            'openasr cohere timing: stage=decoder elapsed_ms=4.50 generated_tokens=7 text_len=30',
+            'OPENASR_FIRERED_LLM_PROFILE stage=adapter ms=3.25',
+            'openasr_xasr_profile stage=encoder_graph_compute elapsed_ms=0.123 frames=32 output_frames=8',
+            'openasr_qwen_encoder_profile: rows=8 setup_us=0 compute_us=1234',
+            'openasr_qwen_decode_profile: stage=prefill_chunk position_offset=0 chunk_len=4 total_us=600',
+            'openasr_qwen_decode_profile: cache_position=4 layers=14 total_us=100 build_us=42 compute_us=58',
+        ])
+        self.assertEqual({key: v['sum_ms'] for key, v in result.items()}, {
+            'native_transcribe.inference': 56.789, 'model_pack_load.load': 2.5,
+            'openasr_cohere_prepared_runtime.weights': 1.5, 'openasr_cohere_timing.prepared_runtime': 2.1,
+            'openasr_cohere_timing.decoder': 6.5, 'openasr_firered_llm_profile.adapter': 3.25,
+            'openasr_xasr_profile.encoder_graph_compute': .123,
+            'openasr_qwen_encoder_profile.setup': 0, 'openasr_qwen_encoder_profile.compute': 1.234,
+            'openasr_qwen_decode_profile.prefill_chunk': .6, 'openasr_qwen_decode_profile.token': .1,
+            'openasr_qwen_decode_profile.token.build': .042, 'openasr_qwen_decode_profile.token.compute': .058,
+        })
+        self.assertEqual(result['openasr_cohere_timing.decoder'], {'samples': 2, 'median_ms': 3.25, 'sum_ms': 6.5})
+
+    def test_offline_whisper_graph_details_only(self):
+        log = self.root / 'trace.log'
+        rows = [
+            'stage=encoder_graph event=detail status=ok upload_count=4 upload_bytes=200 graph_build_ms=2 '
+            'upload_ms=3 buffer_alloc_ms=1 tensor_set_ms=2 compute_ms=40 total_ms=46',
+            'stage=decoder_graph event=detail status=ok token_label=PRIVATE token_count=8 upload_count=2 '
+            'upload_bytes=100 cross_cache_misses=0 graph_build_ms=0 upload_ms=1 compute_ms=7 total_ms=9',
+            'stage=greedy_decode event=token status=ok step_index=1 token_id=123 is_eot=0',
+            'stage=decoder_graph event=topk status=ok topk=123:0.5 total_ms=99',
+            'stage=decoder_graph event=token status=ok token_id=123 total_ms=99',
+            'stage=decoder_graph event=detail status=failed total_ms=99',
+            'stage=decoder_persistent_cache event=detail status=ok total_ms=99',
+            'stage=encoder_graph event=detail status=ok total_ms=10 total_ms=20',
+            'stage=encoder_graph event=detail status=ok compute_ms=NaN upload_ms=-1 total_us=100',
+        ]
+        log.write_text(''.join(f'openasr_whisper_ggml_trace {row}\n' for row in rows))
+        output = subprocess.check_output([sys.executable, bench.__file__, 'profile', log], text=True)
+        expected = {}
+        for graph, durations in [('encoder_graph', (2, 3, 40, 46)), ('decoder_graph', (0, 1, 7, 9))]:
+            for phase, ms in zip(('graph_build', 'upload', 'compute', 'total'), durations):
+                expected[f'openasr_whisper_ggml_trace.{graph}.{phase}'] = {'samples': 1, 'median_ms': ms, 'sum_ms': ms}
+        self.assertEqual(json.loads(output), {'log': str(log), 'stages': expected})
+
+    def test_stage_counters_reject_unrecognized_or_ambiguous_input(self):
+        lines = [
+            'PRIVATE: stage=secret duration_ms=8', 'native_transcribe: stage=secret duration_ms=8',
+            'noise ] native_transcribe: stage=inference duration_ms=8',
+            'openasr cohere decoded text: stage=decoder elapsed_ms=8',
+            'openasr cohere timing: stage=secret elapsed_ms=8',
+            'openasr cohere timing: stage=encoder elapsed_ms=1 elapsed_ms=2',
+            'openasr cohere timing: stage=encoder duration_ms=8',
+            'OPENASR_FIRERED_LLM_PROFILE decoder_backend=metal native_gqa=true',
+            'OPENASR_FIRERED_LLM_PROFILE stage=adapter elapsed_ms=8',
+            'openasr_xasr_profile stage=fbank ms=8',
+            'openasr_qwen_decode_profile: stage=secret total_us=8',
+            'openasr_qwen_decode_profile: stage=secret cache_position=4 total_us=8',
+            'openasr_qwen_decode_profile: stage=greedy_decode_loop duration_ms=8',
+            'openasr_qwen_encoder_profile: rows=8 setup_us=unknown compute_us=0.001',
+            'openasr_qwen_encoder_profile: rows=8 stage=secret compute_us=20',
+            'model_pack_load: message=PRIVATE duration_ms=8',
+        ]
+        lines.extend('openasr cohere timing: stage=decoder elapsed_ms=' + value
+                     for value in ('', 'unknown', '-1', 'NaN', 'inf', '5ms', '1.2.3', '9' * 400))
+        self.assertEqual(timings.stages(lines), {})
+        self.assertEqual(timings.stages(['native_transcribe: stage=inference duration_ms=2 total_us=2000']),
+                         {'native_transcribe.inference': {'samples': 1, 'median_ms': 2, 'sum_ms': 2}})
+
 
 if __name__ == '__main__':
     unittest.main()

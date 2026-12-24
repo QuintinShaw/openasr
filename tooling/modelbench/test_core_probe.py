@@ -65,6 +65,37 @@ sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":
         self.assertNotIn('backend', output['metrics'])
         self.assertFalse((self.root / 'real').exists())
 
+    def test_profile_is_opt_in_even_with_inherited_diagnostics(self):
+        timers = ('OPENASR_TIMING', 'OPENASR_QWEN_ENCODER_PROFILE', 'OPENASR_QWEN_DECODE_PROFILE',
+                  'OPENASR_COHERE_DEBUG_TIMINGS', 'OPENASR_FIRERED_LLM_PROFILE', 'OPENASR_XASR_PROFILE')
+        other = ('OPENASR_COHERE_DEBUG_TOKENS', 'OPENASR_COHERE_DEBUG_ENCODER',
+                 'OPENASR_COHERE_DEBUG_ENCODER_BUILD', 'OPENASR_COHERE_DEBUG_CONV_DIMS',
+                 'OPENASR_COHERE_DEBUG_BN_FOLD', 'OPENASR_QWEN_PREFILL_ALLOCATION_PROFILE',
+                 'OPENASR_MOSS_TD_PROFILE', 'OPENASR_SEQ2SEQ_TRACE_FILE', 'OPENASR_SEQ2SEQ_TRACE_MODE',
+                 'OPENASR_SEQ2SEQ_TRACE_PROVIDER', 'OPENASR_SEQ2SEQ_TRACE_DEVICE', 'OPENASR_WHISPER_GGML_TRACE',
+                 'OPENASR_WHISPER_GGML_TRACE_TOPK', 'OPENASR_WHISPER_GGML_TRACE_PRELUDE',
+                 'OPENASR_WHISPER_GGML_TRACE_ENCODER', 'OPENASR_WHISPER_GGML_TRACE_ENCODER_LAYER0',
+                 'OPENASR_WHISPER_MEL_TRACE')
+        with patch.dict(os.environ, dict.fromkeys(timers + other, '0')):
+            for enabled in (False, True):
+                with self.subTest(profile=enabled):
+                    self.args.profile = enabled
+                    output = self.invoke(f'''
+import json, os, sys
+assert all(os.environ.get(k) == {('1' if enabled else None)!r} for k in {timers!r})
+assert not any(k in os.environ for k in {other!r})
+print('openasr cohere timing: stage=encoder elapsed_ms=12.34 frames=50 hidden=8', file=sys.stderr)
+print('openasr cohere decoded text: PRIVATE', file=sys.stderr)
+m = dict(id='probe', family={self.args.family!r}, quant='q', elapsed_ms=50, transcription_text='PRIVATE')
+print('__OASR_BENCH_ENTRY__', json.dumps(dict(schema_version=1, metrics=m)))
+''')
+                    self.assertNotIn('PRIVATE', json.dumps(output))
+                    if enabled:
+                        self.assertEqual(output['stages'], {'openasr_cohere_timing.encoder':
+                                         {'samples': 1, 'median_ms': 12.34, 'sum_ms': 12.34}})
+                    else:
+                        self.assertNotIn('stages', output)
+
     def test_missing_pack_fails(self):
         self.pack.unlink()
         with self.assertRaises(FileNotFoundError):
@@ -76,8 +107,8 @@ sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":
                 self.invoke(f'print("__OASR_BENCH_ENTRY__ ", {json.dumps(payload)!r})')
 
     def test_child_failure_and_no_envelope_fail(self):
-        with self.assertRaises(RuntimeError):
-            self.invoke('raise SystemExit(4)')
+        with self.assertRaisesRegex(RuntimeError, '^bench-suite exited 4$'):
+            self.invoke('import sys; print("PRIVATE", file=sys.stderr); raise SystemExit(4)')
         with self.assertRaises(ValueError):
             self.invoke('print("no-envelope")')
 
