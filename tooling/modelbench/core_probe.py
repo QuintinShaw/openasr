@@ -15,6 +15,18 @@ MARKER = "__OASR_BENCH_ENTRY__"
 FIELDS = ("elapsed_ms", "audio_seconds", "rtf", "peak_rss_bytes", "wer",
           "wer_errors", "wer_ref_words", "text_chars", "segment_count",
           "load_ms", "compute_ms")
+PROFILE_FLAGS = ('OPENASR_TIMING', 'OPENASR_QWEN_ENCODER_PROFILE', 'OPENASR_QWEN_DECODE_PROFILE',
+                 'OPENASR_COHERE_DEBUG_TIMINGS', 'OPENASR_FIRERED_LLM_PROFILE', 'OPENASR_XASR_PROFILE')
+# Whisper's graph timer also logs token IDs. Seq2seq can write tokens to a separate file.
+BLOCKED_DIAGNOSTICS = (
+    'OPENASR_COHERE_DEBUG_TOKENS', 'OPENASR_COHERE_DEBUG_ENCODER',
+    'OPENASR_COHERE_DEBUG_ENCODER_BUILD', 'OPENASR_COHERE_DEBUG_CONV_DIMS',
+    'OPENASR_COHERE_DEBUG_BN_FOLD', 'OPENASR_QWEN_PREFILL_ALLOCATION_PROFILE', 'OPENASR_MOSS_TD_PROFILE',
+    'OPENASR_SEQ2SEQ_TRACE_FILE', 'OPENASR_SEQ2SEQ_TRACE_MODE', 'OPENASR_SEQ2SEQ_TRACE_PROVIDER',
+    'OPENASR_SEQ2SEQ_TRACE_DEVICE', 'OPENASR_WHISPER_GGML_TRACE', 'OPENASR_WHISPER_GGML_TRACE_TOPK',
+    'OPENASR_WHISPER_GGML_TRACE_PRELUDE', 'OPENASR_WHISPER_GGML_TRACE_ENCODER',
+    'OPENASR_WHISPER_GGML_TRACE_ENCODER_LAYER0', 'OPENASR_WHISPER_MEL_TRACE',
+)
 
 
 def make_job(job_id, binary, family, quant, pack, audio, backend, runs=3, reference=None):
@@ -57,17 +69,17 @@ def probe(args):
         env = os.environ.copy()
         env.update(OPENASR_HOME=str(home), OPENASR_GGML_BACKEND=args.backend,
                    OPENASR_BENCH_SUITE_CAPTURE_TRANSCRIPT="1")
-        # Profiling is opt-in and part of the job identity, not inherited accidentally.
-        for name in ('OPENASR_TIMING', 'OPENASR_QWEN_ENCODER_PROFILE', 'OPENASR_QWEN_DECODE_PROFILE'):
-            if getattr(args, 'profile', False):
-                env[name] = '1'
-            else:
-                env.pop(name, None)
+        # Cohere and FireRed check presence, so even an inherited '0' enables logging.
+        profile = getattr(args, 'profile', False)
+        for name in PROFILE_FLAGS + BLOCKED_DIAGNOSTICS:
+            env.pop(name, None)
+        if profile:
+            env.update(dict.fromkeys(PROFILE_FLAGS, '1'))
         result = subprocess.run([paths["binary"], "bench-suite", "--config", str(config_path),
                                  "--runs", str(args.runs), "--run-single-entry", "probe"],
                                 env=env, cwd=temp, capture_output=True, encoding='utf-8', check=False)
         if result.returncode:
-            raise RuntimeError(f"bench-suite exited {result.returncode}: {result.stderr.strip()}")
+            raise RuntimeError(f"bench-suite exited {result.returncode}")
         lines = [line[len(MARKER):].strip() for line in result.stdout.splitlines()
                  if line.startswith(MARKER)]
         if len(lines) != 1:
@@ -82,7 +94,7 @@ def probe(args):
             raise ValueError("bench-suite elapsed_ms missing or invalid")
         metrics = {key: measured[key] for key in FIELDS if measured.get(key) is not None}
         output = {"metrics": metrics, "requested_backend": args.backend}
-        if getattr(args, 'profile', False):
+        if profile:
             output['stages'] = timings.stages(result.stderr.splitlines())
         # Core omits the transcript field for empty text; text_chars proves it.
         text = measured.get("transcription_text")

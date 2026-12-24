@@ -24,3 +24,29 @@ suite labels, not independent pack verification. This diagnostic is not a
 qualification, baseline gate, or a substitute for controlled performance tests.
 The adapter depends on the internal schema-version-1 envelope and transcript
 capture support of the chosen CLI; other versions may fail.
+
+## Optional stage diagnostics
+
+Use `quick --profile` (or `core_probe.py --profile`) in a separate job, never
+for qualification. The probe clears inherited timing flags before enabling
+`OPENASR_TIMING` and these family timers only on request:
+
+- `OPENASR_COHERE_DEBUG_TIMINGS`: `openasr_cohere_timing.*` and nested
+  `openasr_cohere_prepared_runtime.*` steps (`elapsed_ms`).
+- `OPENASR_FIRERED_LLM_PROFILE`: `openasr_firered_llm_profile.adapter` (`ms`),
+  not the backend announcement.
+- `OPENASR_XASR_PROFILE`: `openasr_xasr_profile.*` (`elapsed_ms`).
+- `OPENASR_QWEN_ENCODER_PROFILE` and `OPENASR_QWEN_DECODE_PROFILE`: encoder
+  setup and compute, decode stages and token counters (microseconds converted to ms).
+
+The probe strips inherited seq2seq and Whisper traces even with `--profile`:
+these can expose tokens or tensor values. For existing sanitized logs, offline
+`bench.py profile` accepts only Whisper `encoder_graph` and `decoder_graph`
+`event=detail status=ok` timings. `total_ms` includes `graph_build_ms`,
+`upload_ms` and `compute_ms`. Samples count graph observations, not tokens.
+
+`stages` uses the same allowlist as offline `bench.py profile`. It reports
+`samples`, `median_ms` and `sum_ms` per counter across the whole log, not per
+request. Nested stages overlap; do not add their totals. Missing or unrecognized
+counters are omitted, not zero. The probe does not forward raw child stderr,
+even on failure.
