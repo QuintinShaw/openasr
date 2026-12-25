@@ -1,4 +1,8 @@
+import contextlib
 import hashlib
+import io
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -14,7 +18,77 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def host_abi(fingerprint="a" * 64):
+    return {"schema_version": 3, "fingerprint": fingerprint}
+
+
+def signed_packs(version, abi, activation="local-trial"):
+    packs = []
+    for row in release.load_matrix():
+        if not isinstance(row, dict) or row.get("experimental"):
+            continue
+        provider = row.get("provider")
+        if provider not in ("cuda", "hip", "vulkan"):
+            continue
+        if provider == "vulkan":
+            targets = []
+        elif provider == "cuda":
+            targets = [f"sm_{row['cuda_gpu_target']}"]
+        else:
+            targets = [row["hip_gpu_target"]]
+        packs.append({
+            "id": f"{provider}-{version}-{targets[0] if targets else 'generic'}",
+            "vendor": provider,
+            "version": version,
+            "targets": targets,
+            "host_abi": abi,
+            "activation": {"state": activation},
+        })
+    return packs
+
+
 class HostedBackendTests(unittest.TestCase):
+    def run_probe(self, version, abi, packs, policy):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                f'[workspace.package]\nversion = "{version}"\n', encoding="utf-8"
+            )
+            host = root / "host-abi.json"
+            host.write_text(json.dumps(abi), encoding="utf-8")
+            previous = os.getcwd()
+            os.chdir(root)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        mock.patch.object(ref, "policy", side_effect=lambda target: policy.get(target)), \
+                        mock.patch.object(ref, "_verified_catalog", return_value={"backends": packs}), \
+                        mock.patch.object(ref.metadata, "_read", return_value=abi):
+                    hosted.probe(host)
+            finally:
+                os.chdir(previous)
+
+    def test_probe_skips_unreleased_version_without_signed_packs(self):
+        self.run_probe("0.3.1", host_abi(), [], {})
+
+    def test_probe_checks_current_version_packs_without_reuse_policy(self):
+        abi = host_abi()
+        packs = signed_packs("0.3.1", abi)
+        self.run_probe("0.3.1", abi, packs, {})
+        with self.assertRaisesRegex(ValueError, "signed pack ABI or activation mismatch"):
+            self.run_probe("0.3.1", host_abi("b" * 64), packs, {})
+        with self.assertRaisesRegex(ValueError, "signed pack ABI or activation mismatch"):
+            self.run_probe("0.3.1", abi, signed_packs("0.3.1", abi, "published-inert"), {})
+
+    def test_probe_checks_reuse_source_packs(self):
+        abi = host_abi()
+        packs = signed_packs("0.3.0", abi)
+        policy = {"0.3.1": {"source": "0.3.0"}}
+        self.run_probe("0.3.1", abi, packs, policy)
+        with self.assertRaisesRegex(ValueError, "signed pack ABI or activation mismatch"):
+            self.run_probe("0.3.1", host_abi("b" * 64), packs, policy)
+        with self.assertRaisesRegex(ValueError, "incomplete source catalog"):
+            self.run_probe("0.3.1", abi, packs[:1], policy)
+
     def test_only_windows_plugins_removed(self):
         rows = matrix.select_matrix(matrix.load_matrix(), "")
         kept = hosted.select(rows)

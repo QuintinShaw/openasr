@@ -90,19 +90,24 @@ def probe(host_path):
     upcoming = f"{major}.{minor}.{patch + 1}"
     target = upcoming if ref.policy(upcoming) else version
     row = ref.policy(target)
-    if not row:
-        return
+    pack_version = row["source"] if row else version
     root = Path("model-registry")
     live = ref._verified_catalog(root / "catalog.public.json", root / "catalog.public.signature.json")
     abi = ref.metadata._read(host_path)
     packs = [entry for entry in ref.catalog.backend_entries(live).values()
-             if entry["version"] == row["source"]]
-    cells = {f"backend-pack-{p}-{t}.json" for p, t in map(qualification.artifact_cell, packs)}
-    require(len(cells) == len(packs) and cells == set(release.backend_pack_names(release.load_matrix())),
-            "incomplete source catalog")
+             if entry["version"] == pack_version]
+    # A fresh ABI release has no reuse row yet; still compare its staged packs
+    # so a host ABI change cannot silently diverge from the signed catalog.
+    # Unreleased versions without staged packs stay ungated.
+    if not row and not packs:
+        return
+    if row:
+        cells = {f"backend-pack-{p}-{t}.json" for p, t in map(qualification.artifact_cell, packs)}
+        require(len(cells) == len(packs) and cells == set(release.backend_pack_names(release.load_matrix())),
+                "incomplete source catalog")
     require(all(entry["host_abi"] == abi and entry["activation"] == {"state": "local-trial"}
                 for entry in packs), "signed pack ABI or activation mismatch")
-    print(f"Windows host {abi['fingerprint']} matches {len(packs)} signed packs from {row['source']}")
+    print(f"Windows host {abi['fingerprint']} matches {len(packs)} signed packs from {pack_version}")
 
 
 def main():
