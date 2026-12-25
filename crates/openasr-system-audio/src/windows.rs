@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use std::thread;
 use std::time::Instant;
@@ -321,7 +321,6 @@ fn run_wasapi_loopback_session(
 
     let mut queue = VecDeque::with_capacity(block_align * TARGET_FRAME_SAMPLES * 64);
     let (mut producer, consumer) = capture_queue();
-    let discontinuities = AtomicU64::new(0);
 
     client.start_stream().map_err(map_wasapi_error(
         "capture_backend_failed",
@@ -336,7 +335,7 @@ fn run_wasapi_loopback_session(
     thread::scope(|scope| {
         let handle = scope.spawn(|| {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                run_windows_frame_consumer(consumer, &discontinuities, on_frame, on_diagnostic)
+                run_windows_frame_consumer(consumer, on_frame, on_diagnostic)
             }))
             .unwrap_or_else(|_| Err("The capture consumer thread panicked.".to_string()));
             stop.store(true, Ordering::SeqCst);
@@ -350,7 +349,6 @@ fn run_wasapi_loopback_session(
             &stop,
             &mut queue,
             &mut producer,
-            &discontinuities,
             || handle.is_finished(),
         );
 
@@ -376,12 +374,10 @@ fn run_wasapi_device_loop(
     stop: &AtomicBool,
     queue: &mut VecDeque<u8>,
     producer: &mut CaptureQueueProducer,
-    discontinuities: &AtomicU64,
     consumer_gone: impl Fn() -> bool,
 ) -> Result<(), CaptureBackendError> {
-    let mut enqueue = || -> Result<(), CaptureBackendError> {
-        enqueue_wasapi_packets(capture, queue, producer, discontinuities)
-    };
+    let mut enqueue =
+        || -> Result<(), CaptureBackendError> { enqueue_wasapi_packets(capture, queue, producer) };
 
     while !stop.load(Ordering::SeqCst) && !consumer_gone() {
         enqueue()?;
@@ -432,7 +428,6 @@ fn enqueue_wasapi_packets(
     capture: &AudioCaptureClient,
     queue: &mut VecDeque<u8>,
     producer: &mut CaptureQueueProducer,
-    discontinuities: &AtomicU64,
 ) -> Result<(), CaptureBackendError> {
     let info = capture
         .read_from_device_to_deque(queue)
@@ -442,11 +437,8 @@ fn enqueue_wasapi_packets(
         ))?;
 
     if info.flags.data_discontinuity {
-        // A shared-mode discontinuity (glitch / format renegotiation) is
-        // routine and recoverable: note it and keep capturing instead of
-        // tearing down the whole session. Reported from the consumer thread
-        // so this device thread never blocks on `on_diagnostic`.
-        discontinuities.fetch_add(1, Ordering::Relaxed);
+        // The flag describes the gap BEFORE the newly read packet.
+        producer.mark_discontinuity();
     }
 
     if info.flags.silent {
@@ -463,21 +455,19 @@ fn enqueue_wasapi_packets(
 
 fn run_windows_frame_consumer(
     consumer: CaptureQueueConsumer,
-    discontinuities: &AtomicU64,
     mut on_frame: impl FnMut(Vec<i16>) -> Result<(), String>,
     mut on_diagnostic: impl FnMut(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut silent_frame_streak: u32 = 0;
     let mut waiting_for_playback_noted = false;
-    let result = run_capture_consumer(consumer, |event| match event {
+    run_capture_consumer(consumer, |event| match event {
         CaptureConsumerEvent::Diagnostic(message) => on_diagnostic(message),
+        CaptureConsumerEvent::Discontinuity => {
+            silent_frame_streak = 0;
+            waiting_for_playback_noted = false;
+            on_diagnostic(crate::WASAPI_DISCONTINUITY_DIAGNOSTIC)
+        }
         CaptureConsumerEvent::Frame(frame) => {
-            report_wasapi_discontinuities(
-                discontinuities,
-                &mut silent_frame_streak,
-                &mut waiting_for_playback_noted,
-                &mut on_diagnostic,
-            )?;
             if is_silent_frame(&frame) {
                 silent_frame_streak = silent_frame_streak.saturating_add(1);
                 if silent_frame_streak >= SILENT_STREAK_DIAGNOSTIC_FRAMES
@@ -494,29 +484,7 @@ fn run_windows_frame_consumer(
             }
             on_frame(frame)
         }
-    });
-    report_wasapi_discontinuities(
-        discontinuities,
-        &mut silent_frame_streak,
-        &mut waiting_for_playback_noted,
-        &mut on_diagnostic,
-    )?;
-    result
-}
-
-fn report_wasapi_discontinuities(
-    discontinuities: &AtomicU64,
-    silent_frame_streak: &mut u32,
-    waiting_for_playback_noted: &mut bool,
-    on_diagnostic: &mut impl FnMut(&str) -> Result<(), String>,
-) -> Result<(), String> {
-    if discontinuities.swap(0, Ordering::Relaxed) == 0 {
-        return Ok(());
-    }
-    on_diagnostic("Render endpoint reported an audio buffer discontinuity; continuing capture.")?;
-    *silent_frame_streak = 0;
-    *waiting_for_playback_noted = false;
-    Ok(())
+    })
 }
 
 fn callback_error(message: &'static str) -> impl FnOnce(String) -> CaptureBackendError {
@@ -570,6 +538,29 @@ fn map_wasapi_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_boundary_stops_before_post_gap_pcm() {
+        let (mut producer, consumer) = capture_queue();
+        producer.push_samples(&[1; TARGET_FRAME_SAMPLES]);
+        producer.mark_discontinuity();
+        producer.push_samples(&[2; TARGET_FRAME_SAMPLES]);
+        drop(producer);
+        let mut frames = Vec::new();
+        let result = run_windows_frame_consumer(
+            consumer,
+            |frame| {
+                frames.push(frame[0]);
+                Ok(())
+            },
+            |message| {
+                assert_eq!(message, crate::WASAPI_DISCONTINUITY_DIAGNOSTIC);
+                Err("stop at gap".to_string())
+            },
+        );
+        assert_eq!(result.unwrap_err(), "stop at gap");
+        assert_eq!(frames, vec![1]);
+    }
 
     #[test]
     fn detects_silence_with_threshold() {

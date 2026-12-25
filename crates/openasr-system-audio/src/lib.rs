@@ -95,9 +95,24 @@ pub fn support_status() -> SystemAudioSupport {
 /// success while the render graph is still silent.
 pub const STREAM_STARTED_DIAGNOSTIC: &str = "system-audio stream started";
 
+/// Windows loopback (including process capture) delivers this diagnostic after
+/// queued pre-gap frames and before any post-gap frame, even a padded tail.
+/// Core discards partial pre-gap PCM. Reset downstream framing/segment state
+/// synchronously here or enqueue the boundary in the same FIFO as the frames.
+/// A boundary may have no following frame; adjacent gaps can coalesce under load.
+pub const WASAPI_DISCONTINUITY_DIAGNOSTIC: &str =
+    "Render endpoint reported an audio buffer discontinuity; continuing capture.";
+
 /// System-audio loopback. Frames and ongoing diagnostics run on a consumer
 /// thread; startup diagnostics may run on the caller's thread. Neither callback
 /// runs on the real-time device callback thread. Both must be `Send` (not `'static`).
+///
+/// Linux polls the initial default sink monitor name once per second. A detected
+/// change ends capture with `default_sink_changed`; failed checks also end capture.
+/// Polling cannot detect switches back between checks. On macOS `permission_denied`
+/// indicates an explicit Core Audio permission failure, not necessarily a privacy
+/// setting. Other startup errors do not imply consent; callers requiring both
+/// tracks should block startup on any capture error.
 pub fn run_loopback_capture(
     stop: Arc<AtomicBool>,
     on_frame: impl FnMut(Vec<i16>) -> Result<(), String> + Send,

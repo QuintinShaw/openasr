@@ -18,13 +18,19 @@ pub(crate) const CONSUMER_POLL: Duration = Duration::from_millis(100);
 const DROP_DIAGNOSTIC_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(crate) struct CaptureQueueProducer {
-    tx: Option<SyncSender<Vec<i16>>>,
-    dropped: Arc<AtomicU64>,
+    sender: CaptureSender,
     chunker: Pcm16FrameChunker,
 }
 
+struct CaptureSender {
+    tx: SyncSender<CaptureConsumerEvent<'static>>,
+    pending_boundary: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
 pub(crate) struct CaptureQueueConsumer {
-    rx: Receiver<Vec<i16>>,
+    rx: Receiver<CaptureConsumerEvent<'static>>,
+    pending_boundary: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     reported_drops: u64,
     last_drop_report: Option<Instant>,
@@ -38,15 +44,20 @@ pub(crate) fn capture_queue_with_capacity(
     capacity: usize,
 ) -> (CaptureQueueProducer, CaptureQueueConsumer) {
     let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+    let pending_boundary = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicU64::new(0));
     (
         CaptureQueueProducer {
-            tx: Some(tx),
-            dropped: Arc::clone(&dropped),
+            sender: CaptureSender {
+                tx,
+                pending_boundary: Arc::clone(&pending_boundary),
+                dropped: Arc::clone(&dropped),
+            },
             chunker: Pcm16FrameChunker::new(),
         },
         CaptureQueueConsumer {
             rx,
+            pending_boundary,
             dropped,
             reported_drops: 0,
             last_drop_report: None,
@@ -57,80 +68,71 @@ pub(crate) fn capture_queue_with_capacity(
 impl CaptureQueueProducer {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        let dropped = &self.dropped;
         let _ = self.chunker.push_bytes(bytes, |frame| {
-            try_push_frame(tx, dropped, frame);
+            self.sender.try_push_frame(frame);
             Ok(())
         });
     }
 
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub(crate) fn push_deque(&mut self, bytes: &mut std::collections::VecDeque<u8>) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        let dropped = &self.dropped;
         let _ = self.chunker.push_deque(bytes, |frame| {
-            try_push_frame(tx, dropped, frame);
+            self.sender.try_push_frame(frame);
             Ok(())
         });
     }
 
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn push_samples(&mut self, samples: &[i16]) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        let dropped = &self.dropped;
         let _ = self.chunker.push_samples(samples, |frame| {
-            try_push_frame(tx, dropped, frame);
+            self.sender.try_push_frame(frame);
             Ok(())
         });
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn try_push_frame(&self, frame: Vec<i16>) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        try_push_frame(tx, &self.dropped, frame);
+    #[cfg(any(windows, test))]
+    pub(crate) fn mark_discontinuity(&mut self) {
+        self.chunker.discard_partial_frame();
+        self.sender.try_send_boundary();
+    }
+
+    #[cfg(test)]
+    fn try_push_frame(&self, frame: Vec<i16>) {
+        self.sender.try_push_frame(frame);
     }
 
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn drop_counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.dropped)
+        Arc::clone(&self.sender.dropped)
     }
 
     /// After the device has stopped, `try_send` the padded tail. A blocking
     /// send would hang stop/join if `on_frame` is stuck and the queue is full.
     pub(crate) fn flush_padded(&mut self) {
-        let Some(tx) = self.tx.as_ref() else {
-            return;
-        };
-        let dropped = &self.dropped;
         let _ = self.chunker.flush_padded(|frame| {
-            try_push_frame(tx, dropped, frame);
+            self.sender.try_push_frame(frame);
             Ok(())
         });
     }
 
     #[cfg(test)]
     pub(crate) fn dropped_count(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.sender.dropped.load(Ordering::Relaxed)
     }
 }
 
 impl CaptureQueueConsumer {
-    fn recv_timeout(&mut self, timeout: Duration) -> Result<Vec<i16>, RecvTimeoutError> {
+    fn recv_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<CaptureConsumerEvent<'static>, RecvTimeoutError> {
         self.rx.recv_timeout(timeout)
     }
 
-    pub(crate) fn drain(&mut self) -> Vec<Vec<i16>> {
+    #[cfg(test)]
+    fn drain(&mut self) -> Vec<Vec<i16>> {
         let mut frames = Vec::new();
-        while let Ok(frame) = self.rx.try_recv() {
+        while let Ok(CaptureConsumerEvent::Frame(frame)) = self.rx.try_recv() {
             frames.push(frame);
         }
         frames
@@ -156,6 +158,7 @@ impl CaptureQueueConsumer {
 }
 
 pub(crate) enum CaptureConsumerEvent<'a> {
+    Discontinuity,
     Frame(Vec<i16>),
     Diagnostic(&'a str),
 }
@@ -166,16 +169,18 @@ pub(crate) fn run_capture_consumer(
 ) -> Result<(), String> {
     loop {
         match consumer.recv_timeout(CONSUMER_POLL) {
-            Ok(frame) => {
+            Ok(event) => {
                 emit_pending_drops(&mut consumer, false, &mut on_event)?;
-                on_event(CaptureConsumerEvent::Frame(frame))?;
+                on_event(event)?;
             }
             Err(RecvTimeoutError::Timeout) => {
                 emit_pending_drops(&mut consumer, false, &mut on_event)?;
             }
             Err(RecvTimeoutError::Disconnected) => {
-                for frame in consumer.drain() {
-                    on_event(CaptureConsumerEvent::Frame(frame))?;
+                // Disconnected means the FIFO is drained. Only now can the
+                // consumer observe a final marker that did not fit in the FIFO.
+                if consumer.pending_boundary.load(Ordering::Acquire) {
+                    on_event(CaptureConsumerEvent::Discontinuity)?;
                 }
                 emit_pending_drops(&mut consumer, true, &mut on_event)?;
                 return Ok(());
@@ -190,6 +195,9 @@ pub(crate) fn forward_capture_events(
     mut on_diagnostic: impl FnMut(&str) -> Result<(), String>,
 ) -> impl FnMut(CaptureConsumerEvent<'_>) -> Result<(), String> {
     move |event| match event {
+        CaptureConsumerEvent::Discontinuity => {
+            on_diagnostic(crate::WASAPI_DISCONTINUITY_DIAGNOSTIC)
+        }
         CaptureConsumerEvent::Frame(frame) => on_frame(frame),
         CaptureConsumerEvent::Diagnostic(message) => on_diagnostic(message),
     }
@@ -225,13 +233,26 @@ pub(crate) fn join_capture_consumer(
     }
 }
 
-pub(crate) fn try_push_frame(tx: &SyncSender<Vec<i16>>, dropped: &AtomicU64, frame: Vec<i16>) {
-    match tx.try_send(frame) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            dropped.fetch_add(1, Ordering::Relaxed);
+impl CaptureSender {
+    fn try_send_boundary(&self) -> bool {
+        let sent = self
+            .tx
+            .try_send(CaptureConsumerEvent::Discontinuity)
+            .is_ok();
+        self.pending_boundary.store(!sent, Ordering::Release);
+        sent
+    }
+
+    fn try_push_frame(&self, frame: Vec<i16>) {
+        // Never let a frame overtake a boundary, even if a slot opens up
+        // between two nonblocking sends. Only the producer retries markers.
+        if self.pending_boundary.load(Ordering::Relaxed) && !self.try_send_boundary() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         }
-        Err(TrySendError::Disconnected(_)) => {}
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(CaptureConsumerEvent::Frame(frame)) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -257,11 +278,66 @@ mod tests {
     ) -> impl FnMut(CaptureConsumerEvent<'_>) -> Result<(), String> + 'a {
         move |event| {
             match event {
+                CaptureConsumerEvent::Discontinuity => panic!("unexpected discontinuity"),
                 CaptureConsumerEvent::Frame(frame) => frames.push(frame),
                 CaptureConsumerEvent::Diagnostic(message) => diagnostics.push(message.to_string()),
             }
             Ok(())
         }
+    }
+
+    fn ordered_pcm(consumer: CaptureQueueConsumer) -> Vec<Option<Vec<i16>>> {
+        let mut events = Vec::new();
+        run_capture_consumer(consumer, |event| {
+            match event {
+                CaptureConsumerEvent::Frame(frame) => events.push(Some(frame)),
+                CaptureConsumerEvent::Discontinuity => events.push(None),
+                CaptureConsumerEvent::Diagnostic(_) => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        events
+    }
+
+    #[test]
+    fn discontinuity_discards_partial_sample_and_orders_padded_tail() {
+        let (mut producer, consumer) = capture_queue_with_capacity(4);
+        producer.push_samples(&test_frame(1));
+        producer.push_deque(&mut [7, 0, 8].into());
+        producer.mark_discontinuity();
+        producer.push_samples(&test_frame(2));
+        producer.push_samples(&[3]);
+        producer.flush_padded();
+        drop(producer);
+        let mut tail = test_frame(0);
+        tail[0] = 3;
+        assert_eq!(
+            ordered_pcm(consumer),
+            vec![Some(test_frame(1)), None, Some(test_frame(2)), Some(tail)]
+        );
+    }
+
+    #[test]
+    fn full_queue_retries_boundary_before_any_new_pcm() {
+        let (mut producer, mut consumer) = capture_queue_with_capacity(2);
+        producer.push_samples(&test_frame(1));
+        producer.push_samples(&test_frame(2));
+        producer.mark_discontinuity();
+        producer.push_samples(&test_frame(3));
+        assert_eq!(consumer.drain(), vec![test_frame(1), test_frame(2)]);
+        producer.push_samples(&test_frame(4));
+        drop(producer);
+        assert_eq!(ordered_pcm(consumer), vec![None, Some(test_frame(4))]);
+    }
+
+    #[test]
+    fn full_queue_delivers_terminal_boundary_after_old_pcm() {
+        let (mut producer, consumer) = capture_queue_with_capacity(1);
+        producer.push_samples(&test_frame(1));
+        producer.mark_discontinuity();
+        drop(producer);
+        assert_eq!(ordered_pcm(consumer), vec![Some(test_frame(1)), None]);
     }
 
     #[test]

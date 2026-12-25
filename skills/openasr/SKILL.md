@@ -6,6 +6,10 @@ license: Apache-2.0
 
 # OpenASR
 
+For questions about past conversations in an existing archive, use
+[OpenASR Memory](../openasr-memory/SKILL.md) instead. For text-only access,
+skip CLI discovery and use only the directory the user shared.
+
 In one shell call, resolve the executable, set `OPENASR_OFFLINE=1`, then
 run its `skill`. Use the same absolute executable
 for the task. Match the guide's opening `[openasr:skill] CLI <version>`
