@@ -524,15 +524,11 @@ impl PyannetGgmlRuntime {
                 }
             );
             let state_4d = graph.reshape_4d(state, time, 1, handles.input_channels, 1)?;
-            state = graph.conv_2d_direct(
+            state = sinc_convolution(
+                graph,
                 self.resident.arena.graph_tensor(handles.weight),
                 state_4d,
                 handles.stride,
-                1,
-                0,
-                0,
-                1,
-                1,
             )?;
             time = valid_output_count(time, handles.kernel, handles.stride);
             state = graph.reshape_2d(state, time, handles.output_channels)?;
@@ -599,15 +595,11 @@ impl PyannetGgmlRuntime {
         )?;
         let conv_handles = sinc.convs[0];
         let waveform_4d = graph.reshape_4d(waveform, samples.len(), 1, 1, 1)?;
-        let conv = graph.conv_2d_direct(
+        let conv = sinc_convolution(
+            &graph,
             self.resident.arena.graph_tensor(conv_handles.weight),
             waveform_4d,
             conv_handles.stride,
-            1,
-            0,
-            0,
-            1,
-            1,
         )?;
         let conv_time = valid_output_count(samples.len(), conv_handles.kernel, conv_handles.stride);
         let conv = graph.reshape_2d(conv, conv_time, conv_handles.output_channels)?;
@@ -1027,6 +1019,22 @@ const fn valid_output_count(input: usize, kernel: usize, stride: usize) -> usize
     }
 }
 
+fn sinc_convolution<'a>(
+    graph: &GgmlCpuGraphBuilder<'a>,
+    kernel: GgmlCpuTensor<'a>,
+    input: GgmlCpuTensor<'a>,
+    stride: usize,
+) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+    // Metal's direct convolution stages F32 weights and samples as half.
+    // Cancellation in the sinc filters followed by instance normalization
+    // amplifies that rounding enough to change powerset decisions.
+    if graph.backend_kind() == GgmlCpuGraphBackend::Metal {
+        graph.conv_1d_valid_f32(kernel, input, stride)
+    } else {
+        graph.conv_2d_direct(kernel, input, stride, 1, 0, 0, 1, 1)
+    }
+}
+
 fn apply_channel_affine<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     input: GgmlCpuTensor<'a>,
@@ -1069,6 +1077,18 @@ fn device_graph_placement(
     }
 }
 
+fn project<'a>(
+    graph: &GgmlCpuGraphBuilder<'a>,
+    weight: GgmlCpuTensor<'a>,
+    input: GgmlCpuTensor<'a>,
+) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+    if graph.backend_kind() == GgmlCpuGraphBackend::Metal {
+        graph.mul_mat_f32(weight, input)
+    } else {
+        graph.mul_mat(weight, input)
+    }
+}
+
 fn linear<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     arena: &GgmlStaticTensorArena,
@@ -1076,7 +1096,7 @@ fn linear<'a>(
     input: GgmlCpuTensor<'a>,
 ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
     graph.add(
-        graph.mul_mat(arena.graph_tensor(handles.weight), input)?,
+        project(graph, arena.graph_tensor(handles.weight), input)?,
         arena.graph_tensor(handles.bias),
     )
 }
@@ -1092,7 +1112,7 @@ fn build_lstm_direction<'a>(
     hidden: usize,
 ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
     let gate = GATE_COUNT * hidden;
-    let projected = graph.mul_mat(input_weight, input)?;
+    let projected = project(graph, input_weight, input)?;
     let mut h = zero;
     let mut c = zero;
     let mut chronological = vec![zero; frames];
@@ -1268,6 +1288,8 @@ mod tests {
                         ),
                     )
                 {
+                    assert_eq!(actual.len(), expected.len());
+                    assert!(actual.iter().chain(expected).all(|x| x.is_finite()));
                     let max_abs = actual
                         .iter()
                         .zip(expected)
@@ -1282,6 +1304,8 @@ mod tests {
             let sinc = runtime
                 .run_sincnet(&samples, frames)
                 .expect("ggml SincNet forward");
+            assert_eq!(sinc.len(), reference_sinc.len());
+            assert!(sinc.iter().chain(&reference_sinc).all(|x| x.is_finite()));
             let sinc_max_abs = sinc
                 .iter()
                 .zip(&reference_sinc)
@@ -1307,6 +1331,8 @@ mod tests {
                 );
             }
             assert_eq!(actual_frames, frames);
+            assert_eq!(actual.len(), reference.len());
+            assert!(actual.iter().chain(&reference).all(|x| x.is_finite()));
             let max_abs = actual
                 .iter()
                 .zip(&reference)

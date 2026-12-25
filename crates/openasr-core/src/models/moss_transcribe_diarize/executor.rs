@@ -1719,6 +1719,7 @@ mod tests {
     use crate::models::ggml_asr_executor::{GgmlAsrBackendPreference, GgmlAsrPreparedAudioView};
 
     use crate::api::backend::Segment;
+    use crate::nn::decoder::{LlmKvCachePolicy, OPENASR_QWEN_KV_CACHE_F32_ENV};
 
     use super::super::speaker_segments::parse_moss_td_speaker_segments;
     use super::*;
@@ -2148,7 +2149,10 @@ mod tests {
     /// that the real decode's speaker/time-anchor markup round-trips through
     /// `speaker_segments::parse_moss_td_speaker_segments` (as wired into the
     /// executor) into the same structure the golden `[Sxx]`/`[t]` tags encode.
-    fn transcribe_with_dev_pack_segments(wav_path: PathBuf) -> Option<Vec<Segment>> {
+    fn transcribe_with_dev_pack_segments(
+        wav_path: PathBuf,
+        check_weights: impl FnOnce(&[crate::ggml_runtime::GgufTensorMetadata]),
+    ) -> Option<Vec<Segment>> {
         let pack_path = dev_pack_path()?;
         if !pack_path.exists() {
             eprintln!("skipping: {} not present", pack_path.display());
@@ -2178,6 +2182,7 @@ mod tests {
                 &pack_path,
             )
             .expect("moss runtime must pass preflight");
+        check_weights(runtime_source_preflight.tensor_index().tensors());
         let mut request = GgmlAsrExecutionViewRequest {
             execution_services:
                 crate::models::native_execution_services::test_native_execution_services(),
@@ -2381,11 +2386,82 @@ mod tests {
         assert_eq!(text, normalized_golden_text(GOLDEN_EN_ZH_MIXED_TEXT, 12.88));
     }
 
+    // Quantized MOSS packs also contain F16 embeddings and convolutions. Check
+    // every matrix, not just the first F16 tensor or the fixture's filename.
+    fn jfk_has_fp16_weights(layout: impl IntoIterator<Item = (usize, i32)>) -> bool {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32};
+
+        let mut has_matrix = false;
+        for (rank, ggml_type) in layout {
+            match (rank, ggml_type) {
+                (1, GGML_TYPE_F32) | (3, GGML_TYPE_F16) => {}
+                (2, GGML_TYPE_F16) => has_matrix = true,
+                _ => return false,
+            }
+        }
+        has_matrix
+    }
+
+    #[test]
+    fn jfk_fp16_weights_reject_quantized_projections_despite_f16_embeddings() {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+
+        let layout = |projection| [(1, GGML_TYPE_F32), (2, GGML_TYPE_F16), (2, projection)];
+        assert!(jfk_has_fp16_weights(layout(GGML_TYPE_F16)));
+        for wrong_type in [GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_F32] {
+            assert!(!jfk_has_fp16_weights(layout(wrong_type)));
+        }
+        assert!(!jfk_has_fp16_weights([(1, GGML_TYPE_F32)]));
+    }
+
+    // The FP16 pack does not select KV precision. The original CPU reference
+    // predates Q8_0 KV. Set the process-wide switch before planning AND actor
+    // construction, without changing the environment of other tests.
+    fn jfk_segments_with_cpu_kv(policy: LlmKvCachePolicy) -> Option<Vec<Segment>> {
+        let force_f32 = policy == LlmKvCachePolicy::Default;
+        let setting = std::env::var_os(OPENASR_QWEN_KV_CACHE_F32_ENV);
+        if setting.as_deref() != force_f32.then(|| std::ffi::OsStr::new("1")) {
+            let thread = std::thread::current();
+            let name = thread.name().expect("named libtest case");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--ignored", "--exact", name, "--nocapture"]);
+            if force_f32 {
+                child.env(OPENASR_QWEN_KV_CACHE_F32_ENV, "1");
+            } else {
+                child.env_remove(OPENASR_QWEN_KV_CACHE_F32_ENV);
+            }
+            let output = child.output().expect("run isolated MOSS CPU golden");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+                "{name} with {policy:?} KV did not pass: {stdout}"
+            );
+            return None;
+        }
+        assert_eq!(
+            crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
+                GgmlCpuGraphBackend::Cpu,
+                super::super::capacity::shipped_pack_decoder_fixture().head_dim,
+            ),
+            policy
+        );
+        Some(
+            transcribe_with_dev_pack_segments(dev_sample_path("jfk.wav"), |tensors| {
+                assert!(
+                    jfk_has_fp16_weights(tensors.iter().map(|t| (t.rank(), t.ggml_type))),
+                    "the MOSS JFK golden requires FP16 weights regardless of KV precision"
+                );
+            })
+            .expect("the MOSS CPU golden requires the FP16 pack and JFK fixture"),
+        )
+    }
+
     #[test]
     #[ignore = "requires a local real moss-transcribe-diarize-fp16.oasr pack and \
-                tmp/moss-td/samples/*.wav; runs the CPU reference baseline outside weight-free CI"]
+                jfk.wav; runs the CPU reference baseline with F32 host KV"]
     fn golden_diff_end_to_end_transcribe_jfk_wav_speaker_segments() {
-        let Some(segments) = transcribe_with_dev_pack_segments(dev_sample_path("jfk.wav")) else {
+        let Some(segments) = jfk_segments_with_cpu_kv(LlmKvCachePolicy::Default) else {
             return;
         };
         // Same three speaker turns the flat-text golden's `[Sxx]`/`[t]` tags
@@ -2399,11 +2475,34 @@ mod tests {
         assert_eq!(segments, expected);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "requires the public MOSS FP16 pack and jfk.wav; Linux x86_64 CPU production KV"]
+    fn production_cpu_q8_kv_jfk_wav_speaker_segments() {
+        let Some(segments) = jfk_segments_with_cpu_kv(LlmKvCachePolicy::Q8_0) else {
+            return;
+        };
+        // Independent pre-change Linux CPU baseline, not a tolerance or an
+        // adjustment to the F32 golden. Only two generated digits differ.
+        let edges = [(0.28, 2.36), (3.22, 7.75), (8.12, 10.59)];
+        let reference =
+            parse_moss_td_speaker_segments(GOLDEN_JFK_TEXT, MossTdDecodeExtent::complete(10.59))
+                .expect("golden text itself must parse");
+        assert_eq!(segments.len(), edges.len());
+        assert_eq!(segments.len(), reference.len());
+        for ((actual, expected), edge) in segments.iter().zip(reference).zip(edges) {
+            assert_eq!(actual.text, expected.text);
+            assert_eq!(actual.speaker, expected.speaker);
+            assert_eq!((actual.start, actual.end), edge);
+        }
+    }
+
     #[test]
     #[ignore = "requires a local real moss-transcribe-diarize-fp16.oasr pack and \
                 tmp/moss-td/samples/*.wav; runs the CPU reference baseline outside weight-free CI"]
     fn golden_diff_end_to_end_transcribe_en_zh_mixed_wav_speaker_segments() {
-        let Some(segments) = transcribe_with_dev_pack_segments(dev_sample_path("en_zh_mixed.wav"))
+        let Some(segments) =
+            transcribe_with_dev_pack_segments(dev_sample_path("en_zh_mixed.wav"), |_| {})
         else {
             return;
         };

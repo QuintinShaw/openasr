@@ -872,7 +872,23 @@ mod tests {
                             + 0.04 * (time * 881.0 * std::f32::consts::TAU).cos()
                     })
                     .collect();
-                let pcm = crate::PcmBuffer::from_vec(samples);
+                let fixture = |name: &str| {
+                    let dir =
+                        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+                    crate::api::audio_io::load_wav_16khz_mono_f32_v0(
+                        dir.join(name),
+                        "PyanNet Metal parity",
+                        "PyanNet Metal parity",
+                    )
+                    .expect("public audio fixture")
+                };
+                let clips = [
+                    samples,
+                    fixture("jfk.wav"),
+                    fixture("en_zh_mixed.wav"),
+                    fixture("zh_sample.wav"),
+                ]
+                .map(crate::PcmBuffer::from_vec);
                 let run = |intent| {
                     let placement = crate::GgmlExecutionTelemetryCollector::new();
                     let _placement_guard = placement.install();
@@ -883,9 +899,11 @@ mod tests {
                         PolicyResolvedPyannoteSegmenterRuntime::load_with_intent(services, intent)
                             .expect("load PyanNet runtime")
                             .expect("PyanNet pack must resolve");
-                    let activity = runtime
-                        .segment_local_activity(pcm.full_slice(), 16_000, &|| false, None)
-                        .expect("segment activity");
+                    let activity = clips.each_ref().map(|pcm| {
+                        runtime
+                            .segment_local_activity(pcm.full_slice(), 16_000, &|| false, None)
+                            .expect("segment activity")
+                    });
                     (activity, placement.snapshot())
                 };
                 let (cpu, _) = run(ExecutionIntent::CpuOnly);
@@ -894,8 +912,15 @@ mod tests {
                         crate::device::execution_route::ExecutionProvider::Metal,
                     ),
                 ));
-                assert_eq!(metal.windows, cpu.windows);
-                assert_eq!(metal.speaker_count, cpu.speaker_count);
+                for (metal, cpu) in metal.iter().zip(cpu) {
+                    assert!(!cpu.windows.is_empty());
+                    assert_eq!(metal.windows, cpu.windows);
+                    assert_eq!(metal.speaker_count, cpu.speaker_count);
+                }
+                eprintln!("PYANNET_METAL_PLACEMENT {metal_placement:?}");
+                assert!(metal_placement.direct_graph_computes > 0);
+                assert_eq!(metal_placement.scheduler_graph_computes, 0);
+                assert!(metal_placement.fallback_node_samples_by_backend.is_empty());
                 assert!(
                     !metal_placement.observed_compute_nodes_by_backend.is_empty(),
                     "explicit Metal PyanNet route must observe recurrent/classifier compute nodes"

@@ -113,6 +113,33 @@ determinism -- matches the golden-diff convention every other builtin
 family's dev-only reference dump uses (see e.g.
 `firered2-reference-dumper/dump_reference.py`'s `llm` stage).
 
+## Replaying the JFK CPU speaker-segment checks
+
+Pack precision and decoder KV precision are independent. With the verified
+public `moss-transcribe-diarize:fp16` pack and an isolated `OPENASR_HOME`,
+run from the repository root:
+
+```bash
+export OPENASR_MOSS_TRANSCRIBE_DIARIZE_PACK=/path/to/moss-transcribe-diarize-fp16.oasr
+export OPENASR_MOSS_TRANSCRIBE_DIARIZE_SAMPLES="$PWD/fixtures"
+cargo test --locked -p openasr-core --lib jfk_wav_speaker_segments -- --ignored --test-threads=1
+```
+
+- `golden_diff_end_to_end_transcribe_jfk_wav_speaker_segments` pins the
+  original CPU decode (FP16 weights, F32 host KV). Its exact segment comparison
+  predates the quantized KV default. The test sets `OPENASR_QWEN_KV_CACHE_F32=1`
+  in an isolated process when needed, before both planning and decoding.
+- `production_cpu_q8_kv_jfk_wav_speaker_segments` checks the default Linux
+  x86_64 CPU path with native GQA and Q8_0 KV, without the override. With the
+  same weights, two different generated timestamp digits end the first two
+  turns at 2.36 and 7.75 seconds rather than 2.32 and 7.71. The words,
+  speakers, starts and final end match. These are exact, separate checks,
+  not a tolerance or a correction applied to model output.
+
+The JFK result does not establish cross-platform identity for other clips.
+In particular, the `en_zh_mixed` CPU snapshot below includes two anchor
+shifts relative to the original HF FP32 output.
+
 ## `dump_intermediate.py` usage
 
 ```bash
