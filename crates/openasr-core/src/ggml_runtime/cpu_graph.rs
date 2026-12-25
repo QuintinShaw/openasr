@@ -45,6 +45,14 @@ unsafe extern "C" {
     fn ggml_graph_set_capture_allowed(cgraph: *mut c_void, allowed: bool);
     fn ggml_graph_capture_allowed(cgraph: *mut c_void) -> bool;
 }
+
+// Not part of `ffi.rs`: that file is hashed into the host ABI fingerprint.
+// Source-precision selection is only read by the Apple Metal backend, which is
+// statically linked on macOS; the neutral Windows host must not include it.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn ggml_prec_set_src(a: ffi::GgmlTensorRaw, prec: c_int, idx: c_int) -> bool;
+}
 use crate::device::execution_policy::{ExecutionCandidateFailure, ExecutionPlacement};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::device::{
@@ -5600,8 +5608,9 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     }
 
     /// The accumulator setting alone does not prevent Metal from staging both
-    /// F32 operands as half in its tiled matrix kernel. Source 1 selects the
-    /// full-width variant for an F32 x F32 product.
+    /// F32 operands as half in its tiled matrix kernel. On macOS, source 1
+    /// selects the full-width variant for an F32 x F32 product; the marker is
+    /// only read by the statically linked Apple Metal backend.
     pub(crate) fn mul_mat_f32(
         &self,
         lhs: GgmlCpuTensor<'a>,
@@ -5610,11 +5619,14 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.ensure_tensor_type(lhs, ffi::GGML_TYPE_F32, "F32 projection lhs")?;
         self.ensure_tensor_type(rhs, ffi::GGML_TYPE_F32, "F32 projection rhs")?;
         let output = self.mul_mat_with_precision(lhs, rhs, GgmlMatmulPrecision::F32)?;
-        // SAFETY: output is a live MUL_MAT; 1 is its supported source index.
-        if !unsafe { ffi::ggml_prec_set_src(output.raw.as_ptr(), ffi::GGML_PREC_F32, 1) } {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "ggml_prec_set_src rejected F32 source precision",
-            });
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: output is a live MUL_MAT; 1 is its supported source index.
+            if !unsafe { ggml_prec_set_src(output.raw.as_ptr(), ffi::GGML_PREC_F32, 1) } {
+                return Err(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "ggml_prec_set_src rejected F32 source precision",
+                });
+            }
         }
         Ok(output)
     }
@@ -20612,6 +20624,8 @@ mod tests {
         // SAFETY: the graph owns this live MUL_MAT output throughout the test.
         let layout = unsafe { &*output.raw.as_ptr().cast::<ffi::GgmlTensorAllocPrefix>() };
         assert_eq!(layout.op_params[0], ffi::GGML_PREC_F32);
+        // Source-precision selection is only wired into the Apple Metal backend.
+        #[cfg(target_os = "macos")]
         assert_eq!(layout.op_params[3], ffi::GGML_PREC_F32);
         graph.set_input(kernel).unwrap();
         graph.set_input(input).unwrap();

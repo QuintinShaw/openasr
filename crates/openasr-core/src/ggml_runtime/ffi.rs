@@ -898,7 +898,6 @@ unsafe extern "C" {
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
     pub(crate) fn ggml_prec_set_acc(a: GgmlTensorRaw, prec: c_int) -> bool;
-    pub(crate) fn ggml_prec_set_src(a: GgmlTensorRaw, prec: c_int, idx: c_int) -> bool;
     pub(crate) fn ggml_get_rows(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
