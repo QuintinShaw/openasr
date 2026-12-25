@@ -37,6 +37,23 @@ Slices are at most 300 seconds. Silence trimming keeps 1000–2000 ms of
 padding and merges overlapping padded intervals. `--bitrate-kbps 12` is
 experimental; select it explicitly.
 
+## Capture encoding profile
+
+Default 20 kbps voice-gated recording (neither `--continuous` nor `--dtx`)
+uses Opus complexity 0 for both its voice-activity detector and stored audio.
+This lowers capture CPU at a small speech-accuracy cost. Continuous 20 kbps
+capture, `--dtx`, and all other bitrates keep libopus's normal encoding
+complexity; clip editing and audio verification paths are unchanged.
+
+On the nine-case public archive quality matrix, default 20-vad measured
+against decoded PCM: WER +1.34 percentage points, CER -0.40 points, DER +0.05
+points, and voice-match accuracy unchanged (+0.00 points), with no audio-loss
+or new text alerts. Against the previous default recording profile it measured
+WER +0.50 points, CER -2.01 points, DER +0.04 points, and voice accuracy
+unchanged. The matrix uses fixed synthetic and public archive fixtures, not
+every microphone or room; noisy-condition transcripts should still be checked
+before relying on these tradeoffs.
+
 Core capture callers can use `FrameWorker::drain_while` to check authorization
 before taking each queued frame. One already admitted frame may finish dispatch
 after revocation. Call `FrameWorker::clear` on revocation to discard the remaining
