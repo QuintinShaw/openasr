@@ -52,6 +52,14 @@ compute and passes its pointer only to the synchronous FFI call. The shared
 layer retains no callback or job data after return. This makes cached backends
 safe across sequential jobs and keeps parallel worker threads isolated.
 
+Native realtime sessions publish their attachment's cancel flag for each
+candidate compute call. Pinned runtime actors inherit it for that operation,
+not for their lifetime. `session.cancel` acknowledges the request without
+waiting for the active graph; the worker then unwinds at a cancellation
+checkpoint and destroys the session before reporting retirement. Control-only
+cleanup does not arm the callback. Server shutdown retains the existing shared
+five-second retirement budget; it does not make a device wait interruptible.
+
 The scheduler polls before graph allocation, before and after every
 scheduler-controlled input transfer/wait boundary, before each split compute,
 and inside each backend compute. Its reported mode is `SEGMENTED` if any
