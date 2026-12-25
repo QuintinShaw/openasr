@@ -636,6 +636,15 @@ make the old pack look resident, rollback cannot publish the candidate, and a
 successful boot reactivation retains both its worker warm state and exact
 `model_resident` receipt.
 
+Qwen3-ASR's native first-compute probe runs through streaming warmup. On an
+eligible direct discrete GPU lane, warmup and subsequent streaming decodes
+with the same owner key use the unified encoder/decoder owner and share one
+pack-wide weight binding. Bypassing serve-batch does not select a split owner.
+Adapter requests and requests using the serve-batch engine retain their
+separate owner paths. Each warmup, partial, and final starts fresh logical
+decode state, even when reusing native bindings and graph storage. Lane
+eligibility and memory admission are unchanged.
+
 ### `ModelActivationTransaction`
 
 Server activation wraps the core candidate transaction:
