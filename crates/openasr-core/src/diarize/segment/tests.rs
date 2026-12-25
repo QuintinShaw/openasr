@@ -673,6 +673,14 @@ fn pyannet_cpu_and_metal_stay_within_measured_near_tie_envelope_on_aux_audio() {
             cpu_frames, metal_frames,
             "window {window_index} frame count"
         );
+        assert!(cpu_frames > 0);
+        for logp in [&cpu_logp, &ggml_cpu_logp, &metal_logp] {
+            assert_eq!(logp.len(), cpu_frames * super::NUM_CLASSES);
+            assert!(
+                logp.iter().all(|x| x.is_finite()),
+                "non-finite output in window {window_index}"
+            );
+        }
         for (frame_index, ((cpu_row, ggml_cpu_row), metal_row)) in cpu_logp
             .chunks_exact(super::NUM_CLASSES)
             .zip(ggml_cpu_logp.chunks_exact(super::NUM_CLASSES))
@@ -725,11 +733,8 @@ fn pyannet_cpu_and_metal_stay_within_measured_near_tie_envelope_on_aux_audio() {
         activity_mismatches,
         class_mismatches.iter().take(12).collect::<Vec<_>>()
     );
-    // The accelerated runtime now includes SincNet as well as the recurrent
-    // stack. Its direct ggml convolutions use a different, deterministic f32
-    // reduction order from the scalar family oracle; the full-graph regression
-    // pins that bounded numeric envelope while the class assertion below keeps
-    // the semantic contract exact.
+    // Compare complete forwards, including SincNet. The ggml CPU direct
+    // convolutions reduce in a different order from the scalar family oracle.
     assert!(
         ggml_cpu_max_abs < 5e-4,
         "ggml CPU full-graph max abs {ggml_cpu_max_abs} drifted from family math"

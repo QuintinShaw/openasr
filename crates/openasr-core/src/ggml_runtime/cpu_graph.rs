@@ -5599,6 +5599,26 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         self.reshape_3d(product, rows, 1, heads)
     }
 
+    /// The accumulator setting alone does not prevent Metal from staging both
+    /// F32 operands as half in its tiled matrix kernel. Source 1 selects the
+    /// full-width variant for an F32 x F32 product.
+    pub(crate) fn mul_mat_f32(
+        &self,
+        lhs: GgmlCpuTensor<'a>,
+        rhs: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_tensor_type(lhs, ffi::GGML_TYPE_F32, "F32 projection lhs")?;
+        self.ensure_tensor_type(rhs, ffi::GGML_TYPE_F32, "F32 projection rhs")?;
+        let output = self.mul_mat_with_precision(lhs, rhs, GgmlMatmulPrecision::F32)?;
+        // SAFETY: output is a live MUL_MAT; 1 is its supported source index.
+        if !unsafe { ffi::ggml_prec_set_src(output.raw.as_ptr(), ffi::GGML_PREC_F32, 1) } {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "ggml_prec_set_src rejected F32 source precision",
+            });
+        }
+        Ok(output)
+    }
+
     pub(crate) fn mul_mat_with_precision(
         &self,
         lhs: GgmlCpuTensor<'a>,
@@ -7143,6 +7163,92 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         i32::try_from(value).map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
             reason: "conv dilation exceeds ggml int boundary",
         })
+    }
+
+    /// Valid 1-D convolution expressed as F32 patches times F32 filters.
+    /// ggml_conv_1d otherwise creates F16 patches even with F32 weights.
+    pub(crate) fn conv_1d_valid_f32(
+        &self,
+        kernel: GgmlCpuTensor<'a>,
+        data: GgmlCpuTensor<'a>,
+        stride: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("F32 patch projection")?;
+        self.ensure_tensor_type(kernel, ffi::GGML_TYPE_F32, "F32 patch kernel")?;
+        self.ensure_tensor_type(data, ffi::GGML_TYPE_F32, "F32 patch data")?;
+        self.ensure_tensor_contiguous(kernel, "F32 patch kernel")?;
+        self.ensure_tensor_contiguous(data, "F32 patch data")?;
+        let [width, height, channels, filters] = self.tensor_shape_4d(kernel)?;
+        let [samples, rows, inputs, batch] = self.tensor_shape_4d(data)?;
+        let invalid = GgmlCpuGraphError::UnsupportedInputs {
+            reason: "invalid F32 1D convolution geometry",
+        };
+        if [height, rows, batch, inputs] != [1, 1, 1, channels] || samples < width || stride == 0 {
+            return Err(invalid);
+        }
+        let count = (samples - width) / stride + 1;
+        let Some(patch) = width.checked_mul(channels) else {
+            return Err(invalid);
+        };
+        // Metal's im2col indexes each axis and the flattened patch with i32.
+        if [samples, patch, filters]
+            .iter()
+            .any(|&dim| dim > i32::MAX as usize)
+            || [patch, filters].iter().any(|dim| {
+                dim.checked_mul(count)
+                    .and_then(|n| n.checked_mul(F32_WIDTH_BYTES))
+                    .is_none()
+            })
+        {
+            return Err(invalid);
+        }
+        let stride_i32 = Self::conv_stride(stride)?;
+        let patches = if channels == 1 {
+            // A single-channel patch is already contiguous. The overlapping
+            // view stays private to this read-only product, never a copy target.
+            let Some(step) = stride.checked_mul(F32_WIDTH_BYTES) else {
+                return Err(invalid);
+            };
+            // ggml_view_2d also stores the next dimension's stride.
+            if step.checked_mul(count).is_none() {
+                return Err(invalid);
+            }
+            // SAFETY: count = 1 + (samples - width) / stride, so the last
+            // row ends within the contiguous input. No padding is requested.
+            let raw = unsafe {
+                ffi::ggml_view_2d(
+                    self.context.as_ptr(),
+                    data.raw.as_ptr(),
+                    checked_dim_to_i64(width)?,
+                    checked_dim_to_i64(count)?,
+                    step,
+                    0,
+                )
+            };
+            self.new_tensor_checked(raw, "view F32 patches")?
+        } else {
+            // SAFETY: matching input channels, valid spatial extents and positive
+            // strides are checked before entering ggml's asserting im2col API.
+            let raw = unsafe {
+                ffi::ggml_im2col(
+                    self.context.as_ptr(),
+                    kernel.raw.as_ptr(),
+                    data.raw.as_ptr(),
+                    stride_i32,
+                    1,
+                    0,
+                    0,
+                    1,
+                    1,
+                    true,
+                    ffi::GGML_TYPE_F32,
+                )
+            };
+            let patches = self.new_tensor_checked(raw, "extract F32 patches")?;
+            self.reshape_2d(patches, patch, count)?
+        };
+        let weights = self.reshape_2d(kernel, patch, filters)?;
+        self.mul_mat_f32(patches, weights)
     }
 
     pub(crate) fn conv_1d(
@@ -20493,6 +20599,80 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn conv_1d_valid_f32_preserves_patch_precision_and_channel_order() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(3, 1, 2, 2, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(5, 1, 2, 1, "input").unwrap();
+        let output = graph.conv_1d_valid_f32(kernel, input, 2).unwrap();
+        // SAFETY: the graph owns this live MUL_MAT output throughout the test.
+        let layout = unsafe { &*output.raw.as_ptr().cast::<ffi::GgmlTensorAllocPrefix>() };
+        assert_eq!(layout.op_params[0], ffi::GGML_PREC_F32);
+        assert_eq!(layout.op_params[3], ffi::GGML_PREC_F32);
+        graph.set_input(kernel).unwrap();
+        graph.set_input(input).unwrap();
+        graph
+            .set_f32_slice(
+                kernel,
+                &[1., -1., 0., 0., 0., 0., 0., 0., 1., 0., 1., 0.],
+                "kernel",
+            )
+            .unwrap();
+        // The first difference would vanish with half-precision patches.
+        let delta = 1.0 / 4096.0;
+        graph
+            .set_f32_slice(
+                input,
+                &[1. + delta, 1., 5., 2., 9., 1., 2., 3., 4., 5.],
+                "input",
+            )
+            .unwrap();
+        assert_eq!(
+            graph.compute_output_f32(output, 4).unwrap(),
+            [delta, 3., 7., 13.]
+        );
+    }
+
+    #[test]
+    fn conv_1d_valid_f32_reads_overlapping_windows_without_padding() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(3, 1, 1, 1, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(7, 1, 1, 1, "input").unwrap();
+        let one_patch = graph.new_tensor_4d_f32(3, 1, 1, 1, "one_patch").unwrap();
+        let single = graph.conv_1d_valid_f32(kernel, one_patch, 2).unwrap();
+        assert_eq!(graph.tensor_shape_4d(single).unwrap(), [1, 1, 1, 1]);
+        let output = graph.conv_1d_valid_f32(kernel, input, 2).unwrap();
+        graph.set_input(kernel).unwrap();
+        graph.set_input(input).unwrap();
+        graph
+            .set_f32_slice(kernel, &[1., 0., 2.], "kernel")
+            .unwrap();
+        graph
+            .set_f32_slice(input, &[1., 2., 3., 4., 5., 6., 7.], "input")
+            .unwrap();
+        assert_eq!(graph.compute_output_f32(output, 3).unwrap(), [7., 13., 19.]);
+    }
+
+    #[test]
+    fn conv_1d_valid_f32_rejects_invalid_inputs_before_native_assertions() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(3, 1, 2, 2, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(5, 1, 2, 1, "input").unwrap();
+        let half = graph.new_tensor_4d_f16(3, 1, 2, 2, "half").unwrap();
+        let tall = graph.new_tensor_4d_f32(3, 2, 2, 2, "tall").unwrap();
+        assert!(graph.conv_1d_valid_f32(tall, input, 1).is_err());
+        assert!(graph.conv_1d_valid_f32(half, input, 1).is_err());
+        assert!(graph.conv_1d_valid_f32(kernel, input, 0).is_err());
+        assert!(graph.conv_1d_valid_f32(kernel, input, usize::MAX).is_err());
+        for [t, h, c, n] in [[2, 1, 2, 1], [5, 1, 1, 1], [5, 2, 2, 1], [5, 1, 2, 2]] {
+            let bad = graph.new_tensor_4d_f32(t, h, c, n, "bad input").unwrap();
+            assert!(graph.conv_1d_valid_f32(kernel, bad, 1).is_err());
         }
     }
 

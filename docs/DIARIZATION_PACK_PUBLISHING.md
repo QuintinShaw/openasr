@@ -179,6 +179,22 @@ Runtime override for a local development pack:
 export OPENASR_PYANNOTE_PACK=/path/to/pyannote-segmentation-3.0-f32.oasr
 ```
 
+Explicit Metal runs the full graph, including SincNet. Its convolutions and
+matrix projections must preserve F32 operands, not just F32 accumulation:
+half-precision rounding in the sinc filters is amplified by instance
+normalization. CUDA and Vulkan retain their host SincNet and batched device
+recurrent/classifier path.
+
+On a Metal host, use a verified pack and an isolated `OPENASR_HOME` to check
+both the complete per-frame scores and the policy-selected product route:
+
+```bash
+export OPENASR_PYANNOTE_F32_PACK="$OPENASR_PYANNOTE_PACK"
+export OPENASR_AUX_BENCH_AUDIO="$PWD/fixtures/jfk.wav"
+cargo test -p openasr-core --lib pyannet_cpu_and_metal_stay_within_measured_near_tie_envelope_on_aux_audio -- --ignored --nocapture
+cargo test -p openasr-core --lib explicit_metal_pyannote_route_matches_cpu_product_activity -- --ignored --nocapture
+```
+
 ### DiariZen Large-s80-md-v2
 
 The converter reproduces the published fp16 artifact from the pinned upstream
