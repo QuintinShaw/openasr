@@ -1196,6 +1196,13 @@ impl PolicyResolvedNativeStreamingSession {
                 candidate_failure: None,
             };
         }
+        // Publish the session flag for this attempt so synchronous ggml calls
+        // and pinned runtime actors can stop an in-flight command. Do not arm
+        // it for control-only cleanup or leave it on the reused worker.
+        let _job_cancel = self
+            .cancellation_token
+            .as_ref()
+            .map(crate::ggml_runtime::InheritedJobCancelGuard::arm);
         let candidate = self.candidate().clone();
         let services = self.factory.execution_services();
         let _activation_reservation =
@@ -4724,6 +4731,60 @@ mod tests {
             "optional auxiliary rollback must not erase ASR completion"
         );
         assert_eq!(snapshot.token_steps.len(), 1);
+    }
+
+    #[test]
+    fn streaming_candidate_compute_observes_session_cancellation_without_leaking_it() {
+        use crate::ggml_runtime::{InheritedJobCancelGuard, thread_job_cancel_requested};
+
+        let (factory, _, _) = streaming_test_builder(false, false, false);
+        let execution_plan = streaming_auto_test_plan();
+        let (candidate_index, session) = PolicyResolvedNativeStreamingSession::construct_from(
+            factory.as_ref(),
+            &execution_plan,
+            0,
+        )
+        .unwrap();
+        let mut session = PolicyResolvedNativeStreamingSession {
+            factory,
+            execution_plan,
+            candidate_index,
+            session_id: session.session_id().to_string(),
+            session: Some(session),
+            terminal_error: None,
+            cancellation_token: None,
+            audio_started: false,
+            auxiliary_ready: false,
+        };
+        let caller_cancel = Arc::new(AtomicBool::new(false));
+        let _caller = InheritedJobCancelGuard::arm(&caller_cancel);
+        let session_cancel = Arc::new(AtomicBool::new(false));
+        session.set_cancellation_token(Arc::clone(&session_cancel));
+        session
+            .run_current(|_| {
+                assert!(!thread_job_cancel_requested());
+                session_cancel.store(true, Ordering::Release);
+                assert!(
+                    thread_job_cancel_requested(),
+                    "in-flight ggml compute must see the WS cancellation token"
+                );
+                Ok(())
+            })
+            .result
+            .unwrap();
+
+        assert!(!thread_job_cancel_requested());
+        caller_cancel.store(true, Ordering::Release);
+        assert!(
+            thread_job_cancel_requested(),
+            "the caller's flag was restored"
+        );
+        caller_cancel.store(false, Ordering::Release);
+        assert_eq!(
+            session.run_control_current(|_| thread_job_cancel_requested()),
+            Some(false),
+            "cleanup must run outside the canceled compute scope"
+        );
     }
 
     #[test]
