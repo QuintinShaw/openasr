@@ -52,9 +52,9 @@ use crate::device::execution_policy::ExecutionPlacement;
 #[cfg(test)]
 use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlDecodeOutputPlan, GgmlNativeGqaCapability,
-    RequestBackendPreference, ResolvedFamilyRuntimeInput, env_toggle_with_raw, env_var_truthy,
-    request_backend_override,
+    GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
+    GgmlNativeGqaCapability, RequestBackendPreference, ResolvedFamilyRuntimeInput,
+    env_toggle_with_raw, env_var_truthy, request_backend_override,
 };
 use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
@@ -80,10 +80,12 @@ use crate::models::runtime_prepared_registry::{
     PreparedRuntimeLookup,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
-    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
+    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
+    Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
+use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
@@ -256,6 +258,37 @@ impl Qwen3AsrDecoderActorCheckout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Qwen3AsrDecodeOwners {
+    Split,
+    UnifiedGpu,
+    ServeBatch(Qwen3AsrServeBatchConfig),
+}
+
+fn qwen_decode_owners(
+    serve_batch_policy: ServeBatchPolicy,
+    skip_serve_batch: bool,
+    adapter_active: bool,
+    reuse_mode: GgmlDecodeReuseMode,
+    native_gqa: GgmlNativeGqaCapability,
+    unified_gpu_eligible: bool,
+) -> Qwen3AsrDecodeOwners {
+    // Serve-batch has its own decoder owner. Direct streaming (including
+    // activation warmup) bypasses it, but can reuse the unified GPU owner.
+    if let Some(config) = Qwen3AsrServeBatchConfig::from_policy(serve_batch_policy).filter(|_| {
+        !skip_serve_batch
+            && !adapter_active
+            && reuse_mode == GgmlDecodeReuseMode::ReusableGraph
+            && native_gqa.is_validated()
+    }) {
+        Qwen3AsrDecodeOwners::ServeBatch(config)
+    } else if unified_gpu_eligible && !adapter_active {
+        Qwen3AsrDecodeOwners::UnifiedGpu
+    } else {
+        Qwen3AsrDecodeOwners::Split
+    }
+}
+
 fn qwen_unified_runtime_owner_enabled(
     resolved_runtime: ResolvedFamilyRuntimeInput,
     _native_gqa: GgmlNativeGqaCapability,
@@ -268,7 +301,7 @@ fn qwen_unified_runtime_owner_enabled(
     // owner only coalesces encoder+decoder onto one ggml thread so device
     // weights upload once; it must not require GQA.
     if backend != GgmlCpuGraphBackend::Gpu
-        || resolved_runtime.reuse_mode() != crate::ggml_runtime::GgmlDecodeReuseMode::ReusableGraph
+        || resolved_runtime.reuse_mode() != GgmlDecodeReuseMode::ReusableGraph
         || !native_logits_runtime
         || placement != Some(ExecutionPlacement::FullDevice)
         || !crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(backend_preference)
@@ -281,6 +314,25 @@ fn qwen_unified_runtime_owner_enabled(
     [encoder, decoder, logits].into_iter().all(|config| {
         config.backend == backend && config.backend.is_gpu_class() && !config.use_scheduler
     })
+}
+
+fn qwen_complete_decode_result(
+    result: Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError>,
+    decode_text_token_ids: impl FnOnce(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
+) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
+    match result {
+        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+            generated_tokens,
+            generated_probabilities,
+            ..
+        }) => Ok(Seq2SeqGreedyDecodeResult {
+            text: decode_text_token_ids(&generated_tokens)?,
+            generated_tokens,
+            generated_probabilities,
+            stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
+        }),
+        result => result,
+    }
 }
 
 fn qwen_qkv_execution_mode(
@@ -909,35 +961,26 @@ impl Qwen3AsrGgmlExecutor {
         // The serve-batch owner loads the pack itself; it needs the path, not
         // the content id.
         let runtime_cache_path = canonical_runtime_cache_path(runtime_source.path());
-        // Serve-batch remains an independent owner topology in this change.
-        // In particular, do not build and retain an otherwise-idle unified
-        // decoder merely to run its encoder before handing decode to the batch
-        // engine. Adapter-bearing, streaming, CPU and scheduler-backed requests
-        // retain their established split-owner path as well.
         let adapter_active = adapter.is_some();
-        let serve_batch_config = Qwen3AsrServeBatchConfig::from_policy(
-            request.request_options.serve_batch,
-        )
-        .filter(|_| {
-            !skip_serve_batch
-                && !adapter_active
-                && request.resolved_runtime.reuse_mode()
-                    == crate::ggml_runtime::GgmlDecodeReuseMode::ReusableGraph
-                && native_gqa.is_validated()
-        });
         let native_logits_runtime = prepared_runtime_owner
             .as_ref()
             .as_qwen3_asr()
             .is_some_and(|prepared| prepared.logits_head.supports_native_runtime());
-        let unified_runtime_enabled = qwen_unified_runtime_owner_enabled(
-            request.resolved_runtime,
+        let owners = qwen_decode_owners(
+            request.request_options.serve_batch,
+            skip_serve_batch,
+            adapter_active,
+            request.resolved_runtime.reuse_mode(),
             native_gqa,
-            native_logits_runtime,
-            backend_preference.as_ref(),
-            placement,
-        ) && !adapter_active
-            && !skip_serve_batch
-            && serve_batch_config.is_none();
+            qwen_unified_runtime_owner_enabled(
+                request.resolved_runtime,
+                native_gqa,
+                native_logits_runtime,
+                backend_preference.as_ref(),
+                placement,
+            ),
+        );
+        let unified_runtime_enabled = owners == Qwen3AsrDecodeOwners::UnifiedGpu;
         // Rumble can bind Q/K/V from its decoder's existing pack on CPU and
         // Metal without materializing another full set of projection weights.
         let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
@@ -1050,7 +1093,7 @@ impl Qwen3AsrGgmlExecutor {
             "validate_materialized_block_stacks",
             validate_stacks_started_at,
         );
-        if let Some(serve_batch_config) = serve_batch_config {
+        if let Qwen3AsrDecodeOwners::ServeBatch(serve_batch_config) = owners {
             let serve_batch_started_at = qwen_decode_profile_start();
             let decode_policy = resolve_builtin_decode_policy(crate::QWEN3_ASR_DECODE_POLICY_ID)
                 .map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
@@ -1218,7 +1261,9 @@ impl Qwen3AsrGgmlExecutor {
                 state
                     .logits_head_runtime
                     .release_request_compute_residency();
-                result
+                // A valid truncated prefix must not retire a fallible unified
+                // actor. Cancellation and real decode errors still do.
+                qwen_complete_decode_result(result, decode_text_token_ids_for_actor)
             })
             .map_err(|error| Self::map_actor_error("decoder", error))?;
         let decode_text_token_ids = |token_ids: &[u32]| {
@@ -1236,51 +1281,18 @@ impl Qwen3AsrGgmlExecutor {
                 .join(" "))
         };
         qwen_decode_profile_log_opt("greedy_decode_loop", greedy_decode_started_at);
-        // Hitting the token budget without EOT degrades to the generated prefix
-        // (mirrors cohere/moonshine) rather than failing the call — so a no-EOT
-        // partial cannot kill a live streaming session. The FINAL re-decodes the
-        // whole buffer the same way, so it stays consistent with offline `execute()`.
         let postprocess_started_at = qwen_decode_profile_start();
-        let (text, generated_tokens, generated_probabilities, stop_reason) = match decode_result {
-            Ok(output) => (
-                output.text.trim().to_string(),
-                output.generated_tokens,
-                output.generated_probabilities,
-                output.stop_reason,
-            ),
-            Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-                generated_tokens,
-                generated_probabilities,
-                ..
-            }) => {
-                let text = decode_text_token_ids(&generated_tokens)
-                    .map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
-                        reason: greedy_decode_message(&error),
-                    })?
-                    .trim()
-                    .to_string();
-                (
-                    text,
-                    generated_tokens,
-                    generated_probabilities,
-                    // Salvaging the prefix is not the same as completing the
-                    // decode; keep the shortfall on the record.
-                    Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-                )
-            }
-            // Preserve typed cancel identity through the stringified executor
-            // boundary via the stable "canceled by transcription control" marker.
-            Err(Seq2SeqGreedyDecodeError::Canceled) => {
-                return Err(Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
-                    reason: greedy_decode_message(&Seq2SeqGreedyDecodeError::Canceled),
-                });
-            }
-            Err(error) => {
-                return Err(Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
-                    reason: greedy_decode_message(&error),
-                });
-            }
-        };
+        // `greedy_decode_message` preserves cancel identity via the stable
+        // "canceled by transcription control" marker at the executor boundary.
+        let Seq2SeqGreedyDecodeResult {
+            text,
+            generated_tokens,
+            generated_probabilities,
+            stop_reason,
+        } = decode_result.map_err(|error| Qwen3AsrGgmlExecutorError::GreedyDecodeFailed {
+            reason: greedy_decode_message(&error),
+        })?;
+        let text = text.trim().to_string();
         qwen_decode_profile_log_opt("decode_text_postprocess", postprocess_started_at);
         let audio_duration_seconds = audio_duration_seconds(&request.prepared_audio);
         let word_timestamps_started_at = qwen_decode_profile_start();
@@ -2715,6 +2727,120 @@ mod tests {
             qwen_qkv_execution_mode(false, true, GgmlNativeGqaCapability::Validated),
             QwenQkvExecutionMode::FusedArena
         );
+    }
+
+    #[test]
+    fn qwen_streaming_bypasses_serve_batch_without_splitting_eligible_gpu_owner() {
+        let batch = ServeBatchPolicy {
+            max_native_sessions: 2,
+        };
+        for policy in [ServeBatchPolicy::serial(), batch] {
+            for native_gqa in [
+                GgmlNativeGqaCapability::Validated,
+                GgmlNativeGqaCapability::Unsupported,
+            ] {
+                assert_eq!(
+                    qwen_decode_owners(
+                        policy,
+                        true,
+                        false,
+                        GgmlDecodeReuseMode::ReusableGraph,
+                        native_gqa,
+                        true,
+                    ),
+                    Qwen3AsrDecodeOwners::UnifiedGpu,
+                );
+            }
+        }
+        assert!(matches!(
+            qwen_decode_owners(
+                batch,
+                false,
+                false,
+                GgmlDecodeReuseMode::ReusableGraph,
+                GgmlNativeGqaCapability::Validated,
+                true,
+            ),
+            Qwen3AsrDecodeOwners::ServeBatch(_),
+        ));
+    }
+
+    #[test]
+    fn qwen_decode_owners_keep_adapter_and_lane_guards() {
+        let batch = ServeBatchPolicy {
+            max_native_sessions: 2,
+        };
+        for skip_serve_batch in [false, true] {
+            assert_eq!(
+                qwen_decode_owners(
+                    batch,
+                    skip_serve_batch,
+                    true,
+                    GgmlDecodeReuseMode::ReusableGraph,
+                    GgmlNativeGqaCapability::Validated,
+                    true,
+                ),
+                Qwen3AsrDecodeOwners::Split,
+            );
+            assert_eq!(
+                qwen_decode_owners(
+                    batch,
+                    skip_serve_batch,
+                    false,
+                    GgmlDecodeReuseMode::FreshGraph,
+                    GgmlNativeGqaCapability::Validated,
+                    false,
+                ),
+                Qwen3AsrDecodeOwners::Split,
+            );
+            assert_eq!(
+                qwen_decode_owners(
+                    batch,
+                    skip_serve_batch,
+                    false,
+                    GgmlDecodeReuseMode::ReusableGraph,
+                    GgmlNativeGqaCapability::Unsupported,
+                    false,
+                ),
+                Qwen3AsrDecodeOwners::Split,
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_budget_exhaustion_returns_a_prefix_but_cancel_and_decode_failure_stay_errors() {
+        let tokens = vec![1, 2];
+        let probabilities = vec![0.2, 0.4];
+        let result = qwen_complete_decode_result(
+            Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
+                max_generated_tokens: tokens.len(),
+                generated_tokens: tokens.clone(),
+                generated_probabilities: probabilities.clone(),
+            }),
+            |ids| {
+                assert_eq!(ids, &tokens);
+                Ok("prefix".to_string())
+            },
+        )
+        .expect("valid prefix should keep the unified owner reusable");
+        assert_eq!(result.text, "prefix");
+        assert_eq!(result.generated_tokens, tokens);
+        assert_eq!(result.generated_probabilities, probabilities);
+        assert_eq!(
+            result.stop_reason,
+            Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+        );
+        for error in [
+            Seq2SeqGreedyDecodeError::Canceled,
+            Seq2SeqGreedyDecodeError::DecoderStepFailed {
+                reason: "fixture failure".to_string(),
+            },
+        ] {
+            assert_eq!(
+                qwen_complete_decode_result(Err(error.clone()), |_| panic!("unexpected decode")),
+                Err(error),
+            );
+        }
     }
 
     #[test]
