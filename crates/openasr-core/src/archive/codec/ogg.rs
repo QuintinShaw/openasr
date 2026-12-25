@@ -74,6 +74,11 @@ impl<W: Write> Stream<W> {
         &mut self.output
     }
 
+    #[cfg(test)]
+    pub(super) fn encoder_complexity(&self) -> Result<i32> {
+        self.encoder.complexity()
+    }
+
     fn append(&mut self, packet: &[u8]) {
         // At most 25 packets of <= 1276 bytes: no continued pages.
         self.lacing

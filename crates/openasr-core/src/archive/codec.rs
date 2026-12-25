@@ -51,6 +51,15 @@ impl Default for RecordingOptions {
     }
 }
 
+impl RecordingOptions {
+    /// The default 20 kbps voice-gated archive profile: neither continuous
+    /// capture nor Opus DTX. Only this profile reduces both detector and
+    /// storage encoder complexity; every other mode keeps libopus defaults.
+    fn uses_fast_vad_profile(&self) -> bool {
+        self.bitrate_kbps == 20 && !self.continuous && !self.dtx
+    }
+}
+
 pub struct Recorder {
     archive: Archive,
     options: RecordingOptions,
@@ -89,7 +98,7 @@ impl Recorder {
             // Reuse libopus's adaptive voice analysis, not an RMS threshold.
             // This encoder never writes audio: keep its history across cuts and
             // prime its 10-frame inactivity counter before the first input.
-            let mut detector = Encoder::detector()?;
+            let mut detector = Encoder::detector(options.uses_fast_vad_profile())?;
             for _ in 0..20 {
                 detector.speech(&[0; FRAME])?;
             }
@@ -223,7 +232,7 @@ impl Recorder {
     fn write_frame(&mut self, frame: [i16; FRAME], valid: usize) -> Result<()> {
         if self.stream.is_none() {
             let o = &self.options;
-            let encoder = Encoder::new(o.bitrate_kbps, o.dtx)?;
+            let encoder = Encoder::recording(o.bitrate_kbps, o.dtx, o.uses_fast_vad_profile())?;
             let file =
                 self.archive
                     .begin_audio(&o.session, o.track, self.time()?, o.offset_minutes)?;

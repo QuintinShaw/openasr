@@ -334,3 +334,144 @@ fn dtx_retains_speech_position_after_silence_and_trims_partial_tail() {
         .unwrap();
     assert!(onset.abs_diff(100 * FRAME) < 104, "onset: {onset}");
 }
+
+fn encoded_packets(mut encoder: Encoder, pcm: &[i16]) -> Vec<Vec<u8>> {
+    pcm.chunks(FRAME)
+        .map(|chunk| {
+            let mut frame = [0; FRAME];
+            frame[..chunk.len()].copy_from_slice(chunk);
+            let mut packet = [0; 1276];
+            encoder.encode(&frame, &mut packet).unwrap().to_vec()
+        })
+        .collect()
+}
+
+fn voiced_pcm(seconds: usize) -> Vec<i16> {
+    (0..seconds * 16000)
+        .map(|i| {
+            let t = i as f32 / 16000.0;
+            let sample = (2.0 * std::f32::consts::PI * 180.0 * t).sin() * 0.5
+                + (2.0 * std::f32::consts::PI * 360.0 * t).sin() * 0.3
+                + (2.0 * std::f32::consts::PI * 720.0 * t).sin() * 0.2;
+            (sample * 12000.0) as i16
+        })
+        .collect()
+}
+
+fn recorder_complexities(config: RecordingOptions) -> (Option<i32>, Option<i32>) {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Archive::open(temp.path()).unwrap();
+    let mut recorder = Recorder::new(archive, config).unwrap();
+    let detector = recorder
+        .detector
+        .as_ref()
+        .map(|encoder| encoder.complexity().unwrap());
+    recorder.push(&voiced_pcm(2)).unwrap();
+    let storage = recorder
+        .stream
+        .as_ref()
+        .map(|stream| stream.encoder_complexity().unwrap());
+    (detector, storage)
+}
+
+#[test]
+fn fast_vad_profile_only_selects_default_20kbps_vad() {
+    assert!(options().uses_fast_vad_profile());
+    for config in [
+        RecordingOptions {
+            bitrate_kbps: 12,
+            ..options()
+        },
+        RecordingOptions {
+            bitrate_kbps: 16,
+            ..options()
+        },
+        RecordingOptions {
+            bitrate_kbps: 24,
+            ..options()
+        },
+        RecordingOptions {
+            continuous: true,
+            ..options()
+        },
+        RecordingOptions {
+            continuous: true,
+            dtx: true,
+            ..options()
+        },
+        RecordingOptions {
+            dtx: true,
+            ..options()
+        },
+    ] {
+        assert!(!config.uses_fast_vad_profile());
+    }
+}
+
+#[test]
+fn encoder_complexity_matches_profile_and_bypass_modes() {
+    assert_eq!(Encoder::detector(true).unwrap().complexity().unwrap(), 0);
+    assert_eq!(Encoder::detector(false).unwrap().complexity().unwrap(), 5);
+    for (kbps, dtx, reduced, expected) in [
+        (20, false, true, 0),
+        (20, false, false, 9),
+        (20, true, false, 9),
+        (12, false, false, 9),
+        (16, false, false, 9),
+        (24, false, false, 9),
+    ] {
+        assert_eq!(
+            Encoder::recording(kbps, dtx, reduced)
+                .unwrap()
+                .complexity()
+                .unwrap(),
+            expected,
+            "kbps={kbps} dtx={dtx} reduced={reduced}"
+        );
+    }
+    assert_eq!(Encoder::new(20, false).unwrap().complexity().unwrap(), 9);
+    assert_eq!(Encoder::new(20, true).unwrap().complexity().unwrap(), 9);
+}
+
+#[test]
+fn bypass_modes_keep_default_codestream_and_fast_path_changes_it() {
+    let mut pcm = vec![0i16; FRAME * 10];
+    pcm.extend(voiced_pcm(1));
+    let default_20 = encoded_packets(Encoder::new(20, false).unwrap(), &pcm);
+    let bypass_continuous = encoded_packets(Encoder::recording(20, false, false).unwrap(), &pcm);
+    assert_eq!(bypass_continuous, default_20);
+    let fast_20 = encoded_packets(Encoder::recording(20, false, true).unwrap(), &pcm);
+    assert_ne!(fast_20, default_20);
+    for (kbps, dtx) in [(12, false), (16, false), (24, false), (20, true)] {
+        let expected = encoded_packets(Encoder::new(kbps, dtx).unwrap(), &pcm);
+        let actual = encoded_packets(Encoder::recording(kbps, dtx, false).unwrap(), &pcm);
+        assert_eq!(actual, expected, "kbps={kbps} dtx={dtx}");
+    }
+}
+
+#[test]
+fn recorder_uses_fast_profile_only_for_default_vad_20kbps() {
+    assert_eq!(recorder_complexities(options()), (Some(0), Some(0)));
+    assert_eq!(
+        recorder_complexities(RecordingOptions {
+            continuous: true,
+            ..options()
+        }),
+        (None, Some(9))
+    );
+    assert_eq!(
+        recorder_complexities(RecordingOptions {
+            continuous: true,
+            dtx: true,
+            ..options()
+        }),
+        (None, Some(9))
+    );
+    assert_eq!(
+        recorder_complexities(RecordingOptions {
+            bitrate_kbps: 16,
+            ..options()
+        }),
+        (Some(5), Some(9))
+    );
+}

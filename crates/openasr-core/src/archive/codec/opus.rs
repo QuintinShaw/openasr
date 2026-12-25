@@ -45,16 +45,44 @@ impl Encoder {
         Ok(encoder)
     }
 
-    pub(super) fn detector() -> Result<Self> {
+    fn set_complexity(&self, complexity: i32) -> Result<()> {
+        // SAFETY: SET_COMPLEXITY takes a single opus_int32 in 0..=10.
+        check(unsafe {
+            opus::opus_encoder_ctl(self.0, opus::OPUS_SET_COMPLEXITY_REQUEST as i32, complexity)
+        })
+    }
+
+    pub(super) fn recording(kbps: u32, dtx: bool, reduced_complexity: bool) -> Result<Self> {
+        let encoder = Self::new(kbps, dtx)?;
+        if reduced_complexity {
+            encoder.set_complexity(0)?;
+        }
+        Ok(encoder)
+    }
+
+    pub(super) fn detector(reduced_complexity: bool) -> Result<Self> {
         let encoder = Self::new(20, true)?;
         // In bundled libopus, below complexity 7 voice-mode DTX uses the
         // SILK multi-band noise estimator rather than general audio activity.
         // This setting applies only to the detector, never to stored audio.
-        // SAFETY: SET_COMPLEXITY takes a single opus_int32 in 0..=10.
-        check(unsafe {
-            opus::opus_encoder_ctl(encoder.0, opus::OPUS_SET_COMPLEXITY_REQUEST as i32, 5i32)
-        })?;
+        // The default 20 kbps voice-gated profile uses complexity 0;
+        // bypass modes keep complexity 5.
+        encoder.set_complexity(if reduced_complexity { 0 } else { 5 })?;
         Ok(encoder)
+    }
+
+    #[cfg(test)]
+    pub(super) fn complexity(&self) -> Result<i32> {
+        let mut complexity = 0i32;
+        // SAFETY: GET_COMPLEXITY writes one opus_int32.
+        check(unsafe {
+            opus::opus_encoder_ctl(
+                self.0,
+                opus::OPUS_GET_COMPLEXITY_REQUEST as i32,
+                &raw mut complexity,
+            )
+        })?;
+        Ok(complexity)
     }
 
     pub(super) fn delay(&mut self) -> Result<u16> {
