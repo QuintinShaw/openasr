@@ -402,7 +402,18 @@ impl FrameWorker {
 
     /// Process at most one capacity per call. On error the lane is invalidated.
     pub fn drain(&mut self) -> StoreResult<usize> {
+        self.drain_while(|| true)
+    }
+
+    /// Like [`Self::drain`], but check authorization before each dequeue attempt.
+    /// A frame admitted by a `true` result may finish dispatch after revocation.
+    /// On `false`, return the number dispatched without dequeuing another frame.
+    /// Call [`Self::clear`] on revocation to discard queued audio and clear the tap.
+    pub fn drain_while(&mut self, mut authorized: impl FnMut() -> bool) -> StoreResult<usize> {
         for count in 0..self.capacity {
+            if !authorized() {
+                return Ok(count);
+            }
             let Some(frame) = self.try_receive()? else {
                 return Ok(count);
             };

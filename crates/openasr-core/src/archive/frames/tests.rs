@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn options(track: Track) -> RecordingOptions {
     RecordingOptions {
@@ -119,6 +119,69 @@ fn ephemeral_pre_vad_observer_cleared_before_drain_revoke_or_drop() -> StoreResu
             .iter()
             .any(|g| g.kind == GapKind::Silence && g.end_ms == 86_400_040)
     );
+    Ok(())
+}
+
+struct RevokingTap {
+    authorized: Arc<AtomicBool>,
+    clears: Arc<AtomicUsize>,
+}
+
+impl FrameTap for RevokingTap {
+    fn try_frame(&mut self, frame: FrameView<'_>) -> bool {
+        assert_eq!(frame.sequence, 0);
+        assert!(self.authorized.swap(false, Ordering::Relaxed));
+        true
+    }
+
+    fn clear(&mut self) {
+        self.clears.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn drain_while_rechecks_before_pop_and_clear_discards_revoked_frames() -> StoreResult<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = Archive::open(dir.path())?;
+    let opts = options(Track::Mic);
+    let start = opts.start_ms;
+    let authorized = Arc::new(AtomicBool::new(true));
+    let clears = Arc::new(AtomicUsize::new(0));
+    let (mut input, mut worker) = FrameWorker::new(
+        archive.clone(),
+        opts,
+        2,
+        Some(Box::new(RevokingTap {
+            authorized: authorized.clone(),
+            clears: clears.clone(),
+        })),
+    )?;
+    assert!(input.try_push(0, &[1; 320], None)?);
+    assert!(input.try_push(640, &[2; 320], Some(GapKind::Device))?);
+    assert_eq!(
+        worker.drain_while(|| authorized.load(Ordering::Relaxed))?,
+        1
+    );
+    assert_eq!(
+        worker.drain_while(|| authorized.load(Ordering::Relaxed))?,
+        0
+    );
+    assert_eq!(input.pending.load(Ordering::Relaxed), 1);
+    assert_eq!(clears.load(Ordering::Relaxed), 0);
+
+    worker.clear()?;
+    assert_eq!(clears.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        input.try_push(960, &[3; 320], None),
+        Err(Invalid("closed frame lane"))
+    ));
+    let entries = archive.pending(10)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].start_ms, entries[0].end_ms),
+        (start, start + 20)
+    );
+    assert!(archive.gaps(start, start + 60)?.is_empty());
     Ok(())
 }
 

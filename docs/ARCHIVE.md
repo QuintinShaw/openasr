@@ -37,6 +37,11 @@ Slices are at most 300 seconds. Silence trimming keeps 1000–2000 ms of
 padding and merges overlapping padded intervals. `--bitrate-kbps 12` is
 experimental; select it explicitly.
 
+Core capture callers can use `FrameWorker::drain_while` to check authorization
+before taking each queued frame. One already admitted frame may finish dispatch
+after revocation. Call `FrameWorker::clear` on revocation to discard the remaining
+queue and clear the tap; resume with a new lane.
+
 Finalized segments enter a persistent queue. Transcription requires exactly
 one installed `--model` or a local `--model-pack /path/to/model.oasr`. It
 uses native offline inference without installing anything. Each invocation
@@ -78,6 +83,11 @@ budgets apply to the combined result. Common filters:
 `[start_ms, end_ms)` in Unix milliseconds. Instead of explicit bounds, use
 `--last-minutes N` (1–44640, ending at the current UTC time). Search supports
 literal CJK text. Use fixed bounds for paging; each request reads current data.
+
+Core callers can use `Query::validate()` before opening an archive, including
+when there is no archive to query. `Archive::query` uses the same validation.
+With a segment ID and absent or zero context, it looks up only that segment
+and still applies all filters and pagination.
 
 The CLI returns a JSON object with:
 

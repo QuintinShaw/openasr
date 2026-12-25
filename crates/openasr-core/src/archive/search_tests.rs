@@ -1,6 +1,209 @@
 use super::*;
 
 #[test]
+fn query_validate_matches_query_on_empty_archive() -> StoreResult<()> {
+    let default = Query::default();
+    default.validate()?;
+    let dir = tempfile::tempdir()?;
+    let archive = Archive::open(dir.path())?;
+    assert!(archive.query(&default)?.is_empty());
+    for (query, error) in [
+        (
+            Query {
+                limit: Some(0),
+                ..default.clone()
+            },
+            "limit",
+        ),
+        (
+            Query {
+                start_ms: Some(-1),
+                ..default.clone()
+            },
+            "time range",
+        ),
+        (
+            Query {
+                id: Some("bad".into()),
+                ..default.clone()
+            },
+            "segment id",
+        ),
+        (
+            Query {
+                speaker: Some("\n".into()),
+                ..default.clone()
+            },
+            "metadata",
+        ),
+        (
+            Query {
+                context: Some(0),
+                ..default.clone()
+            },
+            "context",
+        ),
+        (
+            Query {
+                keywords: vec!["word".into(); 33],
+                ..default.clone()
+            },
+            "keyword count",
+        ),
+        (
+            Query {
+                keyword: Some(String::new()),
+                ..default
+            },
+            "metadata",
+        ),
+    ] {
+        assert!(matches!(query.validate(), Err(Invalid(reason)) if reason == error));
+        assert!(matches!(archive.query(&query), Err(Invalid(reason)) if reason == error));
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_id_preserves_filters_visibility_and_pagination() -> StoreResult<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = Archive::open(dir.path())?;
+    archive.connect(true)?.execute_batch(
+        "INSERT INTO segments(id,session,track,start_ms,end_ms,offset_minutes,day,staged,audio)
+         VALUES (printf('%032x',1),'demo','mic',100,200,0,'1970-01-01',0,0),
+                (printf('%032x',2),'demo','mic',200,300,0,'1970-01-01',0,0),
+                (printf('%032x',3),'demo','mic',300,400,0,'1970-01-01',0,0),
+                (printf('%032x',4),'demo','mic',400,500,0,'1970-01-01',1,0),
+                (printf('%032x',5),'demo','mic',500,NULL,0,'1970-01-01',0,0);
+         UPDATE segments SET text='OpenASR 会议',speaker='A' WHERE start_ms IN (100,200);",
+    )?;
+    let reader = Archive::open_read_only(dir.path())?;
+    let id = |n| format!("{n:032x}");
+    for context in [None, Some(0)] {
+        let mut query = Query {
+            id: Some(id(1)),
+            context,
+            start_ms: Some(150),
+            end_ms: Some(250),
+            session: Some("demo".into()),
+            track: Some(Track::Mic),
+            speaker: Some("A".into()),
+            limit: Some(2),
+            ..Query::default()
+        };
+        for (keyword, short) in [
+            (None, false),
+            (Some("openASR"), false),
+            (None, true),
+            (Some("absent"), true),
+        ] {
+            query.keyword = keyword.map(str::to_owned);
+            query.keywords = if short {
+                vec!["会议".into()]
+            } else {
+                Vec::new()
+            };
+            let hits = reader.query(&query)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, id(1));
+        }
+        for miss in [
+            Query {
+                start_ms: Some(200),
+                ..query.clone()
+            },
+            Query {
+                session: Some("other".into()),
+                ..query.clone()
+            },
+            Query {
+                track: Some(Track::System),
+                ..query.clone()
+            },
+            Query {
+                speaker: Some("B".into()),
+                ..query.clone()
+            },
+            Query {
+                keywords: Vec::new(),
+                ..query.clone()
+            },
+            Query {
+                offset: Some(1),
+                ..query
+            },
+        ] {
+            assert!(reader.query(&miss)?.is_empty(), "{miss:?}");
+        }
+        for hidden in [4, 5, 6] {
+            let query = Query {
+                id: Some(id(hidden)),
+                context,
+                ..Query::default()
+            };
+            assert!(reader.query(&query)?.is_empty());
+            assert!(!reader.has_pending(&query)?);
+        }
+        let pending = Query {
+            id: Some(id(3)),
+            context,
+            keyword: Some("absent".into()),
+            offset: Some(1),
+            ..Query::default()
+        };
+        assert!(reader.query(&pending)?.is_empty());
+        assert!(reader.has_pending(&pending)?);
+        assert!(!reader.has_pending(&Query {
+            id: Some(id(1)),
+            ..pending
+        })?);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_id_query_plan_seeks_integer_primary_key() -> StoreResult<()> {
+    let dir = tempfile::tempdir()?;
+    let archive = Archive::open(dir.path())?;
+    let db = archive.connect(false)?;
+    let id = "00000000000000000000000000000001";
+    for context in [None, Some(0)] {
+        let query = Query {
+            id: Some(id.into()),
+            context,
+            ..Query::default()
+        };
+        for (has_phrases, has_short) in [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let sql = query.select_sql(has_phrases, has_short);
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            // EXPLAIN reports the access path without evaluating the bind values.
+            let plan = stmt
+                .raw_query()
+                .mapped(|row| row.get::<_, String>(3))
+                .collect::<Result<Vec<_>, _>>()?;
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH segments USING INTEGER PRIMARY KEY")),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter().any(
+                    |step| step.starts_with("SEARCH segments USING COVERING INDEX")
+                        && step.ends_with("(id=?)")
+                ),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN segments")),
+                "{plan:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn trigram_and_short_literals_share_one_cross_day_page() -> StoreResult<()> {
     let dir = tempfile::tempdir()?;
     let archive = Archive::open(dir.path())?;

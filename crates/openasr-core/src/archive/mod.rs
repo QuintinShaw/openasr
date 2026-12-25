@@ -88,6 +88,82 @@ pub struct Query {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
 }
+impl Query {
+    /// Validate the query options as [`Archive::query`] does, without opening an archive.
+    pub fn validate(&self) -> StoreResult<()> {
+        if !(1..=1000).contains(&self.limit.unwrap_or(100)) {
+            return Err(Invalid("limit"));
+        }
+        window(self.start_ms.unwrap_or(0), self.end_ms.unwrap_or(MAX_MS))?;
+        if let Some(id) = &self.id {
+            check_id(id)?;
+        }
+        for s in [&self.session, &self.speaker].into_iter().flatten() {
+            label(s)?;
+        }
+        if self.context.is_some_and(|n| n > 49 || self.id.is_none()) {
+            return Err(Invalid("context"));
+        }
+        if self.keywords.len() + usize::from(self.keyword.is_some()) > 32 {
+            return Err(Invalid("keyword count"));
+        }
+        for word in self.keyword.iter().chain(&self.keywords) {
+            label(word)?;
+        }
+        Ok(())
+    }
+
+    fn select_sql(&self, has_phrases: bool, has_short: bool) -> String {
+        let exact_id = self.id.is_some() && self.context.unwrap_or(0) == 0;
+        let (context, scope) = if exact_id {
+            // Resolve the unique segment ID to its integer primary key before filtering.
+            ("", "seq=(SELECT seq FROM segments WHERE id=?4)")
+        } else {
+            (
+                "WITH anchor AS (
+                    SELECT id,session,start_ms FROM segments WHERE id=?4 AND staged=0 AND end_ms IS NOT NULL
+                    AND end_ms>?2 AND start_ms<?3
+                 ), preceding AS (
+                    SELECT s.id FROM segments s JOIN anchor a USING(session)
+                    WHERE s.staged=0 AND s.end_ms IS NOT NULL AND (s.start_ms,s.id)<(a.start_ms,a.id)
+                    ORDER BY s.start_ms DESC,s.id DESC LIMIT ?10
+                 ), following AS (
+                    SELECT s.id FROM segments s JOIN anchor a USING(session)
+                    WHERE s.staged=0 AND s.end_ms IS NOT NULL AND (s.start_ms,s.id)>(a.start_ms,a.id)
+                    ORDER BY s.start_ms,s.id LIMIT ?10
+                 )",
+                "(?4 IS NULL OR id=?4 OR (?10>0 AND (id IN preceding OR id IN following)))",
+            )
+        };
+        // For exact IDs, probe FTS only for the selected row. Otherwise keep the
+        // indexed-only plan free of OR so SQLite can seek directly by rowid.
+        // Sub-trigram literals stream in timeline order after scope filters.
+        let indexed = if exact_id {
+            "EXISTS(SELECT 1 FROM words WHERE words MATCH ?9 AND words.rowid=segments.seq)"
+        } else {
+            "rowid IN (SELECT rowid FROM words WHERE words MATCH ?9)"
+        };
+        let fallback =
+            "EXISTS(SELECT 1 FROM json_each(?8) WHERE instr(lower(segments.text),value)>0)";
+        let predicate = match (has_phrases, has_short) {
+            (false, false) => String::new(),
+            (true, false) => format!("AND {indexed}"),
+            (false, true) => format!("AND text IS NOT NULL AND {fallback}"),
+            (true, true) => format!("AND text IS NOT NULL AND ({indexed} OR {fallback})"),
+        };
+        format!(
+            "{context}
+             SELECT id,session,track,start_ms,end_ms,offset_minutes,text,speaker,audio,
+             (SELECT verified_ms FROM jobs WHERE segment_id=segments.id)
+             FROM segments WHERE staged=0 AND end_ms IS NOT NULL AND (NOT ?1 OR text IS NULL)
+             AND end_ms>?2 AND start_ms<?3 AND {scope}
+             AND (?5 IS NULL OR session=?5) AND (?6 IS NULL OR track=?6)
+             AND (?7 IS NULL OR speaker=?7)
+             {predicate}
+             ORDER BY start_ms,id LIMIT ?11 OFFSET ?12"
+        )
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Archive {
     root: PathBuf,
@@ -152,27 +228,10 @@ impl Archive {
         )
     }
     fn select(&self, q: &Query, pending: bool) -> StoreResult<Vec<Entry>> {
-        let limit = q.limit.unwrap_or(100);
-        if !(1..=1000).contains(&limit) {
-            return Err(Invalid("limit"));
-        }
-        window(q.start_ms.unwrap_or(0), q.end_ms.unwrap_or(MAX_MS))?;
-        if let Some(id) = &q.id {
-            check_id(id)?
-        }
-        for s in [&q.session, &q.speaker].into_iter().flatten() {
-            label(s)?
-        }
-        if q.context.is_some_and(|n| n > 49 || q.id.is_none()) {
-            return Err(Invalid("context"));
-        }
-        if q.keywords.len() + usize::from(q.keyword.is_some()) > 32 {
-            return Err(Invalid("keyword count"));
-        }
+        q.validate()?;
         let mut short = Vec::new();
         let mut phrases = Vec::new();
         for word in q.keyword.iter().chain(&q.keywords) {
-            label(word)?;
             if word.chars().nth(2).is_none() {
                 short.push(word.to_ascii_lowercase());
             } else {
@@ -185,42 +244,8 @@ impl Archive {
         phrases.dedup();
         let phrase = phrases.join(" OR ");
         let literals = serde_json::to_string(&short).map_err(|_| Invalid("keywords"))?;
-        // Keep the indexed-only plan free of OR so SQLite can seek directly by rowid.
-        // Sub-trigram literals stream in timeline order after scope filters. Stop at
-        // the requested page, without collecting the entire window or paging each term.
-        let indexed = "rowid IN (SELECT rowid FROM words WHERE words MATCH ?9)";
-        let fallback =
-            "EXISTS(SELECT 1 FROM json_each(?8) WHERE instr(lower(segments.text),value)>0)";
-        let predicate = match (phrases.is_empty(), short.is_empty()) {
-            (true, true) => String::new(),
-            (false, true) => format!("AND {indexed}"),
-            (true, false) => format!("AND text IS NOT NULL AND {fallback}"),
-            (false, false) => format!("AND text IS NOT NULL AND ({indexed} OR {fallback})"),
-        };
         let db = self.connect(false)?;
-        let mut stmt = db.prepare(&format!(
-            "WITH anchor AS (
-                SELECT id,session,start_ms FROM segments WHERE id=?4 AND staged=0 AND end_ms IS NOT NULL
-                AND end_ms>?2 AND start_ms<?3
-             ), preceding AS (
-                SELECT s.id FROM segments s JOIN anchor a USING(session)
-                WHERE s.staged=0 AND s.end_ms IS NOT NULL AND (s.start_ms,s.id)<(a.start_ms,a.id)
-                ORDER BY s.start_ms DESC,s.id DESC LIMIT ?12
-             ), following AS (
-                SELECT s.id FROM segments s JOIN anchor a USING(session)
-                WHERE s.staged=0 AND s.end_ms IS NOT NULL AND (s.start_ms,s.id)>(a.start_ms,a.id)
-                ORDER BY s.start_ms,s.id LIMIT ?12
-             )
-             SELECT id,session,track,start_ms,end_ms,offset_minutes,text,speaker,audio,
-             (SELECT verified_ms FROM jobs WHERE segment_id=segments.id)
-             FROM segments WHERE staged=0 AND end_ms IS NOT NULL AND (NOT ?1 OR text IS NULL)
-             AND end_ms>?2 AND start_ms<?3 AND (?4 IS NULL OR id=?4
-                  OR (?12>0 AND (id IN preceding OR id IN following)))
-             AND (?5 IS NULL OR session=?5) AND (?6 IS NULL OR track=?6)
-             AND (?7 IS NULL OR speaker=?7)
-             {predicate}
-             ORDER BY start_ms,id LIMIT ?10 OFFSET ?11",
-        ))?;
+        let mut stmt = db.prepare(&q.select_sql(!phrases.is_empty(), !short.is_empty()))?;
         let rows = stmt.query_map(
             params![
                 pending,
@@ -232,9 +257,9 @@ impl Archive {
                 q.speaker,
                 literals,
                 phrase,
-                limit,
-                q.offset.unwrap_or(0),
-                q.context.unwrap_or(0)
+                q.context.unwrap_or(0),
+                q.limit.unwrap_or(100),
+                q.offset.unwrap_or(0)
             ],
             |r| {
                 let track = match r.get::<_, String>(2)?.as_str() {
