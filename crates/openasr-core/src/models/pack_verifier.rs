@@ -284,10 +284,31 @@ impl PackVerifier {
         self,
         candidate: PackCandidate,
     ) -> Result<VerifiedPack, PackVerificationError> {
+        self.verify_candidate_with_registry(candidate, OpenAsrArchitectureRegistry::with_builtins())
+    }
+
+    /// Test-only variant of [`PackVerifier::verify_candidate`] that resolves
+    /// the route contract against a caller-supplied registry. Production
+    /// callers always use [`PackVerifier::verify_candidate`], which resolves
+    /// through the builtin inventory.
+    #[cfg(test)]
+    pub(crate) fn verify_candidate_with_registry_for_test(
+        self,
+        candidate: PackCandidate,
+        registry: OpenAsrArchitectureRegistry,
+    ) -> Result<VerifiedPack, PackVerificationError> {
+        self.verify_candidate_with_registry(candidate, registry)
+    }
+
+    pub(crate) fn verify_candidate_with_registry(
+        self,
+        candidate: PackCandidate,
+        registry: OpenAsrArchitectureRegistry,
+    ) -> Result<VerifiedPack, PackVerificationError> {
         let path = candidate.path().to_path_buf();
         let runtime_source = validate_ggml_runtime_source_path(candidate.path())
             .map_err(|source| PackVerificationError::RuntimeSource { path, source })?;
-        self.verify_runtime_source(runtime_source)
+        self.verify_runtime_source_with_registry(runtime_source, registry)
     }
 
     pub(crate) fn verify_admission_lease(
@@ -304,6 +325,17 @@ impl PackVerifier {
         self,
         runtime_source: GgmlRuntimeSource,
     ) -> Result<VerifiedPack, PackVerificationError> {
+        self.verify_runtime_source_with_registry(
+            runtime_source,
+            OpenAsrArchitectureRegistry::with_builtins(),
+        )
+    }
+
+    fn verify_runtime_source_with_registry(
+        self,
+        runtime_source: GgmlRuntimeSource,
+        registry: OpenAsrArchitectureRegistry,
+    ) -> Result<VerifiedPack, PackVerificationError> {
         verify_package_contract_bytes(runtime_source.path(), runtime_source.backing_bytes())?;
         let path = runtime_source.path().to_path_buf();
         let preflight = load_runtime_source_metadata_and_tensor_index_from_source(&runtime_source)
@@ -311,15 +343,16 @@ impl PackVerifier {
                 path: path.clone(),
                 source,
             })?;
-        let route = self.verify_runtime_contract_preflight(&preflight)?;
+        let route = self.verify_runtime_contract_preflight_with_registry(&preflight, registry)?;
         Ok(VerifiedPack { preflight, route })
     }
 
-    pub(crate) fn verify_runtime_contract_preflight(
+    fn verify_runtime_contract_preflight_with_registry(
         self,
         preflight: &GgufRuntimeSourcePreflight,
+        registry: OpenAsrArchitectureRegistry,
     ) -> Result<PackRoute, PackVerificationError> {
-        validate_route_contract(preflight).map_err(|reason| {
+        validate_route_contract_with_registry(preflight, registry).map_err(|reason| {
             PackVerificationError::RuntimeContract {
                 path: preflight.runtime_source().path().to_path_buf(),
                 reason,
@@ -328,7 +361,10 @@ impl PackVerifier {
     }
 }
 
-fn validate_route_contract(preflight: &GgufRuntimeSourcePreflight) -> Result<PackRoute, String> {
+fn validate_route_contract_with_registry(
+    preflight: &GgufRuntimeSourcePreflight,
+    registry: OpenAsrArchitectureRegistry,
+) -> Result<PackRoute, String> {
     let metadata = preflight.metadata();
     let tensor_index = preflight.tensor_index();
     if let Some((kind, result)) = super::aux_pack_registry::validate_aux_runtime_pack_contract(
@@ -348,10 +384,10 @@ fn validate_route_contract(preflight: &GgufRuntimeSourcePreflight) -> Result<Pac
     }
 
     let selection_metadata = selection_metadata_from_gguf(metadata);
-    let descriptor = OpenAsrArchitectureRegistry::with_builtins()
+    let descriptor = registry
         .select_ggml_adapter_from_gguf_metadata_v1(&selection_metadata)
         .map_err(|error| format!("runtime adapter selection failed: {error:?}"))?;
-    let architecture = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+    let architecture = registry
         .find_by_model_architecture(descriptor.identity.model_architecture)
         .ok_or_else(|| {
             format!(

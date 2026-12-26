@@ -46,6 +46,8 @@ pub mod moonshine;
 pub(crate) mod moss_transcribe_diarize;
 pub mod native_execution_services;
 pub mod oasr_metadata;
+#[cfg(test)]
+pub(crate) mod omnilingual_llm;
 pub(crate) mod pack_import_surface;
 pub mod pack_quant;
 pub mod pack_quant_audit;
