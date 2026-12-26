@@ -30,6 +30,7 @@ use crate::models::ggml_family_adapter::{
 };
 use crate::models::pack_quant::{QuantizedAxis, TensorQuantizationContract, TensorRole};
 
+pub(crate) mod conformance;
 pub(crate) mod encoder_graph;
 pub(crate) mod package_import;
 
