@@ -437,6 +437,33 @@ impl CohereTranscribeEncoderGraphRuntime {
         let prelude_decl_ms = prelude_decl_start.elapsed().as_secs_f64() * 1000.0;
 
         let layer_decl_start = Instant::now();
+        let pointwise_weight = |weight: &super::weights::CohereTensorWeight, step: &'static str| {
+            // These projections are reshaped for matmul, never folded like the depthwise
+            // kernels. Reuse the live pack only when the static path would copy it verbatim.
+            if !fully_loaded
+                && runner.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+                && let Some(loaded) = loaded_weights.as_ref()
+                && let Some(raw) = &weight.raw_ggml
+                && raw.ggml_type == GGML_TYPE_F16
+                && raw.dims == weight.dims
+                && matches!(weight.dims.len(), 2 | 3)
+            {
+                let dims: Vec<_> = weight.dims.iter().map(|&dim| dim as u64).collect();
+                if let Some(tensor) = loaded.tensor_with_layout(&weight.name, raw.ggml_type, &dims)
+                {
+                    return Ok(CohereEncoderWeightTensor::Loaded(tensor));
+                }
+            }
+            new_encoder_tensor_weight(
+                &arena,
+                loaded_weights.as_ref(),
+                fully_loaded,
+                weight,
+                false,
+                CohereEncoderStaticTensorKind::F32Rank2Or3,
+                step,
+            )
+        };
         let mut layers = Vec::with_capacity(weights.layers.len());
         for layer in &weights.layers {
             let runtime = CohereEncoderLayerRuntime {
@@ -601,15 +628,7 @@ impl CohereTranscribeEncoderGraphRuntime {
                     false,
                     "enc_conv_norm_bias",
                 )?,
-                conv_pw1_weight: new_encoder_tensor_weight(
-                    &arena,
-                    loaded_weights.as_ref(),
-                    fully_loaded,
-                    &layer.conv_pw1_weight,
-                    false,
-                    CohereEncoderStaticTensorKind::F32Rank2Or3,
-                    "enc_conv_pw1_weight",
-                )?,
+                conv_pw1_weight: pointwise_weight(&layer.conv_pw1_weight, "enc_conv_pw1_weight")?,
                 conv_pw1_bias: new_encoder_vector_weight(
                     &arena,
                     loaded_weights.as_ref(),
@@ -637,15 +656,7 @@ impl CohereTranscribeEncoderGraphRuntime {
                     true,
                     "enc_conv_dw_bias",
                 )?,
-                conv_pw2_weight: new_encoder_tensor_weight(
-                    &arena,
-                    loaded_weights.as_ref(),
-                    fully_loaded,
-                    &layer.conv_pw2_weight,
-                    false,
-                    CohereEncoderStaticTensorKind::F32Rank2Or3,
-                    "enc_conv_pw2_weight",
-                )?,
+                conv_pw2_weight: pointwise_weight(&layer.conv_pw2_weight, "enc_conv_pw2_weight")?,
                 conv_pw2_bias: new_encoder_vector_weight(
                     &arena,
                     loaded_weights.as_ref(),
@@ -2215,11 +2226,18 @@ mod tests {
     use tempfile::{NamedTempFile, TempPath};
 
     fn write_runtime_ready_preflight() -> (TempPath, GgufRuntimeSourcePreflight) {
+        write_preflight_from_spec(
+            TinyGgufFixtureSpec::cohere_oasr_v1_non_streaming_cpu("cohere-runtime-fixture")
+                .with_cohere_graph_metadata(2, 2, 16, 2, 8, 32, 5, 32, 32)
+                .with_cohere_runtime_tensors_with_layers(2, 2),
+        )
+    }
+
+    fn write_preflight_from_spec(
+        spec: TinyGgufFixtureSpec,
+    ) -> (TempPath, GgufRuntimeSourcePreflight) {
         let file = NamedTempFile::new().expect("temp file");
         let persisted = file.into_temp_path();
-        let spec = TinyGgufFixtureSpec::cohere_oasr_v1_non_streaming_cpu("cohere-runtime-fixture")
-            .with_cohere_graph_metadata(2, 2, 16, 2, 8, 32, 5, 32, 32)
-            .with_cohere_runtime_tensors_with_layers(2, 2);
         write_tiny_gguf_runtime_source(&persisted, &spec).expect("write fixture");
 
         let runtime_source =
@@ -2236,6 +2254,110 @@ mod tests {
                 tensor_index: Arc::new(tensor_index),
             },
         )
+    }
+
+    fn pointwise_preflight(
+        pointwise_f16: bool,
+        rank2: bool,
+    ) -> (TempPath, GgufRuntimeSourcePreflight) {
+        let mut spec =
+            TinyGgufFixtureSpec::cohere_oasr_v1_non_streaming_cpu("cohere-pointwise-fixture")
+                .with_cohere_graph_metadata(2, 2, 16, 2, 8, 32, 5, 32, 32)
+                .with_cohere_runtime_tensors_with_layers(2, 2);
+        for layer_idx in 0..2 {
+            for (suffix, dims) in [("pw1", vec![32_u64, 16_u64]), ("pw2", vec![16_u64, 16_u64])] {
+                let name = format!("enc.blk.{layer_idx}.conv.{suffix}.weight");
+                if rank2 {
+                    spec = spec.with_tensor_shape(name.clone(), dims);
+                }
+                if pointwise_f16 {
+                    spec = spec.with_tensor_f16(name);
+                }
+            }
+        }
+        write_preflight_from_spec(spec)
+    }
+
+    fn assert_pointwise_tensor_kind(
+        runtime: &CohereTranscribeEncoderGraphRuntime,
+        expected_loaded: bool,
+        context: &str,
+    ) {
+        for layer in &runtime.layers {
+            for weight in [layer.conv_pw1_weight, layer.conv_pw2_weight] {
+                if expected_loaded {
+                    assert!(
+                        matches!(weight, CohereEncoderWeightTensor::Loaded(_)),
+                        "{context}: CPU F16 pointwise must borrow the loaded pack"
+                    );
+                } else {
+                    assert!(
+                        matches!(weight, CohereEncoderWeightTensor::Static(_)),
+                        "{context}: pointwise must use the static fallback"
+                    );
+                }
+            }
+        }
+    }
+
+    fn encode_pointwise_case(pointwise_f16: bool, rank2: bool) {
+        let (_runtime_path, preflight) = pointwise_preflight(pointwise_f16, rank2);
+        let metadata = super::super::runtime_contract::parse_cohere_transcribe_execution_metadata(
+            &preflight.metadata,
+        )
+        .expect("parse metadata");
+        let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
+        let features = sample_features(metadata);
+        let mut weights =
+            super::super::encoder_weights::load_cohere_transcribe_encoder_weights_from_reader(
+                &reader, metadata,
+            )
+            .expect("weights");
+
+        let mut runtime = CohereTranscribeEncoderGraphRuntime::new(
+            &weights,
+            metadata,
+            &preflight,
+            crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+        )
+        .expect("runtime");
+        let runtime_context = format!("borrowed runtime rank2={rank2} f16={pointwise_f16}");
+        assert_pointwise_tensor_kind(&runtime, pointwise_f16, &runtime_context);
+
+        // Build the static baseline from the same weights through the ordinary
+        // non-fully-loaded path. Swapping the two pointwise tensor names only in
+        // this test-local weight copy leaves their raw F16 payloads, dims, and
+        // layout untouched, but makes `tensor_with_layout` see the other shape
+        // (pw1 and pw2 differ) and miss, forcing the verbatim static copy path.
+        for layer in &mut weights.layers {
+            std::mem::swap(
+                &mut layer.conv_pw1_weight.name,
+                &mut layer.conv_pw2_weight.name,
+            );
+        }
+        let mut static_baseline = CohereTranscribeEncoderGraphRuntime::new(
+            &weights,
+            metadata,
+            &preflight,
+            crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+        )
+        .expect("static baseline runtime");
+        assert_pointwise_tensor_kind(
+            &static_baseline,
+            false,
+            &format!("static baseline rank2={rank2} f16={pointwise_f16}"),
+        );
+
+        let baseline = static_baseline.encode(&features).expect("baseline encode");
+        let first = runtime.encode(&features).expect("first encode");
+        let second = runtime.encode(&features).expect("second encode");
+
+        assert_eq!(first.frame_count, baseline.frame_count);
+        assert_eq!(first.hidden_size, baseline.hidden_size);
+        assert_eq!(first.rows, baseline.rows, "rank2={rank2}");
+        assert_eq!(second.rows, baseline.rows, "rank2={rank2}");
+        assert!(first.rows.iter().all(|value| value.is_finite()));
+        assert!(first.rows.iter().any(|value| *value != 0.0));
     }
 
     #[test]
@@ -2280,6 +2402,18 @@ mod tests {
             n_mels: metadata.n_mels,
             data,
         }
+    }
+
+    #[test]
+    fn cpu_pointwise_f16_borrows_loaded_rank2_and_rank3_matching_static_baseline() {
+        encode_pointwise_case(true, false);
+        encode_pointwise_case(true, true);
+    }
+
+    #[test]
+    fn f32_pointwise_keeps_static_fallback_with_identical_encoded_output() {
+        encode_pointwise_case(false, false);
+        encode_pointwise_case(false, true);
     }
 
     #[test]
