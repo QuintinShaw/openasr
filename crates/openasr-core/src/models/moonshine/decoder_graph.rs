@@ -57,7 +57,7 @@ const MOONSHINE_DECODER_REUSE_GRAPH_NODES: usize = 4_096;
 
 enum RuntimeWeightSource<'a> {
     Verified(&'a GgufRuntimeSourcePreflight),
-    Reused(GgmlLoadedWeightContext),
+    Reused(GgmlLoadedWeightContext, &'a GgufRuntimeSourcePreflight),
     #[cfg(test)]
     Synthetic,
 }
@@ -294,6 +294,22 @@ struct MoonshineCrossLayerRuntime {
     key: GgmlStaticTensor,
     value: GgmlStaticTensor,
     capacity_frames: usize,
+    value_transposed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum TiedEmbedding {
+    Loaded(GgmlLoadedTensor),
+    Arena(GgmlStaticTensor),
+}
+
+impl TiedEmbedding {
+    fn as_graph_tensor<'a>(self) -> GgmlCpuTensor<'a> {
+        match self {
+            Self::Loaded(tensor) => tensor.as_graph_tensor(),
+            Self::Arena(tensor) => tensor.as_graph_tensor(),
+        }
+    }
 }
 
 pub(crate) struct MoonshineDecoderGraphRuntime {
@@ -303,12 +319,13 @@ pub(crate) struct MoonshineDecoderGraphRuntime {
     // and dropped first.
     reuse: Option<Seq2SeqReusableDecodeGraph>,
     resident_kv: Option<LlmResidentKvArena>,
+    fresh_cpu_kv: bool,
     // Owns the mmap'd pack backing every zero-copy GgmlLoadedTensor handle.
     #[allow(dead_code)]
     loaded_weights: Option<GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
     arena: GgmlStaticTensorArena,
-    embedding: GgmlStaticTensor,
+    embedding: TiedEmbedding,
     out_norm: GgmlStaticTensor,
     layers: Vec<MoonshineDecoderLayerRuntime>,
     cross_layers: Vec<MoonshineCrossLayerRuntime>,
@@ -344,7 +361,7 @@ impl Seq2SeqGreedyDecodeStepExecutor for MoonshineDecoderStepExecutor<'_> {
         input: Seq2SeqGreedyDecodeStepInput<'_>,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
         let output = if input.initial_prompt_tokens.len() == 1
-            && self.runtime.supports_reusable_decode_graph()
+            && (self.runtime.supports_reusable_decode_graph() || self.runtime.fresh_cpu_kv)
         {
             let current_token = input
                 .generated_tokens
@@ -352,8 +369,16 @@ impl Seq2SeqGreedyDecodeStepExecutor for MoonshineDecoderStepExecutor<'_> {
                 .copied()
                 .unwrap_or(input.initial_prompt_tokens[0]);
             let position = input.generated_tokens.len();
-            self.runtime
-                .compute_incremental_step_output(current_token, position)
+            if self.runtime.fresh_cpu_kv {
+                self.runtime.compute_fresh_step_output(
+                    &[current_token],
+                    Some(position),
+                    self.runtime.greedy_step_output_mode,
+                )
+            } else {
+                self.runtime
+                    .compute_incremental_step_output(current_token, position)
+            }
         } else {
             let prefix = input
                 .initial_prompt_tokens
@@ -439,7 +464,14 @@ impl MoonshineDecoderGraphRuntime {
                 self.metadata.n_heads,
                 self.n_seq,
                 "moonshine_decoder_resident_kv",
-                crate::nn::decoder::LlmKvCacheSpec::DEFAULT,
+                if self.fresh_cpu_kv {
+                    crate::nn::decoder::LlmKvCacheSpec {
+                        resident: crate::ggml_runtime::GgmlKvElementType::F32,
+                        ..crate::nn::decoder::LlmKvCacheSpec::DEFAULT
+                    }
+                } else {
+                    crate::nn::decoder::LlmKvCacheSpec::DEFAULT
+                },
             )
             .map_err(build_err("moonshine_resident_self_kv"))?,
         );
@@ -481,7 +513,7 @@ impl MoonshineDecoderGraphRuntime {
 
     pub(crate) fn new_with_shared_pack_weights(
         input: MoonshineDecoderRuntimeInput<'_>,
-        _runtime_preflight: &GgufRuntimeSourcePreflight,
+        runtime_preflight: &GgufRuntimeSourcePreflight,
         adapter: Option<&MoonshineLoraAdapter>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
         shared_weights: GgmlLoadedWeightContext,
@@ -493,7 +525,7 @@ impl MoonshineDecoderGraphRuntime {
             input.backend,
             input.graph_config,
             input.reuse_mode,
-            RuntimeWeightSource::Reused(shared_weights),
+            RuntimeWeightSource::Reused(shared_weights, runtime_preflight),
             1,
             adapter,
             greedy_step_output_mode,
@@ -602,7 +634,7 @@ impl MoonshineDecoderGraphRuntime {
         decoder_weights: &MoonshineDecoderWeights,
         metadata: MoonshineExecutionMetadata,
         decoder_state: Seq2SeqDecoderState,
-        _backend: GgmlCpuGraphBackend,
+        backend: GgmlCpuGraphBackend,
         graph_config: GgmlCpuGraphConfig,
         reuse_mode: GgmlDecodeReuseMode,
         runtime_source: RuntimeWeightSource<'_>,
@@ -649,17 +681,19 @@ impl MoonshineDecoderGraphRuntime {
         let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
         // Bind the per-layer 2-D linears (self/cross attn + ffn) zero-copy from the
         // mmap'd pack (native q8_0 [in,out]); the loader supplies them meta-only, so
-        // binding is mandatory. The tied embedding stays arena-resident (it feeds
-        // get_rows + tied-logits mul_mat and is loaded full).
-        let loaded_weights = match runtime_source {
-            RuntimeWeightSource::Verified(preflight) => Some(
-                runner
-                    .load_gguf_weight_context_from_preflight(preflight)
-                    .map_err(build_err("load_gguf_weight_context"))?,
+        // binding is mandatory. Only CPU consumes a native F32 embedding directly.
+        let (loaded_weights, preflight) = match runtime_source {
+            RuntimeWeightSource::Verified(preflight) => (
+                Some(
+                    runner
+                        .load_gguf_weight_context_from_preflight(preflight)
+                        .map_err(build_err("load_gguf_weight_context"))?,
+                ),
+                Some(preflight),
             ),
-            RuntimeWeightSource::Reused(shared) => Some(shared),
+            RuntimeWeightSource::Reused(shared, preflight) => (Some(shared), Some(preflight)),
             #[cfg(test)]
-            RuntimeWeightSource::Synthetic => None,
+            RuntimeWeightSource::Synthetic => (None, None),
         };
         let bind_linear = |weight: &MoonshineWeight| {
             weight
@@ -706,11 +740,37 @@ impl MoonshineDecoderGraphRuntime {
             ))
             .map_err(build_err("static_tensor_arena"))?;
 
-        let embedding = new_matrix(&arena, &decoder_weights.embedding, "dec_emb")?;
+        let weight = &decoder_weights.embedding;
+        let pack_embedding =
+            preflight.filter(|source| super::weights::pack_f32_embedding(&source.tensor_index));
+        let embedding = if pack_embedding.is_some()
+            && backend == GgmlCpuGraphBackend::Cpu
+            && runner.backend_kind() == GgmlCpuGraphBackend::Cpu
+        {
+            let tensor = loaded_weights
+                .as_ref()
+                .and_then(|ctx| {
+                    ctx.tensor_with_layout(
+                        &weight.name,
+                        crate::ggml_runtime::GgufWeightTensorElementType::F32.ggml_type(),
+                        &[metadata.d_model as u64, metadata.vocab_size as u64],
+                    )
+                })
+                .ok_or_else(|| MoonshineDecoderGraphError::GraphExecutionFailed {
+                    reason: "missing or incompatible F32 tied embedding".to_string(),
+                })?;
+            TiedEmbedding::Loaded(tensor)
+        } else {
+            TiedEmbedding::Arena(new_matrix(&arena, weight, "dec_emb")?)
+        };
         let out_norm = new_vector(&arena, decoder_weights.out_norm.len(), "dec_out_norm")?;
         let d_model = metadata.d_model;
 
         let mut layers = Vec::with_capacity(decoder_weights.layers.len());
+        let fresh_cpu_kv = backend == GgmlCpuGraphBackend::Cpu
+            && runner.backend_kind() == GgmlCpuGraphBackend::Cpu
+            && reuse_mode == GgmlDecodeReuseMode::FreshGraph
+            && n_seq == 1;
         let mut cross_layers = Vec::with_capacity(decoder_weights.layers.len());
         let mut pending_lora_uploads = Vec::new();
         for layer in &decoder_weights.layers {
@@ -810,10 +870,36 @@ impl MoonshineDecoderGraphRuntime {
                     "dec_cross_v_cache",
                 )?,
                 capacity_frames: decoder_state.cross_attention.resident_positions,
+                value_transposed: fresh_cpu_kv,
             });
         }
 
-        upload(&mut arena, embedding, &decoder_weights.embedding, "dec_emb")?;
+        if let TiedEmbedding::Arena(tensor) = embedding {
+            if let Some(source) = pack_embedding {
+                // Prepared weights are shared across backends. Keep the device arena
+                // but upload directly from the same verified mapping, not a host Vec.
+                let reader =
+                    crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(
+                        source,
+                    )
+                    .map_err(|error| {
+                        MoonshineDecoderGraphError::GraphExecutionFailed {
+                            reason: error.to_string(),
+                        }
+                    })?;
+                let payload =
+                    reader
+                        .weight_tensor_payload_by_name(&weight.name)
+                        .map_err(|error| MoonshineDecoderGraphError::GraphExecutionFailed {
+                            reason: error.to_string(),
+                        })?;
+                arena
+                    .set_weight_tensor_from_payload(tensor, &payload)
+                    .map_err(build_err("dec_emb"))?;
+            } else {
+                upload(&mut arena, tensor, weight, "dec_emb")?;
+            }
+        }
         upload(
             &mut arena,
             out_norm,
@@ -833,6 +919,7 @@ impl MoonshineDecoderGraphRuntime {
             metadata,
             reuse: None,
             resident_kv: None,
+            fresh_cpu_kv,
             loaded_weights,
             runner,
             arena,
@@ -1030,9 +1117,20 @@ impl MoonshineDecoderGraphRuntime {
             graph
                 .add_kv_write_root(write_key)
                 .map_err(build_err("side_effect(cross_k)"))?;
-            let write_value = graph
-                .cpy(value, value_target)
-                .map_err(build_err("ggml_cpy(cross_v_cache)"))?;
+            let write_value = if cross.value_transposed {
+                // Write [channel, frame] directly at channel * frames + frame.
+                // Transpose the destination view, not the projection or its readback.
+                let packed = graph
+                    .reshape_2d(value_target, frame_count, d_model)
+                    .map_err(build_err("reshape(cross_v_target)"))?;
+                let target = graph
+                    .transpose(packed)
+                    .map_err(build_err("transpose(cross_v_target)"))?;
+                graph.cpy_into_view(value, target)
+            } else {
+                graph.cpy(value, value_target)
+            }
+            .map_err(build_err("ggml_cpy(cross_v_cache)"))?;
             graph
                 .add_kv_write_root(write_value)
                 .map_err(build_err("side_effect(cross_v)"))?;
@@ -1401,7 +1499,7 @@ impl MoonshineDecoderGraphRuntime {
             .map_err(build_err("ggml_set_input(prefill_mask)"))?;
 
         let mut state = graph
-            .get_rows(self.arena.graph_tensor(self.embedding), token_ids_tensor)
+            .get_rows(self.embedding.as_graph_tensor(), token_ids_tensor)
             .map_err(build_err("ggml_get_rows(prefill_emb)"))?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -1417,7 +1515,7 @@ impl MoonshineDecoderGraphRuntime {
                 self_v,
                 row_index_tensor,
                 positions_tensor,
-                attention_mask,
+                Some(attention_mask),
                 ResidentPass::Prefill { token_count },
                 frame_count,
                 d_model,
@@ -1440,7 +1538,7 @@ impl MoonshineDecoderGraphRuntime {
         )?;
         let last = view_batched_last_token(&graph, state, d_model, token_count, self.n_seq)?;
         let logits = graph
-            .mul_mat(self.arena.graph_tensor(self.embedding), last)
+            .mul_mat(self.embedding.as_graph_tensor(), last)
             .map_err(build_err("ggml_mul_mat(prefill_logits)"))?;
         graph
             .set_output(logits)
@@ -1530,7 +1628,7 @@ impl MoonshineDecoderGraphRuntime {
             .map_err(build_err("ggml_set_input(reuse_mask)"))?;
 
         let mut state = graph
-            .get_rows(self.arena.graph_tensor(self.embedding), token_id)
+            .get_rows(self.embedding.as_graph_tensor(), token_id)
             .map_err(build_err("ggml_get_rows(reuse_emb)"))?;
         let resident_layers = self
             .resident_kv
@@ -1550,7 +1648,7 @@ impl MoonshineDecoderGraphRuntime {
                 self_v,
                 row_index,
                 position,
-                attention_mask,
+                Some(attention_mask),
                 ResidentPass::Step { max_context },
                 frame_count,
                 d_model,
@@ -1572,7 +1670,7 @@ impl MoonshineDecoderGraphRuntime {
             "dec_out_norm",
         )?;
         let logits = graph
-            .mul_mat(self.arena.graph_tensor(self.embedding), state)
+            .mul_mat(self.embedding.as_graph_tensor(), state)
             .map_err(build_err("ggml_mul_mat(reuse_logits)"))?;
         let top1 = if output_mode == DeviceGreedyStepOutputMode::DeviceTop1 {
             Some(
@@ -1613,10 +1711,7 @@ impl MoonshineDecoderGraphRuntime {
         tokens: &[u32],
     ) -> Result<Vec<f32>, MoonshineDecoderGraphError> {
         Ok(self
-            .compute_full_prefix_step_output_with_mode(
-                tokens,
-                DeviceGreedyStepOutputMode::FullLogits,
-            )?
+            .compute_fresh_step_output(tokens, None, DeviceGreedyStepOutputMode::FullLogits)?
             .logits)
     }
 
@@ -1624,12 +1719,13 @@ impl MoonshineDecoderGraphRuntime {
         &mut self,
         tokens: &[u32],
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, MoonshineDecoderGraphError> {
-        self.compute_full_prefix_step_output_with_mode(tokens, self.greedy_step_output_mode)
+        self.compute_fresh_step_output(tokens, None, self.greedy_step_output_mode)
     }
 
-    fn compute_full_prefix_step_output_with_mode(
+    fn compute_fresh_step_output(
         &mut self,
         tokens: &[u32],
+        cached_position: Option<usize>,
         output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, MoonshineDecoderGraphError> {
         self.last_step_compute_evidence = None;
@@ -1640,15 +1736,35 @@ impl MoonshineDecoderGraphRuntime {
             });
         }
         let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        if token_count > logical_max_positions {
+        let start = cached_position.unwrap_or(0);
+        let visible = start
+            .checked_add(token_count)
+            .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
+        if visible > logical_max_positions {
             return Err(MoonshineDecoderGraphError::InvalidInput {
                 reason: format!(
-                    "decoder token_count {token_count} exceeds max context {}",
+                    "decoder prefix length {visible} exceeds max context {}",
                     logical_max_positions
                 ),
             });
         }
 
+        let resident = if cached_position.is_some() {
+            if !self.fresh_cpu_kv || token_count != 1 {
+                return Err(MoonshineDecoderGraphError::InvalidInput {
+                    reason: "cached fresh decode requires one CPU token".to_string(),
+                });
+            }
+            self.ensure_resident_self_kv_arena()?;
+            Some(
+                self.resident_kv
+                    .as_ref()
+                    .expect("self-KV initialized above")
+                    .graph_tensors(),
+            )
+        } else {
+            None
+        };
         let d_model = self.metadata.d_model;
         let heads = self.metadata.n_heads;
         let head_dim = self.metadata.head_dim;
@@ -1683,11 +1799,40 @@ impl MoonshineDecoderGraphRuntime {
         };
 
         let mut state = graph
-            .get_rows(self.arena.graph_tensor(self.embedding), token_ids)
+            .get_rows(self.embedding.as_graph_tensor(), token_ids)
             .map_err(build_err("ggml_get_rows(emb)"))?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
             let cross = &self.cross_layers[layer_idx];
+            if let Some(resident) = &resident {
+                // The absolute RoPE position is also the write row. Only the prefix
+                // through that row is visible, even on a restarted request.
+                let (k, v) = resident[layer_idx];
+                state = run_resident_decoder_layer(
+                    &mut graph,
+                    &self.arena,
+                    state,
+                    layer,
+                    cross,
+                    k,
+                    v,
+                    positions,
+                    positions,
+                    None,
+                    ResidentPass::FreshCpu { visible },
+                    frame_count,
+                    d_model,
+                    heads,
+                    head_dim,
+                    self.metadata.decoder_ffn_dim,
+                    self.metadata.rotary_dim,
+                    self.metadata.decoder_max_context,
+                    self.decoder_state.self_attention.resident_positions,
+                    self.metadata.rope_theta,
+                    1,
+                )?;
+                continue;
+            }
             state = run_decoder_layer(
                 &mut graph,
                 &self.arena,
@@ -1717,7 +1862,7 @@ impl MoonshineDecoderGraphRuntime {
         let last = view_last_token(&graph, state, d_model, token_count)?;
         // Tied logits: embedding is [d_model, vocab]; mul_mat gives [vocab, 1].
         let logits = graph
-            .mul_mat(self.arena.graph_tensor(self.embedding), last)
+            .mul_mat(self.embedding.as_graph_tensor(), last)
             .map_err(build_err("ggml_mul_mat(logits)"))?;
         let top1 = if output_mode == DeviceGreedyStepOutputMode::DeviceTop1 {
             Some(
@@ -1732,7 +1877,7 @@ impl MoonshineDecoderGraphRuntime {
         graph
             .set_output(output_root)
             .map_err(build_err("ggml_set_output(logits)"))?;
-        // Allocate the full-prefix step graph through the scheduler's gallocr
+        // Allocate the fresh step graph through the scheduler's gallocr
         // before uploading inputs, mirroring the single-step reuse graph and
         // batched prefill above.
         graph
@@ -1740,7 +1885,10 @@ impl MoonshineDecoderGraphRuntime {
             .map_err(build_err("ggml_prepare_outputs(logits)"))?;
 
         let token_values = tokens_as_i32(tokens)?;
-        let position_values: Vec<i32> = (0..token_count as i32).collect();
+        let position_values = (start..visible)
+            .map(i32::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| MoonshineDecoderGraphError::ShapeOverflow)?;
         graph
             .set_i32_slice(token_ids, &token_values, "moonshine_dec_tokens")
             .map_err(build_err("ggml_set_i32_slice(tokens)"))?;
@@ -1781,12 +1929,14 @@ fn map_device_top1_token(
 enum ResidentPass {
     Prefill { token_count: usize },
     Step { max_context: usize },
+    FreshCpu { visible: usize },
 }
 
 impl ResidentPass {
     fn lengths(self) -> (usize, usize) {
         match self {
             Self::Prefill { token_count } => (token_count, token_count),
+            Self::FreshCpu { visible } => (1, visible),
             Self::Step { max_context } => (1, max_context),
         }
     }
@@ -1794,7 +1944,7 @@ impl ResidentPass {
     fn label(self, step: &'static str, prefill: &'static str) -> &'static str {
         match self {
             Self::Prefill { .. } => prefill,
-            Self::Step { .. } => step,
+            Self::Step { .. } | Self::FreshCpu { .. } => step,
         }
     }
 }
@@ -1810,7 +1960,7 @@ fn run_resident_decoder_layer<'a>(
     self_v_cache: GgmlCpuTensor<'a>,
     row_index: GgmlCpuTensor<'a>,
     positions: GgmlCpuTensor<'a>,
-    self_mask: GgmlCpuTensor<'a>,
+    self_mask: Option<GgmlCpuTensor<'a>>,
     pass: ResidentPass,
     frame_count: usize,
     d_model: usize,
@@ -1905,11 +2055,16 @@ fn run_resident_decoder_layer<'a>(
             "ggml_set_rows(dec_self_v_cache)",
             "ggml_set_rows(prefill_dec_self_v_cache)",
         )))?;
+    let element_size = match pass {
+        ResidentPass::FreshCpu { .. } => std::mem::size_of::<f32>(),
+        _ => std::mem::size_of::<u16>(),
+    };
     let k = view_self_kv_prefix(
         graph,
         k,
         head_dim,
         visible_tokens,
+        element_size,
         heads,
         resident_max_context,
         n_seq,
@@ -1920,6 +2075,7 @@ fn run_resident_decoder_layer<'a>(
         v,
         head_dim,
         visible_tokens,
+        element_size,
         heads,
         resident_max_context,
         n_seq,
@@ -1931,7 +2087,8 @@ fn run_resident_decoder_layer<'a>(
         q,
         k,
         v,
-        Some(self_mask),
+        false,
+        self_mask,
         scale,
         head_dim,
         token_count,
@@ -2055,6 +2212,7 @@ fn run_decoder_layer<'a>(
         q,
         k,
         v,
+        false,
         self_mask,
         scale,
         head_dim,
@@ -2148,6 +2306,7 @@ fn run_cross_attention_and_ffn<'a>(
         cross.capacity_frames,
         heads,
         n_seq,
+        false,
         "dec_cross_k_view",
     )?;
     let cross_v = view_cross_kv(
@@ -2159,6 +2318,7 @@ fn run_cross_attention_and_ffn<'a>(
         cross.capacity_frames,
         heads,
         n_seq,
+        cross.value_transposed,
         "dec_cross_v_view",
     )?;
     let context = scaled_dot_product_attention(
@@ -2166,6 +2326,7 @@ fn run_cross_attention_and_ffn<'a>(
         q,
         cross_k,
         cross_v,
+        cross.value_transposed,
         None,
         scale,
         head_dim,
@@ -2268,7 +2429,7 @@ fn run_cross_attention_and_ffn<'a>(
     Ok(state)
 }
 
-/// Manual scaled dot-product attention over q,k,v laid out as [head_dim, seq, heads].
+/// Q/K/V use [head_dim, seq, heads], except prepacked V uses [seq, head_dim, heads].
 /// Returns merged context [d_model, q_len]. Avoids flash_attn_ext (head_dim=36 is not a
 /// Metal flash-attention supported size). Optional additive mask is [kv_len, q_len, 1].
 #[allow(clippy::too_many_arguments)]
@@ -2277,6 +2438,7 @@ fn scaled_dot_product_attention<'a>(
     q: GgmlCpuTensor<'a>,
     k: GgmlCpuTensor<'a>,
     v: GgmlCpuTensor<'a>,
+    value_transposed: bool,
     mask: Option<GgmlCpuTensor<'a>>,
     scale: f32,
     _head_dim: usize,
@@ -2298,10 +2460,14 @@ fn scaled_dot_product_attention<'a>(
     let probs = graph
         .soft_max_ext(scores, mask, scale, 0.0)
         .map_err(build_err("ggml_soft_max_ext(attn_scores)"))?;
-    let v_t = graph
-        .permute(v, 1, 0, 2, 3)
-        .map_err(build_err("ggml_permute(attn_v_t)"))?;
-    let v_t = graph.cont(v_t).map_err(build_err("ggml_cont(attn_v_t)"))?;
+    let v_t = if value_transposed {
+        v
+    } else {
+        let v_t = graph
+            .permute(v, 1, 0, 2, 3)
+            .map_err(build_err("ggml_permute(attn_v_t)"))?;
+        graph.cont(v_t).map_err(build_err("ggml_cont(attn_v_t)"))?
+    };
     let context = graph
         .mul_mat(v_t, probs)
         .map_err(build_err("ggml_mul_mat(attn_ctx)"))?;
@@ -2457,6 +2623,7 @@ fn view_cross_kv<'a>(
     capacity_frames: usize,
     heads: usize,
     n_seq: usize,
+    transposed: bool,
     step: &'static str,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
     if frame_count == 0 || frame_count > capacity_frames {
@@ -2467,6 +2634,26 @@ fn view_cross_kv<'a>(
         });
     }
     let element_size = std::mem::size_of::<f32>();
+    if transposed {
+        // Single-slot CPU cache: adjacent channels are one logical window apart.
+        let channel_stride = frame_count
+            .checked_mul(element_size)
+            .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
+        let head_stride = head_dim
+            .checked_mul(channel_stride)
+            .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
+        return graph
+            .view_3d(
+                tensor,
+                frame_count,
+                head_dim,
+                heads,
+                channel_stride,
+                head_stride,
+                0,
+            )
+            .map_err(build_err(step));
+    }
     let nb1 = d_model
         .checked_mul(element_size)
         .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
@@ -2505,6 +2692,7 @@ fn view_self_kv_prefix<'a>(
     tensor: GgmlCpuTensor<'a>,
     head_dim: usize,
     token_count: usize,
+    element_size: usize,
     heads: usize,
     storage_max_context: usize,
     n_seq: usize,
@@ -2522,9 +2710,6 @@ fn view_self_kv_prefix<'a>(
             ),
         });
     }
-    // The resident self-KV cache is f16 (see `ensure_resident_self_kv_arena`),
-    // so the view strides are in f16 (2-byte) elements.
-    let element_size = std::mem::size_of::<u16>();
     let nb1 = head_dim
         .checked_mul(element_size)
         .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
@@ -2938,6 +3123,131 @@ mod tests {
         assert!(reusable_decode_graph_supported(
             GgmlDecodeReuseMode::ReusableGraph
         ));
+    }
+
+    #[test]
+    #[ignore = "requires OPENASR_MOONSHINE_BATCH_REAL_PACK pointing to a verified Moonshine pack"]
+    fn fresh_cpu_self_kv_matches_full_prefix_after_restart() {
+        let path =
+            PathBuf::from(std::env::var_os(MOONSHINE_BATCH_REAL_PACK_ENV).expect("pack path"));
+        let preflight = read_runtime_source_preflight(&path);
+        let prepared = super::super::prepared_runtime::build_moonshine_prepared_runtime(&preflight)
+            .expect("prepared runtime");
+        let metadata = prepared.metadata;
+        let backend = GgmlCpuGraphBackend::Cpu;
+        let mut state = decoder_state(metadata, 32);
+        state.self_attention.logical_positions = 8;
+        let new_runtime = || {
+            MoonshineDecoderGraphRuntime::new(
+                MoonshineDecoderRuntimeInput {
+                    decoder_weights: &prepared.decoder_weights,
+                    metadata,
+                    decoder_state: state,
+                    backend,
+                    graph_config: moonshine_decoder_graph_config(backend, None),
+                    reuse_mode: GgmlDecodeReuseMode::FreshGraph,
+                },
+                &preflight,
+                None,
+            )
+            .expect("CPU runtime")
+        };
+        let mut runtime = new_runtime();
+        assert!(
+            runtime
+                .cross_layers
+                .iter()
+                .all(|layer| layer.value_transposed)
+        );
+        // Independent full-prefix oracle with the original frame-major cache.
+        let mut oracle = new_runtime();
+        for layer in &mut oracle.cross_layers {
+            layer.value_transposed = false;
+        }
+        let prompt = [metadata.bos_token_id];
+        // Cancel after two real graph executions, before the third KV write.
+        // The synthetic encoder rows can produce immediate EOS on some packs.
+        use crate::api::backend::{TranscriptionControl, WorkProgressObserver};
+        use crate::models::seq2seq_greedy_decode::{
+            Seq2SeqGreedyDecodeConfig, run_seq2seq_greedy_decode_loop_v0,
+        };
+        let control = Arc::new(TranscriptionControl::new());
+        let cancel = Arc::clone(&control);
+        let progress = WorkProgressObserver::new(move |completed, _| {
+            assert!(completed <= 2);
+            if completed == 2 {
+                cancel.request_cancel();
+            }
+        });
+        runtime
+            .populate_cross_attention_cache(&sample_encoder_output(metadata, 1.0, 32))
+            .unwrap();
+        let result = run_seq2seq_greedy_decode_loop_v0(
+            &Seq2SeqGreedyDecodeConfig {
+                initial_prompt_tokens: prompt.to_vec(),
+                eot_token_id: metadata.eos_token_id,
+                stop_token_ids: Vec::new(),
+                vocab_size: metadata.vocab_size,
+                max_generated_tokens: state.self_attention.logical_positions,
+                suppress_first_step_token_ids: Vec::new(),
+                suppress_token_ids: vec![metadata.eos_token_id],
+                phrase_biases: Vec::new(),
+            },
+            &mut MoonshineDecoderStepExecutor {
+                runtime: &mut runtime,
+            },
+            &|_| Ok(String::new()),
+            &mut |_, _, _| {},
+            &mut |_, _| {},
+            &control,
+            Some(&progress),
+            None,
+        );
+        assert!(matches!(result, Err(Seq2SeqGreedyDecodeError::Canceled)));
+        assert!(runtime.resident_kv.is_some());
+        runtime.release_transient_compute_memory().unwrap();
+        // Shrink after cancellation, then overwrite the entire resident window.
+        for (phase, frames, generated) in [
+            (0.0, 13, &[3, 4, 5][..]),
+            (0.25, 1, &[5, 6][..]),
+            (0.5, 48, &[6, 7, 8, 9, 10, 11, 12][..]),
+        ] {
+            state.cross_attention.logical_positions = frames;
+            let encoder = sample_encoder_output(metadata, phase, frames);
+            for owner in [&mut runtime, &mut oracle] {
+                owner.activate_decoder_state(state).unwrap();
+                owner.populate_cross_attention_cache(&encoder).unwrap();
+            }
+            for step_index in 0..=generated.len() {
+                let prefix = [&prompt[..], &generated[..step_index]].concat();
+                let reference = oracle.compute_full_prefix_step_logits(&prefix).unwrap();
+                let actual = MoonshineDecoderStepExecutor {
+                    runtime: &mut runtime,
+                }
+                .decode_step_logits(Seq2SeqGreedyDecodeStepInput {
+                    initial_prompt_tokens: &prompt,
+                    generated_tokens: &generated[..step_index],
+                    step_index,
+                })
+                .unwrap()
+                .logits;
+                assert_argmax_matches(&reference, &actual);
+                assert!(
+                    reference
+                        .iter()
+                        .zip(&actual)
+                        .all(|(a, b)| (a - b).abs() <= 1e-4 * (1.0 + a.abs())),
+                    "step {step_index}"
+                );
+                assert!(runtime.resident_kv.is_some());
+                assert!(runtime.reuse.is_none());
+            }
+        }
+        assert!(
+            runtime
+                .compute_fresh_step_output(&[3], Some(8), DeviceGreedyStepOutputMode::FullLogits)
+                .is_err()
+        );
     }
 
     #[test]

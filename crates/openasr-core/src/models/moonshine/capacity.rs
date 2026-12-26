@@ -7,6 +7,7 @@ use crate::capacity::topology::{
 
 use super::encoder_graph::moonshine_encoder_frame_count_for_samples;
 use super::runtime_contract::MoonshineExecutionMetadata;
+use crate::ggml_runtime::GgmlCpuGraphBackend;
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
 };
@@ -43,8 +44,9 @@ pub(crate) fn plan_moonshine_decoder_state(
             reason: error.to_string(),
         },
     )?;
-    let topology = MoonshineDecoderStateTopology::for_envelope(metadata, input.envelope)
-        .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
+    let topology =
+        MoonshineDecoderStateTopology::for_envelope(metadata, input.envelope, input.backend)
+            .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
     crate::capacity::topology::DecoderStatePlan::build(&topology, input.invocation, input.envelope)
         .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
 }
@@ -73,6 +75,7 @@ fn resident_kv_bytes(
 pub(crate) struct MoonshineDecoderStateTopology {
     metadata: MoonshineExecutionMetadata,
     cross_position_cap: usize,
+    backend: GgmlCpuGraphBackend,
 }
 
 impl MoonshineDecoderStateTopology {
@@ -83,6 +86,7 @@ impl MoonshineDecoderStateTopology {
     pub(crate) fn for_envelope(
         metadata: MoonshineExecutionMetadata,
         envelope: InvocationEnvelope,
+        backend: GgmlCpuGraphBackend,
     ) -> Result<Self, TopologyError> {
         if envelope.sample_rate_hz().get() != metadata.sample_rate_hz {
             return Err(TopologyError::UnsupportedSampleRate {
@@ -102,6 +106,7 @@ impl MoonshineDecoderStateTopology {
         Ok(Self {
             metadata,
             cross_position_cap,
+            backend,
         })
     }
 }
@@ -156,7 +161,11 @@ impl DecoderStateTopology for MoonshineDecoderStateTopology {
                     self.metadata,
                     self_kv_positions,
                     sequences,
-                    std::mem::size_of::<u16>(),
+                    if self.backend == GgmlCpuGraphBackend::Cpu {
+                        std::mem::size_of::<f32>()
+                    } else {
+                        std::mem::size_of::<u16>()
+                    },
                 )?,
                 PositionBoundProof::Exact,
             )?,
@@ -216,7 +225,21 @@ mod tests {
         // 480000 samples through valid conv k127/s64, k7/s3, k3/s2:
         // 7499 -> 2498 -> 1248 encoder frames.
         assert_eq!(expected_cross, 1_248);
-        let topology = MoonshineDecoderStateTopology::for_envelope(metadata(), envelope).unwrap();
+        for (backend, width) in [(GgmlCpuGraphBackend::Cpu, 4), (GgmlCpuGraphBackend::Gpu, 2)] {
+            let topology =
+                MoonshineDecoderStateTopology::for_envelope(metadata(), envelope, backend).unwrap();
+            let plan = DecoderStatePlan::for_envelope(&topology, envelope).unwrap();
+            assert_eq!(
+                plan.reserve_bytes().resident,
+                6 * 2 * 288 * (127 * width + 1248 * 4)
+            );
+        }
+        let topology = MoonshineDecoderStateTopology::for_envelope(
+            metadata(),
+            envelope,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .unwrap();
         let plan = DecoderStatePlan::for_envelope(&topology, envelope).unwrap();
         assert_eq!(
             plan.reserve_positions(StateKind::SelfAttentionKv),
@@ -233,8 +256,12 @@ mod tests {
         let rate = NonZeroU32::new(16_000).unwrap();
         for (seconds, expected_cross) in [(1, 40), (30, 1_248), (60, 2_498), (300, 12_498)] {
             let envelope = InvocationEnvelope::new(rate, seconds * 16_000).unwrap();
-            let topology =
-                MoonshineDecoderStateTopology::for_envelope(metadata(), envelope).unwrap();
+            let topology = MoonshineDecoderStateTopology::for_envelope(
+                metadata(),
+                envelope,
+                GgmlCpuGraphBackend::Cpu,
+            )
+            .unwrap();
             let plan = DecoderStatePlan::for_envelope(&topology, envelope).unwrap();
             assert_eq!(plan.reserve_positions_by_id(SELF_KV_STATE_ID), Some(127));
             assert_eq!(
@@ -249,7 +276,9 @@ mod tests {
         let mut tiny = metadata();
         tiny.decoder_max_context = 1;
         let envelope = InvocationEnvelope::new(NonZeroU32::new(16_000).unwrap(), 16_000).unwrap();
-        let topology = MoonshineDecoderStateTopology::for_envelope(tiny, envelope).unwrap();
+        let topology =
+            MoonshineDecoderStateTopology::for_envelope(tiny, envelope, GgmlCpuGraphBackend::Cpu)
+                .unwrap();
         assert!(matches!(
             DecoderStatePlan::for_envelope(&topology, envelope),
             Err(TopologyError::Unavailable { .. })
@@ -263,8 +292,12 @@ mod tests {
             NonZeroU32::new(30_000).unwrap(),
         )
         .unwrap();
-        let topology =
-            MoonshineDecoderStateTopology::for_envelope(metadata(), product_envelope).unwrap();
+        let topology = MoonshineDecoderStateTopology::for_envelope(
+            metadata(),
+            product_envelope,
+            GgmlCpuGraphBackend::Cpu,
+        )
+        .unwrap();
         let oversized = InvocationEnvelope::from_milliseconds(
             NonZeroU32::new(16_000).unwrap(),
             NonZeroU32::new(60_000).unwrap(),

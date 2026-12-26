@@ -48,10 +48,14 @@ impl MoonshinePreparedRuntime {
             "enc.groupnorm.weight",
             "enc.groupnorm.bias",
             "enc.out_norm.weight",
-            "dec.emb.weight",
             "dec.out_norm.weight",
         ] {
             quote.add_tensor_f32(tensor_index, name)?;
+        }
+        if super::weights::pack_f32_embedding(tensor_index) {
+            quote.add_tensor_metadata(tensor_index, "dec.emb.weight")?;
+        } else {
+            quote.add_tensor_f32(tensor_index, "dec.emb.weight")?;
         }
         quote.add_structural_bytes(
             checked_layer_descriptor_bytes::<super::weights::MoonshineEncoderLayerWeights>(

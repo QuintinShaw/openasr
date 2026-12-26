@@ -107,6 +107,15 @@ pub(crate) fn moonshine_decoder_graph_config_with_placement(
     placement: Option<ExecutionPlacement>,
 ) -> GgmlCpuGraphConfig {
     let mut config = moonshine_runtime_graph_config_with_scheduler_default(backend, None);
+    // Linux has no secondary CPU scheduler participants. Keep building fresh
+    // graphs but let the direct runner reuse its grow-to-fit step buffer.
+    #[cfg(target_os = "linux")]
+    if backend == GgmlCpuGraphBackend::Cpu
+        && config.backend == GgmlCpuGraphBackend::Cpu
+        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+    {
+        config.use_scheduler = false;
+    }
     let keep_full_device_decoder = placement == Some(ExecutionPlacement::FullDevice);
     if config.backend.is_gpu_class()
         && !keep_full_device_decoder
@@ -158,6 +167,30 @@ mod tests {
             )],
             run,
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_cpu_decoder_defaults_to_direct_unless_scheduler_requested() {
+        for (setting, expected) in [(None, false), (Some("1"), true), (Some("0"), false)] {
+            crate::test_process_env::with_test_process_env(
+                [(
+                    GgmlCpuGraphConfig::USE_SCHEDULER_ENV,
+                    setting.map(std::ffi::OsString::from),
+                )],
+                || {
+                    let cpu = GgmlCpuGraphBackend::Cpu;
+                    assert_eq!(
+                        moonshine_decoder_graph_config(cpu, None).use_scheduler,
+                        expected
+                    );
+                    assert_eq!(
+                        moonshine_encoder_graph_config(cpu).use_scheduler,
+                        setting != Some("0")
+                    );
+                },
+            );
+        }
     }
 
     #[test]
