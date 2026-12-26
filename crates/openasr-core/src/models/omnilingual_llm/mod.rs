@@ -30,6 +30,8 @@ use crate::models::ggml_family_adapter::{
 };
 use crate::models::pack_quant::{QuantizedAxis, TensorQuantizationContract, TensorRole};
 
+pub(crate) mod package_import;
+
 /// Approved real names for the family. The values are the production names;
 /// the fixture marking comes from the `cfg(test)` compilation of this
 /// module and from the `fixture.v0` component ids below.
