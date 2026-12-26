@@ -54,6 +54,32 @@ reference path, single-column fallback, and parity across thread counts. Drop
 the local selector when upstream provides equivalent dispatch and the same
 quality and performance checks pass.
 
+`x86_64-unknown-linux-gnu` Cargo builds with OpenMP enabled and no CUDA,
+Vulkan, HIP or SYCL feature request the direct F16 × F32 multi-column path
+by default. Set `OPENASR_F16_SGEMM=0` at build time to opt out. Other builds
+keep their previous dispatch. An eligible request fails after configure unless
+ggml registers and enables the option as a CMake `BOOL`. If it fails, use a
+pin with F16 SGEMM support or explicitly disable the option.
+
+`OPENASR_F16_SGEMM:BOOL=ON` confirms the option, not dispatch. ggml requires a
+non-cross Linux x86-64 static CPU-only build with GNU C/C++ and detected
+OpenMP. The CPU variant must be native or portable AVX2/F16C/FMA without AVX-VNNI
+or AVX-512 variants; the compiled code must expose AVX2, F16C and FMA. At run
+time, the direct path requires a non-reference F16 × contiguous F32 matmul with
+F32 output, multiple columns and supported strides and tile shape; otherwise
+the existing fallback applies. Keep unrestricted `GGML_LLAMAFILE=OFF`.
+
+On sync, verify the CPU compile definition and ISA flags (for example in
+`compile_commands.json` with `CMAKE_EXPORT_COMPILE_COMMANDS=ON`). For a
+standalone static ggml build, configure with `-DBUILD_SHARED_LIBS=OFF
+-DGGML_OPENMP=ON -DOPENASR_F16_SGEMM=ON -DGGML_LLAMAFILE=OFF
+-DGGML_BUILD_TESTS=ON`. Build the `test-cpu-f16-sgemm` target and run it with
+CTest to verify successful dispatch and the fallback cases. For the portable
+lane, select `GGML_NATIVE=OFF` explicitly and retain AVX2, FMA, F16C and
+`OPENASR_Q8_0_SGEMM=ON`; enabling tests does not change `GGML_NATIVE`. Drop the
+local selector only when upstream provides equivalent dispatch and the same
+quality and performance checks pass.
+
 Use upstream `gguf_get_tensor_ne` and `ggml_prec_set_acc` directly. Check
 precision setter failures. `GGML_TYPE_COUNT` is not a dense range: reject
 unassigned IDs before touching native traits. An upstream type is not
