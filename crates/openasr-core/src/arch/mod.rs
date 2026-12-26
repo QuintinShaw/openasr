@@ -1245,6 +1245,17 @@ impl OpenAsrArchitectureRegistry {
         }
     }
 
+    /// Test-only registry over caller-supplied descriptors. Production code
+    /// always resolves through `with_builtins`; this constructor exists so
+    /// default tests can exercise the shared pack chain with a fixture
+    /// descriptor that is never added to the builtin inventory.
+    #[cfg(test)]
+    pub(crate) fn with_descriptors_for_test(
+        architectures: &'static [OpenAsrArchitectureDescriptor],
+    ) -> Self {
+        Self { architectures }
+    }
+
     pub(crate) fn descriptors(self) -> &'static [OpenAsrArchitectureDescriptor] {
         self.architectures
     }

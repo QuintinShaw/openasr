@@ -81,7 +81,10 @@ impl PackEnvelope {
         }
     }
 
-    fn protected_metadata(self) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
+    fn protected_metadata_with_registry(
+        self,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
         let mut metadata = BTreeMap::new();
         insert_metadata(
             &mut metadata,
@@ -90,7 +93,7 @@ impl PackEnvelope {
         );
         match self {
             Self::Asr { model_architecture } => {
-                let descriptor = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+                let descriptor = registry
                     .find_by_model_architecture(model_architecture)
                     .ok_or(PackEnvelopeError::UnknownAsrArchitecture { model_architecture })?;
                 insert_metadata(
@@ -150,17 +153,39 @@ impl PackEnvelope {
         self.seal_with_existing(family_metadata, &BTreeMap::new())
     }
 
+    #[cfg(test)]
+    fn seal_with_registry(
+        self,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
+        self.seal_with_existing_with_registry(family_metadata, &BTreeMap::new(), registry)
+    }
+
     fn seal_with_existing(
+        self,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        existing_metadata: &BTreeMap<String, GgufWriteValue>,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
+        self.seal_with_existing_with_registry(
+            family_metadata,
+            existing_metadata,
+            crate::arch::OpenAsrArchitectureRegistry::with_builtins(),
+        )
+    }
+
+    fn seal_with_existing_with_registry(
         self,
         mut family_metadata: BTreeMap<String, GgufWriteValue>,
         existing_metadata: &BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
     ) -> Result<BTreeMap<String, GgufWriteValue>, PackEnvelopeError> {
         if family_metadata.contains_key(OASR_METADATA_KEY_BUILD_COMMIT) {
             return Err(PackEnvelopeError::ProtectedMetadataOverride {
                 key: OASR_METADATA_KEY_BUILD_COMMIT.to_string(),
             });
         }
-        let protected = self.protected_metadata()?;
+        let protected = self.protected_metadata_with_registry(registry)?;
         if let Some(key) = protected
             .keys()
             .find(|key| family_metadata.contains_key(*key))
@@ -253,12 +278,39 @@ impl OasrPackWriter {
         } else {
             envelope.seal_with_existing(family_metadata, existing_metadata)?
         };
+        Self::insert_build_provenance(&mut metadata)?;
+        Ok(metadata)
+    }
+
+    #[cfg(test)]
+    fn seal_output_metadata_with_registry(
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        existing_metadata: &BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<BTreeMap<String, GgufWriteValue>, OasrPackWriteError> {
+        let mut metadata = if existing_metadata.is_empty() {
+            envelope.seal_with_registry(family_metadata, registry)?
+        } else {
+            envelope.seal_with_existing_with_registry(
+                family_metadata,
+                existing_metadata,
+                registry,
+            )?
+        };
+        Self::insert_build_provenance(&mut metadata)?;
+        Ok(metadata)
+    }
+
+    fn insert_build_provenance(
+        metadata: &mut BTreeMap<String, GgufWriteValue>,
+    ) -> Result<(), OasrPackWriteError> {
         if let Some((key, value)) = crate::ggml_runtime::build_provenance_from_env()
             .map_err(|source| OasrPackWriteError::GgufWrite { source })?
         {
             metadata.insert(key, value);
         }
-        Ok(metadata)
+        Ok(())
     }
 
     /// Starts the only supported custom `.oasr` write path. Importers that
@@ -289,6 +341,46 @@ impl OasrPackWriter {
         })
     }
 
+    /// Test-only variant of [`OasrPackWriter::begin`] that seals the envelope
+    /// against a caller-supplied registry. Production callers always use
+    /// [`OasrPackWriter::begin`], which resolves through the builtin
+    /// inventory; the fixture registry exists only under `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn begin_with_registry_for_test(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<OasrPackTransaction, OasrPackWriteError> {
+        Self::begin_with_registry(output_path, envelope, family_metadata, registry)
+    }
+
+    #[cfg(test)]
+    fn begin_with_registry(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<OasrPackTransaction, OasrPackWriteError> {
+        if output_path.exists() {
+            return Err(OasrPackWriteError::OutputExists {
+                path: output_path.to_path_buf(),
+            });
+        }
+        Ok(OasrPackTransaction {
+            output_path: output_path.to_path_buf(),
+            staging_path: staging_path_for(output_path)?,
+            envelope,
+            sealed_metadata: Self::seal_output_metadata_with_registry(
+                envelope,
+                family_metadata,
+                &BTreeMap::new(),
+                registry,
+            )?,
+            committed: false,
+        })
+    }
+
     pub(crate) fn write(
         output_path: &Path,
         envelope: PackEnvelope,
@@ -303,6 +395,29 @@ impl OasrPackWriter {
         )
         .map_err(|source| OasrPackWriteError::GgufWrite { source })?;
         transaction.commit()
+    }
+
+    /// Test-only variant of [`OasrPackWriter::write`] that seals and verifies
+    /// against a caller-supplied registry. Production callers always use
+    /// [`OasrPackWriter::write`]; the fixture registry exists only under
+    /// `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) fn write_with_registry_for_test(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        tensors: &[GgufWriteTensor],
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        let transaction =
+            Self::begin_with_registry_for_test(output_path, envelope, family_metadata, registry)?;
+        crate::ggml_runtime::write_gguf_file_v0(
+            transaction.staging_path(),
+            transaction.sealed_metadata(),
+            tensors,
+        )
+        .map_err(|source| OasrPackWriteError::GgufWrite { source })?;
+        transaction.commit_with_registry_for_test(registry)
     }
 }
 
@@ -327,8 +442,24 @@ impl OasrPackTransaction {
         &self.sealed_metadata
     }
 
-    pub(crate) fn commit(
+    pub(crate) fn commit(self) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        self.commit_with_registry(crate::arch::OpenAsrArchitectureRegistry::with_builtins())
+    }
+
+    /// Test-only variant of [`OasrPackTransaction::commit`] that verifies the
+    /// staged pack against a caller-supplied registry. Production callers
+    /// always use [`OasrPackTransaction::commit`].
+    #[cfg(test)]
+    pub(crate) fn commit_with_registry_for_test(
+        self,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        self.commit_with_registry(registry)
+    }
+
+    fn commit_with_registry(
         mut self,
+        registry: crate::arch::OpenAsrArchitectureRegistry,
     ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
         // `File::open` creates a read-only handle. Windows requires write
         // access for `FlushFileBuffers`, which backs `sync_all`, so reopening
@@ -345,7 +476,10 @@ impl OasrPackTransaction {
                 source,
             })?;
         let verified = super::pack_verifier::PackVerifier
-            .verify_candidate(super::pack_verifier::PackCandidate::new(&self.staging_path))
+            .verify_candidate_with_registry(
+                super::pack_verifier::PackCandidate::new(&self.staging_path),
+                registry,
+            )
             .map_err(|source| OasrPackWriteError::Verification { source })?;
         self.envelope.validate_verified_route(verified.route())?;
         fs::hard_link(&self.staging_path, &self.output_path).map_err(|source| {
