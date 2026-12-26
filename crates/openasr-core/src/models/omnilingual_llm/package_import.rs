@@ -170,6 +170,12 @@ fn infer_encoder_config(
     }
     let pos_g_shape = shape_of(safetensors, POS_CONV_WEIGHT_G)?;
     expect_shape(POS_CONV_WEIGHT_G, &pos_g_shape, &[1, 1, pos_v_shape[2]])?;
+    let pos_in_per_group = pos_v_shape[1] as usize;
+    if pos_in_per_group == 0 || !hidden.is_multiple_of(pos_in_per_group) {
+        return Err(validate_error(format!(
+            "omnilingual-llm pos-conv in_per_group {pos_in_per_group} does not divide hidden {hidden}"
+        )));
+    }
 
     Ok(EncoderConfig {
         hidden,
@@ -179,7 +185,7 @@ fn infer_encoder_config(
         fe_channels,
         proj_out,
         pos_kernel: pos_v_shape[2] as usize,
-        pos_in_per_group: pos_v_shape[1] as usize,
+        pos_in_per_group,
     })
 }
 

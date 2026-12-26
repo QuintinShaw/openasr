@@ -107,7 +107,8 @@ fn fixture_runtime_factory() -> crate::models::executor_component_registry::Buil
 /// stub, marked as such in the field values below.
 pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescriptor =
     OpenAsrArchitectureDescriptor {
-        resident_footprint: crate::arch::runtime_footprint::WAV2VEC2_CTC_RESIDENT_FOOTPRINT,
+        resident_footprint:
+            crate::arch::runtime_footprint::OMNILINGUAL_LLM_FIXTURE_RESIDENT_FOOTPRINT,
         identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &[FIXTURE_MODEL_ARCHITECTURE],
             model_family: FIXTURE_MODEL_FAMILY,
@@ -131,7 +132,7 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             // writes. The pack chain does not read hparams yet.
             hparam_schema: FIXTURE_HPARAM_SCHEMA,
             pack_import: OpenAsrPackImportSurface::ExternalTooling {
-                relative_path: "crates/openasr-core/src/models/omnilingual_llm/testdata",
+                relative_path: "tooling/omnilingual-llm/convert_omnilingual_llm_encoder.py",
             },
             runtime_validator: fixture_runtime_validator,
         },

@@ -381,6 +381,30 @@ impl OmnilingualLlmEncoderGraph {
                 attention.attention_heads, attention.head_dim
             )));
         }
+        // Cross-validate every declared pack dimension against the tensor
+        // shapes when the pack carries metadata. Direct-writer test packs
+        // may omit metadata; importer packs always carry the full set.
+        for (key, expected) in [
+            ("omnilingual_llm.n_layers", n_layers),
+            ("omnilingual_llm.hidden_size", hidden_dim),
+            ("omnilingual_llm.ffn_dim", ffn_dim),
+            ("omnilingual_llm.n_fe_layers", fe_layers),
+            ("omnilingual_llm.fe_channels", fe_channels),
+            ("omnilingual_llm.proj_out_dim", proj_out_dim),
+            ("omnilingual_llm.pos_conv_kernel", pos_kernel),
+            ("omnilingual_llm.pos_conv_in_per_group", pos_in_per_group),
+            ("omnilingual_llm.pos_conv_groups", pos_groups),
+        ] {
+            let declared = optional_u64_scalar(metadata, key)
+                .map_err(|error| shape_err(format!("{key} metadata: {error}")))?;
+            if let Some(declared) = declared
+                && declared != expected as u64
+            {
+                return Err(shape_err(format!(
+                    "{key} metadata {declared} != tensor-derived {expected}"
+                )));
+            }
+        }
 
         // ----- load host tensors (exact F32 copies) -----
         struct FeHost {
@@ -937,6 +961,11 @@ fn layer_weights<'a>(
 /// `[T, H]` -> per-group valid conv on zero-padded (pad = K/2 both sides)
 /// channel slices -> concat -> `[H, T_out]` -> + bias -> crop last frame
 /// (even kernel) -> GELU-erf. Returns `[H, T]`; the caller adds the residual.
+/// The shared `grouped_conv_1d` helper is deliberately not used: it routes
+/// through `ggml_conv_1d`, whose im2col patches are F16 even for F32
+/// weights (see `conv_1d_valid_f32`), which would break the all-F32
+/// diagnostic path. Explicit zero padding plus the valid F32 conv keeps
+/// every intermediate in F32.
 #[allow(clippy::too_many_arguments)]
 fn positional_conv_embedding_f32<'a>(
     graph: &crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,

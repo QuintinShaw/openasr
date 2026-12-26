@@ -146,6 +146,7 @@ impl PackEnvelope {
         Ok(metadata)
     }
 
+    #[cfg(test)]
     fn seal(
         self,
         family_metadata: BTreeMap<String, GgufWriteValue>,
@@ -153,7 +154,6 @@ impl PackEnvelope {
         self.seal_with_existing(family_metadata, &BTreeMap::new())
     }
 
-    #[cfg(test)]
     fn seal_with_registry(
         self,
         family_metadata: BTreeMap<String, GgufWriteValue>,
@@ -162,6 +162,7 @@ impl PackEnvelope {
         self.seal_with_existing_with_registry(family_metadata, &BTreeMap::new(), registry)
     }
 
+    #[cfg(test)]
     fn seal_with_existing(
         self,
         family_metadata: BTreeMap<String, GgufWriteValue>,
@@ -268,21 +269,6 @@ pub(crate) enum OasrPackWriteError {
 pub(crate) struct OasrPackWriter;
 
 impl OasrPackWriter {
-    fn seal_output_metadata(
-        envelope: PackEnvelope,
-        family_metadata: BTreeMap<String, GgufWriteValue>,
-        existing_metadata: &BTreeMap<String, GgufWriteValue>,
-    ) -> Result<BTreeMap<String, GgufWriteValue>, OasrPackWriteError> {
-        let mut metadata = if existing_metadata.is_empty() {
-            envelope.seal(family_metadata)?
-        } else {
-            envelope.seal_with_existing(family_metadata, existing_metadata)?
-        };
-        Self::insert_build_provenance(&mut metadata)?;
-        Ok(metadata)
-    }
-
-    #[cfg(test)]
     fn seal_output_metadata_with_registry(
         envelope: PackEnvelope,
         family_metadata: BTreeMap<String, GgufWriteValue>,
@@ -323,39 +309,14 @@ impl OasrPackWriter {
         envelope: PackEnvelope,
         family_metadata: BTreeMap<String, GgufWriteValue>,
     ) -> Result<OasrPackTransaction, OasrPackWriteError> {
-        if output_path.exists() {
-            return Err(OasrPackWriteError::OutputExists {
-                path: output_path.to_path_buf(),
-            });
-        }
-        Ok(OasrPackTransaction {
-            output_path: output_path.to_path_buf(),
-            staging_path: staging_path_for(output_path)?,
+        Self::begin_with_registry(
+            output_path,
             envelope,
-            sealed_metadata: Self::seal_output_metadata(
-                envelope,
-                family_metadata,
-                &BTreeMap::new(),
-            )?,
-            committed: false,
-        })
+            family_metadata,
+            crate::arch::OpenAsrArchitectureRegistry::with_builtins(),
+        )
     }
 
-    /// Test-only variant of [`OasrPackWriter::begin`] that seals the envelope
-    /// against a caller-supplied registry. Production callers always use
-    /// [`OasrPackWriter::begin`], which resolves through the builtin
-    /// inventory; the fixture registry exists only under `cfg(test)`.
-    #[cfg(test)]
-    pub(crate) fn begin_with_registry_for_test(
-        output_path: &Path,
-        envelope: PackEnvelope,
-        family_metadata: BTreeMap<String, GgufWriteValue>,
-        registry: crate::arch::OpenAsrArchitectureRegistry,
-    ) -> Result<OasrPackTransaction, OasrPackWriteError> {
-        Self::begin_with_registry(output_path, envelope, family_metadata, registry)
-    }
-
-    #[cfg(test)]
     fn begin_with_registry(
         output_path: &Path,
         envelope: PackEnvelope,
@@ -387,14 +348,31 @@ impl OasrPackWriter {
         family_metadata: BTreeMap<String, GgufWriteValue>,
         tensors: &[GgufWriteTensor],
     ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
-        let transaction = Self::begin(output_path, envelope, family_metadata)?;
+        Self::write_with_registry(
+            output_path,
+            envelope,
+            family_metadata,
+            tensors,
+            crate::arch::OpenAsrArchitectureRegistry::with_builtins(),
+        )
+    }
+
+    fn write_with_registry(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        family_metadata: BTreeMap<String, GgufWriteValue>,
+        tensors: &[GgufWriteTensor],
+        registry: crate::arch::OpenAsrArchitectureRegistry,
+    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
+        let transaction =
+            Self::begin_with_registry(output_path, envelope, family_metadata, registry)?;
         crate::ggml_runtime::write_gguf_file_v0(
             transaction.staging_path(),
             transaction.sealed_metadata(),
             tensors,
         )
         .map_err(|source| OasrPackWriteError::GgufWrite { source })?;
-        transaction.commit()
+        transaction.commit_with_registry(registry)
     }
 
     /// Test-only variant of [`OasrPackWriter::write`] that seals and verifies
@@ -409,15 +387,7 @@ impl OasrPackWriter {
         tensors: &[GgufWriteTensor],
         registry: crate::arch::OpenAsrArchitectureRegistry,
     ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
-        let transaction =
-            Self::begin_with_registry_for_test(output_path, envelope, family_metadata, registry)?;
-        crate::ggml_runtime::write_gguf_file_v0(
-            transaction.staging_path(),
-            transaction.sealed_metadata(),
-            tensors,
-        )
-        .map_err(|source| OasrPackWriteError::GgufWrite { source })?;
-        transaction.commit_with_registry_for_test(registry)
+        Self::write_with_registry(output_path, envelope, family_metadata, tensors, registry)
     }
 }
 
@@ -444,17 +414,6 @@ impl OasrPackTransaction {
 
     pub(crate) fn commit(self) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
         self.commit_with_registry(crate::arch::OpenAsrArchitectureRegistry::with_builtins())
-    }
-
-    /// Test-only variant of [`OasrPackTransaction::commit`] that verifies the
-    /// staged pack against a caller-supplied registry. Production callers
-    /// always use [`OasrPackTransaction::commit`].
-    #[cfg(test)]
-    pub(crate) fn commit_with_registry_for_test(
-        self,
-        registry: crate::arch::OpenAsrArchitectureRegistry,
-    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
-        self.commit_with_registry(registry)
     }
 
     fn commit_with_registry(
