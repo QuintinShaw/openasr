@@ -364,6 +364,12 @@ fn import_command(command: ImportCommand) -> Result<()> {
         } => {
             import_wav2vec2_ctc_local_command(&source_root, &output_root, &package_id, quantization)
         }
+        ImportCommand::S2t {
+            source_root,
+            output_root,
+            package_id,
+            quantization,
+        } => import_s2t_local_command(&source_root, &output_root, &package_id, quantization),
         ImportCommand::Moonshine {
             source_root,
             output_root,
@@ -857,6 +863,34 @@ fn import_xasr_zipformer_local_command(
         result.output_path.display(),
         result.tensor_count,
         result.blank_token_id
+    );
+    Ok(())
+}
+
+fn import_s2t_local_command(
+    source_root: &Path,
+    output_root: &Path,
+    package_id: &str,
+    quantization: ImportS2tQuantization,
+) -> Result<()> {
+    let request = openasr_core::S2tImportRequest {
+        source_root: source_root.to_path_buf(),
+        output_root: output_root.to_path_buf(),
+        model_id: package_id.to_string(),
+        quantization: match quantization {
+            ImportS2tQuantization::Fp16 => openasr_core::S2tQuantizationMode::Fp16,
+            ImportS2tQuantization::Q8_0 => openasr_core::S2tQuantizationMode::Q8_0,
+        },
+    };
+    ensure_ggml_package_output_suffix(output_root)?;
+    let result = openasr_core::convert_local_s2t_source_to_runtime_pack(&request)
+        .map_err(anyhow::Error::new)?;
+    println!(
+        "Imported s2t local source into runtime pack:\n- source: {}\n- output: {}\n- tensor_count: {}\n- vocab_size: {}",
+        source_root.display(),
+        result.output_path.display(),
+        result.tensor_count,
+        result.vocab_size
     );
     Ok(())
 }

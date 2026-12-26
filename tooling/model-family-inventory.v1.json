@@ -2073,6 +2073,150 @@
       }
     },
     {
+      "catalog_family_id": "s2t",
+      "model_family": "s2t",
+      "model_architecture": "s2t-transformer",
+      "runtime_architecture_aliases": [
+        "s2t-transformer",
+        "s2t",
+        "speech2text"
+      ],
+      "adapter_id": "ggml-family-s2t-runtime-v1",
+      "module_slug": "s2t",
+      "language": {
+        "policy": "fixed-monolingual",
+        "default_language": "en",
+        "reject_reason": null,
+        "languages": [
+          "en"
+        ],
+        "dialect_mode": "not-advertised",
+        "selectable_dialect_codes": []
+      },
+      "pack": {
+        "audio_frontend_id": "s2t.kaldi-fbank80.16khz.mono.v0",
+        "decode_policy_id": "s2t.greedy.seq2seq.v0",
+        "runtime_tensor_contract_id": "s2t.runtime-tensors.v0",
+        "tokenizer_id": "s2t.spm-bpe.v0",
+        "hparam_schema": [
+          "s2t.encoder.n_layers",
+          "s2t.decoder.n_layers",
+          "s2t.d_model",
+          "s2t.encoder.n_heads",
+          "s2t.decoder.n_heads",
+          "s2t.head_dim",
+          "s2t.encoder.ffn_dim",
+          "s2t.decoder.ffn_dim",
+          "s2t.feature_dim",
+          "s2t.conv_channels",
+          "s2t.conv_kernel_size",
+          "s2t.vocab_size",
+          "s2t.bos_token_id",
+          "s2t.pad_token_id",
+          "s2t.decoder_start_token_id",
+          "s2t.eos_token_id",
+          "s2t.unk_token_id",
+          "s2t.max_source_positions",
+          "s2t.max_target_positions",
+          "s2t.max_generated_tokens",
+          "s2t.encoder_pe_rows",
+          "s2t.decoder_pe_rows",
+          "s2t.audio.sample_rate",
+          "s2t.audio.n_mels",
+          "s2t.audio.frame_length_ms",
+          "s2t.audio.frame_shift_ms",
+          "s2t.audio.fft_size"
+        ],
+        "importer": {
+          "kind": "core-convert",
+          "symbol": "convert_local_s2t_source_to_runtime_pack",
+          "relative_path": null
+        }
+      },
+      "execution": {
+        "executor_component_id": "s2t.ggml-executor.v0",
+        "executor": "dedicated-runtime-executor-v1",
+        "execution_capabilities": {
+          "cpu": true,
+          "providers": [
+            {
+              "provider": "cuda",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "hip",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "metal",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "fresh_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "vulkan",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            }
+          ]
+        },
+        "streaming_partial_granularity": "revisable-snapshot",
+        "speaker_segmentation": "external",
+        "word_timestamp_source": "forced_aligner",
+        "emits_punctuation": false,
+        "supports_phrase_bias": false,
+        "phrase_bias_strategy": "unsupported",
+        "phrase_bias_required_tensor": null,
+        "supports_translation_task": false,
+        "supports_source_language_hint": false,
+        "adapter_binding": "unsupported",
+        "prepared_runtime": "family-owned",
+        "word_timestamp_strategy": "decode-invariant",
+        "invocation_span": {
+          "policy": "elastic",
+          "max_seconds": null
+        }
+      },
+      "topology": {
+        "decode_driver": "shared-seq2seq-greedy",
+        "decode_driver_reason": null,
+        "block_stack": "shared",
+        "block_stack_reason": null,
+        "decoder_state": "encoder-decoder-self-and-cross-attention-kv"
+      },
+      "optimization": {
+        "prefer_cpu_decoder_for_multichunk_metal": false,
+        "auto_gpu_policy": "all-backends",
+        "encoder_attention_span": "global-quadratic",
+        "encoder_attention_max_safe_chunk_seconds": 30.0
+      },
+      "quantization": {
+        "tensor_classification": "semantic-roles-v1",
+        "quantized_axis": "first"
+      },
+      "conformance": {
+        "profile_id": "s2t",
+        "reference_dumper_source": null
+      }
+    },
+    {
       "catalog_family_id": "sensevoice",
       "model_family": "sensevoice",
       "model_architecture": "sensevoice-sanm-ctc",

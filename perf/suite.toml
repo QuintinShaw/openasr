@@ -612,3 +612,31 @@ reference = "the tribal chieftain called for the boy and presented him with fift
 optional = true
 gating = false
 ordering_group = "sensevoice-small"
+
+# s2t-small-librispeech-asr (facebook/s2t-small-librispeech-asr, MIT):
+# Speech2Text transformer encoder-decoder onboarded under the shared transformer
+# encoder/decoder blocks and sparse Kaldi fbank frontend. Optional host-local
+# packs; first transcript is frozen on the repository jfk.wav fixture and
+# matches the official greedy/beam output (official greedy/beam also match on
+# the shared LibriSpeech validation clip).
+[[entries]]
+id = "s2t-small-fp16"
+family = "s2t"
+quant = "fp16"
+pack_path = "tmp/models/s2t-small-librispeech-asr/s2t-small-librispeech-asr-fp16.oasr"
+audio_path = "fixtures/jfk.wav"
+reference = "AND SO MY FELLOW AMERICANS ASK NOT WHAT YOUR COUNTRY CAN DO FOR YOU ASK WHAT YOU CAN DO FOR YOUR COUNTRY"
+optional = true
+gating = false
+ordering_group = "s2t-small"
+
+[[entries]]
+id = "s2t-small-q8"
+family = "s2t"
+quant = "q8_0"
+pack_path = "tmp/models/s2t-small-librispeech-asr/s2t-small-librispeech-asr-q8_0.oasr"
+audio_path = "fixtures/jfk.wav"
+reference = "AND SO MY FELLOW AMERICANS ASK NOT WHAT YOUR COUNTRY CAN DO FOR YOU ASK WHAT YOU CAN DO FOR YOUR COUNTRY"
+optional = true
+gating = false
+ordering_group = "s2t-small"

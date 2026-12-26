@@ -77,6 +77,7 @@ pub mod runtime_receipts;
 pub(crate) mod runtime_selection_metadata;
 pub(crate) mod runtime_tensor_contract_registry;
 pub(crate) mod runtime_weight_component_registry;
+pub(crate) mod s2t;
 pub(crate) mod safetensors_json;
 pub(crate) mod sensevoice;
 pub(crate) mod sentencepiece_word_timestamps;
