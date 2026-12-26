@@ -640,8 +640,6 @@ fn run_encoder_layer<'a>(
     let k = roped_to_attn(graph, k, "enc_k_attn")?;
     let v = reshape_heads_for_attn(graph, v, head_dim, heads, frame_count, "enc_v_attn")?;
 
-    // Manual scaled dot-product attention (bidirectional, no mask). flash_attn_ext is avoided
-    // because head_dim=36 is not a Metal flash-attention supported size.
     let scale = 1.0 / (head_dim as f32).sqrt();
     let context = scaled_dot_product_attention(
         graph,
@@ -724,7 +722,7 @@ fn rope_heads<'a>(
         .map_err(build_err(step))
 }
 
-/// Manual scaled dot-product attention over q,k,v laid out as [head_dim, seq, heads].
+/// Scaled dot-product attention over q,k,v laid out as [head_dim, seq, heads].
 /// Returns merged context as [d_model, q_len]. Optional additive mask is [kv_len, q_len, 1].
 #[allow(clippy::too_many_arguments)]
 fn scaled_dot_product_attention<'a>(
@@ -739,6 +737,27 @@ fn scaled_dot_product_attention<'a>(
     _heads: usize,
     d_model: usize,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineEncoderError> {
+    // CPU flash attention keeps Q/K/V and accumulation in f32 without materializing
+    // the quadratic scores. Metal does not support all Moonshine head widths.
+    if graph.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu && mask.is_none() {
+        let merged = graph
+            .flash_attn_ext_with_precision(
+                q,
+                k,
+                v,
+                None,
+                scale,
+                0.0,
+                0.0,
+                crate::ggml_runtime::GgmlFlashAttentionPrecision::F32,
+            )
+            .map_err(build_err("ggml_flash_attn_ext(encoder)"))?;
+        // Flash output already has adjacent head dimensions: [head_dim, heads, q_len].
+        return graph
+            .reshape_2d(merged, d_model, q_len)
+            .map_err(build_err("ggml_reshape_2d(encoder_flash)"));
+    }
+
     // scores = kᵀ q -> [kv_len, q_len, heads]
     let scores = graph
         .mul_mat(k, q)

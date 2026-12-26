@@ -91,6 +91,8 @@ type MoonshineEncoderRuntimeCacheKey = (
 );
 type MoonshineDecoderRuntimeCacheKey = (
     PackContentKey,
+    // A hybrid CPU decoder does not have the CPU request's F32 self-KV budget.
+    GgmlCpuGraphBackend,
     ExecutionLaneKey,
     MoonshineGraphConfigIdentity,
     crate::models::seq2seq_decoder_state::Seq2SeqResidentCapacity,
@@ -650,6 +652,7 @@ impl MoonshineGgmlExecutor {
         let reuse_mode = resolved_runtime.reuse_mode();
         let key = (
             PackContentKey::for_runtime_source(&preflight.runtime_source),
+            backend,
             lane,
             moonshine_graph_config_identity(decoder_config),
             decoder_state.resident_capacity(),

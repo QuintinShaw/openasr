@@ -2325,6 +2325,24 @@ where
     })
 }
 
+// The public allocation error borrows a static label. Keep per-layer context
+// in the opt-in diagnostic only, never in an allocation that outlives the arena.
+fn allocate_resident_kv_pair<T>(
+    prefix: &str,
+    layer: usize,
+    mut allocate: impl FnMut(&'static str) -> Result<T, GgmlCpuGraphError>,
+) -> Result<(T, T), GgmlCpuGraphError> {
+    let report = |role: &str, error: &GgmlCpuGraphError| {
+        crate::stage_timing::log_detail_event(
+            "resident_kv",
+            format_args!("tensor={prefix}_{role}_{layer} error={error}"),
+        );
+    };
+    let key = allocate("resident_kv_key").inspect_err(|error| report("key", error))?;
+    let value = allocate("resident_kv_value").inspect_err(|error| report("value", error))?;
+    Ok((key, value))
+}
+
 /// Allocate a zero-filled resident KV cache arena.
 ///
 /// Default spec keeps the historical f16 resident path (set_rows casts f32
@@ -2370,27 +2388,16 @@ pub(crate) fn allocate_zeroed_llm_resident_kv_arena(
     let mut layers = Vec::with_capacity(layer_count);
     let resident_type = kv_cache_spec.resident.ggml_type();
     for layer_idx in 0..layer_count {
-        let key_name = Box::leak(format!("{tensor_name_prefix}_key_{layer_idx}").into_boxed_str())
-            as &'static str;
-        let value_name =
-            Box::leak(format!("{tensor_name_prefix}_value_{layer_idx}").into_boxed_str())
-                as &'static str;
-        let key = arena.new_tensor_4d_typed(
-            head_dim,
-            max_positions,
-            kv_heads,
-            n_seq,
-            resident_type,
-            key_name,
-        )?;
-        let value = arena.new_tensor_4d_typed(
-            head_dim,
-            max_positions,
-            kv_heads,
-            n_seq,
-            resident_type,
-            value_name,
-        )?;
+        let (key, value) = allocate_resident_kv_pair(tensor_name_prefix, layer_idx, |name| {
+            arena.new_tensor_4d_typed(
+                head_dim,
+                max_positions,
+                kv_heads,
+                n_seq,
+                resident_type,
+                name,
+            )
+        })?;
         layers.push(LlmResidentKvLayer { key, value });
     }
     arena.allocate_backend_buffer()?;
@@ -4130,6 +4137,30 @@ mod tests {
             },
         );
         assert_f32_slices_close(&fused, &split, 1.0e-4);
+    }
+
+    #[test]
+    fn resident_kv_allocation_reuses_static_labels_across_layers_and_owners() {
+        let first = allocate_resident_kv_pair("first", 0, Ok).unwrap();
+        assert_eq!(first, ("resident_kv_key", "resident_kv_value"));
+        for layer in 0..32 {
+            let next = allocate_resident_kv_pair("next", layer, Ok).unwrap();
+            assert!(std::ptr::eq(first.0, next.0));
+            assert!(std::ptr::eq(first.1, next.1));
+        }
+        let failure = allocate_resident_kv_pair("other", 7, |tensor| {
+            if tensor == "resident_kv_value" {
+                Err(GgmlCpuGraphError::TensorAllocationFailed { tensor })
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            failure,
+            Err(GgmlCpuGraphError::TensorAllocationFailed {
+                tensor: "resident_kv_value"
+            })
+        );
     }
 
     #[test]

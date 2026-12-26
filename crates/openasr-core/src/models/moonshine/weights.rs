@@ -7,7 +7,7 @@ use crate::ggml_runtime::{
 
 use super::runtime_contract::MoonshineExecutionMetadata;
 
-/// A weight tensor dequantized to row-major f32 with its GGUF dims (ne0-first).
+/// GGUF dims (ne0-first) and host F32 values, empty for pack-bound tensors.
 #[derive(Debug, Clone)]
 pub(crate) struct MoonshineWeight {
     pub name: String,
@@ -274,12 +274,25 @@ pub(crate) fn load_moonshine_decoder_weights(
     reader: &GgufTensorDataReader,
     metadata: MoonshineExecutionMetadata,
 ) -> Result<MoonshineDecoderWeights, MoonshineWeightLoadError> {
-    let embedding = load_matrix(
+    let mut embedding = load_matrix_meta_only(
         reader,
         "dec.emb.weight",
         metadata.d_model,
         metadata.vocab_size,
     )?;
+    if pack_f32_embedding(reader.tensor_index()) {
+        // Preserve the copy path's checked storage width, element count and byte range.
+        reader
+            .weight_tensor_payload_by_name(&embedding.name)
+            .map_err(map_read_error)?;
+    } else {
+        embedding.values = reader
+            .host_tensor_f32_copy_dequantized_by_name(
+                &embedding.name,
+                &[metadata.d_model as u64, metadata.vocab_size as u64],
+            )
+            .map_err(map_read_error)?;
+    }
     let out_norm = load_vector(reader, "dec.out_norm.weight", metadata.d_model)?;
     let fc1_width = metadata.decoder_ffn_dim.saturating_mul(2);
 
@@ -395,29 +408,12 @@ fn load_any(
     })
 }
 
-/// Load a rank-2 matrix stored as ggml `[ne0, ne1]` (column-major over HF row-major bytes).
-fn load_matrix(
-    reader: &GgufTensorDataReader,
-    name: &str,
-    ne0: usize,
-    ne1: usize,
-) -> Result<MoonshineWeight, MoonshineWeightLoadError> {
-    let tensor = require_tensor(reader, name)?;
-    if tensor.dims.as_slice() != [ne0 as u64, ne1 as u64] {
-        return Err(MoonshineWeightLoadError::InvalidTensorShape {
-            name: name.to_string(),
-            shape: render_shape(&tensor.dims),
-            reason: format!("expected [{ne0}, {ne1}]"),
-        });
-    }
-    let values = reader
-        .host_tensor_f32_copy_dequantized_by_name(name, &[ne0 as u64, ne1 as u64])
-        .map_err(map_read_error)?;
-    Ok(MoonshineWeight {
-        name: name.to_string(),
-        dims: vec![ne0, ne1],
-        values,
-    })
+pub(super) fn pack_f32_embedding(index: &crate::GgufTensorIndex) -> bool {
+    cfg!(target_endian = "little")
+        && index.get("dec.emb.weight").is_some_and(|tensor| {
+            tensor.ggml_type == crate::ggml_runtime::GgufWeightTensorElementType::F32.ggml_type()
+                && tensor.offset_bytes.is_multiple_of(4)
+        })
 }
 
 /// Load a rank-2 matrix's NAME + DIMS only, WITHOUT dequantizing its bytes to a
