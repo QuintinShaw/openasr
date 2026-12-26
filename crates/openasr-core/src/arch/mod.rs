@@ -34,7 +34,7 @@ use hparams::{
     GRANITE_SPEECH_HPARAM_SCHEMA, MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA,
     MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_CTC_HPARAM_SCHEMA,
     PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA,
-    QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY, SENSEVOICE_HPARAM_SCHEMA,
+    QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY, S2T_HPARAM_SCHEMA, SENSEVOICE_HPARAM_SCHEMA,
     WAV2VEC2_CTC_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
@@ -202,6 +202,21 @@ pub const WAV2VEC2_CTC_TOKENIZER_ID: &str = "wav2vec2-ctc.char.v0";
 pub const WAV2VEC2_CTC_DECODE_POLICY_ID: &str = "wav2vec2-ctc.greedy.ctc.v0";
 pub(crate) const WAV2VEC2_CTC_RUNTIME_TENSOR_CONTRACT_ID: &str = "wav2vec2-ctc.runtime-tensors.v0";
 pub(crate) const WAV2VEC2_CTC_EXECUTOR_COMPONENT_ID: &str = "wav2vec2-ctc.ggml-executor.v0";
+
+// s2t (facebook/s2t-small-librispeech-asr, MIT): Speech2Text transformer
+// encoder-decoder -- Kaldi 80-mel fbank + utterance CMVN -> 2x Conv1d k5/s2
+// + GLU -> 12 pre-norm ReLU transformer encoder layers (d_model 256, 4 heads)
+// -> 6 pre-norm ReLU transformer decoder layers with self+cross attention ->
+// tied 10000-token SPM BPE output. Consolidated into ONE family row; generic
+// encoder/decoder glue is shared via the standard transformer blocks.
+pub(crate) const S2T_GGML_ARCHITECTURE_ID: &str = "s2t-transformer";
+pub(crate) const S2T_GGML_ADAPTER_ID: &str = "ggml-family-s2t-runtime-v1";
+pub(crate) const S2T_MODEL_FAMILY: &str = "s2t";
+pub(crate) const S2T_AUDIO_FRONTEND_ID: &str = "s2t.kaldi-fbank80.16khz.mono.v0";
+pub(crate) const S2T_TOKENIZER_ID: &str = "s2t.spm-bpe.v0";
+pub(crate) const S2T_DECODE_POLICY_ID: &str = "s2t.greedy.seq2seq.v0";
+pub(crate) const S2T_RUNTIME_TENSOR_CONTRACT_ID: &str = "s2t.runtime-tensors.v0";
+pub(crate) const S2T_EXECUTOR_COMPONENT_ID: &str = "s2t.ggml-executor.v0";
 
 // X-ASR Zipformer (GilgameshWind/X-ASR-zh-en, streaming RNN-T transducer).
 pub const XASR_ZIPFORMER_GGML_ARCHITECTURE_ID: &str = "xasr-zipformer-transducer";
@@ -925,6 +940,7 @@ pub(crate) enum SkeletonFixtureKind {
     SenseVoice,
     FireRedAed,
     FireRed2Llm,
+    S2T,
     FunasrNano,
     MimoAsr,
     MossTranscribeDiarize,
@@ -1662,7 +1678,10 @@ impl OpenAsrArchitectureRegistry {
                     Some(OpenAsrBlockKind::LlmDecoderLayer),
                 ),
                 OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder => (
-                    &[OpenAsrBlockKind::ConformerBlock],
+                    &[
+                        OpenAsrBlockKind::ConformerBlock,
+                        OpenAsrBlockKind::TransformerEncoderLayer,
+                    ],
                     Some(OpenAsrBlockKind::Seq2SeqDecoderLayer),
                 ),
                 OpenAsrOrchestrationShape::Ctc => (
@@ -3383,6 +3402,87 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             skeleton_fixture: None,
         },
     },
+    OpenAsrArchitectureDescriptor {
+        resident_footprint: runtime_footprint::S2T_RESIDENT_FOOTPRINT,
+        identity: OpenAsrIdentityContract {
+            runtime_architecture_aliases: &[S2T_GGML_ARCHITECTURE_ID, "s2t", "speech2text"],
+            model_family: S2T_MODEL_FAMILY,
+            model_architecture: S2T_GGML_ARCHITECTURE_ID,
+            adapter_id: S2T_GGML_ADAPTER_ID,
+            catalog_family_id: "s2t",
+            module_slug: "s2t",
+            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
+            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
+            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
+        },
+        pack_contract: OpenAsrPackContract {
+            audio_frontend_id: S2T_AUDIO_FRONTEND_ID,
+            runtime_tensor_contract_id: S2T_RUNTIME_TENSOR_CONTRACT_ID,
+            tokenizer_id: S2T_TOKENIZER_ID,
+            pack_import: core_pack_import!(s2t::convert_local_s2t_source_to_runtime_pack),
+            hparam_schema: S2T_HPARAM_SCHEMA,
+            runtime_validator:
+                crate::models::s2t::runtime_contract::validate_runtime_pack_contract,
+        },
+        execution_contract: OpenAsrExecutionContract {
+            executor_component_id: S2T_EXECUTOR_COMPONENT_ID,
+            runtime_factory:
+                crate::models::executor_component_registry::materialize_builtin_executor::<
+                    crate::models::s2t::executor::S2tGgmlExecutor,
+                >,
+            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
+            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
+            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
+            supports_translation_task: false,
+            supports_source_language_hint: false,
+            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
+            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
+            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
+            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
+            speaker_segmentation: SpeakerSegmentationSource::External,
+            word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
+            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
+            invocation_span: OpenAsrInvocationSpan::Elastic,
+            emits_punctuation: Some(false),
+        },
+        topology_contract: OpenAsrTopologyContract {
+            decoder_state_topology:
+                OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
+            decode_driver: OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
+                policy: decode_policy::S2T_DECODE_POLICY_COMPONENT,
+            },
+            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
+                orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
+                encoder_stage: Some(OpenAsrStageDescriptor {
+                    block_kind: OpenAsrBlockKind::TransformerEncoderLayer,
+                    layer_count_hparam: "s2t.encoder.n_layers",
+                    tensor_name_scope: "enc.blk",
+                }),
+                decoder_stage: Some(OpenAsrStageDescriptor {
+                    block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
+                    layer_count_hparam: "s2t.decoder.n_layers",
+                    tensor_name_scope: "dec.blk",
+                }),
+            }),
+        },
+        optimization_contract: OpenAsrOptimizationContract {
+            prefer_cpu_decoder_for_multichunk_metal: false,
+            auto_gpu_policy: AutoGpuPolicy::AllBackends,
+            encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
+                max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
+            },
+        },
+        quantization_contract: OpenAsrQuantizationContract {
+            tensor_classification: crate::models::s2t::package_import::TENSOR_QUANTIZATION_CONTRACT,
+        },
+        conformance_contract: OpenAsrConformanceContract {
+            profile_id: "s2t",
+            reference_dumper_source: None,
+            skeleton_exemption: None,
+            skeleton_fixture: Some(SkeletonFixtureKind::S2T),
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -3691,6 +3791,7 @@ mod tests {
             (FUNASR_NANO_GGML_ADAPTER_ID, false, false),
             (MIMO_ASR_GGML_ADAPTER_ID, false, false),
             (MOSS_TD_GGML_ADAPTER_ID, false, false),
+            (S2T_GGML_ADAPTER_ID, false, false),
             (GRANITE_SPEECH_GGML_ADAPTER_ID, false, false),
         ];
 
@@ -3819,6 +3920,11 @@ mod tests {
                 SpeakerSegmentationSource::External,
                 Some(true),
             ),
+            (
+                S2T_GGML_ARCHITECTURE_ID,
+                SpeakerSegmentationSource::External,
+                Some(false),
+            ),
         ];
         let forced_aligner_word_timestamps = std::collections::BTreeSet::from([
             DOLPHIN_GGML_ARCHITECTURE_ID,
@@ -3830,6 +3936,7 @@ mod tests {
             MOSS_TD_GGML_ARCHITECTURE_ID,
             GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
             COHERE_V2_GGML_ARCHITECTURE_ID,
+            S2T_GGML_ARCHITECTURE_ID,
         ]);
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -4043,6 +4150,7 @@ mod tests {
                 GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
+            (S2T_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
         ];
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -4276,6 +4384,12 @@ mod tests {
             (
                 GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::LocalChunked,
+            ),
+            (
+                S2T_GGML_ARCHITECTURE_ID,
+                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
+                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
+                },
             ),
         ];
         let registry = OpenAsrArchitectureRegistry::with_builtins();
@@ -4842,8 +4956,9 @@ mod tests {
 
     #[test]
     fn block_stack_validation_rejects_encoder_kind_incompatible_with_shape() {
-        // Seq2SeqEncoderDecoder shape with a TransformerEncoderLayer encoder
-        // (should be ConformerBlock) is rejected.
+        // Seq2SeqEncoderDecoder accepts the Conformer and standard pre-norm
+        // Transformer encoders (S2T), but a decoder-only LlmDecoderLayer is not
+        // a valid encoder block and must be rejected.
         let base = OpenAsrArchitectureRegistry::with_builtins()
             .find_by_model_architecture(COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID)
             .expect("cohere architecture");
@@ -4852,7 +4967,7 @@ mod tests {
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
                     encoder_stage: Some(OpenAsrStageDescriptor {
-                        block_kind: OpenAsrBlockKind::TransformerEncoderLayer,
+                        block_kind: OpenAsrBlockKind::LlmDecoderLayer,
                         layer_count_hparam: COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY,
                         tensor_name_scope: "enc.blk",
                     }),
@@ -4873,7 +4988,7 @@ mod tests {
                 OpenAsrArchitectureRegistryError::EncoderBlockKindIncompatibleWithShape {
                     model_architecture: COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
                     orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
-                    block_kind: OpenAsrBlockKind::TransformerEncoderLayer,
+                    block_kind: OpenAsrBlockKind::LlmDecoderLayer,
                 }
             )
         );

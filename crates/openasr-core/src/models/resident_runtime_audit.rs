@@ -312,6 +312,7 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ),
     ("models/qwen/kv_cache.rs", "try_allocate"),
     ("models/sensevoice/executor.rs", "try_allocate_transaction"),
+    ("models/s2t/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
     (
@@ -547,6 +548,7 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ("models/qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimePool"),
         ("models/qwen/ggml_executor.rs", "Qwen3AsrRuntimeOwnerPool"),
         ("models/sensevoice/executor.rs", "SenseVoiceRuntimePool"),
+        ("models/s2t/executor.rs", "RuntimePool"),
         ("models/wav2vec2_ctc/executor.rs", "Wav2Vec2RuntimePool"),
         (
             "models/whisper/ggml_executor.rs",
@@ -715,7 +717,7 @@ fn resident_footprint_inventory_is_complete() {
     let descriptors = registry.descriptors();
     assert_eq!(
         descriptors.len(),
-        18,
+        19,
         "the live ASR inventory must have one resident footprint row per architecture"
     );
 

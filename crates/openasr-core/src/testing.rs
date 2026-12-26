@@ -1713,6 +1713,96 @@ impl TinyGgufFixtureSpec {
             .with_metadata(OPENASR_MODEL_ID_KEY, model_id.into())
     }
 
+    /// Metadata-complete tiny S2T fixture (one encoder + one decoder layer,
+    /// d_model 8, 2 heads, ffn 16, 32-token SPM BPE vocab, 80-mel frontend).
+    pub fn s2t_oasr_v1_metadata_ready_for_runtime_fail_closed(model_id: impl Into<String>) -> Self {
+        let mut metadata = BTreeMap::new();
+        metadata.insert(OPENASR_MODEL_ID_KEY.to_string(), model_id.into());
+        metadata.insert(
+            OASR_METADATA_KEY_PACKAGE_VERSION.to_string(),
+            OASR_PACKAGE_VERSION_V1.to_string(),
+        );
+        metadata.insert(
+            OASR_METADATA_KEY_MODEL_FAMILY.to_string(),
+            crate::arch::S2T_MODEL_FAMILY.to_string(),
+        );
+        metadata.insert(
+            OASR_METADATA_KEY_MODEL_ARCHITECTURE.to_string(),
+            crate::arch::S2T_GGML_ARCHITECTURE_ID.to_string(),
+        );
+        metadata.insert(
+            OASR_METADATA_KEY_AUDIO_FRONTEND.to_string(),
+            crate::arch::S2T_AUDIO_FRONTEND_ID.to_string(),
+        );
+        metadata.insert(
+            OASR_METADATA_KEY_DECODE_POLICY.to_string(),
+            crate::arch::S2T_DECODE_POLICY_ID.to_string(),
+        );
+        metadata.insert(
+            "openasr.tokenizer.id".to_string(),
+            crate::arch::S2T_TOKENIZER_ID.to_string(),
+        );
+        metadata.insert("tokenizer.ggml.model".to_string(), "llama".to_string());
+        for (key, value) in [
+            ("general.architecture", "s2t-transformer"),
+            ("s2t.encoder.n_layers", "1"),
+            ("s2t.decoder.n_layers", "1"),
+            ("s2t.d_model", "8"),
+            ("s2t.encoder.n_heads", "2"),
+            ("s2t.decoder.n_heads", "2"),
+            ("s2t.head_dim", "4"),
+            ("s2t.encoder.ffn_dim", "16"),
+            ("s2t.decoder.ffn_dim", "16"),
+            ("s2t.feature_dim", "80"),
+            ("s2t.conv_channels", "16"),
+            ("s2t.conv_kernel_size", "5"),
+            ("s2t.vocab_size", "32"),
+            ("s2t.bos_token_id", "0"),
+            ("s2t.pad_token_id", "1"),
+            ("s2t.decoder_start_token_id", "2"),
+            ("s2t.eos_token_id", "2"),
+            ("s2t.unk_token_id", "3"),
+            ("s2t.max_source_positions", "8"),
+            ("s2t.max_target_positions", "16"),
+            ("s2t.max_generated_tokens", "4"),
+            ("s2t.encoder_pe_rows", "10"),
+            ("s2t.decoder_pe_rows", "18"),
+            ("s2t.audio.sample_rate", "16000"),
+            ("s2t.audio.n_mels", "80"),
+            ("s2t.audio.frame_length_ms", "25"),
+            ("s2t.audio.frame_shift_ms", "10"),
+            ("s2t.audio.fft_size", "512"),
+        ] {
+            metadata.insert(key.to_string(), value.to_string());
+        }
+        let tokens = (0..32).map(|index| match index {
+            0 => "<s>".to_string(),
+            1 => "<pad>".to_string(),
+            2 => "</s>".to_string(),
+            3 => "<unk>".to_string(),
+            other => format!("▁w{other}"),
+        });
+        Self::new(metadata).with_string_array_metadata("tokenizer.ggml.tokens", tokens)
+    }
+
+    /// Contract-complete S2T runtime-ready fixture: metadata + every runtime
+    /// tensor shape derived from the same enumeration the admission validator
+    /// checks, so the production `PackVerifier` accepts it.
+    pub fn s2t_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
+        let mut spec = Self::s2t_oasr_v1_metadata_ready_for_runtime_fail_closed(model_id);
+        let metadata =
+            crate::models::s2t::runtime_contract::parse_s2t_execution_metadata(&spec.metadata)
+                .expect("s2t fixture metadata must parse");
+        for (name, dims) in crate::models::s2t::runtime_contract::s2t_runtime_tensors(&metadata) {
+            let is_weight = name.ends_with(".weight") && dims.len() >= 2;
+            spec = spec.with_tensor_shape(&name, dims);
+            if is_weight {
+                spec = spec.with_tensor_f16(name);
+            }
+        }
+        spec
+    }
+
     /// Metadata-complete wav2vec2-ctc routing fixture with the same tiny
     /// internally-consistent geometry the runtime tensor-contract tests use
     /// (one transformer layer, hidden 16, vocab 4, blank 0, group-norm
@@ -3543,6 +3633,9 @@ impl crate::arch::SkeletonFixtureKind {
             }
             crate::arch::SkeletonFixtureKind::FireRed2Llm => {
                 TinyGgufFixtureSpec::firered_llm_oasr_v1_runtime_ready("firered-llm-fixture")
+            }
+            crate::arch::SkeletonFixtureKind::S2T => {
+                TinyGgufFixtureSpec::s2t_oasr_v1_runtime_ready("s2t-fixture")
             }
             crate::arch::SkeletonFixtureKind::FunasrNano => {
                 TinyGgufFixtureSpec::funasr_nano_oasr_v1_runtime_ready("funasr-nano-fixture")
