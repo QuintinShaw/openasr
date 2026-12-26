@@ -8033,11 +8033,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                         }
                     }) {
                         Ok(lease) => {
-                            memory_owner
-                                .scheduler_leases
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .push(lease);
+                            memory_owner.retain_scheduler_growth(lease);
                             Ok(())
                         }
                         Err(NativeOwnerAttachedMemoryError::NativeCommit {
@@ -11007,6 +11003,22 @@ struct GgmlSchedulerMemoryOwner {
 }
 
 impl GgmlSchedulerMemoryOwner {
+    fn retain_scheduler_growth(&self, lease: NativeOwnerAttachedMemoryLease) {
+        let mut leases = self
+            .scheduler_leases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A graph rebind still needs admission and native commit, but a covered
+        // zero delta has no new gallocr allocation to pin until scheduler drop.
+        if !leases.iter().rev().any(|resident| {
+            lease
+                .reservation()
+                .is_zero_growth_rebind_of(resident.reservation())
+        }) {
+            leases.push(lease);
+        }
+    }
+
     fn release_scheduler_leases_after_native_recovery(&self) {
         self.active_graph_address.set(None);
         self.scheduler_leases
@@ -18835,6 +18847,122 @@ mod tests {
         let usage = broker.usage(&crate::device::execution_memory::MemoryDomainKey::SystemMemory);
         assert_eq!(usage.pending_bytes, 0);
         assert!(!usage.exclusive_pending);
+    }
+
+    #[test]
+    fn scheduler_rebinds_keep_only_retained_growth_live() {
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::models::runtime_receipts::LeaseReceiptShadow;
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        let mut runner = GgmlCpuGraphRunner::new(config).expect("scheduler runner");
+        let receipts = services.runtime_receipts();
+        let broker = services.memory_broker();
+        let compute = |runner: &mut GgmlCpuGraphRunner| {
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_1d_f32(2, "input").unwrap();
+            graph.set_input(input).unwrap();
+            let output = graph.mul(input, input).unwrap();
+            graph.set_output(output).unwrap();
+            graph
+                .prepare_one_shot_outputs_for_upload(&[output])
+                .unwrap();
+            graph.set_f32_slice(input, &[2.0, 3.0], "input").unwrap();
+            assert_eq!(graph.compute_output_f32(output, 2).unwrap(), [4.0, 9.0]);
+        };
+        compute(&mut runner);
+        let warm = receipts.summary();
+        let domain = MemoryDomainKey::SystemMemory;
+        let usage = broker.usage(&domain);
+        let lease_count = |runner: &GgmlCpuGraphRunner| {
+            runner
+                .scheduler
+                .as_ref()
+                .unwrap()
+                .memory_owner
+                .scheduler_leases
+                .lock()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            lease_count(&runner),
+            1,
+            "must exercise scheduler-owned allocation"
+        );
+        for _ in 0..1030 {
+            compute(&mut runner);
+        }
+        let live = receipts.summary();
+        assert_eq!(lease_count(&runner), 1);
+        assert_eq!(live.live_owner_count, warm.live_owner_count);
+        assert_eq!(live.completeness.dropped_owners, 0);
+        assert!(live.completeness.live_state_complete);
+        assert_eq!(broker.usage(&domain), usage);
+        assert_eq!(
+            receipts.reconcile_live_leases_quiescent(broker),
+            LeaseReceiptShadow::Matched
+        );
+
+        // Growing the same arena must add a real charge, and a later smaller
+        // graph must not release either part of the high-water allocation.
+        {
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_1d_f32(65536, "large").unwrap();
+            graph.set_input(input).unwrap();
+            let output = graph.mul(input, input).unwrap();
+            graph.set_output(output).unwrap();
+            graph
+                .prepare_one_shot_outputs_for_upload(&[output])
+                .unwrap();
+        }
+        let grown = broker.usage(&domain);
+        assert!(grown.committed_bytes > usage.committed_bytes);
+        compute(&mut runner);
+        assert_eq!(lease_count(&runner), 2);
+        assert_eq!(broker.usage(&domain), grown);
+        assert_eq!(
+            receipts.reconcile_live_leases(broker),
+            LeaseReceiptShadow::Matched
+        );
+        drop(runner);
+        assert_eq!(system_memory_committed(&services), 0);
+        assert_eq!(receipts.summary().live_owner_count, 0);
+        assert_eq!(
+            receipts.reconcile_live_leases(broker),
+            LeaseReceiptShadow::Matched
+        );
+    }
+
+    #[test]
+    fn real_context_owner_overflow_still_blocks_activation_reconciliation() {
+        use crate::models::runtime_receipts::{
+            LeaseReceiptShadow, LeaseReceiptShadowIncomparable, ReceiptCompletenessReason,
+        };
+
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _scope =
+            crate::models::native_execution_services::install_native_execution_services(&services);
+        let receipts = services.runtime_receipts();
+        let broker = services.memory_broker();
+        let contexts: Vec<_> = (0..1025)
+            .map(|_| GgmlContextGuard::new(4096, "ggml.test-live-context").unwrap())
+            .collect();
+        assert_eq!(system_memory_committed(&services), 1025 * 4096);
+        assert_eq!(receipts.summary().completeness.dropped_owners, 1);
+        let incomplete = LeaseReceiptShadow::Incomparable {
+            reason: LeaseReceiptShadowIncomparable::ReceiptsIncomplete(
+                ReceiptCompletenessReason::OwnerCapacityExceeded,
+            ),
+        };
+        assert_eq!(receipts.reconcile_live_leases_quiescent(broker), incomplete);
+        drop(contexts);
+        assert_eq!(system_memory_committed(&services), 0);
+        assert_eq!(receipts.reconcile_live_leases_quiescent(broker), incomplete);
     }
 
     #[test]

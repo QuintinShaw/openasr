@@ -2155,6 +2155,22 @@ impl DeviceMemoryReservationBatch {
             .map(|entry| entry.committed_bytes)
     }
 
+    /// Compare only final commitments, never a provisional quote. Even a zero-byte
+    /// entry can be the owner's only quarantine handle for a dedicated domain.
+    pub(crate) fn is_zero_growth_rebind_of(&self, resident: &Self) -> bool {
+        self.state == ReservationState::Committed
+            && resident.state == ReservationState::Committed
+            && Arc::ptr_eq(&self.broker, &resident.broker)
+            && self.entries.iter().all(|entry| {
+                entry.committed_bytes == 0
+                    && resident.entries.iter().any(|other| {
+                        entry.domain == other.domain
+                            && entry.owner_scope_id == other.owner_scope_id
+                            && entry.owner_placement == other.owner_placement
+                    })
+            })
+    }
+
     /// Rebinds a still-pending child to a fresh native quote without changing
     /// the candidate-level bytes already reserved atomically. This is used when
     /// an earlier child intentionally mutates backend-private generation before
@@ -3230,6 +3246,100 @@ mod tests {
             .unwrap();
         assert_eq!(lease.committed_bytes(&domain()), Some(3 * GIB / 4));
         assert_eq!(broker.usage(&domain()).committed_bytes, 3 * GIB / 4);
+    }
+
+    #[test]
+    fn zero_growth_rebind_requires_committed_coverage_of_every_domain() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let host = request(MemoryDomainKey::SystemMemory, 7 * GIB, GIB, 0, "transfer");
+        let device = request(domain(), 7 * GIB, 0, 0, "device-marker");
+        let mut resident = broker.try_reserve_batch(vec![host.clone()]).unwrap();
+        resident.commit_quoted().unwrap();
+        let mut both = broker
+            .try_reserve_batch(vec![host.clone(), device.clone()])
+            .unwrap();
+        both.commit_quoted().unwrap();
+        assert!(!both.is_zero_growth_rebind_of(&resident));
+        assert!(resident.is_zero_growth_rebind_of(&both));
+
+        let mut pending = broker.try_reserve_batch(vec![host, device]).unwrap();
+        assert!(!pending.is_zero_growth_rebind_of(&both));
+        pending.commit_quoted().unwrap();
+        assert!(pending.is_zero_growth_rebind_of(&both));
+        both.quarantine();
+        assert!(!pending.is_zero_growth_rebind_of(&both));
+        assert!(broker.usage(&domain()).quarantined);
+    }
+
+    #[test]
+    fn zero_growth_rebind_requires_same_broker_scope_and_placement() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let other_broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let scope = NativeExecutionScopeId::next();
+        let commit = |broker: &Arc<DeviceMemoryBrokerSet>, scope, placement| {
+            let mut lease = broker
+                .try_reserve_batch_for_scope_and_placement(
+                    vec![request(
+                        MemoryDomainKey::SystemMemory,
+                        7 * GIB,
+                        0,
+                        0,
+                        "rebind",
+                    )],
+                    Some(scope),
+                    placement,
+                )
+                .unwrap();
+            lease.commit_quoted().unwrap();
+            lease
+        };
+        let host = RuntimeOwnerPlacement::HostNeutral;
+        let resident = commit(&broker, scope, host);
+        assert!(commit(&broker, scope, host).is_zero_growth_rebind_of(&resident));
+        assert!(!commit(&other_broker, scope, host).is_zero_growth_rebind_of(&resident));
+        let other_scope = NativeExecutionScopeId::next();
+        assert!(!commit(&broker, other_scope, host).is_zero_growth_rebind_of(&resident));
+
+        let collector = RuntimeReceiptCollector::new_for_test(scope, 8).unwrap();
+        let lane = |device| {
+            RuntimeOwnerPlacement::LaneBound(
+                collector
+                    .lane_projection(
+                        crate::device::execution_route::ExecutionProvider::Cuda,
+                        device,
+                        crate::device::execution_policy::ExecutionPlacement::FullDevice,
+                        crate::ggml_runtime::GgmlCpuGraphBackend::Gpu,
+                    )
+                    .unwrap(),
+            )
+        };
+        let first = commit(&broker, scope, lane("cuda:0"));
+        assert!(commit(&broker, scope, lane("cuda:0")).is_zero_growth_rebind_of(&first));
+        assert!(!commit(&broker, scope, lane("cuda:1")).is_zero_growth_rebind_of(&first));
+    }
+
+    #[test]
+    fn zero_growth_rebind_uses_reconciled_bytes_not_provisional_quote() {
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let reconcile = |bytes| {
+            let mut quote = request(domain(), 7 * GIB, 0, 0, "provisional");
+            quote.requires_reconciliation = true;
+            let mut lease = broker.try_reserve_batch(vec![quote]).unwrap();
+            lease
+                .reconcile_and_commit(&[DomainMemoryReconciliation {
+                    domain: domain(),
+                    actual_peak_bytes: bytes,
+                    actual_retained_bytes: bytes,
+                    snapshot_after: snapshot(7 * GIB - bytes),
+                }])
+                .unwrap();
+            lease
+        };
+        let resident = reconcile(0);
+        assert!(reconcile(0).is_zero_growth_rebind_of(&resident));
+        let growth = reconcile(4096);
+        assert_eq!(growth.committed_bytes(&domain()), Some(4096));
+        assert!(!growth.is_zero_growth_rebind_of(&resident));
     }
 
     #[test]
