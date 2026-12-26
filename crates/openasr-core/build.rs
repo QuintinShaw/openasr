@@ -181,12 +181,12 @@ fn main() {
     let openmp_unsupported_target =
         is_macos || is_ios || is_android || is_musl || is_windows_arm64 || (feat_hip && is_windows);
     let effective_openmp = openmp_requested && !openmp_unsupported_target;
-    // Only the portable Linux CPU build has paired evidence for this dispatch.
-    // The backend also checks the compiled ISA; never enable all SGEMM paths.
-    let selective_q8 = target == "x86_64-unknown-linux-gnu"
+    let selective_sgemm = target == "x86_64-unknown-linux-gnu"
         && effective_openmp
-        && !ggml_native
         && !(feat_cuda || feat_vulkan || feat_hip || feat_sycl);
+    let selective_q8 = selective_sgemm && !ggml_native;
+    // The pinned CPU backend further gates the direct kernel by ISA and shape.
+    let selective_f16 = selective_sgemm && env_bool_or("OPENASR_F16_SGEMM", true);
     if openmp_requested && !effective_openmp && feat_hip && is_windows {
         println!(
             "cargo:warning=OpenMP disabled for this build: AMD ROCm on Windows ships no libomp to \
@@ -196,6 +196,7 @@ fn main() {
         );
     }
     println!("cargo:rerun-if-env-changed=OPENASR_GGML_OPENMP");
+    println!("cargo:rerun-if-env-changed=OPENASR_F16_SGEMM");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let build_dir = out_dir.join("openasr-ggml-build");
@@ -349,6 +350,8 @@ fn main() {
         .arg(cmake_flag("GGML_NATIVE", ggml_native))
         .arg("-DGGML_LLAMAFILE=OFF")
         .arg(cmake_flag("OPENASR_Q8_0_SGEMM", selective_q8))
+        // Leave -D untyped so a pin without the CMake option cannot appear to support it.
+        .arg(cmake_flag("OPENASR_F16_SGEMM", selective_f16))
         .arg(cmake_flag("GGML_OPENMP", effective_openmp))
         .arg(cmake_flag("GGML_CUDA", feat_cuda))
         // Keep CUDA Graph capture fail-closed and deterministic. A host-local
@@ -699,6 +702,16 @@ fn main() {
         }
     }
     run(&mut configure);
+    if selective_f16 {
+        let cache = fs::read_to_string(build_dir.join("CMakeCache.txt"));
+        assert!(
+            cache.as_deref().is_ok_and(|cache| {
+                windows_cmake_cache::cache_bool_is_on(cache, "OPENASR_F16_SGEMM")
+            }),
+            "OPENASR_F16_SGEMM requires ggml to configure OPENASR_F16_SGEMM:BOOL=ON. \
+             Use a ggml pin with F16 SGEMM support or set OPENASR_F16_SGEMM=0."
+        );
+    }
 
     let mut build = Command::new("cmake");
     build

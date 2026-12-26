@@ -1,4 +1,4 @@
-//! Native ggml source fingerprinting and Windows CMake cache validation.
+//! Native ggml source fingerprinting and CMake cache validation.
 //!
 //! `build.rs` includes this file directly because a build script cannot depend
 //! on the crate it configures. The library also compiles it under `cfg(test)` so
@@ -165,10 +165,18 @@ pub(crate) fn cache_matches_contract(
 }
 
 pub(crate) fn cache_value<'a>(cache: &'a str, name: &str) -> Option<&'a str> {
+    cache_entry(cache, name).map(|(_, value)| value)
+}
+
+pub(crate) fn cache_bool_is_on(cache: &str, name: &str) -> bool {
+    matches!(cache_entry(cache, name), Some(("BOOL", value)) if scalar_matches(value, "ON"))
+}
+
+fn cache_entry<'a>(cache: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
     cache.lines().find_map(|line| {
         let (key_and_type, value) = line.split_once('=')?;
-        let (key, _) = key_and_type.split_once(':')?;
-        (key == name).then_some(value.trim())
+        let (key, entry_type) = key_and_type.split_once(':')?;
+        (key == name).then_some((entry_type, value.trim()))
     })
 }
 
@@ -225,9 +233,26 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        SOURCE_FINGERPRINT_STAMP, build_relevant_fingerprint, cache_matches_contract,
-        source_fingerprint_requires_reset,
+        SOURCE_FINGERPRINT_STAMP, build_relevant_fingerprint, cache_bool_is_on,
+        cache_matches_contract, source_fingerprint_requires_reset,
     };
+
+    #[test]
+    fn f16_sgemm_cache_requires_enabled_bool() {
+        let option = "OPENASR_F16_SGEMM";
+        assert!(cache_bool_is_on("OPENASR_F16_SGEMM:BOOL=ON\n", option));
+        for cache in [
+            "GGML_LLAMAFILE:BOOL=OFF\n",
+            "OPENASR_F16_SGEMM:UNINITIALIZED=ON\n",
+            "OPENASR_F16_SGEMM:STRING=ON\n",
+            "OPENASR_F16_SGEMM:BOOL=OFF\n",
+        ] {
+            assert!(
+                !cache_bool_is_on(cache, option),
+                "unexpected match: {cache}"
+            );
+        }
+    }
 
     fn write(root: &Path, relative: &str, contents: &str) {
         let path = root.join(relative);
