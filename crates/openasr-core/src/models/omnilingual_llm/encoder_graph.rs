@@ -1,4 +1,4 @@
-//! OmniASR LLM Gate 1 encoder graph (diagnostic all-F32 path).
+//! OmniASR LLM encoder graph (diagnostic all-F32 path).
 //!
 //! Dedicated graph for the encoder subset: one global waveform layer norm,
 //! the 7-layer conv frontend (per-frame LayerNorm over channels), feature
@@ -8,7 +8,7 @@
 //! bias and no activation. There is no CTC head and no decoder.
 //!
 //! All pack tensors are loaded arena-resident as F32 (dequantized host copy),
-//! so Gate 1 parity runs from exact fp32 weights on the diagnostic path.
+//! so parity runs from exact fp32 weights on the diagnostic path.
 //! ggml layout convention: conv stages use `[T, channels]` (time fastest);
 //! the transformer and norms use `[features, T]` (features fastest), which
 //! makes both outputs frame-major in memory, matching the golden buffers.
@@ -20,6 +20,7 @@ use crate::ggml_runtime::{
     GgufTensorDataReader, alloc_static_f32 as arena_alloc_static_f32,
     build_runtime_tensor_reader_from_preflight, upload_static_f32 as arena_upload_static_f32,
 };
+use crate::models::runtime_contract::optional_u64_scalar;
 use crate::models::wav2vec2_ctc::graph_config::wav2vec2_ctc_encoder_graph_config;
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 use crate::nn::wav2vec2::{
@@ -64,8 +65,10 @@ fn shape_err(reason: impl Into<String>) -> OmnilingualLlmEncoderError {
     }
 }
 
-/// Attention geometry the pack shapes cannot carry (heads x head_dim must
-/// equal the hidden size; the importer validates that split separately).
+/// Attention geometry (heads x head_dim must equal the hidden size). The
+/// importer stores the geometry as pack metadata and the graph reads it
+/// from there. This caller configuration is the fallback for packs that
+/// carry no such metadata (direct writer packs in tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct OmnilingualLlmAttentionConfig {
     pub attention_heads: usize,
@@ -141,11 +144,12 @@ fn load_named(
         .tensor_index()
         .get(name)
         .ok_or_else(|| shape_err(format!("pack is missing tensor '{name}'")))?;
-    // Gate 1 runs the diagnostic path only: stored F32 or F16, dequantized
-    // to an exact host F32 copy. Quantized storage is a later gate.
+    // The fixture runs the diagnostic path only: stored F32 or F16,
+    // dequantized to an exact host F32 copy. Quantized storage execution
+    // belongs to a later production change.
     if tensor.ggml_type != GGML_TYPE_F32 && tensor.ggml_type != GGML_TYPE_F16 {
         return Err(shape_err(format!(
-            "tensor '{name}' stored type {} is outside the Gate 1 diagnostic {{F32, F16}} set",
+            "tensor '{name}' stored type {} is outside the diagnostic {{F32, F16}} set",
             tensor.type_name
         )));
     }
@@ -263,8 +267,9 @@ pub(crate) struct OmnilingualLlmEncoderGraph {
 
 impl OmnilingualLlmEncoderGraph {
     /// Load every runtime tensor from a verified pack as arena-resident F32.
-    /// Dimensions are inferred from the pack tensor shapes; attention heads
-    /// and head dimension come from the caller configuration.
+    /// Dimensions are inferred from the pack tensor shapes; attention
+    /// geometry comes from pack metadata when present and from the caller
+    /// configuration otherwise.
     pub(crate) fn new(
         pack: &VerifiedPack,
         backend: GgmlCpuGraphBackend,
@@ -342,6 +347,29 @@ impl OmnilingualLlmEncoderGraph {
                 return Err(shape_err(format!(
                     "enc.blk.0.ffn.up.weight dims {other:?} != [hidden={hidden_dim}, ffn]"
                 )));
+            }
+        };
+        let metadata = pack.preflight().metadata();
+        let pack_heads = optional_u64_scalar(metadata, "omnilingual_llm.n_heads")
+            .map_err(|error| shape_err(format!("omnilingual_llm.n_heads metadata: {error}")))?;
+        let pack_head_dim = optional_u64_scalar(metadata, "omnilingual_llm.head_dim")
+            .map_err(|error| shape_err(format!("omnilingual_llm.head_dim metadata: {error}")))?;
+        let attention = match (pack_heads, pack_head_dim) {
+            (Some(heads), Some(head_dim)) => OmnilingualLlmAttentionConfig {
+                attention_heads: usize::try_from(heads).map_err(|_| {
+                    shape_err("omnilingual_llm.n_heads metadata overflows usize".to_string())
+                })?,
+                head_dim: usize::try_from(head_dim).map_err(|_| {
+                    shape_err("omnilingual_llm.head_dim metadata overflows usize".to_string())
+                })?,
+            },
+            (None, None) => attention,
+            _ => {
+                return Err(shape_err(
+                    "pack metadata carries only one of omnilingual_llm.n_heads and \
+                     omnilingual_llm.head_dim"
+                        .to_string(),
+                ));
             }
         };
         if attention.attention_heads == 0
@@ -1378,7 +1406,7 @@ mod tests {
 
     /// Real-checkpoint parity against the committed fp32 goldens. Opt-in:
     /// set `OMNILINGUAL_LLM_SAFETENSORS` to the encoder-subset safetensors
-    /// file; the test imports a diagnostic F32 pack through the Gate 1
+    /// file; the test imports a diagnostic F32 pack through the fixture
     /// importer, runs the graph on the committed waveform fixture, and
     /// reports max-abs and min per-frame cosine per output. Frozen limits
     /// (testdata/README.md): max_abs <= 0.001 and min cosine >= 0.9999 for
@@ -1403,6 +1431,8 @@ mod tests {
                 output_root: pack_path.clone(),
                 model_id: "omnilingual-llm-300m-v2".to_string(),
                 quantization: PackQuant::Fp16,
+                attention_heads: 16,
+                head_dim: 64,
                 diagnostic_f32_storage: true,
             },
             omnilingual_llm_fixture_registry_for_test(),

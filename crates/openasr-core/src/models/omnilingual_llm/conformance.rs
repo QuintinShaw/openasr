@@ -1,12 +1,12 @@
-//! Gate 1 end-to-end conformance (ticket 05).
+//! End-to-end conformance for the encoder fixture.
 //!
 //! Default (weight-free) chain: tiny encoder-subset safetensors -> importer
 //! over the test pack seam -> verified pack -> verifier re-acceptance ->
 //! encoder graph built from the verified pack tensors. The real-checkpoint
 //! metric run against the committed goldens lives in
 //! `encoder_graph::tests::real_checkpoint_parity_reports_frozen_limit_metrics`
-//! (ignored/opt-in); its measured metrics are recorded in the Gate 1
-//! evidence report with the frozen limits unchanged.
+//! (ignored/opt-in) and reports measured metrics with the frozen limits
+//! unchanged.
 
 #[cfg(test)]
 mod tests {
@@ -162,7 +162,7 @@ mod tests {
     }
 
     #[test]
-    fn gate1_chain_runs_from_safetensors_to_verified_pack_graph() {
+    fn chain_runs_from_safetensors_to_verified_pack_graph() {
         let directory = tempfile::tempdir().expect("tempdir");
         let inventory = synthetic_inventory();
         assert_eq!(inventory.len(), 423, "source subset must hold 423 tensors");
@@ -172,7 +172,7 @@ mod tests {
             .collect();
         let source = directory.path().join("source.safetensors");
         write_minimal_safetensors(&source, &refs);
-        let pack_path = directory.path().join("gate1-conformance.oasr");
+        let pack_path = directory.path().join("conformance.oasr");
 
         // Importer -> envelope/writer -> verified pack (fixture registry).
         let imported = convert_omnilingual_llm_safetensors_to_runtime_pack(
@@ -181,6 +181,8 @@ mod tests {
                 output_root: pack_path.clone(),
                 model_id: "omnilingual-llm-fixture".to_string(),
                 quantization: PackQuant::Fp16,
+                attention_heads: 2,
+                head_dim: 4,
                 diagnostic_f32_storage: true,
             },
             omnilingual_llm_fixture_registry_for_test(),
@@ -226,17 +228,17 @@ mod tests {
         assert!(out.hidden_states.iter().all(|v| v.is_finite()));
         assert!(out.projected.iter().all(|v| v.is_finite()));
 
-        // Gate 1 introduces no production registration or release marking.
+        // The fixture introduces no production registration or release marking.
         let builtins = crate::arch::OpenAsrArchitectureRegistry::with_builtins();
         assert!(
             builtins
                 .find_by_model_architecture(FIXTURE_MODEL_ARCHITECTURE)
                 .is_none(),
-            "no production descriptor row may be added for Gate 1"
+            "no production descriptor row may be added for the fixture"
         );
         assert!(
             builtins.find_by_adapter_id(FIXTURE_ADAPTER_ID).is_none(),
-            "no production adapter row may be added for Gate 1"
+            "no production adapter row may be added for the fixture"
         );
     }
 }

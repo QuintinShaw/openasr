@@ -1,6 +1,6 @@
-# OmniASR LLM Gate 1 fixtures
+# OmniASR LLM encoder fixtures
 
-This directory holds the committed numeric target for Gate 1. The fixtures
+This directory holds the committed numeric target for the encoder. The fixtures
 contain one synthetic waveform and two golden outputs. The fixtures contain
 no model weights and no private audio.
 

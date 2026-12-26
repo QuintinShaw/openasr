@@ -1,18 +1,19 @@
-//! Gate 1 encoder-only importer: safetensors (423 encoder-subset tensors)
+//! Encoder-only importer: safetensors (423 encoder-subset tensors)
 //! -> `.oasr` pack through the test-only pack seam.
 //!
 //! This module lives inside `models::omnilingual_llm`, which is compiled
-//! only under `cfg(test)` in Gate 1 (no production descriptor row exists
-//! yet). It will be promoted with the module when the production
-//! descriptor lands in a later gate.
+//! only under `cfg(test)` (no production descriptor row exists yet). It
+//! will be promoted with the module when the production descriptor lands
+//! in a later production change.
 //!
 //! The positional-convolution weight-norm fold runs here in Rust via the
 //! shared `nn::wav2vec2::fold_pos_conv_weight_norm`, so the two source
 //! tensors `weight_g`/`weight_v` become one runtime `enc.posconv.weight`
 //! (423 source tensors -> 422 runtime tensors). Decoder tensors, tokenizer
 //! data, and the language table never reach this importer: the Python
-//! conversion step extracts exactly the encoder subset, and any unmapped
-//! name is an error rather than a silent drop.
+//! conversion step (`tooling/omnilingual-llm/convert_omnilingual_llm_encoder.py`)
+//! extracts exactly the encoder subset, and any unmapped name is an error
+//! rather than a silent drop.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -43,9 +44,15 @@ pub(crate) struct OmnilingualLlmImportRequest {
     pub output_root: PathBuf,
     pub model_id: String,
     pub quantization: PackQuant,
-    /// Gate 1 diagnostic storage: write every tensor as F32 so the parity
-    /// graph starts from exact fp32 weights. This is an importer-local
-    /// storage choice, not a pack quantization rung.
+    /// Attention heads. The product with `head_dim` must equal the hidden
+    /// size inferred from the source tensors. The importer stores both
+    /// values as pack metadata for the graph.
+    pub attention_heads: u32,
+    /// Dimension of one attention head. See `attention_heads`.
+    pub head_dim: u32,
+    /// Diagnostic storage: write every tensor as F32 so the parity graph
+    /// starts from exact fp32 weights. This is an importer-local storage
+    /// choice, not a pack quantization rung.
     pub diagnostic_f32_storage: bool,
 }
 
@@ -553,7 +560,12 @@ fn build_runtime_tensors(
     Ok(out)
 }
 
-fn runtime_metadata(config: &EncoderConfig, model_id: &str) -> BTreeMap<String, GgufWriteValue> {
+fn runtime_metadata(
+    config: &EncoderConfig,
+    model_id: &str,
+    attention_heads: u32,
+    head_dim: u32,
+) -> BTreeMap<String, GgufWriteValue> {
     let mut metadata = BTreeMap::new();
     metadata.insert(
         "openasr.model.id".to_string(),
@@ -564,6 +576,8 @@ fn runtime_metadata(config: &EncoderConfig, model_id: &str) -> BTreeMap<String, 
     };
     put_u32("omnilingual_llm.n_layers", config.n_layers as u32);
     put_u32("omnilingual_llm.hidden_size", config.hidden as u32);
+    put_u32("omnilingual_llm.n_heads", attention_heads);
+    put_u32("omnilingual_llm.head_dim", head_dim);
     put_u32("omnilingual_llm.ffn_dim", config.ffn_dim as u32);
     put_u32("omnilingual_llm.n_fe_layers", config.fe_layers as u32);
     put_u32("omnilingual_llm.fe_channels", config.fe_channels as u32);
@@ -581,7 +595,7 @@ fn runtime_metadata(config: &EncoderConfig, model_id: &str) -> BTreeMap<String, 
 }
 
 /// Convert an encoder-subset safetensors file into a verified pack through
-/// the fixture registry. Gate 1 tests pass
+/// the fixture registry. Tests pass
 /// `omnilingual_llm_fixture_registry_for_test()`; production builtins are
 /// never consulted for this architecture yet.
 pub(crate) fn convert_omnilingual_llm_safetensors_to_runtime_pack(
@@ -591,13 +605,27 @@ pub(crate) fn convert_omnilingual_llm_safetensors_to_runtime_pack(
     validate_output_pack_extension(&request.output_root)?;
     let safetensors = SafetensorsFile::open(&request.safetensors_path)?;
     let config = infer_encoder_config(&safetensors)?;
+    if request.attention_heads == 0
+        || request.head_dim == 0
+        || u64::from(request.attention_heads) * u64::from(request.head_dim) != config.hidden as u64
+    {
+        return Err(validate_error(format!(
+            "attention geometry {}x{} does not cover hidden size {}",
+            request.attention_heads, request.head_dim, config.hidden
+        )));
+    }
     let tensors = build_runtime_tensors(
         &safetensors,
         &config,
         request.quantization,
         request.diagnostic_f32_storage,
     )?;
-    let metadata = runtime_metadata(&config, &request.model_id);
+    let metadata = runtime_metadata(
+        &config,
+        &request.model_id,
+        request.attention_heads,
+        request.head_dim,
+    );
 
     let verified = OasrPackWriter::write_with_registry_for_test(
         &request.output_root,
@@ -780,6 +808,8 @@ mod tests {
             output_root: output.to_path_buf(),
             model_id: "omnilingual-llm-fixture".to_string(),
             quantization: PackQuant::Fp16,
+            attention_heads: 2,
+            head_dim: 4,
             diagnostic_f32_storage: false,
         }
     }

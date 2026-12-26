@@ -1,4 +1,4 @@
-//! OmniASR LLM Gate 1 test fixture (ticket 02).
+//! OmniASR LLM encoder test fixture.
 //!
 //! This module is compiled only under `cfg(test)`. It holds the fixture
 //! architecture descriptor used to exercise the shared pack chain
@@ -7,11 +7,11 @@
 //! for the family, but it is never added to `BUILTIN_ARCHITECTURE_DESCRIPTORS`
 //! and production pack code never resolves through it.
 //!
-//! Facets that the Gate 1 pack chain does not read are explicit test stubs.
+//! Facets that the pack chain does not read are explicit test stubs.
 //! The fixture makes no production language claim: `recognized_languages`
 //! is empty, so `validate_references` must not be called on this registry.
 //! The language prompt, the tokenizer, and the decoder are deferred to a
-//! later gate.
+//! later production change.
 
 use crate::arch::{
     DEFAULT_ENCODER_SAFE_CHUNK_SECONDS, OpenAsrArchitectureDescriptor, OpenAsrArchitectureRegistry,
@@ -43,6 +43,23 @@ pub(crate) const FIXTURE_ADAPTER_ID: &str = "ggml-family-omnilingual-llm-runtime
 pub(crate) const FIXTURE_PROFILE_ID: &str = "omnilingual-llm";
 pub(crate) const FIXTURE_CATALOG_FAMILY_ID: &str = "omnilingual";
 pub(crate) const FIXTURE_MODULE_SLUG: &str = "omnilingual_llm";
+
+/// Pack metadata keys written by the fixture importer. The descriptor
+/// declares exactly this schema; keep it in sync with `runtime_metadata`
+/// in `package_import.rs`.
+pub(crate) const FIXTURE_HPARAM_SCHEMA: &[&str] = &[
+    "omnilingual_llm.n_layers",
+    "omnilingual_llm.hidden_size",
+    "omnilingual_llm.n_heads",
+    "omnilingual_llm.head_dim",
+    "omnilingual_llm.ffn_dim",
+    "omnilingual_llm.n_fe_layers",
+    "omnilingual_llm.fe_channels",
+    "omnilingual_llm.proj_out_dim",
+    "omnilingual_llm.pos_conv_kernel",
+    "omnilingual_llm.pos_conv_in_per_group",
+    "omnilingual_llm.pos_conv_groups",
+];
 
 pub(crate) const FIXTURE_AUDIO_FRONTEND_ID: &str =
     "omnilingual-llm.raw-waveform.16khz.mono.fixture.v0";
@@ -79,15 +96,15 @@ fn fixture_runtime_validator(_preflight: &crate::GgufRuntimeSourcePreflight) -> 
     Ok(())
 }
 
-/// Stub runtime factory. No executor exists for the fixture in Gate 1, and
-/// the pack seam tests never materialize one.
+/// Stub runtime factory. No executor exists for the fixture, and the pack
+/// seam tests never materialize one.
 fn fixture_runtime_factory() -> crate::models::executor_component_registry::BuiltinExecutorHandle {
-    panic!("Gate 1 fixture descriptor has no executor; the pack seam test never materializes one")
+    panic!("fixture descriptor has no executor; the pack seam test never materializes one")
 }
 
-/// Fixture descriptor for the Gate 1 pack seam. Identity and quantization
-/// facts are real; every facet the pack chain does not read in Gate 1 is an
-/// explicit test stub, marked as such in the field values below.
+/// Fixture descriptor for the pack seam. Identity and quantization facts
+/// are real; every facet the pack chain does not read is an explicit test
+/// stub, marked as such in the field values below.
 pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescriptor =
     OpenAsrArchitectureDescriptor {
         resident_footprint: crate::arch::runtime_footprint::WAV2VEC2_CTC_RESIDENT_FOOTPRINT,
@@ -98,11 +115,11 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             adapter_id: FIXTURE_ADAPTER_ID,
             catalog_family_id: FIXTURE_CATALOG_FAMILY_ID,
             module_slug: FIXTURE_MODULE_SLUG,
-            // No production language claim in Gate 1. The language prompt
-            // contract is a prerequisite for a later gate.
+            // No production language claim. The language prompt contract
+            // is a prerequisite for a later production change.
             recognized_languages: &[],
             language_family_hint: LanguageFamilyHint::SelfDetectsRejectsHint {
-                reject_reason: "test fixture descriptor for Gate 1 pack-seam coverage; no language prompt is implemented",
+                reject_reason: "test fixture descriptor for pack-seam coverage; no language prompt is implemented",
             },
             dialect_capability: OpenAsrDialectCapability::NotAdvertised,
         },
@@ -110,8 +127,9 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             audio_frontend_id: FIXTURE_AUDIO_FRONTEND_ID,
             runtime_tensor_contract_id: FIXTURE_RUNTIME_TENSOR_CONTRACT_ID,
             tokenizer_id: FIXTURE_TOKENIZER_ID,
-            // Stub schema: the pack chain does not read hparams in Gate 1.
-            hparam_schema: &[],
+            // Declared schema for the metadata keys the fixture importer
+            // writes. The pack chain does not read hparams yet.
+            hparam_schema: FIXTURE_HPARAM_SCHEMA,
             pack_import: OpenAsrPackImportSurface::ExternalTooling {
                 relative_path: "crates/openasr-core/src/models/omnilingual_llm/testdata",
             },
@@ -134,21 +152,23 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
             word_timestamp_source: WordTimestampSource::Native,
             longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
             default_file_policy: None,
-            // Long audio goes through the shared pipeline segmentation in a
-            // later gate; the fixture declares the elastic span now.
+            // Long audio goes through the shared pipeline segmentation in
+            // a later production change; the fixture declares the elastic
+            // span now.
             invocation_span: OpenAsrInvocationSpan::Elastic,
             emits_punctuation: None,
         },
         topology_contract: OpenAsrTopologyContract {
-            // Stub topology: Gate 1 runs the encoder only. The decoder
-            // state topology is declared with the decoder in a later gate.
+            // Stub topology: the fixture runs the encoder only. The
+            // decoder state topology is declared with the decoder in a
+            // later production change.
             decoder_state_topology: OpenAsrDecoderStateTopology::None,
             decode_driver: OpenAsrDecodeDriverStrategy::Dedicated {
                 decode_policy_id: FIXTURE_DECODE_POLICY_ID,
-                reason: "Gate 1 test fixture only; language prompt and decoder are deferred to a later gate",
+                reason: "test fixture only; language prompt and decoder are deferred to a later production change",
             },
             block_stack: OpenAsrBlockStackStrategy::ArchitectureGraph {
-                reason: "Gate 1 fixture descriptor; the dedicated encoder graph makes no shared block-stack claim",
+                reason: "fixture descriptor; the dedicated encoder graph makes no shared block-stack claim",
             },
         },
         optimization_contract: OpenAsrOptimizationContract {
@@ -164,9 +184,7 @@ pub(crate) const OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR: OpenAsrArchitectureDescript
         conformance_contract: OpenAsrConformanceContract {
             profile_id: FIXTURE_PROFILE_ID,
             reference_dumper_source: None,
-            skeleton_exemption: Some(
-                "Gate 1 test fixture descriptor; not a production architecture row",
-            ),
+            skeleton_exemption: Some("test fixture descriptor; not a production architecture row"),
             skeleton_fixture: None,
         },
     };
@@ -292,11 +310,11 @@ mod tests {
             builtins
                 .find_by_model_architecture(FIXTURE_MODEL_ARCHITECTURE)
                 .is_none(),
-            "no production descriptor row may be added for Gate 1"
+            "no production descriptor row may be added for the fixture"
         );
         assert!(
             builtins.find_by_adapter_id(FIXTURE_ADAPTER_ID).is_none(),
-            "no production adapter row may be added for Gate 1"
+            "no production adapter row may be added for the fixture"
         );
 
         let descriptor = OMNILINGUAL_LLM_FIXTURE_DESCRIPTOR;
@@ -356,7 +374,29 @@ mod tests {
     }
 
     #[test]
-    fn gate1_fixture_files_load_without_a_checkpoint() {
+    fn fixture_files_load_without_a_checkpoint() {
+        use sha2::{Digest, Sha256};
+
+        fn sha256_hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        }
+
+        fn npy_shape(bytes: &[u8]) -> Vec<u64> {
+            assert_eq!(&bytes[0..6], b"\x93NUMPY", "npy magic");
+            assert_eq!(bytes[6], 1, "npy format version 1");
+            let header_len = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            let header = std::str::from_utf8(&bytes[10..10 + header_len]).expect("npy header");
+            let start = header.find("'shape': (").expect("shape key") + "'shape': (".len();
+            let end = header[start..].find(')').expect("shape close") + start;
+            header[start..end]
+                .split(',')
+                .filter_map(|part| part.trim().parse::<u64>().ok())
+                .collect()
+        }
+
         let base = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/models/omnilingual_llm/testdata"
@@ -365,14 +405,35 @@ mod tests {
             std::fs::read(format!("{base}/synth_speechlike.wav")).expect("waveform fixture loads");
         assert_eq!(waveform.len(), 64044);
         assert_eq!(&waveform[0..4], b"RIFF");
+        assert_eq!(
+            sha256_hex(&waveform),
+            "a8057c2f21d22891dc66422eb2d25f510d5a51ce4cae2fa70e14206367c7cf62",
+            "waveform fixture hash must match testdata/README.md"
+        );
 
-        for (name, size) in [
-            ("golden_encoder_out.npy", 405632),
-            ("golden_embed_audio.npy", 1622144),
+        for (name, size, hash, shape) in [
+            (
+                "golden_encoder_out.npy",
+                405632,
+                "0276ca758568db48bff3d9355cf2f66705d8c682122478f47b74b0238e25d77f",
+                vec![1, 99, 1024],
+            ),
+            (
+                "golden_embed_audio.npy",
+                1622144,
+                "f5dd8d94f3e926f48873678b95b701eacf2c0e0de38c6f4e0a895f601ee9c6e9",
+                vec![1, 99, 4096],
+            ),
         ] {
             let bytes = std::fs::read(format!("{base}/{name}")).expect("golden loads");
             assert_eq!(bytes.len(), size, "{name} size");
             assert_eq!(&bytes[0..6], b"\x93NUMPY", "{name} is an npy file");
+            assert_eq!(
+                sha256_hex(&bytes),
+                hash,
+                "{name} hash must match testdata/README.md"
+            );
+            assert_eq!(npy_shape(&bytes), shape, "{name} shape");
         }
     }
 }
