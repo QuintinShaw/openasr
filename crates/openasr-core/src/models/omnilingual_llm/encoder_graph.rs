@@ -1433,6 +1433,160 @@ mod tests {
         (max_abs, min_cosine)
     }
 
+    const PARITY_MAX_ABS_LIMIT: f32 = 0.001;
+    const PARITY_MIN_COSINE_LIMIT: f64 = 0.9999;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ParityGateStatus {
+        Pass,
+        Unmet,
+    }
+
+    impl ParityGateStatus {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::Pass => "pass",
+                Self::Unmet => "unmet",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct ParityGateClassification {
+        encoder_max_abs: ParityGateStatus,
+        encoder_cosine: ParityGateStatus,
+        projected_max_abs: ParityGateStatus,
+        projected_cosine: ParityGateStatus,
+        parity_gate: ParityGateStatus,
+    }
+
+    fn parity_gate_output(max_abs: f32, min_cosine: f64) -> (ParityGateStatus, ParityGateStatus) {
+        let max_abs_status = if max_abs <= PARITY_MAX_ABS_LIMIT {
+            ParityGateStatus::Pass
+        } else {
+            ParityGateStatus::Unmet
+        };
+        let cosine_status = if min_cosine >= PARITY_MIN_COSINE_LIMIT {
+            ParityGateStatus::Pass
+        } else {
+            ParityGateStatus::Unmet
+        };
+        (max_abs_status, cosine_status)
+    }
+
+    fn classify_parity_gates(
+        encoder_max_abs: f32,
+        encoder_min_cosine: f64,
+        projected_max_abs: f32,
+        projected_min_cosine: f64,
+    ) -> ParityGateClassification {
+        let (encoder_max_abs, encoder_cosine) =
+            parity_gate_output(encoder_max_abs, encoder_min_cosine);
+        let (projected_max_abs, projected_cosine) =
+            parity_gate_output(projected_max_abs, projected_min_cosine);
+        let parity_gate = if encoder_max_abs == ParityGateStatus::Pass
+            && encoder_cosine == ParityGateStatus::Pass
+            && projected_max_abs == ParityGateStatus::Pass
+            && projected_cosine == ParityGateStatus::Pass
+        {
+            ParityGateStatus::Pass
+        } else {
+            ParityGateStatus::Unmet
+        };
+        ParityGateClassification {
+            encoder_max_abs,
+            encoder_cosine,
+            projected_max_abs,
+            projected_cosine,
+            parity_gate,
+        }
+    }
+
+    fn parity_gate_status_lines(classification: &ParityGateClassification) -> [String; 6] {
+        [
+            "diagnostic_status=completed".to_string(),
+            format!(
+                "encoder_max_abs_gate={}",
+                classification.encoder_max_abs.as_str()
+            ),
+            format!(
+                "encoder_cosine_gate={}",
+                classification.encoder_cosine.as_str()
+            ),
+            format!(
+                "projected_max_abs_gate={}",
+                classification.projected_max_abs.as_str()
+            ),
+            format!(
+                "projected_cosine_gate={}",
+                classification.projected_cosine.as_str()
+            ),
+            format!("parity_gate={}", classification.parity_gate.as_str()),
+        ]
+    }
+
+    #[test]
+    fn parity_gate_classification_all_pass_at_frozen_limits() {
+        let classification = classify_parity_gates(0.0005, 0.999999, 0.001, 0.9999);
+        assert_eq!(
+            classification,
+            ParityGateClassification {
+                encoder_max_abs: ParityGateStatus::Pass,
+                encoder_cosine: ParityGateStatus::Pass,
+                projected_max_abs: ParityGateStatus::Pass,
+                projected_cosine: ParityGateStatus::Pass,
+                parity_gate: ParityGateStatus::Pass,
+            }
+        );
+        assert_eq!(
+            parity_gate_status_lines(&classification)
+                .last()
+                .map(String::as_str),
+            Some("parity_gate=pass")
+        );
+    }
+
+    #[test]
+    fn parity_gate_classification_projected_max_abs_unmet_only() {
+        let classification = classify_parity_gates(0.00058, 0.99999997, 0.02299, 0.99999997);
+        assert_eq!(
+            classification,
+            ParityGateClassification {
+                encoder_max_abs: ParityGateStatus::Pass,
+                encoder_cosine: ParityGateStatus::Pass,
+                projected_max_abs: ParityGateStatus::Unmet,
+                projected_cosine: ParityGateStatus::Pass,
+                parity_gate: ParityGateStatus::Unmet,
+            }
+        );
+        // A completed diagnostic is not a met parity gate: the projected
+        // max-abs miss stays unmet instead of being asserted as a pass.
+        assert_eq!(
+            parity_gate_status_lines(&classification),
+            [
+                "diagnostic_status=completed".to_string(),
+                "encoder_max_abs_gate=pass".to_string(),
+                "encoder_cosine_gate=pass".to_string(),
+                "projected_max_abs_gate=unmet".to_string(),
+                "projected_cosine_gate=pass".to_string(),
+                "parity_gate=unmet".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parity_gate_classification_cosine_unmet() {
+        let classification = classify_parity_gates(0.0005, 0.9998, 0.0005, 0.999999);
+        assert_eq!(classification.encoder_cosine, ParityGateStatus::Unmet);
+        assert_eq!(classification.parity_gate, ParityGateStatus::Unmet);
+        assert_eq!(classification.projected_cosine, ParityGateStatus::Pass);
+
+        let classification = classify_parity_gates(0.0005, 0.999999, 0.0005, 0.9998);
+        assert_eq!(classification.projected_cosine, ParityGateStatus::Unmet);
+        assert_eq!(classification.parity_gate, ParityGateStatus::Unmet);
+        assert_eq!(classification.encoder_cosine, ParityGateStatus::Pass);
+    }
+
     /// Real-checkpoint parity against the committed fp32 goldens. Opt-in:
     /// set `OMNILINGUAL_LLM_SAFETENSORS` to the encoder-subset safetensors
     /// file; the test imports a diagnostic F32 pack through the fixture
@@ -1440,8 +1594,13 @@ mod tests {
     /// reports max-abs and min per-frame cosine per output. Frozen limits
     /// (testdata/README.md): max_abs <= 0.001 and min cosine >= 0.9999 for
     /// both tensors. The projected baseline already exceeds the absolute
-    /// ceiling, so a projected max-abs failure is reported with evidence
-    /// here and never relaxed.
+    /// ceiling, so a projected max-abs failure is classified
+    /// `projected_max_abs_gate=unmet` (and `parity_gate=unmet`) here and
+    /// never relaxed. Structured `key=value` lines separate a completed
+    /// diagnostic (`diagnostic_status=completed`, metrics emitted) from
+    /// the parity gate; the emitted classification is asserted against
+    /// the measured metrics and frozen limits, so a classification
+    /// error fails this test.
     #[test]
     #[ignore = "requires a local OmniASR checkpoint converted to encoder safetensors"]
     fn real_checkpoint_parity_reports_frozen_limit_metrics() {
@@ -1504,20 +1663,63 @@ mod tests {
         eprintln!("encoder hidden: max_abs={enc_max_abs} min_frame_cosine={enc_min_cosine}");
         eprintln!("projected embs: max_abs={proj_max_abs} min_frame_cosine={proj_min_cosine}");
 
+        let classification =
+            classify_parity_gates(enc_max_abs, enc_min_cosine, proj_max_abs, proj_min_cosine);
+        let emitted = parity_gate_status_lines(&classification);
+        let gate_name = |passes: bool| if passes { "pass" } else { "unmet" };
+        let expected = [
+            "diagnostic_status=completed".to_string(),
+            format!(
+                "encoder_max_abs_gate={}",
+                gate_name(enc_max_abs <= PARITY_MAX_ABS_LIMIT)
+            ),
+            format!(
+                "encoder_cosine_gate={}",
+                gate_name(enc_min_cosine >= PARITY_MIN_COSINE_LIMIT)
+            ),
+            format!(
+                "projected_max_abs_gate={}",
+                gate_name(proj_max_abs <= PARITY_MAX_ABS_LIMIT)
+            ),
+            format!(
+                "projected_cosine_gate={}",
+                gate_name(proj_min_cosine >= PARITY_MIN_COSINE_LIMIT)
+            ),
+            format!(
+                "parity_gate={}",
+                gate_name(
+                    enc_max_abs <= PARITY_MAX_ABS_LIMIT
+                        && enc_min_cosine >= PARITY_MIN_COSINE_LIMIT
+                        && proj_max_abs <= PARITY_MAX_ABS_LIMIT
+                        && proj_min_cosine >= PARITY_MIN_COSINE_LIMIT
+                )
+            ),
+        ];
+        assert_eq!(
+            emitted, expected,
+            "emitted parity gate classification must match the measured metrics \
+             against the frozen limits"
+        );
+        for line in &emitted {
+            eprintln!("{line}");
+        }
+
         assert!(
-            enc_min_cosine >= 0.9999,
-            "encoder min cosine {enc_min_cosine} below frozen limit 0.9999"
+            enc_min_cosine >= PARITY_MIN_COSINE_LIMIT,
+            "encoder min cosine {enc_min_cosine} below frozen limit {PARITY_MIN_COSINE_LIMIT}"
         );
         assert!(
-            proj_min_cosine >= 0.9999,
-            "projected min cosine {proj_min_cosine} below frozen limit 0.9999"
+            proj_min_cosine >= PARITY_MIN_COSINE_LIMIT,
+            "projected min cosine {proj_min_cosine} below frozen limit {PARITY_MIN_COSINE_LIMIT}"
         );
         assert!(
-            enc_max_abs <= 0.001,
-            "encoder max_abs {enc_max_abs} above frozen limit 0.001"
+            enc_max_abs <= PARITY_MAX_ABS_LIMIT,
+            "encoder max_abs {enc_max_abs} above frozen limit {PARITY_MAX_ABS_LIMIT}"
         );
-        // Projected max_abs is not asserted: the frozen fp32-vs-fp64 baseline
-        // (0.0237) already exceeds the 0.001 ceiling. The value is reported
-        // above with evidence and the limit stays unchanged.
+        // Projected max_abs has no pass assert: the frozen fp32-vs-fp64
+        // baseline (0.0237) already exceeds the 0.001 ceiling. It is
+        // classified above as projected_max_abs_gate=unmet (never pass)
+        // when it exceeds the limit, so parity_gate stays unmet while
+        // diagnostic_status=completed records that metrics were measured.
     }
 }
