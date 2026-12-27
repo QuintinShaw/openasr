@@ -13,6 +13,7 @@ mod encoder_load;
 pub(crate) mod encoder_stream;
 mod encoder_weights;
 pub(crate) mod executor;
+mod ffn_permutation;
 pub(crate) mod frame_execution;
 #[cfg(test)]
 mod frame_execution_test;

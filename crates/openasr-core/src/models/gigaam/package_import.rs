@@ -1,5 +1,6 @@
 //! Local GigaAM-v4 import through the shared transactional pack writer.
 
+use super::ffn_permutation::FfnPermutations;
 use super::tokenizer::{CtcTokenizer, GigaamHead, RnntTokenizer};
 use super::{quantization, tensor_names};
 #[cfg(test)]
@@ -771,6 +772,13 @@ pub fn convert_local_gigaam_source_to_runtime_pack(
         .find(|&variant| validate_source_tensors(&source, variant).is_ok())
         .ok_or_else(|| validate_error("invalid GigaAM source tensors"))?;
     validate_model_id(&request.model_id, variant, tier).map_err(validate_error)?;
+    // Quantized imports pair each feed-forward hidden unit deterministically
+    // before block quantization; FP16 packs stay byte-identical to source.
+    let ffn_permutations = if tier == PackQuant::Fp16 {
+        None
+    } else {
+        Some(FfnPermutations::from_source(&source).map_err(validate_error)?)
+    };
     let assets = load_source_text_assets(&request.source_root, variant)
         .map_err(|e| validate_error(format!("GigaAM source text: {e:?}")))?;
     let mut metadata = candidate_metadata(variant, &assets, tier).map_err(validate_error)?;
@@ -805,13 +813,23 @@ pub fn convert_local_gigaam_source_to_runtime_pack(
         transaction.sealed_metadata(),
         &specs,
         |i, spec, sink| {
-            let bytes = source
-                .tensor_data(&source.header().tensors[i])
-                .map_err(|e| GgufWriteError::TensorStreamingProducer {
+            let tensor = &source.header().tensors[i];
+            let bytes = source.tensor_data(tensor).map_err(|e| {
+                GgufWriteError::TensorStreamingProducer {
                     name: spec.name.clone(),
                     reason: e.to_string(),
-                })?;
-            write_payload(spec, native[i], bytes, sink)
+                }
+            })?;
+            let permuted = match ffn_permutations.as_ref() {
+                Some(permutations) => permutations
+                    .transform(&tensor.name, &tensor.dtype, &tensor.shape, bytes)
+                    .map_err(|reason| GgufWriteError::TensorStreamingProducer {
+                        name: spec.name.clone(),
+                        reason,
+                    })?,
+                None => None,
+            };
+            write_payload(spec, native[i], permuted.as_deref().unwrap_or(bytes), sink)
         },
     )
     .map_err(|e| validate_error(format!("GigaAM pack writer: {e}")))?;
