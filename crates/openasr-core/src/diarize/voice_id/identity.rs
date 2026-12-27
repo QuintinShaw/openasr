@@ -68,6 +68,7 @@ use thiserror::Error;
 use super::evidence::{self, JudgedWindows, MIN_PURITY_VERDICT_WINDOWS, WINDOW_SECONDS};
 use super::naming::{SpeakerNamingRefusal, UnnamedSpeaker};
 use crate::Segment;
+use crate::api::backend::SpeakerEmbeddingPolicy;
 #[cfg(test)]
 use crate::diarize::contract::SpeakerTurn;
 use crate::diarize::contract::{SpeakerEmbedding, SpeakerId, SpeakerTimeline, TimeRange};
@@ -402,7 +403,7 @@ pub(crate) fn resolve_timeline_identities_with_embedder_and_progress(
     timeline: &SpeakerTimeline,
     samples: &[f32],
     name_enrolled: bool,
-    export_clean_centroids: bool,
+    export_policy: Option<SpeakerEmbeddingPolicy>,
     progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<TimelineIdentityResolution, SpeakerIdentityError> {
     let identity = embedder
@@ -417,7 +418,7 @@ pub(crate) fn resolve_timeline_identities_with_embedder_and_progress(
         timeline,
         samples,
         matcher.as_ref(),
-        export_clean_centroids,
+        export_policy,
         progress,
     )
 }
@@ -427,18 +428,46 @@ fn resolve_timeline_identities_with_matcher(
     timeline: &SpeakerTimeline,
     samples: &[f32],
     matcher: Option<&super::PersonMatcher>,
-    export_clean_centroids: bool,
+    export_policy: Option<SpeakerEmbeddingPolicy>,
     progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<TimelineIdentityResolution, SpeakerIdentityError> {
     let speakers: BTreeSet<SpeakerId> = timeline.turns.iter().map(|turn| turn.speaker).collect();
-    let planned = evidence::plan_timeline_windows(&timeline.turns)
+    let mut planned = evidence::plan_timeline_windows(&timeline.turns)
         .into_iter()
         .map(|(speaker, windows)| (speaker.label(), windows))
         .collect::<BTreeMap<_, _>>();
+    // Only speakers without fixed windows get a fallback. Batch the forwards
+    // together, but remove short windows before any naming gates see them.
+    let mut export_only = BTreeSet::new();
+    if export_policy.is_some() {
+        for &speaker in &speakers {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                planned.entry(speaker.label())
+            {
+                export_only.insert(speaker);
+                entry.insert(evidence::short_export_windows(&timeline.turns, speaker));
+            }
+        }
+    }
     let planned_windows = planned.values().map(Vec::len).sum::<usize>();
     let mut refusals = BTreeMap::new();
     let evidence_started = std::time::Instant::now();
-    let evidence = collect_label_evidence(embedder, planned, samples, 0, &mut refusals, progress)?;
+    let mut embedded = embed_label_windows(embedder, planned, samples, progress)?;
+    let mut short_centroids = BTreeMap::new();
+    for speaker in export_only {
+        let Some(windows) = embedded.remove(&speaker.label()) else {
+            continue;
+        };
+        if windows.embeddings.is_empty() {
+            continue;
+        }
+        let centroid = evidence::short_export_centroid(&windows.embeddings, &windows.spans)
+            .ok_or_else(|| SpeakerIdentityError::EmbeddingFailed {
+                reason: format!("invalid short-turn centroid for {}", speaker.label()),
+            })?;
+        short_centroids.insert(speaker, centroid);
+    }
+    let evidence = judge_label_evidence(embedded, 0, &mut refusals);
     crate::stage_timing::log_detail_event(
         "speaker_identity",
         format_args!(
@@ -451,18 +480,22 @@ fn resolve_timeline_identities_with_matcher(
     // Sortformer emits activity, not embeddings. Reuse the same bounded,
     // non-overlapping speech evidence as Voice ID, without a second pass.
     let mut export_centroids = Vec::new();
-    if export_clean_centroids {
+    if let Some(policy) = export_policy {
         for speaker in &speakers {
             let centroid = evidence
                 .get(&speaker.label())
                 .and_then(LabelEvidence::centroid_for_stitching)
-                .ok_or_else(|| SpeakerIdentityError::EmbeddingFailed {
+                .or_else(|| short_centroids.remove(speaker));
+            if let Some(centroid) = centroid {
+                export_centroids.push((*speaker, centroid));
+            } else if policy == SpeakerEmbeddingPolicy::Strict {
+                return Err(SpeakerIdentityError::EmbeddingFailed {
                     reason: format!(
                         "insufficient clean speech to export a vector for {}",
                         speaker.label()
                     ),
-                })?;
-            export_centroids.push((*speaker, centroid));
+                });
+            }
         }
     }
     let Some(matcher) = matcher else {
@@ -519,12 +552,22 @@ fn collect_label_evidence(
     refusals: &mut BTreeMap<String, SpeakerNamingRefusal>,
     progress: Option<&crate::api::backend::WorkProgressObserver>,
 ) -> Result<BTreeMap<String, LabelEvidence>, SpeakerIdentityError> {
-    struct LabelWindows {
-        planned: usize,
-        embeddings: Vec<SpeakerEmbedding>,
-        spans: Vec<TimeRange>,
-    }
+    let embedded = embed_label_windows(embedder, planned, samples, progress)?;
+    Ok(judge_label_evidence(embedded, scope_index, refusals))
+}
 
+struct LabelWindows {
+    planned: usize,
+    embeddings: Vec<SpeakerEmbedding>,
+    spans: Vec<TimeRange>,
+}
+
+fn embed_label_windows(
+    embedder: &dyn crate::diarize::embed::SpeakerEmbedder,
+    planned: BTreeMap<String, Vec<TimeRange>>,
+    samples: &[f32],
+    progress: Option<&crate::api::backend::WorkProgressObserver>,
+) -> Result<BTreeMap<String, LabelWindows>, SpeakerIdentityError> {
     struct PendingWindow<'a> {
         label: String,
         span: TimeRange,
@@ -603,6 +646,14 @@ fn collect_label_evidence(
         }
     }
 
+    Ok(labels)
+}
+
+fn judge_label_evidence(
+    labels: BTreeMap<String, LabelWindows>,
+    scope_index: usize,
+    refusals: &mut BTreeMap<String, SpeakerNamingRefusal>,
+) -> BTreeMap<String, LabelEvidence> {
     let mut evidence = BTreeMap::new();
     for (label, windows) in labels {
         let planned_windows = windows.planned;
@@ -631,7 +682,7 @@ fn collect_label_evidence(
         ));
         evidence.insert(label, entry);
     }
-    Ok(evidence)
+    evidence
 }
 
 fn match_label_evidence(
@@ -1065,15 +1116,16 @@ fn log_naming_debug(fields: std::fmt::Arguments<'_>) {
 /// The samples one window names, or `None` if the scope's audio does not
 /// contain the whole window.
 ///
-/// Whole or nothing, on purpose: the point of a fixed unit is that every
-/// embedding is backed by the same amount of audio, and a truncated tail window
-/// would quietly reintroduce the variable-length unit this stage exists to get
-/// rid of.
+/// Use both planned endpoints: extending a short export window to the
+/// naming duration could include another speaker. Never truncate at EOF.
 fn window_clip<'a>(window: &TimeRange, samples: &'a [f32]) -> Option<&'a [f32]> {
     let rate = EMBEDDER_SAMPLE_RATE_HZ as f64;
-    let start = (window.start_s.max(0.0) * rate).round() as usize;
-    let length = (WINDOW_SECONDS * rate).round() as usize;
-    samples.get(start..start.checked_add(length)?)
+    if window.start_s < 0.0 || !window.start_s.is_finite() || !window.end_s.is_finite() {
+        return None;
+    }
+    let start = (window.start_s * rate).round() as usize;
+    let end = (window.end_s * rate).round() as usize;
+    samples.get(start..end).filter(|clip| !clip.is_empty())
 }
 
 #[cfg(test)]
@@ -1612,14 +1664,19 @@ mod tests {
             &timeline,
             &samples,
             Some(&matcher),
-            false,
+            None,
             None,
         )
         .expect("timeline identity resolution");
 
         assert!(resolution.export_centroids.is_empty());
         let anonymous = resolve_timeline_identities_with_embedder_and_progress(
-            &embedder, &timeline, &samples, false, true, None,
+            &embedder,
+            &timeline,
+            &samples,
+            false,
+            Some(SpeakerEmbeddingPolicy::Strict),
+            None,
         )
         .expect("anonymous export from clean turns");
         assert_eq!(anonymous.export_centroids.len(), 2);
@@ -1632,7 +1689,7 @@ mod tests {
                 &overlap_only,
                 &samples,
                 false,
-                true,
+                Some(SpeakerEmbeddingPolicy::Strict),
                 None
             ),
             Err(SpeakerIdentityError::EmbeddingFailed { .. })
@@ -1646,6 +1703,155 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    fn turn(id: u32, start: f64, end: f64) -> SpeakerTurn {
+        SpeakerTurn {
+            speaker: SpeakerId(id),
+            range: TimeRange::new(start, end),
+            overlap: false,
+        }
+    }
+
+    #[test]
+    fn short_export_recovers_reported_turns_without_bridging_or_replacing_fixed_windows() {
+        let timeline = SpeakerTimeline {
+            turns: vec![
+                turn(0, 2.98, 3.88),
+                turn(0, 5.05, 7.75),
+                turn(1, 7.82, 16.88),
+                turn(1, 18.0, 19.0),
+            ],
+            centroids: Vec::new(),
+        };
+        let fixed = evidence::plan_timeline_windows(&timeline.turns);
+        assert!(!fixed.contains_key(&SpeakerId(0)));
+        assert_eq!(fixed[&SpeakerId(1)].len(), 7);
+        let mut samples = vec![-1.0; 19 * EMBEDDER_SAMPLE_RATE_HZ];
+        samples[298 * 160..388 * 160].fill(1.0);
+        samples[505 * 160..775 * 160].fill(2.0);
+        samples[782 * 160..1688 * 160].fill(3.0);
+        let embedder = BatchProbeEmbedder::new();
+        let resolution = resolve_timeline_identities_with_matcher(
+            &embedder,
+            &timeline,
+            &samples,
+            None,
+            Some(SpeakerEmbeddingPolicy::Strict),
+            None,
+        )
+        .expect("both speakers have clean speech");
+        assert_eq!(resolution.export_centroids.len(), 2);
+        assert_eq!(
+            *embedder.observed_starts.lock().unwrap(),
+            [2.0, 1.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0]
+        );
+    }
+
+    #[test]
+    fn short_export_masks_other_speakers_and_same_label_overlap_without_bridging_gaps() {
+        let mut overlap = turn(0, 2.0, 3.0);
+        overlap.overlap = true;
+        let turns = [
+            turn(0, 4.3, 4.8),
+            turn(0, 0.0, 4.0),
+            overlap,
+            turn(1, 1.0, 2.0),
+        ];
+        assert!(evidence::plan_timeline_windows(&turns).is_empty());
+        let windows = evidence::short_export_windows(&turns, SpeakerId(0));
+        assert_eq!(windows.len(), 2);
+        assert!(windows[0].start_s > 0.0 && windows[0].end_s < 1.0);
+        assert!(windows[1].start_s > 3.0 && windows[1].end_s < 4.0);
+        let samples = vec![1.0; 4 * EMBEDDER_SAMPLE_RATE_HZ];
+        for window in windows {
+            assert_eq!(window_clip(&window, &samples).unwrap().len(), 14_000);
+        }
+        assert!(evidence::plan_timeline_windows(&[turn(0, 0.0, 3.0), overlap]).is_empty());
+    }
+
+    #[test]
+    fn short_export_weights_clean_duration_and_rejects_a_conflicting_voice() {
+        let spans = [TimeRange::new(0.0, 1.6), TimeRange::new(2.0, 2.8)];
+        let long = SpeakerEmbedding(vec![1.0, 0.0]);
+        let near = SpeakerEmbedding(vec![0.8, 0.6]);
+        let centroid = evidence::short_export_centroid(&[long.clone(), near], &spans).unwrap();
+        assert!((centroid.0[1] / centroid.0[0] - 0.6 / 2.8).abs() < 1e-5);
+        let far = SpeakerEmbedding(vec![0.0, 1.0]);
+        assert_eq!(
+            evidence::short_export_centroid(&[long.clone(), far], &spans),
+            Some(long)
+        );
+    }
+
+    #[test]
+    fn export_only_windows_never_count_toward_naming() {
+        let timeline = SpeakerTimeline {
+            turns: (0..8)
+                .map(|i| turn(0, 2.0 * i as f64, 2.0 * i as f64 + 1.0))
+                .collect(),
+            centroids: Vec::new(),
+        };
+        let embedder = SignedVoiceEmbedder;
+        let matcher = super::super::PersonMatcher::new(
+            super::super::EmbeddingSpace::for_active_embedder(&embedder.identity().unwrap()),
+            Vec::new(),
+            0.5,
+            0.15,
+        );
+        let samples = vec![1.0; 16 * EMBEDDER_SAMPLE_RATE_HZ];
+        for policy in [None, Some(SpeakerEmbeddingPolicy::Strict)] {
+            let result = resolve_timeline_identities_with_matcher(
+                &embedder,
+                &timeline,
+                &samples,
+                Some(&matcher),
+                policy,
+                None,
+            )
+            .unwrap();
+            assert_eq!(result.export_centroids.len(), usize::from(policy.is_some()));
+            assert!(matches!(
+                result.unnamed_speakers[0].reason,
+                SpeakerNamingRefusal::NotEnoughSpeech { windows: 0, .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn best_effort_skips_only_insufficient_speech_not_failure_or_cancellation() {
+        let timeline = SpeakerTimeline {
+            turns: vec![turn(0, 0.0, 1.0), turn(1, 1.0, 1.5), turn(2, 2.0, 3.0)],
+            centroids: Vec::new(),
+        };
+        let mut samples = vec![1.0; 3 * EMBEDDER_SAMPLE_RATE_HZ];
+        samples[2 * EMBEDDER_SAMPLE_RATE_HZ..].fill(-1.0);
+        let resolve = |embedder: &dyn SpeakerEmbedder, policy| {
+            resolve_timeline_identities_with_matcher(
+                embedder,
+                &timeline,
+                &samples,
+                None,
+                Some(policy),
+                None,
+            )
+        };
+        use SpeakerEmbeddingPolicy::{BestEffort, Strict};
+        assert!(
+            matches!(resolve(&DefaultMarkedTooShortEmbedder, Strict), Err(SpeakerIdentityError::EmbeddingFailed { reason }) if reason.contains("SPEAKER_01"))
+        );
+        let result = resolve(&DefaultMarkedTooShortEmbedder, BestEffort).unwrap();
+        assert_eq!(
+            result.export_centroids,
+            vec![(SpeakerId(0), SpeakerEmbedding(vec![1.0, 0.0]))]
+        );
+        assert!(
+            matches!(resolve(&RuntimeFailureEmbedder { canceled: false }, BestEffort), Err(SpeakerIdentityError::EmbeddingFailed { reason }) if reason.contains("test runtime unavailable"))
+        );
+        assert!(matches!(
+            resolve(&RuntimeFailureEmbedder { canceled: true }, BestEffort),
+            Err(SpeakerIdentityError::Canceled)
+        ));
     }
 
     fn one_voice_or_marked_too_short(

@@ -218,7 +218,7 @@ unsupported combinations fail closed with explicit errors):
   and omit `speakers`. Remote device tokens cannot override the host segmenter.
 - `return_speaker_embeddings=true` requires either diarization mode and
   `response_format=verbose_json`. Export requires a speaker embedder and
-  sufficient clean speech per speaker. Default requests omit embeddings.
+  sufficient clean speech for each exported vector. Default requests omit embeddings.
   When set, `verbose_json` adds a WhisperX/Speakr-compatible
   `speaker_embeddings` map (`SPEAKER_00` -> vector) plus a sibling
   `speaker_embedding_space` object (`model_id`, `pack_fingerprint`,
@@ -227,6 +227,14 @@ unsupported combinations fail closed with explicit errors):
   token requesting this field is rejected with HTTP 403
   `authorization_error`; operator and loopback clients are not
   restricted. Streaming (`?stream=true`) rejects the field with 400.
+- `speaker_embedding_policy=strict|best_effort` requires `return_speaker_embeddings=true`.
+  The default `strict` fails if a speaker lacks sufficient clean speech. With
+  `best_effort`, the transcript and diarization are retained, and only valid
+  vectors appear in `speaker_embeddings` (possibly `{}`). When any are missing,
+  `speaker_embeddings_omitted` maps each skipped label to its reason, e.g.
+  `{"SPEAKER_01":"insufficient_clean_speech"}`. Authorization, missing packs,
+  inference failures and invalid vectors still fail the request. Short clean
+  turns can supply export evidence without relaxing enrolled-person matching.
 - `hotword`/`phrase_bias` (repeatable) + `hotword_boost`/`phrase_bias_boost`
 - Long-form segmentation: `segment_mode` (`off|auto|fixed|energy|vad`),
   `chunk_seconds`, `segment_overlap_seconds`, `vad_threshold_db`,

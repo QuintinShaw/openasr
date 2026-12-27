@@ -339,5 +339,90 @@
         }
       }
     }
+  },
+  "0.2.10": {
+    "source": "0.2.9",
+    "source_commit": "db114d5ce80eb6c93a8e9097743492d952e2408b",
+    "review": {
+      "inputs_sha256": "c53b644932535a39a202a5b05e9583ba71267dd8412613a335ea3f539957cf3e",
+      "host_abi": "70172dadd4e1c0c51cbb9e2e076a5b151aba802cf8f39c095a8d734b8b3793df",
+      "runs": {
+        "cuda": {
+          "receipt": {
+            "inputs_sha256": "c53b644932535a39a202a5b05e9583ba71267dd8412613a335ea3f539957cf3e",
+            "source_commit": "db114d5ce80eb6c93a8e9097743492d952e2408b",
+            "target": "0.2.10",
+            "backend_id": "cuda-windows-x86_64-70172dadd4e1-sm_86",
+            "files": {
+              "plugin": "8e7cde1f7737d6a65d0846a6f54fe347cf98a2832c745fd337a402acbcb94f17",
+              "archive": "b6076960c919c6b31adc7e194c38406529cb1759525f45196039bb43c67c2520"
+            },
+            "device": "NVIDIA GeForce RTX 3060",
+            "driver": "32.0.16.1047",
+            "tested_exe_sha256": "224c97a49475a810219359774587f581e52ccefef0f3b34dd2b94128829e4004",
+            "transcript_sha256": "4a45dc9ba5bd99aa016a1c8959a0857b7500fb210d80588f27ebb5eade3501d9",
+            "log_sha256": "93bb1387362610d8d29335f19d2a240afc5d7a15126cbc5faff8b8933feda6e1",
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ]
+          },
+          "sha256": "72f30bec4ac74d2e30db142291e38318efe01cb27cddaa04c7e4ea1d3fa12148"
+        },
+        "hip": {
+          "receipt": {
+            "inputs_sha256": "c53b644932535a39a202a5b05e9583ba71267dd8412613a335ea3f539957cf3e",
+            "source_commit": "db114d5ce80eb6c93a8e9097743492d952e2408b",
+            "target": "0.2.10",
+            "backend_id": "hip-windows-x86_64-70172dadd4e1-gfx1200",
+            "files": {
+              "plugin": "b67db982327bb77cbdcd019999cdd4cc1c5fa64119584cf8e8b37ccc9ab1aeab",
+              "archive": "3715ddbe841d99d3d464c6f048cc572b0e7cb3e75fd6a94e06cd85f31f932d8c"
+            },
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "tested_exe_sha256": "224c97a49475a810219359774587f581e52ccefef0f3b34dd2b94128829e4004",
+            "transcript_sha256": "4a45dc9ba5bd99aa016a1c8959a0857b7500fb210d80588f27ebb5eade3501d9",
+            "log_sha256": "c098fd8803b3171ef15606fd45b5138b444d66f3709133add4fc5effa6739c63",
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ]
+          },
+          "sha256": "cb5f189d2e123ae44b55dad439e916d9114e19b03d0f3127895d028c46278b54"
+        },
+        "vulkan": {
+          "receipt": {
+            "inputs_sha256": "c53b644932535a39a202a5b05e9583ba71267dd8412613a335ea3f539957cf3e",
+            "source_commit": "db114d5ce80eb6c93a8e9097743492d952e2408b",
+            "target": "0.2.10",
+            "backend_id": "vulkan-windows-x86_64-70172dadd4e1-generic",
+            "files": {
+              "plugin": "a7054ab2da77dbb9b193fa21f49b634b4b5e0159de9dbf98194be2cea0134381",
+              "archive": "85db5c49f739d6523ef236a04bb59daa0cc447b49a717c212dcece521dbd5697"
+            },
+            "device": "AMD Radeon RX 9060 XT",
+            "driver": "32.0.32031.5009",
+            "tested_exe_sha256": "224c97a49475a810219359774587f581e52ccefef0f3b34dd2b94128829e4004",
+            "transcript_sha256": "4a45dc9ba5bd99aa016a1c8959a0857b7500fb210d80588f27ebb5eade3501d9",
+            "log_sha256": "1d478e38542b1a1a187b980cba9b3a1a8f9423852fbe82e65a7678af485d50fb",
+            "checks": [
+              "load",
+              "local-check",
+              "transcribe",
+              "reuse-installed",
+              "reject-tamper"
+            ]
+          },
+          "sha256": "c10dcebd18a9e94dd2a5a443a1a6ca5966c290e25f1580b49780ab5282dd5cc6"
+        }
+      }
+    }
   }
 }

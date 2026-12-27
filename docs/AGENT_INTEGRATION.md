@@ -95,6 +95,23 @@ A positive `OPENASR_GGML_CPU_THREADS` override applies to GGML on both routes,
 capped at available parallelism. This does not limit all process threads or
 force a fresh benchmark on a valid cache hit.
 
+Windows CUDA, HIP and Vulkan local checks bind the provider's device facts
+(including PCI location or memory-domain UUID) to one matching DXGI hardware
+adapter by vendor, device, subsystem and revision. Display-only mirrors are
+excluded only when Windows confirms they cannot render. Missing or ambiguous
+matches fail closed. CUDA also requires the system driver's device UUID and
+matching PCI location. Vulkan without PCI bus information can use the
+signed backend's unique nonzero Vulkan device UUID. These board-bound checks
+survive a reboot with unchanged device facts, regardless of the DXGI LUID.
+For HIP and Vulkan with only a PCI slot identity, an identical replacement
+in that slot cannot be distinguished across boots. Such receipts remain
+bound to the current DXGI adapter LUID and require a new check when it
+changes. Run local verification once again for older Windows receipts;
+they are not migrated or accepted as proof. In `daemon.log`, look for
+`stage=ggml_backend_rejected reason=local_device_fingerprint_mismatch`
+when the device binding differs or cannot be established. Rejection codes
+omit paths and device identifiers.
+
 On a Windows host with multiple Vulkan adapters, local verification and
 subsequent execution use the unique adapter whose PCI vendor matches the
 live-probed target. Unknown or ambiguous matches prevent activation.

@@ -46,32 +46,71 @@ pub fn local_device_fingerprint(
         return None;
     }
     #[cfg(windows)]
-    let instances = {
-        let mut adapters = provider_plan::adapters()?;
-        let vendor = match provider {
-            crate::ExecutionProvider::Cuda => 0x10de,
-            crate::ExecutionProvider::Hip => 0x1002,
-            _ => d.pci_vendor_id?,
-        };
-        adapters.retain(|a| a.0 == vendor);
-        if adapters.is_empty() {
-            return None;
-        }
-        adapters
-    };
-    fingerprint_device(
-        d,
+    return windows_device_fingerprint(
         uuid,
-        #[cfg(windows)]
-        instances,
-    )
+        d,
+        provider,
+        &provider_plan::adapters()?,
+        crate::backend_device_probe::cuda_device_uuid,
+    );
+    #[cfg(not(windows))]
+    fingerprint_device(d, uuid)
 }
 
-fn fingerprint_device(
+#[cfg(any(windows, test))]
+fn windows_device_fingerprint(
+    memory_uuid: Option<[u8; 16]>,
     d: &crate::GgmlBackendDevice,
-    uuid: Option<[u8; 16]>,
-    #[cfg(windows)] instances: Vec<(u32, u32, i32, u32)>,
+    provider: crate::ExecutionProvider,
+    adapters: &[provider_plan::AdapterHardware],
+    cuda_uuid: impl FnOnce(&str) -> Option<[u8; 16]>,
 ) -> Option<String> {
+    use crate::ExecutionProvider::{Cuda, Hip, Vulkan};
+    let vendor = match provider {
+        Cuda => 0x10de,
+        Hip => 0x1002,
+        Vulkan => d.pci_vendor_id?,
+        _ => return None,
+    };
+    if d.pci_vendor_id.is_some_and(|id| id != vendor) {
+        return None;
+    }
+    // DXGI may expose more adapters than the provider. Never guess which
+    // same-vendor board supplied the hardware details for a receipt.
+    let mut candidates = adapters.iter().filter(|a| a.vendor == vendor);
+    let adapter = candidates.next()?;
+    if candidates.next().is_some() || adapter.device == 0 {
+        return None;
+    }
+    #[derive(serde::Serialize)]
+    enum Binding {
+        Board([u8; 16]),
+        Session(i32, u32),
+    }
+    // The pinned Vulkan backend uses a unique nonzero Vulkan 1.1 deviceUUID
+    // only when PCI bus info is unavailable. HIP and PCI-capable Vulkan use
+    // a synthetic PCI v1 UUID: it identifies the slot, not its occupant.
+    let binding = match (provider, memory_uuid) {
+        (Cuda, _) => Binding::Board(cuda_uuid(d.device_id.as_deref()?)?),
+        (Vulkan, Some(id))
+            if d.device_id.is_none() && id != [0; 16] && !id.starts_with(b"PCI\x01") =>
+        {
+            Binding::Board(id)
+        }
+        _ => {
+            let (high, low) = adapter.session_luid;
+            if (high, low) == (0, 0) {
+                return None;
+            }
+            Binding::Session(high, low)
+        }
+    };
+    let digest = fingerprint_device(d, memory_uuid)?;
+    let identity = serde_json::to_vec(&("windows-gpu-v2", digest, adapter, binding)).ok()?;
+    Some(sha256_hex_bytes(&identity))
+}
+
+fn fingerprint_device(d: &crate::GgmlBackendDevice, uuid: Option<[u8; 16]>) -> Option<String> {
     // ggml assigns Vulkan<N> per process. The worker and daemon can enumerate
     // the same adapter in different slots. Keep the legacy single-GPU encoding
     // without changing the live device name used to address it.
@@ -80,8 +119,6 @@ fn fingerprint_device(
         _ => d.name.as_str(),
     };
     let identity = serde_json::to_vec(&(
-        #[cfg(windows)]
-        instances,
         name,
         &d.description,
         &d.device_id,
@@ -340,16 +377,8 @@ mod tests {
             Some("0000:01:00.0"),
             Some(0x10de),
         );
-        // Supply memory-domain and DXGI facts without querying a mock FFI handle.
-        let digest = |device: &crate::GgmlBackendDevice, uuid| {
-            fingerprint_device(
-                device,
-                uuid,
-                #[cfg(windows)]
-                vec![(0x10de, 0x2d19, 0, 1)],
-            )
-            .unwrap()
-        };
+        let digest =
+            |device: &crate::GgmlBackendDevice, uuid| fingerprint_device(device, uuid).unwrap();
         let uuid = Some([7; 16]);
         let worker = digest(&gpu, uuid);
         let pci_only = digest(&gpu, None);
@@ -363,6 +392,176 @@ mod tests {
         let cuda = digest(&gpu, uuid);
         gpu.name = "CUDA1".into();
         assert_ne!(cuda, digest(&gpu, uuid));
+    }
+
+    #[test]
+    fn windows_trial_binds_board_and_rejects_ambiguous_adapters() {
+        use crate::ExecutionProvider::{Cuda, Hip, Vulkan};
+        use provider_plan::AdapterHardware;
+        for (provider, name, vendor) in [
+            (Cuda, "CUDA0", 0x10de),
+            (Hip, "ROCm0", 0x1002),
+            (Vulkan, "Vulkan0", 0x8086),
+        ] {
+            let gpu = crate::GgmlBackendDevice::for_test_with_hardware_facts(
+                name,
+                "GPU",
+                crate::GgmlBackendKind::Gpu,
+                None,
+                Some("0000:01:00.0"),
+                Some(vendor),
+            );
+            let board = AdapterHardware {
+                vendor,
+                device: 1,
+                subsystem: 2,
+                revision: 3,
+                session_luid: (0, 1),
+            };
+            let other = AdapterHardware {
+                vendor: 0x1234,
+                ..board
+            };
+            let mut slot = [0; 16];
+            slot[..4].copy_from_slice(b"PCI\x01");
+            let bind = |adapters: &[AdapterHardware], uuid| {
+                windows_device_fingerprint(Some(slot), &gpu, provider, adapters, |pci| {
+                    assert_eq!(pci, "0000:01:00.0");
+                    uuid
+                })
+            };
+            let uuid = Some([7; 16]);
+            let original = bind(&[board, other], uuid).unwrap();
+            assert_eq!(original, bind(&[other, board], uuid).unwrap());
+            assert!(bind(&[other], uuid).is_none());
+            assert!(bind(&[board, board], uuid).is_none());
+            for replacement in [
+                AdapterHardware { device: 2, ..board },
+                AdapterHardware {
+                    subsystem: 3,
+                    ..board
+                },
+                AdapterHardware {
+                    revision: 4,
+                    ..board
+                },
+            ] {
+                assert_ne!(original, bind(&[replacement], uuid).unwrap());
+            }
+            let new_session = AdapterHardware {
+                session_luid: (1, 2),
+                ..board
+            };
+            if provider == Cuda {
+                assert_eq!(original, bind(&[new_session], uuid).unwrap());
+                assert_ne!(original, bind(&[board], Some([8; 16])).unwrap());
+                assert!(bind(&[board], None).is_none());
+            } else {
+                // Same model and PCI slot, but no stable board UUID: do not
+                // reuse the receipt after the OS assigns a new adapter LUID.
+                assert_ne!(original, bind(&[new_session], uuid).unwrap());
+                assert!(
+                    bind(
+                        &[AdapterHardware {
+                            session_luid: (0, 0),
+                            ..board
+                        }],
+                        uuid
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn vulkan_board_uuid_survives_reboot_but_rejects_identical_replacement() {
+        let gpu = crate::GgmlBackendDevice::for_test_with_hardware_facts(
+            "Vulkan0",
+            "GPU",
+            crate::GgmlBackendKind::Gpu,
+            None,
+            None,
+            Some(0x1002),
+        );
+        let bind = |uuid, session_luid| {
+            windows_device_fingerprint(
+                Some(uuid),
+                &gpu,
+                crate::ExecutionProvider::Vulkan,
+                &[provider_plan::AdapterHardware {
+                    vendor: 0x1002,
+                    device: 1,
+                    subsystem: 2,
+                    revision: 3,
+                    session_luid,
+                }],
+                |_| unreachable!(),
+            )
+            .unwrap()
+        };
+        let before = bind([7; 16], (1, 2));
+        assert_eq!(before, bind([7; 16], (3, 4)));
+        assert_ne!(before, bind([8; 16], (3, 4)));
+        let mut slot = [0; 16];
+        slot[..4].copy_from_slice(b"PCI\x01");
+        assert_ne!(bind(slot, (1, 2)), bind(slot, (3, 4)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trial_survives_new_boot_luid_but_not_legacy_receipt() {
+        use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
+        let mut desc = DXGI_ADAPTER_DESC1 {
+            VendorId: 0x10de,
+            DeviceId: 1,
+            ..Default::default()
+        };
+        let gpu = crate::GgmlBackendDevice::for_test_with_hardware_facts(
+            "CUDA0",
+            "GPU",
+            crate::GgmlBackendKind::Gpu,
+            None,
+            Some("0000:01:00.0"),
+            Some(desc.VendorId),
+        );
+        let uuid = Some([1u8; 16]);
+        let bind = |d: &DXGI_ADAPTER_DESC1| {
+            windows_device_fingerprint(
+                uuid,
+                &gpu,
+                crate::ExecutionProvider::Cuda,
+                &[d.into()],
+                |_| Some([7; 16]),
+            )
+            .unwrap()
+        };
+        let legacy = |d: &DXGI_ADAPTER_DESC1| {
+            sha256_hex_bytes(
+                &serde_json::to_vec(&(
+                    [(
+                        d.VendorId,
+                        d.DeviceId,
+                        d.AdapterLuid.HighPart,
+                        d.AdapterLuid.LowPart,
+                    )],
+                    &gpu.name,
+                    &gpu.description,
+                    &gpu.device_id,
+                    uuid,
+                    gpu.pci_vendor_id,
+                    None::<usize>,
+                ))
+                .unwrap(),
+            )
+        };
+        let before = bind(&desc);
+        let old = legacy(&desc);
+        desc.AdapterLuid.HighPart = 2;
+        desc.AdapterLuid.LowPart = 9;
+        assert_ne!(old, legacy(&desc));
+        assert_ne!(old, before);
+        assert_eq!(before, bind(&desc));
     }
 
     fn record() -> ActivatedBackendPack {

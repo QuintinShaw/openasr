@@ -75,6 +75,46 @@ pub enum BackendPluginActivationError {
     },
 }
 
+const LOCAL_DEVICE_MISMATCH: &str = "GPU changed since the local test";
+const DRIVER_MISMATCH: &str = "live backend driver changed from the exact signed/scoped binding";
+
+impl BackendPluginActivationError {
+    // Error payloads may contain paths, identifiers or untrusted catalog text.
+    fn rejection_code(&self) -> &'static str {
+        match self {
+            Self::DynamicLoadingUnavailable => "dynamic_loading_unavailable",
+            Self::Home(_) => "home_unavailable",
+            Self::Catalog(_) => "catalog_invalid",
+            Self::ActivationState(detail) if detail == DRIVER_MISMATCH => "driver_mismatch",
+            Self::ActivationState(_) => "activation_state_invalid",
+            Self::DevelopmentOverrideUnavailable => "development_override_unavailable",
+            Self::BundledDirectory(_) => "bundled_directory_invalid",
+            Self::Resolution { .. } => "resolution_failed",
+            Self::HostAbiMismatch { .. } => "host_abi_mismatch",
+            Self::InstalledPackInvalid { .. } => "installed_pack_invalid",
+            Self::EscapedInstallDirectory { .. } => "install_directory_escape",
+            Self::NonUtf8Path { .. } => "non_utf8_path",
+            Self::LoadFailed { .. } => "load_failed",
+            Self::LiveProbeFailed { .. } => "live_probe_failed",
+            Self::QualificationArtifactInvalid(detail) if detail == LOCAL_DEVICE_MISMATCH => {
+                "local_device_fingerprint_mismatch"
+            }
+            Self::QualificationArtifactInvalid(_) => "qualification_artifact_invalid",
+            Self::ProviderMismatch { .. } => "provider_mismatch",
+        }
+    }
+
+    fn log_rejection(&self) {
+        crate::stage_timing::log_event(
+            "server_boot",
+            format_args!(
+                "stage=ggml_backend_rejected reason={}",
+                self.rejection_code()
+            ),
+        );
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GgmlRuntimeInfo {
     pub cpu_backend_name: String,
@@ -648,8 +688,13 @@ pub(crate) fn ensure_backends_loaded() {
         bundled_cpu_activation_cell()
             .get()
             .expect("bundled CPU activation cell initialized")
-            .clone()?;
-        activate_selected_backend_plugin()
+            .clone()
+            .and_then(|()| activate_selected_backend_plugin())
+            .inspect_err(|error| {
+                if ggml_backend_dl_build_enabled() {
+                    error.log_rejection();
+                }
+            })
     });
 }
 
@@ -1212,6 +1257,9 @@ fn activate_selected_backend_plugin()
                 | BackendPluginActivationError::HostAbiMismatch { .. })
         )
     {
+        if let Err(error) = &result {
+            error.log_rejection();
+        }
         return load_selected_backend(&home, None, None, Some(previous));
     }
     result
@@ -1384,7 +1432,7 @@ fn load_selected_backend(
     crate::stage_timing::log_stage("server_boot", "ggml_backend_probe", stage_started.elapsed());
     if expected_driver.is_some_and(|expected| expected != live_driver) {
         return Err(BackendPluginActivationError::ActivationState(
-            "live backend driver changed from the exact signed/scoped binding".to_string(),
+            DRIVER_MISMATCH.to_string(),
         ));
     }
     let resolved = resolve_compatible_catalog_backend_pull_for_driver(
@@ -1448,7 +1496,7 @@ fn load_selected_backend(
             ) != Some(expected)
         {
             return Err(BackendPluginActivationError::QualificationArtifactInvalid(
-                "GPU changed since the local test".into(),
+                LOCAL_DEVICE_MISMATCH.into(),
             ));
         }
     }
@@ -2366,6 +2414,31 @@ unsafe fn cstr_lossy(value: *const c_char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_rejection_codes_do_not_echo_error_payloads() {
+        use BackendPluginActivationError as Error;
+        assert_eq!(
+            Error::QualificationArtifactInvalid(LOCAL_DEVICE_MISMATCH.into()).rejection_code(),
+            "local_device_fingerprint_mismatch"
+        );
+        assert_eq!(
+            Error::ActivationState(DRIVER_MISMATCH.into()).rejection_code(),
+            "driver_mismatch"
+        );
+        assert_eq!(
+            Error::QualificationArtifactInvalid("private/path\nGPU serial".into()).rejection_code(),
+            "qualification_artifact_invalid"
+        );
+        assert_eq!(
+            Error::InstalledPackInvalid {
+                backend_id: "private".into(),
+                reason: "user/path".into()
+            }
+            .rejection_code(),
+            "installed_pack_invalid"
+        );
+    }
 
     #[test]
     fn supervised_cpu_rescue_skips_even_a_broken_activation_record() {
