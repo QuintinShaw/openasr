@@ -288,16 +288,20 @@ fn preserve_q8_floor_source_tensor(
     Ok(true)
 }
 
-fn requantize_tensor_rows(
+pub(super) fn requantize_tensor_rows(
     target: &GgufStreamTensorSpec,
     source_ggml_type: i32,
     source_bytes: &[u8],
     sink: &mut dyn Write,
 ) -> Result<(), GgufWriteError> {
-    let ne0 =
-        usize::try_from(target.dims[0]).map_err(|_| GgufWriteError::TensorStreamingProducer {
+    let ne0 = target
+        .dims
+        .first()
+        .and_then(|&n| usize::try_from(n).ok())
+        .filter(|&n| n != 0)
+        .ok_or_else(|| GgufWriteError::TensorStreamingProducer {
             name: target.name.clone(),
-            reason: "ne0 does not fit usize".to_string(),
+            reason: "missing or invalid row width".to_string(),
         })?;
     let source_row_bytes = ggml_row_size_bytes(source_ggml_type, ne0).ok_or_else(|| {
         GgufWriteError::TensorStreamingProducer {

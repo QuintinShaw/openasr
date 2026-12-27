@@ -4070,6 +4070,18 @@ fn qualification_parent_rejects_missing_signature_before_artifact_or_runtime_wor
 }
 
 #[test]
+fn gigaam_import_lists_all_local_weight_recipes() {
+    openasr()
+        .args(["model-pack", "import", "gigaam", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("--package-id"))
+        .stdout(predicate::str::contains("fp16"))
+        .stdout(predicate::str::contains("q8-0"))
+        .stdout(predicate::str::contains("q4-k"));
+}
+
+#[test]
 fn nemotron_streaming_import_lists_all_local_weight_recipes() {
     openasr()
         .args(["model-pack", "import", "nemotron-streaming", "--help"])

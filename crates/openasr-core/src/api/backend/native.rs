@@ -139,6 +139,7 @@ fn same_file_command(items: &mut [TranscriptionRequest]) -> bool {
             && request.model_id == first.model_id
             && request.language == first.language
             && request.rumble == first.rumble
+            && request.gigaam == first.gigaam
             && request.task == first.task
             && request.inference_threads == first.inference_threads
             && request.punctuate == first.punctuate
@@ -834,6 +835,10 @@ impl NativeAsrModelAdapter for NativeRuntimeModelAdapter {
             options.language.as_deref(),
         )
         .map_err(native_backend_error_to_asr)?;
+        options
+            .gigaam
+            .validate(self.descriptor.model_architecture, true)
+            .map_err(native_backend_error_to_asr)?;
         let request_options = native_streaming_request_options_from_session_options(&options);
         let verified_pack = self.verified_pack()?;
         if !matches!(
@@ -1470,6 +1475,7 @@ fn native_streaming_request_options_from_session_options(
         options.phrase_bias.clone(),
         None,
     );
+    request_options.gigaam = options.gigaam;
     request_options.task = options.task.unwrap_or_default();
     request_options.inference_threads = options.inference_threads.map(usize::from);
     request_options.word_timestamps = options.word_timestamps;
@@ -1882,6 +1888,7 @@ fn native_offline_request_to_transcription_request(
                 language,
                 task,
                 prompt,
+                gigaam,
                 phrase_bias,
                 inference_threads,
                 voice_id,
@@ -1919,6 +1926,7 @@ fn native_offline_request_to_transcription_request(
         language,
         task,
         prompt,
+        gigaam,
         phrase_bias,
         inference_threads,
         execution_target: Some(execution_target),
@@ -2789,6 +2797,7 @@ mod tests {
                     .with_source_audio_format(Some(48000), Some(2))
                     .with_source_container(Some("wav".to_string()))
                     .with_prepared_samples(Some(Arc::new(vec![0.1, 0.2, 0.3])));
+                original.gigaam.raw = Some(false);
                 original.voice_id_segmenter =
                     crate::config::VoiceIdSegmenterPreference::Segmentation3_0;
                 original.voice_id_embedder = crate::config::VoiceIdEmbedderPreference::WeSpeaker;
@@ -2800,6 +2809,30 @@ mod tests {
                 );
                 assert_eq!(rebuilt, original);
             }
+        }
+    }
+
+    #[test]
+    fn gigaam_controls_require_the_right_architecture_and_execution_mode() {
+        let mut controls = crate::GigaamOptions::default();
+        assert!(controls.validate("whisper", false).is_ok());
+        controls.raw = Some(false);
+        assert!(controls.validate("whisper", true).is_err());
+        assert!(controls.validate("whisper", false).is_err());
+        assert!(controls.validate("gigaam", false).is_ok());
+        for ms in [160, 320, 640] {
+            controls.future_context_ms = Some(ms);
+            assert!(controls.validate("gigaam", false).is_err());
+            assert!(controls.validate("gigaam", true).is_ok());
+            let options = NativeAsrRequestOptions::new().with_gigaam(controls);
+            assert_eq!(
+                native_streaming_request_options_from_session_options(&options).gigaam,
+                controls
+            );
+        }
+        for ms in [0, 161, 319, 641, u16::MAX] {
+            controls.future_context_ms = Some(ms);
+            assert!(controls.validate("gigaam", true).is_err());
         }
     }
 
@@ -4071,6 +4104,9 @@ mod tests {
             file_request("a"),
             controlled_file
         ]));
+        let mut raw = file_request("b");
+        raw.gigaam.raw = Some(true);
+        assert!(!same_file_command(&mut [file_request("a"), raw]));
         let mut prompt = file_request("b");
         prompt.prompt = Some("initial context".into());
         let mut different = file_request("b");

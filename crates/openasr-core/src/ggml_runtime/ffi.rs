@@ -769,6 +769,12 @@ unsafe extern "C" {
     pub(crate) fn ggml_backend_view_init(tensor: GgmlTensorRaw) -> c_int;
     pub(crate) fn ggml_backend_get_device(backend: GgmlBackendRaw) -> GgmlBackendDevRaw;
 
+    pub(crate) fn ggml_backend_dev_by_type(kind: c_int) -> GgmlBackendDevRaw;
+    pub(crate) fn ggml_backend_dev_backend_reg(device: GgmlBackendDevRaw) -> *mut c_void;
+    pub(crate) fn ggml_backend_reg_get_proc_address(
+        reg: *mut c_void,
+        name: *const c_char,
+    ) -> *mut c_void;
     pub(crate) fn ggml_backend_dev_count() -> usize;
     pub(crate) fn ggml_backend_dev_get(index: usize) -> GgmlBackendDevRaw;
     pub(crate) fn ggml_backend_dev_name(device: GgmlBackendDevRaw) -> *const c_char;
@@ -813,6 +819,7 @@ unsafe extern "C" {
     #[cfg(all(target_os = "macos", test))]
     pub(crate) fn openasr_ggml_metal_cached_device_count() -> usize;
     pub(crate) fn ggml_init(params: GgmlInitParams) -> GgmlContextRaw;
+    pub(crate) fn ggml_try_init(params: GgmlInitParams) -> GgmlContextRaw;
     pub(crate) fn ggml_reset(ctx: GgmlContextRaw);
     pub(crate) fn ggml_free(ctx: GgmlContextRaw);
     pub(crate) fn ggml_blck_size(type_: c_int) -> i64;
@@ -898,6 +905,7 @@ unsafe extern "C" {
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
     pub(crate) fn ggml_prec_set_acc(a: GgmlTensorRaw, prec: c_int) -> bool;
+    pub(crate) fn ggml_prec_set_src(a: GgmlTensorRaw, prec: c_int, idx: c_int) -> bool;
     pub(crate) fn ggml_get_rows(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,

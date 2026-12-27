@@ -416,6 +416,32 @@ impl TranscriptionBackendCapabilities {
     }
 }
 
+/// GigaAM transcription controls. Explicit values require a GigaAM pack.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GigaamOptions {
+    /// Select the raw head instead of the default end-to-end head.
+    pub raw: Option<bool>,
+    /// Native streaming only: 160, 320 (default), or 640 milliseconds.
+    pub future_context_ms: Option<u16>,
+}
+
+impl GigaamOptions {
+    fn validate(self, architecture: &str, streaming: bool) -> Result<(), BackendError> {
+        let reason = if self != Self::default() && architecture != "gigaam" {
+            "GigaAM controls require a GigaAM pack"
+        } else if self.future_context_ms.is_some() && !streaming {
+            "GigaAM future_context_ms requires native streaming"
+        } else if !matches!(self.future_context_ms, None | Some(160 | 320 | 640)) {
+            "GigaAM future_context_ms must be 160, 320 or 640"
+        } else {
+            return Ok(());
+        };
+        Err(BackendError::NativeFailClosed {
+            reason: reason.into(),
+        })
+    }
+}
+
 /// Optional Rumble-2-Flash transcription controls. Explicit values, including
 /// false, require a Rumble pack. An omitted field follows the upstream template.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -443,6 +469,7 @@ pub struct TranscriptionRequest {
     pub task: Option<TranscriptionTask>,
     pub prompt: Option<String>,
     pub rumble: RumbleOptions,
+    pub gigaam: GigaamOptions,
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<u16>,
     pub execution_target: Option<ExecutionTarget>,
@@ -563,6 +590,7 @@ impl TranscriptionRequest {
             task: None,
             prompt: None,
             rumble: RumbleOptions::default(),
+            gigaam: GigaamOptions::default(),
             phrase_bias: None,
             inference_threads: None,
             execution_target: None,
@@ -660,6 +688,11 @@ impl TranscriptionRequest {
 
     pub fn with_rumble(mut self, controls: RumbleOptions) -> Self {
         self.rumble = controls;
+        self
+    }
+
+    pub fn with_gigaam(mut self, controls: crate::GigaamOptions) -> Self {
+        self.gigaam = controls;
         self
     }
 

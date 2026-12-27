@@ -165,6 +165,47 @@ pub(crate) struct SystemMemoryOwner<T> {
     _receipt_owner: Option<RuntimeOwnerGuard>,
     _lease: Option<DeviceMemoryReservationBatch>,
     committed_requested_bytes: u64,
+    retained_cache_weight_bytes: u64,
+    dynamic_nested_cache_weight: Option<fn(&T) -> Result<NestedHostCacheWeight, String>>,
+}
+
+/// Sum of distinct nested host owners for cache eviction only. These bytes
+/// already have broker leases and must never be reserved again. The caller
+/// must include each physically owned nested owner exactly once.
+#[derive(Default)]
+#[allow(dead_code)] // The GigaAM consumer remains behind its integration sentinel.
+pub(crate) struct NestedHostCacheWeight(u64);
+
+#[allow(dead_code)] // See NestedHostCacheWeight.
+impl NestedHostCacheWeight {
+    #[cfg(test)]
+    pub(crate) const fn bytes(&self) -> u64 {
+        self.0
+    }
+
+    pub(crate) fn add_committed_reservation(
+        &mut self,
+        reservation: &DeviceMemoryReservationBatch,
+    ) -> Result<(), String> {
+        let bytes = reservation.committed_bytes_in_domain(&MemoryDomainKey::SystemMemory)?;
+        self.add_committed_bytes(bytes)
+    }
+
+    pub(crate) fn add_committed_bytes(&mut self, bytes: u64) -> Result<(), String> {
+        self.0 = self
+            .0
+            .checked_add(bytes)
+            .ok_or_else(|| "nested host cache weight overflow".to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn add_owner<T>(&mut self, owner: &SystemMemoryOwner<T>) -> Result<(), String> {
+        self.0 = self
+            .0
+            .checked_add(owner.retained_cache_weight_bytes)
+            .ok_or_else(|| "nested host cache weight overflow".to_string())?;
+        Ok(())
+    }
 }
 
 /// Cache-neutral handle for any host object whose admission lease must follow
@@ -181,11 +222,66 @@ impl<T> SystemMemoryOwner<T> {
             _receipt_owner: None,
             _lease: None,
             committed_requested_bytes: 0,
+            retained_cache_weight_bytes: 0,
+            dynamic_nested_cache_weight: None,
+        }
+    }
+
+    pub(crate) fn quarantine_lease(&mut self) {
+        if let Some(lease) = &mut self._lease {
+            lease.quarantine();
         }
     }
 
     pub(crate) const fn committed_requested_bytes(&self) -> u64 {
         self.committed_requested_bytes
+    }
+
+    /// LRU weight, distinct from this owner's own broker reservation.
+    pub(crate) const fn retained_cache_weight_bytes(&self) -> u64 {
+        self.retained_cache_weight_bytes
+    }
+
+    /// Include independently admitted fixed nested host owners in cache sizing
+    /// without changing any broker lease. The token is measured from owners.
+    #[allow(dead_code)] // The GigaAM consumer remains behind its integration sentinel.
+    pub(crate) fn with_fixed_nested_host_cache_weight(
+        mut self,
+        measure: impl FnOnce(&T) -> Result<NestedHostCacheWeight, String>,
+    ) -> Result<Self, String> {
+        let nested = measure(&self.owner)?;
+        self.retained_cache_weight_bytes = self
+            .committed_requested_bytes
+            .checked_add(nested.0)
+            .ok_or_else(|| "retained host cache weight overflow".to_string())?;
+        Ok(self)
+    }
+
+    /// Only exclusive actors may install a dynamic probe: they must refresh it
+    /// on the owner thread before replying to a mutation or returning idle.
+    #[allow(dead_code)] // GigaAM remains behind its integration sentinel.
+    pub(crate) fn with_dynamic_nested_host_cache_weight(
+        mut self,
+        measure: fn(&T) -> Result<NestedHostCacheWeight, String>,
+    ) -> Result<Self, String> {
+        self.dynamic_nested_cache_weight = Some(measure);
+        self.refresh_retained_cache_weight()?;
+        Ok(self)
+    }
+
+    pub(crate) fn refresh_retained_cache_weight(&mut self) -> Result<u64, String> {
+        if let Some(measure) = self.dynamic_nested_cache_weight {
+            let nested = measure(&self.owner)?;
+            self.retained_cache_weight_bytes = self
+                .committed_requested_bytes
+                .checked_add(nested.0)
+                .ok_or_else(|| "retained host cache weight overflow".to_string())?;
+        }
+        Ok(self.retained_cache_weight_bytes)
+    }
+
+    pub(crate) const fn has_dynamic_cache_weight(&self) -> bool {
+        self.dynamic_nested_cache_weight.is_some()
     }
 
     pub(crate) fn record_receipt_reuse(&self) {
@@ -205,6 +301,8 @@ impl<T> SystemMemoryOwner<T> {
             _receipt_owner: None,
             _lease: None,
             committed_requested_bytes,
+            retained_cache_weight_bytes: committed_requested_bytes,
+            dynamic_nested_cache_weight: None,
         }
     }
 
@@ -379,6 +477,8 @@ impl<T> SystemMemoryOwner<T> {
             _receipt_owner: receipt_owner,
             _lease: Some(reservation),
             committed_requested_bytes: reconciled_retained_bytes,
+            retained_cache_weight_bytes: reconciled_retained_bytes,
+            dynamic_nested_cache_weight: None,
         })
     }
 }
@@ -638,6 +738,116 @@ mod tests {
             broker.usage(&MemoryDomainKey::SystemMemory),
             DeviceMemoryUsage::default()
         );
+    }
+
+    #[test]
+    fn nested_pre_admitted_owner_is_not_charged_twice_and_drops_with_parent() {
+        struct DropProbe {
+            broker: Arc<DeviceMemoryBrokerSet>,
+            lease_live_at_drop: Arc<AtomicBool>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.lease_live_at_drop.store(
+                    self.broker
+                        .usage(&MemoryDomainKey::SystemMemory)
+                        .committed_bytes
+                        > 0,
+                    Ordering::SeqCst,
+                );
+            }
+        }
+        let broker = test_broker();
+        let lease_live_at_drop = Arc::new(AtomicBool::new(false));
+        let probe = DropProbe {
+            broker: Arc::clone(&broker),
+            lease_live_at_drop: Arc::clone(&lease_live_at_drop),
+        };
+        let inner = SystemMemoryOwner::try_allocate_with(
+            SystemMemoryAllocationQuote::new("nested.inner", 64, 64).unwrap(),
+            Some(Arc::clone(&broker)),
+            true,
+            || Ok(snapshot(200)),
+            || {
+                let mut bytes = Vec::<u8>::new();
+                bytes.try_reserve_exact(64).map_err(|e| e.to_string())?;
+                let actual = bytes.capacity() as u64;
+                Ok(SystemMemoryAllocationOutcome::new(bytes, actual, actual))
+            },
+        )
+        .unwrap();
+        let inner_bytes = inner.committed_requested_bytes();
+        let ran = std::cell::Cell::new(false);
+        let denied = SystemMemoryOwner::<Vec<u8>>::try_allocate_with(
+            SystemMemoryAllocationQuote::new("nested.low", 16, 16).unwrap(),
+            Some(Arc::clone(&broker)),
+            true,
+            || Ok(snapshot(0)),
+            || {
+                ran.set(true);
+                Ok(SystemMemoryAllocationOutcome::new(Vec::new(), 0, 0))
+            },
+        );
+        assert!(denied.is_err());
+        assert!(!ran.get());
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            inner_bytes
+        );
+        let outer = SystemMemoryOwner::try_allocate_with(
+            SystemMemoryAllocationQuote::new("nested.outer", 16, 16).unwrap(),
+            Some(Arc::clone(&broker)),
+            true,
+            || Ok(snapshot(200)),
+            move || {
+                let mut bytes = Vec::<u8>::new();
+                bytes.try_reserve_exact(16).map_err(|e| e.to_string())?;
+                let actual = bytes.capacity() as u64;
+                // The inner owner carries its own lease. Only the new outer
+                // Vec belongs in this transaction's measured capacity.
+                Ok(SystemMemoryAllocationOutcome::new(
+                    (inner, bytes, probe),
+                    actual,
+                    actual,
+                ))
+            },
+        )
+        .unwrap();
+        let outer_bytes = outer.committed_requested_bytes();
+        let outer = outer
+            .with_fixed_nested_host_cache_weight(|owner| {
+                let mut weight = NestedHostCacheWeight::default();
+                weight.add_owner(&owner.0)?;
+                Ok(weight)
+            })
+            .unwrap();
+        assert_eq!(outer.committed_requested_bytes(), outer_bytes);
+        assert_eq!(
+            outer.retained_cache_weight_bytes(),
+            inner_bytes + outer_bytes
+        );
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            inner_bytes + outer_bytes
+        );
+        drop(outer);
+        assert!(lease_live_at_drop.load(Ordering::SeqCst));
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory),
+            DeviceMemoryUsage::default()
+        );
+    }
+
+    #[test]
+    fn nested_cache_weight_overflow_fails_closed() {
+        let nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), u64::MAX);
+        let outer = SystemMemoryOwner::with_committed_requested_bytes_for_test(nested, 1);
+        let result = outer.with_fixed_nested_host_cache_weight(|nested| {
+            let mut weight = NestedHostCacheWeight::default();
+            weight.add_owner(nested)?;
+            Ok(weight)
+        });
+        assert!(result.is_err());
     }
 
     #[test]

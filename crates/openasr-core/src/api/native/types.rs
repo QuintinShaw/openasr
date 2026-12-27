@@ -302,6 +302,7 @@ impl NativeAsrTensorLayoutRef {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeAsrRequestOptions {
+    pub gigaam: crate::GigaamOptions,
     pub language: Option<String>,
     pub task: Option<TranscriptionTask>,
     pub prompt: Option<String>,
@@ -348,6 +349,11 @@ impl NativeAsrRequestOptions {
 
     pub fn with_task(mut self, task: Option<TranscriptionTask>) -> Self {
         self.task = task;
+        self
+    }
+
+    pub fn with_gigaam(mut self, controls: crate::GigaamOptions) -> Self {
+        self.gigaam = controls;
         self
     }
 
@@ -612,6 +618,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             language,
             task,
             prompt,
+            gigaam,
             phrase_bias,
             inference_threads,
             execution_target,
@@ -645,6 +652,7 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
                 language,
                 task,
                 prompt,
+                gigaam,
                 phrase_bias,
                 inference_threads,
                 voice_id,

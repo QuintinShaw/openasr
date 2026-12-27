@@ -5,6 +5,7 @@ pub struct MockBackend;
 
 impl TranscriptionBackend for MockBackend {
     fn transcribe(&self, request: TranscriptionRequest) -> Result<Transcription, BackendError> {
+        request.gigaam.validate("mock", false)?;
         crate::models::qwen::rumble::validate_controls(request.rumble, false)?;
         super::reject_unsupported_diarization(&request, "mock")?;
         super::reject_unsupported_phrase_bias(&request, "mock")?;

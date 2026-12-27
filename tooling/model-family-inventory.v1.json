@@ -871,6 +871,125 @@
       }
     },
     {
+      "catalog_family_id": "gigaam",
+      "model_family": "gigaam",
+      "model_architecture": "gigaam",
+      "runtime_architecture_aliases": [
+        "gigaam"
+      ],
+      "adapter_id": "ggml-family-gigaam-runtime-v1",
+      "module_slug": "gigaam",
+      "language": {
+        "policy": "fixed-monolingual",
+        "default_language": "ru",
+        "reject_reason": null,
+        "languages": [
+          "ru"
+        ],
+        "dialect_mode": "not-advertised",
+        "selectable_dialect_codes": []
+      },
+      "pack": {
+        "audio_frontend_id": "gigaam.logmel64.16khz.mono.v0",
+        "decode_policy_id": "gigaam.greedy.ctc-rnnt.v0",
+        "runtime_tensor_contract_id": "gigaam.runtime-tensors.v0",
+        "tokenizer_id": "gigaam.dual-head.v0",
+        "hparam_schema": [
+          "gigaam.v4.raw.classes",
+          "gigaam.v4.raw.blank",
+          "gigaam.v4.e2e.classes",
+          "gigaam.v4.e2e.blank"
+        ],
+        "importer": {
+          "kind": "core-convert",
+          "symbol": "convert_local_gigaam_source_to_runtime_pack",
+          "relative_path": null
+        }
+      },
+      "execution": {
+        "executor_component_id": "gigaam.ggml-executor.v0",
+        "executor": "dedicated-runtime-executor-v1",
+        "execution_capabilities": {
+          "cpu": true,
+          "providers": [
+            {
+              "provider": "cuda",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "hip",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "metal",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "fresh_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "vulkan",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            }
+          ]
+        },
+        "streaming_partial_granularity": "frame-sync-append",
+        "speaker_segmentation": "external",
+        "word_timestamp_source": "native",
+        "emits_punctuation": true,
+        "supports_phrase_bias": false,
+        "phrase_bias_strategy": "unsupported",
+        "phrase_bias_required_tensor": null,
+        "supports_translation_task": false,
+        "supports_source_language_hint": false,
+        "adapter_binding": "unsupported",
+        "prepared_runtime": "family-owned",
+        "word_timestamp_strategy": "decode-invariant",
+        "invocation_span": {
+          "policy": "elastic",
+          "max_seconds": null
+        }
+      },
+      "topology": {
+        "decode_driver": "dedicated",
+        "decode_driver_reason": "The verified variant selects CTC collapse or RNN-T predictor transitions for the selected head.",
+        "block_stack": "architecture-graph",
+        "block_stack_reason": "Zapformer uses tied bidirectional stack projections and per-layer streaming attention and convolution caches.",
+        "decoder_state": "none"
+      },
+      "optimization": {
+        "prefer_cpu_decoder_for_multichunk_metal": false,
+        "auto_gpu_policy": "never",
+        "encoder_attention_span": "local-chunked",
+        "encoder_attention_max_safe_chunk_seconds": null
+      },
+      "quantization": {
+        "tensor_classification": "semantic-roles-v1",
+        "quantized_axis": "first"
+      },
+      "conformance": {
+        "profile_id": "gigaam",
+        "reference_dumper_source": null
+      }
+    },
+    {
       "catalog_family_id": "granite-speech",
       "model_family": "granite-speech",
       "model_architecture": "granite-speech",

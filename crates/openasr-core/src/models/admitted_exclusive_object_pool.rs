@@ -57,7 +57,13 @@ where
     T: Send + 'static,
 {
     fn committed_requested_bytes(&self) -> u64 {
-        SystemMemoryOwner::committed_requested_bytes(self)
+        SystemMemoryOwner::retained_cache_weight_bytes(self)
+    }
+
+    fn is_reusable(&self) -> bool {
+        // Direct checkouts cannot refresh after arbitrary mutable access. Only
+        // the owner-thread actor adapter publishes dynamic weights before reply.
+        !self.has_dynamic_cache_weight()
     }
 
     fn record_receipt_reuse(&self) {

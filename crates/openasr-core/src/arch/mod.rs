@@ -43,23 +43,24 @@ pub(crate) const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
 /// Provider/placement rows shared by architecture descriptors. The field on
 /// every descriptor remains mandatory; these constants only remove repetitive
 /// provider spelling and do not infer support from a family name.
-const CPU_AND_FULL_DEVICE_EXECUTION: ExecutionCapabilities = ExecutionCapabilities::new(true)
-    .with_provider(
-        ExecutionProvider::Metal,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Cuda,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Hip,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    )
-    .with_provider(
-        ExecutionProvider::Vulkan,
-        AcceleratedPlacementCapabilities::FULL_DEVICE,
-    );
+pub(crate) const CPU_AND_FULL_DEVICE_EXECUTION: ExecutionCapabilities =
+    ExecutionCapabilities::new(true)
+        .with_provider(
+            ExecutionProvider::Metal,
+            AcceleratedPlacementCapabilities::FULL_DEVICE,
+        )
+        .with_provider(
+            ExecutionProvider::Cuda,
+            AcceleratedPlacementCapabilities::FULL_DEVICE,
+        )
+        .with_provider(
+            ExecutionProvider::Hip,
+            AcceleratedPlacementCapabilities::FULL_DEVICE,
+        )
+        .with_provider(
+            ExecutionProvider::Vulkan,
+            AcceleratedPlacementCapabilities::FULL_DEVICE,
+        );
 
 const MOONSHINE_EXECUTION_CAPABILITIES: ExecutionCapabilities = ExecutionCapabilities::new(true)
     .with_provider(
@@ -174,6 +175,15 @@ pub const PARAKEET_TDT_TOKENIZER_ID: &str = "parakeet-tdt.spm-bpe.v0";
 pub const PARAKEET_TDT_DECODE_POLICY_ID: &str = "parakeet-tdt.greedy.tdt.v0";
 pub(crate) const PARAKEET_TDT_RUNTIME_TENSOR_CONTRACT_ID: &str = "parakeet-tdt.runtime-tensors.v0";
 pub(crate) const PARAKEET_TDT_EXECUTOR_COMPONENT_ID: &str = "parakeet-tdt.ggml-executor.v0";
+
+pub const GIGAAM_GGML_ARCHITECTURE_ID: &str = "gigaam";
+pub const GIGAAM_GGML_ADAPTER_ID: &str = "ggml-family-gigaam-runtime-v1";
+pub const GIGAAM_AUDIO_FRONTEND_ID: &str = "gigaam.logmel64.16khz.mono.v0";
+pub const GIGAAM_TOKENIZER_ID: &str = "gigaam.dual-head.v0";
+pub const GIGAAM_DECODE_POLICY_ID: &str = "gigaam.greedy.ctc-rnnt.v0";
+pub(crate) const GIGAAM_RUNTIME_TENSOR_CONTRACT_ID: &str = "gigaam.runtime-tensors.v0";
+pub(crate) const GIGAAM_EXECUTOR_COMPONENT_ID: &str = "gigaam.ggml-executor.v0";
+pub(crate) const GIGAAM_SESSION_COMPONENT_ID: &str = "gigaam.ggml-streaming-executor.v0";
 
 // Nemotron 3.5 ASR Streaming (cache-aware FastConformer + prompted RNN-T).
 pub const NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID: &str = "nemotron-streaming";
@@ -1751,6 +1761,8 @@ macro_rules! core_pack_import {
     };
 }
 
+pub(crate) use core_pack_import;
+
 const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::COHERE_RESIDENT_FOOTPRINT,
@@ -2365,6 +2377,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             skeleton_fixture: Some(SkeletonFixtureKind::Wav2Vec2Ctc),
         },
     },
+    crate::models::gigaam::architecture::architecture_descriptor(),
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::NEMOTRON_STREAMING_RESIDENT_FOOTPRINT,
         identity: OpenAsrIdentityContract {
@@ -3530,6 +3543,7 @@ mod tests {
             "cohere-transcribe-v2",
             "moonshine",
             "xasr-zipformer",
+            "gigaam",
             "nemotron-streaming",
             "firered-aed",
         ] {
@@ -3565,6 +3579,10 @@ mod tests {
         for descriptor in OpenAsrArchitectureRegistry::with_builtins().descriptors() {
             let capabilities = descriptor.execution_contract.execution_capabilities;
             assert!(capabilities.supports_cpu());
+            if descriptor.identity.model_architecture == GIGAAM_GGML_ARCHITECTURE_ID {
+                assert_eq!(capabilities, CPU_AND_FULL_DEVICE_EXECUTION);
+                continue;
+            }
             if descriptor.identity.model_architecture == NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID {
                 assert_eq!(
                     capabilities,
@@ -3780,6 +3798,7 @@ mod tests {
             (QWEN3_ASR_GGML_ADAPTER_ID, false, false),
             (PARAKEET_CTC_GGML_ADAPTER_ID, false, false),
             (PARAKEET_TDT_GGML_ADAPTER_ID, false, false),
+            (GIGAAM_GGML_ADAPTER_ID, false, false),
             (NEMOTRON_STREAMING_GGML_ADAPTER_ID, false, true),
             (WAV2VEC2_CTC_GGML_ADAPTER_ID, false, false),
             (XASR_ZIPFORMER_GGML_ADAPTER_ID, false, false),
@@ -3864,6 +3883,11 @@ mod tests {
                 WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 None,
+            ),
+            (
+                GIGAAM_GGML_ARCHITECTURE_ID,
+                SpeakerSegmentationSource::External,
+                Some(true),
             ),
             (
                 NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
@@ -3965,7 +3989,9 @@ mod tests {
                     WordTimestampSource::ForcedAligner
                 } else if matches!(
                     model_architecture,
-                    XASR_ZIPFORMER_GGML_ARCHITECTURE_ID | NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID
+                    GIGAAM_GGML_ARCHITECTURE_ID
+                        | XASR_ZIPFORMER_GGML_ARCHITECTURE_ID
+                        | NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID
                 ) {
                     WordTimestampSource::NativeEmission
                 } else if [
@@ -4128,6 +4154,7 @@ mod tests {
                 WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
+            (GIGAAM_GGML_ARCHITECTURE_ID, AutoGpuPolicy::Never),
             (
                 NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::Never,
@@ -4326,6 +4353,10 @@ mod tests {
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                 },
+            ),
+            (
+                GIGAAM_GGML_ARCHITECTURE_ID,
+                OpenAsrEncoderAttentionSpan::LocalChunked,
             ),
             (
                 NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,

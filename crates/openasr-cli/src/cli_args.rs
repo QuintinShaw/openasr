@@ -122,6 +122,7 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) longform: NativeLongFormCliOptions,
     pub(crate) phrase_bias: PhraseBiasCliOptions,
     pub(crate) rumble: openasr_core::RumbleOptions,
+    pub(crate) gigaam: openasr_core::GigaamOptions,
     pub(crate) language: Option<String>,
     pub(crate) task: Option<TranscriptionTask>,
     /// Non-interactive consent for the auto-pull of a missing model.
@@ -143,6 +144,7 @@ pub(crate) struct BenchSuiteCommandOptions<'a> {
 #[derive(Debug, Clone)]
 pub(crate) struct BatchRunContext<'a> {
     pub(crate) rumble: openasr_core::RumbleOptions,
+    pub(crate) gigaam: openasr_core::GigaamOptions,
     pub(crate) punctuate: bool,
     pub(crate) formats: &'a [ResponseFormat],
     pub(crate) model_id: &'a str,
@@ -255,6 +257,9 @@ pub(crate) struct LanguageTaskCliOptions {
     /// Rumble-2-Flash: retain repetitions (default true).
     #[arg(long,action=clap::ArgAction::Set)]
     pub(crate) verbatim: Option<bool>,
+    /// GigaAM: use the raw head instead of the default end-to-end head.
+    #[arg(long, action = clap::ArgAction::Set, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    pub(crate) gigaam_raw: Option<bool>,
     /// Source language hint (e.g. en, fr, zh). Use `auto` or omit to let the
     /// model detect the language.
     #[arg(long, short = 'l', value_name = "LANG")]
@@ -1300,6 +1305,20 @@ pub(crate) enum ImportCommand {
         #[arg(long)]
         package_id: String,
         /// Runtime tensor quantization for GGUF-backed `.oasr` output (predictor/joint host tensors stay f16/f32).
+        #[arg(long, value_enum, default_value_t = ImportParakeetQuantization::Fp16)]
+        quantization: ImportParakeetQuantization,
+    },
+    /// Import one local GigaAM-v4 CTC or RNN-T source directory into one runtime pack file (`.oasr`).
+    #[command(name = "gigaam")]
+    Gigaam {
+        /// Source directory containing config.json and model.safetensors; RNN-T also requires raw_tokenizer.model and e2e_tokenizer.model.
+        source_root: PathBuf,
+        /// Output path for one runtime pack file (`.oasr`).
+        output_root: PathBuf,
+        /// Model id written to pack metadata (openasr.model.id).
+        #[arg(long)]
+        package_id: String,
+        /// Runtime tensor quantization for GGUF-backed `.oasr` output.
         #[arg(long, value_enum, default_value_t = ImportParakeetQuantization::Fp16)]
         quantization: ImportParakeetQuantization,
     },

@@ -137,6 +137,23 @@ impl StftFramer {
         pad_mode: PadMode,
         window: Vec<f32>,
     ) -> Self {
+        Self::with_plan(
+            win,
+            hop,
+            pad_mode,
+            window,
+            RealFftPlanner::<f32>::new().plan_fft_forward(n_fft),
+        )
+    }
+
+    pub(crate) fn with_plan(
+        win: usize,
+        hop: usize,
+        pad_mode: PadMode,
+        window: Vec<f32>,
+        fft: Arc<dyn RealToComplex<f32>>,
+    ) -> Self {
+        let n_fft = fft.len();
         debug_assert_eq!(window.len(), n_fft, "StftFramer window must be n_fft long");
         Self {
             n_fft,
@@ -144,8 +161,12 @@ impl StftFramer {
             hop,
             pad_mode,
             window,
-            fft: RealFftPlanner::<f32>::new().plan_fft_forward(n_fft),
+            fft,
         }
+    }
+
+    pub(crate) fn window_capacity(&self) -> usize {
+        self.window.capacity()
     }
 
     pub(crate) fn n_fft_bins(&self) -> usize {
@@ -284,6 +305,21 @@ impl StftFramer {
         let pad = self.n_fft / 2;
         let padded = zero_pad(samples, pad);
         self.power_spectrogram_from_centered_pad(padded, n_frames)
+    }
+
+    /// Process a single unpadded frame in caller-owned storage. Streaming
+    /// frontends can reduce each spectrum immediately instead of retaining
+    /// a second, utterance-sized power matrix. The input is overwritten.
+    pub(crate) fn transform_frame(
+        &self,
+        frame: &mut [f32],
+        bins: &mut [realfft::num_complex::Complex32],
+        scratch: &mut [realfft::num_complex::Complex32],
+    ) -> Result<(), realfft::FftError> {
+        for (sample, weight) in frame.iter_mut().zip(&self.window) {
+            *sample *= weight;
+        }
+        self.fft.process_with_scratch(frame, bins, scratch)
     }
 
     /// The caller already supplies both edges (e.g. streaming overlap).

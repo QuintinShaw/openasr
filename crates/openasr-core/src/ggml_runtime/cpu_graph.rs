@@ -2035,8 +2035,17 @@ const GGML_MAX_N_THREADS: usize = 512;
 /// One CPU backend per runner, including scheduler fallbacks. Persistent
 /// sessions can outlive the runner and alternate with transient builders, so
 /// they must share the last successful setting, not snapshot it per graph.
+/// Backend handle used by the shared CPU thread budget. Legacy cached and
+/// scheduler-fallback guards are independently shared; the bounded exclusive
+/// CPU backend is owned inline by its runner and cannot create an Rc control
+/// block, so the budget borrows its raw handle for the builder's lifetime.
+enum CpuThreadTarget {
+    Shared(GgmlBackendGuard),
+    Borrowed(NonNull<c_void>),
+}
+
 struct CpuThreadBudget {
-    cpu: GgmlBackendGuard,
+    cpu: CpuThreadTarget,
     #[cfg(target_os = "macos")]
     accelerators: Vec<GgmlBackendGuard>,
     baseline: Cell<usize>,
@@ -2054,7 +2063,12 @@ impl CpuThreadBudget {
 
     fn apply(&self, threads: usize) -> Result<(), GgmlCpuGraphError> {
         if self.applied.get() != threads {
-            self.cpu.set_n_threads(threads)?;
+            match &self.cpu {
+                CpuThreadTarget::Shared(cpu) => cpu.set_n_threads(threads)?,
+                CpuThreadTarget::Borrowed(raw) => {
+                    backend_set_n_threads(*raw, validate_cpu_thread_count(threads)?)?
+                }
+            }
             #[cfg(test)]
             self.setter_calls.set(self.setter_calls.get() + 1);
             #[cfg(target_os = "macos")]
@@ -2078,14 +2092,14 @@ pub struct GgmlCpuGraphRunner {
     context_bytes: usize,
     backend: GgmlBackendGuard,
     backend_kind: GgmlCpuGraphBackend,
-    backend_name: String,
+    metadata: GgmlRunnerMetadataOwner,
     backend_capabilities: GgmlBackendCapabilities,
     backend_graph_lifecycle: super::backend_graph_lifecycle::BackendGraphLifecycleBinding,
     /// Immutable identity captured from the initialized ggml backend. Request-
     /// local receipt collectors must re-attest its provider-local route on
     /// every compute; full device facts are immutable for this live backend
     /// handle and remain shared here instead of being rebuilt per token.
-    execution_identity: GgmlRunnerExecutionIdentity,
+    bounded_cpu: bool,
     graph_size: usize,
     _scheduler_accel_backends: Vec<GgmlBackendGuard>,
     _scheduler_cpu_fallback: Option<GgmlBackendGuard>,
@@ -2099,14 +2113,88 @@ pub struct GgmlCpuGraphRunner {
     last_persistent_graph_generation: Option<super::GgmlGraphLifecycleGeneration>,
 }
 
+struct GgmlRunnerMetadata {
+    backend_name: String,
+    execution_identity: GgmlRunnerExecutionIdentity,
+}
+
+impl GgmlRunnerMetadata {
+    fn requested_capacity_bytes(&self) -> Result<u64, String> {
+        let mut capacity = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        capacity.add_string(&self.backend_name, "runner backend name")?;
+        capacity.add_string(
+            &self.execution_identity.backend_name,
+            "runner identity backend name",
+        )?;
+        capacity.add_string(
+            &self.execution_identity.actual_stable_device_id,
+            "runner stable device id",
+        )?;
+        let facts = self.execution_identity.actual_device.as_ref();
+        capacity.add_string(&facts.device_type, "runner device type")?;
+        capacity.add_string(&facts.name, "runner device name")?;
+        capacity.add_string(&facts.description, "runner device description")?;
+        if let Some(id) = &facts.provider_device_id {
+            capacity.add_string(id, "runner provider device id")?;
+        }
+        Ok(capacity.finish())
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep admitted runner metadata inline to avoid an unaccounted heap allocation"
+)]
+enum GgmlRunnerMetadataOwner {
+    Legacy(GgmlRunnerMetadata),
+    Admitted(crate::models::system_memory_owner::SystemMemoryOwner<GgmlRunnerMetadata>),
+}
+
+impl std::ops::Deref for GgmlRunnerMetadataOwner {
+    type Target = GgmlRunnerMetadata;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Legacy(value) => value,
+            Self::Admitted(value) => value,
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for GgmlRunnerMetadataOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Legacy(value) => value,
+            Self::Admitted(value) => value,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GgmlRunnerExecutionIdentity {
     actual_provider: ExecutionProvider,
     actual_stable_device_id: String,
-    actual_device: Arc<super::GgmlActualDeviceFacts>,
+    actual_device: GgmlRunnerDeviceFacts,
     backend_name: String,
     scheduler_enabled: bool,
     placement: Option<ExecutionPlacement>,
+}
+
+/// The bounded CPU candidate owns facts inline; legacy persistent sessions
+/// retain their established independently shared Arc lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GgmlRunnerDeviceFacts {
+    Shared(Arc<super::GgmlActualDeviceFacts>),
+    Owned(super::GgmlActualDeviceFacts),
+}
+
+impl AsRef<super::GgmlActualDeviceFacts> for GgmlRunnerDeviceFacts {
+    fn as_ref(&self) -> &super::GgmlActualDeviceFacts {
+        match self {
+            Self::Shared(facts) => facts.as_ref(),
+            Self::Owned(facts) => facts,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2611,6 +2699,7 @@ impl GgmlCpuStepBufferPool {
 }
 
 pub(crate) struct GgmlStaticTensorArena {
+    bounded_cpu: bool,
     context: GgmlContextGuard,
     backend: NonNull<c_void>,
     buffer: Option<GgmlBackendBufferGuard>,
@@ -2988,6 +3077,93 @@ pub(crate) enum GgmlCpuGraphOutputValue {
     I32(Vec<i32>),
 }
 
+/// Graph output declarations use bounded inline storage before spilling to an
+/// admitted host Vec. A spill/growth admits the replacement before releasing
+/// the old storage, so both live buffers are accounted for during the copy.
+const INLINE_GRAPH_OUTPUTS: usize = 64;
+struct AdmittedOutputDeclarations {
+    inline: [usize; INLINE_GRAPH_OUTPUTS],
+    inline_len: usize,
+    entries: Option<crate::models::system_memory_owner::SystemMemoryOwner<Vec<usize>>>,
+}
+impl Default for AdmittedOutputDeclarations {
+    fn default() -> Self {
+        Self {
+            inline: [0; INLINE_GRAPH_OUTPUTS],
+            inline_len: 0,
+            entries: None,
+        }
+    }
+}
+
+impl AdmittedOutputDeclarations {
+    fn contains(&self, address: &usize) -> bool {
+        match &self.entries {
+            Some(entries) => entries.contains(address),
+            None => self.inline[..self.inline_len].contains(address),
+        }
+    }
+
+    fn insert(&mut self, address: usize) -> Result<(), GgmlCpuGraphError> {
+        if self.contains(&address) {
+            return Ok(());
+        }
+        if self.entries.is_none() && self.inline_len < INLINE_GRAPH_OUTPUTS {
+            self.inline[self.inline_len] = address;
+            self.inline_len += 1;
+            return Ok(());
+        }
+        let len = self
+            .entries
+            .as_ref()
+            .map_or(self.inline_len, |entries| entries.len());
+        let capacity = self
+            .entries
+            .as_ref()
+            .map_or(INLINE_GRAPH_OUTPUTS, |entries| entries.capacity());
+        if len == capacity {
+            let next = capacity
+                .checked_mul(2)
+                .ok_or(GgmlCpuGraphError::AllocationFailed)?;
+            let bytes = next
+                .checked_mul(std::mem::size_of::<usize>())
+                .and_then(|n| u64::try_from(n).ok())
+                .ok_or(GgmlCpuGraphError::AllocationFailed)?;
+            let quote = crate::models::system_memory_owner::SystemMemoryAllocationQuote::new(
+                "ggml.graph.output-declarations",
+                bytes,
+                bytes,
+            )
+            .map_err(|e| GgmlCpuGraphError::MemoryAdmission {
+                operation: "graph-output-declarations",
+                reason: e.to_string(),
+            })?;
+            let replacement = crate::models::system_memory_owner::SystemMemoryOwner::try_allocate_transaction(quote, || {
+                let mut values = Vec::new();
+                values.try_reserve_exact(next).map_err(|_| GgmlCpuGraphError::AllocationFailed)?;
+                if let Some(old) = &self.entries { values.extend_from_slice(old); }
+                else { values.extend_from_slice(&self.inline[..self.inline_len]); }
+                let actual = values.capacity().checked_mul(std::mem::size_of::<usize>())
+                    .and_then(|n| u64::try_from(n).ok()).ok_or(GgmlCpuGraphError::AllocationFailed)?;
+                Ok(crate::models::system_memory_owner::SystemMemoryAllocationOutcome::new(values, actual, actual))
+            }).map_err(|error| match error {
+                crate::models::system_memory_owner::SystemMemoryAllocationTransactionError::Allocation(error) => error,
+                crate::models::system_memory_owner::SystemMemoryAllocationTransactionError::Capacity(error) => GgmlCpuGraphError::MemoryAdmission { operation: "graph-output-declarations", reason: error.to_string() },
+            })?;
+            self.entries = Some(replacement);
+        }
+        let entries = self
+            .entries
+            .as_mut()
+            .ok_or(GgmlCpuGraphError::AllocationFailed)?;
+        if entries.len() >= entries.capacity() {
+            return Err(GgmlCpuGraphError::AllocationFailed);
+        }
+        entries.push(address);
+        Ok(())
+    }
+}
+
 pub(crate) struct GgmlCpuGraphBuilder<'a> {
     scheduler_planned_threads: usize,
     cpu_threads: Option<Rc<CpuThreadBudget>>,
@@ -2995,12 +3171,12 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     backend: NonNull<c_void>,
     backend_kind: GgmlCpuGraphBackend,
     backend_capabilities: GgmlBackendCapabilities,
-    runner_identity: GgmlRunnerExecutionIdentity,
+    runner_identity: std::borrow::Cow<'a, GgmlRunnerExecutionIdentity>,
     backend_graph_lifecycle: super::backend_graph_lifecycle::BackendGraphLifecycleBinding,
     scheduler: Option<NonNull<c_void>>,
     scheduler_memory_owner: Option<GgmlSchedulerMemoryOwner>,
     scheduler_graph_lifetime: Option<GgmlSchedulerGraphLifetime>,
-    backend_private_memory_owner: GgmlBackendPrivateLeaseOwner,
+    backend_private_memory_owner: GgmlBuilderPrivateLeaseOwner<'a>,
     graph_size: usize,
     buffer: Option<GgmlBackendBufferGuard>,
     graph_allocator: Option<GgmlGraphAllocatorGuard>,
@@ -3025,7 +3201,7 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     /// Tensor identities explicitly marked with `set_output`. Readback only
     /// accepts declarations from this set; ggml's raw tensor flag alone is not
     /// enough because it cannot prove this builder owns the tensor.
-    declared_output_tensors: HashSet<usize>,
+    declared_output_tensors: AdmittedOutputDeclarations,
     /// A failed graph may already have committed `cpy`/`set_rows` nodes into
     /// resident model state. Never execute or upload through that graph again:
     /// its owner must drop it and rebuild a fresh session. Backend handles are
@@ -3036,6 +3212,7 @@ pub(crate) struct GgmlCpuGraphBuilder<'a> {
     /// the backend pool high water. The committed lease lives on the cached
     /// backend owner; later fresh-graph builders reuse that row instead of
     /// admitting another native-memory owner per compute.
+    validate_direct_device_ops: bool,
     direct_graph_private_prepared: bool,
     direct_graph_private_pending: Vec<NativeBackendPrivateMemoryLease>,
     /// Stable process-local identity used by request collectors to count this
@@ -3258,7 +3435,128 @@ impl Drop for GgmlSchedulerGraphLifetime {
 }
 
 impl GgmlCpuGraphRunner {
+    /// Count backend high-water deltas once and reconcile against live CPU stats.
+    #[allow(dead_code)] // The GigaAM consumer remains behind its integration sentinel.
+    pub(crate) fn add_cpu_graph_cache_weight(
+        &self,
+        weight: &mut crate::models::system_memory_owner::NestedHostCacheWeight,
+    ) -> Result<(), String> {
+        if self.backend_kind != GgmlCpuGraphBackend::Cpu {
+            return Err("CPU cache weight requires a CPU runner".into());
+        }
+        self.add_direct_graph_cache_weight(weight)
+    }
+
+    /// The host cache counts UMA once. Dedicated VRAM stays charged to the
+    /// device broker via the arena, graph buffer and backend-private leases.
+    pub(crate) fn add_direct_graph_cache_weight(
+        &self,
+        weight: &mut crate::models::system_memory_owner::NestedHostCacheWeight,
+    ) -> Result<(), String> {
+        if self.scheduler.is_some()
+            || (self.backend_kind.is_gpu_class()
+                && !matches!(self.metadata, GgmlRunnerMetadataOwner::Admitted(_)))
+        {
+            return Err("cache weight requires a direct, admitted device runner".into());
+        }
+        let leases = self
+            .backend
+            .private_memory_leases()
+            .try_borrow()
+            .map_err(|_| "backend private leases are borrowed".to_string())?;
+        let workspace = NativeBackendPrivateMemoryLease::committed_host_bytes(&leases)?;
+        if self.backend_kind == GgmlCpuGraphBackend::Cpu {
+            let abi = unsafe { BackendMemoryAbi::from_backend(self.backend.raw.as_ptr()) }
+                .map_err(|e| format!("CPU backend memory ABI unavailable: {e}"))?;
+            let stats = abi
+                .single_cpu_stats_on_stack()
+                .map_err(|e| format!("CPU backend memory stats unavailable: {e}"))?;
+            if stats.backend_owned_workspace_bytes != workspace {
+                return Err("CPU backend workspace lacks an admitted cache-weight lease".into());
+            }
+        }
+        weight.add_committed_bytes(workspace)?;
+        if let GgmlBackendGuardOwnership::ExclusiveCpu { init_memory, .. } = &self.backend.ownership
+        {
+            weight.add_owner(init_memory)?;
+        }
+        if let GgmlRunnerMetadataOwner::Admitted(metadata) = &self.metadata {
+            weight.add_owner(metadata)?;
+        }
+        if let Some(context) = &self.context {
+            weight.add_owner(&context._system_memory)?;
+        }
+        if let Some(buffer) = &self.cpu_step_buffer_pool.buffer {
+            buffer.add_host_cache_weight(weight)?;
+        }
+        Ok(())
+    }
+
+    /// Measures the runner's currently allocated Rust String/Vec payload
+    /// capacities. This intentionally excludes native allocations with their
+    /// own leases, Rc/Arc allocation blocks, and clones in live graph builders;
+    /// it is not a complete runner construction quote. Shared Arc facts must
+    /// be counted once, not once per graph clone.
+    #[allow(dead_code)] // The GigaAM owner using this seam remains behind its sentinel.
+    pub(crate) fn requested_host_container_capacity_bytes(&self) -> Result<u64, String> {
+        let mut capacity = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        capacity.add(self.metadata.requested_capacity_bytes()?, "runner metadata")?;
+        capacity.add_vec(&self._scheduler_accel_backends, "runner accelerator guards")?;
+        Ok(capacity.finish())
+    }
+
     pub fn new(config: GgmlCpuGraphConfig) -> Result<Self, GgmlCpuGraphError> {
+        Self::new_inner(config, false)
+    }
+
+    /// Exclusive CPU candidate with separately admitted backend, metadata,
+    /// native buffers, workspace growth and synchronous execution scratch.
+    #[allow(dead_code)] // GigaAM remains behind its compilation sentinel.
+    pub(crate) fn new_bounded_cpu(config: GgmlCpuGraphConfig) -> Result<Self, GgmlCpuGraphError> {
+        if !matches!(config.backend, GgmlCpuGraphBackend::Cpu) || config.use_scheduler {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "bounded CPU runner requires CPU without scheduler",
+            });
+        }
+        Self::new_inner(config, true)
+    }
+
+    /// Direct devices use the shared chunked buffer and GRAPH_PRIVATE gates,
+    /// never CPU workspace or CPU buffer-control quotes.
+    pub(crate) fn new_bounded_direct(
+        config: GgmlCpuGraphConfig,
+    ) -> Result<Self, GgmlCpuGraphError> {
+        if config.backend == GgmlCpuGraphBackend::Cpu {
+            return Self::new_bounded_cpu(config);
+        }
+        let exact_device = crate::models::native_execution_services::current_execution_lane()
+            .is_some_and(|lane| {
+                let preference = lane.request_backend_preference();
+                lane.backend() == config.backend
+                    && lane.placement() == ExecutionPlacement::FullDevice
+                    && matches!(preference, RequestBackendPreference::Exact(_))
+                    && request_backend_override() == Some(preference)
+            });
+        if config.use_scheduler || !exact_device {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "bounded device runner requires an unscheduled accelerator route",
+            });
+        }
+        if crate::models::native_execution_services::current_native_execution_memory_broker()
+            .is_none()
+        {
+            return Err(memory_admission_failure(
+                "direct-device/broker",
+                "missing execution memory broker",
+            ));
+        }
+        Self::new_inner(config, true)
+    }
+
+    fn new_inner(
+        config: GgmlCpuGraphConfig,
+        bounded_name: bool,
+    ) -> Result<Self, GgmlCpuGraphError> {
         if config.context_bytes == 0 {
             return Err(GgmlCpuGraphError::InvalidContextBytes);
         }
@@ -3283,6 +3581,7 @@ impl GgmlCpuGraphRunner {
         let use_scheduler = config.use_scheduler && scheduler_allows_cpu;
 
         let backend = match config.backend {
+            GgmlCpuGraphBackend::Cpu if bounded_name => GgmlBackendGuard::exclusive_cpu()?,
             GgmlCpuGraphBackend::Cpu => GgmlBackendGuard::cpu()?,
             GgmlCpuGraphBackend::Metal => GgmlBackendGuard::metal()?,
             GgmlCpuGraphBackend::Gpu => GgmlBackendGuard::gpu()?,
@@ -3308,16 +3607,33 @@ impl GgmlCpuGraphRunner {
         {
             scheduler_cpu_fallback = Some(GgmlBackendGuard::cpu()?);
         }
-        let cpu_threads = if let Some(cpu) = scheduler_cpu_fallback
+        let cpu_threads = if bounded_name && config.backend == GgmlCpuGraphBackend::Cpu {
+            let baseline = config.n_threads.unwrap_or(GGML_DEFAULT_N_THREADS);
+            validate_cpu_thread_count(baseline)?;
+            let budget = Rc::new(CpuThreadBudget {
+                cpu: CpuThreadTarget::Borrowed(backend.raw),
+                #[cfg(target_os = "macos")]
+                accelerators: Vec::new(),
+                baseline: Cell::new(baseline),
+                applied: Cell::new(0),
+                #[cfg(test)]
+                setter_calls: Cell::new(0),
+            });
+            budget.apply_for_compute()?;
+            Some(budget)
+        } else if let Some(cpu) = scheduler_cpu_fallback
             .as_ref()
             .or_else(|| (config.backend == GgmlCpuGraphBackend::Cpu).then_some(&backend))
         {
             let baseline = config.n_threads.unwrap_or(GGML_DEFAULT_N_THREADS);
             validate_cpu_thread_count(baseline)?;
             let budget = Rc::new(CpuThreadBudget {
-                cpu: cpu.clone(),
+                cpu: CpuThreadTarget::Shared(cpu.try_clone_shared()?),
                 #[cfg(target_os = "macos")]
-                accelerators: scheduler_accel_backends.clone(),
+                accelerators: scheduler_accel_backends
+                    .iter()
+                    .map(GgmlBackendGuard::try_clone_shared)
+                    .collect::<Result<Vec<_>, _>>()?,
                 baseline: Cell::new(baseline),
                 applied: Cell::new(GGML_DEFAULT_N_THREADS),
                 #[cfg(test)]
@@ -3340,21 +3656,79 @@ impl GgmlCpuGraphRunner {
             None
         };
 
-        let backend_name = backend.name();
+        let construct_metadata = || -> Result<GgmlRunnerMetadata, GgmlCpuGraphError> {
+            #[cfg(test)]
+            if bounded_name {
+                TEST_BOUNDED_CPU_METADATA_BUILDS.with(|count| count.set(count.get() + 1));
+            }
+            let backend_name = if bounded_name {
+                let raw = unsafe { ffi::ggml_backend_name(backend.raw.as_ptr()) };
+                // SAFETY: ggml backend name is a live, NUL-terminated C string.
+                unsafe { bounded_cpu_backend_name(raw) }?
+            } else {
+                backend.name()
+            };
+            let (actual_provider, actual_stable_id, actual_device) =
+                backend_actual_device_facts(backend.raw, bounded_name.then_some(config.backend))?;
+            let execution_identity = GgmlRunnerExecutionIdentity {
+                actual_provider,
+                actual_stable_device_id: actual_stable_id,
+                actual_device: if bounded_name {
+                    GgmlRunnerDeviceFacts::Owned(actual_device)
+                } else {
+                    GgmlRunnerDeviceFacts::Shared(Arc::new(actual_device))
+                },
+                backend_name: backend_name.clone(),
+                scheduler_enabled: scheduler.is_some(),
+                placement: execution_placement,
+            };
+            Ok(GgmlRunnerMetadata {
+                backend_name,
+                execution_identity,
+            })
+        };
+        let metadata = if bounded_name {
+            use crate::models::system_memory_owner::{
+                SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
+                SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+            };
+            // Two <=384-byte lossy backend names; two <=512-byte device
+            // names; one <=1024-byte description; one <=512-byte ID; and
+            // <=64 bytes for the type. Provider name folding temporarily
+            // needs <=512 bytes before the second device-name copy exists,
+            // so that allowance covers the transient too. Actual capacities
+            // are reconciled and held by this metadata owner.
+            const METADATA_QUOTE: u64 = 2 * 384 + 2 * 512 + 1024 + 512 + 64;
+            let quote =
+                SystemMemoryAllocationQuote::new("ggml.cpu.runner-metadata", METADATA_QUOTE, 0)
+                    .map_err(|e| {
+                        memory_admission_failure("cpu-runner-metadata/quote", e.to_string())
+                    })?;
+            let admitted = SystemMemoryOwner::try_allocate_transaction(quote, || {
+                let metadata = construct_metadata()?;
+                let actual = metadata
+                    .requested_capacity_bytes()
+                    .map_err(|e| memory_admission_failure("cpu-runner-metadata/measure", e))?;
+                Ok::<_, GgmlCpuGraphError>(SystemMemoryAllocationOutcome::new(
+                    metadata, actual, actual,
+                ))
+            })
+            .map_err(|e| match e {
+                SystemMemoryAllocationTransactionError::Allocation(error) => error,
+                SystemMemoryAllocationTransactionError::Capacity(error) => {
+                    memory_admission_failure("cpu-runner-metadata/admit", error.to_string())
+                }
+            })?;
+            GgmlRunnerMetadataOwner::Admitted(admitted)
+        } else {
+            GgmlRunnerMetadataOwner::Legacy(construct_metadata()?)
+        };
+        let backend_name = &metadata.backend_name;
+        let execution_identity = &metadata.execution_identity;
         let exact_request = matches!(
             request_backend_override(),
             Some(RequestBackendPreference::Exact(_))
         );
-        let (actual_provider, actual_stable_id, actual_device) =
-            backend_actual_device_facts(backend.raw)?;
-        let execution_identity = GgmlRunnerExecutionIdentity {
-            actual_provider,
-            actual_stable_device_id: actual_stable_id,
-            actual_device: Arc::new(actual_device),
-            backend_name: backend_name.clone(),
-            scheduler_enabled: scheduler.is_some(),
-            placement: execution_placement,
-        };
         crate::models::native_execution_services::attest_current_exact_accelerated_backend(
             config.backend,
             execution_identity.actual_provider,
@@ -3370,7 +3744,7 @@ impl GgmlCpuGraphRunner {
             crate::models::native_execution_services::record_current_execution_backend_observation(
                 backend.raw.as_ptr() as usize,
                 config.backend,
-                &backend_name,
+                backend_name,
                 execution_identity.actual_provider,
                 &execution_identity.actual_stable_device_id,
                 execution_identity.actual_device.as_ref(),
@@ -3385,7 +3759,7 @@ impl GgmlCpuGraphRunner {
                 );
             }
         }
-        let backend_capabilities = GgmlBackendCapabilities::resolve(config.backend, &backend_name)
+        let backend_capabilities = GgmlBackendCapabilities::resolve(config.backend, backend_name)
             .with_native_argmax_first_op(native_argmax_first_op_supported_by_guard(&backend));
         // SAFETY: the binding contains only a static backend-registry function
         // pointer and every builder that receives it is lifetime-bound to this
@@ -3399,10 +3773,10 @@ impl GgmlCpuGraphRunner {
             cpu_threads,
             backend,
             backend_kind: config.backend,
-            backend_name,
+            metadata,
             backend_capabilities,
             backend_graph_lifecycle,
-            execution_identity,
+            bounded_cpu: bounded_name && config.backend == GgmlCpuGraphBackend::Cpu,
             graph_size: config.graph_size,
             _scheduler_accel_backends: scheduler_accel_backends,
             _scheduler_cpu_fallback: scheduler_cpu_fallback,
@@ -3480,7 +3854,7 @@ impl GgmlCpuGraphRunner {
     /// no raw provider-name accessor; executable decisions must use typed
     /// capabilities so platform spelling cannot leak back into graph policy.
     pub(crate) fn backend_label(&self) -> String {
-        format!("{:?}:{}", self.backend_kind, self.backend_name)
+        format!("{:?}:{}", self.backend_kind, self.metadata.backend_name)
     }
 
     pub(crate) fn uses_scheduler(&self) -> bool {
@@ -3617,19 +3991,15 @@ impl GgmlCpuGraphRunner {
         self.context = None;
     }
 
-    fn ensure_runner_graph_context(&mut self) {
+    fn ensure_runner_graph_context(&mut self) -> Result<(), GgmlCpuGraphError> {
         if self.context.is_none() {
-            self.context = Some(
-                GgmlContextGuard::new(self.context_bytes, "ggml.runner-context").unwrap_or_else(
-                    |error| {
-                        panic!(
-                            "failed to restore parked runner graph context ({} bytes): {error}",
-                            self.context_bytes
-                        )
-                    },
-                ),
-            );
+            self.context = Some(GgmlContextGuard::new_for_backend(
+                self.bounded_cpu.then_some(self.backend.raw),
+                self.context_bytes,
+                "ggml.runner-context",
+            )?);
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -3641,17 +4011,31 @@ impl GgmlCpuGraphRunner {
     }
 
     pub(crate) fn start_graph(&mut self) -> GgmlCpuGraphBuilder<'_> {
-        self.start_transient_graph(false)
+        self.try_start_graph().unwrap_or_else(|error| {
+            panic!("failed to restore parked runner graph context: {error}")
+        })
+    }
+
+    /// Fallible graph startup for callers that must reject low-memory requests
+    /// without a process panic. Legacy callers retain `start_graph` behavior.
+    pub(crate) fn try_start_graph(&mut self) -> Result<GgmlCpuGraphBuilder<'_>, GgmlCpuGraphError> {
+        self.try_start_transient_graph(false)
     }
 
     /// Only the backing allocation survives a step. Graph, inputs (including
     /// the full host KV prefix), and selection evidence are rebuilt each time.
     /// The caller must release the pool when the decode session ends.
     pub(crate) fn start_fresh_decode_step(&mut self) -> GgmlCpuGraphBuilder<'_> {
-        self.start_transient_graph(true)
+        self.try_start_transient_graph(true)
+            .unwrap_or_else(|error| {
+                panic!("failed to restore parked runner graph context: {error}")
+            })
     }
 
-    fn start_transient_graph(&mut self, decode_step: bool) -> GgmlCpuGraphBuilder<'_> {
+    fn try_start_transient_graph(
+        &mut self,
+        decode_step: bool,
+    ) -> Result<GgmlCpuGraphBuilder<'_>, GgmlCpuGraphError> {
         if let Some(scheduler) = self.scheduler.as_ref() {
             // `ggml_reset` discards the old graph metadata. Detach any
             // scheduler-owned tensor bindings first, while that graph and the
@@ -3659,11 +4043,11 @@ impl GgmlCpuGraphRunner {
             unsafe { ffi::ggml_backend_sched_reset(scheduler.raw.as_ptr()) };
             scheduler.memory_owner.active_graph_address.set(None);
         }
-        self.ensure_runner_graph_context();
+        self.ensure_runner_graph_context()?;
         let context_raw = self
             .context
             .as_ref()
-            .expect("runner graph context installed for start_graph")
+            .ok_or(GgmlCpuGraphError::AllocationFailed)?
             .raw;
         unsafe { ffi::ggml_reset(context_raw.as_ptr()) };
         let scheduler = self.scheduler.as_ref().map(|scheduler| scheduler.raw);
@@ -3685,8 +4069,9 @@ impl GgmlCpuGraphRunner {
             && (self.backend_kind == GgmlCpuGraphBackend::Cpu
                 || (decode_step && self.backend_kind == GgmlCpuGraphBackend::Metal)))
             .then_some(&mut self.cpu_step_buffer_pool);
-        let lifecycle = super::current_graph_lifecycle_collector()
-            .map(|collector| GgmlGraphLifecycleState::created(&self.execution_identity, collector));
+        let lifecycle = super::current_graph_lifecycle_collector().map(|collector| {
+            GgmlGraphLifecycleState::created(&self.metadata.execution_identity, collector)
+        });
         if let Some(lifecycle) = lifecycle.as_ref() {
             if let Some(previous) = self
                 .last_transient_graph_generation
@@ -3697,19 +4082,19 @@ impl GgmlCpuGraphRunner {
             }
             self.last_transient_graph_generation = Some(lifecycle.observed_generation());
         }
-        GgmlCpuGraphBuilder {
+        Ok(GgmlCpuGraphBuilder {
             scheduler_planned_threads: 0,
             cpu_threads: self.cpu_threads.clone(),
             context: context_raw,
             backend: self.backend.raw,
             backend_kind: self.backend_kind,
             backend_capabilities: self.backend_capabilities,
-            runner_identity: self.execution_identity.clone(),
+            runner_identity: std::borrow::Cow::Borrowed(&self.metadata.execution_identity),
             backend_graph_lifecycle: self.backend_graph_lifecycle,
             scheduler,
             scheduler_memory_owner,
             scheduler_graph_lifetime,
-            backend_private_memory_owner: Rc::clone(&self.backend.private_memory_leases),
+            backend_private_memory_owner: self.backend.builder_private_memory_owner(),
             graph_size: self.graph_size,
             buffer: None,
             graph_allocator: None,
@@ -3718,8 +4103,10 @@ impl GgmlCpuGraphRunner {
             frozen: false,
             prepared_graph: None,
             side_effect_roots: Vec::new(),
-            declared_output_tensors: HashSet::new(),
+            declared_output_tensors: AdmittedOutputDeclarations::default(),
             poisoned_after_failed_compute: false,
+            validate_direct_device_ops: self.backend_kind.is_gpu_class()
+                && matches!(self.metadata, GgmlRunnerMetadataOwner::Admitted(_)),
             direct_graph_private_prepared: false,
             direct_graph_private_pending: Vec::new(),
             execution_graph_id: NEXT_EXECUTION_GRAPH_ID.fetch_add(1, Ordering::Relaxed),
@@ -3729,7 +4116,7 @@ impl GgmlCpuGraphRunner {
             after_compute_memory_probed: false,
             lifecycle,
             _runner_borrow: PhantomData,
-        }
+        })
     }
 
     /// Releases the CPU per-token grow-to-fit step buffer at decode-session
@@ -3885,6 +4272,7 @@ impl GgmlCpuGraphRunner {
         GgmlStaticTensorArena::new(
             context_bytes,
             self.backend.raw,
+            self.bounded_cpu,
             self.backend_kind.is_gpu_class() && self.scheduler.is_none(),
             usage,
         )
@@ -3926,6 +4314,11 @@ impl GgmlCpuGraphRunner {
         graph_size: usize,
         rebuild_reason: Option<super::GgmlGraphRebuildReason>,
     ) -> Result<GgmlPersistentGraphSession, GgmlCpuGraphError> {
+        if matches!(self.metadata, GgmlRunnerMetadataOwner::Admitted(_)) {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "bounded runner forbids independent persistent sessions",
+            });
+        }
         if context_bytes == 0 {
             return Err(GgmlCpuGraphError::InvalidContextBytes);
         }
@@ -3936,8 +4329,9 @@ impl GgmlCpuGraphRunner {
         // start_graph buffer first so PeakWorkingSet never holds both.
         self.park_idle_runner_graph_context();
         let context = GgmlContextGuard::new(context_bytes, "ggml.persistent-graph-context")?;
-        let lifecycle = super::current_graph_lifecycle_collector()
-            .map(|collector| GgmlGraphLifecycleState::created(&self.execution_identity, collector));
+        let lifecycle = super::current_graph_lifecycle_collector().map(|collector| {
+            GgmlGraphLifecycleState::created(&self.metadata.execution_identity, collector)
+        });
         if let Some(lifecycle) = lifecycle.as_ref() {
             if let (Some(previous), Some(reason)) = (
                 self.last_persistent_graph_generation
@@ -3956,7 +4350,7 @@ impl GgmlCpuGraphRunner {
             backend: self.backend.raw,
             backend_kind: self.backend_kind,
             backend_capabilities: self.backend_capabilities,
-            runner_identity: self.execution_identity.clone(),
+            runner_identity: std::borrow::Cow::Owned(self.metadata.execution_identity.clone()),
             backend_graph_lifecycle: self.backend_graph_lifecycle,
             scheduler: self.scheduler.as_ref().map(|scheduler| scheduler.raw),
             scheduler_memory_owner: self
@@ -3970,7 +4364,9 @@ impl GgmlCpuGraphRunner {
                     graph: None,
                 }
             }),
-            backend_private_memory_owner: Rc::clone(&self.backend.private_memory_leases),
+            backend_private_memory_owner: GgmlBuilderPrivateLeaseOwner::Shared(
+                self.backend.shared_private_memory_leases()?,
+            ),
             graph_size,
             buffer: None,
             graph_allocator: None,
@@ -3982,8 +4378,10 @@ impl GgmlCpuGraphRunner {
             frozen: false,
             prepared_graph: None,
             side_effect_roots: Vec::new(),
-            declared_output_tensors: HashSet::new(),
+            declared_output_tensors: AdmittedOutputDeclarations::default(),
             poisoned_after_failed_compute: false,
+            validate_direct_device_ops: self.backend_kind.is_gpu_class()
+                && matches!(self.metadata, GgmlRunnerMetadataOwner::Admitted(_)),
             direct_graph_private_prepared: false,
             direct_graph_private_pending: Vec::new(),
             execution_graph_id: NEXT_EXECUTION_GRAPH_ID.fetch_add(1, Ordering::Relaxed),
@@ -3998,9 +4396,17 @@ impl GgmlCpuGraphRunner {
             builder,
             _context: context,
             _scheduler: self.scheduler.clone(),
-            _backend: self.backend.clone(),
-            _scheduler_accel_backends: self._scheduler_accel_backends.clone(),
-            _scheduler_cpu_fallback: self._scheduler_cpu_fallback.clone(),
+            _backend: self.backend.try_clone_shared()?,
+            _scheduler_accel_backends: self
+                ._scheduler_accel_backends
+                .iter()
+                .map(GgmlBackendGuard::try_clone_shared)
+                .collect::<Result<Vec<_>, _>>()?,
+            _scheduler_cpu_fallback: self
+                ._scheduler_cpu_fallback
+                .as_ref()
+                .map(GgmlBackendGuard::try_clone_shared)
+                .transpose()?,
         })
     }
 
@@ -4267,9 +4673,30 @@ impl GgmlLoadedWeightContext {
 }
 
 impl GgmlStaticTensorArena {
+    /// Candidate actors use this while both owners are alive to prevent
+    /// binding one backend's static tensors to a different runner.
+    #[allow(dead_code)] // The GigaAM consumer remains behind its integration sentinel.
+    pub(crate) fn belongs_to_runner(&self, runner: &GgmlCpuGraphRunner) -> bool {
+        self.backend == runner.backend.raw
+    }
+
+    /// Add arena-owned broker leases, without making another reservation.
+    #[allow(dead_code)] // The GigaAM consumer remains behind its integration sentinel.
+    pub(crate) fn add_host_cache_weight(
+        &self,
+        weight: &mut crate::models::system_memory_owner::NestedHostCacheWeight,
+    ) -> Result<(), String> {
+        weight.add_owner(&self.context._system_memory)?;
+        if let Some(buffer) = &self.buffer {
+            buffer.add_host_cache_weight(weight)?;
+        }
+        Ok(())
+    }
+
     fn new(
         context_bytes: usize,
         backend: NonNull<c_void>,
+        bounded_cpu: bool,
         require_direct_matmul_weight_support: bool,
         usage: GgmlStaticTensorArenaUsage,
     ) -> Result<Self, GgmlCpuGraphError> {
@@ -4277,7 +4704,12 @@ impl GgmlStaticTensorArena {
             return Err(GgmlCpuGraphError::InvalidContextBytes);
         }
         Ok(Self {
-            context: GgmlContextGuard::new(context_bytes, "ggml.static-tensor-arena-context")?,
+            bounded_cpu,
+            context: GgmlContextGuard::new_for_backend(
+                bounded_cpu.then_some(backend),
+                context_bytes,
+                "ggml.static-tensor-arena-context",
+            )?,
             backend,
             buffer: None,
             require_direct_matmul_weight_support,
@@ -5056,6 +5488,28 @@ impl GgmlStaticTensorArena {
 
     fn ensure_backend_buffer(&mut self) -> Result<(), GgmlCpuGraphError> {
         if self.buffer.is_none() {
+            if self.bounded_cpu {
+                let buft = NonNull::new(unsafe {
+                    ffi::ggml_backend_get_default_buffer_type(self.backend.as_ptr())
+                })
+                .ok_or_else(|| backend_buffer_allocation_failure("bounded CPU arena"))?;
+                let size = measure_direct_cpu_buffer(self.context.raw, buft)?;
+                let buffer = GgmlBackendBufferGuard::allocate_sized(
+                    buft,
+                    self.backend,
+                    size,
+                    None,
+                    true,
+                    Some(self.usage),
+                )?;
+                bind_unallocated_context_tensors(
+                    self.context.raw,
+                    buffer.raw(),
+                    "cpu-arena-buffer",
+                )?;
+                self.buffer = Some(buffer);
+                return Ok(());
+            }
             self.buffer = Some(GgmlBackendBufferGuard::allocate_with_usage(
                 self.context.raw,
                 self.backend,
@@ -5143,6 +5597,36 @@ impl GgmlStaticTensorArena {
         }
         Ok(())
     }
+}
+
+// ggml_calc_conv_output_size evaluates 2 * padding as C int before
+// widening; reject overflow before crossing the FFI boundary.
+fn checked_f32_im2col_axis(
+    n: usize,
+    k: usize,
+    stride: usize,
+    padding: usize,
+    dilation: usize,
+) -> Option<usize> {
+    if n == 0
+        || k == 0
+        || stride == 0
+        || dilation == 0
+        || stride > i32::MAX as usize
+        || dilation > i32::MAX as usize
+        || padding > (i32::MAX as usize) / 2
+    {
+        return None;
+    }
+    let padded = n.checked_add(padding.checked_mul(2)?)?;
+    let effective = dilation.checked_mul(k.checked_sub(1)?)?.checked_add(1)?;
+    if padded > i64::MAX as usize || effective > i64::MAX as usize {
+        return None;
+    }
+    padded
+        .checked_sub(effective)?
+        .checked_div(stride)?
+        .checked_add(1)
 }
 
 impl<'a> GgmlCpuGraphBuilder<'a> {
@@ -5395,9 +5879,9 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         tensor: GgmlCpuTensor<'a>,
     ) -> Result<(), GgmlCpuGraphError> {
         self.ensure_can_extend_graph("ggml_set_output")?;
-        self.preserve_output_storage(tensor);
         self.declared_output_tensors
-            .insert(tensor.raw.as_ptr() as usize);
+            .insert(tensor.raw.as_ptr() as usize)?;
+        self.preserve_output_storage(tensor);
         Ok(())
     }
 
@@ -5638,6 +6122,37 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         precision: GgmlMatmulPrecision,
     ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
         self.mul_mat_impl(lhs, rhs, precision == GgmlMatmulPrecision::F32)
+    }
+
+    /// Request F32 accumulation and F32 RHS precision for contiguous F32,
+    /// F16, Q8_0, or Q4_K weights. Backends that ignore the request are not covered.
+    pub(crate) fn mul_mat_with_f32_rhs(
+        &self,
+        lhs: GgmlCpuTensor<'a>,
+        rhs: GgmlCpuTensor<'a>,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_tensor_type_in(
+            lhs,
+            &[
+                ffi::GGML_TYPE_F32,
+                ffi::GGML_TYPE_F16,
+                ffi::GGML_TYPE_Q8_0,
+                ffi::GGML_TYPE_Q4_K,
+            ],
+            "precise matmul LHS",
+        )?;
+        self.ensure_tensor_type(rhs, ffi::GGML_TYPE_F32, "precise matmul RHS")?;
+        // Some CPU kernels assert on a strided innermost axis. Keep this opt-in
+        // surface narrower than generic mul_mat and reject unsupported layouts.
+        self.ensure_tensor_contiguous(lhs, "precise matmul LHS")?;
+        self.ensure_tensor_contiguous(rhs, "precise matmul RHS")?;
+        let result = self.mul_mat_impl(lhs, rhs, true)?;
+        if !unsafe { ffi::ggml_prec_set_src(result.raw.as_ptr(), ffi::GGML_PREC_F32, 1) } {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "backend matmul does not accept RHS precision request",
+            });
+        }
+        Ok(result)
     }
 
     /// Preserve the F32 activation range on both sides of an F16 matmul.
@@ -6429,6 +6944,73 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             unsafe { ffi::ggml_pad(self.context.as_ptr(), tensor.raw.as_ptr(), extra, 0, 0, 0) },
             "zero-pad first axis",
         )
+    }
+
+    /// Extract contiguous 2-D convolution patches without narrowing F32 data.
+    pub(crate) fn im2col_2d_f32(
+        &self,
+        kernel: GgmlCpuTensor<'a>,
+        src: GgmlCpuTensor<'a>,
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("F32 2-D patches")?;
+        self.ensure_tensor_type(kernel, ffi::GGML_TYPE_F32, "F32 2-D patch kernel")?;
+        self.ensure_tensor_type(src, ffi::GGML_TYPE_F32, "F32 2-D patch input")?;
+        self.ensure_tensor_contiguous(kernel, "F32 2-D patch kernel")?;
+        self.ensure_tensor_contiguous(src, "F32 2-D patch input")?;
+        let [kw, kh, ic, oc] = self.tensor_shape_4d(kernel)?;
+        let [width, height, channels, batch] = self.tensor_shape_4d(src)?;
+        if kw == 0
+            || kh == 0
+            || ic == 0
+            || oc == 0
+            || channels != ic
+            || batch == 0
+            || stride.contains(&0)
+            || dilation.contains(&0)
+        {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "invalid F32 2-D patch shape",
+            });
+        }
+        let ow = checked_f32_im2col_axis(width, kw, stride[0], padding[0], dilation[0]).ok_or(
+            GgmlCpuGraphError::UnsupportedInputs {
+                reason: "invalid F32 2-D patch width",
+            },
+        )?;
+        let oh = checked_f32_im2col_axis(height, kh, stride[1], padding[1], dilation[1]).ok_or(
+            GgmlCpuGraphError::UnsupportedInputs {
+                reason: "invalid F32 2-D patch height",
+            },
+        )?;
+        kw.checked_mul(kh)
+            .and_then(|v| v.checked_mul(ic))
+            .and_then(|v| v.checked_mul(ow))
+            .and_then(|v| v.checked_mul(oh))
+            .and_then(|v| v.checked_mul(batch))
+            .and_then(|v| v.checked_mul(4))
+            .filter(|v| *v <= isize::MAX as usize)
+            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "F32 2-D patch size overflow",
+            })?;
+        let raw = unsafe {
+            ffi::ggml_im2col(
+                self.context.as_ptr(),
+                kernel.raw.as_ptr(),
+                src.raw.as_ptr(),
+                Self::conv_stride(stride[0])?,
+                Self::conv_stride(stride[1])?,
+                Self::conv_padding(padding[0])?,
+                Self::conv_padding(padding[1])?,
+                Self::conv_dilation(dilation[0])?,
+                Self::conv_dilation(dilation[1])?,
+                true,
+                ffi::GGML_TYPE_F32,
+            )
+        };
+        self.new_tensor_checked(raw, "F32 2-D patches")
     }
 
     /// A 3x3 single-channel patch has nine coefficients. Zero-padding that dot
@@ -8254,13 +8836,34 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         &mut self,
         graph: NonNull<c_void>,
     ) -> Result<(), GgmlCpuGraphError> {
+        let bounded_cpu = matches!(
+            self.backend_private_memory_owner,
+            GgmlBuilderPrivateLeaseOwner::Borrowed(_)
+        );
         if self.scheduler.is_some()
-            || !self.backend_kind.is_gpu_class()
+            || (!bounded_cpu && !self.backend_kind.is_gpu_class())
             || self.direct_graph_private_prepared
         {
             return Ok(());
         }
-        if let Some(lease) = self.backend_private_memory_owner.borrow().last().cloned() {
+        // Direct execution has no scheduler to reject unsupported operations.
+        // Validate each fresh graph, even when reusing a backend-private lease.
+        if self.validate_direct_device_ops {
+            ensure_backend_device_present(self.backend)?;
+            let device = unsafe { ffi::ggml_backend_get_device(self.backend.as_ptr()) };
+            let count = unsafe { ffi::ggml_graph_n_nodes(graph.as_ptr()) };
+            for index in 0..count {
+                let node = unsafe { ffi::ggml_graph_node(graph.as_ptr(), index) };
+                if node.is_null() || !unsafe { ffi::ggml_backend_dev_supports_op(device, node) } {
+                    return Err(GgmlCpuGraphError::UnsupportedInputs {
+                        reason: "direct device does not support a graph node",
+                    });
+                }
+            }
+        }
+        if !bounded_cpu
+            && let Some(lease) = self.backend_private_memory_owner.borrow().last().cloned()
+        {
             // Cached GPU backends outlive each fresh-graph builder. GRAPH_PRIVATE
             // high-water is that backend's retained pool, so a second admit would
             // leave a live receipt owner until idle-unload even when retained
@@ -8421,7 +9024,40 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             lifecycle.refresh_request_collector();
         }
         self.ensure_scheduler_graph_active(graph)?;
-        self.prepare_direct_graph_private_gate(graph)?;
+        // The CPU workspace replacement and execution scratch do not overlap.
+        // Reserve only growth, then admit scratch against the committed high-water.
+        let _execution_memory = if matches!(
+            self.backend_private_memory_owner,
+            GgmlBuilderPrivateLeaseOwner::Borrowed(_)
+        ) {
+            let q = unsafe { super::cpu_requirements::graph(self.backend, graph) }
+                .map_err(|e| memory_admission_failure("cpu-graph/quote", e))?;
+            if q.after > q.before {
+                self.prepare_direct_graph_private_gate(graph)?;
+                let actual = unsafe { super::cpu_requirements::graph(self.backend, graph) }
+                    .map_err(|e| memory_admission_failure("cpu-graph/reconcile", e))?;
+                if actual.before != q.after
+                    || actual.after != q.after
+                    || actual.transient != q.transient
+                {
+                    return Err(memory_admission_failure(
+                        "cpu-graph/reconcile",
+                        "workspace reservation mismatch",
+                    ));
+                }
+            } else {
+                for lease in self.backend_private_memory_owner.borrow().iter() {
+                    lease.record_receipt_reuse();
+                }
+            }
+            Some(GgmlContextGuard::reserve_system_memory(
+                q.transient,
+                "ggml.cpu-graph-execution",
+            )?)
+        } else {
+            self.prepare_direct_graph_private_gate(graph)?;
+            None
+        };
         if let Some(lifecycle) = self.lifecycle.as_mut() {
             lifecycle.ensure_prepared();
         }
@@ -9528,7 +10164,15 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 )?);
                 return Ok(());
             }
-            return bind_ctx_tensors_grow_to_fit(self.context, self.backend, pool);
+            return bind_ctx_tensors_grow_to_fit(
+                self.context,
+                self.backend,
+                pool,
+                matches!(
+                    self.backend_private_memory_owner,
+                    GgmlBuilderPrivateLeaseOwner::Borrowed(_)
+                ),
+            );
         }
         let buffer = GgmlBackendBufferGuard::allocate(self.context, self.backend)?;
         self.buffer = Some(buffer);
@@ -10831,14 +11475,26 @@ fn log_ggml_context_event(op: &str, label: &str, bytes: usize, raw: NonNull<c_vo
 
 impl GgmlContextGuard {
     fn new(context_bytes: usize, resource_id: &'static str) -> Result<Self, GgmlCpuGraphError> {
-        let system_memory = Self::reserve_system_memory(context_bytes, resource_id)?;
-        let raw = unsafe {
-            ffi::ggml_init(ffi::GgmlInitParams {
-                mem_size: context_bytes,
-                mem_buffer: ptr::null_mut(),
-                no_alloc: true,
-            })
+        Self::new_for_backend(None, context_bytes, resource_id)
+    }
+
+    fn new_for_backend(
+        backend: Option<NonNull<c_void>>,
+        context_bytes: usize,
+        resource_id: &'static str,
+    ) -> Result<Self, GgmlCpuGraphError> {
+        let params = ffi::GgmlInitParams {
+            mem_size: context_bytes,
+            mem_buffer: ptr::null_mut(),
+            no_alloc: true,
         };
+        let bytes = match backend {
+            Some(raw) => unsafe { super::cpu_requirements::context(raw, params) }
+                .map_err(|e| memory_admission_failure("cpu-context/quote", e))?,
+            None => context_bytes,
+        };
+        let system_memory = Self::reserve_system_memory(bytes, resource_id)?;
+        let raw = unsafe { ffi::ggml_try_init(params) };
         let raw =
             NonNull::new(raw).ok_or(GgmlCpuGraphError::ContextInitFailed { context_bytes })?;
         log_ggml_context_event("alloc", resource_id, context_bytes, raw);
@@ -10948,15 +11604,27 @@ impl Drop for GgufContextGuard {
     }
 }
 
-#[derive(Clone)]
 struct GgmlBackendGuard {
     raw: NonNull<c_void>,
-    /// Broker leases for backend-private retained high-water allocations.
-    /// Cached GPU handles share this owner with their cache entry; ordinary
-    /// CPU handles own it directly. The native backend is freed before these
-    /// leases drop, so the ledger never refunds bytes ahead of reality.
-    private_memory_leases: Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>,
-    _lifetime: Rc<GgmlBackendLifetime>,
+    ownership: GgmlBackendGuardOwnership,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The exclusive CPU guard must not allocate outside its initialization lease"
+)]
+enum GgmlBackendGuardOwnership {
+    /// Legacy cached/session handles preserve their independently shared lifetime.
+    Shared {
+        private_memory_leases: Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>,
+        lifetime: Rc<GgmlBackendLifetime>,
+    },
+    /// Candidate CPU ownership is inline and thread-affine; transient graphs
+    /// borrow it and cannot outlive the runner. No Rc control block is created.
+    ExclusiveCpu {
+        init_memory: crate::models::system_memory_owner::SystemMemoryOwner<()>,
+        private_memory_leases: RefCell<Vec<NativeBackendPrivateMemoryLease>>,
+    },
 }
 
 struct GgmlBackendLifetime {
@@ -10985,6 +11653,21 @@ struct GgmlBackendSchedulerLifetime {
 }
 
 type GgmlBackendPrivateLeaseOwner = Rc<RefCell<Vec<NativeBackendPrivateMemoryLease>>>;
+
+enum GgmlBuilderPrivateLeaseOwner<'a> {
+    Shared(GgmlBackendPrivateLeaseOwner),
+    Borrowed(&'a RefCell<Vec<NativeBackendPrivateMemoryLease>>),
+}
+
+impl std::ops::Deref for GgmlBuilderPrivateLeaseOwner<'_> {
+    type Target = RefCell<Vec<NativeBackendPrivateMemoryLease>>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(owner) => owner.as_ref(),
+            Self::Borrowed(owner) => owner,
+        }
+    }
+}
 
 /// Shared Rust-side ownership for native allocations retained by a scheduler
 /// or by any backend participating in one scheduler plan. Builders only clone
@@ -11415,12 +12098,14 @@ impl GgmlBackendGuard {
     ) -> Self {
         Self {
             raw,
-            private_memory_leases: Rc::clone(&private_memory_leases),
-            _lifetime: Rc::new(GgmlBackendLifetime {
-                raw,
-                private_memory_leases,
-                _receipt_owner: None,
-            }),
+            ownership: GgmlBackendGuardOwnership::Shared {
+                private_memory_leases: Rc::clone(&private_memory_leases),
+                lifetime: Rc::new(GgmlBackendLifetime {
+                    raw,
+                    private_memory_leases,
+                    _receipt_owner: None,
+                }),
+            },
         }
     }
 
@@ -11432,12 +12117,100 @@ impl GgmlBackendGuard {
         debug_assert_eq!(lifetime.raw, raw);
         Self {
             raw,
-            private_memory_leases,
-            _lifetime: lifetime,
+            ownership: GgmlBackendGuardOwnership::Shared {
+                private_memory_leases,
+                lifetime,
+            },
+        }
+    }
+
+    fn private_memory_leases(&self) -> &RefCell<Vec<NativeBackendPrivateMemoryLease>> {
+        match &self.ownership {
+            GgmlBackendGuardOwnership::Shared {
+                private_memory_leases,
+                ..
+            } => private_memory_leases.as_ref(),
+            GgmlBackendGuardOwnership::ExclusiveCpu {
+                private_memory_leases,
+                ..
+            } => private_memory_leases,
+        }
+    }
+
+    fn shared_private_memory_leases(
+        &self,
+    ) -> Result<GgmlBackendPrivateLeaseOwner, GgmlCpuGraphError> {
+        match &self.ownership {
+            GgmlBackendGuardOwnership::Shared {
+                private_memory_leases,
+                ..
+            } => Ok(Rc::clone(private_memory_leases)),
+            GgmlBackendGuardOwnership::ExclusiveCpu { .. } => {
+                Err(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "exclusive CPU backend cannot be shared",
+                })
+            }
+        }
+    }
+
+    fn try_clone_shared(&self) -> Result<Self, GgmlCpuGraphError> {
+        match &self.ownership {
+            GgmlBackendGuardOwnership::Shared {
+                private_memory_leases,
+                lifetime,
+            } => Ok(Self::from_shared_lifetime(
+                self.raw,
+                Rc::clone(private_memory_leases),
+                Rc::clone(lifetime),
+            )),
+            GgmlBackendGuardOwnership::ExclusiveCpu { .. } => {
+                Err(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "exclusive CPU backend cannot outlive its runner",
+                })
+            }
+        }
+    }
+
+    fn builder_private_memory_owner(&self) -> GgmlBuilderPrivateLeaseOwner<'_> {
+        match &self.ownership {
+            GgmlBackendGuardOwnership::Shared {
+                private_memory_leases,
+                ..
+            } => GgmlBuilderPrivateLeaseOwner::Shared(Rc::clone(private_memory_leases)),
+            GgmlBackendGuardOwnership::ExclusiveCpu {
+                private_memory_leases,
+                ..
+            } => GgmlBuilderPrivateLeaseOwner::Borrowed(private_memory_leases),
         }
     }
 
     fn cpu() -> Result<Self, GgmlCpuGraphError> {
+        Ok(Self::from_owned(
+            Self::init_cpu_raw()?,
+            Rc::new(RefCell::new(Vec::new())),
+        ))
+    }
+
+    fn exclusive_cpu() -> Result<Self, GgmlCpuGraphError> {
+        ensure_backends_loaded();
+        let device = unsafe { ffi::ggml_backend_dev_by_type(ffi::GGML_BACKEND_DEVICE_TYPE_CPU) };
+        let bytes = unsafe { super::cpu_requirements::init(device) }
+            .map_err(|e| memory_admission_failure("cpu-backend/quote", e))?;
+        let init_memory = GgmlContextGuard::reserve_system_memory(bytes, "ggml.cpu-backend")?;
+        let raw = NonNull::new(unsafe { ffi::ggml_backend_dev_init(device, ptr::null()) })
+            .ok_or(GgmlCpuGraphError::CpuBackendUnavailable)?;
+        #[cfg(test)]
+        TEST_EXCLUSIVE_CPU_BACKENDS.with(|count| count.set(count.get() + 1));
+        Ok(Self {
+            raw,
+            ownership: GgmlBackendGuardOwnership::ExclusiveCpu {
+                init_memory,
+                private_memory_leases: RefCell::new(Vec::new()),
+            },
+        })
+    }
+
+    fn init_cpu_raw() -> Result<NonNull<c_void>, GgmlCpuGraphError> {
         // Registry path, not ggml_backend_cpu_init: under GGML_BACKEND_DL the CPU
         // backend is a loaded plugin (ggml-cpu-<variant>.dll) whose init symbol is
         // not linked into the host. init_by_type works for static builds too.
@@ -11452,7 +12225,7 @@ impl GgmlBackendGuard {
             );
             GgmlCpuGraphError::CpuBackendUnavailable
         })?;
-        Ok(Self::from_owned(raw, Rc::new(RefCell::new(Vec::new()))))
+        Ok(raw)
     }
 
     fn metal() -> Result<Self, GgmlCpuGraphError> {
@@ -11800,12 +12573,33 @@ fn map_compute_status(status: c_int) -> Result<(), GgmlCpuGraphError> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_AFTER_NATIVE_POLLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn cancel_after_native_polls_for_test(polls: usize) {
+    TEST_CANCEL_AFTER_NATIVE_POLLS.with(|remaining| remaining.set(polls));
+}
+
 /// ggml abort_callback trampoline. `data` is `Arc::as_ptr` of the job's cancel
 /// [`AtomicBool`] (never null for a compute-scoped cancellation call).
 /// Wait-free load; pause is intentionally ignored (pause stays L0 slice-boundary
 /// only). Body is panic-free (null-check + `AtomicBool::load`); no `catch_unwind`
 /// on the per-node CPU hot path.
 unsafe extern "C" fn openasr_ggml_abort_trampoline(data: *mut c_void) -> bool {
+    #[cfg(test)]
+    TEST_CANCEL_AFTER_NATIVE_POLLS.with(|remaining| {
+        let n = remaining.get();
+        if n != 0 {
+            remaining.set(n - 1);
+            if n == 1 && !data.is_null() {
+                unsafe { &*data.cast::<std::sync::atomic::AtomicBool>() }
+                    .store(true, Ordering::Release);
+            }
+        }
+    });
     super::cancel_flag_requested_from_data(data)
 }
 
@@ -11876,14 +12670,19 @@ fn bind_ctx_tensors_grow_to_fit(
     context: NonNull<c_void>,
     backend: NonNull<c_void>,
     pool: &mut GgmlCpuStepBufferPool,
+    bounded_cpu: bool,
 ) -> Result<(), GgmlCpuGraphError> {
     ensure_backend_device_present(backend)?;
     let buft = unsafe { ffi::ggml_backend_get_default_buffer_type(backend.as_ptr()) };
     let Some(buft) = NonNull::new(buft) else {
         return Err(backend_buffer_allocation_failure(backend_name(backend)));
     };
-    let required = unsafe {
-        ffi::ggml_backend_alloc_ctx_tensors_from_buft_size(context.as_ptr(), buft.as_ptr())
+    let required = if bounded_cpu {
+        measure_direct_cpu_buffer(context, buft)?
+    } else {
+        unsafe {
+            ffi::ggml_backend_alloc_ctx_tensors_from_buft_size(context.as_ptr(), buft.as_ptr())
+        }
     };
     if required == 0 {
         // Nothing new to bind this step (e.g. a graph whose only roots are
@@ -11895,7 +12694,14 @@ fn bind_ctx_tensors_grow_to_fit(
         // across a session whose required size grows step over step, instead
         // of the O(steps) alloc+free churn this pool replaces.
         let new_capacity = required.max(pool.capacity_bytes.saturating_mul(2));
-        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, new_capacity, None)?;
+        let buffer = GgmlBackendBufferGuard::allocate_sized(
+            buft,
+            backend,
+            new_capacity,
+            None,
+            bounded_cpu,
+            None,
+        )?;
         // ggml may round `new_capacity` up internally (allocator alignment);
         // track what it actually committed so a later step's capacity check
         // never reuses a buffer smaller than ggml believes it allocated.
@@ -11925,7 +12731,8 @@ fn bind_metal_step_scratch(
             .checked_next_multiple_of(1024 * 1024)
             .filter(|&size| size <= limit)
             .unwrap_or(chunk.requested_bytes);
-        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, size, Some(chunk))?;
+        let buffer =
+            GgmlBackendBufferGuard::allocate_sized(buft, backend, size, Some(chunk), false, None)?;
         pool.capacity_bytes = size;
         pool.buffer = Some(buffer);
     } else if let Some(buffer) = &pool.buffer {
@@ -11999,6 +12806,39 @@ fn pack_context_buffer_chunks(
     Ok(chunks)
 }
 
+/// The exclusive CPU path has one direct buffer. Walk descriptors in place
+/// rather than allocating a native tensor pointer array just to measure it.
+fn measure_direct_cpu_buffer(
+    context: NonNull<c_void>,
+    buft: NonNull<c_void>,
+) -> Result<usize, GgmlCpuGraphError> {
+    let alignment = unsafe { ffi::ggml_backend_buft_get_alignment(buft.as_ptr()) };
+    let max = unsafe { openasr_ggml_backend_buft_get_max_size(buft.as_ptr()) };
+    if !alignment.is_power_of_two() {
+        return Err(memory_admission_failure(
+            "cpu-buffer/measure",
+            "invalid CPU alignment",
+        ));
+    }
+    let mut bytes = 0usize;
+    let mut raw = unsafe { ffi::ggml_get_first_tensor(context.as_ptr()) };
+    while let Some(tensor) = NonNull::new(raw) {
+        let layout = unsafe { *tensor.cast::<ffi::GgmlTensorAllocPrefix>().as_ptr() };
+        if layout.data.is_null() && layout.view_src.is_null() {
+            let size = unsafe { openasr_ggml_backend_buft_get_alloc_size(buft.as_ptr(), raw) };
+            bytes = size
+                .checked_next_multiple_of(alignment)
+                .and_then(|n| bytes.checked_add(n))
+                .filter(|n| *n <= max)
+                .ok_or_else(|| {
+                    memory_admission_failure("cpu-buffer/measure", "CPU tensor buffer overflow")
+                })?;
+        }
+        raw = unsafe { ffi::ggml_get_next_tensor(context.as_ptr(), raw) };
+    }
+    Ok(bytes)
+}
+
 fn measure_context_buffer_chunks(
     context: NonNull<c_void>,
     buft: NonNull<c_void>,
@@ -12066,6 +12906,54 @@ fn bind_unallocated_context_tensors(
 fn backend_name(backend: NonNull<c_void>) -> String {
     let raw_name = unsafe { ffi::ggml_backend_name(backend.as_ptr()) };
     cstr_lossy(raw_name)
+}
+
+const MAX_CPU_BACKEND_NAME_BYTES: usize = 128;
+
+/// `raw` must be null or point to a live NUL-terminated native string. Read
+/// byte-by-byte so a short C string need not have 129 accessible bytes. Reject
+/// longer names before creating any heap string, including lossy UTF-8 copies.
+unsafe fn bounded_cpu_backend_name(
+    raw: *const std::ffi::c_char,
+) -> Result<String, GgmlCpuGraphError> {
+    if raw.is_null() {
+        return Err(GgmlCpuGraphError::UnsupportedInputs {
+            reason: "CPU backend name is null",
+        });
+    }
+    let mut bytes = [0_u8; MAX_CPU_BACKEND_NAME_BYTES];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        // SAFETY: caller guarantees a live C string; no byte after its NUL is read.
+        let byte = unsafe { raw.add(index).read() } as u8;
+        if byte == 0 {
+            return Ok(bounded_cpu_lossy_name(&bytes[..index]));
+        }
+        *slot = byte;
+    }
+    // SAFETY: the preceding bytes are non-NUL, so this is within the C string.
+    if unsafe { raw.add(MAX_CPU_BACKEND_NAME_BYTES).read() } != 0 {
+        return Err(GgmlCpuGraphError::UnsupportedInputs {
+            reason: "CPU backend name exceeds bounded limit",
+        });
+    }
+    Ok(bounded_cpu_lossy_name(&bytes))
+}
+
+fn bounded_cpu_lossy_name(bytes: &[u8]) -> String {
+    let mut out = [0_u8; MAX_CPU_BACKEND_NAME_BYTES * 3];
+    let mut used = 0;
+    for chunk in bytes.utf8_chunks() {
+        let valid = chunk.valid().as_bytes();
+        out[used..used + valid.len()].copy_from_slice(valid);
+        used += valid.len();
+        if !chunk.invalid().is_empty() {
+            out[used..used + 3].copy_from_slice("�".as_bytes());
+            used += 3;
+        }
+    }
+    // The stack buffer contains complete valid UTF-8 and therefore this
+    // conversion performs only the final owned String allocation.
+    String::from_utf8_lossy(&out[..used]).into_owned()
 }
 
 fn filter_scheduler_request_batches(
@@ -12159,6 +13047,7 @@ fn quote_scheduler_groups(
 /// instead of rebuilding these owned strings on every token.
 fn backend_actual_device_facts(
     backend: NonNull<c_void>,
+    required_backend: Option<GgmlCpuGraphBackend>,
 ) -> Result<(ExecutionProvider, String, super::GgmlActualDeviceFacts), GgmlCpuGraphError> {
     ensure_backend_device_present(backend)?;
     let device = NonNull::new(unsafe { ffi::ggml_backend_get_device(backend.as_ptr()) })
@@ -12173,6 +13062,13 @@ fn backend_actual_device_facts(
         caps: ffi::GgmlBackendDevCaps::default(),
     };
     unsafe { ffi::ggml_backend_dev_get_props(device.as_ptr(), &mut props) };
+    if required_backend == Some(GgmlCpuGraphBackend::Cpu)
+        && props.type_ != ffi::GGML_BACKEND_DEVICE_TYPE_CPU
+    {
+        return Err(GgmlCpuGraphError::UnsupportedInputs {
+            reason: "bounded CPU runner resolved a non-CPU device",
+        });
+    }
     let name = bounded_device_fact(props.name, 128);
     let description = bounded_device_fact(props.description, 256);
     let provider_device_id = {
@@ -12188,6 +13084,17 @@ fn backend_actual_device_facts(
         unknown => format!("unknown:{unknown}"),
     };
     let provider = ExecutionProvider::from_backend_name(&name);
+    if required_backend.is_some_and(GgmlCpuGraphBackend::is_gpu_class)
+        && (!matches!(
+            props.type_,
+            ffi::GGML_BACKEND_DEVICE_TYPE_GPU | ffi::GGML_BACKEND_DEVICE_TYPE_IGPU
+        ) || (required_backend == Some(GgmlCpuGraphBackend::Metal)
+            && provider != ExecutionProvider::Metal))
+    {
+        return Err(GgmlCpuGraphError::UnsupportedInputs {
+            reason: "bounded device runner resolved an incompatible device",
+        });
+    }
     let actual_device = super::GgmlActualDeviceFacts {
         device_type,
         name: name.clone(),
@@ -12281,8 +13188,58 @@ fn bounded_device_fact(value: *const std::ffi::c_char, max_chars: usize) -> Stri
     if value.is_null() {
         return String::new();
     }
-    let value = unsafe { CStr::from_ptr(value) }.to_string_lossy();
-    bounded_trimmed_device_fact(&value, max_chars).to_string()
+    bounded_lossy_device_fact(unsafe { CStr::from_ptr(value) }.to_bytes(), max_chars)
+}
+
+/// Match `from_utf8_lossy(bytes).trim().chars().take(max_chars)` without first
+/// materializing an unbounded lossy copy. Current device callers use at most
+/// 256 characters; longer legacy requests retain the old behavior.
+fn bounded_lossy_device_fact(bytes: &[u8], max_chars: usize) -> String {
+    const MAX_CHARS: usize = 256;
+    if max_chars > MAX_CHARS {
+        return bounded_trimmed_device_fact(&String::from_utf8_lossy(bytes), max_chars).to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut buffer = [0_u8; MAX_CHARS * 4];
+    let mut written = 0_usize;
+    let mut count = 0_usize;
+    let mut last_non_space = 0_usize;
+    let mut started = false;
+    let mut non_space_after_prefix = false;
+    let chars = bytes.utf8_chunks().flat_map(|chunk| {
+        chunk
+            .valid()
+            .chars()
+            .chain((!chunk.invalid().is_empty()).then_some('\u{fffd}'))
+    });
+    for ch in chars {
+        if !started && ch.is_whitespace() {
+            continue;
+        }
+        started = true;
+        if count < max_chars {
+            let mut encoded = [0_u8; 4];
+            let part = ch.encode_utf8(&mut encoded).as_bytes();
+            buffer[written..written + part.len()].copy_from_slice(part);
+            written += part.len();
+            count += 1;
+            if !ch.is_whitespace() {
+                last_non_space = written;
+            }
+        } else if !ch.is_whitespace() {
+            non_space_after_prefix = true;
+            break;
+        }
+    }
+    let end = if non_space_after_prefix {
+        written
+    } else {
+        last_non_space
+    };
+    // Only complete UTF-8 chars were copied into the prefix.
+    String::from_utf8_lossy(&buffer[..end]).into_owned()
 }
 
 fn attest_runner_execution_identity(
@@ -12480,6 +13437,28 @@ fn ggml_op_is_metadata_only(op: &str) -> bool {
     matches!(op, "NONE" | "RESHAPE" | "VIEW" | "PERMUTE" | "TRANSPOSE")
 }
 
+impl Drop for GgmlBackendGuard {
+    fn drop(&mut self) {
+        if let GgmlBackendGuardOwnership::ExclusiveCpu {
+            init_memory,
+            private_memory_leases,
+        } = &mut self.ownership
+        {
+            let status = unsafe { ffi::ggml_backend_free_status(self.raw.as_ptr()) };
+            #[cfg(test)]
+            if status == ffi::GGML_STATUS_SUCCESS {
+                TEST_EXCLUSIVE_CPU_BACKENDS.with(|count| count.set(count.get() - 1));
+            }
+            if status != ffi::GGML_STATUS_SUCCESS {
+                init_memory.quarantine_lease();
+                for lease in private_memory_leases.get_mut().iter() {
+                    lease.quarantine();
+                }
+            }
+        }
+    }
+}
+
 impl Drop for GgmlBackendLifetime {
     fn drop(&mut self) {
         let status = unsafe { ffi::ggml_backend_free_status(self.raw.as_ptr()) };
@@ -12553,28 +13532,28 @@ fn build_graph_scheduler(
         backends.push(backend.raw.as_ptr());
         backend_private_leases.insert(
             backend.raw.as_ptr() as usize,
-            Rc::clone(&backend.private_memory_leases),
+            backend.shared_private_memory_leases()?,
         );
     }
     for accel in scheduler_accel_backends {
         backends.push(accel.raw.as_ptr());
         backend_private_leases.insert(
             accel.raw.as_ptr() as usize,
-            Rc::clone(&accel.private_memory_leases),
+            accel.shared_private_memory_leases()?,
         );
     }
     if matches!(backend_kind, GgmlCpuGraphBackend::Cpu) {
         backends.push(backend.raw.as_ptr());
         backend_private_leases.insert(
             backend.raw.as_ptr() as usize,
-            Rc::clone(&backend.private_memory_leases),
+            backend.shared_private_memory_leases()?,
         );
     }
     if let Some(cpu) = scheduler_cpu_fallback {
         backends.push(cpu.raw.as_ptr());
         backend_private_leases.insert(
             cpu.raw.as_ptr() as usize,
-            Rc::clone(&cpu.private_memory_leases),
+            cpu.shared_private_memory_leases()?,
         );
     }
     GgmlBackendSchedulerGuard::new(&mut backends, backend_private_leases, graph_size)
@@ -12616,6 +13595,7 @@ impl Drop for GgmlBackendSchedulerLifetime {
 }
 
 struct GgmlRawBackendBufferGuard {
+    control: Option<crate::models::system_memory_owner::SystemMemoryOwner<()>>,
     raw: NonNull<c_void>,
     released: bool,
 }
@@ -12630,6 +13610,9 @@ impl NativeMemoryOwner for GgmlRawBackendBufferGuard {
         if status == ffi::GGML_STATUS_SUCCESS {
             BackendReleaseProof::Proven
         } else {
+            if let Some(control) = &mut self.control {
+                control.quarantine_lease();
+            }
             BackendReleaseProof::Unproven
         }
     }
@@ -12945,6 +13928,25 @@ struct GgmlBackendBufferGuard {
 }
 
 impl GgmlBackendBufferGuard {
+    #[allow(dead_code)] // Called by the gated GigaAM accounting path.
+    fn add_host_cache_weight(
+        &self,
+        weight: &mut crate::models::system_memory_owner::NestedHostCacheWeight,
+    ) -> Result<(), String> {
+        match &self.ownership {
+            #[cfg(test)]
+            GgmlBackendBufferOwnership::Direct(_) => {
+                Err("native buffer has no broker lease".into())
+            }
+            GgmlBackendBufferOwnership::Admitted(allocation) => {
+                if let Some(control) = &allocation.owner().control {
+                    weight.add_owner(control)?;
+                }
+                weight.add_committed_reservation(allocation.reservation())
+            }
+        }
+    }
+
     fn allocate(
         context: NonNull<c_void>,
         backend: NonNull<c_void>,
@@ -13004,12 +14006,30 @@ impl GgmlBackendBufferGuard {
         backend: NonNull<c_void>,
         size: usize,
         metal_chunk: Option<ContextBufferChunk>,
+        bounded_cpu: bool,
+        arena_usage: Option<GgmlStaticTensorArenaUsage>,
     ) -> Result<Self, GgmlCpuGraphError> {
         let operation = if metal_chunk.is_some() {
             "metal-step-buffer"
+        } else if arena_usage.is_some() {
+            "cpu-arena-buffer"
         } else {
             "cpu-step-buffer"
         };
+        let control = if bounded_cpu {
+            let bytes = unsafe { super::cpu_requirements::buffer_control(backend) }
+                .map_err(|e| memory_admission_failure("cpu-buffer/control", e))?;
+            Some(GgmlContextGuard::reserve_system_memory(
+                bytes,
+                "ggml.cpu-buffer-control",
+            )?)
+        } else {
+            None
+        };
+        let usage = arena_usage.map_or(
+            ffi::GGML_BACKEND_BUFFER_USAGE_COMPUTE,
+            GgmlStaticTensorArenaUsage::backend_buffer_usage,
+        );
         let native_allocate = || {
             let raw = unsafe { ffi::ggml_backend_buft_alloc_buffer(buft.as_ptr(), size) };
             if !raw.is_null() && metal_chunk.is_some() {
@@ -13018,15 +14038,21 @@ impl GgmlBackendBufferGuard {
                 };
             }
             NonNull::new(raw)
-                .map(|raw| GgmlRawBackendBufferGuard {
-                    raw,
-                    released: false,
+                .map(|raw| {
+                    if arena_usage.is_some() {
+                        unsafe { ffi::ggml_backend_buffer_set_usage(raw.as_ptr(), usage) };
+                    }
+                    GgmlRawBackendBufferGuard {
+                        raw,
+                        control,
+                        released: false,
+                    }
                 })
                 .ok_or_else(|| backend_buffer_allocation_failure(operation))
         };
         let request = ffi::GgmlBackendMemoryRequestV1 {
             kind: ffi::GGML_BACKEND_MEMORY_REQUEST_BUFFER,
-            usage: ffi::GGML_BACKEND_BUFFER_USAGE_COMPUTE as u32,
+            usage: usage as u32,
             request_id: 1,
             backend: backend.as_ptr(),
             buft: buft.as_ptr(),
@@ -13047,13 +14073,21 @@ impl GgmlBackendBufferGuard {
             operation,
             backend,
             request,
-            NativeMemoryClaimSemantics {
-                resource_id: format!("{operation}-pool"),
-                lifetime: AllocationLifetime::SessionResident,
-                phases: PhaseSet::range(
-                    crate::device::execution_memory::ExecutionPhase::DecoderPrefill,
-                    crate::device::execution_memory::ExecutionPhase::DecoderStep,
-                ),
+            if arena_usage.is_some() {
+                NativeMemoryClaimSemantics {
+                    resource_id: "static-tensor-arena".to_owned(),
+                    lifetime: AllocationLifetime::SessionResident,
+                    phases: PhaseSet::ALL,
+                }
+            } else {
+                NativeMemoryClaimSemantics {
+                    resource_id: format!("{operation}-pool"),
+                    lifetime: AllocationLifetime::SessionResident,
+                    phases: PhaseSet::range(
+                        crate::device::execution_memory::ExecutionPhase::DecoderPrefill,
+                        crate::device::execution_memory::ExecutionPhase::DecoderStep,
+                    ),
+                }
             },
             true,
             native_allocate,
@@ -13090,6 +14124,7 @@ impl GgmlBackendBufferGuard {
                 .ok_or_else(|| backend_buffer_allocation_failure(backend_name(backend)))?;
             unsafe { ffi::ggml_backend_buffer_set_usage(raw.as_ptr(), usage) };
             Ok(GgmlRawBackendBufferGuard {
+                control: None,
                 raw,
                 released: false,
             })
@@ -13295,6 +14330,7 @@ fn maybe_allocate_weight_buffer_from_host_ptr(
             ffi::ggml_backend_buffer_set_usage(raw.as_ptr(), ffi::GGML_BACKEND_BUFFER_USAGE_WEIGHTS)
         };
         Ok(GgmlRawBackendBufferGuard {
+            control: None,
             raw,
             released: false,
         })
@@ -13517,7 +14553,444 @@ unsafe fn write_tensor_data(
 }
 
 #[cfg(test)]
+thread_local! {
+    static TEST_BOUNDED_CPU_METADATA_BUILDS: Cell<usize> = const { Cell::new(0) };
+    static TEST_EXCLUSIVE_CPU_BACKENDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
+    #[test]
+    fn native_context_try_init_returns_null_on_alignment_overflow() {
+        let context = unsafe {
+            super::ffi::ggml_try_init(super::ffi::GgmlInitParams {
+                mem_size: usize::MAX,
+                mem_buffer: std::ptr::null_mut(),
+                no_alloc: true,
+            })
+        };
+        assert!(context.is_null());
+    }
+
+    #[test]
+    fn cpu_graph_cache_weight_tracks_admitted_backend_workspace() {
+        use crate::device::execution_memory::{DeviceMemoryBrokerSet, DeviceMemoryPolicy};
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use crate::models::system_memory_owner::NestedHostCacheWeight;
+        use std::sync::Arc;
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: 0,
+        }));
+        let services = NativeExecutionServices::new_with_broker(
+            Arc::new(DefaultExecutionPolicyResolver),
+            broker,
+        )
+        .unwrap();
+        let _guard = install_native_execution_services(&services);
+        let mut runner = super::GgmlCpuGraphRunner::new_bounded_cpu(
+            super::GgmlCpuGraphConfig::conservative_default(),
+        )
+        .unwrap();
+        {
+            let mut graph = runner.try_start_graph().unwrap();
+            let input = graph.new_tensor_1d_f32(1024, "workspace input").unwrap();
+            let output = graph.soft_max(input).unwrap();
+            graph.set_input(input).unwrap();
+            graph.set_output(output).unwrap();
+            graph
+                .set_f32_slice(input, &vec![1.0; 1024], "workspace input")
+                .unwrap();
+            graph.compute_output_f32(output, 1024).unwrap();
+        }
+        let abi =
+            unsafe { super::BackendMemoryAbi::from_backend(runner.backend.raw.as_ptr()) }.unwrap();
+        let stats = abi.stats().unwrap();
+        assert_eq!(stats.domains().len(), 1);
+        let stack_stats = abi.single_cpu_stats_on_stack().unwrap();
+        assert_eq!(
+            stack_stats.backend_owned_workspace_bytes,
+            stats.domains()[0].backend_owned_workspace_bytes
+        );
+        assert!(stack_stats.backend_owned_workspace_bytes > 0);
+        let mut weight = NestedHostCacheWeight::default();
+        runner.add_cpu_graph_cache_weight(&mut weight).unwrap();
+        assert_eq!(
+            weight.bytes(),
+            services
+                .memory_broker()
+                .usage(&crate::device::execution_memory::MemoryDomainKey::SystemMemory)
+                .committed_bytes
+        );
+        assert!(weight.bytes() >= stack_stats.backend_owned_workspace_bytes);
+    }
+
+    #[test]
+    fn bounded_cpu_metadata_lease_tracks_actual_capacity_and_low_budget() {
+        use crate::device::execution_memory::{
+            DeviceMemoryBrokerSet, DeviceMemoryPolicy, MemoryDomainKey,
+        };
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use std::sync::Arc;
+        let make = |headroom| {
+            let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+                maximum_owned_basis_points: 10_000,
+                minimum_headroom_bytes: headroom,
+            }));
+            let services = NativeExecutionServices::new_with_broker(
+                Arc::new(DefaultExecutionPolicyResolver),
+                Arc::clone(&broker),
+            )
+            .unwrap();
+            (services, broker)
+        };
+        let (services, broker) = make(0);
+        let guard = install_native_execution_services(&services);
+        let live_before = super::TEST_EXCLUSIVE_CPU_BACKENDS.with(std::cell::Cell::get);
+        let runner = super::GgmlCpuGraphRunner::new_bounded_cpu(
+            super::GgmlCpuGraphConfig::conservative_default(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::TEST_EXCLUSIVE_CPU_BACKENDS.with(std::cell::Cell::get),
+            live_before + 1
+        );
+        let actual = runner.metadata.requested_capacity_bytes().unwrap();
+        let super::GgmlRunnerMetadataOwner::Admitted(metadata) = &runner.metadata else {
+            panic!("bounded metadata was not admitted")
+        };
+        assert!(actual > 0);
+        assert_eq!(metadata.committed_requested_bytes(), actual);
+        let super::GgmlBackendGuardOwnership::ExclusiveCpu { init_memory, .. } =
+            &runner.backend.ownership
+        else {
+            panic!("expected exclusive CPU")
+        };
+        assert!(init_memory.committed_requested_bytes() > 0);
+        let actual = actual + init_memory.committed_requested_bytes();
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            actual
+        );
+        drop(runner);
+        assert_eq!(
+            super::TEST_EXCLUSIVE_CPU_BACKENDS.with(std::cell::Cell::get),
+            live_before
+        );
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+        drop(guard);
+        let (services, broker) = make(u64::MAX);
+        let _guard = install_native_execution_services(&services);
+        let before = super::TEST_BOUNDED_CPU_METADATA_BUILDS.with(std::cell::Cell::get);
+        assert!(
+            super::GgmlCpuGraphRunner::new_bounded_cpu(
+                super::GgmlCpuGraphConfig::conservative_default()
+            )
+            .is_err()
+        );
+        assert_eq!(
+            super::TEST_BOUNDED_CPU_METADATA_BUILDS.with(std::cell::Cell::get),
+            before
+        );
+        assert_eq!(
+            super::TEST_EXCLUSIVE_CPU_BACKENDS.with(std::cell::Cell::get),
+            live_before
+        );
+        // Existing family path remains compatible and does not opt in.
+        assert!(
+            super::GgmlCpuGraphRunner::new(super::GgmlCpuGraphConfig::conservative_default())
+                .is_ok()
+        );
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn bounded_cpu_owns_facts_and_borrows_them_for_transient_graphs() {
+        let mut runner = super::GgmlCpuGraphRunner::new_bounded_cpu(
+            super::GgmlCpuGraphConfig::conservative_default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            &runner.metadata.execution_identity.actual_device,
+            super::GgmlRunnerDeviceFacts::Owned(_)
+        ));
+        assert!(matches!(
+            &runner.backend.ownership,
+            super::GgmlBackendGuardOwnership::ExclusiveCpu { .. }
+        ));
+        assert!(runner.backend.try_clone_shared().is_err());
+        {
+            let graph = runner.try_start_graph().unwrap();
+            assert!(matches!(
+                &graph.runner_identity,
+                std::borrow::Cow::Borrowed(_)
+            ));
+            assert!(matches!(
+                &graph.backend_private_memory_owner,
+                super::GgmlBuilderPrivateLeaseOwner::Borrowed(_)
+            ));
+        }
+        assert!(runner.start_persistent_graph_session(1024 * 1024).is_err());
+        let legacy =
+            super::GgmlCpuGraphRunner::new(super::GgmlCpuGraphConfig::conservative_default())
+                .unwrap();
+        assert!(matches!(
+            &legacy.metadata.execution_identity.actual_device,
+            super::GgmlRunnerDeviceFacts::Shared(_)
+        ));
+        assert!(matches!(
+            &legacy.backend.ownership,
+            super::GgmlBackendGuardOwnership::Shared { .. }
+        ));
+        assert!(legacy.backend.try_clone_shared().is_ok());
+    }
+
+    #[test]
+    fn bounded_cpu_backend_name_rejects_null_and_overlong_before_copy() {
+        use std::ffi::CString;
+        assert!(unsafe { super::bounded_cpu_backend_name(std::ptr::null()) }.is_err());
+        for len in [0, 1, 127, 128] {
+            let input = CString::new(vec![b'x'; len]).unwrap();
+            assert_eq!(
+                unsafe { super::bounded_cpu_backend_name(input.as_ptr()) }.unwrap(),
+                "x".repeat(len)
+            );
+        }
+        let input = CString::new(vec![b'x'; 129]).unwrap();
+        assert!(unsafe { super::bounded_cpu_backend_name(input.as_ptr()) }.is_err());
+        let invalid = CString::new(vec![0xff, b'x']).unwrap();
+        assert_eq!(
+            unsafe { super::bounded_cpu_backend_name(invalid.as_ptr()) }.unwrap(),
+            "�x"
+        );
+        let max_invalid = CString::new(vec![0xff; 128]).unwrap();
+        let result = unsafe { super::bounded_cpu_backend_name(max_invalid.as_ptr()) }.unwrap();
+        assert_eq!(result, "�".repeat(128));
+        assert_eq!(result.len(), 384);
+    }
+
+    #[test]
+    fn bounded_direct_devices_reject_coarse_acceleration() {
+        for backend in [
+            super::GgmlCpuGraphBackend::Metal,
+            super::GgmlCpuGraphBackend::Gpu,
+        ] {
+            let _route = super::install_request_backend_override(Some(
+                super::RequestBackendPreference::Accelerated,
+            ));
+            let mut config = super::GgmlCpuGraphConfig::conservative_default();
+            config.backend = backend;
+            config.use_scheduler = false;
+            assert!(matches!(
+                super::GgmlCpuGraphRunner::new_bounded_direct(config),
+                Err(super::GgmlCpuGraphError::UnsupportedInputs { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn bounded_cpu_runner_rejects_scheduler_before_backend_initialization() {
+        let mut config = super::GgmlCpuGraphConfig::conservative_default();
+        config.use_scheduler = true;
+        assert!(super::GgmlCpuGraphRunner::new_bounded_cpu(config).is_err());
+        let config = super::GgmlCpuGraphConfig::conservative_default();
+        assert!(super::GgmlCpuGraphRunner::new_bounded_cpu(config).is_ok());
+    }
+
+    #[test]
+    fn cpu_runner_reports_each_owned_host_container_capacity_once() {
+        let runner =
+            super::GgmlCpuGraphRunner::new(super::GgmlCpuGraphConfig::conservative_default())
+                .unwrap();
+        let id = &runner.metadata.execution_identity;
+        let facts = id.actual_device.as_ref();
+        let expected = runner.metadata.backend_name.capacity()
+            + id.backend_name.capacity()
+            + id.actual_stable_device_id.capacity()
+            + facts.device_type.capacity()
+            + facts.name.capacity()
+            + facts.description.capacity()
+            + facts
+                .provider_device_id
+                .as_ref()
+                .map_or(0, String::capacity)
+            + runner._scheduler_accel_backends.capacity()
+                * std::mem::size_of::<super::GgmlBackendGuard>();
+        assert_eq!(
+            runner.requested_host_container_capacity_bytes().unwrap(),
+            expected as u64
+        );
+        assert!(!runner.uses_scheduler());
+    }
+
+    #[test]
+    fn bounded_lossy_device_fact_matches_previous_trim_and_unicode_semantics() {
+        let mut cases = vec![
+            b"".to_vec(),
+            b"   \t".to_vec(),
+            b"  abc  ".to_vec(),
+            b"a \t b    ".to_vec(),
+            vec![b' ', 0xff, b' ', b'x', b' '],
+            "  \u{2003}é🙂   ".as_bytes().to_vec(),
+            format!("a{}z", " ".repeat(1024)).into_bytes(),
+            format!("a{}", " ".repeat(1024)).into_bytes(),
+            vec![0xff; 65_536],
+        ];
+        let mut random = 17_u32;
+        for length in 0..128 {
+            let mut bytes = Vec::new();
+            for _ in 0..length {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                bytes.push((random >> 24) as u8);
+            }
+            cases.push(bytes);
+        }
+        for bytes in cases {
+            for max in [0, 1, 2, 3, 7, 127, 128, 255, 256, 257] {
+                let previous = String::from_utf8_lossy(&bytes);
+                let expected = super::bounded_trimmed_device_fact(&previous, max).to_string();
+                assert_eq!(
+                    super::bounded_lossy_device_fact(&bytes, max),
+                    expected,
+                    "max={max} bytes={bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn graph_output_declarations_are_admitted_and_released() {
+        use crate::device::execution_memory::{
+            DeviceMemoryBrokerSet, DeviceMemoryPolicy, MemoryDomainKey,
+        };
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use std::sync::Arc;
+        let make = |headroom| {
+            let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+                maximum_owned_basis_points: 10_000,
+                minimum_headroom_bytes: headroom,
+            }));
+            let root = NativeExecutionServices::new_with_broker(
+                Arc::new(DefaultExecutionPolicyResolver),
+                broker.clone(),
+            )
+            .unwrap();
+            (root, broker)
+        };
+        let (root, broker) = make(u64::MAX);
+        let guard = install_native_execution_services(&root);
+        let mut declarations = super::AdmittedOutputDeclarations::default();
+        for i in 0..super::INLINE_GRAPH_OUTPUTS {
+            declarations.insert(i).unwrap();
+        }
+        assert!(declarations.insert(super::INLINE_GRAPH_OUTPUTS).is_err());
+        assert_eq!(declarations.inline_len, super::INLINE_GRAPH_OUTPUTS);
+        assert!(!declarations.contains(&super::INLINE_GRAPH_OUTPUTS));
+        assert!(declarations.entries.is_none());
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+        drop(guard);
+        let (root, broker) = make(0);
+        let _guard = install_native_execution_services(&root);
+        for i in super::INLINE_GRAPH_OUTPUTS..130 {
+            declarations.insert(i).unwrap();
+        }
+        let before = broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes;
+        declarations.insert(0).unwrap();
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            before
+        );
+        assert!(declarations.contains(&129));
+        assert!(!declarations.contains(&130));
+        drop(declarations);
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+    }
+    #[test]
+    fn set_output_spill_denial_does_not_declare_tensor() {
+        use crate::device::execution_memory::{
+            DeviceMemoryBrokerSet, DeviceMemoryPolicy, MemoryDomainKey,
+        };
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use std::sync::Arc;
+        let mut runner =
+            super::GgmlCpuGraphRunner::new(super::GgmlCpuGraphConfig::conservative_default())
+                .unwrap();
+        let mut graph = runner.start_graph();
+        for _ in 0..super::INLINE_GRAPH_OUTPUTS {
+            let t = graph.new_tensor_1d_f32(1, "declared output").unwrap();
+            graph.set_output(t).unwrap();
+        }
+        let pending = graph.new_tensor_1d_f32(1, "pending output").unwrap();
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: u64::MAX,
+        }));
+        let root = NativeExecutionServices::new_with_broker(
+            Arc::new(DefaultExecutionPolicyResolver),
+            broker.clone(),
+        )
+        .unwrap();
+        let guard = install_native_execution_services(&root);
+        assert!(graph.set_output(pending).is_err());
+        assert!(
+            !graph
+                .declared_output_tensors
+                .contains(&(pending.raw.as_ptr() as usize))
+        );
+        assert!(graph.declared_output_tensors.entries.is_none());
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+        drop(guard);
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: 0,
+        }));
+        let root = NativeExecutionServices::new_with_broker(
+            Arc::new(DefaultExecutionPolicyResolver),
+            broker.clone(),
+        )
+        .unwrap();
+        let _guard = install_native_execution_services(&root);
+        graph.set_output(pending).unwrap();
+        assert!(
+            graph
+                .declared_output_tensors
+                .contains(&(pending.raw.as_ptr() as usize))
+        );
+        assert!(broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes > 0);
+        drop(graph);
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+    }
+
     use crate::ggml_runtime::{
         GgmlActualDeviceFacts, GgmlCaptureExecutableChange, GgmlCaptureObservationPhase,
         GgmlGraphLifecycleCollector, GgmlGraphLifecycleEventKind, GgmlGraphPoisonReason,
@@ -13573,13 +15046,15 @@ mod tests {
             &GgmlRunnerExecutionIdentity {
                 actual_provider: crate::ExecutionProvider::Hip,
                 actual_stable_device_id: "ROCm0".to_string(),
-                actual_device: std::sync::Arc::new(GgmlActualDeviceFacts {
-                    device_type: "gpu".to_string(),
-                    name: "ROCm0".to_string(),
-                    description: "test HIP device".to_string(),
-                    provider_device_id: None,
-                    pci_vendor_id: Some(0x1002),
-                }),
+                actual_device: super::GgmlRunnerDeviceFacts::Shared(std::sync::Arc::new(
+                    GgmlActualDeviceFacts {
+                        device_type: "gpu".to_string(),
+                        name: "ROCm0".to_string(),
+                        description: "test HIP device".to_string(),
+                        provider_device_id: None,
+                        pci_vendor_id: Some(0x1002),
+                    },
+                )),
                 backend_name: "ROCm0".to_string(),
                 scheduler_enabled: false,
                 placement: None,
@@ -14247,8 +15722,13 @@ mod tests {
     fn compute_rejects_live_route_drift_from_cached_runner_identity() {
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
             .expect("cpu graph runner");
-        let live_stable_id = runner.execution_identity.actual_stable_device_id.clone();
-        runner.execution_identity.actual_stable_device_id = format!("{live_stable_id}-drift");
+        let live_stable_id = runner
+            .metadata
+            .execution_identity
+            .actual_stable_device_id
+            .clone();
+        runner.metadata.execution_identity.actual_stable_device_id =
+            format!("{live_stable_id}-drift");
 
         let error = runner
             .compute_add_f32(&[1.0], &[2.0])
@@ -15175,7 +16655,16 @@ mod tests {
         callback: ffi::GgmlAbortCallback,
         data: *mut std::ffi::c_void,
     ) -> (ffi::GgmlBackendGraphCancelCapability, i32, Option<f32>) {
-        let mut runner = GgmlCpuGraphRunner::new(config).expect("graph runner");
+        let runner = GgmlCpuGraphRunner::new(config).expect("graph runner");
+        compute_add_chain_with_callback_on_runner(runner, node_count, callback, data)
+    }
+
+    fn compute_add_chain_with_callback_on_runner(
+        mut runner: GgmlCpuGraphRunner,
+        node_count: usize,
+        callback: ffi::GgmlAbortCallback,
+        data: *mut std::ffi::c_void,
+    ) -> (ffi::GgmlBackendGraphCancelCapability, i32, Option<f32>) {
         let mut builder = runner.start_graph();
         let input = builder.new_tensor_1d_f32(1, "input").expect("input");
         let increment = builder
@@ -15281,6 +16770,49 @@ mod tests {
         );
         assert_eq!(status, ffi::GGML_STATUS_SUCCESS);
         assert_eq!(output, Some(4.0));
+    }
+
+    #[test]
+    fn cpu_cancel_flips_at_mid_graph_checkpoint() {
+        use crate::device::execution_memory::{
+            DeviceMemoryBrokerSet, DeviceMemoryPolicy, MemoryDomainKey,
+        };
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use std::sync::{Arc, atomic::Ordering};
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: 0,
+        }));
+        let services = NativeExecutionServices::new_with_broker(
+            Arc::new(DefaultExecutionPolicyResolver),
+            Arc::clone(&broker),
+        )
+        .unwrap();
+        let _guard = install_native_execution_services(&services);
+        let runner =
+            GgmlCpuGraphRunner::new_bounded_cpu(GgmlCpuGraphConfig::conservative_default())
+                .unwrap();
+        let probe = AbortAfterPolls {
+            polls: std::sync::atomic::AtomicUsize::new(0),
+            abort_after: 2,
+        };
+        let (capability, status, output) = compute_add_chain_with_callback_on_runner(
+            runner,
+            96,
+            Some(abort_after_polls),
+            (&probe as *const AbortAfterPolls).cast_mut().cast(),
+        );
+        assert_eq!(capability.mechanism, ffi::GGML_BACKEND_GRAPH_CANCEL_NATIVE);
+        assert_eq!(status, ffi::GGML_STATUS_ABORTED);
+        assert_eq!(output, None);
+        assert_eq!(probe.polls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
     }
 
     #[cfg(any(feature = "cuda", feature = "hip", feature = "vulkan"))]
@@ -23171,5 +24703,317 @@ mod tests {
             None,
             GgmlCpuGraphBackend::Gpu
         ));
+    }
+}
+
+#[cfg(test)]
+mod f32_im2col_precision_tests {
+    use super::*;
+    #[test]
+    fn checked_axes_reject_native_integer_overflow_and_invalid_geometry() {
+        assert_eq!(checked_f32_im2col_axis(3, 2, 1, 0, 1), Some(2));
+        assert_eq!(checked_f32_im2col_axis(3, 2, 2, 1, 1), Some(2));
+        for args in [
+            (0, 1, 1, 0, 1),
+            (1, 0, 1, 0, 1),
+            (1, 1, 0, 0, 1),
+            (1, 1, 1, 0, 0),
+            (1, 3, 1, 0, 1),
+            (1, 1, 1, (i32::MAX as usize) / 2 + 1, 1),
+            (i64::MAX as usize, 1, 1, 1, 1),
+            (1, usize::MAX, 1, 0, 2),
+            (1, 1, i32::MAX as usize + 1, 0, 1),
+        ] {
+            assert_eq!(
+                checked_f32_im2col_axis(args.0, args.1, args.2, args.3, args.4),
+                None
+            );
+        }
+    }
+    #[test]
+    fn f32_patches_preserve_values_layout_and_reject_invalid_inputs() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(2, 2, 1, 1, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(3, 3, 1, 1, "input").unwrap();
+        let wrong_channels = graph
+            .new_tensor_4d_f32(3, 3, 2, 1, "wrong_channels")
+            .unwrap();
+        let f16 = graph.new_tensor_2d_f16(2, 2, "f16").unwrap();
+        let too_large = graph.new_tensor_4d_f32(4, 4, 1, 1, "too_large").unwrap();
+        let transposed = graph.transpose(input).unwrap();
+        let transposed_kernel = graph.transpose(kernel).unwrap();
+        assert!(
+            graph
+                .im2col_2d_f32(transposed_kernel, input, [1, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(kernel, wrong_channels, [1, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(f16, input, [1, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(kernel, f16, [1, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(kernel, input, [0, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(kernel, input, [1, 1], [0, 0], [0, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(kernel, input, [1, 1], [usize::MAX, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(too_large, input, [1, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        assert!(
+            graph
+                .im2col_2d_f32(kernel, transposed, [1, 1], [0, 0], [1, 1])
+                .is_err()
+        );
+        graph.set_input(input).unwrap();
+        let output = graph
+            .im2col_2d_f32(kernel, input, [1, 1], [0, 0], [1, 1])
+            .unwrap();
+        assert_eq!(graph.tensor_shape_4d(output).unwrap(), [4, 2, 2, 1]);
+        graph.set_output(output).unwrap();
+        graph
+            .set_f32_slice(input, &[0., 1., 2., 3., 4., 5., 6., 7., 8.], "input")
+            .unwrap();
+        assert_eq!(
+            graph.compute_output_f32(output, 16).unwrap(),
+            [
+                0., 1., 3., 4., 1., 2., 4., 5., 3., 4., 6., 7., 4., 5., 7., 8.
+            ]
+        );
+    }
+    #[test]
+    fn f32_patches_handle_padding_stride_channels_and_batches() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(2, 2, 2, 1, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(3, 3, 2, 2, "input").unwrap();
+        graph.set_input(input).unwrap();
+        let output = graph
+            .im2col_2d_f32(kernel, input, [2, 2], [1, 1], [1, 1])
+            .unwrap();
+        assert_eq!(graph.tensor_shape_4d(output).unwrap(), [8, 2, 2, 2]);
+        graph.set_output(output).unwrap();
+        let data: Vec<f32> = (1..=36).map(|x| x as f32).collect();
+        graph.set_f32_slice(input, &data, "input").unwrap();
+        let actual = graph.compute_output_f32(output, 64).unwrap();
+        let mut expected = Vec::new();
+        for batch in 0..2 {
+            for oy in 0..2 {
+                for ox in 0..2 {
+                    for channel in 0..2 {
+                        for ky in 0..2 {
+                            for kx in 0..2 {
+                                let iy = oy * 2 + ky;
+                                let ix = ox * 2 + kx;
+                                if iy == 0 || ix == 0 {
+                                    expected.push(0.)
+                                } else {
+                                    expected.push(
+                                        data[((batch * 2 + channel) * 3 + (iy - 1)) * 3 + (ix - 1)],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+    #[test]
+    fn f32_patches_handle_nonuniform_stride_and_dilation() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut graph = runner.start_graph();
+        let kernel = graph.new_tensor_4d_f32(2, 2, 1, 1, "kernel").unwrap();
+        let input = graph.new_tensor_4d_f32(5, 3, 1, 1, "input").unwrap();
+        graph.set_input(input).unwrap();
+        let output = graph
+            .im2col_2d_f32(kernel, input, [2, 1], [0, 0], [2, 1])
+            .unwrap();
+        assert_eq!(graph.tensor_shape_4d(output).unwrap(), [4, 2, 2, 1]);
+        graph.set_output(output).unwrap();
+        let data: Vec<f32> = (0..15).map(|x| x as f32).collect();
+        graph.set_f32_slice(input, &data, "input").unwrap();
+        assert_eq!(
+            graph.compute_output_f32(output, 16).unwrap(),
+            [
+                0., 2., 5., 7., 2., 4., 7., 9., 5., 7., 10., 12., 7., 9., 12., 14.
+            ]
+        );
+    }
+    #[test]
+    fn precise_rhs_rejects_strided_inputs_before_native_compute() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let graph = runner.start_graph();
+        let weight = graph.new_tensor_2d_f32(2, 2, "weight").unwrap();
+        let storage = graph.new_tensor_2d_f32(3, 2, "storage").unwrap();
+        let input = graph.transpose(storage).unwrap();
+        assert!(graph.mul_mat_with_f32_rhs(weight, input).is_err());
+        let lhs = graph.transpose(weight).unwrap();
+        let rhs = graph.new_tensor_2d_f32(2, 1, "rhs").unwrap();
+        assert!(graph.mul_mat_with_f32_rhs(lhs, rhs).is_err());
+    }
+    #[test]
+    #[ignore = "requires actual Metal backend"]
+    fn metal_precise_rhs_preserves_f32_for_f16_and_q8_weights() {
+        use crate::ggml_runtime::{
+            GgufWriteTensorType, dequantize_ggml_row_to_f32, quantize_f32_to_ggml_tensor_data,
+        };
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.backend = GgmlCpuGraphBackend::Metal;
+        config.use_scheduler = false;
+        let mut runner = GgmlCpuGraphRunner::new(config).unwrap();
+        assert_eq!(runner.backend_kind(), GgmlCpuGraphBackend::Metal);
+        eprintln!(
+            "precision test actual={} scheduler=false",
+            runner.backend_label()
+        );
+        let mut graph = runner.start_graph();
+        let f16 = graph.new_tensor_2d_f16(32, 2, "f16").unwrap();
+        let f32w = graph.new_tensor_2d_f32(32, 2, "f32w").unwrap();
+        let q8 = graph
+            .new_matmul_weight_2d_typed(32, 2, ffi::GGML_TYPE_Q8_0, "q8")
+            .unwrap();
+        let input = graph.new_tensor_2d_f32(32, 32, "input").unwrap();
+        for t in [f16, f32w, q8, input] {
+            graph.set_input(t).unwrap();
+        }
+        let normal = graph.mul_mat(f16, input).unwrap();
+        let precise = graph.mul_mat_with_f32_rhs(f16, input).unwrap();
+        let quant = graph.mul_mat_with_f32_rhs(q8, input).unwrap();
+        let precise_f32 = graph.mul_mat_with_f32_rhs(f32w, input).unwrap();
+        for t in [normal, precise, quant, precise_f32] {
+            graph.set_output(t).unwrap();
+        }
+        graph.set_f16_bits_slice(f16, &[0x3c00; 64], "f16").unwrap();
+        graph.set_f32_slice(f32w, &[1.0002; 64], "f32w").unwrap();
+        let q = quantize_f32_to_ggml_tensor_data(GgufWriteTensorType::Q8_0, &[32, 2], &[1.; 64])
+            .unwrap();
+        let mut qrow = Vec::new();
+        dequantize_ggml_row_to_f32(ffi::GGML_TYPE_Q8_0, &q[..34], 32, &mut qrow).unwrap();
+        let expected_q = qrow.iter().sum::<f32>() * 1.0003_f32;
+        graph.set_bytes_slice(q8, &q, "q8").unwrap();
+        let x = vec![1.0003_f32; 32 * 32];
+        graph.set_f32_slice(input, &x, "input").unwrap();
+        let output = graph
+            .compute_outputs_f32(&[(normal, 64), (precise, 64), (quant, 64), (precise_f32, 64)])
+            .unwrap();
+        assert!(output.iter().flatten().all(|value| value.is_finite()));
+        let expected = 32.0 * 1.0003_f32;
+        let max =
+            |v: &[f32], target: f32| v.iter().map(|x| (x - target).abs()).fold(0_f32, f32::max);
+        let expected_f32 = 32.0 * 1.0002_f32 * 1.0003_f32;
+        eprintln!(
+            "metal rhs precision default_error={} f16_error={} q8_error={} f32_error={}",
+            max(&output[0], expected),
+            max(&output[1], expected),
+            max(&output[2], expected_q),
+            max(&output[3], expected_f32)
+        );
+        assert!(max(&output[1], expected) < 0.0001);
+        assert!(max(&output[2], expected_q) < 0.0001);
+        assert!(max(&output[3], expected_f32) < 0.0001);
+        assert!(max(&output[0], expected) > 0.001);
+    }
+    #[test]
+    #[ignore = "requires Metal"]
+    fn metal_precise_rhs_preserves_f32_for_q4_k_weights() {
+        use crate::ggml_runtime::{
+            GgufWriteTensorType, dequantize_ggml_row_to_f32, quantize_f32_to_ggml_tensor_data,
+        };
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.backend = GgmlCpuGraphBackend::Metal;
+        config.use_scheduler = false;
+        let mut runner = GgmlCpuGraphRunner::new(config).unwrap();
+        assert_eq!(runner.backend_kind(), GgmlCpuGraphBackend::Metal);
+        let mut graph = runner.start_graph();
+        let weight = graph
+            .new_matmul_weight_2d_typed(256, 2, ffi::GGML_TYPE_Q4_K, "q4")
+            .unwrap();
+        let input = graph.new_tensor_2d_f32(256, 32, "input").unwrap();
+        graph.set_input(weight).unwrap();
+        graph.set_input(input).unwrap();
+        let y = graph.mul_mat_with_f32_rhs(weight, input).unwrap();
+        graph.set_output(y).unwrap();
+        let bytes =
+            quantize_f32_to_ggml_tensor_data(GgufWriteTensorType::Q4_K, &[256, 2], &[1.; 512])
+                .unwrap();
+        let mut row = Vec::new();
+        dequantize_ggml_row_to_f32(ffi::GGML_TYPE_Q4_K, &bytes[..144], 256, &mut row).unwrap();
+        let expected = row.iter().sum::<f32>() * 1.0003;
+        graph.set_bytes_slice(weight, &bytes, "q4").unwrap();
+        graph
+            .set_f32_slice(input, &[1.0003; 8192], "input")
+            .unwrap();
+        let output = graph.compute_output_f32(y, 64).unwrap();
+        for value in output {
+            assert!((value - expected).abs() < 0.001, "{value} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn precise_rhs_is_opt_in_and_rejects_wrong_dtype_and_shapes() {
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut graph = runner.start_graph();
+        let weight = graph.new_tensor_2d_f16(2, 2, "weight").unwrap();
+        let input = graph.new_tensor_2d_f32(2, 1, "input").unwrap();
+        let wrong_type = graph.new_tensor_2d_f16(2, 1, "wrong_type").unwrap();
+        let wrong_shape = graph.new_tensor_2d_f32(3, 1, "wrong_shape").unwrap();
+        let q4 = graph
+            .new_matmul_weight_2d_typed(256, 1, ffi::GGML_TYPE_Q4_K, "q4")
+            .unwrap();
+        let q4_rhs = graph.new_tensor_2d_f32(256, 1, "q4_rhs").unwrap();
+        graph.mul_mat_with_f32_rhs(q4, q4_rhs).unwrap();
+        let q3 = graph
+            .new_matmul_weight_2d_typed(256, 1, ffi::GGML_TYPE_Q3_K, "q3")
+            .unwrap();
+        assert!(graph.mul_mat_with_f32_rhs(q3, q4_rhs).is_err());
+        assert!(graph.mul_mat_with_f32_rhs(weight, wrong_type).is_err());
+        assert!(graph.mul_mat_with_f32_rhs(weight, wrong_shape).is_err());
+        let default = graph.mul_mat(weight, input).unwrap();
+        let precise = graph.mul_mat_with_f32_rhs(weight, input).unwrap();
+        let default_layout =
+            unsafe { *(default.raw.as_ptr() as *const ffi::GgmlTensorAllocPrefix) };
+        let precise_layout =
+            unsafe { *(precise.raw.as_ptr() as *const ffi::GgmlTensorAllocPrefix) };
+        assert_ne!(default_layout.op_params[3], ffi::GGML_PREC_F32);
+        assert_eq!(precise_layout.op_params[3], ffi::GGML_PREC_F32);
+        assert_eq!(precise_layout.op_params[0], ffi::GGML_PREC_F32);
+        graph.set_input(weight).unwrap();
+        graph.set_input(input).unwrap();
+        graph.set_output(precise).unwrap();
+        graph
+            .set_f16_bits_slice(weight, &[0x3c00, 0x4000, 0x4200, 0x4400], "weight")
+            .unwrap();
+        graph.set_f32_slice(input, &[1., 2.], "input").unwrap();
+        assert_eq!(graph.compute_output_f32(precise, 2).unwrap(), [5., 11.]);
     }
 }

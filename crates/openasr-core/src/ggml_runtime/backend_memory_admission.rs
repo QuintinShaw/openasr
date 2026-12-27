@@ -1315,6 +1315,36 @@ impl NativeOwnerAttachedMemoryLease {
 }
 
 impl NativeBackendPrivateMemoryLease {
+    /// Multiple backend handles may share a single transaction. Count the
+    /// committed system-domain delta once without allocating a visited set.
+    pub(crate) fn committed_host_bytes(leases: &[Self]) -> Result<u64, String> {
+        let mut total = 0_u64;
+        for (i, lease) in leases.iter().enumerate() {
+            if leases[..i]
+                .iter()
+                .any(|other| lease.shares_reservation_with(other))
+            {
+                continue;
+            }
+            let inner = lease
+                .inner
+                .try_borrow()
+                .map_err(|_| "private lease borrowed")?;
+            if !inner.committed || inner.quarantined {
+                return Err("uncommitted or quarantined private lease".into());
+            }
+            let batch = match (&inner.transaction, &inner.committed_reservation) {
+                (Some(tx), None) => tx.reservation(),
+                (None, Some(batch)) => batch,
+                _ => return Err("ambiguous private lease ownership".into()),
+            };
+            total = total
+                .checked_add(batch.committed_bytes_in_domain(&MemoryDomainKey::SystemMemory)?)
+                .ok_or("private lease weight overflow")?;
+        }
+        Ok(total)
+    }
+
     pub(crate) fn shares_reservation_with(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
@@ -3657,6 +3687,14 @@ mod tests {
             })),
         };
         let second_owner = first_owner.clone();
+        assert_eq!(
+            NativeBackendPrivateMemoryLease::committed_host_bytes(&[
+                first_owner.clone(),
+                second_owner.clone()
+            ])
+            .unwrap(),
+            GIB
+        );
 
         drop(first_owner);
         assert_eq!(

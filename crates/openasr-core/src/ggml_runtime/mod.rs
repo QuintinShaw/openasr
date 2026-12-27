@@ -4,6 +4,9 @@ mod backend_graph_lifecycle;
 pub(crate) mod backend_memory;
 pub(crate) mod backend_memory_admission;
 mod cpu_graph;
+#[cfg(test)]
+pub(crate) use cpu_graph::cancel_after_native_polls_for_test;
+mod cpu_requirements;
 mod decode_conformance;
 mod env_flags;
 mod execution_telemetry;
@@ -140,6 +143,9 @@ pub use gguf_tensor_data::{
     GgufHostTensorPayload, GgufOwnedWeightTensorPayload, GgufTensorDataReadError,
     GgufTensorDataReader, GgufWeightTensorElementType, GgufWeightTensorPayload,
 };
+// The stack-view consumer is currently behind an incomplete-family sentinel.
+#[allow(unused_imports)]
+pub(crate) use gguf_tensor_data::GgufWeightTensorView;
 pub(crate) use gguf_tensor_data::{
     HostF16Bits, HostTensorBytes, dequantize_ggml_row_to_f32, ggml_row_size_bytes,
 };

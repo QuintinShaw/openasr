@@ -337,12 +337,22 @@ impl GgufTensorDataReader {
         self.host_tensor_f16_bits_copy_from_payload(payload, expected_shape)
     }
 
+    /// Validates native payload storage exactly as the owned-dimension API,
+    /// but keeps the at-most-four converted dimensions inline on the stack.
+    pub(crate) fn weight_tensor_view_by_name(
+        &self,
+        tensor_name: &str,
+    ) -> Result<GgufWeightTensorView<'_>, GgufTensorDataReadError> {
+        let payload = self.host_tensor_bytes_by_name(tensor_name)?;
+        self.weight_tensor_view_from_host(payload)
+    }
+
     pub fn weight_tensor_payload_by_name(
         &self,
         tensor_name: &str,
     ) -> Result<GgufWeightTensorPayload<'_>, GgufTensorDataReadError> {
-        let payload = self.host_tensor_bytes_by_name(tensor_name)?;
-        self.weight_tensor_payload_from_host(payload)
+        let view = self.weight_tensor_view_by_name(tensor_name)?;
+        self.weight_tensor_payload_from_view(view)
     }
 
     pub fn owned_weight_tensor_payload_by_name(
@@ -764,6 +774,33 @@ impl GgufTensorDataReader {
         &self,
         payload: GgufHostTensorPayload<'a>,
     ) -> Result<GgufWeightTensorPayload<'a>, GgufTensorDataReadError> {
+        let view = self.weight_tensor_view_from_host(payload)?;
+        self.weight_tensor_payload_from_view(view)
+    }
+
+    fn weight_tensor_payload_from_view<'a>(
+        &self,
+        view: GgufWeightTensorView<'a>,
+    ) -> Result<GgufWeightTensorPayload<'a>, GgufTensorDataReadError> {
+        let mut dims = try_reserve_tensor_vec::<usize>(
+            self.tensor_index.path(),
+            &view.metadata.name,
+            view.rank,
+        )?;
+        dims.extend_from_slice(view.dims());
+        Ok(GgufWeightTensorPayload {
+            metadata: view.metadata,
+            bytes: view.bytes,
+            dims,
+            num_elements: view.num_elements,
+            element_type: view.element_type,
+        })
+    }
+
+    fn weight_tensor_view_from_host<'a>(
+        &self,
+        payload: GgufHostTensorPayload<'a>,
+    ) -> Result<GgufWeightTensorView<'a>, GgufTensorDataReadError> {
         let (element_type, element_size_bytes) = match payload.metadata.ggml_type {
             GGML_TYPE_F32 => (GgufWeightTensorElementType::F32, 4_u64),
             GGML_TYPE_F16 => (GgufWeightTensorElementType::F16, 2_u64),
@@ -794,11 +831,7 @@ impl GgufTensorDataReader {
             );
         }
 
-        let mut dims = try_reserve_tensor_vec::<usize>(
-            self.tensor_index.path(),
-            &payload.metadata.name,
-            rank,
-        )?;
+        let mut dims = [0_usize; GGUF_MAX_WEIGHT_TENSOR_RANK];
         for (dim_index, dim_value) in payload.metadata.dims.iter().enumerate() {
             let dim_value_usize = usize::try_from(*dim_value).map_err(|_| {
                 GgufTensorDataReadError::TensorDimPlatformOverflow {
@@ -818,7 +851,7 @@ impl GgufTensorDataReader {
                     },
                 );
             }
-            dims.push(dim_value_usize);
+            dims[dim_index] = dim_value_usize;
         }
 
         let num_elements_u64 = checked_num_elements(payload.metadata, self.tensor_index.path())?;
@@ -870,10 +903,11 @@ impl GgufTensorDataReader {
             });
         }
 
-        Ok(GgufWeightTensorPayload {
+        Ok(GgufWeightTensorView {
             metadata: payload.metadata,
             bytes: payload.bytes,
             dims,
+            rank,
             num_elements,
             element_type,
         })
@@ -994,6 +1028,23 @@ impl GgufWeightTensorElementType {
             Self::F16 => GGML_TYPE_F16,
             Self::RawGgml { ggml_type } => ggml_type,
         }
+    }
+}
+
+/// A validated native tensor payload with stack-resident dimensions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GgufWeightTensorView<'a> {
+    pub(crate) metadata: &'a GgufTensorMetadata,
+    pub(crate) bytes: &'a [u8],
+    dims: [usize; GGUF_MAX_WEIGHT_TENSOR_RANK],
+    rank: usize,
+    pub(crate) num_elements: usize,
+    pub(crate) element_type: GgufWeightTensorElementType,
+}
+
+impl GgufWeightTensorView<'_> {
+    pub(crate) fn dims(&self) -> &[usize] {
+        &self.dims[..self.rank]
     }
 }
 
@@ -1751,6 +1802,15 @@ mod tests {
         assert_eq!(f32_payload.num_elements, 2);
         assert_eq!(f32_payload.element_type, GgufWeightTensorElementType::F32);
 
+        for name in ["encoder.f32", "encoder.f16"] {
+            let old = reader.weight_tensor_payload_by_name(name).unwrap();
+            let view = reader.weight_tensor_view_by_name(name).unwrap();
+            assert_eq!(view.dims(), old.dims.as_slice());
+            assert_eq!(view.num_elements, old.num_elements);
+            assert_eq!(view.element_type, old.element_type);
+            assert_eq!(view.bytes.as_ptr(), old.bytes.as_ptr());
+        }
+
         let f16_payload = reader
             .weight_tensor_payload_by_id(1)
             .expect("materialize f16 weight payload");
@@ -1831,11 +1891,76 @@ mod tests {
             }
         );
         assert_eq!(payload.bytes, q8_row.as_slice());
+        let view = reader.weight_tensor_view_by_name("llm.q8").unwrap();
+        assert_eq!(view.dims(), payload.dims.as_slice());
+        assert_eq!(view.num_elements, payload.num_elements);
+        assert_eq!(view.element_type, payload.element_type);
+        assert_eq!(view.bytes.as_ptr(), payload.bytes.as_ptr());
         let shared = reader.host_weight_bytes_by_name("llm.q8").unwrap();
         assert_eq!(shared.retained_bytes(), 0);
         assert_eq!(shared.as_ptr(), payload.bytes.as_ptr());
         drop(reader);
         assert_eq!(&shared[..], q8_row.as_slice());
+    }
+
+    #[test]
+    fn stack_weight_view_rejects_invalid_storage_like_existing_api() {
+        let file = NamedTempFile::new().unwrap();
+        write_fixture(
+            file.path(),
+            32,
+            &[TensorFixture {
+                name: "encoder.weight",
+                dims: vec![2],
+                ggml_type: GGML_TYPE_F32,
+                payload: vec![0; 8],
+                offset_override: None,
+            }],
+        );
+        let reader = GgufTensorDataReader::from_path(file.path()).unwrap();
+        let original = reader.host_tensor_bytes_by_name("encoder.weight").unwrap();
+        for (index, (dims, dtype, len)) in [
+            (vec![], GGML_TYPE_F32, 8),
+            (vec![1, 1, 1, 1, 1], GGML_TYPE_F32, 8),
+            (vec![0], GGML_TYPE_F32, 8),
+            (vec![2], -1, 8),
+            (vec![2], GGML_TYPE_F32, 4),
+            (vec![31], GGML_TYPE_Q8_0, 8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut metadata = original.metadata.clone();
+            metadata.dims = dims;
+            metadata.ggml_type = dtype;
+            let payload = super::GgufHostTensorPayload {
+                metadata: &metadata,
+                start: original.start,
+                bytes: &original.bytes[..len],
+            };
+            let new = reader.weight_tensor_view_from_host(payload).unwrap_err();
+            match index {
+                0..=2 => assert!(matches!(
+                    new,
+                    GgufTensorDataReadError::TensorRankUnsupportedForWeightMaterialization { .. }
+                )),
+                3 => assert!(matches!(
+                    new,
+                    GgufTensorDataReadError::TensorTypeUnsupportedForWeightMaterialization { .. }
+                )),
+                4 => assert!(matches!(
+                    new,
+                    GgufTensorDataReadError::TensorPayloadLengthMismatch { .. }
+                )),
+                5 => assert!(matches!(
+                    new,
+                    GgufTensorDataReadError::QuantizedTensorRowWidthNotBlockAligned { .. }
+                )),
+                _ => unreachable!(),
+            }
+            let old = reader.weight_tensor_payload_from_host(payload).unwrap_err();
+            assert_eq!(new.to_string(), old.to_string());
+        }
     }
 
     #[test]

@@ -1690,6 +1690,24 @@ impl HostActivationForecast {
 }
 
 impl DeviceMemoryReservationBatch {
+    /// Actual broker-committed bytes in one domain, for cache residency sizing.
+    /// This is observation only and must never be reserved a second time.
+    pub(crate) fn committed_bytes_in_domain(
+        &self,
+        domain: &MemoryDomainKey,
+    ) -> Result<u64, String> {
+        if self.state != ReservationState::Committed {
+            return Err("cache weight requires a committed memory reservation".into());
+        }
+        self.entries
+            .iter()
+            .filter(|entry| &entry.domain == domain)
+            .try_fold(0_u64, |sum, entry| {
+                sum.checked_add(entry.committed_bytes)
+                    .ok_or_else(|| "committed cache weight overflow".to_string())
+            })
+    }
+
     /// Attaches bounded receipt evidence to an already-admitted batch. This is
     /// deliberately post-admission and one-way: receipt allocation cannot
     /// reject, resize, or otherwise alter the broker ledger.

@@ -175,6 +175,7 @@ pub(super) fn transcribe_many(
         voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
         rumble: options.rumble,
+        gigaam: options.gigaam,
         language: options.language.clone(),
         task: options.task,
     };
@@ -379,6 +380,7 @@ fn batch_item_transcription_request(
         .with_source(openasr_core::RequestSource::CliTranscribe)
         .with_model_pack_path(context.model_pack_path.clone())
         .with_rumble(context.rumble)
+        .with_gigaam(context.gigaam)
         .with_language(context.language.clone())
         .with_task(context.task)
         .with_longform(context.longform.clone())
@@ -2076,6 +2078,10 @@ mod tests {
             voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
             voice_id_segmenter: Default::default(),
             speakers: None,
+            gigaam: openasr_core::GigaamOptions {
+                raw: Some(true),
+                ..Default::default()
+            },
             rumble: openasr_core::RumbleOptions {
                 digits: Some(false),
                 ..Default::default()
@@ -2087,6 +2093,7 @@ mod tests {
             batch_item_transcription_request(&sample_wav_fixture_path(), &context, &prepared);
         assert_eq!(request.source, openasr_core::RequestSource::CliTranscribe);
         assert_eq!(request.rumble.digits, Some(false));
+        assert_eq!(request.gigaam.raw, Some(true));
         assert!(!request.punctuate, "batch must honor --no-punctuate");
         assert!(
             !request.needs_subtitle_export,
@@ -2112,6 +2119,7 @@ mod tests {
                 voice_id_embedder: openasr_core::config::VoiceIdEmbedderPreference::ReDimNet2,
                 voice_id_segmenter: Default::default(),
                 speakers: None,
+                gigaam: Default::default(),
                 rumble: openasr_core::RumbleOptions {
                     digits: Some(false),
                     ..Default::default()

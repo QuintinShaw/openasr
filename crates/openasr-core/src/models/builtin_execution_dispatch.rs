@@ -574,6 +574,10 @@ mod tests {
             StreamingPartialGranularity::RevisableSnapshot
         );
         assert_eq!(
+            granularity(crate::arch::GIGAAM_GGML_ARCHITECTURE_ID),
+            StreamingPartialGranularity::FrameSyncAppend
+        );
+        assert_eq!(
             granularity(crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID),
             StreamingPartialGranularity::FrameSyncAppend
         );
@@ -665,6 +669,10 @@ mod tests {
                     crate::arch::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
                 ),
                 crate::arch::XASR_ZIPFORMER_STREAMING_EXECUTOR_COMPONENT_ID,
+            ),
+            (
+                crate::arch::builtin_adapter_descriptor(crate::arch::GIGAAM_GGML_ARCHITECTURE_ID),
+                crate::arch::GIGAAM_SESSION_COMPONENT_ID,
             ),
             (
                 crate::arch::builtin_adapter_descriptor(

@@ -458,6 +458,54 @@ impl BackendMemoryAbi {
         Ok(actual)
     }
 
+    /// CPU cache-weight checks require exactly one pageable host domain. Use
+    /// stack storage so checking a live lease does not itself allocate a Vec.
+    pub(crate) fn single_cpu_stats_on_stack(
+        &self,
+    ) -> Result<ffi::GgmlBackendMemoryStatsV1, BackendMemoryAbiError> {
+        self.raw
+            .get_stats
+            .ok_or(BackendMemoryAbiError::Incompatible)?;
+        let mut count = 0_u32;
+        status("cpu-stats/count", unsafe {
+            ffi::ggml_backend_memory_api_get_stats_v1(
+                self.raw,
+                self.device,
+                self.backend,
+                ptr::null_mut(),
+                &mut count,
+            )
+        })?;
+        if count != 1 {
+            return Err(BackendMemoryAbiError::UnstableCount {
+                operation: "cpu-stats/count",
+            });
+        }
+        let mut value = ffi::GgmlBackendMemoryStatsV1 {
+            struct_size: mem::size_of::<ffi::GgmlBackendMemoryStatsV1>() as u32,
+            ..Default::default()
+        };
+        let mut capacity = 1;
+        status("cpu-stats", unsafe {
+            ffi::ggml_backend_memory_api_get_stats_v1(
+                self.raw,
+                self.device,
+                self.backend,
+                &mut value,
+                &mut capacity,
+            )
+        })?;
+        if capacity != 1 {
+            return Err(BackendMemoryAbiError::UnstableCount {
+                operation: "cpu-stats",
+            });
+        }
+        if value.domain.kind != ffi::GGML_BACKEND_MEMORY_DOMAIN_HOST_PAGEABLE {
+            return Err(BackendMemoryAbiError::Incompatible);
+        }
+        Ok(value)
+    }
+
     pub(crate) fn stats(&self) -> Result<BackendMemoryStatsSnapshot, BackendMemoryAbiError> {
         self.raw
             .get_stats

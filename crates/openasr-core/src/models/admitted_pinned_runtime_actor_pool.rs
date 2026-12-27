@@ -32,7 +32,7 @@ use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -59,6 +59,7 @@ pub(crate) enum PinnedRuntimeActorError {
     WorkerSpawnFailed { reason: String },
     BuildPanicked { message: String },
     OperationPanicked { message: String },
+    CacheWeightUnavailable { reason: String },
     ReentrantCall,
     WorkerTerminated,
 }
@@ -78,6 +79,9 @@ impl fmt::Display for PinnedRuntimeActorError {
             }
             Self::OperationPanicked { message } => {
                 write!(f, "pinned runtime actor operation panicked: {message}")
+            }
+            Self::CacheWeightUnavailable { reason } => {
+                write!(f, "pinned runtime actor cache weight unavailable: {reason}")
             }
             Self::ReentrantCall => write!(
                 f,
@@ -105,7 +109,7 @@ impl AdmittedPinnedRuntimeActorPoolLimits {
     }
 }
 
-type ActorJob<R> = Box<dyn FnOnce(&mut R) -> bool + Send + 'static>;
+type ActorJob<R> = Box<dyn FnOnce(&mut SystemMemoryOwner<R>) -> bool + Send + 'static>;
 
 enum ActorCommand<R> {
     Run(ActorJob<R>),
@@ -113,12 +117,34 @@ enum ActorCommand<R> {
     Shutdown,
 }
 
+fn finish_actor_job<R: 'static>(
+    inner: &Weak<PinnedRuntimeActorInner<R>>,
+    weight: Option<u64>,
+    alive: bool,
+) {
+    if let Some(inner) = inner.upgrade() {
+        if let Some(weight) = weight {
+            inner
+                .committed_requested_bytes
+                .store(weight, Ordering::Release);
+        }
+        if !alive {
+            inner.alive.store(false, Ordering::Release);
+        }
+        if inner.dynamic_cache_weight {
+            inner.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 struct PinnedRuntimeActorInner<R: 'static> {
     sender: mpsc::Sender<ActorCommand<R>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     alive: Arc<AtomicBool>,
     worker_thread_id: thread::ThreadId,
-    committed_requested_bytes: u64,
+    committed_requested_bytes: AtomicU64,
+    dynamic_cache_weight: bool,
+    in_flight: AtomicUsize,
     // Function-position phantom does not inherit R's Send/Sync auto traits.
     // The runtime itself never enters this process-side allocation.
     _runtime: PhantomData<fn() -> R>,
@@ -128,7 +154,10 @@ impl<R: 'static> fmt::Debug for PinnedRuntimeActorInner<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PinnedRuntimeActorInner")
             .field("alive", &self.alive.load(Ordering::Acquire))
-            .field("committed_requested_bytes", &self.committed_requested_bytes)
+            .field(
+                "committed_requested_bytes",
+                &self.committed_requested_bytes.load(Ordering::Acquire),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -253,7 +282,10 @@ impl<R: 'static> PinnedRuntimeActor<R> {
                 });
                 let receipt_owner = receipt_owner.flatten();
                 if ready_tx
-                    .send(Ok(owner.committed_requested_bytes()))
+                    .send(Ok((
+                        owner.retained_cache_weight_bytes(),
+                        owner.has_dynamic_cache_weight(),
+                    )))
                     .is_err()
                 {
                     drop(owner);
@@ -290,7 +322,7 @@ impl<R: 'static> PinnedRuntimeActor<R> {
                 })
             })?;
 
-        let committed_requested_bytes = match ready_rx.recv() {
+        let (committed_requested_bytes, dynamic_cache_weight) = match ready_rx.recv() {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(error)) => {
                 drop(command_tx);
@@ -312,7 +344,9 @@ impl<R: 'static> PinnedRuntimeActor<R> {
                 worker: Mutex::new(Some(worker)),
                 alive,
                 worker_thread_id,
-                committed_requested_bytes,
+                committed_requested_bytes: AtomicU64::new(committed_requested_bytes),
+                dynamic_cache_weight,
+                in_flight: AtomicUsize::new(0),
                 _runtime: PhantomData,
             }),
             candidate_cache_rollback: None,
@@ -320,11 +354,33 @@ impl<R: 'static> PinnedRuntimeActor<R> {
     }
 
     pub(crate) fn committed_requested_bytes(&self) -> u64 {
-        self.inner.committed_requested_bytes
+        self.inner.committed_requested_bytes.load(Ordering::Acquire)
     }
 
     fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+    }
+
+    fn has_dynamic_cache_weight(&self) -> bool {
+        self.inner.dynamic_cache_weight
+    }
+
+    fn begin_dynamic_job(&self) -> Result<(), PinnedRuntimeActorError> {
+        if self.inner.dynamic_cache_weight {
+            self.inner
+                .in_flight
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+                .map_err(|_| PinnedRuntimeActorError::PoolFailure {
+                    reason: "actor in-flight count overflow".into(),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn undo_dynamic_job(&self) {
+        if self.inner.dynamic_cache_weight {
+            self.inner.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     fn record_receipt_reuse(&self) {
@@ -437,27 +493,37 @@ impl<R: 'static> PinnedRuntimeActor<R> {
         self.stage_candidate_cache_rollback();
         let context = current_native_execution_context();
         let job_cancel = crate::ggml_runtime::thread_job_cancel_flag();
-        let alive = Arc::clone(&self.inner.alive);
+        self.begin_dynamic_job()?;
+        let inner = Arc::downgrade(&self.inner);
         let (response_tx, response_rx) = mpsc::sync_channel(1);
-        let job = Box::new(move |runtime: &mut R| {
+        let job = Box::new(move |runtime: &mut SystemMemoryOwner<R>| {
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
                 let _context = context.map(install_native_execution_context);
                 let _job_cancel = job_cancel
                     .as_ref()
                     .map(crate::ggml_runtime::InheritedJobCancelGuard::arm);
-                operation(runtime)
+                let result = operation(runtime);
+                let weight = if result.is_ok() {
+                    runtime.refresh_retained_cache_weight()
+                } else {
+                    Ok(runtime.retained_cache_weight_bytes())
+                };
+                (result, weight)
             }));
             match outcome {
-                Ok(result) => {
+                Ok((result, Ok(weight))) => {
                     let keep_alive = result.is_ok();
-                    if !keep_alive {
-                        alive.store(false, Ordering::Release);
-                    }
+                    finish_actor_job(&inner, Some(weight), keep_alive);
                     let _ = response_tx.send(ActorCallResponse::Completed(result));
                     keep_alive
                 }
+                Ok((_, Err(reason))) => {
+                    finish_actor_job(&inner, None, false);
+                    let _ = response_tx.send(ActorCallResponse::CacheWeightUnavailable(reason));
+                    false
+                }
                 Err(payload) => {
-                    alive.store(false, Ordering::Release);
+                    finish_actor_job(&inner, None, false);
                     let _ = response_tx.send(ActorCallResponse::Panicked(describe_panic_payload(
                         payload.as_ref(),
                     )));
@@ -465,10 +531,10 @@ impl<R: 'static> PinnedRuntimeActor<R> {
                 }
             }
         });
-        self.inner
-            .sender
-            .send(ActorCommand::Run(job))
-            .map_err(|_| PinnedRuntimeActorError::WorkerTerminated)?;
+        if self.inner.sender.send(ActorCommand::Run(job)).is_err() {
+            self.undo_dynamic_job();
+            return Err(PinnedRuntimeActorError::WorkerTerminated);
+        }
         Ok(PinnedRuntimeActorCall {
             response: response_rx,
         })
@@ -499,27 +565,33 @@ impl<R: 'static> PinnedRuntimeActor<R> {
         self.stage_candidate_cache_rollback();
         let context = current_native_execution_context();
         let job_cancel = crate::ggml_runtime::thread_job_cancel_flag();
-        let alive = Arc::clone(&self.inner.alive);
+        self.begin_dynamic_job()?;
+        let inner = Arc::downgrade(&self.inner);
         let (response_tx, response_rx) = mpsc::sync_channel(1);
-        let job = Box::new(move |runtime: &mut R| {
+        let job = Box::new(move |runtime: &mut SystemMemoryOwner<R>| {
             let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
                 let _context = context.map(install_native_execution_context);
                 let _job_cancel = job_cancel
                     .as_ref()
                     .map(crate::ggml_runtime::InheritedJobCancelGuard::arm);
-                operation(runtime)
+                let output = operation(runtime);
+                (output, runtime.refresh_retained_cache_weight())
             }));
             match outcome {
-                Ok(output) => {
+                Ok((output, Ok(weight))) => {
+                    // Publish the post-mutation weight before waking the caller:
+                    // the caller can immediately return its checkout to idle.
+                    finish_actor_job(&inner, Some(weight), true);
                     let _ = response_tx.send(ActorCallResponse::Completed(output));
                     true
                 }
+                Ok((_, Err(reason))) => {
+                    finish_actor_job(&inner, None, false);
+                    let _ = response_tx.send(ActorCallResponse::CacheWeightUnavailable(reason));
+                    false
+                }
                 Err(payload) => {
-                    // Publish poisoning before waking the caller. The caller
-                    // may immediately drop an exclusive checkout, whose pool
-                    // return path consults `is_reusable`; responding first
-                    // creates a race that can cache a poisoned actor.
-                    alive.store(false, Ordering::Release);
+                    finish_actor_job(&inner, None, false);
                     let _ = response_tx.send(ActorCallResponse::Panicked(describe_panic_payload(
                         payload.as_ref(),
                     )));
@@ -527,10 +599,10 @@ impl<R: 'static> PinnedRuntimeActor<R> {
                 }
             }
         });
-        self.inner
-            .sender
-            .send(ActorCommand::Run(job))
-            .map_err(|_| PinnedRuntimeActorError::WorkerTerminated)?;
+        if self.inner.sender.send(ActorCommand::Run(job)).is_err() {
+            self.undo_dynamic_job();
+            return Err(PinnedRuntimeActorError::WorkerTerminated);
+        }
         Ok(PinnedRuntimeActorCall {
             response: response_rx,
         })
@@ -544,6 +616,9 @@ impl<R: 'static> AdmittedExclusivePoolOwner for PinnedRuntimeActor<R> {
 
     fn is_reusable(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+            && (!self.inner.dynamic_cache_weight
+                || (self.inner.in_flight.load(Ordering::Acquire) == 0
+                    && Arc::strong_count(&self.inner) == 1))
     }
 
     fn record_receipt_reuse(&self) {
@@ -585,6 +660,48 @@ impl AdmittedPinnedRuntimeActorCheckoutPoolLimits {
 
 pub(crate) type PinnedRuntimeActorCheckout<K, R> =
     AdmittedExclusiveObjectCheckout<K, PinnedRuntimeActor<R>>;
+
+/// Dynamic-weight actors expose only synchronous calls, never a cloneable
+/// actor handle or detachable job. Thus no operation can grow an idle owner.
+#[allow(dead_code)] // GigaAM remains behind its integration sentinel.
+pub(crate) struct DynamicPinnedRuntimeActorCheckout<K, R: 'static>
+where
+    K: Clone + Eq + Hash + Send + 'static,
+{
+    checkout: PinnedRuntimeActorCheckout<K, R>,
+}
+
+#[allow(dead_code)] // GigaAM remains behind its integration sentinel.
+impl<K, R> DynamicPinnedRuntimeActorCheckout<K, R>
+where
+    K: Clone + Eq + Hash + Send + 'static,
+    R: 'static,
+{
+    pub(crate) fn call_mut<O, F>(&self, operation: F) -> Result<O, PinnedRuntimeActorError>
+    where
+        O: Send + 'static,
+        F: FnOnce(&mut R) -> O + Send + 'static,
+    {
+        self.checkout.call_mut(operation)
+    }
+
+    pub(crate) fn call_mut_fallible<O, E, F>(
+        &self,
+        operation: F,
+    ) -> Result<Result<O, E>, PinnedRuntimeActorError>
+    where
+        O: Send + 'static,
+        E: Send + 'static,
+        F: FnOnce(&mut R) -> Result<O, E> + Send + 'static,
+    {
+        self.checkout.call_mut_fallible(operation)
+    }
+
+    #[cfg(test)]
+    fn committed_requested_bytes(&self) -> u64 {
+        self.checkout.committed_requested_bytes()
+    }
+}
 
 fn safe_pool_key_token<K: Hash>(key: &K) -> String {
     // Hash the generic key before it reaches the receipt collector. The
@@ -718,6 +835,32 @@ where
         self.checkout_or_try_build_with_owner_receipt(key, None, quote, build, map_actor_error)
     }
 
+    /// Checkout a dynamically weighted actor without exposing a cloneable
+    /// handle or allowing a mutation to outlive its exclusive checkout.
+    #[allow(dead_code)] // The GigaAM consumer remains behind its sentinel.
+    pub(crate) fn checkout_dynamic_or_try_build_with<E, A, Q, F, M>(
+        &self,
+        key: K,
+        quote: Q,
+        build: F,
+        map_actor_error: M,
+    ) -> Result<DynamicPinnedRuntimeActorCheckout<K, R>, E>
+    where
+        E: Send + 'static,
+        A: Send + 'static,
+        Q: FnOnce() -> Result<(u64, A), E>,
+        F: FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+        M: Fn(PinnedRuntimeActorError) -> E,
+    {
+        let checkout = self.checkout_internal(key, None, quote, build, &map_actor_error)?;
+        if !checkout.has_dynamic_cache_weight() {
+            return Err(map_actor_error(PinnedRuntimeActorError::PoolFailure {
+                reason: "dynamic checkout requires a dynamic cache-weight probe".into(),
+            }));
+        }
+        Ok(DynamicPinnedRuntimeActorCheckout { checkout })
+    }
+
     /// Builds a pinned actor with a caller-provided family owner receipt.
     ///
     /// Auxiliary policy runtimes know the semantic component, content, and
@@ -725,6 +868,31 @@ where
     /// descriptor replaces the pool's generic `pinned-runtime-actor` owner;
     /// the nested SystemMemory/native receipts remain unchanged.
     pub(crate) fn checkout_or_try_build_with_owner_receipt<E, A, Q, F, M>(
+        &self,
+        key: K,
+        owner_descriptor: Option<RuntimeOwnerDescriptor>,
+        quote: Q,
+        build: F,
+        map_actor_error: M,
+    ) -> Result<PinnedRuntimeActorCheckout<K, R>, E>
+    where
+        E: Send + 'static,
+        A: Send + 'static,
+        Q: FnOnce() -> Result<(u64, A), E>,
+        F: FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+        M: Fn(PinnedRuntimeActorError) -> E,
+    {
+        let checkout =
+            self.checkout_internal(key, owner_descriptor, quote, build, &map_actor_error)?;
+        if checkout.has_dynamic_cache_weight() {
+            return Err(map_actor_error(PinnedRuntimeActorError::PoolFailure {
+                reason: "dynamic cache weight requires an uncloneable dynamic checkout".into(),
+            }));
+        }
+        Ok(checkout)
+    }
+
+    fn checkout_internal<E, A, Q, F, M>(
         &self,
         key: K,
         owner_descriptor: Option<RuntimeOwnerDescriptor>,
@@ -795,6 +963,7 @@ where
 enum ActorCallResponse<O> {
     Completed(O),
     Panicked(String),
+    CacheWeightUnavailable(String),
 }
 
 /// A queued actor operation whose caller may perform independent work before
@@ -810,6 +979,9 @@ impl<O> PinnedRuntimeActorCall<O> {
             Ok(ActorCallResponse::Completed(output)) => Ok(output),
             Ok(ActorCallResponse::Panicked(message)) => {
                 Err(PinnedRuntimeActorError::OperationPanicked { message })
+            }
+            Ok(ActorCallResponse::CacheWeightUnavailable(reason)) => {
+                Err(PinnedRuntimeActorError::CacheWeightUnavailable { reason })
             }
             Err(_) => Err(PinnedRuntimeActorError::WorkerTerminated),
         }
@@ -924,6 +1096,13 @@ where
                         ActorBuildError::Build(error) => error,
                         ActorBuildError::Actor(error) => map_actor_error(error),
                     })?;
+                    if actor.inner.dynamic_cache_weight {
+                        return Err(map_actor_error(PinnedRuntimeActorError::PoolFailure {
+                            reason:
+                                "dynamic cache weight requires an exclusive actor checkout pool"
+                                    .into(),
+                        }));
+                    }
                     let actual_weight = actor.committed_requested_bytes();
                     let cached_actor = actor.cache_value_clone();
                     if let Some(attempt_id) = attempt_id {
@@ -1043,6 +1222,350 @@ mod tests {
             },
             |error| error.to_string(),
         )
+    }
+
+    #[test]
+    fn dynamic_nested_weight_updates_before_idle_and_evicts_grown_owner() {
+        struct Runtime {
+            nested: SystemMemoryOwner<()>,
+            thread: std::thread::ThreadId,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for Runtime {
+            fn drop(&mut self) {
+                assert_eq!(std::thread::current().id(), self.thread);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn measure(
+            runtime: &Runtime,
+        ) -> Result<crate::models::system_memory_owner::NestedHostCacheWeight, String> {
+            let mut weight = crate::models::system_memory_owner::NestedHostCacheWeight::default();
+            weight.add_owner(&runtime.nested)?;
+            Ok(weight)
+        }
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "dynamic-weight-test",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(2, 64, 1),
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        let build = |drops: Arc<AtomicUsize>| {
+            move |()| {
+                let runtime = Runtime {
+                    nested: SystemMemoryOwner::with_committed_requested_bytes_for_test((), 0),
+                    thread: std::thread::current().id(),
+                    drops,
+                };
+                SystemMemoryOwner::with_committed_requested_bytes_for_test(runtime, 8)
+                    .with_dynamic_nested_host_cache_weight(measure)
+            }
+        };
+        let first = pool
+            .checkout_dynamic_or_try_build_with(
+                "first",
+                || Ok::<_, String>((8, ())),
+                build(Arc::clone(&drops)),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        first
+            .call_mut(|runtime| {
+                runtime.nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), 32);
+            })
+            .unwrap();
+        assert_eq!(first.committed_requested_bytes(), 40);
+        first
+            .call_mut(|runtime| {
+                runtime.nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), 16);
+            })
+            .unwrap();
+        assert_eq!(first.committed_requested_bytes(), 24);
+        first
+            .call_mut(|runtime| {
+                runtime.nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), 32);
+            })
+            .unwrap();
+        assert_eq!(first.committed_requested_bytes(), 40);
+        drop(first);
+        assert_eq!(pool.usage_for_test(), (1, 40));
+        let second = pool
+            .checkout_dynamic_or_try_build_with(
+                "second",
+                || Ok::<_, String>((8, ())),
+                build(Arc::clone(&drops)),
+                |e| e.to_string(),
+            )
+            .unwrap();
+        second
+            .call_mut(|runtime| {
+                runtime.nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), 24);
+            })
+            .unwrap();
+        drop(second);
+        assert_eq!(pool.usage_for_test(), (1, 32));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        pool.clear();
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn dynamic_actor_is_not_exposed_by_cloneable_checkout() {
+        fn measure(
+            _: &(),
+        ) -> Result<crate::models::system_memory_owner::NestedHostCacheWeight, String> {
+            Ok(Default::default())
+        }
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "dynamic-handle-test",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(1, 32, 1),
+        );
+        let result = pool.checkout_or_try_build_with(
+            "key",
+            || Ok::<_, String>((0, ())),
+            |()| {
+                SystemMemoryOwner::without_allocation(())
+                    .with_dynamic_nested_host_cache_weight(measure)
+            },
+            |e| e.to_string(),
+        );
+        assert!(result.is_err());
+        let dynamic = pool
+            .checkout_dynamic_or_try_build_with(
+                "key",
+                || Ok::<_, String>((0, ())),
+                |()| {
+                    SystemMemoryOwner::without_allocation(())
+                        .with_dynamic_nested_host_cache_weight(measure)
+                },
+                |e| e.to_string(),
+            )
+            .unwrap();
+        dynamic.call_mut(|_| ()).unwrap();
+        drop(dynamic);
+        pool.clear();
+    }
+
+    #[test]
+    fn dynamic_weight_refresh_failure_poisoned_before_checkout_return() {
+        fn measure(
+            owner: &SystemMemoryOwner<()>,
+        ) -> Result<crate::models::system_memory_owner::NestedHostCacheWeight, String> {
+            let mut weight = crate::models::system_memory_owner::NestedHostCacheWeight::default();
+            weight.add_owner(owner)?;
+            Ok(weight)
+        }
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "dynamic-overflow-test",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(1, u64::MAX, 1),
+        );
+        let actor = pool
+            .checkout_dynamic_or_try_build_with(
+                "key",
+                || Ok::<_, String>((1, ())),
+                |()| {
+                    let nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), 0);
+                    SystemMemoryOwner::with_committed_requested_bytes_for_test(nested, 1)
+                        .with_dynamic_nested_host_cache_weight(measure)
+                },
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let result = actor.call_mut(|nested| {
+            *nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), u64::MAX);
+        });
+        assert!(matches!(
+            result,
+            Err(PinnedRuntimeActorError::CacheWeightUnavailable { .. })
+        ));
+        drop(actor);
+        assert_eq!(pool.usage_for_test(), (0, 0));
+    }
+
+    #[test]
+    fn dynamic_cpu_graph_weight_tracks_broker_growth_and_idle_drop() {
+        use crate::device::execution_memory::{
+            DeviceMemoryBrokerSet, DeviceMemoryPolicy, MemoryDomainKey,
+        };
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlCpuGraphRunner};
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use crate::models::system_memory_owner::NestedHostCacheWeight;
+        fn measure(runner: &GgmlCpuGraphRunner) -> Result<NestedHostCacheWeight, String> {
+            let mut weight = NestedHostCacheWeight::default();
+            runner.add_cpu_graph_cache_weight(&mut weight)?;
+            Ok(weight)
+        }
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: 0,
+        }));
+        let services = NativeExecutionServices::new_with_broker(
+            Arc::new(DefaultExecutionPolicyResolver),
+            Arc::clone(&broker),
+        )
+        .unwrap();
+        let _guard = install_native_execution_services(&services);
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "dynamic-cpu-graph-test",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(1, u64::MAX, 1),
+        );
+        let actor = pool
+            .checkout_dynamic_or_try_build_with(
+                "cpu",
+                || Ok::<_, String>((0, ())),
+                |()| {
+                    let runner = GgmlCpuGraphRunner::new_bounded_cpu(
+                        GgmlCpuGraphConfig::conservative_default(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // The inline runner owns separately admitted native and metadata leases.
+                    SystemMemoryOwner::without_allocation(runner)
+                        .with_dynamic_nested_host_cache_weight(measure)
+                },
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let mut previous = 0;
+        for len in [1024, 131072] {
+            actor
+                .call_mut(move |runner| {
+                    let mut graph = runner.start_graph();
+                    let input = graph.new_tensor_1d_f32(len, "test input").unwrap();
+                    let output = graph.scale(input, 2.0).unwrap();
+                    graph.set_input(input).unwrap();
+                    graph.set_output(output).unwrap();
+                    graph
+                        .set_f32_slice(input, &vec![1.0; len], "test input")
+                        .unwrap();
+                    let output = graph.compute_output_f32(output, len).unwrap();
+                    assert_eq!(output[0], 2.0);
+                })
+                .unwrap();
+            let current = actor.committed_requested_bytes();
+            assert_eq!(
+                current,
+                broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes
+            );
+            assert!(current > previous, "native graph high-water must grow");
+            previous = current;
+        }
+        let retained = actor.committed_requested_bytes();
+        assert!(retained > 0);
+        drop(actor);
+        assert_eq!(pool.usage_for_test(), (1, retained));
+        pool.clear();
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn dynamic_cpu_graph_low_budget_fails_without_panic_or_idle_reuse() {
+        use crate::device::execution_memory::{
+            DeviceMemoryBrokerSet, DeviceMemoryPolicy, MemoryDomainKey,
+        };
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlCpuGraphRunner};
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use crate::models::system_memory_owner::NestedHostCacheWeight;
+        fn measure(runner: &GgmlCpuGraphRunner) -> Result<NestedHostCacheWeight, String> {
+            let mut weight = NestedHostCacheWeight::default();
+            runner.add_cpu_graph_cache_weight(&mut weight)?;
+            Ok(weight)
+        }
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: 10_000,
+            minimum_headroom_bytes: u64::MAX,
+        }));
+        let services = NativeExecutionServices::new_with_broker(
+            Arc::new(DefaultExecutionPolicyResolver),
+            Arc::clone(&broker),
+        )
+        .unwrap();
+        let _guard = install_native_execution_services(&services);
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "dynamic-low-budget-test",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(1, u64::MAX, 1),
+        );
+        let actor = pool
+            .checkout_dynamic_or_try_build_with(
+                "cpu",
+                || Ok::<_, String>((0, ())),
+                |()| {
+                    let runner =
+                        GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
+                            .map_err(|e| e.to_string())?;
+                    SystemMemoryOwner::without_allocation(runner)
+                        .with_dynamic_nested_host_cache_weight(measure)
+                },
+                |e| e.to_string(),
+            )
+            .unwrap();
+        let result = actor
+            .call_mut_fallible(|runner| {
+                runner
+                    .try_start_graph()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert!(result.is_err());
+        drop(actor);
+        assert_eq!(pool.usage_for_test(), (0, 0));
+        assert_eq!(
+            broker.usage(&MemoryDomainKey::SystemMemory).committed_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn nested_fixed_host_weight_prevents_oversized_actor_reuse() {
+        struct NestedRuntime {
+            _nested: SystemMemoryOwner<()>,
+            owner_thread: std::thread::ThreadId,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for NestedRuntime {
+            fn drop(&mut self) {
+                assert_eq!(std::thread::current().id(), self.owner_thread);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let pool = AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "nested-weight-test",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(2, 32, 1),
+        );
+        let drops = Arc::new(AtomicUsize::new(0));
+        for expected_drops in 1..=2 {
+            let drops_for_owner = Arc::clone(&drops);
+            let checkout = pool.checkout_or_try_build_with(
+                "key",
+                || Ok::<_, String>((8, ())),
+                move |()| {
+                    let nested = SystemMemoryOwner::with_committed_requested_bytes_for_test((), 40);
+                    let runtime = NestedRuntime {
+                        _nested: nested,
+                        owner_thread: std::thread::current().id(),
+                        drops: drops_for_owner,
+                    };
+                    SystemMemoryOwner::with_committed_requested_bytes_for_test(runtime, 8)
+                        .with_fixed_nested_host_cache_weight(|runtime| {
+                            let mut weight = crate::models::system_memory_owner::NestedHostCacheWeight::default();
+                            weight.add_owner(&runtime._nested)?;
+                            Ok(weight)
+                        })
+                },
+                |error| error.to_string(),
+            ).unwrap();
+            assert_eq!(checkout.committed_requested_bytes(), 48);
+            drop(checkout);
+            assert_eq!(drops.load(Ordering::SeqCst), expected_drops);
+        }
     }
 
     #[test]

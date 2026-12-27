@@ -135,6 +135,12 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     ),
     (
         ResidentSurface::Models,
+        "models/admitted_pinned_runtime_actor_pool.rs",
+        "DynamicPinnedRuntimeActorCheckout",
+        ResidentSiteStatus::Active,
+    ),
+    (
+        ResidentSurface::Models,
         "models/prepared_runtime_cache.rs",
         "PreparedRuntimeCache",
         ResidentSiteStatus::Active,
@@ -272,6 +278,23 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("ggml_runtime/cpu_graph.rs", "try_reserve_invocation"),
     ("device/pack_weight_residency.rs", "attach_receipt"),
     ("models/native_execution_services.rs", "attach_receipt"),
+    ("ggml_runtime/cpu_graph.rs", "try_allocate_transaction"),
+    ("models/gigaam/executor.rs", "try_allocate"),
+    ("models/gigaam/executor/streaming.rs", "try_allocate"),
+    ("models/gigaam/frontend.rs", "try_allocate"),
+    ("models/gigaam/graph_host.rs", "try_allocate_transaction"),
+    (
+        "models/gigaam/graph_readback.rs",
+        "try_allocate_transaction",
+    ),
+    ("models/gigaam/history.rs", "try_allocate"),
+    ("models/gigaam/output.rs", "try_allocate"),
+    ("models/gigaam/publication.rs", "try_allocate"),
+    ("models/gigaam/stream_masks.rs", "try_allocate_transaction"),
+    ("models/gigaam/stream_packet.rs", "try_allocate_transaction"),
+    ("models/gigaam/stream_state.rs", "try_allocate_transaction"),
+    ("models/gigaam/tokenizer.rs", "try_allocate"),
+    ("models/gigaam/tokenizer.rs", "try_allocate_transaction"),
     ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
     ("models/dolphin/executor.rs", "try_allocate_transaction"),
     ("models/firered_aed/executor.rs", "try_allocate_transaction"),
@@ -462,6 +485,7 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         })
         .collect();
     for (path, symbol) in [
+        ("models/gigaam/runtime_owner.rs", "RuntimePool"),
         ("models/cohere/ggml_executor.rs", "CohereDecoderRuntimePool"),
         ("models/cohere/ggml_executor.rs", "CohereEncoderRuntimePool"),
         ("models/cohere/ggml_executor.rs", "CohereUnifiedRuntimePool"),

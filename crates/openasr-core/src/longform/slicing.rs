@@ -1977,7 +1977,7 @@ fn subdivide_processed_spans_silence_aware(
             out.push(span.clone());
             continue;
         }
-        let processed_start_seconds = span.start_sample as f32 / sample_rate_hz as f32;
+        let processed_start_seconds = samples_to_seconds(span.start_sample, sample_rate_hz);
         let original_start = (timeline.map_processed_to_original_seconds(processed_start_seconds)
             * sample_rate_hz as f32)
             .round()
@@ -2027,14 +2027,20 @@ fn subdivide_processed_spans_silence_aware(
     out
 }
 
+// Round only after division: beyond 2^24 samples an early f32 cast can
+// move an anchor away from the same boundary in the transcript assembler.
+pub(super) fn samples_to_seconds(samples: usize, sample_rate_hz: u32) -> f32 {
+    (samples as f64 / f64::from(sample_rate_hz)) as f32
+}
+
 fn timeline_anchor_from_samples(
     processed_sample: usize,
     original_sample: usize,
     sample_rate_hz: u32,
 ) -> TimelineAnchor {
     TimelineAnchor {
-        processed_seconds: processed_sample as f32 / sample_rate_hz as f32,
-        original_seconds: original_sample as f32 / sample_rate_hz as f32,
+        processed_seconds: samples_to_seconds(processed_sample, sample_rate_hz),
+        original_seconds: samples_to_seconds(original_sample, sample_rate_hz),
     }
 }
 
@@ -2075,7 +2081,7 @@ fn estimate_boundary_penalty(
         .iter()
         .take(layout.slices.len().saturating_sub(1))
         .map(|slice| {
-            let processed_seconds = slice.content_end_sample as f32 / sample_rate_hz as f32;
+            let processed_seconds = samples_to_seconds(slice.content_end_sample, sample_rate_hz);
             let original_seconds = layout
                 .timeline
                 .map_processed_to_original_seconds(processed_seconds);
@@ -2333,6 +2339,13 @@ mod tests {
         LongFormMode, LongFormOptions, LongFormSlicePlan, executor_window_limit_samples,
     };
     use std::num::NonZeroU32;
+
+    #[test]
+    fn long_timeline_anchors_round_after_sample_conversion() {
+        let anchor = timeline_anchor_from_samples(16_800_001, 17_600_001, 16_000);
+        assert_eq!(anchor.processed_seconds, 1050.0_f32.next_up());
+        assert_eq!(anchor.original_seconds, 1100.0_f32.next_up());
+    }
 
     fn options_with_mode(mode: LongFormMode) -> LongFormOptions {
         LongFormOptions {

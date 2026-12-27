@@ -271,6 +271,32 @@ fn import_command(command: ImportCommand) -> Result<()> {
         } => {
             import_parakeet_tdt_local_command(&source_root, &output_root, &package_id, quantization)
         }
+        ImportCommand::Gigaam {
+            source_root,
+            output_root,
+            package_id,
+            quantization,
+        } => {
+            ensure_ggml_package_output_suffix(&output_root)?;
+            let request = openasr_core::GigaamImportRequest {
+                source_root,
+                output_root,
+                model_id: package_id,
+                quantization: match quantization {
+                    ImportParakeetQuantization::Fp16 => openasr_core::GigaamQuantizationMode::Fp16,
+                    ImportParakeetQuantization::Q8_0 => openasr_core::GigaamQuantizationMode::Q8_0,
+                    ImportParakeetQuantization::Q4_K => openasr_core::GigaamQuantizationMode::Q4_K,
+                },
+            };
+            let result = openasr_core::convert_local_gigaam_source_to_runtime_pack(&request)?;
+            println!(
+                "Imported {} ({} tensors) to {}",
+                request.model_id,
+                result.tensor_count,
+                result.output_path.display()
+            );
+            Ok(())
+        }
         ImportCommand::NemotronStreaming {
             source_root,
             output_root,

@@ -3739,7 +3739,7 @@ mod tests {
         // exempted.
         assert_eq!(
             exempted.len(),
-            2,
+            3,
             "only the explicitly audited families may be skeleton-exempt: {exempted:?}"
         );
         assert!(
@@ -3751,6 +3751,11 @@ mod tests {
             exempted
                 .iter()
                 .any(|(family, _)| *family == "cohere-transcribe-v2")
+        );
+        assert!(
+            exempted
+                .iter()
+                .any(|(family, reason)| *family == "gigaam" && !reason.is_empty())
         );
         assert_eq!(covered + exempted.len(), descriptors.len());
     }

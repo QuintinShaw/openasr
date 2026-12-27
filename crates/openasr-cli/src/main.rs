@@ -552,6 +552,10 @@ async fn run() -> Result<()> {
                         filler: language_task.filler,
                         verbatim: language_task.verbatim,
                     },
+                    gigaam: openasr_core::GigaamOptions {
+                        raw: language_task.gigaam_raw,
+                        future_context_ms: None,
+                    },
                     language: normalize_language_hint(language_task.language),
                     task: language_task.task,
                     consent: consent::PullConsent::resolve(yes, offline),
@@ -1521,13 +1525,14 @@ fn transcribe(
             || options.word_timestamps_mode.is_some()
             || options.adapter.is_some()
             || options.rumble != openasr_core::RumbleOptions::default()
+            || options.gigaam != openasr_core::GigaamOptions::default()
             || options.language.is_some()
             || options.task.is_some()
             || !options.phrase_bias.hotwords.is_empty())
     {
         return Err(consent::CliExit::new(
             consent::ExitCode::InputError,
-            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
+            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --gigaam-raw, --language, and --task.".to_string(),
         )
         .into());
     }
@@ -1769,6 +1774,7 @@ fn transcribe(
         // mock backend rejects adapters instead of silently ignoring them.
         .with_adapter_path(options.adapter.map(Path::to_path_buf))
         .with_rumble(options.rumble)
+        .with_gigaam(options.gigaam)
         .with_language(options.language.clone())
         .with_task(options.task)
         .with_display_file_name(
@@ -2626,6 +2632,37 @@ mod tests {
             panic!("expected audit-quant command");
         };
         assert_eq!(quant, Some(AuditQuantTier::Q4_K));
+    }
+
+    #[test]
+    fn gigaam_raw_preserves_omission_and_rejects_streaming_only_context() {
+        for (flag, expected) in [
+            (None, None),
+            (Some("--gigaam-raw"), Some(true)),
+            (Some("--gigaam-raw=false"), Some(false)),
+        ] {
+            let cli = parse_cli(
+                ["openasr", "transcribe"]
+                    .into_iter()
+                    .chain(flag)
+                    .chain(["audio.wav"]),
+            )
+            .unwrap();
+            let Command::Transcribe { language_task, .. } = cli.command else {
+                panic!("expected transcribe")
+            };
+            assert_eq!(language_task.gigaam_raw, expected);
+        }
+        assert!(
+            parse_cli([
+                "openasr",
+                "transcribe",
+                "--gigaam-future-context-ms",
+                "320",
+                "audio.wav"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

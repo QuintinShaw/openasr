@@ -1863,6 +1863,7 @@ fn build_whisper_carry_prompt_token_ids_keeps_last_longform_tail() {
     let (_, tokenizer) = whisper_execution_and_tokenizer_fixture();
     let request_options = GgmlAsrExecutionOptions {
         rumble: Default::default(),
+        gigaam: Default::default(),
         language: None,
         task: crate::TranscriptionTask::Transcribe,
         prompt: None,

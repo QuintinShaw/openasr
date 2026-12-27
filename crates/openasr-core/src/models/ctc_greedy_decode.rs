@@ -90,6 +90,34 @@ impl IncrementalCtcGreedyDecoder {
         })
     }
 
+    /// Copy only the greedy state into a new, bounded allocation. This lets
+    /// a caller admit growth before allocating, keeping the previous state
+    /// and its lease intact if either allocation or reconciliation fails.
+    pub(crate) fn try_copy_with_run_capacity(&self, runs: usize) -> Result<Self, String> {
+        if !self.config.phrase_biases.is_empty() || runs < self.token_ids.len() {
+            return Err("invalid greedy CTC history reservation".into());
+        }
+        let mut ids = Vec::new();
+        let mut spans = Vec::new();
+        ids.try_reserve_exact(runs).map_err(|e| e.to_string())?;
+        spans.try_reserve_exact(runs).map_err(|e| e.to_string())?;
+        ids.extend_from_slice(&self.token_ids);
+        spans.extend_from_slice(&self.token_spans);
+        Ok(Self {
+            config: self.config.clone(),
+            token_ids: ids,
+            token_spans: spans,
+            prev_argmax: self.prev_argmax,
+            run_start_frame: self.run_start_frame,
+            run_probability_sum: self.run_probability_sum,
+            processed_frames: self.processed_frames,
+        })
+    }
+
+    pub(crate) fn run_capacities(&self) -> (usize, usize) {
+        (self.token_ids.capacity(), self.token_spans.capacity())
+    }
+
     #[cfg(test)]
     pub(crate) fn append_frames(
         &mut self,
@@ -156,6 +184,15 @@ impl IncrementalCtcGreedyDecoder {
     #[allow(dead_code)]
     pub(crate) fn committed_token_ids(&self) -> &[u32] {
         &self.token_ids
+    }
+
+    /// The label and onset of a nonblank run are immutable on its first
+    /// frame, even though its end and mean probability are not yet known.
+    /// Streaming consumers can publish that label without closing the run.
+    pub(crate) fn open_emission(&self) -> Option<(u32, usize)> {
+        self.prev_argmax
+            .filter(|&id| id != self.config.blank_token_id)
+            .map(|id| (id, self.run_start_frame))
     }
 
     #[allow(dead_code)]
@@ -543,6 +580,25 @@ mod tests {
 
         assert_eq!(streamed, batch);
         assert_eq!(streamed.token_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn open_emission_has_stable_onset_and_excludes_blanks() {
+        let config = cfg();
+        let blank = config.blank_token_id;
+        let label = (blank + 1) % config.vocab_size as u32;
+        let mut decoder = IncrementalCtcGreedyDecoder::new(config).unwrap();
+        assert_eq!(decoder.open_emission(), None);
+        for id in [label, label] {
+            decoder.append_frame(&frame(id)).unwrap();
+            assert_eq!(decoder.open_emission(), Some((label, 0)));
+            assert!(decoder.committed_token_ids().is_empty());
+        }
+        decoder.append_frame(&frame(blank)).unwrap();
+        assert_eq!(decoder.open_emission(), None);
+        assert_eq!(decoder.committed_token_ids(), &[label]);
+        decoder.append_frame(&frame(label)).unwrap();
+        assert_eq!(decoder.open_emission(), Some((label, 3)));
     }
 
     #[test]

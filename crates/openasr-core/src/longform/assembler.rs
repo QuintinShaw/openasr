@@ -1,6 +1,6 @@
 use crate::{Segment, Transcription, WordTimestamp};
 
-use super::slicing::{AudioSlice, LongFormBenchmarkMetadata};
+use super::slicing::{AudioSlice, LongFormBenchmarkMetadata, samples_to_seconds};
 use super::timeline::TimelineMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +65,10 @@ pub struct TranscriptAssembler {
     approximate_word_timestamps: bool,
 }
 
+fn slice_seconds(samples: usize) -> f32 {
+    samples_to_seconds(samples, 16_000)
+}
+
 impl TranscriptAssembler {
     pub fn new(timeline: TimelineMap, merge_policy: SegmentMergePolicy) -> Self {
         Self {
@@ -114,11 +118,13 @@ impl TranscriptAssembler {
         let prior_input_end = self.prior_input_end;
         self.prior_input_end = prior_input_end.max(
             self.timeline
-                .map_processed_to_original_seconds(transcript.slice.end_sample as f32 / 16_000.0),
+                .map_processed_to_original_seconds(slice_seconds(transcript.slice.end_sample)),
         );
-        let slice_start_original = self.timeline.map_processed_to_original_seconds(
-            transcript.slice.content_start_sample as f32 / 16_000.0,
-        );
+        let slice_start_original = self
+            .timeline
+            .map_processed_to_original_seconds(slice_seconds(
+                transcript.slice.content_start_sample,
+            ));
         // Matching text proves a re-read only when both decodes include the
         // same audio. Adjacent windows and same-slice cues may contain genuine
         // repeated speech, even when their text and estimated times match.
@@ -129,7 +135,7 @@ impl TranscriptAssembler {
         // seam; native word anchors remain authoritative.
         let input_start_original = self
             .timeline
-            .map_processed_to_original_seconds(transcript.slice.start_sample as f32 / 16_000.0);
+            .map_processed_to_original_seconds(slice_seconds(transcript.slice.start_sample));
         let padded_wordless_seam = self.approximate_word_timestamps
             && !overlaps_prior_audio
             && trim_boundary.is_some_and(|boundary| input_start_original < boundary);
@@ -149,10 +155,9 @@ impl TranscriptAssembler {
             return;
         }
         if transcript.segments.is_empty() {
-            let sample_rate = 16_000.0_f32;
             transcript.segments.push(Segment {
                 start: 0.0,
-                end: transcript.slice.content_duration_samples() as f32 / sample_rate,
+                end: slice_seconds(transcript.slice.content_duration_samples()),
                 text: transcript.text.clone(),
                 speaker: None,
                 speaker_label: None,
@@ -299,34 +304,36 @@ impl TranscriptAssembler {
         slice: &AudioSlice,
         time_domain: SegmentTimeDomain,
     ) -> Segment {
-        let sample_rate = 16_000.0_f32;
-        let mut start = segment.start.max(0.0);
-        let mut end = segment.end.max(start);
-        let relative_offset = match time_domain {
-            SegmentTimeDomain::RelativeToSliceContent => slice.content_start_sample,
-            SegmentTimeDomain::RelativeToSliceInput => slice.start_sample,
-            SegmentTimeDomain::AbsoluteOriginal => 0,
-        } as f32
-            / sample_rate;
-        start += relative_offset;
-        end += relative_offset;
-        let original_start = self.timeline.map_processed_to_original_seconds(start);
-        let original_end = self
-            .timeline
-            .map_processed_to_original_seconds(end)
-            .max(original_start);
+        let (offset, limit) = match time_domain {
+            SegmentTimeDomain::RelativeToSliceContent => {
+                (slice.content_start_sample, slice.content_end_sample)
+            }
+            SegmentTimeDomain::RelativeToSliceInput => (slice.start_sample, slice.end_sample),
+            SegmentTimeDomain::AbsoluteOriginal => (0, 0),
+        };
+        let relative_offset = slice_seconds(offset);
+        let local_end = limit
+            .checked_sub(offset)
+            .filter(|&n| n > 0)
+            .map(slice_seconds);
+        let map_time = |seconds: f32| {
+            // Adding two rounded f32 durations can cross the slice boundary.
+            // Only an exact local endpoint has a known absolute sample index.
+            let processed = if Some(seconds) == local_end {
+                slice_seconds(limit)
+            } else {
+                seconds + relative_offset
+            };
+            self.timeline.map_processed_to_original_seconds(processed)
+        };
+        let start = segment.start.max(0.0);
+        let original_start = map_time(start);
+        let original_end = map_time(segment.end.max(start)).max(original_start);
         let words = segment
             .words
             .iter()
             .filter_map(|word| {
-                map_word_time_to_original(
-                    word,
-                    relative_offset,
-                    time_domain,
-                    &self.timeline,
-                    original_start,
-                    original_end,
-                )
+                map_word_time_to_original(word, &map_time, original_start, original_end)
             })
             .collect();
         Segment {
@@ -346,8 +353,7 @@ impl TranscriptAssembler {
     /// [`Self::map_segment_time`] maps from, so mapping it through the timeline
     /// yields the original-time cut point this slice commits up to.
     fn slice_content_end_original(&self, slice: &AudioSlice) -> f32 {
-        let sample_rate = 16_000.0_f32;
-        let processed_end = slice.content_end_sample as f32 / sample_rate;
+        let processed_end = slice_seconds(slice.content_end_sample);
         self.timeline
             .map_processed_to_original_seconds(processed_end)
     }
@@ -572,9 +578,7 @@ fn apply_suffix_prefix_stitch(
 
 fn map_word_time_to_original(
     word: &WordTimestamp,
-    relative_offset: f32,
-    time_domain: SegmentTimeDomain,
-    timeline: &TimelineMap,
+    map_time: &impl Fn(f32) -> f32,
     segment_start: f32,
     segment_end: f32,
 ) -> Option<WordTimestamp> {
@@ -582,19 +586,9 @@ fn map_word_time_to_original(
     if text.is_empty() || !word.start.is_finite() || !word.end.is_finite() {
         return None;
     }
-    let mut start = word.start.max(0.0);
-    let mut end = word.end.max(start);
-    if time_domain != SegmentTimeDomain::AbsoluteOriginal {
-        start += relative_offset;
-        end += relative_offset;
-    }
-    let original_start = timeline
-        .map_processed_to_original_seconds(start)
-        .clamp(segment_start, segment_end);
-    let original_end = timeline
-        .map_processed_to_original_seconds(end)
-        .max(original_start)
-        .clamp(original_start, segment_end);
+    let start = word.start.max(0.0);
+    let original_start = map_time(start).clamp(segment_start, segment_end);
+    let original_end = map_time(word.end.max(start)).clamp(original_start, segment_end);
     Some(WordTimestamp {
         word: text.to_string(),
         start: original_start,
@@ -994,6 +988,87 @@ mod tests {
             end_sample: end,
             content_start_sample: start,
             content_end_sample: end,
+        }
+    }
+
+    #[test]
+    fn adjacent_long_slices_share_segment_word_and_commit_boundaries() {
+        let seam = 16_800_001;
+        let expected = 1050.0_f32.next_up();
+        for domain in [
+            SegmentTimeDomain::RelativeToSliceInput,
+            SegmentTimeDomain::RelativeToSliceContent,
+        ] {
+            let mut assembler =
+                TranscriptAssembler::new(TimelineMap::identity(), SegmentMergePolicy::default());
+            for (start, text) in [(seam - 16_000, "first"), (seam, "second")] {
+                let mut span = slice(start, start + 16_000);
+                if domain == SegmentTimeDomain::RelativeToSliceContent {
+                    span.start_sample -= 160;
+                    span.end_sample += 160;
+                }
+                let input_end = span.end_sample;
+                assembler.push_slice_result(SliceTranscript {
+                    slice: span,
+                    text: text.to_owned(),
+                    segments: vec![absolute_segment(text, 0.0, 1.0, vec![word(text, 0.0, 1.0)])],
+                    time_domain: domain,
+                });
+                if start < seam {
+                    assert_eq!(assembler.committed_end_original, Some(expected));
+                    assert_eq!(
+                        assembler.prior_input_end,
+                        (input_end as f64 / 16_000.0) as f32
+                    );
+                }
+            }
+            let segments = assembler.into_transcription().segments;
+            assert_eq!(segments.len(), 2);
+            assert_eq!(segments[0].end, expected);
+            assert_eq!(segments[0].words[0].end, expected);
+            assert_eq!(segments[1].start, expected);
+            assert_eq!(segments[1].words[0].start, expected);
+        }
+    }
+
+    #[test]
+    fn exact_relative_end_uses_the_domain_boundary_before_timeline_mapping() {
+        let start = 1_660_800;
+        let end = 1_743_360;
+        let duration = 5.16_f32;
+        assert!(103.8_f32 + duration > 108.96_f32);
+        let timeline = TimelineMap::from_anchors(vec![
+            TimelineAnchor {
+                processed_seconds: 0.0,
+                original_seconds: 0.0,
+            },
+            TimelineAnchor {
+                processed_seconds: 1.0,
+                original_seconds: 2.0,
+            },
+        ]);
+        let assembler = TranscriptAssembler::new(timeline, SegmentMergePolicy::default());
+        let mut input = slice(start, end);
+        input.content_start_sample += 160;
+        input.content_end_sample -= 160;
+        let mut content = slice(start - 160, end + 160);
+        content.content_start_sample = start;
+        content.content_end_sample = end;
+        for (span, domain) in [
+            (input, SegmentTimeDomain::RelativeToSliceInput),
+            (content, SegmentTimeDomain::RelativeToSliceContent),
+        ] {
+            for (local, expected) in [
+                (duration, 108.96),
+                (1.23, 103.8 + 1.23),
+                (duration.next_up(), 103.8 + duration.next_up()),
+            ] {
+                let segment = absolute_segment("word", 0.0, local, vec![word("word", 0.2, local)]);
+                let mapped = assembler.map_segment_time(&segment, &span, domain);
+                assert_eq!(mapped.end, 2.0 * expected);
+                assert_eq!(mapped.words[0].end, mapped.end);
+                assert_eq!(mapped.words[0].start, 2.0 * (103.8 + 0.2));
+            }
         }
     }
 

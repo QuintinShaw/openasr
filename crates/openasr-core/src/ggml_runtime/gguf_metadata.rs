@@ -27,11 +27,20 @@ pub enum GgufMetadataValue {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GgufMetadata {
     values: BTreeMap<String, GgufMetadataValue>,
+    // Keep wire-only keys across the parser sandbox boundary without copying
+    // unsupported payloads or changing the supported value projection.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unprojected_types: BTreeMap<String, (i32, Option<i32>)>,
 }
 
 impl GgufMetadata {
     pub fn values(&self) -> &BTreeMap<String, GgufMetadataValue> {
         &self.values
+    }
+
+    /// Raw GGUF type and optional array element type for keys absent from `values`.
+    pub(crate) fn unprojected_types(&self) -> &BTreeMap<String, (i32, Option<i32>)> {
+        &self.unprojected_types
     }
 
     pub fn get(&self, key: &str) -> Option<&GgufMetadataValue> {
@@ -89,7 +98,10 @@ impl GgufMetadata {
 
     #[cfg(test)]
     pub(crate) fn from_values_for_test(values: BTreeMap<String, GgufMetadataValue>) -> Self {
-        Self { values }
+        Self {
+            values,
+            ..Self::default()
+        }
     }
 }
 
@@ -214,6 +226,7 @@ pub(crate) fn read_gguf_metadata_from_context(
     }
 
     let mut values = BTreeMap::new();
+    let mut unprojected_types = BTreeMap::new();
     for key_index in 0..key_count {
         let key_ptr = unsafe { ffi::gguf_get_key(context.as_ptr(), key_index) };
         if key_ptr.is_null() {
@@ -232,6 +245,7 @@ pub(crate) fn read_gguf_metadata_from_context(
             })?;
 
         let key_type = unsafe { ffi::gguf_get_kv_type(context.as_ptr(), key_index) };
+        let mut array_type = None;
         let value = match key_type {
             ffi::GGUF_TYPE_STRING => {
                 let value_ptr = unsafe { ffi::gguf_get_val_str(context.as_ptr(), key_index) };
@@ -264,6 +278,7 @@ pub(crate) fn read_gguf_metadata_from_context(
             })),
             ffi::GGUF_TYPE_ARRAY => {
                 let item_type = unsafe { ffi::gguf_get_arr_type(context.as_ptr(), key_index) };
+                array_type = Some(item_type);
                 let item_count = unsafe { ffi::gguf_get_arr_n(context.as_ptr(), key_index) };
                 match item_type {
                     ffi::GGUF_TYPE_STRING => {
@@ -318,10 +333,15 @@ pub(crate) fn read_gguf_metadata_from_context(
 
         if let Some(value) = value {
             values.insert(key.to_string(), value);
+        } else {
+            unprojected_types.insert(key.to_string(), (key_type, array_type));
         }
     }
 
-    Ok(GgufMetadata { values })
+    Ok(GgufMetadata {
+        values,
+        unprojected_types,
+    })
 }
 
 pub(crate) fn bounded_gguf_parser_structural_bytes(n_kv: u64, n_tensors: u64) -> Option<u64> {

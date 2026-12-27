@@ -2520,6 +2520,9 @@ fn run_native_transcription_impl(
         &verified_pack,
         &selection_metadata,
     )?;
+    request
+        .gigaam
+        .validate(selected_family.model_architecture, false)?;
     crate::models::qwen::rumble::validate_controls(
         request.rumble,
         crate::models::qwen::rumble::supports_controls(
@@ -2910,6 +2913,7 @@ fn run_native_transcription_impl(
             .file_decoder_width(width);
     }
     request_options.rumble = request.rumble;
+    request_options.gigaam = request.gigaam;
     request_options.task = request.task.unwrap_or_default();
     request_options.inference_threads = request.inference_threads.map(usize::from);
     request_options.serve_batch = crate::models::serve_batch_env::ServeBatchPolicy {
