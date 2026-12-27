@@ -880,10 +880,11 @@
       "adapter_id": "ggml-family-gigaam-runtime-v1",
       "module_slug": "gigaam",
       "language": {
-        "policy": "fixed-monolingual",
-        "default_language": "ru",
+        "policy": "fixed-multilingual",
+        "default_language": null,
         "reject_reason": null,
         "languages": [
+          "en",
           "ru"
         ],
         "dialect_mode": "not-advertised",

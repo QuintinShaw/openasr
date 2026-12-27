@@ -27,8 +27,10 @@ pub(crate) const fn architecture_descriptor() -> OpenAsrArchitectureDescriptor {
             adapter_id: GIGAAM_GGML_ADAPTER_ID,
             catalog_family_id: "gigaam",
             module_slug: "gigaam",
-            recognized_languages: &["ru"],
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "ru" },
+            recognized_languages: &["en", "ru"],
+            language_family_hint: LanguageFamilyHint::FixedMultilingual {
+                languages: &["en", "ru"],
+            },
             dialect_capability: OpenAsrDialectCapability::NotAdvertised,
         },
         pack_contract: OpenAsrPackContract {
