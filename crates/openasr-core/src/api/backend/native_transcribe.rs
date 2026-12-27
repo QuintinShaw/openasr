@@ -5110,6 +5110,19 @@ fn run_dispatch_once(
         selected_family,
         decode_logits_consumers_for_options(selected_family.adapter_id, &request_options),
     );
+    // Resolve the model-specific CPU evidence before recording the plan, so
+    // receipts, checkout identity and KV ownership describe the same graph.
+    let resolved_runtime = if selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID {
+        crate::models::qwen::qwen_serial_decoder_runtime(
+            resolved_runtime,
+            runtime_preflight.metadata.get_string("openasr.model.id"),
+            crate::adapter_pack::active_adapter_path(request_options.adapter_path.as_deref())
+                .is_some(),
+            request_options.serve_batch,
+        )
+    } else {
+        resolved_runtime
+    };
     let execution_lane =
         crate::models::native_execution_services::ExecutionLaneKey::from_candidate(
             candidate,

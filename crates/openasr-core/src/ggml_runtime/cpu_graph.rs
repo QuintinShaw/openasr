@@ -469,6 +469,16 @@ impl GgmlLaneReuseEvidence {
         }
     }
 
+    const fn validated() -> Self {
+        Self {
+            persistent_input_refresh: GgmlLaneEvidence::Validated,
+            persistent_output_refresh: GgmlLaneEvidence::Validated,
+            reusable_kv_graph: GgmlLaneEvidence::Validated,
+            scheduler_compatibility: GgmlLaneEvidence::Validated,
+            capture_compatibility: GgmlLaneEvidence::Validated,
+        }
+    }
+
     const fn unknown() -> Self {
         Self {
             persistent_input_refresh: GgmlLaneEvidence::Unknown,
@@ -523,13 +533,7 @@ impl GgmlLaneDecodeEvidence {
     const fn discrete_gpu_reusable_full_logits() -> Self {
         Self {
             compact_selector: GgmlLaneCompactSelectorEvidence::unknown(),
-            reuse: GgmlLaneReuseEvidence {
-                persistent_input_refresh: GgmlLaneEvidence::Validated,
-                persistent_output_refresh: GgmlLaneEvidence::Validated,
-                reusable_kv_graph: GgmlLaneEvidence::Validated,
-                scheduler_compatibility: GgmlLaneEvidence::Validated,
-                capture_compatibility: GgmlLaneEvidence::Validated,
-            },
+            reuse: GgmlLaneReuseEvidence::validated(),
         }
     }
 
@@ -541,13 +545,7 @@ impl GgmlLaneDecodeEvidence {
                 last_max: GgmlLaneEvidence::Unknown,
                 native_first_max_token: GgmlLaneEvidence::Validated,
             },
-            reuse: GgmlLaneReuseEvidence {
-                persistent_input_refresh: GgmlLaneEvidence::Validated,
-                persistent_output_refresh: GgmlLaneEvidence::Validated,
-                reusable_kv_graph: GgmlLaneEvidence::Validated,
-                scheduler_compatibility: GgmlLaneEvidence::Validated,
-                capture_compatibility: GgmlLaneEvidence::Validated,
-            },
+            reuse: GgmlLaneReuseEvidence::validated(),
         }
     }
 
@@ -1349,6 +1347,24 @@ impl ResolvedFamilyRuntimeInput {
                 self.decode_evidence,
                 logits_consumers,
             ),
+            ..self
+        }
+    }
+
+    /// Specialize a serial, resident-KV CPU decoder without authorizing reuse
+    /// for the provider at large. The selection contract is independent of KV.
+    pub(crate) fn for_serial_cpu_resident_kv(self) -> Self {
+        if self.backend != GgmlCpuGraphBackend::Cpu {
+            return self;
+        }
+        let decode_evidence = GgmlLaneDecodeEvidence {
+            compact_selector: GgmlLaneCompactSelectorEvidence::unknown(),
+            reuse: GgmlLaneReuseEvidence::validated(),
+        };
+        Self {
+            decode_evidence,
+            output_plan: GgmlDecodeOutputPlan::FullLogits,
+            reuse_mode: decode_evidence.reuse.mode(),
             ..self
         }
     }

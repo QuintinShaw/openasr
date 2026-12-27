@@ -249,18 +249,21 @@ impl Qwen3AsrLlmLogitsHead {
         &self,
         backend: GgmlCpuGraphBackend,
         loaded: Option<&GgmlLoadedWeightContext>,
+        share_output: bool,
     ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
-        // Only tied heads use the decoder's already validated embedding. Both
-        // graphs run serially on the same actor and share its pack and lane.
-        let tied = loaded
-            .filter(|_| self.output_weight_tensor_name == super::tensor_names::TOKEN_EMBD_WEIGHT);
-        self.build_runtime(qwen_decoder_graph_config(backend), tied)
+        // The CPU session binds the same admitted pack on one owner thread.
+        // Copying an untied vocabulary matrix here would overlap the encoder's
+        // transient working set even when fused decode never calls this head.
+        let binding = loaded.filter(|_| {
+            share_output || self.output_weight_tensor_name == super::tensor_names::TOKEN_EMBD_WEIGHT
+        });
+        self.build_runtime(qwen_decoder_graph_config(backend), binding)
     }
 
     fn build_runtime(
         &self,
         graph_config: GgmlCpuGraphConfig,
-        tied: Option<&GgmlLoadedWeightContext>,
+        binding: Option<&GgmlLoadedWeightContext>,
     ) -> Result<Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmLogitsHeadError> {
         let executor = self
             .ggml_output_weight
@@ -273,7 +276,7 @@ impl Qwen3AsrLlmLogitsHead {
                     &self.output_norm_weight,
                     output_weight,
                     graph_config,
-                    tied,
+                    binding.map(|owner| (owner, self.output_weight_tensor_name)),
                 )
             })
             .transpose()
@@ -848,7 +851,7 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
         output_norm_weight: &[f32],
         output_weight: &OwnedGgmlLogitsWeight,
         graph_config: GgmlCpuGraphConfig,
-        tied: Option<&GgmlLoadedWeightContext>,
+        binding: Option<(&GgmlLoadedWeightContext, &'static str)>,
     ) -> Result<Self, GgmlCpuGraphError> {
         if !rms_norm_epsilon.is_finite() || rms_norm_epsilon <= 0.0 {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -878,12 +881,16 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
             GgmlCpuGraphConfig::metadata_context_bytes(QWEN3_LLM_LOGITS_STATIC_TENSOR_COUNT),
         )?;
         let norm = arena.new_tensor_2d_f32(d_model, 1, "qwen_llm_logits_output_norm_weight")?;
-        let weight = if let Some(owner) = tied {
-            let tensor = owner.tensor(super::tensor_names::TOKEN_EMBD_WEIGHT).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "tied logits embedding was not bound",
-                },
-            )?;
+        let weight = if let Some((owner, name)) = binding {
+            let tensor = owner
+                .tensor_with_layout(
+                    name,
+                    output_weight.ggml_type,
+                    &[d_model as u64, vocab_size as u64],
+                )
+                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                    reason: "logits weight was not bound",
+                })?;
             LlmWeightHandle::Loaded(tensor)
         } else {
             LlmWeightHandle::Arena(arena.new_matmul_weight_2d_typed(
@@ -913,7 +920,7 @@ impl Qwen3AsrLlmLogitsHeadGraphExecutor {
             arena,
             output_norm_weight: norm,
             output_weight: weight,
-            _loaded: tied.cloned(),
+            _loaded: binding.map(|(owner, _)| owner.clone()),
             runner,
         })
     }
@@ -1201,6 +1208,50 @@ mod tests {
     }
 
     #[test]
+    fn untied_session_head_borrows_the_output_matrix_not_the_embedding() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("output.gguf");
+        let spec = TinyGgufFixtureSpec::new(BTreeMap::new())
+            .with_tensor_shape("output.weight", [2_u64, 3_u64])
+            .with_tensor_shape("output_norm.weight", [2_u64]);
+        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+        let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();
+        let cpu = GgmlCpuGraphBackend::Cpu;
+        let head = load_llm_logits_head_from_reader_with_tensor_names(
+            &reader,
+            2,
+            3,
+            "output_norm.weight",
+            "output.weight",
+            DEFAULT_RMS_NORM_EPSILON,
+            cpu,
+        )
+        .unwrap();
+        let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let loaded = runner.load_gguf_weight_context(&source).unwrap();
+        let mut shared = head.new_decoder_runtime(cpu, Some(&loaded), true).unwrap();
+        let mut separate = head.new_decoder_runtime(cpu, Some(&loaded), false).unwrap();
+        assert!(matches!(
+            shared.executor.as_ref().unwrap().output_weight,
+            LlmWeightHandle::Loaded(_)
+        ));
+        assert!(matches!(
+            separate.executor.as_ref().unwrap().output_weight,
+            LlmWeightHandle::Arena(_)
+        ));
+        drop(loaded);
+        assert_eq!(
+            shared
+                .compute_logits_for_last_hidden(&head, &[1., 2.])
+                .unwrap(),
+            separate
+                .compute_logits_for_last_hidden(&head, &[1., 2.])
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn tied_embedding_and_logits_share_one_mmap_payload_range() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime_path = temp.path().join("qwen-tied-embedding.gguf");
@@ -1237,7 +1288,7 @@ mod tests {
                 let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
                 let loaded = runner.load_gguf_weight_context(&runtime_source).unwrap();
                 let mut tied = logits
-                    .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded))
+                    .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded), false)
                     .unwrap();
                 assert!(matches!(
                     tied.executor.as_ref().unwrap().output_weight,

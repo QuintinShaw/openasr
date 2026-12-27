@@ -7,6 +7,8 @@
 //! same explicit lifetime prevents a cached model from outliving the broker
 //! that admitted it.
 
+pub(crate) mod session;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,

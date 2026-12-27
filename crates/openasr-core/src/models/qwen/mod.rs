@@ -55,7 +55,7 @@ pub(crate) use forced_aligner_runtime::{
     verify_forced_aligner_pack,
 };
 pub(crate) use frontend::{Qwen3AsrMelFrontendPlan, load_qwen3_mel_frontend_plan_from_reader};
-pub(crate) use ggml_executor::Qwen3AsrGgmlExecutor;
+pub(crate) use ggml_executor::{Qwen3AsrGgmlExecutor, qwen_serial_decoder_runtime};
 pub(crate) use graph_config::qwen_decoder_graph_config;
 pub(crate) use kv_cache::{
     Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
