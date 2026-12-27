@@ -13,6 +13,7 @@ import subprocess
 import timings
 
 import core_probe
+import perf_gate
 import runner
 import stage
 
@@ -194,10 +195,13 @@ def main(argv):
         return runner.main(argv)
     if argv[:1] == ['stage']:
         return stage.main(argv[1:])
+    if argv[:1] == ['perf-gate']:
+        return perf_gate.main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(required=True)
     cmds.add_parser('stage', help='build cache and verified transfer')
     cmds.add_parser('run', help='serial execution, --id selection, --resume')
+    cmds.add_parser('perf-gate', help='fast and ship performance, cancellation, and concurrency gates')
     p = cmds.add_parser('quick', help='create a new Core diagnostic plan; optionally compare two binaries')
     p.set_defaults(func=quick)
     p.add_argument('plan', type=Path)
