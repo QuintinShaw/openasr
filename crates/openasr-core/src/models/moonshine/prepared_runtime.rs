@@ -14,10 +14,71 @@ use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight
 
 #[derive(Debug, Clone)]
 pub(crate) struct MoonshinePreparedRuntime {
+    // Keep the verified generation, not a graph or backend. A canceled shared
+    // owner must discard both stages, but the next owner can bind the same
+    // read-only weights without unmapping and faulting in the entire pack.
+    pub(super) cpu_source: Option<GgufRuntimeSourcePreflight>,
     pub metadata: MoonshineExecutionMetadata,
     pub tokenizer: MoonshineTokenizer,
     pub encoder_weights: MoonshineEncoderWeights,
     pub decoder_weights: MoonshineDecoderWeights,
+}
+
+// The header Arcs can outlive the request that parsed them. Account for
+// their backing allocations in the prepared owner, not just the Arc handles.
+// The pack bytes themselves remain covered by shared mapping residency.
+fn retained_header_bytes(
+    metadata: &crate::GgufMetadata,
+    index: &crate::GgufTensorIndex,
+) -> Result<u64, String> {
+    use crate::ggml_runtime::GgufMetadataValue;
+    let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+    bytes.add(index.retained_index_bytes()?, "GGUF index")?;
+    bytes.add_usize(size_of::<crate::GgufMetadata>(), "GGUF metadata")?;
+    for (key, value) in metadata.values() {
+        bytes.add_usize(
+            size_of::<(String, GgufMetadataValue)>(),
+            "GGUF metadata entry",
+        )?;
+        bytes.add_string(key, "GGUF metadata key")?;
+        match value {
+            GgufMetadataValue::String(s) => bytes.add_string(s, "GGUF string")?,
+            GgufMetadataValue::StringArray(strings) => {
+                bytes.add_vec(strings, "GGUF strings")?;
+                for s in strings {
+                    bytes.add_string(s, "GGUF string item")?;
+                }
+            }
+            GgufMetadataValue::U32Array(values) => bytes.add_vec(values, "GGUF integers")?,
+            GgufMetadataValue::U32(_)
+            | GgufMetadataValue::U64(_)
+            | GgufMetadataValue::Bool(_)
+            | GgufMetadataValue::F32(_) => {}
+        }
+    }
+    Ok(bytes.finish())
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_header_counts_nested_token_capacity() {
+    use crate::ggml_runtime::GgufMetadataValue;
+    let index = crate::GgufTensorIndex::empty_for_test("test.oasr".into());
+    let baseline = retained_header_bytes(&crate::GgufMetadata::default(), &index).unwrap();
+    let mut tokens = Vec::with_capacity(4);
+    tokens.push(String::with_capacity(128));
+    let key = String::from("tokens");
+    let extra = size_of::<(String, GgufMetadataValue)>()
+        + key.capacity()
+        + tokens.capacity() * size_of::<String>()
+        + tokens[0].capacity();
+    let metadata = crate::GgufMetadata::from_values_for_test(
+        [(key, GgufMetadataValue::StringArray(tokens))].into(),
+    );
+    assert_eq!(
+        retained_header_bytes(&metadata, &index).unwrap(),
+        baseline + extra as u64
+    );
 }
 
 impl MoonshinePreparedRuntime {
@@ -38,6 +99,17 @@ impl MoonshinePreparedRuntime {
             )
         })?;
         let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(pack_content_id);
+        if crate::models::graph_runtime_config::linux_x86_openmp() {
+            let header = retained_header_bytes(metadata, tensor_index).map_err(|reason| {
+                crate::models::system_memory_owner::SystemMemoryOwnerError::capacity_failure(
+                    "prepared_runtime_quote",
+                    reason,
+                )
+            })?;
+            quote.add_stable_owned_bytes(header, "moonshine source header")?;
+            quote.add_owned_bytes(tensor_index.path().as_os_str().len() as u64, "source path")?;
+            quote.add_owned_bytes(pack_content_id.len() as u64, "source digest")?;
+        }
         quote.add_tokenizer_metadata(metadata, false)?;
         for name in [
             "enc.conv1.weight",
@@ -123,6 +195,15 @@ impl MoonshinePreparedRuntime {
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        if let Some(source) = &self.cpu_source {
+            bytes.add(
+                retained_header_bytes(source.metadata(), source.tensor_index())?,
+                "moonshine source header",
+            )?;
+            let source = source.runtime_source();
+            bytes.add_usize(source.path().as_os_str().len(), "source path")?;
+            bytes.add_usize(source.content_id().len(), "source digest")?;
+        }
         bytes.add(
             self.tokenizer.retained_system_memory_bytes()?,
             "moonshine prepared tokenizer",
@@ -208,6 +289,8 @@ pub(crate) fn build_moonshine_prepared_runtime(
             }
         })?;
     Ok(MoonshinePreparedRuntime {
+        cpu_source: crate::models::graph_runtime_config::linux_x86_openmp()
+            .then(|| preflight.clone()),
         metadata,
         tokenizer,
         encoder_weights,

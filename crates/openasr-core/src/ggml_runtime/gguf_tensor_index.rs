@@ -126,6 +126,25 @@ pub(crate) struct GgufTensorIndexSnapshot {
 }
 
 impl GgufTensorIndex {
+    /// Retained host storage of the immutable index, excluding the optional
+    /// access recorder (diagnostic state shared with the caller).
+    pub(crate) fn retained_index_bytes(&self) -> Result<u64, String> {
+        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        bytes.add_usize(size_of::<Self>(), "GGUF index")?;
+        bytes.add_usize(self.path.capacity(), "GGUF index path")?;
+        bytes.add_vec(&self.tensors, "GGUF tensor table")?;
+        for tensor in &self.tensors {
+            bytes.add_string(&tensor.name, "GGUF tensor name")?;
+            bytes.add_string(&tensor.type_name, "GGUF tensor type")?;
+            bytes.add_vec(&tensor.dims, "GGUF tensor dimensions")?;
+        }
+        for name in self.tensor_index_by_name.keys() {
+            bytes.add_usize(size_of::<(String, usize)>(), "GGUF lookup entry")?;
+            bytes.add_string(name, "GGUF lookup key")?;
+        }
+        Ok(bytes.finish())
+    }
+
     pub(crate) fn set_display_path(&mut self, path: PathBuf) {
         self.path = path;
     }
@@ -664,6 +683,29 @@ mod tests {
             tensor.offset_bytes,
             index.data_section_offset_bytes(),
             "first tensor should start at data section base"
+        );
+    }
+
+    #[test]
+    fn retained_index_counts_spare_capacity_and_lookup_keys() {
+        let file = NamedTempFile::new().unwrap();
+        write_single_tensor_gguf_fixture(file.path());
+        let mut index = read_gguf_tensor_index(file.path()).unwrap();
+        let before = index.retained_index_bytes().unwrap();
+        let dims = &mut index.tensors[0].dims;
+        let old = dims.capacity();
+        dims.reserve_exact(32);
+        let growth = (dims.capacity() - old) * size_of::<u64>();
+        assert_eq!(
+            index.retained_index_bytes().unwrap(),
+            before + growth as u64
+        );
+        let key_bytes = index.tensor_index_by_name.keys().next().unwrap().capacity();
+        index.tensor_index_by_name.clear();
+        assert_eq!(
+            index.retained_index_bytes().unwrap()
+                + (key_bytes + size_of::<(String, usize)>()) as u64,
+            before + growth as u64
         );
     }
 

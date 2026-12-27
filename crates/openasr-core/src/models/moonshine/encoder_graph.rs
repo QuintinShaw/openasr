@@ -395,6 +395,24 @@ impl MoonshineEncoderGraphRuntime {
         &mut self,
         features: &MoonshineWaveformFeatures,
     ) -> Result<MoonshineEncoderOutput, MoonshineEncoderError> {
+        self.encode_inner(features, false)
+    }
+
+    pub(super) fn encode_unified(
+        &mut self,
+        features: &MoonshineWaveformFeatures,
+    ) -> Result<MoonshineEncoderOutput, MoonshineEncoderError> {
+        self.encode_inner(
+            features,
+            self.runner.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+        )
+    }
+
+    fn encode_inner(
+        &mut self,
+        features: &MoonshineWaveformFeatures,
+        bounded_nodes: bool,
+    ) -> Result<MoonshineEncoderOutput, MoonshineEncoderError> {
         let n_samples = features.samples.len();
         let frame_count = moonshine_encoder_frame_count_for_samples(n_samples)?;
         if frame_count == 0 {
@@ -431,15 +449,14 @@ impl MoonshineEncoderGraphRuntime {
 
         // conv1 (no bias) -> tanh. Output [conv1_len, d_model] (ne0=time, ne1=channels).
         let conv1_len = conv_out_len(n_samples, CONV1_KERNEL, CONV1_STRIDE)?;
-        let mut state = graph
-            .conv_1d(
-                self.arena.graph_tensor(self.conv1_weight),
-                wave,
-                CONV1_STRIDE,
-                0,
-                1,
-            )
-            .map_err(build_err("conv1"))?;
+        let mut state = stem_conv::<CONV1_KERNEL, CONV1_STRIDE>(
+            &graph,
+            self.arena.graph_tensor(self.conv1_weight),
+            wave,
+            n_samples,
+            1,
+            bounded_nodes.then_some(1536),
+        )?;
         state = graph.tanh(state).map_err(build_err("conv1_tanh"))?;
 
         state = conv_stem_group_norm(
@@ -452,15 +469,14 @@ impl MoonshineEncoderGraphRuntime {
         )?;
 
         // conv2 + bias -> gelu (exact erf).
-        state = graph
-            .conv_1d(
-                self.arena.graph_tensor(self.conv2_weight),
-                state,
-                CONV2_STRIDE,
-                0,
-                1,
-            )
-            .map_err(build_err("conv2"))?;
+        state = stem_conv::<CONV2_KERNEL, CONV2_STRIDE>(
+            &graph,
+            self.arena.graph_tensor(self.conv2_weight),
+            state,
+            conv1_len,
+            d_model,
+            bounded_nodes.then_some(160),
+        )?;
         let conv2_channels = self.conv2_bias_len;
         state = add_channel_bias(
             &graph,
@@ -470,15 +486,14 @@ impl MoonshineEncoderGraphRuntime {
         )?;
         state = graph.gelu_erf(state).map_err(build_err("conv2_gelu"))?;
         // conv3 + bias -> gelu (exact erf).
-        state = graph
-            .conv_1d(
-                self.arena.graph_tensor(self.conv3_weight),
-                state,
-                CONV3_STRIDE,
-                0,
-                1,
-            )
-            .map_err(build_err("conv3"))?;
+        state = stem_conv::<CONV3_KERNEL, CONV3_STRIDE>(
+            &graph,
+            self.arena.graph_tensor(self.conv3_weight),
+            state,
+            conv_out_len(conv1_len, CONV2_KERNEL, CONV2_STRIDE)?,
+            conv2_channels,
+            bounded_nodes.then_some(320),
+        )?;
         state = add_channel_bias(
             &graph,
             state,
@@ -518,6 +533,7 @@ impl MoonshineEncoderGraphRuntime {
                 d_model,
                 heads,
                 head_dim,
+                bounded_nodes,
             )?;
         }
 
@@ -581,6 +597,7 @@ fn run_encoder_layer<'a>(
     d_model: usize,
     heads: usize,
     head_dim: usize,
+    bounded_nodes: bool,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineEncoderError> {
     let attn_input = state;
     let normed = apply_weighted_norm(
@@ -652,6 +669,7 @@ fn run_encoder_layer<'a>(
         frame_count,
         heads,
         d_model,
+        bounded_nodes,
     )?;
     let attn = matmul(
         graph,
@@ -732,30 +750,53 @@ fn scaled_dot_product_attention<'a>(
     v: GgmlCpuTensor<'a>,
     mask: Option<GgmlCpuTensor<'a>>,
     scale: f32,
-    _head_dim: usize,
+    head_dim: usize,
     q_len: usize,
-    _heads: usize,
+    heads: usize,
     d_model: usize,
+    bounded_nodes: bool,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineEncoderError> {
     // CPU flash attention keeps Q/K/V and accumulation in f32 without materializing
     // the quadratic scores. Metal does not support all Moonshine head widths.
     if graph.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu && mask.is_none() {
-        let merged = graph
-            .flash_attn_ext_with_precision(
-                q,
-                k,
-                v,
-                None,
-                scale,
-                0.0,
-                0.0,
-                crate::ggml_runtime::GgmlFlashAttentionPrecision::F32,
-            )
-            .map_err(build_err("ggml_flash_attn_ext(encoder)"))?;
-        // Flash output already has adjacent head dimensions: [head_dim, heads, q_len].
-        return graph
-            .reshape_2d(merged, d_model, q_len)
-            .map_err(build_err("ggml_reshape_2d(encoder_flash)"));
+        let attend = |queries, len| {
+            let merged = graph
+                .flash_attn_ext_with_precision(
+                    queries,
+                    k,
+                    v,
+                    None,
+                    scale,
+                    0.0,
+                    0.0,
+                    crate::ggml_runtime::GgmlFlashAttentionPrecision::F32,
+                )
+                .map_err(build_err("ggml_flash_attn_ext(encoder)"))?;
+            graph
+                .reshape_2d(merged, d_model, len)
+                .map_err(build_err("ggml_reshape_2d(encoder_flash)"))
+        };
+        // Only slice the query axis. Every query still attends to every key,
+        // and the original head stride spans the full sequence, not the tile.
+        if !bounded_nodes || q_len <= 384 {
+            return attend(q, q_len);
+        }
+        let row = head_dim
+            .checked_mul(size_of::<f32>())
+            .ok_or(MoonshineEncoderError::ShapeOverflow)?;
+        let plane = row
+            .checked_mul(q_len)
+            .ok_or(MoonshineEncoderError::ShapeOverflow)?;
+        let tile = 384.max(q_len.div_ceil(4));
+        let mut parts = Vec::new();
+        for start in (0..q_len).step_by(tile) {
+            let len = tile.min(q_len - start);
+            let queries = graph
+                .view_3d(q, head_dim, len, heads, row, plane, start * row)
+                .map_err(build_err("encoder_query_view"))?;
+            parts.push(attend(queries, len)?);
+        }
+        return join_tiles(graph, parts, 1);
     }
 
     // scores = kᵀ q -> [kv_len, q_len, heads]
@@ -869,6 +910,71 @@ fn add_channel_bias<'a>(
     graph
         .add(state, bias_2d)
         .map_err(build_err("ggml_add(conv_bias)"))
+}
+
+// CPU cancellation is observed between graph nodes, not inside a convolution's
+// matrix multiply. Partition output time, preserving every receptive field and
+// keeping normalization over the entire utterance. Join in a balanced tree.
+fn stem_conv<'a, const K: usize, const S: usize>(
+    graph: &GgmlCpuGraphBuilder<'a>,
+    kernel: GgmlCpuTensor<'a>,
+    input: GgmlCpuTensor<'a>,
+    frames: usize,
+    channels: usize,
+    tile: Option<usize>,
+) -> Result<GgmlCpuTensor<'a>, MoonshineEncoderError> {
+    let outputs = conv_out_len(frames, K, S)?;
+    let Some(tile) = tile.filter(|&tile| outputs > tile) else {
+        return graph
+            .conv_1d(kernel, input, S, 0, 1)
+            .map_err(build_err("stem_conv"));
+    };
+    let row = frames
+        .checked_mul(size_of::<f32>())
+        .ok_or(MoonshineEncoderError::ShapeOverflow)?;
+    // Bound metadata even for callers supplying more than a 30 s window.
+    let tile = tile.max(outputs.div_ceil(16));
+    let mut parts = Vec::new();
+    for start in (0..outputs).step_by(tile) {
+        // Both spans are bounded by frames by construction of conv_out_len.
+        let count = tile.min(outputs - start);
+        let view = graph
+            .view_2d(
+                input,
+                (count - 1) * S + K,
+                channels,
+                row,
+                start * S * size_of::<f32>(),
+            )
+            .map_err(build_err("stem_view"))?;
+        parts.push(
+            graph
+                .conv_1d(kernel, view, S, 0, 1)
+                .map_err(build_err("stem_conv"))?,
+        );
+    }
+    join_tiles(graph, parts, 0)
+}
+
+fn join_tiles<'a>(
+    graph: &GgmlCpuGraphBuilder<'a>,
+    mut parts: Vec<GgmlCpuTensor<'a>>,
+    axis: usize,
+) -> Result<GgmlCpuTensor<'a>, MoonshineEncoderError> {
+    while parts.len() > 1 {
+        let mut next = Vec::new();
+        for pair in parts.chunks(2) {
+            next.push(if pair.len() == 2 {
+                graph
+                    .concat(pair[0], pair[1], axis)
+                    .map_err(build_err("encoder_tile_concat"))?
+            } else {
+                pair[0]
+            });
+        }
+        parts = next;
+    }
+    parts.pop().ok_or(MoonshineEncoderError::ShapeOverflow)
 }
 
 fn conv_out_len(
@@ -1068,6 +1174,60 @@ mod normalization_tests {
                 "{backend:?} index {index}: {actual} != {expected}"
             );
         }
+    }
+
+    #[test]
+    fn partial_query_tile_preserves_head_stride_and_full_key_range() {
+        let compute = |bounded| {
+            let mut runner =
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+            let mut graph = runner.start_graph();
+            let q = graph.new_tensor_3d_f32(32, 389, 2, "q").unwrap();
+            let k = graph.new_tensor_3d_f32(32, 389, 2, "k").unwrap();
+            let v = graph.new_tensor_3d_f32(32, 389, 2, "v").unwrap();
+            for t in [q, k, v] {
+                graph.set_input(t).unwrap();
+            }
+            let output = scaled_dot_product_attention(
+                &mut graph, q, k, v, None, 0.125, 32, 389, 2, 64, bounded,
+            )
+            .unwrap();
+            graph.set_output(output).unwrap();
+            for (input, name, period) in [(q, "q", 43), (k, "k", 53), (v, "v", 59)] {
+                let values = (0..389 * 64)
+                    .map(|i| (i % period) as f32 / 32.0)
+                    .collect::<Vec<_>>();
+                graph.set_f32_slice(input, &values, name).unwrap();
+            }
+            graph.compute_output_f32(output, 389 * 64).unwrap()
+        };
+        for (actual, expected) in compute(true).iter().zip(compute(false)) {
+            assert!((actual - expected).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn tiled_stem_keeps_overlap_channels_and_partial_tail() {
+        let compute = |tile| {
+            let mut runner =
+                GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_2d_f32(39, 2, "input").unwrap();
+            let kernel = graph.new_tensor_3d_f16(7, 2, 4, "kernel").unwrap();
+            graph.set_input(input).unwrap();
+            graph.set_input(kernel).unwrap();
+            let output = stem_conv::<7, 3>(&graph, kernel, input, 39, 2, tile).unwrap();
+            graph.set_output(output).unwrap();
+            let wave = std::array::from_fn::<_, 78, _>(|i| (i as f32 - 39.0) / 16.0);
+            let weights =
+                std::array::from_fn::<_, 56, _>(|i| f32_to_f16_bits((i % 11) as f32 / 8.0));
+            graph.set_f32_slice(input, &wave, "input").unwrap();
+            graph
+                .set_f16_bits_slice(kernel, &weights, "kernel")
+                .unwrap();
+            graph.compute_output_f32(output, 11 * 4).unwrap()
+        };
+        assert_eq!(compute(Some(4)), compute(None));
     }
 
     #[test]
