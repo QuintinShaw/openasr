@@ -34,6 +34,19 @@ fn incremental_threads_only_narrow_measured_cpu_budgets() {
         ..Default::default()
     };
     for shape in [(4, 384), (6, 512)] {
+        // A shared owner keeps the decoder's baseline or explicit request
+        // even for the geometries that narrow the split scheduler team.
+        let direct = GgmlCpuGraphConfig {
+            use_scheduler: false,
+            ..cpu
+        };
+        assert!(small_float_cpu_decoder(direct, LoadedView, shape));
+        for request in [None, Some(8)] {
+            assert_eq!(
+                whisper_incremental_threads(direct, LoadedView, shape, request, false),
+                None
+            );
+        }
         let budget = |request| whisper_incremental_threads(cpu, LoadedView, shape, request, false);
         assert_eq!(budget(None), (shape == (6, 512)).then_some(3));
         assert_eq!(budget(Some(8)), Some(4));
@@ -93,22 +106,16 @@ fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackend
 #[test]
 fn unified_offline_path_checkouts_combined_owner_instead_of_encoder_only_actor() {
     assert!(
-        whisper_should_checkout_unified_gpu_owner(false, false, true),
+        whisper_should_checkout_unified_owner(false, false, true),
         "offline unified GPU must skip the encoder-only actor so prelude cannot install a second TLS backend"
     );
-    assert!(!whisper_should_checkout_unified_gpu_owner(
-        true, false, true
-    ));
-    assert!(!whisper_should_checkout_unified_gpu_owner(
-        false, true, true
-    ));
-    assert!(!whisper_should_checkout_unified_gpu_owner(
-        false, false, false
-    ));
+    assert!(!whisper_should_checkout_unified_owner(true, false, true));
+    assert!(!whisper_should_checkout_unified_owner(false, true, true));
+    assert!(!whisper_should_checkout_unified_owner(false, false, false));
 }
 
 #[test]
-fn unified_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
+fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
     let direct_gpu = GgmlCpuGraphConfig {
         backend: GgmlCpuGraphBackend::Gpu,
         use_scheduler: false,

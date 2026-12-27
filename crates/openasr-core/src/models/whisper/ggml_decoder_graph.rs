@@ -5762,7 +5762,17 @@ fn prepare_cross_attention_projection_pairs_with_persistent_weights_runner_ggml<
             map_decoder_execute_graph_error("ggml_build_forward_expand(cross_v_write)", error)
         })?;
     }
-    graph.prepare_side_effects_for_upload().map_err(|error| {
+    // Cross-KV is a one-shot graph with only persistent write roots. Do
+    // not size the direct CPU token pool for all encoder frames and keep
+    // that high-water allocation through the entire decode loop.
+    if upload_backend == GgmlCpuGraphBackend::Cpu
+        && crate::models::graph_runtime_config::linux_x86_openmp()
+    {
+        graph.prepare_one_shot_outputs_for_upload(&[])
+    } else {
+        graph.prepare_side_effects_for_upload()
+    }
+    .map_err(|error| {
         map_decoder_execute_graph_error("ggml_backend_sched_alloc_graph(cross_kv_write)", error)
     })?;
     Ok(PreparedCrossCachePopulateStage {

@@ -194,10 +194,8 @@ fn whisper_can_use_serve_batch(
     reusable_decode_graph_supported(reuse_mode)
 }
 
-/// Serve-batch keeps the encoder-only actor. Every other offline unified GPU
-/// request must checkout the combined owner first so prelude, encode, and
-/// decode share one TLS backend.
-fn whisper_should_checkout_unified_gpu_owner(
+/// Only offline, non-batched requests can keep both stages on one owner.
+fn whisper_should_checkout_unified_owner(
     skip_serve_batch: bool,
     will_use_serve_batch: bool,
     unified_enabled: bool,
@@ -829,9 +827,8 @@ struct WhisperDecoderActorJob {
     decoder_state: Seq2SeqDecoderState,
     audio_duration: f32,
     allow_persistent_session_reuse: bool,
-    backend: GgmlCpuGraphBackend,
+    graph_config: GgmlCpuGraphConfig,
     reuse_mode: GgmlDecodeReuseMode,
-    decoder_placement_policy: WhisperDecoderPlacementPolicy,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     control: Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
@@ -846,8 +843,7 @@ impl WhisperDecoderActorJob {
         encoder_delivery: WhisperEncoderResultDelivery,
     ) -> Result<WhisperExecutionOutput, WhisperGgmlExecutorError> {
         let result = (|| {
-            let graph_config =
-                whisper_decoder_graph_config(self.backend, self.decoder_placement_policy);
+            let graph_config = self.graph_config;
             let needs_build = !self.allow_persistent_session_reuse
                 || state.session.as_ref().is_none_or(|session| {
                     !decoder_persistent_session_matches_runtime(
@@ -868,8 +864,7 @@ impl WhisperDecoderActorJob {
                     self.initial_prompt_tokens.len(),
                     self.decoder_state,
                     &self.trace,
-                    self.backend,
-                    self.decoder_placement_policy,
+                    graph_config,
                     self.loaded_f16_weight_mode,
                 )?);
             }
@@ -3665,7 +3660,7 @@ pub(crate) struct WhisperGgmlExecutor {
     serve_batch_engines: WhisperServeBatchEngineRegistry,
     encoder_runtimes: Arc<WhisperEncoderRuntimePool>,
     decoder_runtimes: Arc<WhisperDecoderRuntimePool>,
-    unified_gpu_runtimes: Arc<WhisperUnifiedRuntimePool>,
+    unified_runtimes: Arc<WhisperUnifiedRuntimePool>,
 }
 
 impl std::fmt::Debug for WhisperGgmlExecutor {
@@ -3703,8 +3698,8 @@ impl Default for WhisperGgmlExecutor {
                 "openasr-whisper-decoder-owner",
                 decoder_limits,
             )),
-            unified_gpu_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-whisper-unified-gpu-owner",
+            unified_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+                "openasr-whisper-unified-owner",
                 encoder_limits,
             )),
         }
@@ -4183,7 +4178,7 @@ impl WhisperGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
-        self.unified_gpu_runtimes.clear();
+        self.unified_runtimes.clear();
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
         shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
     }
@@ -4273,7 +4268,7 @@ impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
         shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
-        self.unified_gpu_runtimes.clear();
+        self.unified_runtimes.clear();
         self.runtime_cache_by_path.clear();
     }
 }
@@ -4321,7 +4316,7 @@ impl WhisperGgmlExecutor {
             &self.serve_batch_engines,
             &self.encoder_runtimes,
             &self.decoder_runtimes,
-            &self.unified_gpu_runtimes,
+            &self.unified_runtimes,
             self.mel_feature_input_provider.as_ref(),
             self.encoder_prelude_runner.as_ref(),
             Arc::clone(&self.encoder_graph_runner),
@@ -4391,7 +4386,7 @@ impl GgmlAsrStreamingExecutor for WhisperGgmlExecutor {
         shutdown_whisper_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
-        self.unified_gpu_runtimes.clear();
+        self.unified_runtimes.clear();
         self.runtime_cache_by_path.clear();
     }
 }
@@ -4669,11 +4664,9 @@ fn build_whisper_decoder_persistent_static_session(
     initial_prompt_token_count: usize,
     decoder_state: Seq2SeqDecoderState,
     trace: &WhisperGgmlTrace,
-    backend: GgmlCpuGraphBackend,
-    decoder_placement_policy: WhisperDecoderPlacementPolicy,
+    graph_config: GgmlCpuGraphConfig,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
 ) -> Result<WhisperDecoderPersistentStaticSession, WhisperGgmlExecutorError> {
-    let graph_config = whisper_decoder_graph_config(backend, decoder_placement_policy);
     validate_whisper_decoder_state(
         &runtime.execution,
         decoder_state,
@@ -4739,7 +4732,7 @@ fn execute_whisper_with_prepared_runtime(
     serve_batch_engines: &WhisperServeBatchEngineRegistry,
     encoder_runtimes: &WhisperEncoderRuntimePool,
     decoder_runtimes: &WhisperDecoderRuntimePool,
-    unified_gpu_runtimes: &WhisperUnifiedRuntimePool,
+    unified_runtimes: &WhisperUnifiedRuntimePool,
     mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
     prelude_runner: &dyn WhisperEncoderPreludeRunner,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
@@ -4842,17 +4835,33 @@ fn execute_whisper_with_prepared_runtime(
     let can_use_serve_batch = !skip_serve_batch
         && whisper_can_use_serve_batch(reuse_mode, request_options, allow_persistent_session_reuse);
     let will_use_serve_batch = serve_batch_config.is_some() && can_use_serve_batch;
-    let use_unified_gpu_owner = whisper_should_checkout_unified_gpu_owner(
+    let shared_cpu = small_float_cpu_decoder(
+        decoder_graph_config,
+        loaded_f16_weight_mode,
+        (
+            runtime.execution.decoder_layers,
+            runtime.execution.decoder_hidden_size,
+        ),
+    ) && whisper_word_timestamp_mode(request_options)
+        != WhisperWordTimestampMode::CrossAttention
+        && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+            resolved_backend,
+            whisper_encoder_graph_config(resolved_backend),
+            decoder_graph_config,
+            reuse_mode,
+        )
+        && !super::execution_policy::parallel_static_overridden();
+    let use_unified_owner = whisper_should_checkout_unified_owner(
         skip_serve_batch,
         will_use_serve_batch,
-        unified_enabled,
+        unified_enabled || shared_cpu,
     );
     // Unified GPU ownership must install the only TLS Vulkan context on the
     // combined owner thread. Checking out the encoder-only actor first would
     // leave a second pinned backend alive after that checkout is dropped.
-    let unified_actor = if use_unified_gpu_owner {
+    let unified_actor = if use_unified_owner {
         Some(checkout_whisper_unified_runtime(
-            unified_gpu_runtimes,
+            unified_runtimes,
             runtime_source,
             Arc::clone(&prepared_owner),
             Arc::clone(&encoder_graph_runner),
@@ -4864,7 +4873,7 @@ fn execute_whisper_with_prepared_runtime(
     } else {
         None
     };
-    let encoder_actor = if use_unified_gpu_owner {
+    let encoder_actor = if use_unified_owner {
         None
     } else {
         Some(checkout_whisper_encoder_runtime(
@@ -5043,6 +5052,12 @@ fn execute_whisper_with_prepared_runtime(
         });
     }
     if let Some(unified_actor) = unified_actor {
+        let mut graph_config = decoder_graph_config;
+        if shared_cpu {
+            // Only the decoder benefits from the direct grow-to-fit step
+            // buffer. Keep the wide encoder on its liveness allocator.
+            graph_config.use_scheduler = false;
+        }
         let unified_execution = runtime.execution.clone();
         let unified_preflight: GgufRuntimeSourcePreflight = (*preflight).clone();
         let mut decoder_job = WhisperDecoderActorJob {
@@ -5056,9 +5071,8 @@ fn execute_whisper_with_prepared_runtime(
             decoder_state,
             audio_duration,
             allow_persistent_session_reuse,
-            backend: resolved_backend,
+            graph_config,
             reuse_mode,
-            decoder_placement_policy,
             loaded_f16_weight_mode,
             control: Arc::clone(&execution_context.control),
             decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
@@ -5067,13 +5081,13 @@ fn execute_whisper_with_prepared_runtime(
         };
         return unified_actor
             .call_mut_fallible(move |state| {
-                // Prelude kept its own loaded-weight context on this thread.
-                // Drop it before the pack-wide encoder/decoder sessions so they
-                // can coalesce on one TLS weight slot. If the encoder session
-                // itself must be rebuilt, drop the decoder too so both owners
-                // are constructed against the same loaded context.
-                state.encoder.prelude = None;
-                let encoder_needs_build = state.encoder.session.is_none();
+                // GPU sessions must coalesce on one TLS weight slot. CPU
+                // runners share the owner thread, not a backend or binding;
+                // keep the CPU prelude cached as on the split path.
+                if !shared_cpu {
+                    state.encoder.prelude = None;
+                }
+                let encoder_needs_build = !shared_cpu && state.encoder.session.is_none();
                 if encoder_needs_build {
                     state.decoder.session = None;
                 }
@@ -5085,7 +5099,7 @@ fn execute_whisper_with_prepared_runtime(
                     encoder_plan,
                     prelude_hidden_output,
                     allow_persistent_session_reuse,
-                    false,
+                    shared_cpu && !allow_persistent_session_reuse,
                     resolved_backend,
                     loaded_f16_weight_mode,
                     trace,
@@ -5143,9 +5157,8 @@ fn execute_whisper_with_prepared_runtime(
         decoder_state,
         audio_duration,
         allow_persistent_session_reuse,
-        backend: resolved_backend,
+        graph_config: decoder_graph_config,
         reuse_mode,
-        decoder_placement_policy,
         loaded_f16_weight_mode,
         control: Arc::clone(&execution_context.control),
         decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
@@ -5248,7 +5261,7 @@ fn execute_whisper_ggml_non_streaming_cpu(
         &serve_batch_engines,
         &executor.encoder_runtimes,
         &executor.decoder_runtimes,
-        &executor.unified_gpu_runtimes,
+        &executor.unified_runtimes,
         mel_feature_input_provider,
         prelude_runner,
         encoder_graph_runner,
@@ -6023,9 +6036,18 @@ fn cross_attention_center_seconds(
     )
 }
 
-// For small float decoders the cost of synchronizing a wide OpenMP team on
-// every node outweighs the extra parallelism. Keep the measured decoder tier
-// and CPU-only loaded-weight route explicit; leave other geometries alone.
+fn small_float_cpu_decoder(
+    config: GgmlCpuGraphConfig,
+    weights: WhisperLoadedF16WeightMode,
+    geometry: (usize, usize),
+) -> bool {
+    config.backend == GgmlCpuGraphBackend::Cpu
+        && weights == WhisperLoadedF16WeightMode::LoadedView
+        && matches!(geometry, (4, 384) | (6, 512))
+}
+
+// Only split, scheduled decoders need the narrower incremental team. A
+// shared CPU owner uses the direct step pool and keeps the stage budget.
 fn whisper_incremental_threads(
     config: GgmlCpuGraphConfig,
     weights: WhisperLoadedF16WeightMode,
@@ -6033,11 +6055,9 @@ fn whisper_incremental_threads(
     requested: Option<usize>,
     env_override: bool,
 ) -> Option<usize> {
-    if config.backend != GgmlCpuGraphBackend::Cpu
+    if !small_float_cpu_decoder(config, weights, geometry)
         || !config.use_scheduler
         || config.n_threads != Some(4)
-        || weights != WhisperLoadedF16WeightMode::LoadedView
-        || !matches!(geometry, (4, 384) | (6, 512))
         || env_override
     {
         return None;
@@ -6503,25 +6523,19 @@ fn run_whisper_decode_loop(
         }
         None => initial_prompt_tokens,
     };
-    let incremental_threads =
-        if cfg!(all(
-            target_os = "linux",
-            target_env = "gnu",
-            target_arch = "x86_64",
-            feature = "openmp"
-        )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
-            && !decoder_collect_cross_attention
-        {
-            whisper_incremental_threads(
-                decoder_persistent_static.graph_config,
-                decoder_persistent_static.loaded_f16_weight_mode,
-                (execution.decoder_layers, execution.decoder_hidden_size),
-                crate::models::graph_runtime_config::request_inference_threads_override(),
-                crate::models::graph_runtime_config::has_explicit_thread_override(),
-            )
-        } else {
-            None
-        };
+    let incremental_threads = if crate::models::graph_runtime_config::linux_x86_openmp()
+        && !decoder_collect_cross_attention
+    {
+        whisper_incremental_threads(
+            decoder_persistent_static.graph_config,
+            decoder_persistent_static.loaded_f16_weight_mode,
+            (execution.decoder_layers, execution.decoder_hidden_size),
+            crate::models::graph_runtime_config::request_inference_threads_override(),
+            crate::models::graph_runtime_config::has_explicit_thread_override(),
+        )
+    } else {
+        None
+    };
     let mut step_runner = WhisperGreedyDecodeStepRunnerAdapter {
         incremental_threads,
         execution,
