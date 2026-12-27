@@ -199,6 +199,7 @@ fn renders_verbose_json() {
 fn speaker_embedding_sample() -> Transcription {
     let mut transcription = sample();
     transcription.speaker_embeddings = Some(SpeakerEmbeddingPayload {
+        omitted: Default::default(),
         space: SpeakerEmbeddingSpace {
             model_id: "redimnet2-b6-cn".to_string(),
             pack_fingerprint: "sha256:abc".to_string(),

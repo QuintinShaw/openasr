@@ -392,16 +392,40 @@ pub(super) fn recommendations() -> Vec<CatalogBackendVendor> {
         adapters()
             .unwrap_or_default()
             .into_iter()
-            .map(|(vendor, ..)| vendor),
+            .map(|adapter| adapter.vendor),
     );
     #[cfg(not(windows))]
     Vec::new()
 }
 
-// ggml can encode a PCI slot in its memory-domain UUID. Bind a local trial
-// to the OS adapter instances as well, without persisting raw identifiers.
+// AdapterLuid must not enter a persistent hardware key. Only use it
+// explicitly when a trial has to remain scoped to the current session.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(super) struct AdapterHardware {
+    pub vendor: u32,
+    pub device: u32,
+    pub subsystem: u32,
+    pub revision: u32,
+    #[serde(skip)]
+    pub session_luid: (i32, u32),
+}
+
 #[cfg(windows)]
-pub(super) fn adapters() -> Option<Vec<(u32, u32, i32, u32)>> {
+impl From<&windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> for AdapterHardware {
+    fn from(d: &windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) -> Self {
+        Self {
+            vendor: d.VendorId,
+            device: d.DeviceId,
+            subsystem: d.SubSysId,
+            revision: d.Revision,
+            session_luid: (d.AdapterLuid.HighPart, d.AdapterLuid.LowPart),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn adapters() -> Option<Vec<AdapterHardware>> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
     // SAFETY: COM wrappers own the factory and adapter references for this call.
     let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
@@ -414,12 +438,7 @@ pub(super) fn adapters() -> Option<Vec<(u32, u32, i32, u32)>> {
         };
         let d = unsafe { adapter.GetDesc1() }.ok()?;
         if hardware_adapter(d.Flags, &d.Description) {
-            adapters.push((
-                d.VendorId,
-                d.DeviceId,
-                d.AdapterLuid.HighPart,
-                d.AdapterLuid.LowPart,
-            ));
+            adapters.push(AdapterHardware::from(&d));
         }
     }
     adapters.sort_unstable();

@@ -1786,6 +1786,7 @@ struct TranscriptionRequestBuilder {
     diarize: bool,
     anonymous_diarize: bool,
     speaker_segmenter: Option<openasr_core::config::VoiceIdSegmenterPreference>,
+    speaker_embedding_policy: Option<openasr_core::api::backend::SpeakerEmbeddingPolicy>,
     return_speaker_embeddings: bool,
     speakers: Option<u8>,
     punctuate: bool,
@@ -1823,6 +1824,7 @@ impl Default for TranscriptionRequestBuilder {
             diarize: false,
             anonymous_diarize: false,
             speaker_segmenter: None,
+            speaker_embedding_policy: None,
             return_speaker_embeddings: false,
             speakers: None,
             // Auto-on, mirroring `TranscriptionRequest::new`'s default: this
@@ -1919,6 +1921,24 @@ impl TranscriptionRequestBuilder {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
                 self.return_speaker_embeddings =
                     parse_bool_field("return_speaker_embeddings", &value)?;
+            }
+            "speaker_embedding_policy" => {
+                use openasr_core::api::backend::SpeakerEmbeddingPolicy;
+                if self.speaker_embedding_policy.is_some() {
+                    return Err(ApiError::BadRequest(
+                        "Duplicate speaker_embedding_policy.".into(),
+                    ));
+                }
+                let value = field.text().await.map_err(ApiError::Multipart)?;
+                self.speaker_embedding_policy = Some(match value.as_str() {
+                    "strict" => SpeakerEmbeddingPolicy::Strict,
+                    "best_effort" => SpeakerEmbeddingPolicy::BestEffort,
+                    _ => {
+                        return Err(ApiError::BadRequest(
+                            "speaker_embedding_policy must be strict or best_effort.".into(),
+                        ));
+                    }
+                });
             }
             "punctuate" => {
                 let value = field.text().await.map_err(ApiError::Multipart)?;
@@ -2029,6 +2049,7 @@ impl TranscriptionRequestBuilder {
             diarize,
             anonymous_diarize,
             speaker_segmenter,
+            speaker_embedding_policy,
             return_speaker_embeddings,
             speakers,
             punctuate,
@@ -2062,6 +2083,11 @@ impl TranscriptionRequestBuilder {
         if speakers.is_some() && !diarize && !anonymous_diarize {
             return Err(ApiError::BadRequest(
                 "Form field speakers requires diarize=true or anonymous_diarize=true.".to_string(),
+            ));
+        }
+        if speaker_embedding_policy.is_some() && !return_speaker_embeddings {
+            return Err(ApiError::BadRequest(
+                "speaker_embedding_policy requires return_speaker_embeddings=true.".into(),
             ));
         }
         if return_speaker_embeddings && !diarize && !anonymous_diarize {
@@ -2159,6 +2185,7 @@ impl TranscriptionRequestBuilder {
             .with_anonymous_diarize(anonymous_diarize)
             .with_diarize_speakers(speakers)
             .with_return_speaker_embeddings(return_speaker_embeddings)
+            .with_speaker_embedding_policy(speaker_embedding_policy.unwrap_or_default())
             .with_punctuation(punctuate);
         if let Some(timeline_precision) = timeline_precision {
             request = request.with_timeline_precision(timeline_precision);
@@ -3565,6 +3592,51 @@ mod native_runtime_tests {
                 .unwrap();
             assert_eq!(parsed.request.voice_id_segmenter, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn speaker_embedding_policy_is_explicit_and_cannot_enable_export() {
+        use openasr_core::api::backend::SpeakerEmbeddingPolicy;
+        let policy = "speaker_embedding_policy";
+        let mut fields = vec![("diarize", "true"), ("response_format", "verbose_json")];
+        fields.push((policy, "best_effort"));
+        assert!(
+            parse_uploaded_file_with_fields("a.wav", b"test", &fields)
+                .await
+                .is_err()
+        );
+        fields.pop();
+        fields.push(("return_speaker_embeddings", "true"));
+        for (value, expected) in [
+            (None, SpeakerEmbeddingPolicy::Strict),
+            (Some("strict"), SpeakerEmbeddingPolicy::Strict),
+            (Some("best_effort"), SpeakerEmbeddingPolicy::BestEffort),
+        ] {
+            let mut form = fields.clone();
+            if let Some(value) = value {
+                form.push((policy, value));
+            }
+            let request = parse_uploaded_file_with_fields("a.wav", b"test", &form)
+                .await
+                .unwrap()
+                .request;
+            assert_eq!(request.speaker_embedding_policy, expected);
+            assert!(super::reject_device_token_speaker_embeddings(&request, true).is_err());
+            assert!(super::reject_streaming_speaker_embeddings(&request).is_err());
+        }
+        fields.push((policy, "invalid"));
+        assert!(
+            parse_uploaded_file_with_fields("a.wav", b"test", &fields)
+                .await
+                .is_err()
+        );
+        fields.pop();
+        fields.extend([(policy, "strict"), (policy, "best_effort")]);
+        assert!(
+            parse_uploaded_file_with_fields("a.wav", b"test", &fields)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

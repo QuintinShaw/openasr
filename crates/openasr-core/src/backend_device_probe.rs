@@ -199,6 +199,16 @@ fn find_verified_hip_runtime_library(
     Ok((path, guards))
 }
 
+#[cfg(any(windows, test))]
+fn matching_cuda_uuid(pci_id: &str, bus: &[u8], uuid: [u8; 16]) -> Option<[u8; 16]> {
+    let reported = std::ffi::CStr::from_bytes_until_nul(bus).ok()?.to_bytes();
+    (!reported.is_empty() && reported.eq_ignore_ascii_case(pci_id.as_bytes()) && uuid != [0; 16])
+        .then_some(uuid)
+}
+
+#[cfg(windows)]
+pub(crate) use windows::cuda_device_uuid;
+
 #[cfg(windows)]
 mod windows {
     use std::{
@@ -354,6 +364,45 @@ mod windows {
                 .map_err(|_| "Windows system directory was not valid UTF-16".to_string())?,
         )
         .join(filename))
+    }
+
+    // ggml's CUDA memory UUID encodes a PCI slot, not the GPU occupying it.
+    // Require agreement with the sole visible driver device, not just its SM.
+    pub(crate) fn cuda_device_uuid(pci_id: &str) -> Option<[u8; 16]> {
+        type CuInit = unsafe extern "system" fn(u32) -> i32;
+        type CuDeviceGetCount = unsafe extern "system" fn(*mut i32) -> i32;
+        type CuDeviceGet = unsafe extern "system" fn(*mut i32, i32) -> i32;
+        type CuDeviceGetPciBusId =
+            unsafe extern "system" fn(*mut std::ffi::c_char, i32, i32) -> i32;
+        type CuDeviceGetUuid = unsafe extern "system" fn(*mut [u8; 16], i32) -> i32;
+
+        let library = DynamicLibrary::load(&system_library_path("nvcuda.dll").ok()?).ok()?;
+        let symbol = |name: &'static [u8]| library.symbol(name).ok();
+        // SAFETY: CUDA Driver API signatures; CUuuid contains exactly 16 bytes.
+        // The system driver stays loaded through the last call.
+        let init: CuInit = unsafe { std::mem::transmute(symbol(b"cuInit\0")?) };
+        let count: CuDeviceGetCount =
+            unsafe { std::mem::transmute(symbol(b"cuDeviceGetCount\0")?) };
+        let get: CuDeviceGet = unsafe { std::mem::transmute(symbol(b"cuDeviceGet\0")?) };
+        let bus_id: CuDeviceGetPciBusId =
+            unsafe { std::mem::transmute(symbol(b"cuDeviceGetPCIBusId\0")?) };
+        let get_uuid: CuDeviceGetUuid =
+            unsafe { std::mem::transmute(symbol(b"cuDeviceGetUuid\0")?) };
+        let mut devices = 0;
+        let mut device = 0;
+        let mut bus = [0u8; 32];
+        let mut uuid = [0; 16];
+        // SAFETY: Each output is writable for the size required by the API.
+        if unsafe { init(0) } != 0
+            || unsafe { count(&mut devices) } != 0
+            || devices != 1
+            || unsafe { get(&mut device, 0) } != 0
+            || unsafe { bus_id(bus.as_mut_ptr().cast(), bus.len() as i32, device) } != 0
+            || unsafe { get_uuid(&mut uuid, device) } != 0
+        {
+            return None;
+        }
+        super::matching_cuda_uuid(pci_id, &bus, uuid)
     }
 
     pub(super) fn probe_cuda() -> Result<BackendDeviceProof, BackendDeviceProbeError> {
@@ -524,6 +573,17 @@ mod tests {
     use super::*;
     use crate::pull::PreparedBackendRuntimeFile;
     use std::path::Path;
+
+    #[test]
+    fn cuda_uuid_requires_matching_pci_slot_and_nonzero_identity() {
+        let id = "0000:0a:00.0";
+        let bus = b"0000:0A:00.0\0";
+        let uuid = [9; 16];
+        assert_eq!(matching_cuda_uuid(id, bus, uuid), Some(uuid));
+        assert_eq!(matching_cuda_uuid(id, bus, [0; 16]), None);
+        assert_eq!(matching_cuda_uuid("0000:0b:00.0", bus, uuid), None);
+        assert_eq!(matching_cuda_uuid(id, id.as_bytes(), uuid), None);
+    }
 
     #[test]
     fn provider_driver_versions_match_plugin_probe_normalization() {

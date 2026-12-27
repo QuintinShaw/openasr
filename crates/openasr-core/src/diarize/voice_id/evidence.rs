@@ -285,6 +285,94 @@ pub(super) fn plan_timeline_windows(turns: &[SpeakerTurn]) -> BTreeMap<SpeakerId
     )
 }
 
+/// Anonymous export only. External clustering accepts tails longer than its
+/// 0.75 s hop. Keep that floor on *real* speech, without circular padding.
+/// Unlike fixed naming windows, never bridge even a short unlabelled gap.
+pub(super) fn short_export_windows(turns: &[SpeakerTurn], speaker: SpeakerId) -> Vec<TimeRange> {
+    const MIN_SECONDS: f64 = 0.75;
+    let mut speech = Vec::<TimeRange>::new();
+    let mut blocked = Vec::new();
+    for turn in turns {
+        if turn.speaker == speaker && !turn.overlap {
+            speech.push(turn.range);
+        } else {
+            blocked.push(turn.range);
+        }
+    }
+    speech.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    blocked.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    let mut runs = Vec::<TimeRange>::new();
+    for range in speech {
+        if let Some(last) = runs.last_mut().filter(|last| last.end_s >= range.start_s) {
+            last.end_s = last.end_s.max(range.end_s);
+        } else {
+            runs.push(range);
+        }
+    }
+
+    let mut windows = Vec::new();
+    let mut consider = |start: f64, end: f64| {
+        let duration = end - start;
+        if duration > MIN_SECONDS {
+            // Spend half the headroom above the floor on symmetric edge
+            // protection, up to the normal trim. Prefer the center even if
+            // a long run was split by a competing speaker.
+            let trim = ((duration - MIN_SECONDS) / 4.0).min(SEGMENT_EDGE_TRIM_SECONDS);
+            let half = (duration - 2.0 * trim).min(WINDOW_SECONDS) / 2.0;
+            let center = start + duration / 2.0;
+            windows.push(TimeRange::new(center - half, center + half));
+        }
+    };
+    let mut blockers = blocked.into_iter().peekable();
+    for run in runs {
+        let mut start = run.start_s;
+        while let Some(mask) = blockers.peek() {
+            if mask.start_s >= run.end_s {
+                break;
+            }
+            consider(start, mask.start_s);
+            start = start.max(mask.end_s);
+            if start >= run.end_s {
+                break;
+            }
+            blockers.next();
+        }
+        consider(start, run.end_s);
+    }
+    // Longest first also breaks equal-sized cluster ties in favor of the
+    // best-supported turn rather than the first brief interjection.
+    windows.sort_by(|a, b| b.duration_s().total_cmp(&a.duration_s()));
+    windows.truncate(MAX_WINDOWS_PER_LABEL);
+    windows
+}
+
+/// Keep the normal minority-voice rejection, but weight the surviving
+/// directions by distinct speech duration because these windows vary in size.
+pub(super) fn short_export_centroid(
+    embeddings: &[SpeakerEmbedding],
+    spans: &[TimeRange],
+) -> Option<SpeakerEmbedding> {
+    let dim = embeddings.first()?.dim();
+    if embeddings.len() != spans.len()
+        || embeddings.iter().any(|e| {
+            let norm_squared = e.cosine(e);
+            e.dim() != dim || !norm_squared.is_finite() || norm_squared <= f32::EPSILON
+        })
+    {
+        return None;
+    }
+    let members = main_cluster(embeddings, split_in_two(embeddings).as_ref());
+    let mut sum = vec![0.0; dim];
+    for i in members {
+        let weight = spans[i].duration_s() as f32;
+        for (slot, value) in sum.iter_mut().zip(&embeddings[i].0) {
+            *slot += weight * value;
+        }
+    }
+    let centroid = SpeakerEmbedding::l2_normalized(sum);
+    (centroid.cosine(&centroid) > f32::EPSILON).then_some(centroid)
+}
+
 #[derive(Clone)]
 struct LabeledSpan<K> {
     label: K,
@@ -381,9 +469,9 @@ fn overlaps_another_label<K: Eq>(
     label: &K,
     ordered: &[LabeledSpan<K>],
 ) -> bool {
-    ordered
-        .iter()
-        .any(|span| span.label != *label && span.range.overlaps(window))
+    ordered.iter().any(|span| {
+        (!span.evidence_eligible || span.label != *label) && span.range.overlaps(window)
+    })
 }
 
 /// Split a label's window embeddings into the majority voice and a verdict on

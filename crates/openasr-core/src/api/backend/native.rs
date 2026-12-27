@@ -1888,6 +1888,7 @@ fn native_offline_request_to_transcription_request(
                 anonymous_diarize,
                 diarize_speakers,
                 return_speaker_embeddings,
+                speaker_embedding_policy,
                 partial_results: _,
                 word_timestamps,
                 word_timestamps_refine,
@@ -1932,6 +1933,7 @@ fn native_offline_request_to_transcription_request(
         voice_id,
         anonymous_diarize,
         return_speaker_embeddings,
+        speaker_embedding_policy,
         voice_id_segmenter,
         voice_id_embedder,
         diarize_speakers,
@@ -2893,6 +2895,10 @@ mod tests {
         );
         assert!(rebuilt.anonymous_diarize);
         assert!(rebuilt.return_speaker_embeddings);
+        assert_eq!(
+            rebuilt.speaker_embedding_policy,
+            crate::api::backend::SpeakerEmbeddingPolicy::Strict
+        );
 
         let rebuilt_default = native_offline_request_to_transcription_request(
             &pack,
@@ -4933,6 +4939,9 @@ mod tests {
                     .with_anonymous_diarize(true)
                     .with_diarize_speakers(Some(2))
                     .with_return_speaker_embeddings(true)
+                    .with_speaker_embedding_policy(
+                        crate::api::backend::SpeakerEmbeddingPolicy::BestEffort,
+                    )
                     .with_word_timestamps(true),
             )
             .with_voice_id_segmenter(crate::config::VoiceIdSegmenterPreference::Segmentation3_0)
@@ -4968,6 +4977,10 @@ mod tests {
         assert!(converted.anonymous_diarize);
         assert_eq!(converted.diarize_speakers, Some(2));
         assert!(converted.return_speaker_embeddings);
+        assert_eq!(
+            converted.speaker_embedding_policy,
+            crate::api::backend::SpeakerEmbeddingPolicy::BestEffort
+        );
         assert_eq!(converted.longform, Some(longform));
         assert_eq!(converted.display_file_name.as_deref(), Some("meeting.wav"));
     }

@@ -82,9 +82,11 @@ pub(super) struct VerboseJsonTranscription<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     unnamed_speakers: Vec<JsonUnnamedSpeaker<'a>>,
     /// WhisperX/Speakr-compatible `SPEAKER_NN` -> vector map. Omitted when the
-    /// caller did not opt in or no centroids were produced.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    speaker_embeddings: BTreeMap<&'a str, &'a [f32]>,
+    /// caller did not opt in. An all-omitted best-effort export is an empty map.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker_embeddings: Option<&'a BTreeMap<String, Vec<f32>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speaker_embeddings_omitted: Option<&'a BTreeMap<String, &'static str>>,
     /// Comparability metadata for `speaker_embeddings`. Sibling field, not
     /// nested under the map, so Speakr can keep reading the map as-is.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -346,7 +348,7 @@ impl<'a> From<&'a Transcription> for JsonTranscription<'a> {
 
 impl<'a> From<&'a Transcription> for VerboseJsonTranscription<'a> {
     fn from(transcription: &'a Transcription) -> Self {
-        let (speaker_embeddings, speaker_embedding_space) = json_speaker_embeddings(transcription);
+        let export = transcription.speaker_embeddings.as_ref();
         Self {
             language: transcription
                 .language
@@ -365,25 +367,10 @@ impl<'a> From<&'a Transcription> for VerboseJsonTranscription<'a> {
                 .map(verbose_longform_metadata),
             truncated: json_truncated_decodes(transcription),
             unnamed_speakers: json_unnamed_speakers(transcription),
-            speaker_embeddings,
-            speaker_embedding_space,
+            speaker_embeddings: export.map(|p| &p.vectors),
+            speaker_embedding_space: export.map(|p| &p.space),
+            speaker_embeddings_omitted: export.map(|p| &p.omitted).filter(|m| !m.is_empty()),
         }
-    }
-}
-
-fn json_speaker_embeddings(
-    transcription: &Transcription,
-) -> (BTreeMap<&str, &[f32]>, Option<&SpeakerEmbeddingSpace>) {
-    match transcription.speaker_embeddings.as_ref() {
-        Some(payload) if !payload.vectors.is_empty() => (
-            payload
-                .vectors
-                .iter()
-                .map(|(label, vector)| (label.as_str(), vector.as_slice()))
-                .collect(),
-            Some(&payload.space),
-        ),
-        _ => (BTreeMap::new(), None),
     }
 }
 
