@@ -424,6 +424,61 @@ impl From<&windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1> for AdapterHardwa
     }
 }
 
+// Indirect displays may mirror the same PCI device under different LUIDs.
+// Only a successful kernel query can exclude a display-only adapter; an
+// unknown result must not turn two possible rendering devices into one.
+#[cfg(any(windows, test))]
+fn possible_renderer(adapter_type: Option<u32>) -> bool {
+    // D3DKMT_ADAPTERTYPE::RenderSupported is the low bit.
+    adapter_type.is_none_or(|bits| bits & 1 != 0)
+}
+
+#[cfg(windows)]
+fn adapter_type(adapter: &AdapterHardware) -> Option<u32> {
+    use windows_sys::Wdk::Graphics::Direct3D::{
+        D3DKMT_CLOSEADAPTER, D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYADAPTERINFO,
+        D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryAdapterInfo,
+        KMTQAITYPE_ADAPTERTYPE,
+    };
+    let (high, low) = adapter.session_luid;
+    let mut open = D3DKMT_OPENADAPTERFROMLUID {
+        AdapterLuid: windows_sys::Win32::Foundation::LUID {
+            LowPart: low,
+            HighPart: high,
+        },
+        hAdapter: 0,
+    };
+    // SAFETY: DXGI supplied this LUID. The output is valid until closed below.
+    if unsafe { D3DKMTOpenAdapterFromLuid(&mut open) } != 0 {
+        return None;
+    }
+    let mut flags = 0u32;
+    let mut query = D3DKMT_QUERYADAPTERINFO {
+        hAdapter: open.hAdapter,
+        Type: KMTQAITYPE_ADAPTERTYPE,
+        pPrivateDriverData: std::ptr::from_mut(&mut flags).cast(),
+        PrivateDriverDataSize: size_of::<u32>() as u32,
+    };
+    // SAFETY: ADAPTERTYPE writes one UINT into flags synchronously. Close
+    // the adapter exactly once, including on a failed query.
+    let status = unsafe { D3DKMTQueryAdapterInfo(&mut query) };
+    let close = D3DKMT_CLOSEADAPTER {
+        hAdapter: open.hAdapter,
+    };
+    let closed = unsafe { D3DKMTCloseAdapter(&close) };
+    (status == 0 && closed == 0).then_some(flags)
+}
+
+#[cfg(test)]
+#[test]
+fn display_mirrors_do_not_hide_ambiguity_between_renderers() {
+    let count = |types: &[Option<u32>]| types.iter().filter(|&&t| possible_renderer(t)).count();
+    assert_eq!(count(&[Some(834), Some(834), Some(8971)]), 1);
+    assert_eq!(count(&[Some(8971), None]), 2);
+    assert_eq!(count(&[Some(8971), Some(8971)]), 2);
+    assert_eq!(count(&[Some(834), Some(834)]), 0);
+}
+
 #[cfg(windows)]
 pub(super) fn adapters() -> Option<Vec<AdapterHardware>> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
@@ -438,7 +493,10 @@ pub(super) fn adapters() -> Option<Vec<AdapterHardware>> {
         };
         let d = unsafe { adapter.GetDesc1() }.ok()?;
         if hardware_adapter(d.Flags, &d.Description) {
-            adapters.push(AdapterHardware::from(&d));
+            let adapter = AdapterHardware::from(&d);
+            if possible_renderer(adapter_type(&adapter)) {
+                adapters.push(adapter);
+            }
         }
     }
     adapters.sort_unstable();

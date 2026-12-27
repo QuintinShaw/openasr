@@ -97,7 +97,8 @@ force a fresh benchmark on a valid cache hit.
 
 Windows CUDA, HIP and Vulkan local checks bind the provider's device facts
 (including PCI location or memory-domain UUID) to one matching DXGI hardware
-adapter by vendor, device, subsystem and revision. Missing or ambiguous
+adapter by vendor, device, subsystem and revision. Display-only mirrors are
+excluded only when Windows confirms they cannot render. Missing or ambiguous
 matches fail closed. CUDA also requires the system driver's device UUID and
 matching PCI location. Vulkan without PCI bus information can use the
 signed backend's unique nonzero Vulkan device UUID. These board-bound checks
