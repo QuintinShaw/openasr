@@ -83,6 +83,12 @@ struct MoonshineDecodeFeatureKey {
     serve_batch: bool,
 }
 
+impl MoonshineDecodeFeatureKey {
+    fn permits_shared_cpu_owner(self) -> bool {
+        !self.streaming && !self.serve_batch && !self.adapter_active
+    }
+}
+
 type MoonshineEncoderRuntimeCacheKey = (
     PackContentKey,
     ExecutionLaneKey,
@@ -116,6 +122,7 @@ struct MoonshineDecoderActorState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MoonshineUnifiedRuntimeCacheKey {
     content: PackContentKey,
+    source_identity: crate::StrongFileIdentity,
     lane: ExecutionLaneKey,
     encoder_config: MoonshineGraphConfigIdentity,
     decoder_config: MoonshineGraphConfigIdentity,
@@ -221,7 +228,7 @@ pub(crate) struct MoonshineGgmlExecutor {
     serve_batch_engines: MoonshineServeBatchEngineRegistry,
     encoder_runtimes: Arc<MoonshineEncoderRuntimePool>,
     decoder_runtimes: Arc<MoonshineDecoderRuntimePool>,
-    unified_gpu_runtimes: Arc<MoonshineUnifiedRuntimePool>,
+    unified_runtimes: Arc<MoonshineUnifiedRuntimePool>,
     lora_adapters: ResolvedLoraAdapterCache,
 }
 
@@ -252,8 +259,8 @@ impl Default for MoonshineGgmlExecutor {
                 "openasr-moonshine-decoder-owner",
                 limits,
             )),
-            unified_gpu_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moonshine-unified-gpu-owner",
+            unified_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+                "openasr-moonshine-unified-owner",
                 limits,
             )),
             lora_adapters: ResolvedLoraAdapterCache::default(),
@@ -268,6 +275,13 @@ impl SystemMemoryMaterialization for MoonshinePreparedRuntime {
 }
 
 impl HostNeutralPreparedRuntime for MoonshinePreparedRuntime {
+    const RETAINS_SOURCE_MAPPING: bool = cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64",
+        feature = "openmp"
+    ));
+
     fn system_memory_quote(
         context: PreparedRuntimeQuoteContext<'_>,
         pack_content_id: &str,
@@ -386,18 +400,29 @@ impl MoonshineGgmlExecutor {
             streaming: skip_serve_batch,
             serve_batch: serve_batch_active,
         };
-        let unified_gpu_runtime = if moonshine_unified_runtime_enabled(
+        // A second OpenMP team can put both stages over libgomp's spin
+        // threshold even while the first team is idle. Keep stage budgets
+        // independent and change only the thread that owns the two graphs.
+        let shared_cpu = prepared_runtime.cpu_source.as_ref().filter(|_| {
+            feature_key.permits_shared_cpu_owner()
+                && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+                    backend,
+                    encoder_config,
+                    decoder_config,
+                    resolved_runtime.reuse_mode(),
+                )
+        });
+        let shared_gpu = moonshine_unified_runtime_enabled(
             encoder_config,
             decoder_config,
             Some(&request_lane.request_backend_preference()),
             Some(request_lane.placement()),
             adapter.is_some(),
             serve_batch_active,
-        ) && resolved_runtime.reuse_mode()
-            == GgmlDecodeReuseMode::ReusableGraph
-        {
-            Some(self.checkout_unified_gpu_runtime(
-                preflight,
+        ) && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph;
+        let unified_runtime = if let Some(source) = shared_cpu.or(shared_gpu.then_some(preflight)) {
+            Some(self.checkout_unified_runtime(
+                source,
                 Arc::clone(&prepared_runtime),
                 adapter.clone(),
                 decoder_state,
@@ -411,8 +436,8 @@ impl MoonshineGgmlExecutor {
         } else {
             None
         };
-        let encoder_output = match unified_gpu_runtime.as_ref() {
-            Some(runtime) => self.encode_with_unified_gpu_runtime(runtime, features)?,
+        let encoder_output = match unified_runtime.as_ref() {
+            Some(runtime) => self.encode_with_unified_runtime(runtime, features)?,
             None => self.encode_with_owned_runtime(
                 preflight,
                 Arc::clone(&prepared_runtime),
@@ -478,8 +503,8 @@ impl MoonshineGgmlExecutor {
                     reason: error.to_string(),
                 },
             })?
-            } else if let Some(runtime) = unified_gpu_runtime.as_ref() {
-                self.decode_with_unified_gpu_runtime(
+            } else if let Some(runtime) = unified_runtime.as_ref() {
+                self.decode_with_unified_runtime(
                     runtime,
                     Arc::clone(&prepared_runtime),
                     encoder_output,
@@ -572,7 +597,7 @@ impl MoonshineGgmlExecutor {
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.decoder_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
-        self.unified_gpu_runtimes
+        self.unified_runtimes
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
         self.lora_adapters.evict_base_content_id(pack_content_id);
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
@@ -790,7 +815,7 @@ impl MoonshineGgmlExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn checkout_unified_gpu_runtime(
+    fn checkout_unified_runtime(
         &self,
         preflight: &GgufRuntimeSourcePreflight,
         prepared: PreparedRuntimeHandle<MoonshinePreparedRuntime>,
@@ -806,6 +831,7 @@ impl MoonshineGgmlExecutor {
         let backend = resolved_runtime.backend();
         let key = MoonshineUnifiedRuntimeCacheKey {
             content: PackContentKey::for_runtime_source(&preflight.runtime_source),
+            source_identity: preflight.runtime_source.strong_file_identity(),
             lane,
             encoder_config: moonshine_graph_config_identity(encoder_config),
             decoder_config: moonshine_graph_config_identity(decoder_config),
@@ -819,7 +845,7 @@ impl MoonshineGgmlExecutor {
             feature_key,
         };
         let preflight = preflight.clone();
-        self.unified_gpu_runtimes.checkout_or_try_build_with(
+        self.unified_runtimes.checkout_or_try_build_with(
             key,
             move || Ok((0, (preflight, prepared, adapter))),
             move |(preflight, prepared, adapter)| {
@@ -873,14 +899,14 @@ impl MoonshineGgmlExecutor {
         )
     }
 
-    fn encode_with_unified_gpu_runtime(
+    fn encode_with_unified_runtime(
         &self,
         runtime: &MoonshineUnifiedRuntimeActor,
         features: super::frontend::MoonshineWaveformFeatures,
     ) -> Result<MoonshineEncoderOutput, MoonshineGgmlExecutorError> {
         runtime
             .call_mut_fallible(move |state| {
-                let encode_result = state.encoder.encode(&features);
+                let encode_result = state.encoder.encode_unified(&features);
                 let release_result = state.encoder.release_transient_compute_memory();
                 match (encode_result, release_result) {
                     (Ok(output), Ok(())) => Ok(output),
@@ -895,7 +921,7 @@ impl MoonshineGgmlExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_with_unified_gpu_runtime(
+    fn decode_with_unified_runtime(
         &self,
         runtime: &MoonshineUnifiedRuntimeActor,
         prepared: PreparedRuntimeHandle<MoonshinePreparedRuntime>,
@@ -1033,7 +1059,7 @@ impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
         shutdown_moonshine_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
-        self.unified_gpu_runtimes.clear();
+        self.unified_runtimes.clear();
         self.lora_adapters.clear();
         self.runtime_cache_by_path.clear();
     }
@@ -1098,7 +1124,7 @@ impl GgmlAsrStreamingExecutor for MoonshineGgmlExecutor {
         shutdown_moonshine_serve_batch_engines(&self.serve_batch_engines);
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
-        self.unified_gpu_runtimes.clear();
+        self.unified_runtimes.clear();
         self.lora_adapters.clear();
         self.runtime_cache_by_path.clear();
     }
@@ -1216,6 +1242,7 @@ mod tests {
             rope_theta: 10_000.0,
         };
         MoonshinePreparedRuntime {
+            cpu_source: None,
             metadata,
             tokenizer,
             encoder_weights: MoonshineEncoderWeights {
@@ -1252,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn unified_owner_requires_exact_cuda_hip_or_vulkan_full_device_reusable_gpu_graphs() {
+    fn unified_gpu_owner_requires_exact_cuda_hip_or_vulkan_full_device_reusable_gpu_graphs() {
         let gpu = GgmlCpuGraphConfig {
             backend: GgmlCpuGraphBackend::Gpu,
             use_scheduler: false,
@@ -1493,6 +1520,16 @@ mod tests {
         streaming.streaming = true;
         let mut batch = base;
         batch.serve_batch = true;
+        assert!(base.permits_shared_cpu_owner());
+        assert!(!streaming.permits_shared_cpu_owner());
+        assert!(!batch.permits_shared_cpu_owner());
+        assert!(
+            !MoonshineDecodeFeatureKey {
+                adapter_active: true,
+                ..base
+            }
+            .permits_shared_cpu_owner()
+        );
         assert_ne!(base, phrase);
         assert_ne!(base, streaming);
         assert_ne!(base, batch);
