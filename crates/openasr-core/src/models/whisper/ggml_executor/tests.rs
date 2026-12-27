@@ -24,6 +24,47 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 
+#[test]
+fn incremental_threads_only_narrow_measured_cpu_budgets() {
+    use WhisperLoadedF16WeightMode::{ArenaCopy, LoadedView};
+    let cpu = GgmlCpuGraphConfig {
+        backend: GgmlCpuGraphBackend::Cpu,
+        n_threads: Some(4),
+        use_scheduler: true,
+        ..Default::default()
+    };
+    for shape in [(4, 384), (6, 512)] {
+        let budget = |request| whisper_incremental_threads(cpu, LoadedView, shape, request, false);
+        assert_eq!(budget(None), (shape == (6, 512)).then_some(3));
+        assert_eq!(budget(Some(8)), Some(4));
+        for n in [1, 2, 3, 4, 6, 16] {
+            assert_eq!(budget(Some(n)), None);
+        }
+    }
+    let policy = |config, weights, shape, forced| {
+        whisper_incremental_threads(config, weights, shape, Some(8), forced)
+    };
+    assert_eq!(policy(cpu, LoadedView, (4, 384), true), None);
+    assert_eq!(policy(cpu, ArenaCopy, (4, 384), false), None);
+    assert_eq!(policy(cpu, LoadedView, (12, 768), false), None);
+    for config in [
+        GgmlCpuGraphConfig {
+            backend: GgmlCpuGraphBackend::Gpu,
+            ..cpu
+        },
+        GgmlCpuGraphConfig {
+            use_scheduler: false,
+            ..cpu
+        },
+        GgmlCpuGraphConfig {
+            n_threads: Some(2),
+            ..cpu
+        },
+    ] {
+        assert_eq!(policy(config, LoadedView, (4, 384), false), None);
+    }
+}
+
 // Original cross-platform prelude before ggml 75a4f5ab switched F16 CPU
 // matmuls to F32 RHS. Different SIMD reductions can move the high-valued
 // second frame by one ULP, even between two x86_64 runners.
