@@ -335,6 +335,35 @@ fn qwen_complete_decode_result(
     }
 }
 
+// Keep this host-cache policy local to the measured decoder. In particular,
+// quantized packs have a different tradeoff between QKV storage and graph scratch.
+fn qwen_cpu_split_candidate(
+    backend: GgmlCpuGraphBackend,
+    adapter_active: bool,
+    model_id: Option<&str>,
+    tensor_types: impl Iterator<Item = i32>,
+) -> bool {
+    use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32};
+    if backend != GgmlCpuGraphBackend::Cpu || adapter_active || model_id != Some("qwen3-asr-0.6b") {
+        return false;
+    }
+    let mut has_f16 = false;
+    for dtype in tensor_types {
+        match dtype {
+            GGML_TYPE_F16 => has_f16 = true,
+            GGML_TYPE_F32 => (),
+            _ => return false,
+        }
+    }
+    has_f16
+}
+
+fn qwen_cpu_prefill_width(split_loaded: bool, default: usize) -> usize {
+    // Split weights leave room for wider host graphs. Keep both the per-graph
+    // abort callback and the cancellation check between chunks.
+    if split_loaded { 32 } else { default }
+}
+
 fn qwen_qkv_execution_mode(
     split_eligible: bool,
     split_loaded_requested: bool,
@@ -989,8 +1018,15 @@ impl Qwen3AsrGgmlExecutor {
                 GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal
             )
             && !adapter_active;
+        let split_cpu = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && qwen_cpu_split_candidate(
+                backend,
+                adapter_active,
+                preflight.metadata.get_string("openasr.model.id"),
+                preflight.tensor_index.tensors().iter().map(|t| t.ggml_type),
+            );
         let qkv_execution_mode = qwen_qkv_execution_mode(
-            unified_runtime_enabled || split_rumble,
+            unified_runtime_enabled || split_rumble || split_cpu,
             qwen_split_loaded_qkv_enabled_with_env(
                 std::env::var(QWEN3_GPU_SPLIT_LOADED_QKV_ENV)
                     .ok()
@@ -1240,6 +1276,7 @@ impl Qwen3AsrGgmlExecutor {
                     layer_kv_caches,
                     kv_capacity,
                     whole_decoder: state.whole_decoder,
+                    split_cpu: split_cpu && qkv_execution_mode == QwenQkvExecutionMode::SplitLoaded,
                     cache_prompt_tokens: 1,
                     consumed_prefill_step: false,
                     fused_top1_hint_allowed,
@@ -1628,6 +1665,7 @@ struct Qwen3AsrPrefillOnlyGreedyStepExecutor<'a> {
     layer_kv_caches: Qwen3AsrHostKvCacheOwner,
     kv_capacity: Qwen3AsrKvCacheCapacity,
     whole_decoder: &'a mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+    split_cpu: bool,
     cache_prompt_tokens: usize,
     consumed_prefill_step: bool,
     /// See [`qwen_fused_top1_hint_allowed`]. `true` only for requests that
@@ -1934,7 +1972,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
         let chunk_size = if self.metadata.audio_start_token_id == super::rumble::AUDIO_START {
             self.whole_decoder.rumble_prefill_width(chunk_size)
         } else {
-            chunk_size
+            qwen_cpu_prefill_width(self.split_cpu, chunk_size)
         };
         let result = self.prefill_prompt_chunked_and_compute_last_logits(chunk_size);
         qwen_decode_profile_log_opt("prefill_prompt_total", profile_started_at);
@@ -2663,6 +2701,49 @@ mod tests {
                     .expect("physical key"),
                 },
         })
+    }
+
+    #[test]
+    fn cpu_split_is_limited_to_plain_half_precision_qwen_small() {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+        use GgmlCpuGraphBackend::{Cpu, Gpu, Metal};
+        let small = Some("qwen3-asr-0.6b");
+        let fp16 = [GGML_TYPE_F32, GGML_TYPE_F16];
+        assert!(qwen_cpu_split_candidate(
+            Cpu,
+            false,
+            small,
+            fp16.into_iter()
+        ));
+        for (backend, adapter, model) in [
+            (Cpu, true, small),
+            (Metal, false, small),
+            (Gpu, false, small),
+            (Cpu, false, None),
+            (Cpu, false, Some("qwen3-asr-1.7b")),
+        ] {
+            assert!(!qwen_cpu_split_candidate(
+                backend,
+                adapter,
+                model,
+                fp16.into_iter()
+            ));
+        }
+        for types in [[GGML_TYPE_F16, GGML_TYPE_Q8_0], [GGML_TYPE_F32; 2]] {
+            assert!(!qwen_cpu_split_candidate(
+                Cpu,
+                false,
+                small,
+                types.into_iter()
+            ));
+        }
+    }
+
+    #[test]
+    fn wider_cpu_prefill_requires_split_weights() {
+        assert_eq!(qwen_cpu_prefill_width(true, 8), 32);
+        assert_eq!(qwen_cpu_prefill_width(false, 8), 8);
+        assert_eq!(qwen_cpu_prefill_width(false, 2), 2);
     }
 
     #[test]
