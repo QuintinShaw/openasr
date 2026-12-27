@@ -26,6 +26,12 @@ pub(crate) fn whisper_decoder_self_flash_attention_enabled() -> bool {
     std::env::var_os(OPENASR_WHISPER_GGML_DISABLE_DECODER_SELF_FLASH_ATTN).is_none()
 }
 
+pub(crate) fn parallel_static_overridden() -> bool {
+    std::env::var_os(OPENASR_WHISPER_GGML_DISABLE_PARALLEL_ENCODER_AND_DECODER_STATIC).is_some()
+        || std::env::var_os(OPENASR_WHISPER_GGML_ENABLE_PARALLEL_ENCODER_AND_DECODER_STATIC)
+            .is_some()
+}
+
 pub(crate) fn whisper_parallel_encoder_and_decoder_static_enabled(
     backend: GgmlCpuGraphBackend,
     allow_persistent_session_reuse: bool,

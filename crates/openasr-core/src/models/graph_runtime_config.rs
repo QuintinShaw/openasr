@@ -46,6 +46,34 @@ pub(crate) fn has_explicit_thread_override() -> bool {
     std::env::var_os(GgmlCpuGraphConfig::THREADS_ENV).is_some()
 }
 
+pub(crate) fn linux_x86_openmp() -> bool {
+    cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_arch = "x86_64",
+        feature = "openmp"
+    )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
+}
+
+/// libgomp counts parked workers from other owner threads when deciding
+/// whether to shorten barrier spins. Sequential CPU stages can instead
+/// resize a single team without changing either stage's compute budget.
+/// Keep the owner choice stable across requests with different thread caps.
+pub(crate) fn prefer_shared_cpu_owner(
+    backend: GgmlCpuGraphBackend,
+    encoder: GgmlCpuGraphConfig,
+    decoder: GgmlCpuGraphConfig,
+    reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
+) -> bool {
+    linux_x86_openmp()
+        && backend == GgmlCpuGraphBackend::Cpu
+        && encoder.backend == backend
+        && decoder.backend == backend
+        && reuse == crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph
+        && !has_explicit_thread_override()
+        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+}
+
 /// Make the policy candidate's placement an executable request contract.
 /// Family defaults and operator scheduler knobs are resolved first; an active
 /// candidate then wins because fallback must attempt a materially distinct
@@ -131,6 +159,34 @@ pub(crate) fn configure_model_runtime_graph_config_from_env(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_owner_requires_two_cpu_stages_and_preserves_request_budgets() {
+        use crate::ggml_runtime::GgmlDecodeReuseMode::{FreshGraph, ReusableGraph};
+        use GgmlCpuGraphBackend::{Cpu, Gpu};
+        let cpu = GgmlCpuGraphConfig {
+            backend: Cpu,
+            ..Default::default()
+        };
+        let gpu = GgmlCpuGraphConfig {
+            backend: Gpu,
+            ..cpu
+        };
+        assert!(!prefer_shared_cpu_owner(Gpu, cpu, cpu, FreshGraph));
+        assert!(!prefer_shared_cpu_owner(Cpu, cpu, gpu, FreshGraph));
+        assert!(!prefer_shared_cpu_owner(Cpu, gpu, cpu, FreshGraph));
+        assert!(!prefer_shared_cpu_owner(Cpu, cpu, cpu, ReusableGraph));
+        for cap in [None, Some(2), Some(8)] {
+            let _guard = install_request_inference_threads_override(cap);
+            assert_eq!(
+                prefer_shared_cpu_owner(Cpu, cpu, cpu, FreshGraph),
+                linux_x86_openmp()
+                    && !has_explicit_thread_override()
+                    && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+            );
+            assert_eq!(request_inference_threads_override(), cap);
+        }
+    }
 
     #[test]
     fn applies_metal_scheduler_override_when_scheduler_env_is_unset() {
