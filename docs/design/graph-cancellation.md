@@ -82,6 +82,14 @@ abstraction also propagates failures from temporary prefill graphs that borrow
 its resident KV arena, and its qwen/firered-llm/moss-td cache handoff discards a
 poisoned graph while retaining uploaded weights and the backend handle.
 
+On Linux x86-64 CPUs, the Qwen3-ASR 0.6B FP16 single-job host-cache path
+uses up to 32 prompt tokens per chunk when native GQA is validated and Q/K/V
+are bound directly from the pack. This also applies to cancellable requests.
+Wider chunks reduce graph setup work but can increase cancellation latency.
+The graph abort callback and the check between chunks remain in place.
+Adapters, quantized weights and the fused QKV path retain their existing
+prefill policy.
+
 Whisper cross-cache population and Cohere/Moonshine cross-cache population use
 request setup graphs: a failure exits before decode, and the next request
 rewrites every cache layer before reading it. Their incremental persistent graph
