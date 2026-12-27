@@ -1360,9 +1360,120 @@ pub(crate) struct LlmResidentKvLayer {
 pub(crate) struct LlmResidentKvArena {
     pub arena: GgmlStaticTensorArena,
     pub layers: Vec<LlmResidentKvLayer>,
+    plane_bytes: usize,
+    n_seq: usize,
+    serial_cpu: bool,
+    reference_q8: bool,
+    kv_heads: usize,
+    head_dim: usize,
+    max_positions: usize,
 }
 
 impl LlmResidentKvArena {
+    pub(crate) fn needs_reference_q8(&self) -> bool {
+        self.reference_q8
+    }
+
+    /// CPU set_rows rounds Q8 ties using the SIMD kernel, whereas the host
+    /// prefix was packed with ggml_quantize_chunk. Preserve that boundary:
+    /// attention consumes the current graph's writes, and only the new rows
+    /// are repacked for the next graph. Never read back the historical prefix.
+    pub(crate) fn compute_with_q8_append<'a>(
+        &mut self,
+        graph: &mut GgmlCpuGraphBuilder<'a>,
+        primary: (GgmlCpuTensor<'a>, usize),
+        projections: &[(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>)],
+        start: usize,
+        rows: usize,
+    ) -> Result<
+        (
+            Vec<f32>,
+            Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
+        ),
+        GgmlCpuGraphError,
+    > {
+        let invalid = || GgmlCpuGraphError::UnsupportedInputs {
+            reason: "invalid resident Q8 KV append",
+        };
+        if !self.reference_q8
+            || projections.len() != self.layers.len()
+            || rows == 0
+            || start
+                .checked_add(rows)
+                .is_none_or(|end| end > self.max_positions)
+        {
+            return Err(invalid());
+        }
+        let head_rows = rows.checked_mul(self.kv_heads).ok_or_else(invalid)?;
+        let values = head_rows.checked_mul(self.head_dim).ok_or_else(invalid)?;
+        let mut outputs = vec![primary];
+        for &(k, v) in projections {
+            outputs.extend([(k, values), (v, values)]);
+        }
+        let (mut out, evidence) = graph
+            .compute_outputs_f32_with_evidence(&outputs)?
+            .into_parts();
+        let ty = GgmlKvElementType::Q8_0;
+        let stride = ty.row_nbytes(self.head_dim).map_err(|_| invalid())?;
+        // The arena checked max_positions * kv_heads * stride at allocation.
+        // Projected rows are token-major; the arena stores each head together.
+        for (layer, pair) in self.layers.iter().zip(out[1..].chunks_exact(2)) {
+            if crate::ggml_runtime::thread_job_cancel_requested() {
+                return Err(GgmlCpuGraphError::Aborted);
+            }
+            for (tensor, values) in [(layer.key, &pair[0]), (layer.value, &pair[1])] {
+                let packed = ty
+                    .quantize_rows_from_f32(values, self.head_dim, head_rows)
+                    .map_err(|_| invalid())?;
+                for (index, row) in packed.chunks_exact(stride).enumerate() {
+                    let head = index % self.kv_heads;
+                    let position = start + index / self.kv_heads;
+                    let offset = (head * self.max_positions + position) * stride;
+                    self.arena.set_bytes_slice_with_offset(
+                        tensor,
+                        offset,
+                        row,
+                        "resident_kv_append",
+                    )?;
+                }
+            }
+        }
+        Ok((out.swap_remove(0), evidence))
+    }
+
+    /// Clear both histories, including masked rows, before reassigning a slot.
+    /// Use the geometry validated at allocation, not the next request's shape.
+    pub(crate) fn clear_slot(&mut self, slot: usize) -> Result<(), GgmlCpuGraphError> {
+        if slot >= self.n_seq {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "resident KV slot index out of range",
+            });
+        }
+        if self.serial_cpu {
+            // Bounded, cancellable transfers without a plane-sized scratch Vec.
+            for layer in &self.layers {
+                self.arena.zero_tensor_bytes(layer.key, "resident_kv_key")?;
+                self.arena
+                    .zero_tensor_bytes(layer.value, "resident_kv_value")?;
+            }
+            return Ok(());
+        }
+        // The checked plane_bytes * n_seq at allocation bounds every offset.
+        let offset = slot * self.plane_bytes;
+        let zeros = vec![0_u8; self.plane_bytes];
+        for layer in &self.layers {
+            self.arena
+                .set_bytes_slice_with_offset(layer.key, offset, &zeros, "resident_kv_key")?;
+            self.arena.set_bytes_slice_with_offset(
+                layer.value,
+                offset,
+                &zeros,
+                "resident_kv_value",
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn graph_tensors<'a>(&self) -> Vec<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>)> {
         self.layers
             .iter()
@@ -1486,6 +1597,7 @@ impl Seq2SeqReusableDecodeGraph {
 /// the resident KV arena's backend buffer.
 pub(crate) struct LlmReusableDecodeGraph {
     session: GgmlPersistentGraphSession,
+    projections: Vec<(GgmlCpuTensor<'static>, GgmlCpuTensor<'static>)>,
     #[allow(dead_code)]
     kv_arena: LlmResidentKvArena,
     pub max_positions: usize,
@@ -1515,8 +1627,10 @@ impl LlmReusableDecodeGraph {
         state: GgmlCpuTensor<'static>,
         top1: Option<GgmlCpuTensor<'static>>,
         fused_logits: Option<GgmlCpuTensor<'static>>,
+        projections: Vec<(GgmlCpuTensor<'static>, GgmlCpuTensor<'static>)>,
     ) -> Self {
         Self {
+            projections,
             session,
             kv_arena,
             max_positions,
@@ -1534,6 +1648,37 @@ impl LlmReusableDecodeGraph {
 
     pub(crate) fn builder(&mut self) -> &mut GgmlCpuGraphBuilder<'static> {
         self.session.builder()
+    }
+
+    pub(crate) fn compute_step(
+        &mut self,
+        output: GgmlCpuTensor<'static>,
+        len: usize,
+        position: usize,
+    ) -> Result<
+        (
+            Vec<f32>,
+            Option<crate::ggml_runtime::GgmlSelectionEvidenceRef>,
+        ),
+        GgmlCpuGraphError,
+    > {
+        if self.projections.is_empty() {
+            return self
+                .builder()
+                .compute_output_f32_with_evidence(output, len)
+                .map(|value| value.into_parts());
+        }
+        let result = self.kv_arena.compute_with_q8_append(
+            self.session.builder(),
+            (output, len),
+            &self.projections,
+            position,
+            1,
+        );
+        if result.is_err() {
+            self.mark_poisoned_after_failed_compute();
+        }
+        result
     }
 
     pub(crate) fn uses_token_ids(&self) -> bool {
@@ -2420,7 +2565,18 @@ pub(crate) fn allocate_zeroed_llm_resident_kv_arena(
         arena.set_bytes_slice(layer.key, &kv_zero, "resident_kv_key")?;
         arena.set_bytes_slice(layer.value, &kv_zero, "resident_kv_value")?;
     }
-    Ok(LlmResidentKvArena { arena, layers })
+    let serial_cpu = n_seq == 1 && runner.backend_kind() == GgmlCpuGraphBackend::Cpu;
+    Ok(LlmResidentKvArena {
+        arena,
+        layers,
+        plane_bytes: plane_nbytes,
+        n_seq,
+        serial_cpu,
+        reference_q8: serial_cpu && kv_cache_spec.resident == GgmlKvElementType::Q8_0,
+        head_dim,
+        kv_heads,
+        max_positions,
+    })
 }
 
 pub(crate) fn build_fixed_kv_attention_mask_bits(
@@ -4332,6 +4488,66 @@ mod tests {
                 "force_f32 raw={raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn resident_q8_commit_transposes_only_new_rows_and_reset_clears_them() {
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let mut kv = allocate_zeroed_llm_resident_kv_arena(
+            &runner,
+            1,
+            32,
+            4,
+            2,
+            1,
+            "rows",
+            LlmKvCacheSpec::Q8_0,
+        )
+        .unwrap();
+        let read = |runner: &mut GgmlCpuGraphRunner, kv: &LlmResidentKvArena| {
+            let mut graph = runner.start_graph();
+            let (keys, values) = kv.graph_tensors()[0];
+            let k = graph
+                .cast(keys, crate::ggml_runtime::GGML_TYPE_F32)
+                .unwrap();
+            let v = graph
+                .cast(values, crate::ggml_runtime::GGML_TYPE_F32)
+                .unwrap();
+            graph.compute_outputs_f32(&[(k, 256), (v, 256)]).unwrap()
+        };
+        for start in [0, 2] {
+            let mut graph = runner.start_graph();
+            let input = graph.new_tensor_2d_f32(32, 4, "input").unwrap();
+            graph.set_input(input).unwrap();
+            let k = graph.scale(input, 1.0).unwrap();
+            let v = graph.scale(input, -1.0).unwrap();
+            let primary = graph.add(k, v).unwrap();
+            for t in [primary, k, v] {
+                graph.set_output(t).unwrap();
+            }
+            graph.prepare_outputs_for_upload(&[primary, k, v]).unwrap();
+            let rows: Vec<_> = (1..=4)
+                .flat_map(|i| [127.0 * (start * 2 + i) as f32; 32])
+                .collect();
+            graph.set_f32_slice(input, &rows, "input").unwrap();
+            assert!(
+                kv.compute_with_q8_append(&mut graph, (primary, 128), &[(k, v)], 3, 2)
+                    .is_err()
+            );
+            let (result, _) = kv
+                .compute_with_q8_append(&mut graph, (primary, 128), &[(k, v)], start, 2)
+                .unwrap();
+            assert_eq!(result, vec![0.; 128]);
+        }
+        let outputs = read(&mut runner, &kv);
+        let expected: Vec<_> = [1, 3, 5, 7, 2, 4, 6, 8]
+            .into_iter()
+            .flat_map(|n| [n as f32 * 127.; 32])
+            .collect();
+        assert_eq!(outputs[0], expected);
+        assert_eq!(outputs[1], expected.iter().map(|v| -v).collect::<Vec<_>>());
+        kv.clear_slot(0).unwrap();
+        assert_eq!(read(&mut runner, &kv), vec![vec![0.; 256]; 2]);
     }
 
     #[test]

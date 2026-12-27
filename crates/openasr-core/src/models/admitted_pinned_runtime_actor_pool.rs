@@ -140,6 +140,12 @@ impl<R: 'static> Drop for PinnedRuntimeActorInner<R> {
         // is load-bearing: it proves R and its memory lease were destroyed on
         // the owner thread before clear/evict returns.
         let _ = self.sender.send(ActorCommand::Shutdown);
+        self.join_worker();
+    }
+}
+
+impl<R: 'static> PinnedRuntimeActorInner<R> {
+    fn join_worker(&self) {
         let worker = self
             .worker
             .lock()
@@ -325,6 +331,15 @@ impl<R: 'static> PinnedRuntimeActor<R> {
 
     fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+    }
+
+    /// A failed job marks the actor dead before sending its reply. A cache
+    /// journal can retain the command handle past checkout return, so a
+    /// session must not rely on last-handle drop to finish native destruction.
+    pub(crate) fn join_if_terminated(&self) {
+        if !self.is_alive() {
+            self.inner.join_worker();
+        }
     }
 
     fn record_receipt_reuse(&self) {

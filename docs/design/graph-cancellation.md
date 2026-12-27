@@ -82,13 +82,21 @@ abstraction also propagates failures from temporary prefill graphs that borrow
 its resident KV arena, and its qwen/firered-llm/moss-td cache handoff discards a
 poisoned graph while retaining uploaded weights and the backend handle.
 
-On Linux x86-64 CPUs, the Qwen3-ASR 0.6B FP16 single-job host-cache path
-uses up to 32 prompt tokens per chunk when native GQA is validated and Q/K/V
-are bound directly from the pack. This also applies to cancellable requests.
-Wider chunks reduce graph setup work but can increase cancellation latency.
-The graph abort callback and the check between chunks remain in place.
-Adapters, quantized weights and the fused QKV path retain their existing
-prefill policy.
+Qwen3-ASR 0.6B single-job offline CPU decode without adapters seeds a
+resident KV arena in chunks of up to 32 tokens. Each new prompt clears the
+reused slot, including masked rows. For Q8 KV the CPU graph reads back only
+new projections and repacks them with the host reference quantizer before
+the next graph. This avoids changing the rounding of previously written
+history. A failed append invalidates the session. The graph abort callback and the check
+between chunks remain in place. Streaming, serve-batch and adapter requests
+do not opt into this resident CPU graph. The Linux x86-64 FP16 host-cache
+path still uses up to 32 tokens with validated native GQA and split Q/K/V.
+
+Before CPU session checkout, a cancellable wait limits admitted threads across
+models using the pool and bounds active sessions per pack independently of
+the decoder key. The request thread budget takes precedence over environment
+and workload defaults and is an upper bound. A permit outlives the actor
+checkout; failures release it only after the actor has stopped using its state.
 
 Whisper cross-cache population and Cohere/Moonshine cross-cache population use
 request setup graphs: a failure exits before decode, and the next request

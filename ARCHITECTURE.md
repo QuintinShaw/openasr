@@ -70,6 +70,13 @@ audio bytes -> frontend -> ggml graph -> decode -> transcript
 5. **Transcript.** Tokens become the transcript, with optional word timestamps,
    diarization labels, and the requested output format (`text`/`json`/`srt`/...).
 
+For Qwen3-ASR 0.6B on CPU without adapters, `LoadedModel` keeps the admitted
+mapping and immutable prepared weights in the content cache. `SessionPool`
+leases a pinned owner for encoder, decoder and logits, with a process CPU
+budget shared across session keys. KV and scratch belong to the session, not
+the model. A failed session is retired synchronously; the next lease can bind
+the same model. See [graph cancellation](docs/design/graph-cancellation.md).
+
 For local file Voice ID, the architecture descriptor selects exactly one source
 of recording-local speaker turns:
 

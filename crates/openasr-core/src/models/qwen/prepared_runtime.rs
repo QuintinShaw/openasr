@@ -12,15 +12,19 @@ use crate::arch::OpenAsrPreparedRuntimeStrategy;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 use crate::models::runtime_component_bootstrap::{
-    BuiltinRuntimeComponentBootstrap, BuiltinRuntimeComponentBootstrapError,
-    BuiltinTokenizerMaterializationMode, build_builtin_runtime_component_bootstrap,
+    BuiltinRuntimeComponentBootstrapError, BuiltinTokenizerMaterializationMode,
+    build_builtin_runtime_component_bootstrap,
 };
 use crate::models::runtime_weight_component_registry::{
     BuiltinRuntimeWeightComponentRegistryError, materialize_builtin_runtime_weight_components,
 };
 
+use crate::models::native_execution_services::session::LoadedModel;
+
+pub(crate) type Qwen3AsrPreparedRuntime = LoadedModel<Qwen3AsrWeights>;
+
 #[derive(Debug, Clone)]
-pub(crate) struct Qwen3AsrPreparedRuntime {
+pub(crate) struct Qwen3AsrWeights {
     pub metadata: Qwen3AsrExecutionMetadata,
     pub tokenizer: Option<Qwen3AsrTokenizer>,
     pub mel_frontend_plan: Qwen3AsrMelFrontendPlan,
@@ -47,6 +51,12 @@ impl Qwen3AsrPreparedRuntime {
         let mut quote = crate::models::prepared_runtime_cache::PreparedRuntimeQuoteBuilder::new::<
             Self,
         >(pack_content_id);
+        quote.add_owned_bytes(
+            Self::binding_bytes(context.metadata, context.tensor_index, pack_content_id).map_err(
+                |reason| SystemMemoryOwnerError::capacity_failure("qwen binding", reason),
+            )?,
+            "qwen model binding",
+        )?;
         quote.add_tokenizer_metadata(context.metadata, true)?;
         let decoder_contract =
             super::runtime_contract::qwen3_asr_decoder_contract(context.tensor_index, execution)
@@ -82,6 +92,14 @@ impl Qwen3AsrPreparedRuntime {
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        bytes.add(
+            Self::binding_bytes(
+                self.preflight.metadata(),
+                self.preflight.tensor_index(),
+                self.preflight.runtime_source().content_id(),
+            )?,
+            "qwen model binding",
+        )?;
         bytes.add(
             self.mel_frontend_plan.retained_system_memory_bytes()?,
             "qwen prepared frontend",
@@ -140,14 +158,7 @@ pub(crate) fn build_qwen_prepared_runtime(
         BuiltinTokenizerMaterializationMode::Optional,
     )
     .map_err(map_runtime_component_bootstrap_error)?;
-    build_qwen_prepared_runtime_from_components(components, &preflight.runtime_source, backend)
-}
-
-pub(crate) fn build_qwen_prepared_runtime_from_components(
-    components: BuiltinRuntimeComponentBootstrap,
-    runtime_source: &crate::GgmlRuntimeSource,
-    backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-) -> Result<Qwen3AsrPreparedRuntime, Qwen3AsrPreparedRuntimeError> {
+    let runtime_source = &preflight.runtime_source;
     let runtime_metadata = components.metadata;
     let metadata = runtime_metadata
         .into_qwen3_asr()
@@ -176,14 +187,17 @@ pub(crate) fn build_qwen_prepared_runtime_from_components(
             reason: "qwen3-asr runtime exposes zero llm layers; at least 1 is required".to_string(),
         });
     }
-    Ok(Qwen3AsrPreparedRuntime {
-        metadata,
-        tokenizer,
-        mel_frontend_plan,
-        audio_encoder_weights,
-        token_embedding_table: Arc::new(token_embedding_table),
-        logits_head: Arc::new(logits_head),
-        decoder_plan: Arc::new(decoder_plan),
+    Ok(LoadedModel {
+        preflight: preflight.clone(),
+        weights: Qwen3AsrWeights {
+            metadata,
+            tokenizer,
+            mel_frontend_plan,
+            audio_encoder_weights,
+            token_embedding_table: Arc::new(token_embedding_table),
+            logits_head: Arc::new(logits_head),
+            decoder_plan: Arc::new(decoder_plan),
+        },
     })
 }
 

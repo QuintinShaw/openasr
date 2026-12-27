@@ -272,6 +272,10 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("ggml_runtime/cpu_graph.rs", "try_reserve_invocation"),
     ("device/pack_weight_residency.rs", "attach_receipt"),
     ("models/native_execution_services.rs", "attach_receipt"),
+    (
+        "models/native_execution_services/session.rs",
+        "try_allocate_transaction",
+    ),
     ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
     ("models/dolphin/executor.rs", "try_allocate_transaction"),
     ("models/firered_aed/executor.rs", "try_allocate_transaction"),
@@ -305,7 +309,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/prepared_runtime_cache.rs",
         "try_allocate_transaction",
     ),
-    ("models/qwen/ggml_executor.rs", "try_allocate_transaction"),
     (
         "models/qwen/forced_aligner_runtime.rs",
         "try_allocate_transaction",

@@ -2367,11 +2367,10 @@ fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gq
 /// resident weights, one compute requesting the final hidden plus every layer's
 /// projected K/V.
 pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
-    // `reuse` holds raw pointers into `runner` (backend/scheduler), `arena`
-    // (resident weights), and `loaded` (zero-copy mmap'd weights), so it MUST
-    // drop first — keep it the first field. `loaded` must outlive the graph but
-    // its backend buffer is tied to `runner`, so it sits between them.
+    // The graph borrows all three owners. Arena descriptors can alias `loaded`,
+    // and both weight owners need the runner's backend to outlive them.
     reuse: Option<LlmReusableDecodeGraph>,
+    arena: GgmlStaticTensorArena,
     device_token_embedding: Option<QwenDeviceTokenEmbedding>,
     // Never READ, but load-bearing: owns the mmap backing the zero-copy bound LLM
     // weights, so it MUST stay alive (and drop after `reuse`). Removing it would
@@ -2379,7 +2378,6 @@ pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
     #[allow(dead_code)]
     loaded: Option<crate::ggml_runtime::GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
-    arena: GgmlStaticTensorArena,
     layers: Vec<Qwen3AsrLlmLayerWeightHandles>,
     fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadHandles>,
     resolved_runtime: ResolvedFamilyRuntimeInput,
@@ -2701,8 +2699,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let dims = dims.expect("non-empty whole-decoder plan sets dimensions");
         let fused_logits_head = fused_logits_head
             .filter(|spec| {
-                (resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
-                    && resolved_runtime.backend().is_gpu_class())
+                resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
                     || (spec.output_weight_tensor_name == super::tensor_names::TOKEN_EMBD_WEIGHT
                         && token_embedding.as_ref().is_some_and(|embedding| {
                             embedding.tensor_name == spec.output_weight_tensor_name
@@ -3120,6 +3117,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         {
             self.reuse = None;
         }
+        if self.serial_cpu_resident_kv() {
+            self.last_fused_compute_evidence = None;
+        }
         self.runner.release_cpu_step_buffer_pool();
     }
 
@@ -3131,10 +3131,13 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     }
 
     /// Graph reuse is authorized only by the immutable planner reuse_mode.
-    /// GPU class is placement, not proof; production evidence is Unknown so
-    /// this stays FreshGraph. Compact first-max is a separate output_plan.
+    /// Backend placement alone is not proof of reusable execution.
     pub(crate) fn supports_graph_reuse(&self) -> bool {
         qwen_llm_uses_resident_kv_graph(self.resolved_runtime)
+    }
+
+    fn serial_cpu_resident_kv(&self) -> bool {
+        self.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu && self.supports_graph_reuse()
     }
 
     pub(crate) fn supports_fused_top1(&self) -> bool {
@@ -3422,7 +3425,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
     /// Single-token decode step that transparently prefers the persistent
     /// reuse graph (`run_step_reused`) whenever the backend supports it
-    /// (`supports_graph_reuse`, GPU-only single-backend lane), falling back to
+    /// (`supports_graph_reuse`), falling back to
     /// the plain per-token graph build (`run_step`) everywhere else --
     /// byte-identical output either way. This is the one family-agnostic
     /// entry point every LLM-decoder-stage family driving this executor
@@ -3574,14 +3577,12 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         }
 
         let mut final_step = None;
-        for position_offset in
-            (0..token_ids.len()).step_by(QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS)
-        {
+        let width = self.resident_prefill_width();
+        for position_offset in (0..token_ids.len()).step_by(width) {
             if control.is_canceled() {
                 return Err(GgmlCpuGraphError::Canceled);
             }
-            let chunk_tokens = (token_ids.len() - position_offset)
-                .min(QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS);
+            let chunk_tokens = (token_ids.len() - position_offset).min(width);
             let chunk_end = position_offset + chunk_tokens;
             let first_audio =
                 audio_positions.partition_point(|&position| position < position_offset);
@@ -4122,6 +4123,16 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         Ok(chunk)
     }
 
+    fn resident_prefill_width(&self) -> usize {
+        // Wider CPU tiles can change the causal prefix even when new KV
+        // rows are repacked identically. Keep the validated chunk boundary.
+        if self.serial_cpu_resident_kv() {
+            32
+        } else {
+            QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS
+        }
+    }
+
     pub(crate) fn run_prefill_into_reused_batched(
         &mut self,
         sequence_major_hidden: &[f32],
@@ -4137,16 +4148,15 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             });
         }
         let mut final_step = None;
-        for position_offset in (0..token_count).step_by(QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS)
-        {
+        let width = self.resident_prefill_width();
+        for position_offset in (0..token_count).step_by(width) {
             // L1.2 cooperative cancel: poll between resident prefill chunks so
             // stop lands at a chunk boundary instead of waiting for the whole
             // prompt bulk (or the long-form slice boundary). Pause stays L0-only.
             if control.is_canceled() {
                 return Err(GgmlCpuGraphError::Canceled);
             }
-            let chunk_tokens =
-                (token_count - position_offset).min(QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS);
+            let chunk_tokens = (token_count - position_offset).min(width);
             let chunk_hidden = Self::sequence_major_prefill_chunk(
                 sequence_major_hidden,
                 token_count,
@@ -4276,8 +4286,16 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             QwenResidentPrefillInput::Hidden(_) => QwenReusableDecodeInputKind::Hidden,
             QwenResidentPrefillInput::TokenIds { .. } => QwenReusableDecodeInputKind::TokenIds,
         };
+        let serial_cpu = self.serial_cpu_resident_kv();
         if !self.reused_graph_matches_input(n_seq, max_positions, input_kind) {
             self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, None, input_kind)?;
+        } else if position_offset == 0 && serial_cpu {
+            // A shorter follow-up request must not inherit even masked values
+            // (e.g. non-finite V rows) from a previous or canceled prompt.
+            if let Err(error) = self.zero_reused_batched_slot(0, max_positions) {
+                self.reuse = None;
+                return Err(error);
+            }
         }
         let use_flash_attention = self.llm_prefill_uses_flash_attention(token_count, max_positions);
 
@@ -4312,6 +4330,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let result = (|| {
             let rope = GgmlRopeExtParams::qwen_neox(dims.head_dim, max_positions, rope_theta)?;
             let build_started_at = std::time::Instant::now();
+            let reference_q8 = serial_cpu && reuse.resident_kv_arena_mut().needs_reference_q8();
             let resident_kv = reuse.resident_kv_arena_mut().graph_tensors();
             let mut graph = self.runner.start_graph();
             let mut hidden_upload = None;
@@ -4423,7 +4442,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                     use_flash_attention,
                     self.flash_attention_precision,
                     self.kv_cache_spec,
-                    true,
+                    !serial_cpu || reference_q8,
                 ),
                 LlmDecoderStackInputs {
                     state,
@@ -4460,7 +4479,15 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 (completion, 1)
             };
             graph.set_output(output_state)?;
-            graph.prepare_outputs_for_upload(&[output_state])?;
+            if reference_q8 {
+                let mut outputs = vec![output_state];
+                for &(k, v) in &stack.kv_outputs {
+                    outputs.extend([k, v]);
+                }
+                graph.prepare_outputs_for_upload(&outputs)?;
+            } else {
+                graph.prepare_outputs_for_upload(&[output_state])?;
+            }
             if let Some((tensor, values)) = hidden_upload {
                 graph.set_f32_slice(tensor, values, "qwen_llm_prefill_resident_hidden")?;
             }
@@ -4498,7 +4525,20 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             )?;
             let build_micros = build_started_at.elapsed().as_micros();
             let compute_started_at = std::time::Instant::now();
-            let hidden_out = graph.compute_output_f32(output_state, output_len)?;
+            let hidden_out = if reference_q8 {
+                reuse
+                    .resident_kv_arena_mut()
+                    .compute_with_q8_append(
+                        &mut graph,
+                        (output_state, output_len),
+                        &stack.kv_outputs,
+                        position_offset,
+                        token_count,
+                    )?
+                    .0
+            } else {
+                graph.compute_output_f32(output_state, output_len)?
+            };
             let compute_micros = compute_started_at.elapsed().as_micros();
             Ok(Qwen3AsrLlmWholeStepOutput {
                 hidden: hidden_out,
@@ -5191,13 +5231,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         )
     }
 
-    #[allow(dead_code)]
     pub(crate) fn zero_reused_batched_slot(
         &mut self,
         slot_index: usize,
         max_positions: usize,
     ) -> Result<(), GgmlCpuGraphError> {
-        let dims = self.dims;
         let reuse = self
             .reuse
             .as_mut()
@@ -5212,19 +5250,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 reason: "whole-decoder batched reuse max-position mismatch",
             });
         }
-        if slot_index >= reuse.n_seq {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder batched reuse slot index out of range",
-            });
-        }
-        zero_qwen_batched_resident_kv_slot(
-            reuse.resident_kv_arena_mut(),
-            dims.head_dim,
-            max_positions,
-            dims.kv_heads,
-            slot_index,
-            self.kv_cache_spec.resident,
-        )
+        reuse.resident_kv_arena_mut().clear_slot(slot_index)
     }
 
     fn rebuild_reused_batched_graph(
@@ -5329,6 +5355,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         graph.set_input(positions)?;
         graph.set_input(attention_mask)?;
         let resident_kv = resident_kv_arena.graph_tensors();
+        let reference_q8 = self.serial_cpu_resident_kv() && resident_kv_arena.needs_reference_q8();
         let stack = compose_llm_decoder_layer_stack(
             graph,
             self.layers.len(),
@@ -5342,7 +5369,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 true,
                 self.flash_attention_precision,
                 self.kv_cache_spec,
-                true,
+                !self.serial_cpu_resident_kv() || reference_q8,
             ),
             LlmDecoderStackInputs {
                 state: input_state,
@@ -5377,21 +5404,19 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         } else {
             None
         };
-        graph.set_output(state)?;
-        if let Some(top1) = top1 {
-            graph.set_output(top1)?;
+        let mut prepared_outputs = Vec::new();
+        if !self.serial_cpu_resident_kv() || (top1.is_none() && fused_logits.is_none()) {
+            prepared_outputs.push(state);
         }
-        if let Some(fused_logits) = fused_logits {
-            graph.set_output(fused_logits)?;
+        prepared_outputs.extend(top1);
+        prepared_outputs.extend(fused_logits);
+        for &output in &prepared_outputs {
+            graph.set_output(output)?;
         }
-        // Compact top1 stays test-only. The production graph can fuse the
-        // full-vocabulary head without a second graph launch per token.
-        let mut prepared_outputs = vec![state];
-        if let Some(top1) = top1 {
-            prepared_outputs.push(top1);
-        }
-        if let Some(fused_logits) = fused_logits {
-            prepared_outputs.push(fused_logits);
+        if reference_q8 {
+            for &(k, v) in &stack.kv_outputs {
+                prepared_outputs.extend([k, v]);
+            }
         }
         graph.prepare_outputs_for_upload(&prepared_outputs)?;
         self.reuse = Some(LlmReusableDecodeGraph::new(
@@ -5407,6 +5432,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             state,
             top1,
             fused_logits,
+            if reference_q8 {
+                stack.kv_outputs
+            } else {
+                Vec::new()
+            },
         ));
         Ok(())
     }
@@ -5559,23 +5589,27 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
         let fused_vocab = self.fused_logits_head.as_ref().map(|head| head.vocab_size);
         let compute_started_at = std::time::Instant::now();
-        let (hidden_out, fused_logits) = if let (Some(logits_tensor), Some(vocab_size)) =
-            (fused_logits_tensor, fused_vocab)
-        {
-            let expected_logits =
-                vocab_size
-                    .checked_mul(n_seq)
-                    .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "fused logits width overflow",
-                    })?;
-            let output = graph.compute_output_f32_with_evidence(logits_tensor, expected_logits)?;
-            let (logits, evidence) = output.into_parts();
-            self.last_fused_compute_evidence = evidence;
-            (Vec::new(), Some(logits))
-        } else {
-            self.last_fused_compute_evidence = None;
-            (graph.compute_output_f32(state, expected_hidden)?, None)
-        };
+        let (hidden_out, fused_logits) =
+            if let (Some(logits_tensor), Some(vocab_size)) = (fused_logits_tensor, fused_vocab) {
+                let expected_logits =
+                    vocab_size
+                        .checked_mul(n_seq)
+                        .ok_or(GgmlCpuGraphError::UnsupportedInputs {
+                            reason: "fused logits width overflow",
+                        })?;
+                let (logits, evidence) =
+                    reuse.compute_step(logits_tensor, expected_logits, cache_positions[0])?;
+                self.last_fused_compute_evidence = evidence;
+                (Vec::new(), Some(logits))
+            } else {
+                self.last_fused_compute_evidence = None;
+                (
+                    reuse
+                        .compute_step(state, expected_hidden, cache_positions[0])?
+                        .0,
+                    None,
+                )
+            };
         let compute_micros = compute_started_at.elapsed().as_micros();
         Ok(Qwen3AsrLlmWholeStepOutput {
             hidden: hidden_out,
@@ -6497,43 +6531,6 @@ fn seed_qwen_batched_resident_kv_slot(
 }
 
 #[allow(dead_code)]
-fn zero_qwen_batched_resident_kv_slot(
-    resident_kv_arena: &mut LlmResidentKvArena,
-    head_dim: usize,
-    max_positions: usize,
-    kv_heads: usize,
-    slot_index: usize,
-    resident_element_type: GgmlKvElementType,
-) -> Result<(), GgmlCpuGraphError> {
-    let plane_nbytes = resident_element_type
-        .plane_nbytes(head_dim, max_positions, kv_heads)
-        .map_err(|_| GgmlCpuGraphError::UnsupportedInputs {
-            reason: "batched resident KV slot zero plane size overflow",
-        })?;
-    let plane_offset =
-        slot_index
-            .checked_mul(plane_nbytes)
-            .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "batched resident KV slot zero offset overflow",
-            })?;
-    let zeros = vec![0_u8; plane_nbytes];
-    for layer in &resident_kv_arena.layers {
-        resident_kv_arena.arena.set_bytes_slice_with_offset(
-            layer.key,
-            plane_offset,
-            &zeros,
-            "qwen_llm_resident_kv_slot_zero_key",
-        )?;
-        resident_kv_arena.arena.set_bytes_slice_with_offset(
-            layer.value,
-            plane_offset,
-            &zeros,
-            "qwen_llm_resident_kv_slot_zero_value",
-        )?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 fn new_projection_tensor_in_arena(
     arena: &GgmlStaticTensorArena,
@@ -8235,6 +8232,10 @@ mod tests {
         let names = llm_layer_tensor_names(0);
         let k_weight_name = names.attn_k_weight.clone();
         let mut spec = TinyGgufFixtureSpec::new(BTreeMap::new())
+            .with_tensor_shape(
+                super::super::tensor_names::TOKEN_EMBD_WEIGHT,
+                [16_u64, 32_u64],
+            )
             .with_tensor_shape(names.attn_norm_weight, [16_u64])
             .with_tensor_shape(names.attn_q_weight, [16_u64, 16_u64])
             .with_tensor_shape(k_weight_name.clone(), [16_u64, 16_u64])
@@ -8344,6 +8345,66 @@ mod tests {
         assert!(
             relative_l2 <= 1.0e-5,
             "{label} scheduler drift exceeds numerical tolerance: max_abs={max_abs:.9} relative_l2={relative_l2:.12}"
+        );
+    }
+
+    #[test]
+    fn serial_cpu_resident_prefill_recovers_after_cancel_and_poison() {
+        let (_temp, source, metadata) = metadata_only_decoder_fixture(false);
+        let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();
+        let plan = QwenWholeDecoderPlan::for_qwen3_asr(&reader, metadata).unwrap();
+        let preflight = crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source(&source).unwrap();
+        let runtime = ResolvedFamilyRuntimeInput::resolve(
+            Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+            crate::ggml_runtime::AutoGpuPolicy::AllBackends,
+        )
+        .for_serial_cpu_resident_kv();
+        let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
+            &plan, &preflight, runtime,
+        )
+        .unwrap();
+        let control = std::sync::Arc::new(crate::api::backend::TranscriptionControl::new());
+        let hidden = deterministic_prefill_hidden(16, 4);
+        let prefill = |decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor, count, control| {
+            decoder.run_prefill_into_reused_batched(
+                &hidden[..16 * count],
+                count,
+                1,
+                32,
+                1_000_000.0,
+                control,
+            )
+        };
+        let first = prefill(&mut decoder, 2, &control).unwrap();
+        assert!(first.layer_kv.is_empty());
+        let step = decoder
+            .run_step_reused_batched(&hidden[32..48], &[2], 1_000_000.0, 32)
+            .unwrap();
+        assert!(step.layer_kv.is_empty());
+        decoder.release_session_scoped_buffers();
+        assert!(decoder.reuse.is_some());
+        prefill(&mut decoder, 4, &control).unwrap();
+        let canceled = std::sync::Arc::new(crate::api::backend::TranscriptionControl::new());
+        canceled.request_cancel();
+        assert!(matches!(
+            prefill(&mut decoder, 2, &canceled),
+            Err(GgmlCpuGraphError::Canceled)
+        ));
+        assert_eq!(
+            prefill(&mut decoder, 2, &control).unwrap().hidden,
+            first.hidden
+        );
+        let flag = canceled.cancel_flag();
+        let previous = crate::ggml_runtime::arm_thread_job_cancel_flag(Some(flag.clone()));
+        let aborted = decoder.run_step_reused_batched(&hidden[32..48], &[2], 1_000_000.0, 32);
+        assert!(crate::ggml_runtime::disarm_thread_job_cancel_flag_if_current(&flag, previous));
+        assert!(matches!(aborted, Err(GgmlCpuGraphError::Aborted)));
+        assert!(decoder.reuse.as_ref().unwrap().is_poisoned());
+        decoder.release_session_scoped_buffers();
+        assert!(decoder.reuse.is_none());
+        assert_eq!(
+            prefill(&mut decoder, 2, &control).unwrap().hidden,
+            first.hidden
         );
     }
 
@@ -9333,15 +9394,8 @@ mod tests {
             ])
         );
 
-        zero_qwen_batched_resident_kv_slot(
-            &mut resident,
-            2,
-            3,
-            1,
-            1,
-            LlmKvCacheSpec::DEFAULT.resident,
-        )
-        .expect("slot zero should upload");
+        assert!(resident.clear_slot(2).is_err());
+        resident.clear_slot(1).expect("slot zero should upload");
         let key_values = resident
             .arena
             .read_f16_bits_slice(layer.key, 12)
