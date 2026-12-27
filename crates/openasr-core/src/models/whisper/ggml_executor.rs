@@ -6023,7 +6023,37 @@ fn cross_attention_center_seconds(
     )
 }
 
+// For small float decoders the cost of synchronizing a wide OpenMP team on
+// every node outweighs the extra parallelism. Keep the measured decoder tier
+// and CPU-only loaded-weight route explicit; leave other geometries alone.
+fn whisper_incremental_threads(
+    config: GgmlCpuGraphConfig,
+    weights: WhisperLoadedF16WeightMode,
+    geometry: (usize, usize),
+    requested: Option<usize>,
+    env_override: bool,
+) -> Option<usize> {
+    if config.backend != GgmlCpuGraphBackend::Cpu
+        || !config.use_scheduler
+        || config.n_threads != Some(4)
+        || weights != WhisperLoadedF16WeightMode::LoadedView
+        || !matches!(geometry, (4, 384) | (6, 512))
+        || env_override
+    {
+        return None;
+    }
+    // Three workers helped Base after a four-thread prompt, but not after
+    // an eight-thread prompt. Keep Tiny's default: three workers regressed
+    // long-form character accuracy on that geometry.
+    match requested {
+        None if geometry == (6, 512) => Some(3),
+        Some(8) => Some(4),
+        _ => None,
+    }
+}
+
 struct WhisperGreedyDecodeStepRunnerAdapter<'a> {
+    incremental_threads: Option<usize>,
     execution: &'a WhisperGgmlExecutionMetadata,
     decoder_weights: &'a WhisperDecoderWeightSeam,
     trace: &'a WhisperGgmlTrace,
@@ -6214,6 +6244,16 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                 compute_evidence: output.compute_evidence,
             })
         } else {
+            // Scope planning and compute together. The guard restores the
+            // request budget even on error; the next graph rebinds it.
+            let _step_threads = self
+                .incremental_threads
+                .filter(|_| !input.generated_tokens.is_empty() && graph_token_count == 1)
+                .map(|n| {
+                    crate::models::graph_runtime_config::install_request_inference_threads_override(
+                        Some(n),
+                    )
+                });
             run_whisper_decoder_step_ggml_v0(
                 self.execution,
                 self.decoder_weights,
@@ -6463,7 +6503,27 @@ fn run_whisper_decode_loop(
         }
         None => initial_prompt_tokens,
     };
+    let incremental_threads =
+        if cfg!(all(
+            target_os = "linux",
+            target_env = "gnu",
+            target_arch = "x86_64",
+            feature = "openmp"
+        )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
+            && !decoder_collect_cross_attention
+        {
+            whisper_incremental_threads(
+                decoder_persistent_static.graph_config,
+                decoder_persistent_static.loaded_f16_weight_mode,
+                (execution.decoder_layers, execution.decoder_hidden_size),
+                crate::models::graph_runtime_config::request_inference_threads_override(),
+                crate::models::graph_runtime_config::has_explicit_thread_override(),
+            )
+        } else {
+            None
+        };
     let mut step_runner = WhisperGreedyDecodeStepRunnerAdapter {
+        incremental_threads,
         execution,
         decoder_weights,
         trace,
