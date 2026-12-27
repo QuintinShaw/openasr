@@ -25,6 +25,22 @@ python3 "$b" profile "$work"/*.log
 
 Counters are per log, not additive. They may include different requests and cold/warm samples. `inference` is inclusive; a token build is nested inside the decoder loop. Empty counters mean no recognized instrumentation. Disable profiling for final measurement. [Probe protocol](PROBE.md) describes best-of-N vs median and the limits of backend claims.
 
+## Perf gate (speed, cancellation, mixed-budget concurrency)
+
+Build the probe once (`cargo build --release -p openasr-core --example perf_gate_probe`), then run fail-early screening (`fast`) or interleaved AB/BA/AB delivery verification (`ship`) using request-level `--budgets` (unset `OPENASR_GGML_CPU_THREADS` so default and shared-owner routing stay intact):
+
+```sh
+b=tooling/modelbench/bench.py
+python3 "$b" perf-gate fast --probe "$CAND" --baseline-probe "$BASE" \
+  --model qwen3-asr-0.6b --pack "$pack" --wav "$wav30" --out "$work/fast.json"
+python3 "$b" perf-gate ship --probe "$CAND" --baseline-probe "$BASE" \
+  --model qwen3-asr-0.6b --pack "$pack" --wav "$wav30" \
+  --topologies pinned:0-7,unpinned --budgets 0,8 --control-modes controlled,plain \
+  --out "$work/ship.json"
+```
+
+Omit `--baseline-probe` to capture a clean single-arm baseline (optionally interleaved with `--peer-cmd` and `--qa-manifest`).
+
 ## Stage, run, inspect
 
 - [`stage build` / `stage send`](STAGING.md): reuse builds by explicit inputs and conditions. Restore exact bytes against a pre-positioned authorized base at the target, or send missing chunks. Pin the expected digest. Set `--min-rate` and `--grace` according to the measured link and budget. Transfer receipts report payload bytes, not protocol overhead. Use approved remote wrappers only.
