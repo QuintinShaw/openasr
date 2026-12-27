@@ -5,7 +5,9 @@ use super::encoder_weights::EncoderWeights;
 use super::head_load::{HeadVariant, load_verified_heads};
 use super::head_weights::HeadWeights;
 use super::package_import::{META_VARIANT, SourceVariant};
-use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphRunner};
+use crate::ggml_runtime::{
+    GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphRunner, GgmlCpuTensor,
+};
 use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
     DynamicPinnedRuntimeActorCheckout,
@@ -32,6 +34,56 @@ pub(super) struct RuntimeOwner {
     encoder: EncoderWeights,
     heads: HeadWeights,
     runner: RefCell<GgmlCpuGraphRunner>,
+    offline_rnnt_threads: Option<OfflineRnntThreads>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OfflineRnntThreads {
+    regular: usize,
+    offline: usize,
+}
+
+impl OfflineRnntThreads {
+    fn select(
+        backend: GgmlCpuGraphBackend,
+        variant: SourceVariant,
+        explicit: bool,
+        regular: Option<usize>,
+        available: Option<usize>,
+    ) -> Option<Self> {
+        if backend != GgmlCpuGraphBackend::Cpu
+            || !matches!(variant, SourceVariant::Rnnt)
+            || explicit
+        {
+            return None;
+        }
+        let regular = regular?;
+        let offline = available?.min(8);
+        (offline > regular).then_some(Self { regular, offline })
+    }
+
+    fn run<O>(
+        self,
+        runner: &RefCell<GgmlCpuGraphRunner>,
+        offline: impl FnOnce() -> Result<O, String>,
+    ) -> Result<O, String> {
+        // An explicit request uses the shared budget's compute-time override,
+        // without changing either the actor baseline or the backend up front.
+        if crate::models::graph_runtime_config::request_inference_threads_override().is_some() {
+            return offline();
+        }
+        let reconfigure = |n| {
+            runner
+                .try_borrow_mut()
+                .map_err(|_| "GigaAM shared runner already in use".to_owned())?
+                .reconfigure_cpu_thread_count(n)
+                .map_err(|e| e.to_string())
+        };
+        reconfigure(self.offline)?;
+        let result = offline();
+        reconfigure(self.regular)?;
+        result
+    }
 }
 
 fn variant(pack: &VerifiedPack) -> Result<SourceVariant, String> {
@@ -94,6 +146,14 @@ impl RuntimeOwner {
         // Keep encoder and both heads on the resolved backend without CPU fallback.
         config.use_scheduler = false;
         config.n_threads = threads.or(config.n_threads);
+        let offline_rnnt_threads = OfflineRnntThreads::select(
+            backend,
+            variant,
+            threads.is_some()
+                || crate::models::graph_runtime_config::has_explicit_thread_override(),
+            config.n_threads,
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        );
         config.set_graph_node_capacity(32768);
         // Declare the runner before either arena: on any later build failure,
         // local reverse-drop order destroys arenas before their backend.
@@ -119,6 +179,7 @@ impl RuntimeOwner {
             encoder,
             heads,
             runner,
+            offline_rnnt_threads,
         })
     }
 }
@@ -206,9 +267,29 @@ impl RuntimeOwner {
             super::decode::DualHeads<super::publication::Emissions<'_, T>>,
         ) -> Result<O, String>,
     ) -> Result<O, String> {
+        let decode =
+            || self.offline_dual_with_runner(features, frames, valid, limit, tokenizers, finish);
+        match self.offline_rnnt_threads {
+            Some(threads) => threads.run(&self.runner, decode),
+            None => decode(),
+        }
+    }
+
+    fn offline_dual_with_runner<T, O>(
+        &self,
+        features: &[f32],
+        frames: usize,
+        valid: usize,
+        limit: super::stream_limit::StreamBatchLimit,
+        tokenizers: super::decode::DualHeads<T>,
+        finish: impl FnOnce(
+            super::decode::DualHeads<super::publication::Emissions<'_, T>>,
+        ) -> Result<O, String>,
+    ) -> Result<O, String> {
         use super::decode::DualHeads;
         use super::frame_execution::{
-            CtcFrameHead, RnntBinding, RnntFrameHead, append_ctc_dual_batch, append_rnnt_dual_batch,
+            CtcFrameHead, RnntBinding, RnntFrameHead, append_ctc_dual_batch,
+            append_rnnt_dual_batch, append_rnnt_offline_batch,
         };
         let encoded = self.encode_offline(features, frames, valid, limit)?;
         let (variant, weights, runner) = self.head_parts();
@@ -252,7 +333,12 @@ impl RuntimeOwner {
                     raw: bind("raw.", d.raw_classes, tokenizers.raw)?,
                     e2e: bind("e2e.", d.e2e_classes, tokenizers.e2e)?,
                 };
-                let heads = append_rnnt_dual_batch(heads, rows, d.encoder)?;
+                let cpu = runner.borrow().backend_kind() == GgmlCpuGraphBackend::Cpu;
+                let heads = if cpu {
+                    append_rnnt_offline_batch(heads, rows, d.encoder)?
+                } else {
+                    append_rnnt_dual_batch(heads, rows, d.encoder)?
+                };
                 finish(DualHeads {
                     raw: heads.raw.decoder.emissions(),
                     e2e: heads.e2e.decoder.emissions(),
@@ -267,7 +353,7 @@ impl RuntimeOwner {
 
     /// `features` are frame-major log-mel values.
     pub(super) fn encode_offline(
-        &mut self,
+        &self,
         features: &[f32],
         frames: usize,
         valid_frames: usize,
@@ -301,11 +387,11 @@ impl RuntimeOwner {
             .checked_mul(768)
             .ok_or("GigaAM output overflow")?;
         let mut result = super::graph_readback::admit_graph_readback(n)?;
-        let mut graph = self
+        let mut runner = self
             .runner
-            .get_mut()
-            .try_start_graph()
-            .map_err(|e| e.to_string())?;
+            .try_borrow_mut()
+            .map_err(|_| "GigaAM shared runner already in use".to_string())?;
+        let mut graph = runner.try_start_graph().map_err(|e| e.to_string())?;
         let input = graph
             .new_tensor_2d_f32(64, frames, "GigaAM features")
             .map_err(|e| e.to_string())?;
@@ -330,7 +416,7 @@ impl RuntimeOwner {
             self.encoder.output_eps,
         )
         .map_err(|e| e.to_string())?;
-        graph.set_output(output).map_err(|e| e.to_string())?;
+        prepare_offline_encoder_upload(&mut graph, output, one)?;
         graph
             .set_f32_slice(input, features, "GigaAM features")
             .map_err(|e| e.to_string())?;
@@ -349,6 +435,23 @@ impl RuntimeOwner {
     }
 }
 
+fn prepare_offline_encoder_upload<'a>(
+    graph: &mut GgmlCpuGraphBuilder<'a>,
+    output: GgmlCpuTensor<'a>,
+    one: GgmlCpuTensor<'a>,
+) -> Result<(), String> {
+    graph.set_output(output).map_err(|e| e.to_string())?;
+    if graph.backend_kind() == GgmlCpuGraphBackend::Cpu {
+        // The wide encoder uses liveness-based scratch, not the decoder's
+        // retained step arena. The scalar upload must also work on the SiLU
+        // path, where the scalar is not an ancestor of the output.
+        graph
+            .prepare_one_shot_outputs_for_upload(&[output, one])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +462,119 @@ mod tests {
     use crate::models::gigaam::package_import::for_each_native_source_tensor;
     use crate::models::local_source_import::SafetensorsFile;
     use std::{collections::BTreeMap, num::NonZeroU32, path::PathBuf};
+
+    #[test]
+    fn offline_encoder_upload_reuses_scratch_without_retaining_a_step_arena() {
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        let services = test_native_execution_services();
+        let _scope = install_native_execution_services(&services);
+        let broker = services.memory_broker();
+        let domain = MemoryDomainKey::SystemMemory;
+        let mut runner =
+            GgmlCpuGraphRunner::new_bounded_direct(GgmlCpuGraphConfig::conservative_default())
+                .unwrap();
+        // The shorter second graph can reuse metadata, not the first graph's
+        // scratch. The unreferenced scalar is still an upload target.
+        for values in [&[2.0, 3.0, -2.0][..], &[4.0][..]] {
+            let mut graph = runner.try_start_graph().unwrap();
+            let input = graph.new_tensor_1d_f32(values.len(), "input").unwrap();
+            let one = graph.new_tensor_1d_f32(1, "unused scalar").unwrap();
+            graph.set_input(input).unwrap();
+            graph.set_input(one).unwrap();
+            let squares = graph.mul(input, input).unwrap();
+            let output = graph.add(squares, input).unwrap();
+            let before = broker.usage(&domain).committed_bytes;
+            prepare_offline_encoder_upload(&mut graph, output, one).unwrap();
+            assert!(graph.prepared_direct_graph_allocation_bytes().unwrap() > 0);
+            assert!(broker.usage(&domain).committed_bytes > before);
+            graph.set_f32_slice(input, values, "input").unwrap();
+            graph.set_f32_slice(one, &[1.0], "unused scalar").unwrap();
+            assert_eq!(
+                graph.compute_output_f32(output, values.len()).unwrap(),
+                values.iter().map(|v| v * v + v).collect::<Vec<_>>()
+            );
+            drop(graph);
+            assert_eq!(broker.usage(&domain).committed_bytes, before);
+        }
+    }
+
+    #[test]
+    fn offline_rnnt_thread_budget_only_raises_the_implicit_cpu_default() {
+        use GgmlCpuGraphBackend::{Cpu, Metal};
+        use SourceVariant::{Ctc, Rnnt};
+        let select = OfflineRnntThreads::select;
+        for (available, regular, offline) in [(4, 3, 4), (8, 6, 8), (10, 7, 8)] {
+            assert_eq!(
+                select(Cpu, Rnnt, false, Some(regular), Some(available)),
+                Some(OfflineRnntThreads { regular, offline })
+            );
+        }
+        assert_eq!(select(Cpu, Rnnt, false, Some(8), Some(12)), None);
+        assert_eq!(select(Cpu, Rnnt, false, Some(12), Some(16)), None);
+        assert_eq!(select(Cpu, Rnnt, false, Some(3), None), None);
+        assert_eq!(select(Cpu, Rnnt, true, Some(3), Some(8)), None);
+        assert_eq!(select(Cpu, Ctc, false, Some(3), Some(8)), None);
+        assert_eq!(select(Metal, Rnnt, false, Some(3), Some(8)), None);
+    }
+
+    #[test]
+    fn offline_rnnt_thread_budget_restores_regular_on_success_and_error() {
+        use crate::models::graph_runtime_config::install_request_inference_threads_override;
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        let services = test_native_execution_services();
+        let _scope = install_native_execution_services(&services);
+        let runner = RefCell::new(
+            GgmlCpuGraphRunner::new_bounded_direct(GgmlCpuGraphConfig {
+                n_threads: Some(2),
+                ..GgmlCpuGraphConfig::conservative_default()
+            })
+            .unwrap(),
+        );
+        let threads = OfflineRnntThreads {
+            regular: 2,
+            offline: 4,
+        };
+        let applied = || runner.borrow().applied_cpu_threads_for_test();
+        let compute = || {
+            assert_eq!(
+                runner.borrow_mut().compute_add_f32(&[2.], &[3.]).unwrap(),
+                [5.]
+            );
+        };
+        for result in [Ok(()), Err("canceled".to_owned())] {
+            assert_eq!(
+                threads.run(&runner, || {
+                    compute();
+                    assert_eq!(applied(), 4);
+                    result.clone()
+                }),
+                result
+            );
+            assert_eq!(applied(), 2);
+        }
+        {
+            let _override = install_request_inference_threads_override(Some(1));
+            threads
+                .run(&runner, || {
+                    assert_eq!(
+                        applied(),
+                        2,
+                        "offline policy must not write around an override"
+                    );
+                    compute();
+                    assert_eq!(applied(), 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        compute();
+        assert_eq!(applied(), 2, "next request sees the unchanged baseline");
+    }
 
     #[test]
     fn owner_checkout_requires_service_root_before_model_build() {

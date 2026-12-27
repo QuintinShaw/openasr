@@ -453,6 +453,94 @@ fn actual_graph_frame_limit_and_dual_head_state_are_independent() {
 }
 
 #[test]
+fn offline_joiner_batches_match_framewise_and_discard_the_stale_suffix() {
+    let runner =
+        RefCell::new(GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap());
+    let mut builder = HeadWeightBuilder::new(&runner).unwrap();
+    synthetic(&mut builder, "raw.", false, 1, 2, MatrixType::F32);
+    // Initial prediction lets a unit frame emit. After the first emission,
+    // its embedding drives the predictor high enough to blank both that
+    // same frame and the remaining unit frames in the speculative batch.
+    for (name, rows, values) in [
+        ("decoder.embed.weight", 2, &[1., 0.][..]),
+        ("decoder.lstm.weight_ih_l0", 4, &[0., 0., 8., 0.]),
+        ("decoder.lstm.weight_hh_l0", 4, &[0.; 4]),
+        ("joint.enc.weight", 1, &[1.]),
+        ("joint.pred.weight", 1, &[-4.]),
+        ("joint.joint_net.1.weight", 2, &[1., 0.]),
+    ] {
+        builder
+            .matrix(
+                &format!("e2e.{name}"),
+                1,
+                rows,
+                MatrixType::F32,
+                bytes(values),
+            )
+            .unwrap();
+    }
+    for (name, values) in [
+        ("decoder.lstm.bias_ih_l0", &[0.; 4][..]),
+        ("decoder.lstm.bias_hh_l0", &[0.; 4]),
+        ("joint.enc.bias", &[0.]),
+        ("joint.pred.bias", &[0.]),
+        ("joint.joint_net.1.bias", &[0., 0.5]),
+    ] {
+        builder
+            .vector(&format!("e2e.{name}"), values.len(), bytes(values))
+            .unwrap();
+    }
+    let owner = builder.finish().unwrap();
+    let heads = || {
+        let bind = |prefix| {
+            RnntFrameHead::new(
+                RnntBinding::new(&owner, &runner, prefix, 1, 1, 1, 2).unwrap(),
+                (),
+                1,
+            )
+            .unwrap()
+        };
+        DualHeads {
+            raw: bind("raw."),
+            e2e: bind("e2e."),
+        }
+    };
+    let mut frames = [0.; 27];
+    frames[22..25].fill(1.);
+    let baseline = append_rnnt_dual_batch(heads(), &frames, 1).unwrap();
+    let batched = append_rnnt_offline_batch(heads(), &frames, 1).unwrap();
+    assert_eq!(batched.raw.decoder.emissions().frame_count, frames.len());
+    assert_eq!(batched.e2e.decoder.emissions().frame_count, frames.len());
+    let emissions =
+        |head: RnntFrameHead<'_, ()>| head.decoder.finish(|_, _| Ok(String::new())).unwrap();
+    let raw = emissions(batched.raw);
+    assert_eq!(raw.1.len(), 10 * frames.len());
+    assert_eq!(raw.2.last(), Some(&26));
+    assert_eq!(raw, emissions(baseline.raw));
+    let e2e = emissions(batched.e2e);
+    assert_eq!((&e2e.1[..], &e2e.2[..]), (&[0][..], &[22][..]));
+    assert_eq!(e2e, emissions(baseline.e2e));
+
+    assert!(append_rnnt_offline_batch(heads(), &[f32::NAN], 1).is_err());
+    let mut second_head_fails = heads();
+    second_head_fails.e2e.decoder.previous = Some(1); // invalid blank embedding
+    assert!(matches!(
+        append_rnnt_offline_batch(second_head_fails, &frames, 1),
+        Err(error) if error.contains("token out of range")
+    ));
+    {
+        let canceled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel = crate::ggml_runtime::InheritedJobCancelGuard::arm(&canceled);
+        crate::ggml_runtime::cancel_after_native_polls_for_test(4);
+        assert!(append_rnnt_offline_batch(heads(), &frames, 1).is_err());
+        assert!(canceled.load(std::sync::atomic::Ordering::Acquire));
+    }
+    let recovered = append_rnnt_offline_batch(heads(), &frames, 1).unwrap();
+    assert_eq!(emissions(recovered.raw), raw);
+    assert_eq!(emissions(recovered.e2e), e2e);
+}
+
+#[test]
 fn embedding_shape_and_previous_token_fail_closed() {
     let runner = RefCell::new(GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap());
     for (width, rows) in [(1, 1), (2, 2), (1, 3)] {

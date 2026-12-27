@@ -3,7 +3,8 @@
 use super::zapformer_graph::encoder_matmul;
 use super::zapformer_graph::{attention_gate, rms_norm};
 use crate::ggml_runtime::{
-    GgmlCpuGraphBuilder as Graph, GgmlCpuGraphError as Error, GgmlCpuTensor as Tensor,
+    GgmlCpuGraphBackend, GgmlCpuGraphBuilder as Graph, GgmlCpuGraphError as Error,
+    GgmlCpuTensor as Tensor, GgmlFlashAttentionPrecision,
 };
 
 #[derive(Clone, Copy)]
@@ -94,6 +95,15 @@ pub(super) fn slice_projection<'a>(
     graph.cont(graph.view_2d(projected, width, frames, stride, offset)?)
 }
 
+fn use_offline_flash(backend: GgmlCpuGraphBackend, shape: AttentionShape) -> bool {
+    // CPU cancellation is polled between graph nodes. Keep the separate
+    // quadratic products and their cancellation fences on longer requests.
+    const MAX_FUSED_QUERY_FRAMES: usize = 1024;
+    backend == GgmlCpuGraphBackend::Cpu
+        && shape.query_dim == shape.value_dim
+        && shape.frames <= MAX_FUSED_QUERY_FRAMES
+}
+
 /// Offline, unwindowed attention for one nonempty sequence. Padded query rows
 /// are retained; padded keys are excluded exactly as in the upstream mask.
 /// A zero-length sequence is rejected: upstream's all-masked fallback is not
@@ -141,38 +151,67 @@ pub(crate) fn offline_attention<'a>(
     let gate_out = slice_projection(graph, vg, vwidth, 3, 2, shape.frames)?;
     let q = rope(graph, q, weights.cos, weights.sin, shape)?;
     let k = rope(graph, k, weights.cos, weights.sin, shape)?;
-    let q = graph.cont(graph.permute(q, 0, 2, 1, 3)?)?;
-    // Materialize only valid key/value rows; this is equivalent to an
-    // unwindowed key-padding mask and cannot create an all-masked softmax.
+    let flash = use_offline_flash(graph.backend_kind(), shape);
+    // Slice the valid prefix of K/V without dropping padded query frames.
     let k = graph.reshape_2d(k, qwidth, shape.frames)?;
-    let k = graph.cont(graph.view_2d(
+    let k = graph.view_2d(
         k,
         qwidth,
         shape.valid_frames,
         checked_product(qwidth, 4)?,
         0,
-    )?)?;
+    )?;
+    let k = if flash { k } else { graph.cont(k)? };
     let k = graph.reshape_3d(k, shape.query_dim, shape.heads, shape.valid_frames)?;
-    let k = graph.cont(graph.permute(k, 0, 2, 1, 3)?)?;
-    let scores = encoder_matmul(graph, k, q)?;
-    let probs = graph.soft_max_ext(scores, None, 1.0 / (shape.query_dim as f32).sqrt(), 0.0)?;
     let v = attention_gate(graph, v, gate_in, vwidth, shape.frames)?;
-    let v = graph.cont(graph.view_2d(
+    let v = graph.view_2d(
         v,
         vwidth,
         shape.valid_frames,
         checked_product(vwidth, 4)?,
         0,
-    )?)?;
+    )?;
+    let v = if flash { v } else { graph.cont(v)? };
     let v = graph.reshape_3d(v, shape.value_dim, shape.heads, shape.valid_frames)?;
-    let v = graph.cont(graph.permute(v, 1, 2, 0, 3)?)?;
-    let attended = encoder_matmul(graph, v, probs)?;
-    let attended = graph.cont(graph.permute(attended, 0, 2, 1, 3)?)?;
+    let scale = (shape.query_dim as f32).sqrt().recip();
+    let attended = attend_valid_prefix(graph, q, k, v, scale, flash)?;
     let attended = graph.reshape_2d(attended, vwidth, shape.frames)?;
     let attended = attention_gate(graph, attended, gate_out, vwidth, shape.frames)?;
     let output = encoder_matmul(graph, weights.out_weight, attended)?;
     let output = graph.reshape_2d(output, shape.channels, shape.frames)?;
     graph.add(output, out_bias)
+}
+
+// Inputs use [head_width, heads, time]; K/V contain only valid frames.
+fn attend_valid_prefix<'a>(
+    graph: &Graph<'a>,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    scale: f32,
+    flash: bool,
+) -> Result<Tensor<'a>, Error> {
+    let q = graph.permute(q, 0, 2, 1, 3)?;
+    let k = graph.permute(k, 0, 2, 1, 3)?;
+    if flash {
+        let v = graph.permute(v, 0, 2, 1, 3)?;
+        graph.flash_attn_ext_with_precision(
+            q,
+            k,
+            v,
+            None,
+            scale,
+            0.0,
+            0.0,
+            GgmlFlashAttentionPrecision::F32,
+        )
+    } else {
+        let scores = encoder_matmul(graph, graph.cont(k)?, graph.cont(q)?)?;
+        let probs = graph.soft_max_ext(scores, None, scale, 0.0)?;
+        let v = graph.cont(graph.permute(v, 1, 2, 0, 3)?)?;
+        let attended = encoder_matmul(graph, v, probs)?;
+        graph.cont(graph.permute(attended, 0, 2, 1, 3)?)
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +299,89 @@ mod tests {
                 -0.693_860_4,
             ],
         );
+    }
+
+    #[test]
+    fn f32_flash_matches_explicit_attention_with_shorter_kv_prefix() {
+        const DIM: usize = 32;
+        const HEADS: usize = 2;
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        for (frames, valid) in [(3, 3), (3, 1), (67, 65), (1024, 1009)] {
+            let mut graph = runner.start_graph();
+            let q = graph
+                .new_tensor_3d_f32(DIM, HEADS, frames, "queries")
+                .unwrap();
+            let k = graph.new_tensor_3d_f32(DIM, HEADS, valid, "keys").unwrap();
+            let v = graph
+                .new_tensor_3d_f32(DIM, HEADS, valid, "values")
+                .unwrap();
+            for t in [q, k, v] {
+                graph.set_input(t).unwrap();
+            }
+            let scale = (DIM as f32).sqrt().recip();
+            let flash = attend_valid_prefix(&graph, q, k, v, scale, true).unwrap();
+            let reference = attend_valid_prefix(&graph, q, k, v, scale, false).unwrap();
+            graph.set_output(flash).unwrap();
+            graph.set_output(reference).unwrap();
+            for (t, count, seed) in [(q, frames, 1), (k, valid, 2), (v, valid, 3)] {
+                graph
+                    .set_f32_slice(t, &seq(DIM * HEADS * count, seed), "attention input")
+                    .unwrap();
+            }
+            let len = DIM * HEADS * frames;
+            let results = graph
+                .compute_outputs_f32(&[(flash, len), (reference, len)])
+                .unwrap();
+            assert_close(&results[0], &results[1]);
+        }
+    }
+
+    #[test]
+    fn offline_flash_cutoff_counts_queries_and_preserves_fallback() {
+        let at_limit = AttentionShape {
+            frames: 1024,
+            valid_frames: 1,
+            value_dim: SHAPE.query_dim,
+            ..SHAPE
+        };
+        assert!(use_offline_flash(GgmlCpuGraphBackend::Cpu, at_limit));
+        assert!(!use_offline_flash(GgmlCpuGraphBackend::Metal, at_limit));
+        assert!(!use_offline_flash(GgmlCpuGraphBackend::Cpu, SHAPE));
+        assert!(!use_offline_flash(
+            GgmlCpuGraphBackend::Cpu,
+            AttentionShape {
+                frames: 1025,
+                ..at_limit
+            },
+        ));
+    }
+
+    #[test]
+    fn offline_flash_attention_keeps_native_cancellation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let mut runner =
+            GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
+        let mut graph = runner.start_graph();
+        let x = graph
+            .new_tensor_3d_f32(32, 2, 21, "queries, keys, values")
+            .unwrap();
+        graph.set_input(x).unwrap();
+        let flash = attend_valid_prefix(&graph, x, x, x, 32_f32.sqrt().recip(), true).unwrap();
+        let out = graph.scale(flash, 2.0).unwrap();
+        graph.set_output(out).unwrap();
+        graph.set_f32_slice(x, &seq(32 * 2 * 21, 1), "qkv").unwrap();
+        let canceled = Arc::new(AtomicBool::new(false));
+        let _guard = crate::ggml_runtime::InheritedJobCancelGuard::arm(&canceled);
+        crate::ggml_runtime::cancel_after_native_polls_for_test(2);
+        assert!(matches!(
+            graph.compute_output_f32(out, 32 * 2 * 21),
+            Err(Error::Aborted)
+        ));
+        assert!(canceled.load(Ordering::Acquire));
     }
 
     #[test]

@@ -166,136 +166,9 @@ impl<'a, T> RnntFrameHead<'a, T> {
             .try_borrow_mut()
             .map_err(|_| "GigaAM shared runner already in use".to_string())?;
         loop {
-            if self.decoder.prediction.is_none() {
-                if self
-                    .decoder
-                    .previous
-                    .is_some_and(|token| token as usize >= self.binding.classes - 1)
-                {
-                    return Err("GigaAM predictor token out of range".into());
-                }
-                let width = self.binding.hidden_width;
-                let mut next = Hidden {
-                    h: admit_graph_readback(width)?,
-                    c: admit_graph_readback(width)?,
-                };
-                // Upload finishes before readback, so the zeroed destination
-                // doubles as the initial state without another allocation.
-                let state = self.decoder.hidden.as_ref().unwrap_or(&next);
-                let mut graph = runner.try_start_graph().map_err(|e| e.to_string())?;
-                let h = graph
-                    .new_tensor_1d_f32(width, "predictor h")
-                    .map_err(|e| e.to_string())?;
-                let c = graph
-                    .new_tensor_1d_f32(width, "predictor c")
-                    .map_err(|e| e.to_string())?;
-                let token = if self.decoder.previous.is_some() {
-                    Some(
-                        graph
-                            .new_tensor_1d_i32(1, "predictor token")
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                let zero = if token.is_none() {
-                    Some(
-                        graph
-                            .new_tensor_1d_f32(width, "initial zero")
-                            .map_err(|e| e.to_string())?,
-                    )
-                } else {
-                    None
-                };
-                let input = if let Some(id) = token {
-                    heads::predictor_embedding(
-                        &graph,
-                        self.binding.owner.tensor(self.binding.embedding),
-                        id,
-                    )
-                    .map_err(|e| e.to_string())?
-                } else {
-                    zero.unwrap()
-                };
-                let weights = PredictorWeights {
-                    input: self.binding.input.tensors(self.binding.owner),
-                    recurrent: self.binding.recurrent.tensors(self.binding.owner),
-                };
-                let (next_h, next_c) = heads::predictor_step(&graph, input, h, c, width, &weights)
-                    .map_err(|e| e.to_string())?;
-                for t in [Some(h), Some(c), token, zero].into_iter().flatten() {
-                    graph.set_input(t).map_err(|e| e.to_string())?;
-                }
-                for t in [next_h, next_c] {
-                    graph.set_output(t).map_err(|e| e.to_string())?;
-                }
-                graph
-                    .prepare_outputs_for_upload(&[next_h, next_c])
-                    .map_err(|e| e.to_string())?;
-                graph
-                    .set_f32_slice(h, &state.h, "predictor h")
-                    .map_err(|e| e.to_string())?;
-                graph
-                    .set_f32_slice(c, &state.c, "predictor c")
-                    .map_err(|e| e.to_string())?;
-                if let Some(id) = token {
-                    graph
-                        .set_i32_slice(
-                            id,
-                            &[self.decoder.previous.unwrap() as i32],
-                            "predictor token",
-                        )
-                        .map_err(|e| e.to_string())?;
-                }
-                if let Some(z) = zero {
-                    graph
-                        .set_f32_slice(z, &next.h, "initial zero")
-                        .map_err(|e| e.to_string())?;
-                }
-                graph
-                    .compute_outputs_into_f32(&mut [
-                        (next_h, next.h.as_mut_slice()),
-                        (next_c, next.c.as_mut_slice()),
-                    ])
-                    .map_err(|e| e.to_string())?;
-                if next.h.iter().chain(next.c.iter()).any(|v| !v.is_finite()) {
-                    return Err("non-finite GigaAM predictor state".into());
-                }
-                self.decoder.prediction = Some(((), next));
-            }
-            let mut graph = runner.try_start_graph().map_err(|e| e.to_string())?;
-            let x = graph
-                .new_tensor_1d_f32(frame.len(), "encoder frame")
-                .map_err(|e| e.to_string())?;
-            let p = graph
-                .new_tensor_1d_f32(self.binding.hidden_width, "prediction")
-                .map_err(|e| e.to_string())?;
-            let weights = JointWeights {
-                encoder: self.binding.encoder.tensors(self.binding.owner),
-                predictor: self.binding.predictor.tensors(self.binding.owner),
-                output: self.binding.output.tensors(self.binding.owner),
-            };
-            let logits = heads::joint_logits(&graph, x, p, &weights).map_err(|e| e.to_string())?;
-            graph.set_input(x).map_err(|e| e.to_string())?;
-            graph.set_input(p).map_err(|e| e.to_string())?;
-            graph.set_output(logits).map_err(|e| e.to_string())?;
-            graph
-                .prepare_outputs_for_upload(&[logits])
-                .map_err(|e| e.to_string())?;
-            graph
-                .set_f32_slice(x, frame, "encoder frame")
-                .map_err(|e| e.to_string())?;
-            graph
-                .set_f32_slice(
-                    p,
-                    &self.decoder.prediction.as_ref().unwrap().1.h,
-                    "prediction",
-                )
-                .map_err(|e| e.to_string())?;
+            self.ensure_prediction(&mut runner)?;
             let mut scores = admit_graph_readback(self.binding.classes)?;
-            graph
-                .compute_outputs_into_f32(&mut [(logits, scores.as_mut_slice())])
-                .map_err(|e| e.to_string())?;
+            self.read_joiner_rows(&mut runner, frame, 1, &mut scores)?;
             if self
                 .decoder
                 .select(&scores)
@@ -304,6 +177,198 @@ impl<'a, T> RnntFrameHead<'a, T> {
                 return Ok(());
             }
         }
+    }
+
+    fn ensure_prediction(&mut self, runner: &mut GgmlCpuGraphRunner) -> Result<(), String> {
+        if self.decoder.prediction.is_some() {
+            return Ok(());
+        }
+        if self
+            .decoder
+            .previous
+            .is_some_and(|token| token as usize >= self.binding.classes - 1)
+        {
+            return Err("GigaAM predictor token out of range".into());
+        }
+        let width = self.binding.hidden_width;
+        let mut next = Hidden {
+            h: admit_graph_readback(width)?,
+            c: admit_graph_readback(width)?,
+        };
+        // Upload finishes before readback, so the zeroed destination
+        // doubles as the initial state without another allocation.
+        let state = self.decoder.hidden.as_ref().unwrap_or(&next);
+        let mut graph = runner.try_start_graph().map_err(|e| e.to_string())?;
+        let h = graph
+            .new_tensor_1d_f32(width, "predictor h")
+            .map_err(|e| e.to_string())?;
+        let c = graph
+            .new_tensor_1d_f32(width, "predictor c")
+            .map_err(|e| e.to_string())?;
+        let token = if self.decoder.previous.is_some() {
+            Some(
+                graph
+                    .new_tensor_1d_i32(1, "predictor token")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let zero = if token.is_none() {
+            Some(
+                graph
+                    .new_tensor_1d_f32(width, "initial zero")
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let input = if let Some(id) = token {
+            heads::predictor_embedding(
+                &graph,
+                self.binding.owner.tensor(self.binding.embedding),
+                id,
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            zero.unwrap()
+        };
+        let weights = PredictorWeights {
+            input: self.binding.input.tensors(self.binding.owner),
+            recurrent: self.binding.recurrent.tensors(self.binding.owner),
+        };
+        let (next_h, next_c) = heads::predictor_step(&graph, input, h, c, width, &weights)
+            .map_err(|e| e.to_string())?;
+        for t in [Some(h), Some(c), token, zero].into_iter().flatten() {
+            graph.set_input(t).map_err(|e| e.to_string())?;
+        }
+        for t in [next_h, next_c] {
+            graph.set_output(t).map_err(|e| e.to_string())?;
+        }
+        graph
+            .prepare_outputs_for_upload(&[next_h, next_c])
+            .map_err(|e| e.to_string())?;
+        graph
+            .set_f32_slice(h, &state.h, "predictor h")
+            .map_err(|e| e.to_string())?;
+        graph
+            .set_f32_slice(c, &state.c, "predictor c")
+            .map_err(|e| e.to_string())?;
+        if let Some(id) = token {
+            graph
+                .set_i32_slice(
+                    id,
+                    &[self.decoder.previous.unwrap() as i32],
+                    "predictor token",
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(z) = zero {
+            graph
+                .set_f32_slice(z, &next.h, "initial zero")
+                .map_err(|e| e.to_string())?;
+        }
+        graph
+            .compute_outputs_into_f32(&mut [
+                (next_h, next.h.as_mut_slice()),
+                (next_c, next.c.as_mut_slice()),
+            ])
+            .map_err(|e| e.to_string())?;
+        if next.h.iter().chain(next.c.iter()).any(|v| !v.is_finite()) {
+            return Err("non-finite GigaAM predictor state".into());
+        }
+        self.decoder.prediction = Some(((), next));
+        Ok(())
+    }
+
+    fn read_joiner_rows(
+        &self,
+        runner: &mut GgmlCpuGraphRunner,
+        frames: &[f32],
+        count: usize,
+        scores: &mut [f32],
+    ) -> Result<(), String> {
+        let mut graph = runner.try_start_graph().map_err(|e| e.to_string())?;
+        let width = self.binding.encoder_width;
+        let x = if count == 1 {
+            graph.new_tensor_1d_f32(width, "encoder frame")
+        } else {
+            graph.new_tensor_2d_f32(width, count, "encoder frames")
+        }
+        .map_err(|e| e.to_string())?;
+        let p = graph
+            .new_tensor_1d_f32(self.binding.hidden_width, "prediction")
+            .map_err(|e| e.to_string())?;
+        let weights = JointWeights {
+            encoder: self.binding.encoder.tensors(self.binding.owner),
+            predictor: self.binding.predictor.tensors(self.binding.owner),
+            output: self.binding.output.tensors(self.binding.owner),
+        };
+        let logits = heads::joint_logits(&graph, x, p, &weights).map_err(|e| e.to_string())?;
+        graph.set_input(x).map_err(|e| e.to_string())?;
+        graph.set_input(p).map_err(|e| e.to_string())?;
+        graph.set_output(logits).map_err(|e| e.to_string())?;
+        graph
+            .prepare_outputs_for_upload(&[logits])
+            .map_err(|e| e.to_string())?;
+        graph
+            .set_f32_slice(x, frames, "encoder frames")
+            .map_err(|e| e.to_string())?;
+        graph
+            .set_f32_slice(
+                p,
+                &self.decoder.prediction.as_ref().unwrap().1.h,
+                "prediction",
+            )
+            .map_err(|e| e.to_string())?;
+        graph
+            .compute_outputs_into_f32(&mut [(logits, scores)])
+            .map_err(|e| e.to_string())
+    }
+
+    fn append_offline_frames(&mut self, frames: &[f32]) -> Result<(), String> {
+        // A blank leaves the predictor unchanged. Score a bounded run of
+        // frames in one graph, discarding the speculative suffix after the
+        // first nonblank (which can also leave the current frame unconsumed).
+        const JOINER_ROW_BATCH: usize = 24;
+        let width = self.binding.encoder_width;
+        let classes = self.binding.classes;
+        if frames.is_empty() {
+            return super::runtime_stream::check_cancellation();
+        }
+        let mut runner = self
+            .binding
+            .runner
+            .try_borrow_mut()
+            .map_err(|_| "GigaAM shared runner already in use".to_string())?;
+        let capacity = (frames.len() / width).min(JOINER_ROW_BATCH);
+        let score_len = capacity
+            .checked_mul(classes)
+            .ok_or("GigaAM logits size overflow")?;
+        let mut scores = admit_graph_readback(score_len)?;
+        let mut remaining = frames;
+        while !remaining.is_empty() {
+            super::runtime_stream::check_cancellation()?;
+            self.ensure_prediction(&mut runner)?;
+            let count = (remaining.len() / width).min(capacity);
+            let scores = &mut scores[..count * classes];
+            self.read_joiner_rows(&mut runner, &remaining[..count * width], count, scores)?;
+            for logits in scores.chunks_exact(classes) {
+                super::runtime_stream::check_cancellation()?;
+                if self
+                    .decoder
+                    .select(logits)
+                    .map_err(|e| format!("GigaAM RNNT selection: {e:?}"))?
+                {
+                    remaining = &remaining[width..];
+                }
+                if self.decoder.prediction.is_none() {
+                    break;
+                }
+            }
+        }
+        super::runtime_stream::check_cancellation()?;
+        Ok(())
     }
 }
 
@@ -479,6 +544,28 @@ pub(super) fn append_rnnt_dual_batch<'a, T>(
     for frame in frames.chunks_exact(width) {
         heads = append_rnnt_dual_frame(heads, frame)?;
     }
+    Ok(heads)
+}
+
+pub(super) fn append_rnnt_offline_batch<'a, T>(
+    mut heads: DualHeads<RnntFrameHead<'a, T>>,
+    frames: &[f32],
+    width: usize,
+) -> Result<DualHeads<RnntFrameHead<'a, T>>, String> {
+    if width == 0
+        || !frames.len().is_multiple_of(width)
+        || heads.raw.binding.encoder_width != width
+        || heads.e2e.binding.encoder_width != width
+        || frames.iter().any(|v| !v.is_finite())
+    {
+        return Err("invalid GigaAM offline frame batch".into());
+    }
+    super::runtime_stream::check_cancellation()?;
+    let count = frames.len() / width;
+    heads.raw.decoder.reserve_frames(count)?;
+    heads.e2e.decoder.reserve_frames(count)?;
+    heads.raw.append_offline_frames(frames)?;
+    heads.e2e.append_offline_frames(frames)?;
     Ok(heads)
 }
 

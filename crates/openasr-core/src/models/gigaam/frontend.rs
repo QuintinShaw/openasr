@@ -17,6 +17,8 @@ const N_FFT: usize = 320;
 const HOP: usize = 160;
 const MELS: usize = 64;
 const BINS: usize = N_FFT / 2 + 1;
+type MelBinSpans = [(usize, usize); MELS];
+const TABLE_BYTES: usize = (N_FFT + MELS * BINS) * size_of::<f32>() + size_of::<MelBinSpans>();
 
 // Audited for realfft 3.5.1 RealToComplexEven::new and rustfft 6.4.1
 // FftPlanner::new, f32 forward only. Re-audit on dependency/geometry changes.
@@ -75,12 +77,11 @@ const WORKSPACE: usize = size_of::<PcmTail>()
 const BUILD_TEMP: usize = (BINS + 2 * (MELS + 2)) * size_of::<f32>();
 
 pub(super) fn admitted_frontend() -> Result<SystemMemoryOwner<GigaamFrontend>, String> {
-    const TABLES: usize = (N_FFT + MELS * BINS) * size_of::<f32>();
     let planner_peak = (PLAN_BYTES + PLANNER_TEMP) as u64;
     let quote = SystemMemoryAllocationQuote::new(
         "gigaam.frontend",
-        planner_peak.max((PLAN_BYTES + TABLES + WORKSPACE.max(BUILD_TEMP)) as u64),
-        (PLAN_BYTES + TABLES + WORKSPACE) as u64,
+        planner_peak.max((PLAN_BYTES + TABLE_BYTES + WORKSPACE.max(BUILD_TEMP)) as u64),
+        (PLAN_BYTES + TABLE_BYTES + WORKSPACE) as u64,
     )
     .map_err(|e| e.to_string())?;
     SystemMemoryOwner::try_allocate(quote, || {
@@ -92,6 +93,7 @@ pub(super) fn admitted_frontend() -> Result<SystemMemoryOwner<GigaamFrontend>, S
         let mut tables = SystemMemoryCapacity::default();
         tables.add_usize(PLAN_BYTES, "GigaAM FFT plan")?;
         tables.add_vec(&frontend.filters, "GigaAM filters")?;
+        tables.add_usize(size_of::<MelBinSpans>(), "GigaAM mel filter spans")?;
         tables.add_usize(
             frontend.framer.window_capacity() * size_of::<f32>(),
             "GigaAM Hann window",
@@ -133,6 +135,7 @@ pub(crate) struct GigaamFeatures {
 pub(crate) struct GigaamFrontend {
     framer: StftFramer,
     filters: Vec<f32>,
+    active_bins: MelBinSpans,
 }
 
 impl GigaamFrontend {
@@ -142,6 +145,23 @@ impl GigaamFrontend {
     }
 
     fn with_plan(fft: Arc<dyn RealToComplex<f32>>) -> Self {
+        let filters = filterbank(FilterbankConfig {
+            scale: MelScale::Htk,
+            sample_rate_hz: 16_000.0,
+            n_fft: N_FFT,
+            n_mels: MELS,
+            fmin: 0.0,
+            fmax: 8_000.0,
+            mel_point_order: MelPointOrder::SpanTimesIndexFirst,
+        });
+        let mut active_bins = [(0, 0); MELS];
+        for (filter, span) in filters.chunks_exact(BINS).zip(&mut active_bins) {
+            let start = filter.iter().position(|&weight| weight != 0.0);
+            let end = filter.iter().rposition(|&weight| weight != 0.0);
+            if let (Some(start), Some(end)) = (start, end) {
+                *span = (start, end + 1);
+            }
+        }
         Self {
             // transform_frame never adds padding.
             framer: StftFramer::with_plan(
@@ -151,16 +171,37 @@ impl GigaamFrontend {
                 hann_window_centered(N_FFT, N_FFT),
                 fft,
             ),
-            filters: filterbank(FilterbankConfig {
-                scale: MelScale::Htk,
-                sample_rate_hz: 16_000.0,
-                n_fft: N_FFT,
-                n_mels: MELS,
-                fmin: 0.0,
-                fmax: 8_000.0,
-                mel_point_order: MelPointOrder::SpanTimesIndexFirst,
-            }),
+            filters,
+            active_bins,
         }
+    }
+
+    fn write_log_mel_row(
+        &self,
+        power: &[f32; BINS],
+        row: &mut [f32],
+    ) -> Result<(), GigaamFrontendError> {
+        // Reject overflow even outside all filter spans, where the original
+        // dense dot product would have evaluated 0 * Inf or 0 * NaN.
+        if power.iter().any(|p| !p.is_finite()) {
+            return Err(GigaamFrontendError::NonFiniteEnergy);
+        }
+        for ((value, filter), &(start, end)) in row
+            .iter_mut()
+            .zip(self.filters.chunks_exact(BINS))
+            .zip(&self.active_bins)
+        {
+            let energy: f32 = power[start..end]
+                .iter()
+                .zip(&filter[start..end])
+                .map(|(p, f)| p * f)
+                .sum();
+            if !energy.is_finite() {
+                return Err(GigaamFrontendError::NonFiniteEnergy);
+            }
+            *value = energy.clamp(1e-9, 1e9).ln();
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -225,13 +266,7 @@ impl PcmTail {
                 .framer
                 .transform_frame(&mut frame, &mut bins, &mut scratch)?;
             let power = bins.map(|bin| bin.norm_sqr());
-            for (value, filter) in row.iter_mut().zip(frontend.filters.chunks_exact(BINS)) {
-                let energy: f32 = power.iter().zip(filter).map(|(p, f)| p * f).sum();
-                if !energy.is_finite() {
-                    return Err(GigaamFrontendError::NonFiniteEnergy);
-                }
-                *value = energy.clamp(1e-9, 1e9).ln();
-            }
+            frontend.write_log_mel_row(&power, row)?;
         }
         let end = next.len + samples.len();
         next.samples[next.len..end].copy_from_slice(samples);
@@ -322,7 +357,7 @@ mod tests {
         let frontend = admitted_frontend().unwrap();
         assert_eq!(
             broker.usage(&domain).committed_bytes,
-            (PLAN_BYTES + (N_FFT + MELS * BINS) * size_of::<f32>() + WORKSPACE) as u64
+            (PLAN_BYTES + TABLE_BYTES + WORKSPACE) as u64
         );
         assert_eq!(frontend.extract(&input).unwrap(), expected);
         drop(frontend);
@@ -395,6 +430,32 @@ mod tests {
             stream.push(&f, &[0.5; 120]).unwrap(),
             f.extract(&[0.5; N_FFT]).unwrap()
         );
+    }
+
+    #[test]
+    fn bounded_mel_dot_products_match_dense_rows_and_reject_overflow() {
+        let frontend = GigaamFrontend::new();
+        let mut power = std::array::from_fn(|bin| (bin as f32 * 0.17).sin().powi(2));
+        let mut output = [0.; MELS];
+        frontend.write_log_mel_row(&power, &mut output).unwrap();
+        for (&got, filter) in output.iter().zip(frontend.filters.chunks_exact(BINS)) {
+            let energy: f32 = power.iter().zip(filter).map(|(p, f)| p * f).sum();
+            assert_eq!(got.to_bits(), energy.clamp(1e-9, 1e9).ln().to_bits());
+        }
+        assert!(frontend.filters.chunks_exact(BINS).all(|row| row[0] == 0.));
+        let finite = output;
+        for nonfinite in [f32::INFINITY, f32::NAN] {
+            power[0] = nonfinite;
+            assert!(matches!(
+                frontend.write_log_mel_row(&power, &mut output),
+                Err(GigaamFrontendError::NonFiniteEnergy)
+            ));
+            assert_eq!(output, finite);
+        }
+        assert!(matches!(
+            frontend.write_log_mel_row(&[f32::MAX; BINS], &mut output),
+            Err(GigaamFrontendError::NonFiniteEnergy)
+        ));
     }
 
     #[test]
