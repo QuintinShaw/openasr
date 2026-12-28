@@ -6,6 +6,7 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,7 +81,41 @@ pub(crate) use crate::models::admitted_pinned_runtime_actor_pool::AdmittedPinned
 struct Usage {
     threads: usize,
     sessions: HashMap<String, usize>,
-    queue: VecDeque<std::thread::ThreadId>,
+    queue: VecDeque<Waiter>,
+}
+
+struct Waiter {
+    id: std::thread::ThreadId,
+    model: String,
+    max_sessions: usize,
+    minimum: usize,
+    bypassed: bool,
+}
+
+impl Waiter {
+    fn has_slot(&self, sessions: &HashMap<String, usize>) -> bool {
+        sessions.get(&self.model).copied().unwrap_or(0) < self.max_sessions
+    }
+}
+
+impl Usage {
+    // Skip saturated model slots, not just the head of the process queue.
+    // A thread-limited waiter allows one smaller job to backfill the gap;
+    // after that, drain enough capacity for it even under continuous arrivals.
+    fn next(&self, available: usize) -> Option<usize> {
+        for (index, waiter) in self.queue.iter().enumerate() {
+            if !waiter.has_slot(&self.sessions) {
+                continue;
+            }
+            if available >= waiter.minimum {
+                return Some(index);
+            }
+            if waiter.bypassed {
+                break;
+            }
+        }
+        None
+    }
 }
 
 struct ProcessCpuThreadBudget {
@@ -93,7 +128,8 @@ struct ProcessCpuThreadBudget {
 struct CpuSessionPermit<'a> {
     budget: &'a ProcessCpuThreadBudget,
     model: String,
-    threads: usize,
+    threads: Cell<usize>,
+    requested: usize,
 }
 
 impl ProcessCpuThreadBudget {
@@ -123,40 +159,44 @@ impl ProcessCpuThreadBudget {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let id = std::thread::current().id();
-        usage.queue.push_back(id);
-        loop {
+        // A graph cannot grow its team mid-flight. Give the first peer the
+        // rounded-up share, but admit the next on the remainder (e.g. 4+3).
+        let first_share = self.limit.div_ceil(max_sessions);
+        let min_share = (self.limit / max_sessions).max(1);
+        // No queue storage or wakeup is needed on the uncontended path.
+        let uncontended = usage.threads == 0 && usage.queue.is_empty();
+        if !uncontended {
+            usage.queue.push_back(Waiter {
+                id,
+                model: model.to_owned(),
+                max_sessions,
+                minimum: requested.min(min_share),
+                bypassed: false,
+            });
+        }
+        let key = loop {
             if canceled() {
-                usage.queue.retain(|&queued| queued != id);
+                usage.queue.retain(|queued| queued.id != id);
                 self.wake.notify_all();
                 return Err(PinnedRuntimeActorError::PoolFailure {
                     reason: "transcription canceled waiting for CPU session".into(),
                 });
             }
-            // Capacity/output keys partition reusable state, not the number of
-            // encoders. A request budget is an upper bound, not a reservation.
-            let available = self.limit - usage.threads;
-            if usage.queue.front() == Some(&id)
-                && available > 0
-                && usage.sessions.get(model).copied().unwrap_or(0) < max_sessions
+            if uncontended {
+                break model.to_owned();
+            }
+            if let Some(index) = usage.next(self.limit - usage.threads)
+                && usage.queue[index].id == id
             {
-                // The first ready request must not monopolize the entire team
-                // while a sibling is still finishing its frontend. Subsequent
-                // sessions can take any remaining capacity up to their cap.
-                let grant = if usage.threads == 0 && self.preparing.load(Ordering::Relaxed) > 1 {
-                    self.limit.div_ceil(max_sessions)
-                } else {
-                    available
-                };
-                let threads = requested.min(grant);
-                usage.queue.pop_front();
-                usage.threads += threads;
-                *usage.sessions.entry(model.to_owned()).or_default() += 1;
-                self.wake.notify_all();
-                return Ok(CpuSessionPermit {
-                    budget: self,
-                    model: model.to_owned(),
-                    threads,
-                });
+                let Usage {
+                    queue, sessions, ..
+                } = &mut *usage;
+                for skipped in queue.iter_mut().take(index) {
+                    if skipped.has_slot(sessions) {
+                        skipped.bypassed = true;
+                    }
+                }
+                break usage.queue.remove(index).unwrap().model;
             }
             // Cancellation is a flag, not a notification on this condvar.
             usage = self
@@ -164,7 +204,26 @@ impl ProcessCpuThreadBudget {
                 .wait_timeout(usage, Duration::from_millis(2))
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .0;
+        };
+        // Leave room for siblings still in their frontend. Otherwise give
+        // the oldest eligible request as much capacity as it can use.
+        let grant = if usage.threads == 0 && self.preparing.load(Ordering::Relaxed) > 1 {
+            first_share
+        } else {
+            self.limit - usage.threads
+        };
+        let threads = requested.min(grant);
+        usage.threads += threads;
+        *usage.sessions.entry(key.clone()).or_default() += 1;
+        if !usage.queue.is_empty() {
+            self.wake.notify_all();
         }
+        Ok(CpuSessionPermit {
+            budget: self,
+            model: key,
+            threads: Cell::new(threads),
+            requested,
+        })
     }
 }
 
@@ -210,6 +269,29 @@ impl Drop for CpuSessionDemand {
     }
 }
 
+impl CpuSessionPermit<'_> {
+    // Grow only between actor calls. The session owns the additional threads
+    // until drop, so the process total includes every published graph.
+    fn expand(&self, stage_threads: usize) {
+        let target = stage_threads.min(self.requested);
+        let threads = self.threads.get();
+        if threads >= target {
+            return;
+        }
+        let mut usage = self
+            .budget
+            .usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Our own frontend hint was dropped before dispatch.
+        if usage.queue.is_empty() && self.budget.preparing.load(Ordering::Relaxed) == 0 {
+            let extra = (target - threads).min(self.budget.limit - usage.threads);
+            usage.threads += extra;
+            self.threads.set(threads + extra);
+        }
+    }
+}
+
 impl CpuSessionPermit<'static> {
     fn acquire(
         model: &str,
@@ -233,17 +315,28 @@ impl CpuSessionPermit<'static> {
 
     /// Install on the dispatching thread only while publishing an actor job.
     /// NativeExecutionContext propagates the grant, never the permit itself.
-    fn stage(&self, config: GgmlCpuGraphConfig) -> RequestInferenceThreadsOverrideGuard {
+    fn stage(
+        &self,
+        stage: Stage,
+        configs: &[GgmlCpuGraphConfig; 2],
+    ) -> RequestInferenceThreadsOverrideGuard {
         // A narrower override installed after checkout still limits the job.
         // Never expand beyond the threads reserved by this lease.
         let requested = request_inference_threads_override().unwrap_or_else(|| {
             if super::super::graph_runtime_config::linux_x86_openmp() {
-                self.threads
+                self.requested
             } else {
+                let config = match stage {
+                    Stage::Encoder => configs[0],
+                    Stage::Decoder => configs[1],
+                };
                 config.n_threads.unwrap_or(4)
             }
         });
-        install_request_inference_threads_override(Some(requested.min(self.threads)))
+        if matches!(stage, Stage::Decoder) {
+            self.expand(requested);
+        }
+        install_request_inference_threads_override(Some(requested.min(self.threads.get())))
     }
 }
 
@@ -254,7 +347,7 @@ impl Drop for CpuSessionPermit<'_> {
             .usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        usage.threads -= self.threads;
+        usage.threads -= self.threads.get();
         if let Some(count) = usage.sessions.get_mut(&self.model) {
             *count -= 1;
             if *count == 0 {
@@ -343,12 +436,10 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
         stage: Stage,
         op: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
     ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
-        let _threads = self.cpu.as_ref().map(|(permit, [encoder, decoder])| {
-            permit.stage(match stage {
-                Stage::Encoder => *encoder,
-                Stage::Decoder => *decoder,
-            })
-        });
+        let _threads = self
+            .cpu
+            .as_ref()
+            .map(|(permit, configs)| permit.stage(stage, configs));
         let result = self.actor.call_mut_fallible(op);
         if !matches!(result, Ok(Ok(_))) {
             self.actor.join_if_terminated();
@@ -367,17 +458,26 @@ mod tests {
     use std::sync::{Arc, mpsc};
 
     #[test]
+    fn uncontended_checkout_needs_no_wait_queue_and_still_checks_cancellation() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        assert!(budget.acquire("model", 2, 8, || true).is_err());
+        let solo = budget.acquire("model", 2, 8, || false).unwrap();
+        assert_eq!(solo.threads.get(), 8);
+        assert_eq!(budget.usage.lock().unwrap().queue.capacity(), 0);
+    }
+
+    #[test]
     fn a_competing_frontend_leaves_room_for_a_second_owner() {
         let budget = ProcessCpuThreadBudget::new(8);
         budget.preparing.store(2, Ordering::Relaxed);
         let first = budget.acquire("model", 2, 8, || false).unwrap();
-        assert_eq!(first.threads, 4);
+        assert_eq!(first.threads.get(), 4);
         let second = budget.acquire("model", 2, 8, || false).unwrap();
-        assert_eq!(second.threads, 4);
+        assert_eq!(second.threads.get(), 4);
         drop((first, second));
         budget.preparing.store(1, Ordering::Relaxed);
         let solo = budget.acquire("model", 2, 8, || false).unwrap();
-        assert_eq!(solo.threads, 8);
+        assert_eq!(solo.threads.get(), 8);
     }
 
     #[test]
@@ -385,7 +485,7 @@ mod tests {
         let budget = ProcessCpuThreadBudget::new(8);
         let first = budget.acquire("model", 2, 2, || false).unwrap();
         let second = budget.acquire("model", 2, 4, || false).unwrap();
-        assert_eq!((first.threads, second.threads), (2, 4));
+        assert_eq!((first.threads.get(), second.threads.get()), (2, 4));
         let control = crate::TranscriptionControl::new();
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
@@ -401,8 +501,8 @@ mod tests {
             control.request_cancel();
             assert!(waiter.join().unwrap().is_err());
         });
-        let other = budget.acquire("other", 2, 8, || false).unwrap();
-        assert_eq!(other.threads, 2);
+        let other = budget.acquire("other", 2, 2, || false).unwrap();
+        assert_eq!(other.threads.get(), 2);
         // With the global budget exhausted, even a third model cannot
         // receive a zero-width permit. Cancel on the second poll.
         let polls = std::cell::Cell::new(0);
@@ -419,6 +519,202 @@ mod tests {
         let usage = budget.usage.lock().unwrap();
         assert_eq!(usage.threads, 0);
         assert!(usage.sessions.is_empty() && usage.queue.is_empty());
+    }
+
+    #[test]
+    fn mixed_budgets_do_not_strand_a_wide_graph_on_the_last_two_threads() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let small = budget.acquire("model", 2, 2, || false).unwrap();
+        // The default (unset) request resolves to the process limit.
+        let default = budget.acquire("model", 2, budget.limit, || false).unwrap();
+        assert_eq!(default.threads.get(), 6);
+        drop(small);
+
+        let (tx, rx) = mpsc::channel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let wide = scope.spawn(|| {
+                budget.acquire("model", 2, 8, || {
+                    tx.send(()).unwrap();
+                    std::time::Instant::now() > deadline
+                })
+            });
+            // The second poll proves that admission really blocked.
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            let medium = scope
+                .spawn(|| budget.acquire("model", 2, 4, || std::time::Instant::now() > deadline));
+            drop(default);
+            let permit = wide.join().unwrap().unwrap();
+            assert!(permit.threads.get() >= 4);
+            drop(permit);
+            assert_eq!(medium.join().unwrap().unwrap().threads.get(), 4);
+        });
+        assert_eq!(budget.usage.lock().unwrap().threads, 0);
+    }
+
+    #[test]
+    fn two_queued_wide_peers_can_still_start_together() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let owner = budget.acquire("model", 2, 8, || false).unwrap();
+        budget.preparing.store(2, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let enqueue = || {
+                scope.spawn(|| {
+                    let signaled = Cell::new(false);
+                    budget.acquire("model", 2, 8, || {
+                        if !signaled.replace(true) {
+                            tx.send(()).unwrap();
+                        }
+                        std::time::Instant::now() > deadline
+                    })
+                })
+            };
+            let first = enqueue();
+            let second = enqueue();
+            for _ in 0..2 {
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            drop(owner);
+            let first = first.join().unwrap().unwrap();
+            let second = second.join().unwrap().unwrap();
+            assert_eq!((first.threads.get(), second.threads.get()), (4, 4));
+        });
+    }
+
+    #[test]
+    fn a_wide_tail_can_share_the_budget_with_a_capped_peer() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let small = budget.acquire("model", 2, 2, || false).unwrap();
+        let default = budget.acquire("model", 2, budget.limit, || false).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let expired = || std::time::Instant::now() > deadline;
+        let (first_tx, first_rx) = mpsc::channel();
+        let (tail_tx, tail_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let capped = scope.spawn(|| {
+                budget.acquire("model", 2, 4, || {
+                    first_tx.send(()).unwrap();
+                    expired()
+                })
+            });
+            first_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let tail = scope.spawn(|| {
+                budget.acquire("model", 2, 8, || {
+                    tail_tx.send(()).unwrap();
+                    expired()
+                })
+            });
+            tail_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            drop(default);
+            let capped = capped.join().unwrap().unwrap();
+            drop(small);
+            let tail = tail.join().unwrap().unwrap();
+            assert_eq!((capped.threads.get(), tail.threads.get()), (4, 4));
+        });
+    }
+
+    #[test]
+    fn a_full_model_does_not_block_other_models_and_cancellation_unlinks_the_head() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let _owner = budget.acquire("full", 1, 2, || false).unwrap();
+        let cancel = crate::TranscriptionControl::new();
+        let (tx, rx) = mpsc::channel();
+        let (done, exited) = mpsc::channel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let result = budget.acquire("full", 1, 8, || {
+                    tx.send(()).unwrap();
+                    cancel.is_canceled() || std::time::Instant::now() > deadline
+                });
+                assert!(result.is_err());
+                done.send(()).unwrap();
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let other = budget
+                .acquire("other", 2, 8, || std::time::Instant::now() > deadline)
+                .unwrap();
+            assert_eq!(other.threads.get(), 6);
+            assert!(!budget.usage.lock().unwrap().queue[0].bypassed);
+            cancel.request_cancel();
+            // Neither owner has released its permit or notified the condvar.
+            exited.recv_timeout(Duration::from_millis(250)).unwrap();
+            waiter.join().unwrap();
+            assert!(budget.usage.lock().unwrap().queue.is_empty());
+        });
+    }
+
+    #[test]
+    fn backfill_is_bounded_and_does_not_steal_a_released_share() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let owner = budget.acquire("busy", 2, 6, || false).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let wide = scope.spawn(|| {
+                budget.acquire("wide", 2, 8, || {
+                    tx.send(()).unwrap();
+                    std::time::Instant::now() > deadline
+                })
+            });
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let fill = budget
+                .acquire("small", 2, 2, || std::time::Instant::now() > deadline)
+                .unwrap();
+            assert_eq!(budget.usage.lock().unwrap().threads, 8);
+            drop(fill);
+            let poll = std::cell::Cell::new(false);
+            assert!(budget.acquire("late", 2, 1, || poll.replace(true)).is_err());
+            drop(owner);
+            assert_eq!(wide.join().unwrap().unwrap().threads.get(), 8);
+        });
+    }
+
+    #[test]
+    fn odd_budget_admits_both_peers_without_rounding_the_minimum_up() {
+        let budget = ProcessCpuThreadBudget::new(7);
+        budget.preparing.store(2, Ordering::Relaxed);
+        let first = budget.acquire("model", 2, 7, || false).unwrap();
+        budget.preparing.store(1, Ordering::Relaxed);
+        let poll = Cell::new(false);
+        let second = budget
+            .acquire("model", 2, 7, || poll.replace(true))
+            .unwrap();
+        assert_eq!((first.threads.get(), second.threads.get()), (4, 3));
+    }
+
+    #[test]
+    fn stage_growth_respects_preparing_peers_and_decoder_demand() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        budget.preparing.store(2, Ordering::Relaxed);
+        let permit = budget.acquire("model", 2, 7, || false).unwrap();
+        budget.preparing.store(1, Ordering::Relaxed);
+        permit.expand(7);
+        assert_eq!(permit.threads.get(), 4);
+        budget.preparing.store(0, Ordering::Relaxed);
+        permit.expand(4);
+        assert_eq!(budget.usage.lock().unwrap().threads, 4);
+        permit.expand(5);
+        assert_eq!(permit.threads.get(), 5);
+    }
+
+    #[test]
+    fn stage_growth_obeys_request_and_process_limits_and_returns_every_thread() {
+        let budget = ProcessCpuThreadBudget::new(8);
+        let other = budget.acquire("other", 2, 4, || false).unwrap();
+        let permit = budget.acquire("model", 2, 7, || false).unwrap();
+        permit.expand(8);
+        assert_eq!(permit.threads.get(), 4);
+        drop(other);
+        permit.expand(8);
+        assert_eq!(permit.threads.get(), 7);
+        assert_eq!(budget.usage.lock().unwrap().threads, 7);
+        drop(permit);
+        assert_eq!(budget.usage.lock().unwrap().threads, 0);
     }
 
     #[test]
