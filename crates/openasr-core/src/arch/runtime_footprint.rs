@@ -893,6 +893,7 @@ pub(crate) const WAV2VEC2_CTC_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
 /// Encoder-only test fixture footprint: model binding and execution state,
 /// with no decoder or text state.
+#[cfg(test)]
 pub(crate) const OMNILINGUAL_LLM_FIXTURE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
 pub(crate) const NEMOTRON_STREAMING_RESIDENT_FOOTPRINT: ResidentFootprintFacet =

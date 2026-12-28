@@ -516,17 +516,25 @@ fn build_runtime_tensors(
     quantization: PackQuant,
     diagnostic_f32_storage: bool,
 ) -> Result<Vec<GgufWriteTensor>, LocalSourceImportError> {
-    for expected in expected_source_names(config) {
-        if safetensors.tensor(&expected).is_none() {
+    let expected_names = expected_source_names(config);
+    for expected in &expected_names {
+        if safetensors.tensor(expected).is_none() {
             return Err(validate_error(format!(
                 "omnilingual-llm source is missing tensor '{expected}'"
             )));
         }
     }
+    let expected_name_set: BTreeSet<String> = expected_names.into_iter().collect();
 
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for tensor in &safetensors.header().tensors {
+        if !expected_name_set.contains(&tensor.name) {
+            return Err(validate_error(format!(
+                "omnilingual-llm source has unexpected tensor '{}' outside the encoder subset",
+                tensor.name
+            )));
+        }
         if tensor.name == POS_CONV_WEIGHT_G || tensor.name == POS_CONV_WEIGHT_V {
             continue;
         }
@@ -880,6 +888,28 @@ mod tests {
         .expect_err("decoder tensors must fail closed");
         assert!(
             error.to_string().contains("outside the encoder subset"),
+            "unexpected error: {error}"
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn importer_rejects_unexpected_tensor_names() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut inventory = synthetic_inventory();
+        push(&mut inventory, "encoder.layer_norm.extra", &[8]);
+        let source = write_inventory(directory.path(), &inventory);
+        let output = directory.path().join("imported.oasr");
+
+        let error = convert_omnilingual_llm_safetensors_to_runtime_pack(
+            &request_for(&source, &output),
+            omnilingual_llm_fixture_registry_for_test(),
+        )
+        .expect_err("unexpected tensor names must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected tensor 'encoder.layer_norm.extra'"),
             "unexpected error: {error}"
         );
         assert!(!output.exists());
