@@ -751,6 +751,8 @@ class PerfGateTests(unittest.TestCase):
             "backend": "cpu",
             "pack": str(self.pack),
             "wav": str(self.wav),
+            "concurrent_wavs": [str(self.wav)],
+            "concurrent_budgets": [8, 2, 0, 4],
             "probes": {
                 "baseline_sha256": base_sha,
                 "candidate_sha256": base_sha,
@@ -849,6 +851,8 @@ class PerfGateTests(unittest.TestCase):
                 "concurrent:unpinned:lane3:sibling",
             },
         )
+        self.assertEqual(rep_inc["concurrent_wavs"], [str(self.wav.resolve())])
+        self.assertEqual(rep_inc["concurrent_budgets"], [8, 2, 0, 4])
 
         # 2. Exceeding A/A floor (+35 MiB > 23 MiB) -> hard exit 1 FAIL.
         cand_real_reg = {**base_cfg, "tag": "cand", "peak_mib": 2175.0}
@@ -959,6 +963,8 @@ class PerfGateTests(unittest.TestCase):
             "backend": "cpu",
             "pack": str(self.pack),
             "wav": str(self.wav),
+            "concurrent_wavs": [str(self.wav)],
+            "concurrent_budgets": [8, 2, 0, 4],
             "probes": {
                 "baseline_sha256": base_sha,
                 "candidate_sha256": base_sha,
@@ -1366,6 +1372,8 @@ class PerfGateTests(unittest.TestCase):
             "backend": "cpu",
             "pack": str(self.pack),
             "wav": str(self.wav),
+            "concurrent_wavs": [str(self.wav)],
+            "concurrent_budgets": [8, 2, 0, 4],
             "probes": {
                 "baseline_sha256": base_sha,
                 "candidate_sha256": base_sha,
@@ -1466,6 +1474,106 @@ class PerfGateTests(unittest.TestCase):
         self.assertIn("cancel/unpinned|t=0: median 35.00ms", joined)
         self.assertIn("exceeds absolute ceiling", joined)
         self.assertIn("lane 2 concurrent normal-request latency regressed +15.00%", joined)
+
+        # 3. External --aa-report MUST reject mismatched concurrent_wavs, mismatched
+        #    concurrent_budgets, or missing concurrent scenario metadata when concurrent runs.
+        other_wav = self.root / "zh.wav"
+        other_wav.write_bytes(b"RIFF")
+        res_bad_wavs = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-wav",
+                str(self.wav),
+                "--concurrent-wav",
+                str(other_wav),
+                "--aa-report",
+                str(aa_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_bad_wavs.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_wavs mismatch", res_bad_wavs.stderr)
+
+        res_bad_budgets = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-budgets",
+                "4,4,4,4",
+                "--aa-report",
+                str(aa_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_bad_budgets.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_budgets mismatch", res_bad_budgets.stderr)
+
+        aa_missing_meta = {k: v for k, v in aa_scoped.items() if k != "concurrent_wavs"}
+        aa_missing_path = self.root / "aa_missing_conc_meta.json"
+        aa_missing_path.write_text(json.dumps(aa_missing_meta), encoding="utf-8")
+        res_missing_meta = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_missing_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_missing_meta.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_wavs mismatch", res_missing_meta.stderr)
+
+        aa_missing_budgets = {k: v for k, v in aa_scoped.items() if k != "concurrent_budgets"}
+        aa_missing_budgets_path = self.root / "aa_missing_conc_budgets.json"
+        aa_missing_budgets_path.write_text(json.dumps(aa_missing_budgets), encoding="utf-8")
+        res_missing_budgets = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_missing_budgets_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_missing_budgets.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_budgets mismatch", res_missing_budgets.stderr)
 
     def test_protection_mode_rejects_serial_latency_regression(self):
         base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")

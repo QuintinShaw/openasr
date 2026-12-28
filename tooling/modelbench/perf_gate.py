@@ -627,6 +627,8 @@ def _validate_aa_report_invariants(
     expected_pack_name: str | None = None,
     expected_wav_name: str | None = None,
     expected_baseline_sha256: str | None = None,
+    expected_concurrent_wav_names: list[str] | None = None,
+    expected_concurrent_budgets: list[int] | None = None,
 ) -> None:
     if aa_report.get("mode") != "compare":
         raise ValueError("A/A calibration report must be a compare report (baseline vs candidate)")
@@ -674,6 +676,31 @@ def _validate_aa_report_invariants(
             raise ValueError(
                 f"A/A report wav mismatch: expected '{expected_wav_name}', got '{aa_wav}'"
             )
+    if aa_report.get("concurrent"):
+        if expected_concurrent_wav_names is not None:
+            aa_conc_wavs = aa_report.get("concurrent_wavs")
+            if (
+                not isinstance(aa_conc_wavs, list)
+                or not aa_conc_wavs
+                or not all(isinstance(p, str) and p for p in aa_conc_wavs)
+                or [Path(p).name for p in aa_conc_wavs] != list(expected_concurrent_wav_names)
+            ):
+                raise ValueError(
+                    f"A/A report concurrent_wavs mismatch: expected {list(expected_concurrent_wav_names)}, "
+                    f"got {aa_conc_wavs}"
+                )
+        if expected_concurrent_budgets is not None:
+            aa_conc_budgets = aa_report.get("concurrent_budgets")
+            if (
+                not isinstance(aa_conc_budgets, list)
+                or not aa_conc_budgets
+                or not all(isinstance(b, int) and not isinstance(b, bool) for b in aa_conc_budgets)
+                or aa_conc_budgets != list(expected_concurrent_budgets)
+            ):
+                raise ValueError(
+                    f"A/A report concurrent_budgets mismatch: expected {list(expected_concurrent_budgets)}, "
+                    f"got {aa_conc_budgets}"
+                )
     # Reject A/A reports that themselves suffered hard failures (crashes, isolation mismatches,
     # cancel failures, truncation drift, or failed Linux HWM reset).
     for sec in ("serial", "rss_cold", "rss_warm"):
@@ -711,6 +738,8 @@ def extract_aa_noise_envelope(
     expected_pack_name: str | None = None,
     expected_wav_name: str | None = None,
     expected_baseline_sha256: str | None = None,
+    expected_concurrent_wav_names: list[str] | None = None,
+    expected_concurrent_budgets: list[int] | None = None,
 ) -> dict[str, Any]:
     """Extract per-cell (topology/budget/lane/metric) empirical noise bounds from an A/A report."""
     _validate_aa_report_invariants(
@@ -720,6 +749,8 @@ def extract_aa_noise_envelope(
         expected_pack_name=expected_pack_name,
         expected_wav_name=expected_wav_name,
         expected_baseline_sha256=expected_baseline_sha256,
+        expected_concurrent_wav_names=expected_concurrent_wav_names,
+        expected_concurrent_budgets=expected_concurrent_budgets,
     )
     by_scope: dict[str, dict[str, float]] = {}
 
@@ -783,6 +814,8 @@ def extract_aa_noise_envelope(
         "probes": aa_report["probes"],
         "model": aa_report.get("model"),
         "backend": aa_report.get("backend"),
+        "concurrent_wavs": aa_report.get("concurrent_wavs"),
+        "concurrent_budgets": aa_report.get("concurrent_budgets"),
         "by_scope": by_scope,
     }
 
@@ -1377,6 +1410,8 @@ def _run_gate_measurements(
         "backend": args.backend,
         "groups": groups,
         "concurrent_cycles": args.concurrent_cycles,
+        "concurrent_wavs": [str(w) for w in conc_wavs],
+        "concurrent_budgets": list(conc_budgets),
         "retest_hypothesis": args.retest_hypothesis,
         "serial": {},
         "rss_cold": {},
@@ -1715,6 +1750,8 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
     expected_base_sha = _sha256_file(probe_by_arm["baseline"]) if "baseline" in probe_by_arm else None
     expected_pack_name = args.pack.resolve().name
     expected_wav_name = args.wav.resolve().name
+    expected_conc_wav_names = [w.name for w in conc_wavs] if not args.skip_concurrent else None
+    expected_conc_budgets = list(conc_budgets) if not args.skip_concurrent else None
     if args.aa_report:
         loaded_aa = json.loads(Path(args.aa_report).read_text(encoding="utf-8"))
         aa_noise = extract_aa_noise_envelope(
@@ -1724,6 +1761,8 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
             expected_pack_name=expected_pack_name,
             expected_wav_name=expected_wav_name,
             expected_baseline_sha256=expected_base_sha,
+            expected_concurrent_wav_names=expected_conc_wav_names,
+            expected_concurrent_budgets=expected_conc_budgets,
         )
     elif args.aa_calibrate:
         base_bin = probe_by_arm["baseline"]
@@ -1751,6 +1790,8 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
             expected_pack_name=expected_pack_name,
             expected_wav_name=expected_wav_name,
             expected_baseline_sha256=expected_base_sha,
+            expected_concurrent_wav_names=expected_conc_wav_names,
+            expected_concurrent_budgets=expected_conc_budgets,
         )
 
     report = _run_gate_measurements(
