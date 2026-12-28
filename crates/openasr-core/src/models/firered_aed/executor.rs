@@ -24,6 +24,8 @@
 
 #![allow(dead_code)]
 
+mod cpu;
+use crate::models::native_execution_services::session::Stage;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -118,6 +120,22 @@ struct FireRedAedRuntimeOwnerCacheKey {
     reuse_mode: GgmlDecodeReuseMode,
 }
 
+impl FireRedAedRuntimeOwnerCacheKey {
+    fn new(
+        preflight: &GgufRuntimeSourcePreflight,
+        decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
+        runtime: ResolvedFamilyRuntimeInput,
+    ) -> Self {
+        Self {
+            content: PackContentKey::for_runtime_source(&preflight.runtime_source),
+            lane: current_execution_lane_key(runtime.backend()),
+            resident_capacity: decoder_state.resident_capacity(),
+            output_plan: runtime.output_plan(),
+            reuse_mode: runtime.reuse_mode(),
+        }
+    }
+}
+
 type FireRedAedEncoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
     FireRedAedEncoderRuntimeCacheKey,
     FireRedEncoderGraphRuntime,
@@ -136,6 +154,24 @@ type FireRedAedDecoderRuntime =
     PinnedRuntimeActorCheckout<FireRedAedDecoderRuntimeCacheKey, FireRedDecoderGraphRuntime>;
 type FireRedAedRuntimeOwner =
     PinnedRuntimeActorCheckout<FireRedAedRuntimeOwnerCacheKey, FireRedAedRuntimeOwnerState>;
+
+enum UnifiedRuntime {
+    Cpu(cpu::Lease),
+    Gpu(FireRedAedRuntimeOwner),
+}
+
+impl UnifiedRuntime {
+    fn run<O: Send + 'static, E: Send + 'static>(
+        &self,
+        stage: Stage,
+        op: impl FnOnce(&mut FireRedAedRuntimeOwnerState) -> Result<O, E> + Send + 'static,
+    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+        match self {
+            Self::Cpu(session) => session.run(stage, move |state| op(&mut state.graphs)),
+            Self::Gpu(actor) => actor.call_mut_fallible(op),
+        }
+    }
+}
 
 struct FireRedAedRuntimeOwnerState {
     encoder: FireRedEncoderGraphRuntime,
@@ -244,6 +280,7 @@ fn window_seconds(n_samples: usize, sample_rate_hz: u32) -> f32 {
 
 #[derive(Clone)]
 pub(crate) struct FireRedAedGgmlExecutor {
+    cpu: Arc<cpu::CpuCache>,
     encoder_runtimes: Arc<FireRedAedEncoderRuntimePool>,
     decoder_runtimes: Arc<FireRedAedDecoderRuntimePool>,
     unified_gpu_runtimes: Arc<FireRedAedRuntimeOwnerPool>,
@@ -266,6 +303,7 @@ impl Default for FireRedAedGgmlExecutor {
             FIRERED_AED_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
         Self {
+            cpu: Arc::new(cpu::CpuCache::new(limits)),
             encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-firered-aed-encoder-owner",
                 limits,
@@ -388,6 +426,35 @@ fn validate_unified_runtime_owner_state(
     Ok(())
 }
 
+impl FireRedAedRuntimeOwnerState {
+    fn build(
+        preflight: &GgufRuntimeSourcePreflight,
+        metadata: FireRedAedExecutionMetadata,
+        decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
+        backend: GgmlCpuGraphBackend,
+        greedy_step_output_mode: DeviceGreedyStepOutputMode,
+        reuse_mode: GgmlDecodeReuseMode,
+    ) -> Result<Self, FireRedAedExecutorError> {
+        // Keep the encoder binding alive while building the decoder on the same thread.
+        let encoder = FireRedEncoderGraphRuntime::new_from_preflight(preflight, metadata, backend)
+            .map_err(|error| FireRedAedExecutorError::EncoderFailed {
+                reason: error.to_string(),
+            })?;
+        let decoder = FireRedDecoderGraphRuntime::new_with_greedy_step_output_mode(
+            preflight,
+            metadata,
+            decoder_state,
+            backend,
+            greedy_step_output_mode,
+            reuse_mode,
+        )
+        .map_err(|error| FireRedAedExecutorError::DecoderFailed {
+            reason: error.to_string(),
+        })?;
+        Ok(Self { encoder, decoder })
+    }
+}
+
 fn allocate_unified_runtime_owner(
     preflight: GgufRuntimeSourcePreflight,
     metadata: FireRedAedExecutionMetadata,
@@ -398,25 +465,14 @@ fn allocate_unified_runtime_owner(
     quote: SystemMemoryAllocationQuote,
 ) -> Result<SystemMemoryOwner<FireRedAedRuntimeOwnerState>, FireRedAedExecutorError> {
     match SystemMemoryOwner::try_allocate_transaction(quote, || {
-        // Keep the encoder binding alive while constructing the decoder. Both
-        // runners resolve the same thread-local exact backend, allowing the
-        // pack-wide weak loaded-context cache to upgrade the encoder's Rc.
-        let encoder = FireRedEncoderGraphRuntime::new_from_preflight(&preflight, metadata, backend)
-            .map_err(|error| FireRedAedExecutorError::EncoderFailed {
-                reason: error.to_string(),
-            })?;
-        let decoder = FireRedDecoderGraphRuntime::new_with_greedy_step_output_mode(
+        let state = FireRedAedRuntimeOwnerState::build(
             &preflight,
             metadata,
             decoder_state,
             backend,
             greedy_step_output_mode,
             reuse_mode,
-        )
-        .map_err(|error| FireRedAedExecutorError::DecoderFailed {
-            reason: error.to_string(),
-        })?;
-        let state = FireRedAedRuntimeOwnerState { encoder, decoder };
+        )?;
         validate_unified_runtime_owner_state(&state)?;
         let retained = state.retained_system_memory_bytes().map_err(|reason| {
             FireRedAedExecutorError::RuntimeOwnershipFailed {
@@ -561,15 +617,8 @@ impl FireRedAedGgmlExecutor {
         let backend = resolved_runtime.backend();
         let greedy_step_output_mode =
             device_greedy_step_output_mode_for_resolved_runtime(resolved_runtime);
-        let output_plan = resolved_runtime.output_plan();
         let reuse_mode = resolved_runtime.reuse_mode();
-        let key = FireRedAedRuntimeOwnerCacheKey {
-            content: PackContentKey::for_runtime_source(&preflight.runtime_source),
-            lane: current_execution_lane_key(backend),
-            resident_capacity: decoder_state.resident_capacity(),
-            output_plan,
-            reuse_mode,
-        };
+        let key = FireRedAedRuntimeOwnerCacheKey::new(preflight, decoder_state, resolved_runtime);
         let preflight = preflight.clone();
         let pack_content_id = preflight.runtime_source.content_id().to_string();
         self.unified_gpu_runtimes.checkout_or_try_build_with(
@@ -625,14 +674,14 @@ impl FireRedAedGgmlExecutor {
             })
     }
 
-    fn encode_with_unified_gpu_runtime(
+    fn encode_with_unified_runtime(
         &self,
-        runtime: &FireRedAedRuntimeOwner,
+        runtime: &UnifiedRuntime,
         cmvn_features: Vec<f32>,
         n_frames: usize,
     ) -> Result<FireRedEncoderOutput, FireRedAedExecutorError> {
         runtime
-            .call_mut_fallible(move |runtime| {
+            .run(Stage::Encoder, move |runtime| {
                 let encode_result = runtime.encoder.encode(&cmvn_features, n_frames);
                 let release_result = runtime.encoder.release_transient_compute_memory();
                 match (encode_result, release_result) {
@@ -690,9 +739,9 @@ impl FireRedAedGgmlExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_with_unified_gpu_runtime(
+    fn decode_with_unified_runtime(
         &self,
-        runtime: &FireRedAedRuntimeOwner,
+        runtime: &UnifiedRuntime,
         metadata: FireRedAedExecutionMetadata,
         encoder_rows: Vec<f32>,
         encoder_frame_count: usize,
@@ -703,7 +752,7 @@ impl FireRedAedGgmlExecutor {
         unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
     ) -> Result<super::decoder_graph::FireRedAedGreedyDecodeOutput, FireRedAedExecutorError> {
         runtime
-            .call_mut_fallible(move |runtime| {
+            .run(Stage::Decoder, move |runtime| {
                 runtime.decoder.activate_decoder_state(decoder_state)?;
                 let decode_result = run_firered_aed_decoder_greedy_with_runtime(
                     &mut runtime.decoder,
@@ -729,6 +778,7 @@ impl FireRedAedGgmlExecutor {
     }
 
     fn clear_runtime_actors(&self) {
+        self.cpu.clear();
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
@@ -737,6 +787,7 @@ impl FireRedAedGgmlExecutor {
     /// Evicts only actors prepared from the replaced content generation.
     /// Other packs in this service root stay warm.
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.encoder_runtimes
             .evict_where(|(pack, _)| pack.pack_content_id == pack_content_id);
         self.decoder_runtimes
@@ -767,7 +818,7 @@ impl FireRedAedGgmlExecutor {
     fn execute_inner_with_runtime_mode(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        allow_unified_gpu_runtime: bool,
+        offline: bool,
     ) -> Result<GgmlAsrExecutionResult, FireRedAedExecutorError> {
         if request.selected_family.adapter_id != FIRERED_AED_GGML_ADAPTER_ID {
             return Err(FireRedAedExecutorError::AdapterMismatch {
@@ -790,6 +841,7 @@ impl FireRedAedGgmlExecutor {
                     reason: error.to_string(),
                 }
             })?;
+        let demand = offline.then(|| cpu::demand(request)).flatten();
         let tokens = preflight
             .metadata
             .get_string_array(TOKENIZER_TOKENS_KEY)
@@ -873,23 +925,30 @@ impl FireRedAedGgmlExecutor {
         let backend = resolved_runtime.backend();
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
-        let unified_gpu_runtime = if allow_unified_gpu_runtime
+        let unified = if demand.is_some() {
+            Some(UnifiedRuntime::Cpu(self.cpu.checkout(
+                request,
+                metadata,
+                decoder_state,
+            )?))
+        } else if offline
             && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph
             && unified_runtime_owner_enabled(backend, backend_preference.as_ref(), placement)
         {
-            Some(self.checkout_unified_gpu_runtime(
+            Some(UnifiedRuntime::Gpu(self.checkout_unified_gpu_runtime(
                 preflight,
                 metadata,
                 decoder_state,
                 resolved_runtime,
-            )?)
+            )?))
         } else {
             None
         };
+        drop(demand);
         let feature_frames = features.n_frames;
-        let encoder_output = match unified_gpu_runtime.as_ref() {
+        let encoder_output = match unified.as_ref() {
             Some(runtime) => {
-                self.encode_with_unified_gpu_runtime(runtime, features.data, feature_frames)?
+                self.encode_with_unified_runtime(runtime, features.data, feature_frames)?
             }
             None => self.encode_with_owned_runtime(
                 preflight,
@@ -909,8 +968,8 @@ impl FireRedAedGgmlExecutor {
             .execution_context
             .unstable_decode_text_observer()
             .cloned();
-        let decode = match unified_gpu_runtime.as_ref() {
-            Some(runtime) => self.decode_with_unified_gpu_runtime(
+        let decode = match unified.as_ref() {
+            Some(runtime) => self.decode_with_unified_runtime(
                 runtime,
                 metadata,
                 encoder_output.rows,
