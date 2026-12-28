@@ -744,10 +744,16 @@ fn qwen_shaped_families_quote_only_through_the_bound_decoder_contract() {
 #[test]
 fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
     let root = models_root();
+    let nano = ProductionSyntax::collect(&root.join("funasr_nano/llm_transformer.rs"));
+    assert!(
+        nano.calls_or_invokes_method("funasr_nano_qwen_decoder_contract")
+            && nano.calls_or_invokes_method("from_contract"),
+        "FunASR must bind its decoder contract and pass it to the shared audio decoder"
+    );
     for (relative, binder) in [
         (
-            "funasr_nano/llm_transformer.rs",
-            "funasr_nano_qwen_decoder_contract",
+            "qwen/audio_decoder.rs",
+            "build_runtime_tensor_reader_from_preflight",
         ),
         (
             "mimo_asr/llm_transformer.rs",

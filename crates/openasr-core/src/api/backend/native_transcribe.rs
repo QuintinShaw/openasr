@@ -5112,13 +5112,21 @@ fn run_dispatch_once(
     );
     // Resolve the model-specific CPU evidence before recording the plan, so
     // receipts, checkout identity and KV ownership describe the same graph.
-    let resolved_runtime = if selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID {
+    let resolved_runtime = if selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
+        || selected_family.adapter_id == crate::arch::FUNASR_NANO_GGML_ADAPTER_ID
+    {
         crate::models::qwen::qwen_serial_decoder_runtime(
             resolved_runtime,
+            selected_family.adapter_id,
             runtime_preflight.metadata.get_string("openasr.model.id"),
             crate::adapter_pack::active_adapter_path(request_options.adapter_path.as_deref())
                 .is_some(),
             request_options.serve_batch,
+            runtime_preflight
+                .tensor_index
+                .tensors()
+                .iter()
+                .map(|t| t.ggml_type),
         )
     } else {
         resolved_runtime

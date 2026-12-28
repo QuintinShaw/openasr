@@ -1,23 +1,12 @@
-//! The Qwen3-0.6B decoder-only LLM stage, reusing `qwen`'s family-agnostic
-//! decoder machinery byte-for-byte: `qwen::load_qwen_family_llm_layer_attention_projection_generic`
-//! for layer projections (QK-norm present, no attention bias -- the Qwen3
-//! parameterization, same `Option` flips `moss_transcribe_diarize::llm_decoder`
-//! uses), `qwen::Qwen3AsrLlmWholeDecoderGraphExecutor` for the whole-decoder
-//! ggml graph, `qwen::Qwen3AsrLayerKvCacheState` for the host-side per-layer
-//! GQA KV cache, and `qwen::Qwen3AsrLlmLogitsHead` /
-//! `qwen::MappedTokenEmbeddingTable` for the output/embedding stage. Mirrors
-//! `moss_transcribe_diarize::llm_decoder`'s exact shape (both drive the same
-//! shared executor with a stock Qwen3-0.6B decoder).
+//! Bind FunASR's Qwen3 decoder metadata to the shared audio decoder.
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
 use crate::models::qwen::audio_decoder::{
     AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
-use crate::models::qwen::{
-    QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
-    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
-    load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
-};
+use crate::models::qwen::{QwenDecoderContractGeometry, quoted_qwen_decoder_system_memory_bytes};
+#[cfg(test)]
+use crate::models::qwen::{QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract};
 
 use super::runtime_contract::{
     FUNASR_NANO_RMS_NORM_EPSILON, FUNASR_NANO_ROPE_THETA, FunasrNanoDecoderMetadata,
@@ -67,73 +56,18 @@ impl FunasrNanoDecoderRuntime {
         metadata: FunasrNanoDecoderMetadata,
         resolved_runtime: ResolvedFamilyRuntimeInput,
     ) -> Result<Self, AudioDecoderError> {
-        let backend = resolved_runtime.backend();
-        let reader =
-            crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
-                .map_err(|error| {
-                    AudioDecoderError::TensorReadFailed(
-                        FunasrNanoDecoderMetadata::COMPONENT,
-                        error.to_string(),
-                    )
-                })?;
-        // Decoder fail-closed is admission-time
-        // (`validate_funasr_nano_runtime_tensors_with_index`) plus known-name
-        // shape checks inside the shared Qwen planner / contract-projected tail
-        // loader. Do NOT install a shared-index allowlist here: the whole-
-        // decoder graph materializer enumerates every pack tensor through
-        // `load_gguf_weight_context_from_preflight`, and FunASR ships a
-        // combined encoder+adapter+decoder pack -- a decoder-only allowlist
-        // would hide the non-decoder weights and break production load.
-        //
-        // Bind the Qwen decoder contract exactly once: planner + tail + compile
-        // all consume this value (no second geometry/options/names assembly).
-        let contract = super::runtime_contract::funasr_nano_qwen_decoder_contract(&metadata)
-            .map_err(|error| {
-                AudioDecoderError::TensorReadFailed(
-                    FunasrNanoDecoderMetadata::COMPONENT,
-                    error.to_string(),
-                )
-            })?;
-        let decoder_plan =
-            QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-                AudioDecoderError::TensorReadFailed(
-                    FunasrNanoDecoderMetadata::COMPONENT,
-                    error.to_string(),
-                )
-            })?;
-        let QwenDecoderTail {
-            logits_head,
-            token_embedding,
-        } = load_qwen_decoder_tail_from_contract(
-            &reader,
+        let contract = funasr_nano_qwen_decoder_contract(&metadata).map_err(|error| {
+            AudioDecoderError::TensorReadFailed(
+                FunasrNanoDecoderMetadata::COMPONENT,
+                error.to_string(),
+            )
+        })?;
+        Self::from_contract(
+            preflight,
+            metadata,
             &contract,
             FUNASR_NANO_RMS_NORM_EPSILON,
-            backend,
-        )
-        .map_err(Self::map_tail_load_error)?;
-        // Structural Prepared Graph Plan adoption: plan is host-owned metadata
-        // built at prepare; the shared compile seam is the only backend
-        // materialize path (same entry MOSS-TD uses). No performance claim is
-        // implied, and no family-local graph assembly remains here.
-        let whole_decoder = compile_qwen_whole_decoder_graph_from_prepared_plan(
-            QwenPreparedDecoderGraphCompileRequest {
-                plan: &decoder_plan,
-                preflight,
-                rms_norm_epsilon: FUNASR_NANO_RMS_NORM_EPSILON,
-                fused_logits_head: logits_head.fused_top1_spec(),
-                token_embedding: token_embedding.device_graph_spec(),
-                resolved_runtime,
-            },
-        )
-        .map_err(|error| {
-            AudioDecoderError::GraphFailed(FunasrNanoDecoderMetadata::COMPONENT, error.to_string())
-        })?;
-        Self::from_graph(
-            whole_decoder,
-            logits_head,
-            token_embedding,
-            metadata,
-            backend,
+            resolved_runtime,
         )
     }
 }

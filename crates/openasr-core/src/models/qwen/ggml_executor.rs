@@ -85,7 +85,7 @@ use crate::models::seq2seq_greedy_decode::{
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::ServeBatchPolicy;
-use crate::models::system_memory_owner::SystemMemoryOwner;
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrPreparedAudioView, GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
@@ -356,13 +356,26 @@ fn qwen_cpu_session(
 /// and activation warmup use the unmodified provider plan.
 pub(crate) fn qwen_serial_decoder_runtime(
     runtime: ResolvedFamilyRuntimeInput,
+    family: &str,
     model_id: Option<&str>,
     adapter_active: bool,
     batch: ServeBatchPolicy,
+    tensor_types: impl Iterator<Item = i32>,
 ) -> ResolvedFamilyRuntimeInput {
     // Preserve the host-F32 opt-out: the legacy resident fallback is F16,
     // not an equivalent representation of the requested prefix.
-    if qwen_cpu_session(runtime.backend(), model_id, adapter_active)
+    let eligible = match family {
+        QWEN3_ASR_GGML_ADAPTER_ID => qwen_cpu_session(runtime.backend(), model_id, adapter_active),
+        crate::arch::FUNASR_NANO_GGML_ADAPTER_ID => {
+            // Only admit the validated FP16 and Q8 layouts. In particular,
+            // mixed Q4_K packs retain both their host plan and split owners.
+            runtime.backend() == GgmlCpuGraphBackend::Cpu
+                && !adapter_active
+                && super::audio_decoder::cpu_split_weights(true, tensor_types)
+        }
+        _ => false,
+    };
+    if eligible
         && !batch.enabled()
         && qwen_llm_effective_native_gqa_capability(runtime.native_gqa_capability()).is_validated()
         && !env_var_truthy(crate::nn::decoder::OPENASR_QWEN_KV_CACHE_F32_ENV)
@@ -383,20 +396,8 @@ fn qwen_cpu_split_candidate(
     resident: bool,
     tensor_types: impl Iterator<Item = i32>,
 ) -> bool {
-    use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
-    if !qwen_cpu_session(backend, model_id, adapter_active) {
-        return false;
-    }
-    let mut has_weight = false;
-    for dtype in tensor_types {
-        match dtype {
-            GGML_TYPE_F16 => has_weight = true,
-            GGML_TYPE_Q8_0 if resident => has_weight = true,
-            GGML_TYPE_F32 => (),
-            _ => return false,
-        }
-    }
-    has_weight
+    qwen_cpu_session(backend, model_id, adapter_active)
+        && super::audio_decoder::cpu_split_weights(resident, tensor_types)
 }
 
 fn qwen_cpu_prefill_width(split_loaded: bool, default: usize) -> usize {
@@ -748,12 +749,23 @@ impl Qwen3AsrGgmlExecutor {
                     qwen_decoder_graph_config(backend),
                 ]
             }),
-            label: "qwen-session",
-            retained,
         };
         self.sessions.checkout_session(
             key,
             request,
+            || {
+                SystemMemoryAllocationQuote::new(
+                    format!("qwen-session:{content_id}"),
+                    retained,
+                    retained,
+                )
+                .map_err(|error| {
+                    Qwen3AsrGgmlExecutorError::RuntimeOwnershipFailed {
+                        stage: "session",
+                        reason: error.to_string(),
+                    }
+                })
+            },
             move || {
                 // Keep the encoder binding live while constructing the decoder:
                 // discrete GPU runners coalesce into one owner-local Rc binding.
@@ -2626,6 +2638,7 @@ mod tests {
             (Gpu, false, small),
             (Cpu, false, None),
             (Cpu, false, Some("qwen3-asr-1.7b")),
+            (Cpu, false, Some("qwen3-forced-aligner-0.6b")),
         ] {
             assert!(!qwen_cpu_split_candidate(
                 backend,
@@ -3006,33 +3019,91 @@ mod tests {
     }
 
     #[test]
-    fn qwen_serial_cpu_reuse_is_scoped_to_offline_small_model() {
+    fn qwen_serial_cpu_reuse_is_scoped_to_offline_asr_models() {
         let cpu = ResolvedFamilyRuntimeInput::resolve(
             Some(RequestBackendPreference::CpuOnly),
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
         );
         let small = Some("qwen3-asr-0.6b");
         let serial = ServeBatchPolicy::serial();
-        let plan = qwen_serial_decoder_runtime(cpu, small, false, serial);
+        let plan = qwen_serial_decoder_runtime(
+            cpu,
+            QWEN3_ASR_GGML_ADAPTER_ID,
+            small,
+            false,
+            serial,
+            std::iter::empty(),
+        );
         assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
         assert_eq!(
             qwen_host_kv_mode_for_resolved_runtime(plan),
             super::super::kv_cache::Qwen3AsrHostKvMode::ResidentOnly
         );
         assert_eq!(plan.output_plan(), GgmlDecodeOutputPlan::FullLogits);
+        let nano = crate::arch::FUNASR_NANO_GGML_ADAPTER_ID;
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        for weight in [GGML_TYPE_F16, GGML_TYPE_Q8_0] {
+            assert_eq!(
+                qwen_serial_decoder_runtime(
+                    cpu,
+                    nano,
+                    Some("funasr-nano"),
+                    false,
+                    serial,
+                    [GGML_TYPE_F32, weight].into_iter()
+                ),
+                plan
+            );
+        }
+        assert_eq!(
+            qwen_serial_decoder_runtime(
+                cpu,
+                nano,
+                Some("funasr-nano"),
+                false,
+                serial,
+                [GGML_TYPE_Q8_0, GGML_TYPE_Q4_K].into_iter()
+            ),
+            cpu
+        );
+        let batch = ServeBatchPolicy {
+            max_native_sessions: 2,
+        };
+        for (family, adapter, policy) in [
+            (nano, true, serial),
+            (nano, false, batch),
+            ("unrelated", false, serial),
+        ] {
+            assert_eq!(
+                qwen_serial_decoder_runtime(
+                    cpu,
+                    family,
+                    Some("funasr-nano"),
+                    adapter,
+                    policy,
+                    [GGML_TYPE_F16].into_iter()
+                ),
+                cpu
+            );
+        }
         for (id, adapter, batch) in [
             (None, false, serial),
+            (Some("qwen3-forced-aligner-0.6b"), false, serial),
             (Some("qwen3-asr-1.7b"), false, serial),
             (small, true, serial),
-            (
-                small,
-                false,
-                ServeBatchPolicy {
-                    max_native_sessions: 2,
-                },
-            ),
+            (small, false, batch),
         ] {
-            assert_eq!(qwen_serial_decoder_runtime(cpu, id, adapter, batch), cpu);
+            assert_eq!(
+                qwen_serial_decoder_runtime(
+                    cpu,
+                    QWEN3_ASR_GGML_ADAPTER_ID,
+                    id,
+                    adapter,
+                    batch,
+                    std::iter::empty()
+                ),
+                cpu
+            );
         }
     }
 
@@ -3051,9 +3122,11 @@ mod tests {
                 assert_eq!(
                     qwen_serial_decoder_runtime(
                         cpu,
+                        QWEN3_ASR_GGML_ADAPTER_ID,
                         Some("qwen3-asr-0.6b"),
                         false,
-                        ServeBatchPolicy::serial()
+                        ServeBatchPolicy::serial(),
+                        std::iter::empty()
                     ),
                     cpu
                 )
@@ -3072,9 +3145,11 @@ mod tests {
         let mut request = qwen_request(path);
         request.resolved_runtime = qwen_serial_decoder_runtime(
             request.resolved_runtime,
+            QWEN3_ASR_GGML_ADAPTER_ID,
             Some("qwen3-asr-0.6b"),
             false,
             ServeBatchPolicy::serial(),
+            std::iter::empty(),
         );
         plan_qwen_request_decoder_state(&mut request);
         let executor = Qwen3AsrGgmlExecutor::default();

@@ -270,8 +270,6 @@ pub(crate) struct SessionRequest<'a> {
     pub(crate) control: &'a crate::TranscriptionControl,
     pub(crate) cpu: Option<[GgmlCpuGraphConfig; 2]>,
     pub(crate) max_sessions: usize,
-    pub(crate) label: &'static str,
-    pub(crate) retained: u64,
 }
 
 pub(crate) enum Stage {
@@ -294,6 +292,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         &self,
         key: K,
         request: SessionRequest<'_>,
+        quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
         build: impl FnOnce() -> Result<R, E> + Send + 'static,
         measure: fn(&R) -> Result<u64, String>,
         map: fn(PinnedRuntimeActorError) -> E,
@@ -303,8 +302,6 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             control,
             cpu,
             max_sessions,
-            label,
-            retained,
         } = request;
         let cpu = cpu
             .map(|[encoder, decoder]| {
@@ -316,13 +313,10 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         let actor = self.checkout_or_try_build_with(
             key,
             || {
-                let quote = SystemMemoryAllocationQuote::new(
-                    format!("{label}:{content_id}"),
-                    retained,
-                    retained,
-                )
-                .map_err(|e| map(failure(e.to_string())))?;
-                Ok((retained, quote))
+                // Only a cold owner needs a construction quote. The pool
+                // limits retained state; the broker also admits build scratch.
+                let quote = quote()?;
+                Ok((quote.retained_bytes, quote))
             },
             move |quote| {
                 SystemMemoryOwner::try_allocate_transaction(quote, || {
@@ -455,9 +449,8 @@ mod tests {
                         control: &crate::TranscriptionControl::new(),
                         cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
                         max_sessions: 1,
-                        label: "journal-session",
-                        retained: 0,
                     },
+                    || Ok(SystemMemoryAllocationQuote::new("journal-session", 0, 0).unwrap()),
                     move || Ok(BlockingOwner(entered, barrier)),
                     |_| Ok(0),
                     |e| e.to_string(),
@@ -513,9 +506,8 @@ mod tests {
                     control: &control,
                     cpu: Some([config; 2]),
                     max_sessions: 1,
-                    label: "session",
-                    retained: 0,
                 },
+                || Ok(SystemMemoryAllocationQuote::new("session", 0, 0).unwrap()),
                 move || {
                     weights.fetch_add(1, Ordering::SeqCst);
                     Ok((weights, std::thread::current().id()))

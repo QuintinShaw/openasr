@@ -1,7 +1,7 @@
 //! Execution shared by the single-prompt Qwen audio decoders.
 //!
-//! The owning family validates its contract and constructs the graph. This
-//! module owns the KV lifetime, audio prefill and incremental token steps.
+//! The owning family binds the decoder contract. This module owns graph
+//! materialization, KV lifetime, audio prefill and incremental token steps.
 //! Prompt assembly, policy choice and tokenization stay with each family.
 
 use super::{
@@ -19,6 +19,22 @@ use crate::models::seq2seq_greedy_decode::{
 };
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Only resident graphs can bind quantized projections without changing the
+/// host prefill policy. Reject other mixed formats as a unit.
+pub(super) fn cpu_split_weights(resident: bool, tensor_types: impl Iterator<Item = i32>) -> bool {
+    use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+    let mut has_weight = false;
+    for dtype in tensor_types {
+        match dtype {
+            GGML_TYPE_F16 => has_weight = true,
+            GGML_TYPE_Q8_0 if resident => has_weight = true,
+            GGML_TYPE_F32 => (),
+            _ => return false,
+        }
+    }
+    has_weight
+}
 
 /// Only the differences used after graph construction. Retaining the original
 /// metadata type also keeps runtime pools and memory quotes family-typed.
@@ -71,6 +87,53 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         }
     }
 
+    /// Use the same contract for projection, tail and graph. Keep the full
+    /// admitted index: the binding can also serve encoder and adapter tensors.
+    pub(crate) fn from_contract(
+        preflight: &crate::GgufRuntimeSourcePreflight,
+        metadata: M,
+        contract: &super::QwenDecoderContract,
+        rms_norm_epsilon: f32,
+        resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput,
+    ) -> Result<Self, AudioDecoderError> {
+        let backend = resolved_runtime.backend();
+        let reader =
+            crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(preflight)
+                .map_err(|e| AudioDecoderError::TensorReadFailed(M::COMPONENT, e.to_string()))?;
+        let plan = super::QwenWholeDecoderPlan::for_qwen_family(&reader, contract)
+            .map_err(|e| AudioDecoderError::TensorReadFailed(M::COMPONENT, e.to_string()))?;
+        let super::QwenDecoderTail {
+            logits_head,
+            token_embedding,
+        } = super::load_qwen_decoder_tail_from_contract(
+            &reader,
+            contract,
+            rms_norm_epsilon,
+            backend,
+        )
+        .map_err(Self::map_tail_load_error)?;
+        let whole_decoder = super::compile_qwen_whole_decoder_graph_from_prepared_plan(
+            super::QwenPreparedDecoderGraphCompileRequest {
+                plan: &plan,
+                preflight,
+                rms_norm_epsilon,
+                fused_logits_head: logits_head.fused_top1_spec(),
+                token_embedding: token_embedding.device_graph_spec(),
+                resolved_runtime,
+            },
+        )
+        .map_err(|e| AudioDecoderError::GraphFailed(M::COMPONENT, e.to_string()))?;
+        // Preserve the original single-prompt CPU attention boundary: no
+        // intermediate reference rounding until all prompt queries complete.
+        Self::from_graph(
+            whole_decoder.with_single_prompt_prefill(),
+            logits_head,
+            token_embedding,
+            metadata,
+            backend,
+        )
+    }
+
     pub(crate) fn from_graph(
         whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
         logits_head: Qwen3AsrLlmLogitsHead,
@@ -78,9 +141,14 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         metadata: M,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, AudioDecoderError> {
-        let logits_runtime = logits_head.new_runtime(backend).map_err(|error| {
-            AudioDecoderError::LogitsHeadFailed(M::COMPONENT, error.to_string())
-        })?;
+        let logits_runtime = if backend == GgmlCpuGraphBackend::Cpu
+            && whole_decoder.supports_graph_reuse()
+        {
+            logits_head.new_decoder_runtime(backend, whole_decoder.loaded_weights(), true)
+        } else {
+            logits_head.new_runtime(backend)
+        }
+        .map_err(|error| AudioDecoderError::LogitsHeadFailed(M::COMPONENT, error.to_string()))?;
         Ok(Self {
             whole_decoder,
             logits_head,
