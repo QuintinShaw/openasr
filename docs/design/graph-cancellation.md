@@ -83,12 +83,14 @@ its resident KV arena, and its qwen/firered-llm/moss-td cache handoff discards a
 poisoned graph while retaining uploaded weights and the backend handle.
 
 Qwen3-ASR 0.6B single-job offline CPU decode without adapters seeds a
-resident KV arena in chunks of up to 32 tokens. Each new prompt clears the
-reused slot, including masked rows. For Q8 KV the CPU graph reads back only
+resident KV arena in chunks of up to 32 tokens. FunASR Nano FP16 and Q8_0
+use the same arena but preserve the single-prompt prefill of its host path: inserting a
+quantization boundary within the prompt can change subsequent attention.
+Each new prompt clears the reused slot, including masked rows. For Q8 KV the CPU graph reads back only
 new projections and repacks them with the host reference quantizer before
 the next graph. This avoids changing the rounding of previously written
-history. A failed append invalidates the session. The graph abort callback and the check
-between chunks remain in place. Streaming, serve-batch and adapter requests
+history. A failed append invalidates the session. Both paths use the graph
+abort callback and check cancellation before each prefill graph. Streaming, serve-batch and adapter requests
 do not opt into this resident CPU graph. The Linux x86-64 FP16 host-cache
 path still uses up to 32 tokens with validated native GQA and split Q/K/V.
 

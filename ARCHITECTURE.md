@@ -70,10 +70,12 @@ audio bytes -> frontend -> ggml graph -> decode -> transcript
 5. **Transcript.** Tokens become the transcript, with optional word timestamps,
    diarization labels, and the requested output format (`text`/`json`/`srt`/...).
 
-For Qwen3-ASR 0.6B on CPU without adapters, `LoadedModel` keeps the admitted
-mapping and immutable prepared weights in the content cache. `SessionPool`
-leases a pinned owner for encoder, decoder and logits, with a process CPU
-budget shared across session keys. KV and scratch belong to the session, not
+For Qwen3-ASR 0.6B and eligible FunASR Nano (FP16 or Q8_0) offline CPU
+sessions without adapters,
+`LoadedModel` keeps the admitted mapping and immutable prepared state in the
+content cache. `SessionPool` leases a pinned owner for the encoder, optional
+audio adapter, decoder and logits, with a process CPU budget shared across
+models and session keys. KV and scratch belong to the session, not
 the model. A failed session is retired synchronously; the next lease can bind
 the same model. See [graph cancellation](docs/design/graph-cancellation.md).
 

@@ -8,11 +8,17 @@ use crate::NativeAsrError;
 use crate::ggml_runtime::GgufMetadata;
 use crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource;
 use crate::models::gpt2_bpe::{Gpt2BpeTable, validate_gpt2_bpe_table_admission};
+use crate::models::native_execution_services::session::LoadedModel;
 use crate::models::oasr_metadata::{
     TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY,
     required_metadata_string, required_metadata_string_array, required_metadata_u32,
 };
 use crate::models::phrase_bias_decode::{PhraseBiasTokenEncoder, encode_bpe_phrase_bias_variants};
+use crate::models::prepared_runtime_cache::{
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
+};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 use super::runtime_contract::{
     LLM_CHATML_IM_END_TOKEN_ID_KEY, LLM_CHATML_IM_START_TOKEN_ID_KEY, LLM_ENDOFTEXT_TOKEN_ID_KEY,
@@ -28,6 +34,37 @@ pub(crate) struct FunasrNanoTokenizer {
     pub chatml_im_start_token_id: u32,
     pub chatml_im_end_token_id: u32,
     pub endoftext_token_id: u32,
+}
+
+impl HostNeutralPreparedRuntime for LoadedModel<FunasrNanoTokenizer> {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(id);
+        quote.add_owned_bytes(
+            Self::binding_bytes(context.metadata, context.tensor_index, id)
+                .map_err(|e| SystemMemoryOwnerError::capacity_failure("model binding", e))?,
+            "model binding",
+        )?;
+        quote.add_tokenizer_metadata(context.metadata, true)?;
+        quote.finish()
+    }
+}
+
+impl SystemMemoryMaterialization for LoadedModel<FunasrNanoTokenizer> {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let source = &self.preflight;
+        Self::binding_bytes(
+            source.metadata(),
+            source.tensor_index(),
+            source.runtime_source().content_id(),
+        )?
+        .checked_add(self.bpe.retained_system_memory_bytes()?)
+        .ok_or_else(|| "model binding and tokenizer capacity overflow".into())
+    }
 }
 
 impl FunasrNanoTokenizer {

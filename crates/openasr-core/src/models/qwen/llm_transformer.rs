@@ -2357,7 +2357,22 @@ fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gq
         request.preflight,
         graph_config,
         request.resolved_runtime,
-        QwenQkvExecutionMode::FusedArena,
+        if graph_config.backend == GgmlCpuGraphBackend::Cpu
+            && qwen_llm_uses_resident_kv_graph(request.resolved_runtime)
+            && super::audio_decoder::cpu_split_weights(
+                true,
+                request
+                    .preflight
+                    .tensor_index
+                    .tensors()
+                    .iter()
+                    .map(|t| t.ggml_type),
+            )
+        {
+            QwenQkvExecutionMode::SplitLoaded
+        } else {
+            QwenQkvExecutionMode::FusedArena
+        },
     )
 }
 
@@ -2381,6 +2396,7 @@ pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
     layers: Vec<Qwen3AsrLlmLayerWeightHandles>,
     fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadHandles>,
     resolved_runtime: ResolvedFamilyRuntimeInput,
+    cpu_prefill: CpuPrefill,
     dims: Qwen3AsrLlmDecodeDims,
     use_native_gqa: bool,
     rms_norm_epsilon: f32,
@@ -2391,6 +2407,14 @@ pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
     test_native_output_enabled: bool,
     #[cfg(test)]
     materialization_peak_staging_bytes: usize,
+}
+
+// Each graph boundary commits reference-rounded KV rows for the next graph.
+// Changing those boundaries can change tokens even at the same KV precision.
+#[derive(Debug, Clone, Copy)]
+enum CpuPrefill {
+    Chunked,
+    SinglePrompt,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2774,6 +2798,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let mut executor = Self {
             reuse: None,
             device_token_embedding,
+            cpu_prefill: CpuPrefill::Chunked,
             loaded,
             runner,
             arena,
@@ -3033,6 +3058,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let mut executor = Self {
             reuse: None,
             device_token_embedding: None,
+            cpu_prefill: CpuPrefill::Chunked,
             loaded,
             runner,
             arena,
@@ -3441,7 +3467,16 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         rope_theta: f32,
     ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
         self.validate_logical_cache_capacity(layer_caches, capacity)?;
-        if self.supports_graph_reuse() {
+        if self.serial_cpu_resident_kv() {
+            // Non-canonical embedding layouts gather on the host. Use the same
+            // new-row writeback and poisoning as graph-side token lookup.
+            self.run_step_reused_batched(
+                hidden,
+                &[cache_position],
+                rope_theta,
+                capacity.resident_positions(),
+            )
+        } else if self.supports_graph_reuse() {
             self.run_step_reused(
                 hidden,
                 cache_position,
@@ -3577,7 +3612,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         }
 
         let mut final_step = None;
-        let width = self.resident_prefill_width();
+        let width = self.resident_prefill_width(token_ids.len());
         for position_offset in (0..token_ids.len()).step_by(width) {
             if control.is_canceled() {
                 return Err(GgmlCpuGraphError::Canceled);
@@ -4123,13 +4158,18 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         Ok(chunk)
     }
 
-    fn resident_prefill_width(&self) -> usize {
-        // Wider CPU tiles can change the causal prefix even when new KV
-        // rows are repacked identically. Keep the validated chunk boundary.
-        if self.serial_cpu_resident_kv() {
-            32
-        } else {
-            QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS
+    pub(super) fn with_single_prompt_prefill(mut self) -> Self {
+        self.cpu_prefill = CpuPrefill::SinglePrompt;
+        self
+    }
+
+    fn resident_prefill_width(&self, tokens: usize) -> usize {
+        if !self.serial_cpu_resident_kv() {
+            return QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS;
+        }
+        match self.cpu_prefill {
+            CpuPrefill::Chunked => 32,
+            CpuPrefill::SinglePrompt => tokens.max(1),
         }
     }
 
@@ -4148,7 +4188,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             });
         }
         let mut final_step = None;
-        let width = self.resident_prefill_width();
+        let width = self.resident_prefill_width(token_count);
         for position_offset in (0..token_count).step_by(width) {
             // L1.2 cooperative cancel: poll between resident prefill chunks so
             // stop lands at a chunk boundary instead of waiting for the whole
@@ -8375,6 +8415,7 @@ mod tests {
                 control,
             )
         };
+        assert_eq!(decoder.resident_prefill_width(65), 32);
         let first = prefill(&mut decoder, 2, &control).unwrap();
         assert!(first.layer_kv.is_empty());
         let step = decoder
@@ -8406,6 +8447,8 @@ mod tests {
             prefill(&mut decoder, 2, &control).unwrap().hidden,
             first.hidden
         );
+        let single = decoder.with_single_prompt_prefill();
+        assert_eq!(single.resident_prefill_width(65), 65);
     }
 
     #[test]
