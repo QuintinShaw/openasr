@@ -21,6 +21,7 @@ threads = 0
 wavs = []
 runs = 3
 warmup = 1
+reset_hwm = False
 cancel_ms = []
 conc_budgets = [8, 2, 0, 4]
 conc_cycles = 2
@@ -38,6 +39,8 @@ while i < len(args):
         runs = int(args[i + 1]); i += 2
     elif a == "--warmup":
         warmup = int(args[i + 1]); i += 2
+    elif a == "--reset-hwm-after-warmup":
+        reset_hwm = True; i += 1
     elif a == "--cancel-ms":
         cancel_ms = [int(x) for x in args[i + 1].split(",") if x]; i += 2
     elif a == "--concurrent-budgets":
@@ -64,16 +67,35 @@ def emit_run(**kw):
     print(json.dumps({"event": "run", **kw}))
 
 if mode == "serial":
+    is_cold_only = (warmup == 0 and runs == 1)
+    warmup_peak = cfg.get("warmup_peak_mib", cfg["peak_mib"])
+    cold_peak = cfg.get("cold_peak_mib", cfg["peak_mib"])
+    warm_peak = cfg.get("warm_peak_mib", cfg["peak_mib"]) if reset_hwm else cfg["peak_mib"]
+    if is_cold_only:
+        warm_peak = cold_peak
     for w in range(warmup):
         emit_run(run=w, lane=0, cycle=0, phase="warmup", engine_ms=cfg["cold_ms"],
                  budget=threads, controlled=controlled, canceled=False,
-                 hwm_kib=int(cfg["peak_mib"] * 1024), truncated=cfg.get("truncated", 0),
+                 hwm_kib=int(warmup_peak * 1024), truncated=cfg.get("truncated", 0),
                  text=cfg["text"])
+    if reset_hwm and warmup > 0 and not cfg.get("omit_hwm_reset", False):
+        supported = cfg.get("hwm_reset_supported", True)
+        verified = cfg.get("hwm_reset_verified", supported)
+        print(json.dumps({
+            "event": "hwm_reset",
+            "supported": supported,
+            "verified": verified,
+            "pre_reset_hwm_kib": int(warmup_peak * 1024),
+            "post_reset_hwm_kib": int(warm_peak * 1024),
+            "post_reset_rss_kib": int(warm_peak * 1024),
+        }))
+        if cfg.get("hwm_reset_exit_fail", False):
+            sys.exit(1)
     for r in range(runs):
         txt = cfg["flaky_text"] if (cfg.get("flaky_text") and r == runs - 1) else cfg["text"]
         emit_run(run=warmup + r, lane=0, cycle=r + 1, phase="warm", engine_ms=cfg["warm_ms"],
                  budget=threads, controlled=controlled, canceled=False,
-                 hwm_kib=int(cfg["peak_mib"] * 1024), truncated=cfg.get("truncated", 0),
+                 hwm_kib=int(warm_peak * 1024), truncated=cfg.get("truncated", 0),
                  non_caller_voluntary_switches=cfg.get("switches", 10),
                  text=txt)
 elif mode == "cancel":
@@ -551,6 +573,1085 @@ class PerfGateTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 2)
         self.assertIn("--concurrent-cycles must be >= 2", res.stderr)
+
+    def test_scope_contract_skips_isolated_model_and_requires_shared_or_unknown(self):
+        repo_root = Path(perf_gate.__file__).resolve().parents[2]
+        # 1. Isolated single-family change (like Parakeet TDT executor + ARCHITECTURE.md) -> SKIPPED.
+        res = self.run_cli(
+            [
+                "scope",
+                "--repo",
+                str(repo_root),
+                "--changed-file",
+                "ARCHITECTURE.md",
+                "--changed-file",
+                "crates/openasr-core/src/models/parakeet_tdt/executor.rs",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        contract = json.loads(res.stdout)
+        self.assertEqual(contract["schema"], "openasr.modelbench.verification_contract.v1")
+        self.assertEqual(contract["dependency_graph_source"], "repo_scan")
+        self.assertEqual(contract["target_models"], ["parakeet-tdt-0.6b-v3"])
+        self.assertEqual(contract["cross_model_protection"]["status"], "SKIPPED")
+        self.assertEqual(contract["cross_model_protection"]["models"], [])
+
+        # 2. Shared session runtime change -> REQUIRED across active SessionPool peers.
+        res2 = self.run_cli(
+            [
+                "scope",
+                "--repo",
+                str(repo_root),
+                "--changed-file",
+                "crates/openasr-core/src/models/native_execution_services/session.rs",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        c2 = json.loads(res2.stdout)
+        self.assertEqual(c2["cross_model_protection"]["status"], "REQUIRED")
+        self.assertIn("qwen3-asr-0.6b", c2["cross_model_protection"]["models"])
+        self.assertIn("funasr-nano", c2["cross_model_protection"]["models"])
+
+        # 3. Cross-family imported model (qwen -> funasr_nano) -> REQUIRED for funasr-nano.
+        res3 = self.run_cli(
+            [
+                "scope",
+                "--repo",
+                str(repo_root),
+                "--changed-file",
+                "crates/openasr-core/src/models/qwen/llm_transformer.rs",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+        c3 = json.loads(res3.stdout)
+        self.assertEqual(c3["cross_model_protection"]["status"], "REQUIRED")
+        self.assertEqual(c3["cross_model_protection"]["models"], ["funasr-nano"])
+        self.assertIn("moss_transcribe_diarize", c3["cross_model_protection"]["unit_conformance_families"])
+
+        # 4. Cohere-only change -> UNIT_CONFORMANCE_ONLY for cohere_v2, no LLM perf protection.
+        res4 = self.run_cli(
+            [
+                "scope",
+                "--repo",
+                str(repo_root),
+                "--changed-file",
+                "crates/openasr-core/src/models/cohere/ggml_executor.rs",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
+        c4 = json.loads(res4.stdout)
+        self.assertEqual(c4["cross_model_protection"]["status"], "UNIT_CONFORMANCE_ONLY")
+        self.assertEqual(c4["cross_model_protection"]["models"], [])
+        self.assertEqual(c4["cross_model_protection"]["unit_conformance_families"], ["cohere_v2"])
+
+        # 5. Unknown core source file -> fail-closed REQUIRED.
+        res5 = self.run_cli(
+            [
+                "scope",
+                "--repo",
+                str(repo_root),
+                "--changed-file",
+                "crates/openasr-core/src/new_shared_subsystem.rs",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(res5.returncode, 0, res5.stdout + res5.stderr)
+        c5 = json.loads(res5.stdout)
+        self.assertEqual(c5["cross_model_protection"]["status"], "REQUIRED")
+
+        # 6. Docs and modelbench tooling only -> SKIPPED.
+        res6 = self.run_cli(
+            [
+                "scope",
+                "--repo",
+                str(repo_root),
+                "--changed-file",
+                "tooling/modelbench/perf_gate.py",
+                "--changed-file",
+                "crates/openasr-core/examples/perf_gate_probe.rs",
+                "--json",
+            ],
+            {},
+        )
+        self.assertEqual(res6.returncode, 0, res6.stdout + res6.stderr)
+        c6 = json.loads(res6.stdout)
+        self.assertEqual(c6["cross_model_protection"]["status"], "SKIPPED")
+
+    def test_builtin_rss_split_catches_cold_and_post_warmup_warm_regressions(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        # Both share identical warmup peak (2000 MiB) and regular serial peak (2000 MiB),
+        # so without post-warmup HWM reset the +18 MiB warm-only regression would be masked!
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 1000.0,
+            "warm_ms": 1000.0,
+            "peak_mib": 2000.0,
+            "warmup_peak_mib": 2000.0,
+            "cold_peak_mib": 1950.0,
+            "warm_peak_mib": 1500.0,
+            "cancel_ms": 10.0,
+            "conc_cancel_ms": 10.0,
+            "conc_normal_ms": 1000.0,
+            "text": "hello world",
+        }
+        cand_cfg = {
+            **base_cfg,
+            "tag": "cand",
+            "cold_peak_mib": 1966.0,  # +16 MiB > +10 MiB strict budget
+            "warm_peak_mib": 1518.0,  # +18 MiB > +10 MiB strict budget (masked without reset!)
+        }
+        res = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--rss-split",
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {
+                "FAKE_BASE_CFG": json.dumps(base_cfg),
+                "FAKE_CAND_CFG": json.dumps(cand_cfg),
+            },
+        )
+        self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+        report = json.loads(res.stdout)
+        joined = "\n".join(report["gate"]["failures"])
+        self.assertIn("memory/rss_cold:", joined)
+        self.assertIn("memory/rss_warm:", joined)
+        self.assertTrue(report["gate"]["comparisons"]["rss_warm"]["unpinned|t=0|clip"]["hwm_reset_verified"])
+
+    def test_aa_noise_calibration_marks_inconclusive_without_softening_hard_failures(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_sha = perf_gate._sha256_file(str(base_bin))
+        # Saved same-host A/A report showing +/-20 MiB per-cell RSS jitter and +/-18% lane 3 jitter.
+        aa_report = {
+            "mode": "compare",
+            "model": "funasr-nano",
+            "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "concurrent_wavs": [str(self.wav)],
+            "concurrent_budgets": [8, 2, 0, 4],
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": base_sha,
+                "is_aa": True,
+            },
+            "serial": {
+                "unpinned|t=0|controlled": {
+                    "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2140.0},
+                    "candidate": {"warm_median_ms": 4002.0, "peak_mib": 2160.0},
+                }
+            },
+            "cancel": {
+                "unpinned|t=0": {
+                    "baseline": {"cancel_median_ms": 7.5, "peak_mib": 2140.0},
+                    "candidate": {"cancel_median_ms": 8.0, "peak_mib": 2160.0},
+                }
+            },
+            "concurrent": {
+                "unpinned": {
+                    "baseline": {
+                        "peak_mib": 2530.0,
+                        "cancel_median_ms": 7.5,
+                        "normal_median_ms": 2600.0,
+                        "normal_by_lane_median_ms": {"0": 1000.0, "3": 1000.0},
+                        "sibling_by_lane_median_ms": {"3": 1000.0},
+                    },
+                    "candidate": {
+                        "peak_mib": 2550.0,
+                        "cancel_median_ms": 8.0,
+                        "normal_median_ms": 2610.0,
+                        "normal_by_lane_median_ms": {"0": 1010.0, "3": 1180.0},
+                        "sibling_by_lane_median_ms": {"3": 1180.0},
+                    },
+                }
+            },
+        }
+        aa_path = self.root / "aa.json"
+        aa_path.write_text(json.dumps(aa_report), encoding="utf-8")
+
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 4000.0,
+            "warm_ms": 4000.0,
+            "peak_mib": 2140.0,
+            "cancel_ms": 7.5,
+            "conc_cancel_ms": 7.5,
+            "conc_normal_ms": 1000.0,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1000.0, "3": 1000.0},
+            "text": "hello world",
+        }
+        # 1. Within A/A floor (+18 MiB <= 20*1.15=23 MiB, +15% <= 18*1.15=20.7%) -> exit 3 INCONCLUSIVE.
+        cand_noisy = {
+            **base_cfg,
+            "tag": "cand",
+            "peak_mib": 2158.0,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1000.0, "3": 1150.0},
+        }
+        res_inc = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--protection-mode",
+                "--json",
+            ],
+            {
+                "FAKE_BASE_CFG": json.dumps(base_cfg),
+                "FAKE_CAND_CFG": json.dumps(cand_noisy),
+            },
+        )
+        self.assertEqual(res_inc.returncode, perf_gate.EXIT_INCONCLUSIVE, res_inc.stdout + res_inc.stderr)
+        rep_inc = json.loads(res_inc.stdout)
+        self.assertEqual(rep_inc["gate"]["verdict"], "INCONCLUSIVE_WITHIN_AA_NOISE")
+        self.assertFalse(rep_inc["gate"]["passed"])
+        self.assertEqual(
+            rep_inc["gate"]["stop_decision"], "STOP_DO_NOT_EXPAND_WITHOUT_NEW_HYPOTHESIS"
+        )
+        inc_scopes = {item["scope"] for item in rep_inc["gate"]["inconclusive_within_aa_noise"]}
+        self.assertEqual(
+            inc_scopes,
+            {
+                "serial:unpinned|t=0|controlled",
+                "cancel:unpinned|t=0",
+                "concurrent:unpinned",
+                "concurrent:unpinned:lane3:normal",
+                "concurrent:unpinned:lane3:sibling",
+            },
+        )
+        self.assertEqual(rep_inc["concurrent_wavs"], [str(self.wav.resolve())])
+        self.assertEqual(rep_inc["concurrent_budgets"], [8, 2, 0, 4])
+
+        # 2. Exceeding A/A floor (+35 MiB > 23 MiB) -> hard exit 1 FAIL.
+        cand_real_reg = {**base_cfg, "tag": "cand", "peak_mib": 2175.0}
+        res_fail = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--json",
+            ],
+            {
+                "FAKE_BASE_CFG": json.dumps(base_cfg),
+                "FAKE_CAND_CFG": json.dumps(cand_real_reg),
+            },
+        )
+        self.assertEqual(res_fail.returncode, perf_gate.EXIT_FAIL, res_fail.stdout + res_fail.stderr)
+        self.assertEqual(json.loads(res_fail.stdout)["gate"]["verdict"], "FAIL")
+
+        # 3. Hard failure (isolation mismatch) is NEVER softened by A/A noise -> exit 1 FAIL.
+        cand_hard = {**cand_noisy, "corrupt_iso": True}
+        res_hard = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--json",
+            ],
+            {
+                "FAKE_BASE_CFG": json.dumps(base_cfg),
+                "FAKE_CAND_CFG": json.dumps(cand_hard),
+            },
+        )
+        self.assertEqual(res_hard.returncode, perf_gate.EXIT_FAIL, res_hard.stdout + res_hard.stderr)
+        rep_hard = json.loads(res_hard.stdout)
+        self.assertEqual(rep_hard["gate"]["verdict"], "FAIL")
+        self.assertTrue(any("isolation mismatch" in f for f in rep_hard["gate"]["failures"]))
+
+    def test_aa_calibrate_and_concurrent_cycles_warning(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        cfg = {
+            "tag": "arm",
+            "cold_ms": 500.0,
+            "warm_ms": 500.0,
+            "peak_mib": 500.0,
+            "cancel_ms": 5.0,
+            "conc_cancel_ms": 5.0,
+            "conc_normal_ms": 500.0,
+            "text": "ok",
+        }
+        res = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-calibrate",
+                "--concurrent-cycles",
+                "50",
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(cfg), "FAKE_CAND_CFG": json.dumps(cfg)},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertIn("aa_calibration", rep)
+        self.assertTrue(
+            any("exceeds default limit 48" in w for w in rep["gate"]["warnings"])
+        )
+
+    def test_aa_category_isolation_and_strict_report_validation(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_sha = perf_gate._sha256_file(str(base_bin))
+        # Huge concurrent RSS noise (+/-80 MiB) with tight serial RSS noise (+/-1 MiB):
+        # concurrent noise must NEVER mask a real +15 MiB serial RSS regression.
+        aa_report = {
+            "mode": "compare",
+            "model": "funasr-nano",
+            "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "concurrent_wavs": [str(self.wav)],
+            "concurrent_budgets": [8, 2, 0, 4],
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": base_sha,
+                "is_aa": True,
+            },
+            "serial": {
+                "unpinned|t=0|controlled": {
+                    "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2140.0},
+                    "candidate": {"warm_median_ms": 4000.0, "peak_mib": 2141.0},
+                }
+            },
+            "concurrent": {
+                "unpinned": {
+                    "baseline": {"peak_mib": 2500.0, "cancel_median_ms": 7.0, "normal_median_ms": 2600.0},
+                    "candidate": {"peak_mib": 2580.0, "cancel_median_ms": 7.5, "normal_median_ms": 2605.0},
+                }
+            },
+        }
+        aa_path = self.root / "aa_iso.json"
+        aa_path.write_text(json.dumps(aa_report), encoding="utf-8")
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 4000.0,
+            "warm_ms": 4000.0,
+            "peak_mib": 2140.0,
+            "cancel_ms": 7.0,
+            "conc_cancel_ms": 7.0,
+            "conc_normal_ms": 1000.0,
+            "text": "hello",
+        }
+        cand_cfg = {**base_cfg, "tag": "cand", "peak_mib": 2155.0}
+        res = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_cfg)},
+        )
+        self.assertEqual(res.returncode, perf_gate.EXIT_FAIL, res.stdout + res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["gate"]["verdict"], "FAIL")
+        self.assertTrue(any("memory/serial:" in f for f in rep["gate"]["failures"]))
+
+        # Mismatched model in --aa-report must be rejected (exit 2).
+        res_mismatch = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_cfg)},
+        )
+        self.assertEqual(res_mismatch.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("model mismatch", res_mismatch.stderr)
+
+        # Hard truncation failure is never softened by A/A noise.
+        cand_trunc = {**base_cfg, "tag": "cand", "truncated": 1}
+        res_trunc = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_trunc)},
+        )
+        self.assertEqual(res_trunc.returncode, perf_gate.EXIT_FAIL)
+        self.assertTrue(any("truncation increased" in f for f in json.loads(res_trunc.stdout)["gate"]["failures"]))
+
+    def test_rss_warm_fail_closed_missing_unverified_asymmetric_and_duplicate_stems(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 500.0,
+            "warm_ms": 500.0,
+            "peak_mib": 1000.0,
+            "cancel_ms": 5.0,
+            "conc_cancel_ms": 5.0,
+            "conc_normal_ms": 500.0,
+            "text": "ok",
+        }
+        # 1. Probe exiting non-zero on unverified hwm_reset produces structured exit 1 FAIL (not exit 2).
+        cand_unverified = {
+            **base_cfg,
+            "tag": "cand",
+            "hwm_reset_supported": True,
+            "hwm_reset_verified": False,
+            "hwm_reset_exit_fail": True,
+        }
+        res1 = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--rss-split",
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_unverified)},
+        )
+        self.assertEqual(res1.returncode, perf_gate.EXIT_FAIL, res1.stdout + res1.stderr)
+        self.assertTrue(
+            any("HWM reset" in f for f in json.loads(res1.stdout)["gate"]["failures"])
+        )
+
+        # 2. Missing hwm_reset event -> hard FAIL.
+        cand_missing = {**base_cfg, "tag": "cand", "omit_hwm_reset": True}
+        res2 = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--rss-split",
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_missing)},
+        )
+        self.assertEqual(res2.returncode, perf_gate.EXIT_FAIL)
+        self.assertTrue(any("missing hwm_reset event" in f for f in json.loads(res2.stdout)["gate"]["failures"]))
+
+        # 3. Asymmetric reset (base unsupported, cand supported) -> hard FAIL.
+        base_unsup = {**base_cfg, "hwm_reset_supported": False, "hwm_reset_verified": False}
+        res3 = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--rss-split",
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_unsup), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res3.returncode, perf_gate.EXIT_FAIL)
+        self.assertTrue(any("asymmetric post-warmup HWM reset" in f for f in json.loads(res3.stdout)["gate"]["failures"]))
+
+        # 4. Duplicate --rss-wav stems across directories do not collide.
+        d1 = self.root / "short"
+        d2 = self.root / "long"
+        d1.mkdir()
+        d2.mkdir()
+        w1 = d1 / "sample.wav"
+        w2 = d2 / "sample.wav"
+        w1.write_bytes(b"wav1")
+        w2.write_bytes(b"wav2")
+        res4 = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--rss-split",
+                "--rss-wav",
+                str(w1),
+                "--rss-wav",
+                str(w2),
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
+        rep4 = json.loads(res4.stdout)
+        self.assertEqual(
+            set(rep4["rss_cold"].keys()),
+            {"unpinned|t=0|short/sample", "unpinned|t=0|long/sample"},
+        )
+
+        # 5. Mutually exclusive --rss-split and --skip-rss-split -> exit 2.
+        res5 = self.run_cli(
+            [
+                "ship",
+                "--probe",
+                str(cand_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--rss-split",
+                "--skip-rss-split",
+            ],
+            {"FAKE_CAND_CFG": json.dumps(base_cfg)},
+        )
+        self.assertEqual(res5.returncode, perf_gate.EXIT_ERROR)
+
+    def test_scope_git_renames_dotfiles_grouped_imports_and_unmapped_families(self):
+        import perf_gate_scope
+
+        # 1. Verify dotfile normalization preserves leading dot (.github/ -> SKIPPED, .cargo/config.toml -> REQUIRED).
+        c_gh = perf_gate_scope.build_verification_contract([".github/workflows/ci.yml", "./docs/a.md"])
+        self.assertEqual(c_gh["classifications"][".github/workflows/ci.yml"], "docs_or_tooling_only")
+        self.assertEqual(c_gh["cross_model_protection"]["status"], "SKIPPED")
+
+        c_cargo = perf_gate_scope.build_verification_contract([".cargo/config.toml"])
+        self.assertEqual(c_cargo["classifications"][".cargo/config.toml"], "shared_runtime")
+        self.assertEqual(c_cargo["cross_model_protection"]["status"], "REQUIRED")
+
+        # 2. Verify real temp git repo: rename reports BOTH old and new paths, untracked included, comments ignored,
+        #    grouped `use crate::nn::{attn, encoder}` detected, unmapped family preserved.
+        repo = self.root / "mini_repo"
+        (repo / "crates/openasr-core/src/nn").mkdir(parents=True)
+        (repo / "crates/openasr-core/src/models/alpha").mkdir(parents=True)
+        (repo / "crates/openasr-core/src/models/beta").mkdir(parents=True)
+        (repo / "crates/openasr-core/src/models/native_execution_services").mkdir(parents=True)
+        (repo / "crates/openasr-core/src/nn/attn.rs").write_text("pub fn a() {}\n", encoding="utf-8")
+        (repo / "crates/openasr-core/src/nn/encoder.rs").write_text("use super::{attn};\n", encoding="utf-8")
+        (repo / "crates/openasr-core/src/models/alpha/exec.rs").write_text(
+            "// comment mentioning crate::models::beta should be ignored\n"
+            "use crate::models::native_execution_services::session;\n"
+            "use crate::nn::{attn, encoder};\n",
+            encoding="utf-8",
+        )
+        (repo / "crates/openasr-core/src/models/beta/exec.rs").write_text(
+            "pub fn b() {}\n", encoding="utf-8"
+        )
+        (repo / "crates/openasr-core/src/models/native_execution_services/session.rs").write_text(
+            "pub struct SessionPool;\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.st"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        # Rename a shared file into beta/ AND add an untracked file in beta/
+        subprocess.run(["git", "-C", str(repo), "checkout", "-b", "work"], check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "mv",
+                "crates/openasr-core/src/models/native_execution_services/session.rs",
+                "crates/openasr-core/src/models/beta/moved.rs",
+            ],
+            check=True,
+        )
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "mv"], check=True, capture_output=True)
+        (repo / "crates/openasr-core/src/models/beta/new_untracked.rs").write_text("// new\n", encoding="utf-8")
+
+        files_wt = perf_gate_scope.git_changed_files(repo, "main", include_worktree=True)
+        self.assertIn("crates/openasr-core/src/models/native_execution_services/session.rs", files_wt)
+        self.assertIn("crates/openasr-core/src/models/beta/moved.rs", files_wt)
+        self.assertIn("crates/openasr-core/src/models/beta/new_untracked.rs", files_wt)
+        files_committed = perf_gate_scope.git_changed_files(repo, "main", include_worktree=False)
+        self.assertNotIn("crates/openasr-core/src/models/beta/new_untracked.rs", files_committed)
+
+        # Because the old shared path was preserved by --no-renames, scope MUST flag REQUIRED for unmapped `alpha`!
+        contract = perf_gate_scope.build_verification_contract(files_wt, repo=repo, base_ref="main")
+        self.assertEqual(contract["cross_model_protection"]["status"], "REQUIRED")
+        self.assertEqual(contract["cross_model_protection"]["models"], ["alpha"])
+        self.assertEqual(contract["target_models"], ["beta"])
+        self.assertTrue(contract["rss_split"]["required_for_ship"])
+
+        # Isolated change to beta only (comment in alpha does NOT create fake dependency on beta).
+        c_beta = perf_gate_scope.build_verification_contract(
+            ["crates/openasr-core/src/models/beta/exec.rs"], repo=repo
+        )
+        self.assertEqual(c_beta["cross_model_protection"]["status"], "SKIPPED")
+        self.assertEqual(c_beta["target_models"], ["beta"])
+
+    def test_aa_identity_per_cell_matching_and_absolute_cancel_ceiling(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_sha = perf_gate._sha256_file(str(base_bin))
+        cand_sha = perf_gate._sha256_file(str(cand_bin))
+        self.assertNotEqual(base_sha, cand_sha)
+
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 4000.0,
+            "warm_ms": 4000.0,
+            "peak_mib": 2000.0,
+            "cancel_ms": 28.0,
+            "conc_cancel_ms": 52.0,
+            "conc_normal_ms": 1000.0,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1000.0, "3": 1000.0},
+            "text": "hello",
+        }
+        # 1. Ordinary A/B compare report (distinct probe SHAs, is_aa=false) MUST be rejected as --aa-report.
+        ab_report = {
+            "mode": "compare",
+            "model": "funasr-nano",
+            "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": cand_sha,
+                "is_aa": False,
+            },
+            "serial": {
+                "unpinned|t=0|controlled": {
+                    "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2000.0},
+                    "candidate": {"warm_median_ms": 4000.0, "peak_mib": 2050.0},
+                }
+            },
+        }
+        ab_path = self.root / "ab_not_aa.json"
+        ab_path.write_text(json.dumps(ab_report), encoding="utf-8")
+        res_ab = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(ab_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_ab.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("refusing to use an A/B report", res_ab.stderr)
+
+        # 2. Valid A/A report covering ONLY t=0 and lane 3 must NOT mask regressions on t=8 or lane 2,
+        #    and MUST NOT soften concurrent abs > 50ms or serial crossing abs > 30ms.
+        aa_scoped = {
+            "mode": "compare",
+            "model": "funasr-nano",
+            "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "concurrent_wavs": [str(self.wav)],
+            "concurrent_budgets": [8, 2, 0, 4],
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": base_sha,
+                "is_aa": True,
+            },
+            "serial": {
+                "unpinned|t=0|controlled": {
+                    "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2000.0},
+                    "candidate": {"warm_median_ms": 4000.0, "peak_mib": 2025.0},
+                }
+            },
+            "cancel": {
+                "unpinned|t=0": {
+                    "baseline": {"cancel_median_ms": 20.0, "peak_mib": 2000.0},
+                    "candidate": {"cancel_median_ms": 30.0, "peak_mib": 2000.0},
+                }
+            },
+            "concurrent": {
+                "unpinned": {
+                    "baseline": {
+                        "peak_mib": 2000.0,
+                        "cancel_median_ms": 40.0,
+                        "normal_median_ms": 1000.0,
+                        "normal_by_lane_median_ms": {"3": 1000.0},
+                    },
+                    "candidate": {
+                        "peak_mib": 2000.0,
+                        "cancel_median_ms": 48.0,
+                        "normal_median_ms": 1000.0,
+                        "normal_by_lane_median_ms": {"3": 1200.0},
+                    },
+                }
+            },
+        }
+        aa_path = self.root / "aa_scoped.json"
+        aa_path.write_text(json.dumps(aa_scoped), encoding="utf-8")
+
+        # 2a. Budget t=8 RSS +18 MiB has NO A/A cell for t=8 (only t=0 was calibrated) -> FAIL!
+        res_budget = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--budgets",
+                "8",
+                "--aa-report",
+                str(aa_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {
+                "FAKE_BASE_CFG": json.dumps(base_cfg),
+                "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand", "peak_mib": 2018.0}),
+            },
+        )
+        self.assertEqual(res_budget.returncode, perf_gate.EXIT_FAIL, res_budget.stdout + res_budget.stderr)
+
+        # 2b. Lane 2 +15% has NO A/A entry (only lane 3 had +20% jitter) + concurrent cancel 53ms > 50ms abs
+        #     (delta +1ms <= 8ms A/A) + serial cancel 28->35ms crossing 30ms abs (delta +7ms <= 10ms A/A):
+        #     ALL THREE must stay hard FAIL!
+        cand_breach = {
+            **base_cfg,
+            "tag": "cand",
+            "cancel_ms": 35.0,
+            "conc_cancel_ms": 53.0,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1150.0, "3": 1000.0},
+        }
+        res_abs = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_breach)},
+        )
+        self.assertEqual(res_abs.returncode, perf_gate.EXIT_FAIL, res_abs.stdout + res_abs.stderr)
+        joined = "\n".join(json.loads(res_abs.stdout)["gate"]["failures"])
+        self.assertIn("cancel/unpinned|t=0: median 35.00ms", joined)
+        self.assertIn("exceeds absolute ceiling", joined)
+        self.assertIn("lane 2 concurrent normal-request latency regressed +15.00%", joined)
+
+        # 3. External --aa-report MUST reject mismatched concurrent_wavs, mismatched
+        #    concurrent_budgets, or missing concurrent scenario metadata when concurrent runs.
+        other_wav = self.root / "zh.wav"
+        other_wav.write_bytes(b"RIFF")
+        res_bad_wavs = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-wav",
+                str(self.wav),
+                "--concurrent-wav",
+                str(other_wav),
+                "--aa-report",
+                str(aa_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_bad_wavs.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_wavs mismatch", res_bad_wavs.stderr)
+
+        res_bad_budgets = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-budgets",
+                "4,4,4,4",
+                "--aa-report",
+                str(aa_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_bad_budgets.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_budgets mismatch", res_bad_budgets.stderr)
+
+        aa_missing_meta = {k: v for k, v in aa_scoped.items() if k != "concurrent_wavs"}
+        aa_missing_path = self.root / "aa_missing_conc_meta.json"
+        aa_missing_path.write_text(json.dumps(aa_missing_meta), encoding="utf-8")
+        res_missing_meta = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_missing_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_missing_meta.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_wavs mismatch", res_missing_meta.stderr)
+
+        aa_missing_budgets = {k: v for k, v in aa_scoped.items() if k != "concurrent_budgets"}
+        aa_missing_budgets_path = self.root / "aa_missing_conc_budgets.json"
+        aa_missing_budgets_path.write_text(json.dumps(aa_missing_budgets), encoding="utf-8")
+        res_missing_budgets = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_missing_budgets_path),
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_missing_budgets.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("concurrent_budgets mismatch", res_missing_budgets.stderr)
+
+    def test_protection_mode_rejects_serial_latency_regression(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 4000.0,
+            "warm_ms": 4000.0,
+            "peak_mib": 2100.0,
+            "cancel_ms": 7.5,
+            "conc_cancel_ms": 7.5,
+            "conc_normal_ms": 2500.0,
+            "text": "hello world",
+        }
+        # Candidate serial latency doubled (4000ms -> 8000ms) while memory/cancel/concurrent stay flat.
+        cand_slow = {**base_cfg, "tag": "cand", "warm_ms": 8000.0}
+        res = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--protection-mode",
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_slow)},
+        )
+        self.assertEqual(res.returncode, perf_gate.EXIT_FAIL, res.stdout + res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["gate"]["verdict"], "FAIL")
+        self.assertTrue(
+            any("protection serial latency regressed +100.00%" in f for f in rep["gate"]["failures"])
+        )
+
+    def test_strict_fp16_qa_checks_both_error_rate_and_normalized_transcript(self):
+        # Identical error_rate (73/986 edits each), but different normalized text ->
+        # strict FP16 MUST FAIL while bounded Q8 may pass.
+        report = {
+            "mode": "compare",
+            "host_os": "linux",
+            "serial": {},
+            "cancel": {},
+            "concurrent": {},
+            "qa": {
+                "zh-300s": {
+                    "lang": "zh",
+                    "baseline": {
+                        "truncated": 0,
+                        "text": "甲乙丙丁",
+                        "norm_text": "甲乙丙丁",
+                        "error_rate": 0.074037,
+                    },
+                    "candidate": {
+                        "truncated": 0,
+                        "text": "甲乙戊丁",
+                        "norm_text": "甲乙戊丁",
+                        "error_rate": 0.074037,
+                    },
+                }
+            },
+        }
+        fp16_gate = perf_gate.evaluate_gate(report, perf_gate.GateBudgets(allow_q8_bounded=False))
+        self.assertFalse(fp16_gate["passed"])
+        self.assertEqual(fp16_gate["verdict"], "FAIL")
+        self.assertIn("qa/zh-300s: normalized transcript diverged", fp16_gate["failures"])
+
+        q8_gate = perf_gate.evaluate_gate(report, perf_gate.GateBudgets(allow_q8_bounded=True))
+        self.assertTrue(q8_gate["passed"])
+        self.assertEqual(q8_gate["verdict"], "PASS")
 
 
 if __name__ == "__main__":
