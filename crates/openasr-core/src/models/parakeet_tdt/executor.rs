@@ -1,12 +1,13 @@
 //! parakeet-tdt transcription core: frontend -> encoder graph (with in-graph
-//! joint encoder projection) -> TDT greedy control -> detokenize. Ordinary CPU
-//! inference uses the scalar predictor/joint. Accelerated routes and explicit
-//! selection traces execute both neural stages through persistent graphs.
+//! joint encoder projection) -> TDT greedy control -> detokenize. Qualified
+//! offline CPU sessions, accelerated routes and explicit selection traces use
+//! persistent predictor/joint graphs. Other CPU requests keep the scalar head.
 
 use std::fmt;
 use std::sync::Arc;
 
 use crate::api::backend::WordTimestamp;
+use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata};
 use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
@@ -19,11 +20,18 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT, build_seq2seq_streaming_session,
 };
+use crate::models::native_execution_services::session::{
+    CpuSessionDemand, LoadedModel, SessionPool, SessionRequest, Stage,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::parakeet_ctc::frontend::ParakeetFrontend;
 use crate::models::parakeet_runtime_memory::{
     FastConformerMemoryTopology, FastConformerSystemMemoryPlan, checked_sum, element_bytes,
     named_tensor_quote_bytes, plan_fastconformer_system_memory, tokenizer_quote_bytes,
+};
+use crate::models::prepared_runtime_cache::{
+    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
+    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
@@ -57,13 +65,20 @@ type ParakeetTdtRuntimeActor =
 
 const PARAKEET_TDT_RUNTIME_MAX_IDLE_ENTRIES: usize = 4;
 const PARAKEET_TDT_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 4;
+// A four-way split can leave the longest encoder on a quarter team even
+// after its shorter peers finish. A pair also bounds resident graph scratch.
+const CPU_SESSIONS: usize = 2;
 
 const PARAKEET_TDT_STREAMING_EXECUTOR_ID: &str = "parakeet-tdt-ggml-redecode-streaming-executor-v1";
 
 struct ParakeetTdtPreparedRuntime {
+    graph: ParakeetTdtEncoderGraph,
+    resources: TdtResources,
+}
+
+struct TdtResources {
     metadata: ParakeetTdtExecutionMetadata,
     tokenizer: ParakeetTdtTokenizer,
-    graph: ParakeetTdtEncoderGraph,
     decoder: ParakeetTdtDecoderRuntime,
 }
 
@@ -83,14 +98,18 @@ pub(crate) struct ParakeetTdtTranscription {
     pub words: Vec<WordTimestamp>,
 }
 
+fn pool_limits(max_instances: usize) -> AdmittedPinnedRuntimeActorCheckoutPoolLimits {
+    AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        PARAKEET_TDT_RUNTIME_MAX_IDLE_ENTRIES,
+        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+        max_instances,
+    )
+}
+
 fn new_parakeet_tdt_runtime_pool() -> Arc<ParakeetTdtRuntimePool> {
     Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
         "openasr-parakeet-tdt-runtime-owner",
-        AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-            PARAKEET_TDT_RUNTIME_MAX_IDLE_ENTRIES,
-            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-            PARAKEET_TDT_RUNTIME_MAX_INSTANCES_PER_KEY,
-        ),
+        pool_limits(PARAKEET_TDT_RUNTIME_MAX_INSTANCES_PER_KEY),
     ))
 }
 
@@ -195,10 +214,12 @@ fn checkout_parakeet_tdt_prepared_runtime(
                     .checked_add(plan.build_peak_bytes)
                     .ok_or_else(|| "parakeet-tdt measured build peak overflowed".to_string())?;
                 let runtime = ParakeetTdtPreparedRuntime {
-                    metadata,
-                    tokenizer,
                     graph,
-                    decoder,
+                    resources: TdtResources {
+                        metadata,
+                        tokenizer,
+                        decoder,
+                    },
                 };
                 Ok(SystemMemoryAllocationOutcome::new(
                     runtime,
@@ -219,15 +240,11 @@ fn checkout_parakeet_tdt_prepared_runtime(
     )
 }
 
-fn parakeet_tdt_runtime_system_memory_quote(
-    gguf_metadata: &GgufMetadata,
+fn encoder_memory_plan(
     tensor_index: &crate::GgufTensorIndex,
     metadata: ParakeetTdtExecutionMetadata,
-    pack_content_id: &str,
-    head: TdtHeadPlan,
-) -> Result<(SystemMemoryAllocationQuote, FastConformerSystemMemoryPlan), SystemMemoryOwnerError> {
-    let tokenizer_bytes = tokenizer_quote_bytes(gguf_metadata, "parakeet-tdt")?;
-    let plan = plan_fastconformer_system_memory(
+) -> Result<FastConformerSystemMemoryPlan, SystemMemoryOwnerError> {
+    plan_fastconformer_system_memory(
         tensor_index,
         FastConformerMemoryTopology {
             n_layers: metadata.n_layers,
@@ -237,19 +254,38 @@ fn parakeet_tdt_runtime_system_memory_quote(
             bound_tail_weight: "enc.proj.weight",
             retained_tail_bias: "enc.proj.bias",
         },
+    )
+}
+
+fn host_decoder_quote(
+    tensor_index: &crate::GgufTensorIndex,
+    metadata: ParakeetTdtExecutionMetadata,
+) -> Result<(u64, u64), SystemMemoryOwnerError> {
+    let predictor = parakeet_tdt_predictor_quote_bytes(tensor_index, metadata.pred_layers)?;
+    let joint = checked_sum(
+        [
+            named_tensor_quote_bytes(tensor_index, "joint.pred.weight", true)?,
+            named_tensor_quote_bytes(tensor_index, "joint.pred.bias", true)?,
+            named_tensor_quote_bytes(tensor_index, "joint.out.weight", true)?,
+            named_tensor_quote_bytes(tensor_index, "joint.out.bias", true)?,
+        ],
+        "parakeet-tdt quoted joint bytes",
     )?;
+    Ok((predictor, joint))
+}
+
+fn parakeet_tdt_runtime_system_memory_quote(
+    gguf_metadata: &GgufMetadata,
+    tensor_index: &crate::GgufTensorIndex,
+    metadata: ParakeetTdtExecutionMetadata,
+    pack_content_id: &str,
+    head: TdtHeadPlan,
+) -> Result<(SystemMemoryAllocationQuote, FastConformerSystemMemoryPlan), SystemMemoryOwnerError> {
+    let tokenizer_bytes = tokenizer_quote_bytes(gguf_metadata, "parakeet-tdt")?;
+    let plan = encoder_memory_plan(tensor_index, metadata)?;
     let (predictor_bytes, joint_bytes, device_decoder_bytes) = match head {
         TdtHeadPlan::Host => {
-            let predictor = parakeet_tdt_predictor_quote_bytes(tensor_index, metadata.pred_layers)?;
-            let joint = checked_sum(
-                [
-                    named_tensor_quote_bytes(tensor_index, "joint.pred.weight", true)?,
-                    named_tensor_quote_bytes(tensor_index, "joint.pred.bias", true)?,
-                    named_tensor_quote_bytes(tensor_index, "joint.out.weight", true)?,
-                    named_tensor_quote_bytes(tensor_index, "joint.out.bias", true)?,
-                ],
-                "parakeet-tdt quoted joint bytes",
-            )?;
+            let (predictor, joint) = host_decoder_quote(tensor_index, metadata)?;
             (predictor, joint, 0)
         }
         TdtHeadPlan::Graph { resident, .. } => {
@@ -314,9 +350,10 @@ fn parakeet_tdt_predictor_quote_bytes(
     checked_sum(values, "parakeet-tdt quoted predictor bytes")
 }
 
-impl ParakeetTdtPreparedRuntime {
+impl TdtResources {
     fn transcribe(
-        &mut self,
+        &self,
+        graph: &mut ParakeetTdtEncoderGraph,
         samples: &[f32],
         word_timestamps: bool,
         is_canceled: &dyn Fn() -> bool,
@@ -326,8 +363,7 @@ impl ParakeetTdtPreparedRuntime {
         let features = frontend
             .features_from_samples(samples)
             .map_err(|e| e.to_string())?;
-        let output = self
-            .graph
+        let output = graph
             .encode(&ParakeetTdtMelFeatures {
                 data: features.data,
                 n_frames: features.n_frames,
@@ -340,7 +376,7 @@ impl ParakeetTdtPreparedRuntime {
                 output.joint_hidden, self.metadata.joint_hidden
             ));
         }
-        let emitted = match &mut self.decoder {
+        let emitted = match &self.decoder {
             ParakeetTdtDecoderRuntime::Host(host) => tdt_greedy_decode_with_progress(
                 &output.features,
                 output.frame_count,
@@ -351,7 +387,7 @@ impl ParakeetTdtPreparedRuntime {
                 decode_work_progress,
             )?,
             ParakeetTdtDecoderRuntime::Device => {
-                let decoder = self.graph.device_decoder_mut().ok_or_else(|| {
+                let decoder = graph.device_decoder_mut().ok_or_else(|| {
                     "parakeet-tdt accelerated runtime lost its device decoder".to_string()
                 })?;
                 tdt_greedy_decode_with_backend(
@@ -397,7 +433,8 @@ fn transcribe_parakeet_tdt_pcm_cached(
     let samples = samples.to_vec();
     actor
         .call_mut_fallible(move |runtime| {
-            runtime.transcribe(
+            runtime.resources.transcribe(
+                &mut runtime.graph,
                 &samples,
                 word_timestamps,
                 &|| control.is_canceled(),
@@ -407,10 +444,224 @@ fn transcribe_parakeet_tdt_pcm_cached(
         .map_err(|error| error.to_string())?
 }
 
+// The public Q4_K and Q8_0 packs have identical sizes and tensor types.
+// Only the two qualified v3 artifacts may use the offline CPU sessions.
+fn qualified_cpu_pack(content_id: &str) -> bool {
+    matches!(
+        content_id,
+        "sha256:fde514b45dbeabd17b24bd3cdcba8b65b4bbc1be4b04efe085cb43d7eebe32a9"
+            | "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454"
+    )
+}
+
+type CpuModel = LoadedModel<CpuWeights>;
+type CpuSessionKey = (PackContentKey, crate::StrongFileIdentity, ExecutionLaneKey);
+
+struct CpuWeights {
+    resources: TdtResources,
+    // Keep the mapping charged even when the last session is retired.
+    _residency: PackWeightResidencyHandle,
+}
+struct CpuSession {
+    graph: ParakeetTdtEncoderGraph,
+    model: PreparedRuntimeHandle<CpuModel>,
+}
+
+fn retain_cpu_weight_residency(
+    preflight: &crate::GgufRuntimeSourcePreflight,
+) -> Result<PackWeightResidencyHandle, String> {
+    use crate::device::execution_memory::{
+        DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
+    };
+    use crate::models::native_execution_services::{
+        current_memory_reservation_cohort_id, current_native_execution_memory_broker,
+    };
+    use crate::models::system_memory_owner::reserve_host_activation;
+    let capacity_error = |reason: &str| {
+        SystemMemoryOwnerError::capacity_failure("parakeet_tdt_weight_residency", reason)
+            .to_string()
+    };
+    let broker = current_native_execution_memory_broker()
+        .ok_or_else(|| capacity_error("no injected memory broker"))?;
+    let snapshot = DeviceMemorySnapshot {
+        free_bytes: crate::host::host_available_memory_bytes()
+            .ok_or_else(|| capacity_error("host available-memory observation unavailable"))?,
+        total_bytes: crate::host::host_total_memory_bytes()
+            .ok_or_else(|| capacity_error("host total-memory observation unavailable"))?,
+        confidence: MemoryObservationConfidence::DeviceSnapshot,
+    };
+    let mapping = preflight.runtime_source.backing_mmap();
+    let cohort = current_memory_reservation_cohort_id();
+    let (residency, _) = reserve_host_activation(snapshot, |snapshot| {
+        broker.acquire_open_pack_weight_residency(
+            MemoryDomainKey::SystemMemory,
+            Arc::clone(&mapping),
+            snapshot,
+            cohort,
+        )
+    })?;
+    Ok(residency)
+}
+
+impl HostNeutralPreparedRuntime for CpuModel {
+    const RETAINS_SOURCE_MAPPING: bool = true;
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        content_id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let capacity =
+            |reason: String| SystemMemoryOwnerError::capacity_failure("parakeet_tdt_model", reason);
+        let retained = checked_sum(
+            [
+                Self::binding_bytes(context.metadata, context.tensor_index, content_id)
+                    .map_err(capacity)?,
+                tokenizer_quote_bytes(context.metadata, "parakeet-tdt")?,
+            ],
+            "parakeet-tdt CPU model",
+        )?;
+        SystemMemoryAllocationQuote::new(
+            format!("parakeet-tdt-cpu-model:{content_id}"),
+            retained,
+            retained,
+        )
+    }
+}
+
+impl SystemMemoryMaterialization for CpuModel {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let preflight = &self.preflight;
+        checked_sum(
+            [
+                Self::binding_bytes(
+                    &preflight.metadata,
+                    &preflight.tensor_index,
+                    preflight.runtime_source.content_id(),
+                )?,
+                self.resources.tokenizer.retained_system_memory_bytes()?,
+            ],
+            "parakeet-tdt measured CPU model",
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+impl ParakeetTdtGgmlExecutor {
+    fn transcribe_cpu(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+    ) -> Result<ParakeetTdtTranscription, String> {
+        let demand = CpuSessionDemand::preparing();
+        let preflight = request.runtime_source_preflight();
+        let source = &preflight.runtime_source;
+        let backend = GgmlCpuGraphBackend::Cpu;
+        let model = self.models.get_or_try_insert_with(
+            source,
+            PreparedRuntimeQuoteContext {
+                model_architecture: request.selected_family.model_architecture,
+                metadata: &preflight.metadata,
+                tensor_index: &preflight.tensor_index,
+                backend,
+            },
+            || {
+                let residency = retain_cpu_weight_residency(preflight)?;
+                let metadata = parse_parakeet_tdt_execution_metadata(&preflight.metadata)
+                    .map_err(|error| error.to_string())?;
+                let tokenizer = ParakeetTdtTokenizer::from_metadata(&preflight.metadata)?;
+                Ok(LoadedModel {
+                    preflight: preflight.clone(),
+                    weights: CpuWeights {
+                        resources: TdtResources {
+                            metadata,
+                            tokenizer,
+                            decoder: ParakeetTdtDecoderRuntime::Device,
+                        },
+                        _residency: residency,
+                    },
+                })
+            },
+            || "parakeet-tdt CPU model cache poisoned".to_string(),
+            |error| error.to_string(),
+        )?;
+        let config = super::graph_config::parakeet_tdt_encoder_graph_config(backend);
+        let metadata = model.resources.metadata;
+        let control = Arc::clone(&request.execution_context.control);
+        let content_id = source.content_id();
+        let session = self.sessions.checkout_session(
+            (
+                PackContentKey::for_runtime_source(source),
+                source.strong_file_identity(),
+                current_execution_lane_key(backend),
+            ),
+            SessionRequest {
+                content_id,
+                control: &control,
+                cpu: Some([config; 2]),
+                max_sessions: CPU_SESSIONS,
+            },
+            || {
+                let plan = encoder_memory_plan(&preflight.tensor_index, metadata)
+                    .map_err(|error| error.to_string())?;
+                let decoder = device_decoder_quote_bytes(metadata, false)?;
+                let total = |bytes| {
+                    checked_sum([bytes, decoder], "parakeet-tdt CPU graphs")
+                        .map_err(|error| error.to_string())
+                };
+                SystemMemoryAllocationQuote::new(
+                    format!("parakeet-tdt-cpu-session:{content_id}"),
+                    total(plan.build_peak_bytes)?,
+                    total(plan.graph_retained_bytes)?,
+                )
+                .map_err(|error| error.to_string())
+            },
+            move || {
+                // Use the cached mapping, not a fresh mapping of the same file.
+                let reader = build_runtime_tensor_reader_from_preflight(&model.preflight)
+                    .map_err(|error| error.to_string())?;
+                let weights = load_parakeet_tdt_encoder_weights(&reader, &metadata)
+                    .map_err(|error| error.to_string())?;
+                let graph = ParakeetTdtEncoderGraph::new(
+                    &weights,
+                    metadata,
+                    &model.preflight,
+                    config,
+                    TdtHeadPlan::Graph {
+                        resident: false,
+                        trace: false,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(CpuSession { graph, model })
+            },
+            |session| session.graph.retained_system_memory_bytes(),
+            |error| error.to_string(),
+        )?;
+        drop(demand);
+        let samples = request.prepared_audio.samples_f32.to_vec();
+        let word_timestamps = request.request_options.word_timestamps;
+        let progress = request
+            .execution_context
+            .decode_work_progress_observer()
+            .cloned();
+        session
+            .run(Stage::Encoder, move |session| {
+                session.model.resources.transcribe(
+                    &mut session.graph,
+                    &samples,
+                    word_timestamps,
+                    &|| control.is_canceled(),
+                    progress.as_ref(),
+                )
+            })
+            .map_err(|error| error.to_string())?
+    }
+}
+
 /// Dedicated GgmlAsrViewExecutor for parakeet-tdt (DedicatedRuntimeExecutorV1).
 #[derive(Clone)]
 pub(crate) struct ParakeetTdtGgmlExecutor {
     runtime_pool: Arc<ParakeetTdtRuntimePool>,
+    models: Arc<PreparedRuntimeCache<CpuModel>>,
+    sessions: Arc<SessionPool<CpuSessionKey, CpuSession>>,
 }
 
 impl fmt::Debug for ParakeetTdtGgmlExecutor {
@@ -425,12 +676,20 @@ impl Default for ParakeetTdtGgmlExecutor {
     fn default() -> Self {
         Self {
             runtime_pool: new_parakeet_tdt_runtime_pool(),
+            models: Arc::default(),
+            sessions: Arc::new(SessionPool::new(
+                "openasr-parakeet-tdt-cpu-session",
+                pool_limits(CPU_SESSIONS),
+            )),
         }
     }
 }
 
 impl ParakeetTdtGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.sessions
+            .evict_where(|(key, _, _)| key.pack_content_id == pack_content_id);
+        self.models.evict_content_id(pack_content_id);
         self.runtime_pool
             .evict_where(|(key, _lane, _head)| key.pack_content_id == pack_content_id);
     }
@@ -466,6 +725,23 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
         crate::models::ggml_asr_executor::GgmlAsrExecutionError,
     > {
+        self.execute(request, true)
+    }
+
+    fn unload_idle_state(&self) {
+        self.sessions.clear();
+        self.models.clear();
+        self.runtime_pool.clear();
+    }
+}
+
+impl ParakeetTdtGgmlExecutor {
+    fn execute(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        offline: bool,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrExecutionResult, GgmlAsrExecutionError>
+    {
         use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::GgmlAsrExecutionResult;
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
@@ -477,18 +753,29 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         // cached prepared-runtime path against that same open source -- never
         // reopen or reparse a path inside the executor.
         let preflight = request.runtime_source_preflight();
-        let output = transcribe_parakeet_tdt_pcm_cached(
-            &self.runtime_pool,
-            &request.prepared_audio.samples_f32,
-            preflight,
-            request.request_options.word_timestamps,
-            request.resolved_runtime.backend(),
-            Arc::clone(&request.execution_context.control),
-            request
-                .execution_context
-                .decode_work_progress_observer()
-                .cloned(),
-        )
+        let output = if offline
+            && request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu
+            && !request.request_options.serve_batch.enabled()
+            && request.request_options.adapter_path.is_none()
+            && !crate::models::native_execution_services::selection_evidence_requested()
+            && crate::ggml_runtime::GgmlCpuGraphConfig::resolve_runtime_scheduler_usage()
+            && qualified_cpu_pack(preflight.runtime_source.content_id())
+        {
+            self.transcribe_cpu(request)
+        } else {
+            transcribe_parakeet_tdt_pcm_cached(
+                &self.runtime_pool,
+                &request.prepared_audio.samples_f32,
+                preflight,
+                request.request_options.word_timestamps,
+                request.resolved_runtime.backend(),
+                Arc::clone(&request.execution_context.control),
+                request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned(),
+            )
+        }
         .map_err(fail)?;
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
         Ok(GgmlAsrExecutionResult {
@@ -513,12 +800,8 @@ impl GgmlAsrStreamingExecutor for ParakeetTdtGgmlExecutor {
         &self,
         request: &GgmlAsrStreamingSessionRequest,
     ) -> Result<Box<dyn NativeAsrSession>, GgmlAsrExecutionError> {
-        // Partials re-decode the trailing window through the same offline
-        // pipeline as the FINAL (the shared re-decode session every
-        // non-frame-sync family uses); the FINAL stays byte-identical to
-        // `execute()`. TDT's frame-synchronous decode makes a true
-        // append-only frame-sync driver possible later; the offline re-decode
-        // keeps v1 honest and simple.
+        // Both partials and FINAL stay on the original streaming re-decode
+        // path. The pooled CPU graph head is qualified for offline use only.
         build_seq2seq_streaming_session(
             self.clone(),
             PARAKEET_TDT_STREAMING_EXECUTOR_ID,
@@ -526,12 +809,12 @@ impl GgmlAsrStreamingExecutor for ParakeetTdtGgmlExecutor {
             "parakeet-tdt",
             request,
             STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
-            <ParakeetTdtGgmlExecutor as GgmlAsrViewExecutor>::execute_view,
+            |executor, request| executor.execute(request, false),
         )
     }
 
     fn unload_idle_state(&self) {
-        self.runtime_pool.clear();
+        GgmlAsrViewExecutor::unload_idle_state(self);
     }
 }
 
@@ -540,6 +823,33 @@ mod tests {
     use super::*;
     use crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source;
     use std::path::Path;
+
+    #[test]
+    fn qualified_cpu_packs_match_public_tdt_v3_catalog() {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../model-registry/catalog.public.json"
+        )))
+        .unwrap();
+        let model = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "parakeet-tdt-0.6b-v3")
+            .unwrap();
+        let quants = model["quants"].as_array().unwrap();
+        for (quant, expected) in [("fp16", true), ("q8_0", true), ("q4_k", false)] {
+            let entry = quants.iter().find(|q| q["quant"] == quant).unwrap();
+            let sha = entry["sha256"].as_str().unwrap();
+            assert_eq!(
+                qualified_cpu_pack(&format!("sha256:{sha}")),
+                expected,
+                "{quant}"
+            );
+            assert!(!qualified_cpu_pack(sha));
+        }
+        assert!(!qualified_cpu_pack(&format!("sha256:{}", "0".repeat(64))));
+    }
 
     fn read_wav_mono_16k(path: &Path) -> Option<Vec<f32>> {
         let bytes = std::fs::read(path).ok()?;
