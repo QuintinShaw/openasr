@@ -25,12 +25,18 @@ python3 "$b" profile "$work"/*.log
 
 Counters are per log, not additive. They may include different requests and cold/warm samples. `inference` is inclusive; a token build is nested inside the decoder loop. Empty counters mean no recognized instrumentation. Disable profiling for final measurement. [Probe protocol](PROBE.md) describes best-of-N vs median and the limits of backend claims.
 
-## Perf gate (speed, cancellation, mixed-budget concurrency)
+## Perf gate (scope contract, speed, RSS split, cancellation, mixed-budget concurrency)
 
-Build the probe once (`cargo build --release -p openasr-core --example perf_gate_probe`), then run fail-early screening (`fast`) or interleaved AB/BA/AB delivery verification (`ship`) using request-level `--budgets` (unset `OPENASR_GGML_CPU_THREADS` so default and shared-owner routing stay intact):
+First emit the dependency-aware verification contract shared by the primary agent and independent reviewer (`SKIPPED` when changes are isolated to one model family; `REQUIRED` with affected peer models when shared runtime or `nn/` modules change):
 
 ```sh
 b=tooling/modelbench/bench.py
+python3 "$b" perf-gate scope --repo . --base origin/main --out "$work/verification-contract.json"
+```
+
+Build the probe once (`cargo build --release -p openasr-core --example perf_gate_probe`), then run fail-early screening (`fast`) or interleaved AB/BA/AB delivery verification (`ship`, which includes built-in independent cold-peak and post-warmup reset warm-peak RSS checks via `--reset-hwm-after-warmup`; Linux resets `/proc/self/status` `VmHWM` natively while macOS/Windows report `supported=false` with a warning, and `--skip-rss-split` is available when comparing against legacy probe binaries) using request-level `--budgets` (unset `OPENASR_GGML_CPU_THREADS` so default and shared-owner routing stay intact):
+
+```sh
 python3 "$b" perf-gate fast --probe "$CAND" --baseline-probe "$BASE" \
   --model qwen3-asr-0.6b --pack "$pack" --wav "$wav30" --out "$work/fast.json"
 python3 "$b" perf-gate ship --probe "$CAND" --baseline-probe "$BASE" \
@@ -38,6 +44,8 @@ python3 "$b" perf-gate ship --probe "$CAND" --baseline-probe "$BASE" \
   --topologies pinned:0-7,unpinned --budgets 0,8 --control-modes controlled,plain \
   --out "$work/ship.json"
 ```
+
+For zero-speedup cross-model protection checks, pass `--protection-mode --aa-calibrate` (or reuse a same-host `--aa-report FILE`): continuous breaches within the empirical A/A noise floor exit `3` (`INCONCLUSIVE_WITHIN_AA_NOISE`) with a stop decision instead of triggering unbounded wave expansion, while hard constraints (truncation, isolation mismatches, cancel/recovery failures, transcript/WER/CER regressions) always exit `1` (`FAIL`).
 
 Omit `--baseline-probe` to capture a clean single-arm baseline (optionally interleaved with `--peer-cmd` and `--qa-manifest`).
 

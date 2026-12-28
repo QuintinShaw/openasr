@@ -43,6 +43,7 @@ struct CliConfig {
     plain: bool,
     warmup: usize,
     runs: usize,
+    reset_hwm_after_warmup: bool,
     cancel_ms: Vec<u64>,
     concurrent_budgets: Vec<u16>,
     concurrent_cycles: usize,
@@ -92,6 +93,7 @@ fn parse_args() -> Result<CliConfig, Box<dyn Error>> {
     let mut plain = false;
     let mut warmup: usize = 1;
     let mut runs: usize = 3;
+    let mut reset_hwm_after_warmup = false;
     let mut cancel_ms: Vec<u64> = Vec::new();
     let mut concurrent_budgets: Vec<u16> = vec![8, 2, 0, 4];
     let mut concurrent_cycles: usize = 2;
@@ -131,6 +133,7 @@ fn parse_args() -> Result<CliConfig, Box<dyn Error>> {
                     .ok_or("--runs requires a value")?
                     .parse::<usize>()?;
             }
+            "--reset-hwm-after-warmup" => reset_hwm_after_warmup = true,
             "--cancel-ms" => {
                 let raw = args.next().ok_or("--cancel-ms requires a value")?;
                 for part in raw.split(',') {
@@ -180,6 +183,7 @@ fn parse_args() -> Result<CliConfig, Box<dyn Error>> {
         plain,
         warmup,
         runs,
+        reset_hwm_after_warmup,
         cancel_ms,
         concurrent_budgets,
         concurrent_cycles,
@@ -195,12 +199,96 @@ fn sha256_hex(text: &str) -> String {
     hex::encode(digest)
 }
 
+#[cfg(target_os = "linux")]
+fn read_proc_self_vm_kib() -> Option<(Option<u64>, Option<u64>)> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let mut rss = None;
+    let mut hwm = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest.split_whitespace().next()?.parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    Some((rss, hwm))
+}
+
 fn current_rss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if let Some((Some(rss), _)) = read_proc_self_vm_kib() {
+        return Some(rss);
+    }
     current_rss_bytes().map(|bytes| bytes / 1024)
 }
 
 fn peak_rss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    if let Some((_, Some(hwm))) = read_proc_self_vm_kib() {
+        return Some(hwm);
+    }
     peak_rss_bytes().map(|bytes| bytes / 1024)
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_HWM_RESET_TOLERANCE_KIB: u64 = 2048;
+
+#[cfg(target_os = "linux")]
+fn emit_post_warmup_hwm_reset() -> Result<(), Box<dyn Error>> {
+    let (pre_rss, pre_hwm) = read_proc_self_vm_kib().unwrap_or((None, None));
+    fs::write("/proc/self/clear_refs", "5\n")
+        .map_err(|err| format!("failed to reset Linux VmHWM via /proc/self/clear_refs: {err}"))?;
+    let (post_rss, post_hwm) = read_proc_self_vm_kib().unwrap_or((None, None));
+    // Allow minor page/percpu_counter RSS batch jitter (Linux 6.2+) around steady-state
+    // VmHWM == VmRSS, while still proving a real drop whenever warmup exceeded steady RSS.
+    let verified = match (pre_hwm, post_rss, post_hwm) {
+        (Some(before), Some(rss), Some(after)) => {
+            let close_to_rss = after.saturating_sub(rss) <= LINUX_HWM_RESET_TOLERANCE_KIB;
+            let reset_dropped = if before > rss.saturating_add(LINUX_HWM_RESET_TOLERANCE_KIB) {
+                after < before
+            } else {
+                after <= before.saturating_add(LINUX_HWM_RESET_TOLERANCE_KIB)
+            };
+            close_to_rss && reset_dropped
+        }
+        _ => false,
+    };
+    println!(
+        "{}",
+        json!({
+            "event": "hwm_reset",
+            "supported": true,
+            "verified": verified,
+            "pre_reset_rss_kib": pre_rss,
+            "pre_reset_hwm_kib": pre_hwm,
+            "post_reset_rss_kib": post_rss,
+            "post_reset_hwm_kib": post_hwm,
+        })
+    );
+    if !verified {
+        return Err(format!(
+            "Linux VmHWM reset verification failed (pre_hwm={pre_hwm:?}, post_rss={post_rss:?}, post_hwm={post_hwm:?})"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn emit_post_warmup_hwm_reset() -> Result<(), Box<dyn Error>> {
+    println!(
+        "{}",
+        json!({
+            "event": "hwm_reset",
+            "supported": false,
+            "verified": false,
+            "pre_reset_rss_kib": current_rss_kib(),
+            "pre_reset_hwm_kib": peak_rss_kib(),
+            "post_reset_rss_kib": current_rss_kib(),
+            "post_reset_hwm_kib": peak_rss_kib(),
+        })
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -470,6 +558,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     },
                 )?;
                 run_id += 1;
+            }
+            if cfg.reset_hwm_after_warmup && cfg.warmup > 0 {
+                emit_post_warmup_hwm_reset()?;
             }
             for i in 0..cfg.runs {
                 execute_one(
