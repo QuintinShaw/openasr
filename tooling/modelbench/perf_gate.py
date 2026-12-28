@@ -65,6 +65,7 @@ class GateBudgets:
     aa_noise_multiplier: float = 1.15
     default_max_concurrent_cycles: int = DEFAULT_MAX_CONCURRENT_CYCLES
     protection_mode: bool = False
+    protection_serial_max_reg_pct: float = 3.0
 
 
 def normalize_text(text: str) -> str:
@@ -610,14 +611,49 @@ def summarize_rss_split_records(records: list[dict[str, Any]], *, warm_reset: bo
     return summary
 
 
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _validate_aa_report_invariants(
     aa_report: dict[str, Any],
     *,
     expected_model: str | None = None,
     expected_backend: str | None = None,
+    expected_pack_name: str | None = None,
+    expected_wav_name: str | None = None,
+    expected_baseline_sha256: str | None = None,
 ) -> None:
     if aa_report.get("mode") != "compare":
         raise ValueError("A/A calibration report must be a compare report (baseline vs candidate)")
+    probes = aa_report.get("probes")
+    if not isinstance(probes, dict):
+        raise ValueError(
+            "A/A report missing probe identity metadata ('probes'); ordinary A/B reports cannot serve as A/A noise baselines"
+        )
+    base_sha = probes.get("baseline_sha256")
+    cand_sha = probes.get("candidate_sha256")
+    if (
+        not isinstance(base_sha, str)
+        or not base_sha
+        or not isinstance(cand_sha, str)
+        or not cand_sha
+        or base_sha != cand_sha
+        or probes.get("is_aa") is not True
+    ):
+        raise ValueError(
+            "A/A report probe identity mismatch (baseline_sha256 must equal candidate_sha256 with is_aa=true); "
+            "refusing to use an A/B report as A/A noise baseline"
+        )
+    if expected_baseline_sha256 is not None and base_sha != expected_baseline_sha256:
+        raise ValueError(
+            f"A/A report baseline probe SHA-256 mismatch: expected '{expected_baseline_sha256[:12]}', "
+            f"got '{base_sha[:12]}'"
+        )
     if expected_model is not None and aa_report.get("model") != expected_model:
         raise ValueError(
             f"A/A report model mismatch: expected '{expected_model}', got '{aa_report.get('model')}'"
@@ -626,6 +662,18 @@ def _validate_aa_report_invariants(
         raise ValueError(
             f"A/A report backend mismatch: expected '{expected_backend}', got '{aa_report.get('backend')}'"
         )
+    if expected_pack_name is not None:
+        aa_pack = aa_report.get("pack")
+        if not isinstance(aa_pack, str) or Path(aa_pack).name != expected_pack_name:
+            raise ValueError(
+                f"A/A report pack mismatch: expected '{expected_pack_name}', got '{aa_pack}'"
+            )
+    if expected_wav_name is not None:
+        aa_wav = aa_report.get("wav")
+        if not isinstance(aa_wav, str) or Path(aa_wav).name != expected_wav_name:
+            raise ValueError(
+                f"A/A report wav mismatch: expected '{expected_wav_name}', got '{aa_wav}'"
+            )
     # Reject A/A reports that themselves suffered hard failures (crashes, isolation mismatches,
     # cancel failures, truncation drift, or failed Linux HWM reset).
     for sec in ("serial", "rss_cold", "rss_warm"):
@@ -660,78 +708,82 @@ def extract_aa_noise_envelope(
     *,
     expected_model: str | None = None,
     expected_backend: str | None = None,
+    expected_pack_name: str | None = None,
+    expected_wav_name: str | None = None,
+    expected_baseline_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Extract category-isolated empirical noise bounds from a same-scenario A/A compare report."""
+    """Extract per-cell (topology/budget/lane/metric) empirical noise bounds from an A/A report."""
     _validate_aa_report_invariants(
-        aa_report, expected_model=expected_model, expected_backend=expected_backend
+        aa_report,
+        expected_model=expected_model,
+        expected_backend=expected_backend,
+        expected_pack_name=expected_pack_name,
+        expected_wav_name=expected_wav_name,
+        expected_baseline_sha256=expected_baseline_sha256,
     )
-    mem_by_sec: dict[str, list[float]] = {
-        "mem_serial": [],
-        "mem_rss_cold": [],
-        "mem_rss_warm": [],
-        "mem_cancel": [],
-        "mem_concurrent": [],
-    }
-    lane_regs: list[float] = []
-    cancel_serial_deltas: list[float] = []
-    cancel_conc_deltas: list[float] = []
-    serial_speedups: list[float] = []
+    by_scope: dict[str, dict[str, float]] = {}
 
-    def add_mem(bucket: str, base_mib: Any, cand_mib: Any) -> None:
+    def set_metric(scope: str, metric: str, value: float, ndigits: int) -> None:
+        by_scope.setdefault(scope, {})[metric] = round(abs(float(value)), ndigits)
+
+    def add_mem(scope: str, base_mib: Any, cand_mib: Any) -> None:
         if isinstance(base_mib, (int, float)) and isinstance(cand_mib, (int, float)):
-            mem_by_sec[bucket].append(abs(float(cand_mib) - float(base_mib)))
+            set_metric(scope, "mem_mib", float(cand_mib) - float(base_mib), 3)
 
-    for cell in aa_report.get("serial", {}).values():
+    for cell_key, cell in aa_report.get("serial", {}).items():
+        scope = f"serial:{cell_key}"
         b, c = cell.get("baseline") or {}, cell.get("candidate") or {}
-        add_mem("mem_serial", b.get("peak_mib"), c.get("peak_mib"))
+        add_mem(scope, b.get("peak_mib"), c.get("peak_mib"))
         bm, cm = b.get("warm_median_ms"), c.get("warm_median_ms")
         if isinstance(bm, (int, float)) and isinstance(cm, (int, float)) and bm > 0:
-            serial_speedups.append(abs(100.0 * (1.0 - float(cm) / float(bm))))
+            set_metric(scope, "latency_reg_pct", 100.0 * (float(cm) / float(bm) - 1.0), 2)
 
-    for sec, bucket in (("rss_cold", "mem_rss_cold"), ("rss_warm", "mem_rss_warm")):
-        for cell in aa_report.get(sec, {}).values():
+    for sec in ("rss_cold", "rss_warm"):
+        for cell_key, cell in aa_report.get(sec, {}).items():
             b, c = cell.get("baseline") or {}, cell.get("candidate") or {}
-            add_mem(bucket, b.get("peak_mib"), c.get("peak_mib"))
+            add_mem(f"{sec}:{cell_key}", b.get("peak_mib"), c.get("peak_mib"))
 
-    for blk in aa_report.get("cancel", {}).values():
+    for key, blk in aa_report.get("cancel", {}).items():
+        scope = f"cancel:{key}"
         b, c = blk.get("baseline") or {}, blk.get("candidate") or {}
-        add_mem("mem_cancel", b.get("peak_mib"), c.get("peak_mib"))
+        add_mem(scope, b.get("peak_mib"), c.get("peak_mib"))
         bm, cm = b.get("cancel_median_ms"), c.get("cancel_median_ms")
         if isinstance(bm, (int, float)) and isinstance(cm, (int, float)):
-            cancel_serial_deltas.append(abs(float(cm) - float(bm)))
+            set_metric(scope, "cancel_ms", float(cm) - float(bm), 3)
 
-    for blk in aa_report.get("concurrent", {}).values():
+    for key, blk in aa_report.get("concurrent", {}).items():
+        scope = f"concurrent:{key}"
         b, c = blk.get("baseline") or {}, blk.get("candidate") or {}
-        add_mem("mem_concurrent", b.get("peak_mib"), c.get("peak_mib"))
+        add_mem(scope, b.get("peak_mib"), c.get("peak_mib"))
         bm, cm = b.get("cancel_median_ms"), c.get("cancel_median_ms")
         if isinstance(bm, (int, float)) and isinstance(cm, (int, float)):
-            cancel_conc_deltas.append(abs(float(cm) - float(bm)))
+            set_metric(scope, "cancel_ms", float(cm) - float(bm), 3)
         bn, cn = b.get("normal_median_ms"), c.get("normal_median_ms")
         if isinstance(bn, (int, float)) and isinstance(cn, (int, float)) and bn > 0:
-            lane_regs.append(abs(100.0 * (float(cn) / float(bn) - 1.0)))
-        for field in ("normal_by_lane_median_ms", "sibling_by_lane_median_ms"):
+            set_metric(f"{scope}:normal", "lane_reg_pct", 100.0 * (float(cn) / float(bn) - 1.0), 2)
+        for field, suffix in (
+            ("normal_by_lane_median_ms", "normal"),
+            ("sibling_by_lane_median_ms", "sibling"),
+        ):
             bmap, cmap = b.get(field) or {}, c.get(field) or {}
             for lk, bv in bmap.items():
                 cv = cmap.get(lk)
                 if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and bv > 0:
-                    lane_regs.append(abs(100.0 * (float(cv) / float(bv) - 1.0)))
+                    set_metric(
+                        f"{scope}:lane{lk}:{suffix}",
+                        "lane_reg_pct",
+                        100.0 * (float(cv) / float(bv) - 1.0),
+                        2,
+                    )
 
-    any_mem = any(mem_by_sec.values())
-    if not (any_mem or lane_regs or cancel_serial_deltas or cancel_conc_deltas or serial_speedups):
+    if not by_scope:
         raise ValueError("A/A calibration report contains no comparable baseline/candidate cells")
 
     return {
-        "mem_serial_mib": round(max(mem_by_sec["mem_serial"]), 3) if mem_by_sec["mem_serial"] else None,
-        "mem_rss_cold_mib": round(max(mem_by_sec["mem_rss_cold"]), 3) if mem_by_sec["mem_rss_cold"] else None,
-        "mem_rss_warm_mib": round(max(mem_by_sec["mem_rss_warm"]), 3) if mem_by_sec["mem_rss_warm"] else None,
-        "mem_cancel_mib": round(max(mem_by_sec["mem_cancel"]), 3) if mem_by_sec["mem_cancel"] else None,
-        "mem_concurrent_mib": (
-            round(max(mem_by_sec["mem_concurrent"]), 3) if mem_by_sec["mem_concurrent"] else None
-        ),
-        "cancel_serial_ms": round(max(cancel_serial_deltas), 3) if cancel_serial_deltas else None,
-        "cancel_concurrent_ms": round(max(cancel_conc_deltas), 3) if cancel_conc_deltas else None,
-        "conc_lane_reg_pct": round(max(lane_regs), 2) if lane_regs else None,
-        "max_serial_speedup_abs_pct": round(max(serial_speedups), 2) if serial_speedups else None,
+        "probes": aa_report["probes"],
+        "model": aa_report.get("model"),
+        "backend": aa_report.get("backend"),
+        "by_scope": by_scope,
     }
 
 
@@ -864,6 +916,23 @@ def evaluate_gate(
         if cand_norms != base_norms and not budgets.allow_q8_bounded:
             hard_failures.append(f"serial/{cell_key}: normalized transcript diverged from baseline")
 
+        if budgets.protection_mode and base["warm_median_ms"] > 0:
+            reg_pct = 100.0 * (cand["warm_median_ms"] / base["warm_median_ms"] - 1.0)
+            if reg_pct > budgets.protection_serial_max_reg_pct:
+                continuous_breaches.append(
+                    {
+                        "scope": f"serial:{cell_key}",
+                        "metric": "latency_reg_pct",
+                        "observed": round(reg_pct, 2),
+                        "budget": round(budgets.protection_serial_max_reg_pct, 2),
+                        "message": (
+                            f"serial/{cell_key}: protection serial latency regressed +{reg_pct:.2f}% "
+                            f"(base={base['warm_median_ms']:.1f}ms, cand={cand['warm_median_ms']:.1f}ms, "
+                            f"budget <=+{budgets.protection_serial_max_reg_pct:.1f}%)"
+                        ),
+                    }
+                )
+
         mem_delta = None
         if base.get("peak_mib") is not None and cand.get("peak_mib") is not None:
             mem_delta = round(cand["peak_mib"] - base["peak_mib"], 3)
@@ -886,7 +955,7 @@ def evaluate_gate(
     best_primary_speedup = max(speedup_pool) if speedup_pool else 0.0
 
     # Check memory budget across serial, rss_cold, rss_warm, cancel, and concurrent blocks.
-    def check_memory(kind: str, scope: str, base_mib: float | None, cand_mib: float | None) -> None:
+    def check_memory(scope: str, base_mib: float | None, cand_mib: float | None) -> None:
         if base_mib is None or cand_mib is None:
             return
         delta = cand_mib - base_mib
@@ -900,8 +969,8 @@ def evaluate_gate(
         if delta > allowed:
             continuous_breaches.append(
                 {
-                    "kind": kind,
                     "scope": scope,
+                    "metric": "mem_mib",
                     "observed": round(delta, 3),
                     "budget": round(allowed, 3),
                     "message": (
@@ -913,14 +982,13 @@ def evaluate_gate(
 
     for cell_key, cell in report.get("serial", {}).items():
         check_memory(
-            "mem_serial",
             f"serial:{cell_key}",
             cell["baseline"].get("peak_mib"),
             cell["candidate"].get("peak_mib"),
         )
 
     # 1b. Independent cold peak & post-warmup reset warm peak RSS checks.
-    for sec, mem_kind in (("rss_cold", "mem_rss_cold"), ("rss_warm", "mem_rss_warm")):
+    for sec in ("rss_cold", "rss_warm"):
         sec_comps: dict[str, Any] = {}
         for cell_key, cell in report.get(sec, {}).items():
             base = cell["baseline"]
@@ -981,7 +1049,7 @@ def evaluate_gate(
                 sec_comps[cell_key]["hwm_reset_verified"] = bool(
                     base.get("hwm_reset_verified") and cand.get("hwm_reset_verified")
                 )
-            check_memory(mem_kind, f"{sec}:{cell_key}", base.get("peak_mib"), cand.get("peak_mib"))
+            check_memory(f"{sec}:{cell_key}", base.get("peak_mib"), cand.get("peak_mib"))
         if sec_comps:
             comparisons[sec] = sec_comps
 
@@ -1019,19 +1087,24 @@ def evaluate_gate(
                 or delta_med <= budgets.serial_cancel_delta_ms
             )
             if not within_budget:
-                continuous_breaches.append(
-                    {
-                        "kind": "cancel_serial",
-                        "scope": f"cancel:{key}",
-                        "observed": round(delta_med, 3),
-                        "budget": round(budgets.serial_cancel_delta_ms, 3),
-                        "message": (
-                            f"cancel/{key}: median {cand['cancel_median_ms']:.2f}ms "
-                            f"(delta +{delta_med:.2f}ms) exceeds budget "
-                            f"(abs<={budgets.serial_cancel_abs_ms}ms or delta<={budgets.serial_cancel_delta_ms}ms)"
-                        ),
-                    }
+                msg = (
+                    f"cancel/{key}: median {cand['cancel_median_ms']:.2f}ms "
+                    f"(delta +{delta_med:.2f}ms) exceeds budget "
+                    f"(abs<={budgets.serial_cancel_abs_ms}ms or delta<={budgets.serial_cancel_delta_ms}ms)"
                 )
+                # Crossing the absolute ceiling from a compliant baseline is never softened by delta noise.
+                if base["cancel_median_ms"] <= budgets.serial_cancel_abs_ms:
+                    hard_failures.append(msg)
+                else:
+                    continuous_breaches.append(
+                        {
+                            "scope": f"cancel:{key}",
+                            "metric": "cancel_ms",
+                            "observed": round(delta_med, 3),
+                            "budget": round(budgets.serial_cancel_delta_ms, 3),
+                            "message": msg,
+                        }
+                    )
             if (
                 cand["cancel_max_ms"] > budgets.serial_cancel_tail_abs_ms
                 and delta_max > budgets.serial_cancel_tail_delta_ms
@@ -1040,7 +1113,7 @@ def evaluate_gate(
                     f"cancel/{key}: max tail {cand['cancel_max_ms']:.2f}ms "
                     f"(delta +{delta_max:.2f}ms) exceeds tail guard"
                 )
-        check_memory("mem_cancel", f"cancel:{key}", base.get("peak_mib"), cand.get("peak_mib"))
+        check_memory(f"cancel:{key}", base.get("peak_mib"), cand.get("peak_mib"))
     comparisons["cancel"] = cancel_comparisons
 
     # 3. 4-way mixed-budget concurrent cancel, isolation, and per-lane normal latency.
@@ -1075,20 +1148,24 @@ def evaluate_gate(
                     "delta_cancel_median_ms": round(delta_med, 3),
                 }
             )
-            if (
-                cand["cancel_median_ms"] > budgets.conc_cancel_abs_ms
-                or delta_med > budgets.conc_cancel_delta_ms
-            ):
+            # Absolute ceiling breaches are hard failures and never waived by A/A delta noise.
+            if cand["cancel_median_ms"] > budgets.conc_cancel_abs_ms:
+                hard_failures.append(
+                    f"concurrent/{key}: cancel median {cand['cancel_median_ms']:.2f}ms "
+                    f"(delta +{delta_med:.2f}ms) exceeds absolute ceiling "
+                    f"(abs<={budgets.conc_cancel_abs_ms}ms)"
+                )
+            if delta_med > budgets.conc_cancel_delta_ms:
                 continuous_breaches.append(
                     {
-                        "kind": "cancel_concurrent",
-                        "scope": f"concurrent_cancel:{key}",
+                        "scope": f"concurrent:{key}",
+                        "metric": "cancel_ms",
                         "observed": round(delta_med, 3),
                         "budget": round(budgets.conc_cancel_delta_ms, 3),
                         "message": (
                             f"concurrent/{key}: cancel median {cand['cancel_median_ms']:.2f}ms "
-                            f"(delta +{delta_med:.2f}ms) exceeds budget "
-                            f"(abs<={budgets.conc_cancel_abs_ms}ms and delta<={budgets.conc_cancel_delta_ms}ms)"
+                            f"(delta +{delta_med:.2f}ms) exceeds delta budget "
+                            f"(delta<={budgets.conc_cancel_delta_ms}ms)"
                         ),
                     }
                 )
@@ -1108,8 +1185,8 @@ def evaluate_gate(
                 if reg_pct > budgets.conc_normal_max_reg_pct:
                     continuous_breaches.append(
                         {
-                            "kind": "conc_lane",
                             "scope": f"concurrent:{key}:lane{lane_key}:normal",
+                            "metric": "lane_reg_pct",
                             "observed": round(reg_pct, 2),
                             "budget": round(budgets.conc_normal_max_reg_pct, 2),
                             "message": (
@@ -1136,8 +1213,8 @@ def evaluate_gate(
             if reg_pct > budgets.conc_normal_max_reg_pct and not lane_normal_deltas:
                 continuous_breaches.append(
                     {
-                        "kind": "conc_lane",
                         "scope": f"concurrent:{key}:normal",
+                        "metric": "lane_reg_pct",
                         "observed": round(reg_pct, 2),
                         "budget": round(budgets.conc_normal_max_reg_pct, 2),
                         "message": (
@@ -1155,8 +1232,8 @@ def evaluate_gate(
                 if reg_pct > budgets.conc_normal_max_reg_pct:
                     continuous_breaches.append(
                         {
-                            "kind": "conc_lane",
                             "scope": f"concurrent:{key}:lane{lane_key}:sibling",
+                            "metric": "lane_reg_pct",
                             "observed": round(reg_pct, 2),
                             "budget": round(budgets.conc_normal_max_reg_pct, 2),
                             "message": (
@@ -1168,7 +1245,7 @@ def evaluate_gate(
         if lane_sib_deltas:
             entry["sibling_by_lane_delta_pct"] = lane_sib_deltas
         conc_comparisons[key] = entry
-        check_memory("mem_concurrent", f"concurrent:{key}", base.get("peak_mib"), cand.get("peak_mib"))
+        check_memory(f"concurrent:{key}", base.get("peak_mib"), cand.get("peak_mib"))
     comparisons["concurrent"] = conc_comparisons
 
     # 4. Optional QA manifest WER/CER checks.
@@ -1189,7 +1266,7 @@ def evaluate_gate(
                     f"qa/{clip_id}: {'CER' if is_char else 'WER'} regressed "
                     f"+{rate_delta:.4f} (base={base['error_rate']:.4f}, cand={cand['error_rate']:.4f})"
                 )
-        elif cand["norm_text"] != base["norm_text"] and not budgets.allow_q8_bounded:
+        if cand["norm_text"] != base["norm_text"] and not budgets.allow_q8_bounded:
             hard_failures.append(f"qa/{clip_id}: normalized transcript diverged")
         qa_comparisons[clip_id] = {
             "base_error_rate": base.get("error_rate"),
@@ -1201,30 +1278,24 @@ def evaluate_gate(
     if qa_comparisons:
         comparisons["qa"] = qa_comparisons
 
-    # 5. Classify continuous breaches against optional category-isolated same-scenario A/A noise floor.
-    # Hard failures are never softened. Breaches inside empirical A/A noise for the SAME category become
+    # 5. Classify continuous breaches against exact same-cell (topology/budget/lane/metric) A/A noise.
+    # Hard failures are never softened. Breaches inside exact-cell empirical A/A noise become
     # INCONCLUSIVE_WITHIN_AA_NOISE (never silently promoted to PASS).
-    noise_bounds: dict[str, float] = {}
-    if aa_noise:
-        mult = budgets.aa_noise_multiplier
-        for breach_kind, noise_key, ndigits in (
-            ("mem_serial", "mem_serial_mib", 3),
-            ("mem_rss_cold", "mem_rss_cold_mib", 3),
-            ("mem_rss_warm", "mem_rss_warm_mib", 3),
-            ("mem_cancel", "mem_cancel_mib", 3),
-            ("mem_concurrent", "mem_concurrent_mib", 3),
-            ("cancel_serial", "cancel_serial_ms", 3),
-            ("cancel_concurrent", "cancel_concurrent_ms", 3),
-            ("conc_lane", "conc_lane_reg_pct", 2),
-        ):
-            raw_val = aa_noise.get(noise_key)
-            if isinstance(raw_val, (int, float)):
-                noise_bounds[breach_kind] = round(float(raw_val) * mult, ndigits)
+    aa_by_scope: dict[str, dict[str, float]] = (
+        aa_noise.get("by_scope") if isinstance(aa_noise, dict) else None
+    ) or {}
+    mult = budgets.aa_noise_multiplier
+    applied_bounds: dict[str, dict[str, float]] = {}
 
     failures = list(hard_failures)
     inconclusive: list[dict[str, Any]] = []
     for breach in continuous_breaches:
-        bound = noise_bounds.get(breach["kind"])
+        scope = breach["scope"]
+        metric = breach["metric"]
+        raw_val = aa_by_scope.get(scope, {}).get(metric)
+        bound = round(float(raw_val) * mult, 3) if isinstance(raw_val, (int, float)) else None
+        if bound is not None:
+            applied_bounds.setdefault(scope, {})[metric] = bound
         if bound is not None and breach["observed"] <= bound:
             inconclusive.append(
                 {
@@ -1256,7 +1327,7 @@ def evaluate_gate(
         "inconclusive_within_aa_noise": inconclusive,
         "warnings": warnings,
         "aa_noise": aa_noise,
-        "aa_noise_bounds": noise_bounds or None,
+        "aa_noise_bounds": applied_bounds or None,
         "stop_policy": stop_policy,
         "comparisons": comparisons,
     }
@@ -1288,11 +1359,18 @@ def _run_gate_measurements(
     run_peer: bool,
     run_qa: bool,
 ) -> dict[str, Any]:
+    cand_sha = _sha256_file(probe_by_arm["candidate"])
+    base_sha = _sha256_file(probe_by_arm["baseline"]) if "baseline" in probe_by_arm else None
     report: dict[str, Any] = {
         "schema": "openasr.modelbench.perf_gate.v1",
         "gate_mode": args.gate_mode,
         "mode": "compare" if "baseline" in probe_by_arm else "baseline_only",
         "host_os": platform.system().lower(),
+        "probes": {
+            "baseline_sha256": base_sha,
+            "candidate_sha256": cand_sha,
+            "is_aa": bool(base_sha is not None and base_sha == cand_sha),
+        },
         "model": args.model,
         "pack": str(args.pack.resolve()),
         "wav": str(args.wav.resolve()),
@@ -1634,10 +1712,18 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
 
     aa_noise: dict[str, Any] | None = None
     aa_calibration_report: dict[str, Any] | None = None
+    expected_base_sha = _sha256_file(probe_by_arm["baseline"]) if "baseline" in probe_by_arm else None
+    expected_pack_name = args.pack.resolve().name
+    expected_wav_name = args.wav.resolve().name
     if args.aa_report:
         loaded_aa = json.loads(Path(args.aa_report).read_text(encoding="utf-8"))
         aa_noise = extract_aa_noise_envelope(
-            loaded_aa, expected_model=args.model, expected_backend=args.backend
+            loaded_aa,
+            expected_model=args.model,
+            expected_backend=args.backend,
+            expected_pack_name=expected_pack_name,
+            expected_wav_name=expected_wav_name,
+            expected_baseline_sha256=expected_base_sha,
         )
     elif args.aa_calibrate:
         base_bin = probe_by_arm["baseline"]
@@ -1659,7 +1745,12 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
             run_qa=False,
         )
         aa_noise = extract_aa_noise_envelope(
-            aa_calibration_report, expected_model=args.model, expected_backend=args.backend
+            aa_calibration_report,
+            expected_model=args.model,
+            expected_backend=args.backend,
+            expected_pack_name=expected_pack_name,
+            expected_wav_name=expected_wav_name,
+            expected_baseline_sha256=expected_base_sha,
         )
 
     report = _run_gate_measurements(
@@ -1704,6 +1795,7 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
         q8_max_cer_delta_abs=args.q8_max_cer_delta_abs,
         aa_noise_multiplier=args.aa_noise_multiplier,
         protection_mode=args.protection_mode,
+        protection_serial_max_reg_pct=args.protection_serial_max_reg_pct,
     )
     report["gate"] = evaluate_gate(report, gate_budgets, aa_noise=aa_noise)
     return report
@@ -1777,16 +1869,8 @@ def format_summary(report: dict[str, Any]) -> str:
         )
 
     if gate.get("aa_noise"):
-        aa = gate["aa_noise"]
-        lines.append(
-            f"  [aa-noise] mem_serial={aa.get('mem_serial_mib')}MiB "
-            f"mem_cold={aa.get('mem_rss_cold_mib')}MiB "
-            f"mem_warm={aa.get('mem_rss_warm_mib')}MiB "
-            f"mem_conc={aa.get('mem_concurrent_mib')}MiB "
-            f"lane={aa.get('conc_lane_reg_pct')}% "
-            f"cancel_serial={aa.get('cancel_serial_ms')}ms "
-            f"cancel_conc={aa.get('cancel_concurrent_ms')}ms"
-        )
+        scopes = (gate["aa_noise"].get("by_scope") or {})
+        lines.append(f"  [aa-noise] calibrated_scopes={len(scopes)}")
     if gate["failures"]:
         lines.append("  FAILURES:")
         for item in gate["failures"]:
@@ -1897,6 +1981,12 @@ def build_parser() -> argparse.ArgumentParser:
             "--protection-mode",
             action="store_true",
             help="mark run as a zero-speedup cross-model regression protection check",
+        )
+        p.add_argument(
+            "--protection-serial-max-reg-pct",
+            type=float,
+            default=3.0,
+            help="max allowed serial latency regression %% under --protection-mode (default 3.0)",
         )
         p.add_argument(
             "--retest-hypothesis",

@@ -743,11 +743,19 @@ class PerfGateTests(unittest.TestCase):
     def test_aa_noise_calibration_marks_inconclusive_without_softening_hard_failures(self):
         base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
         cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
-        # Saved same-host A/A report showing +/-20 MiB per-section RSS jitter and +/-18% lane jitter.
+        base_sha = perf_gate._sha256_file(str(base_bin))
+        # Saved same-host A/A report showing +/-20 MiB per-cell RSS jitter and +/-18% lane 3 jitter.
         aa_report = {
             "mode": "compare",
             "model": "funasr-nano",
             "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": base_sha,
+                "is_aa": True,
+            },
             "serial": {
                 "unpinned|t=0|controlled": {
                     "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2140.0},
@@ -942,12 +950,20 @@ class PerfGateTests(unittest.TestCase):
     def test_aa_category_isolation_and_strict_report_validation(self):
         base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
         cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_sha = perf_gate._sha256_file(str(base_bin))
         # Huge concurrent RSS noise (+/-80 MiB) with tight serial RSS noise (+/-1 MiB):
         # concurrent noise must NEVER mask a real +15 MiB serial RSS regression.
         aa_report = {
             "mode": "compare",
             "model": "funasr-nano",
             "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": base_sha,
+                "is_aa": True,
+            },
             "serial": {
                 "unpinned|t=0|controlled": {
                     "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2140.0},
@@ -1279,6 +1295,255 @@ class PerfGateTests(unittest.TestCase):
         )
         self.assertEqual(c_beta["cross_model_protection"]["status"], "SKIPPED")
         self.assertEqual(c_beta["target_models"], ["beta"])
+
+    def test_aa_identity_per_cell_matching_and_absolute_cancel_ceiling(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_sha = perf_gate._sha256_file(str(base_bin))
+        cand_sha = perf_gate._sha256_file(str(cand_bin))
+        self.assertNotEqual(base_sha, cand_sha)
+
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 4000.0,
+            "warm_ms": 4000.0,
+            "peak_mib": 2000.0,
+            "cancel_ms": 28.0,
+            "conc_cancel_ms": 52.0,
+            "conc_normal_ms": 1000.0,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1000.0, "3": 1000.0},
+            "text": "hello",
+        }
+        # 1. Ordinary A/B compare report (distinct probe SHAs, is_aa=false) MUST be rejected as --aa-report.
+        ab_report = {
+            "mode": "compare",
+            "model": "funasr-nano",
+            "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": cand_sha,
+                "is_aa": False,
+            },
+            "serial": {
+                "unpinned|t=0|controlled": {
+                    "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2000.0},
+                    "candidate": {"warm_median_ms": 4000.0, "peak_mib": 2050.0},
+                }
+            },
+        }
+        ab_path = self.root / "ab_not_aa.json"
+        ab_path.write_text(json.dumps(ab_report), encoding="utf-8")
+        res_ab = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(ab_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand"})},
+        )
+        self.assertEqual(res_ab.returncode, perf_gate.EXIT_ERROR)
+        self.assertIn("refusing to use an A/B report", res_ab.stderr)
+
+        # 2. Valid A/A report covering ONLY t=0 and lane 3 must NOT mask regressions on t=8 or lane 2,
+        #    and MUST NOT soften concurrent abs > 50ms or serial crossing abs > 30ms.
+        aa_scoped = {
+            "mode": "compare",
+            "model": "funasr-nano",
+            "backend": "cpu",
+            "pack": str(self.pack),
+            "wav": str(self.wav),
+            "probes": {
+                "baseline_sha256": base_sha,
+                "candidate_sha256": base_sha,
+                "is_aa": True,
+            },
+            "serial": {
+                "unpinned|t=0|controlled": {
+                    "baseline": {"warm_median_ms": 4000.0, "peak_mib": 2000.0},
+                    "candidate": {"warm_median_ms": 4000.0, "peak_mib": 2025.0},
+                }
+            },
+            "cancel": {
+                "unpinned|t=0": {
+                    "baseline": {"cancel_median_ms": 20.0, "peak_mib": 2000.0},
+                    "candidate": {"cancel_median_ms": 30.0, "peak_mib": 2000.0},
+                }
+            },
+            "concurrent": {
+                "unpinned": {
+                    "baseline": {
+                        "peak_mib": 2000.0,
+                        "cancel_median_ms": 40.0,
+                        "normal_median_ms": 1000.0,
+                        "normal_by_lane_median_ms": {"3": 1000.0},
+                    },
+                    "candidate": {
+                        "peak_mib": 2000.0,
+                        "cancel_median_ms": 48.0,
+                        "normal_median_ms": 1000.0,
+                        "normal_by_lane_median_ms": {"3": 1200.0},
+                    },
+                }
+            },
+        }
+        aa_path = self.root / "aa_scoped.json"
+        aa_path.write_text(json.dumps(aa_scoped), encoding="utf-8")
+
+        # 2a. Budget t=8 RSS +18 MiB has NO A/A cell for t=8 (only t=0 was calibrated) -> FAIL!
+        res_budget = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--budgets",
+                "8",
+                "--aa-report",
+                str(aa_path),
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {
+                "FAKE_BASE_CFG": json.dumps(base_cfg),
+                "FAKE_CAND_CFG": json.dumps({**base_cfg, "tag": "cand", "peak_mib": 2018.0}),
+            },
+        )
+        self.assertEqual(res_budget.returncode, perf_gate.EXIT_FAIL, res_budget.stdout + res_budget.stderr)
+
+        # 2b. Lane 2 +15% has NO A/A entry (only lane 3 had +20% jitter) + concurrent cancel 53ms > 50ms abs
+        #     (delta +1ms <= 8ms A/A) + serial cancel 28->35ms crossing 30ms abs (delta +7ms <= 10ms A/A):
+        #     ALL THREE must stay hard FAIL!
+        cand_breach = {
+            **base_cfg,
+            "tag": "cand",
+            "cancel_ms": 35.0,
+            "conc_cancel_ms": 53.0,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1150.0, "3": 1000.0},
+        }
+        res_abs = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--aa-report",
+                str(aa_path),
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_breach)},
+        )
+        self.assertEqual(res_abs.returncode, perf_gate.EXIT_FAIL, res_abs.stdout + res_abs.stderr)
+        joined = "\n".join(json.loads(res_abs.stdout)["gate"]["failures"])
+        self.assertIn("cancel/unpinned|t=0: median 35.00ms", joined)
+        self.assertIn("exceeds absolute ceiling", joined)
+        self.assertIn("lane 2 concurrent normal-request latency regressed +15.00%", joined)
+
+    def test_protection_mode_rejects_serial_latency_regression(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 4000.0,
+            "warm_ms": 4000.0,
+            "peak_mib": 2100.0,
+            "cancel_ms": 7.5,
+            "conc_cancel_ms": 7.5,
+            "conc_normal_ms": 2500.0,
+            "text": "hello world",
+        }
+        # Candidate serial latency doubled (4000ms -> 8000ms) while memory/cancel/concurrent stay flat.
+        cand_slow = {**base_cfg, "tag": "cand", "warm_ms": 8000.0}
+        res = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "funasr-nano",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--protection-mode",
+                "--skip-cancel",
+                "--skip-concurrent",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_slow)},
+        )
+        self.assertEqual(res.returncode, perf_gate.EXIT_FAIL, res.stdout + res.stderr)
+        rep = json.loads(res.stdout)
+        self.assertEqual(rep["gate"]["verdict"], "FAIL")
+        self.assertTrue(
+            any("protection serial latency regressed +100.00%" in f for f in rep["gate"]["failures"])
+        )
+
+    def test_strict_fp16_qa_checks_both_error_rate_and_normalized_transcript(self):
+        # Identical error_rate (73/986 edits each), but different normalized text ->
+        # strict FP16 MUST FAIL while bounded Q8 may pass.
+        report = {
+            "mode": "compare",
+            "host_os": "linux",
+            "serial": {},
+            "cancel": {},
+            "concurrent": {},
+            "qa": {
+                "zh-300s": {
+                    "lang": "zh",
+                    "baseline": {
+                        "truncated": 0,
+                        "text": "甲乙丙丁",
+                        "norm_text": "甲乙丙丁",
+                        "error_rate": 0.074037,
+                    },
+                    "candidate": {
+                        "truncated": 0,
+                        "text": "甲乙戊丁",
+                        "norm_text": "甲乙戊丁",
+                        "error_rate": 0.074037,
+                    },
+                }
+            },
+        }
+        fp16_gate = perf_gate.evaluate_gate(report, perf_gate.GateBudgets(allow_q8_bounded=False))
+        self.assertFalse(fp16_gate["passed"])
+        self.assertEqual(fp16_gate["verdict"], "FAIL")
+        self.assertIn("qa/zh-300s: normalized transcript diverged", fp16_gate["failures"])
+
+        q8_gate = perf_gate.evaluate_gate(report, perf_gate.GateBudgets(allow_q8_bounded=True))
+        self.assertTrue(q8_gate["passed"])
+        self.assertEqual(q8_gate["verdict"], "PASS")
 
 
 if __name__ == "__main__":
