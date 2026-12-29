@@ -28,7 +28,7 @@ const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
 
 #[derive(Debug, Clone)]
 pub(crate) struct MossTdTokenizer {
-    bpe: Gpt2BpeTable,
+    bpe: std::sync::Arc<Gpt2BpeTable>,
     pub audio_start_token_id: u32,
     pub audio_end_token_id: u32,
     pub audio_pad_token_id: u32,
@@ -156,7 +156,7 @@ impl MossTdTokenizer {
         }
 
         Ok(Self {
-            bpe,
+            bpe: std::sync::Arc::new(bpe),
             audio_start_token_id,
             audio_end_token_id,
             audio_pad_token_id,

@@ -646,7 +646,7 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(c3["cross_model_protection"]["status"], "REQUIRED")
         self.assertIn("funasr-nano", c3["cross_model_protection"]["models"])
         self.assertIn("firered-llm", c3["cross_model_protection"]["models"])
-        self.assertIn("moss_transcribe_diarize", c3["cross_model_protection"]["unit_conformance_families"])
+        self.assertIn("moss-transcribe-diarize", c3["cross_model_protection"]["models"])
 
         # 4. Cohere-only change -> REQUIRED protection for cohere-transcribe-nano (cohere_v2 uses SessionPool).
         res4 = self.run_cli(
