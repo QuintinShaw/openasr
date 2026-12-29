@@ -35,6 +35,10 @@ pub(crate) struct FireRedLlmTokenizer {
 }
 
 impl FireRedLlmTokenizer {
+    pub(super) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        self.bpe.retained_system_memory_bytes()
+    }
+
     pub fn from_gguf_metadata(metadata: &GgufMetadata) -> Result<Self, NativeAsrError> {
         let tokenizer_model = required_metadata_string(
             metadata,

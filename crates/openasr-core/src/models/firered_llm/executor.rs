@@ -79,6 +79,9 @@ use super::runtime_contract::{
     parse_firered_llm_decoder_metadata, parse_firered_llm_encoder_metadata,
 };
 use super::tokenizer::FireRedLlmTokenizer;
+use crate::models::native_execution_services::session::Stage;
+
+mod cpu;
 
 /// Resident decoder actor pool. `FireRedLlmDecoderRuntime` owns the
 /// Qwen2 whole-decoder graph runner, its device-uploaded layer weights, the
@@ -175,6 +178,38 @@ type FireRedLlmUnifiedRuntimeActor =
     PinnedRuntimeActorCheckout<FireRedLlmUnifiedRuntimeCacheKey, FireRedLlmUnifiedRuntimeState>;
 
 impl FireRedLlmUnifiedRuntimeState {
+    fn build(
+        preflight: &crate::GgufRuntimeSourcePreflight,
+        encoder_metadata: FireRedAedExecutionMetadata,
+        decoder_metadata: FireRedLlmDecoderMetadata,
+        resolved_runtime: ResolvedFamilyRuntimeInput,
+    ) -> Result<Self, FireRedLlmExecutorError> {
+        let backend = resolved_runtime.backend();
+        // Keep earlier stages alive so owner-thread bindings can be shared.
+        let encoder =
+            FireRedEncoderGraphRuntime::new_from_preflight(preflight, encoder_metadata, backend)
+                .map_err(|error| FireRedLlmExecutorError::EncoderFailed {
+                    reason: error.to_string(),
+                })?;
+        let adapter = FireRedLlmAdapterGraphRuntime::new_from_preflight(preflight, backend)
+            .map_err(|error| FireRedLlmExecutorError::AdapterGraphFailed {
+                reason: error.to_string(),
+            })?;
+        let decoder = FireRedLlmDecoderRuntime::new_from_preflight_with_native_gqa(
+            preflight,
+            decoder_metadata,
+            resolved_runtime,
+        )
+        .map_err(|error| FireRedLlmExecutorError::DecoderFailed {
+            reason: error.to_string(),
+        })?;
+        Ok(Self {
+            encoder,
+            adapter,
+            decoder,
+        })
+    }
+
     fn system_memory_quote(
         preflight: &crate::GgufRuntimeSourcePreflight,
         encoder_metadata: FireRedAedExecutionMetadata,
@@ -368,7 +403,6 @@ fn allocate_firered_llm_unified_runtime(
     resolved_runtime: ResolvedFamilyRuntimeInput,
     quote: SystemMemoryAllocationQuote,
 ) -> Result<SystemMemoryOwner<FireRedLlmUnifiedRuntimeState>, FireRedLlmExecutorError> {
-    let backend = resolved_runtime.backend();
     let construction_transient = quote
         .peak_bytes
         .checked_sub(quote.retained_bytes)
@@ -377,32 +411,12 @@ fn allocate_firered_llm_unified_runtime(
             reason: "unified SystemMemory quote retained bytes exceed peak".to_string(),
         })?;
     match SystemMemoryOwner::try_allocate_transaction(quote, || {
-        // Keep each earlier stage alive while constructing the next one. All
-        // three runners resolve the same owner-thread backend, so the weak
-        // pack-wide loaded-context cache upgrades one Rc binding instead of
-        // uploading the complete pack three times.
-        let encoder =
-            FireRedEncoderGraphRuntime::new_from_preflight(&preflight, encoder_metadata, backend)
-                .map_err(|error| FireRedLlmExecutorError::EncoderFailed {
-                reason: error.to_string(),
-            })?;
-        let adapter = FireRedLlmAdapterGraphRuntime::new_from_preflight(&preflight, backend)
-            .map_err(|error| FireRedLlmExecutorError::AdapterGraphFailed {
-                reason: error.to_string(),
-            })?;
-        let decoder = FireRedLlmDecoderRuntime::new_from_preflight_with_native_gqa(
+        let state = FireRedLlmUnifiedRuntimeState::build(
             &preflight,
+            encoder_metadata,
             decoder_metadata,
             resolved_runtime,
-        )
-        .map_err(|error| FireRedLlmExecutorError::DecoderFailed {
-            reason: error.to_string(),
-        })?;
-        let state = FireRedLlmUnifiedRuntimeState {
-            encoder,
-            adapter,
-            decoder,
-        };
+        )?;
         validate_firered_llm_unified_runtime(&state)?;
         let retained = state.retained_system_memory_bytes().map_err(|reason| {
             FireRedLlmExecutorError::RuntimeOwnershipFailed {
@@ -489,6 +503,7 @@ fn allocate_split_adapter_runtime_owner(
 
 #[derive(Clone)]
 pub(crate) struct FireRedLlmGgmlExecutor {
+    cpu: Arc<cpu::Cache>,
     decoder_runtimes: Arc<FireRedLlmDecoderRuntimePool>,
     unified_gpu_runtimes: Arc<FireRedLlmUnifiedRuntimePool>,
 }
@@ -516,6 +531,7 @@ impl Default for FireRedLlmGgmlExecutor {
             FIRERED_LLM_UNIFIED_GPU_MAX_INSTANCES_PER_KEY,
         );
         Self {
+            cpu: Arc::new(cpu::Cache::new(split_limits)),
             decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-firered-llm-decoder-owner",
                 split_limits,
@@ -535,7 +551,7 @@ fn run_firered_llm_decode_with_runtime(
     speech_rows: Vec<f32>,
     kv_capacity: Qwen3AsrKvCacheCapacity,
     config: BuiltinSeq2SeqDecodePolicyConfigInput,
-    tokenizer: FireRedLlmTokenizer,
+    tokenizer: Arc<FireRedLlmTokenizer>,
     control: Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
@@ -735,6 +751,7 @@ impl FireRedLlmGgmlExecutor {
     }
 
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.decoder_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.unified_gpu_runtimes
@@ -742,6 +759,7 @@ impl FireRedLlmGgmlExecutor {
     }
 
     fn clear_runtime_actors(&self) {
+        self.cpu.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
     }
@@ -798,11 +816,17 @@ impl FireRedLlmGgmlExecutor {
                     reason: error.to_string(),
                 }
             })?;
-        let tokenizer = FireRedLlmTokenizer::from_gguf_metadata(&preflight.metadata).map_err(
-            |error: NativeAsrError| FireRedLlmExecutorError::TokenizerBuildFailed {
-                reason: error.to_string(),
-            },
-        )?;
+        let demand = allow_unified_runtime
+            .then(|| cpu::demand(request))
+            .flatten();
+        let model = demand
+            .as_ref()
+            .map(|_| self.cpu.model(preflight))
+            .transpose()?;
+        let tokenizer = match &model {
+            Some(model) => Arc::clone(&model.tokenizer),
+            None => cpu::tokenizer(preflight)?,
+        };
 
         let samples = &request.prepared_audio.samples_f32;
         let audio_duration_seconds =
@@ -847,24 +871,42 @@ impl FireRedLlmGgmlExecutor {
         let backend = request.resolved_runtime.backend();
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
-        let unified_gpu_runtime = if firered_llm_unified_runtime_enabled(
+        let planned_capacity = || {
+            Qwen3AsrKvCacheCapacity::from_decoder_state(
+                &request.decoder_state,
+                super::capacity::FIRERED_LLM_SELF_KV_STATE_ID,
+            )
+            .map_err(|source| FireRedLlmExecutorError::DecoderStateCapacity { source })
+        };
+        let capacity = model.as_ref().map(|_| planned_capacity()).transpose()?;
+        let unified = if let (Some(model), Some(capacity)) = (&model, capacity) {
+            Some(self.cpu.checkout(
+                &request.execution_context.control,
+                request.resolved_runtime,
+                capacity,
+                model,
+                encoder_metadata,
+                decoder_metadata,
+            )?)
+        } else if firered_llm_unified_runtime_enabled(
             allow_unified_runtime,
             backend,
             backend_preference.as_ref(),
             placement,
         ) {
-            Some(self.checkout_unified_gpu_runtime(
+            Some(cpu::Owner::Gpu(self.checkout_unified_gpu_runtime(
                 preflight,
                 encoder_metadata,
                 decoder_metadata,
                 request.resolved_runtime,
-            )?)
+            )?))
         } else {
             None
         };
 
+        drop(demand);
         let feature_frames = features.n_frames;
-        let encoder_output = match unified_gpu_runtime.as_ref() {
+        let encoder_output = match unified.as_ref() {
             Some(runtime) => {
                 let _request_owner = start_firered_llm_request_receipt(
                     "firered-llm-unified-request-encoder",
@@ -872,7 +914,7 @@ impl FireRedLlmGgmlExecutor {
                     backend,
                 );
                 runtime
-                    .call_mut_fallible(move |state| {
+                    .run(Stage::Encoder, move |state| {
                         let encode_result = state.encoder.encode(&features.data, feature_frames);
                         let release_result = state.encoder.release_transient_compute_memory();
                         match (encode_result, release_result) {
@@ -915,7 +957,7 @@ impl FireRedLlmGgmlExecutor {
         };
 
         let adapter_profile_started_at = std::time::Instant::now();
-        let (speech_rows, speech_frame_count) = match unified_gpu_runtime.as_ref() {
+        let (speech_rows, speech_frame_count) = match unified.as_ref() {
             Some(runtime) => {
                 let _request_owner = start_firered_llm_request_receipt(
                     "firered-llm-unified-request-adapter",
@@ -923,7 +965,7 @@ impl FireRedLlmGgmlExecutor {
                     backend,
                 );
                 runtime
-                    .call_mut_fallible(move |state| {
+                    .run(Stage::Encoder, move |state| {
                         let adapter_result = state.adapter.run(
                             &encoder_output.rows,
                             encoder_output.frame_count,
@@ -1010,19 +1052,17 @@ impl FireRedLlmGgmlExecutor {
             .map_err(|error| FireRedLlmExecutorError::RuntimeContractViolation {
                 reason: error.to_string(),
             })?;
-        let kv_capacity = Qwen3AsrKvCacheCapacity::from_decoder_state(
-            &request.decoder_state,
-            super::capacity::FIRERED_LLM_SELF_KV_STATE_ID,
-        )
-        .and_then(|capacity| capacity.validate_measured_logical_positions(measured_positions))
-        .map_err(|source| FireRedLlmExecutorError::DecoderStateCapacity { source })?;
+        let kv_capacity = capacity
+            .map_or_else(planned_capacity, Ok)?
+            .validate_measured_logical_positions(measured_positions)
+            .map_err(|source| FireRedLlmExecutorError::DecoderStateCapacity { source })?;
         let config = BuiltinSeq2SeqDecodePolicyConfigInput {
             initial_prompt_tokens: decode_prompt.token_ids.clone(),
             eot_token_id: tokenizer.chatml_im_end_token_id,
             vocab_size: decoder_metadata.vocab_size,
             max_generated_tokens: FIRERED_LLM_MAX_GENERATED_TOKENS,
         };
-        let decoder_tokenizer = tokenizer.clone();
+        let decoder_tokenizer = tokenizer;
         let decoder_control = Arc::clone(&request.execution_context.control);
         let decoder_decode_work_progress = request
             .execution_context
@@ -1037,7 +1077,7 @@ impl FireRedLlmGgmlExecutor {
             .request_options
             .longform_chunk_count_hint
             .is_some_and(|chunk_count| chunk_count > 1);
-        let result = match unified_gpu_runtime.as_ref() {
+        let result = match unified.as_ref() {
             Some(runtime) => {
                 let _request_owner = start_firered_llm_request_receipt(
                     "firered-llm-unified-request-decoder",
@@ -1058,10 +1098,11 @@ impl FireRedLlmGgmlExecutor {
                         profile_enabled,
                     )
                 };
-                let decoded = if terminate_unified_after_decode {
-                    runtime.call_mut_then_terminate(decode)
-                } else {
-                    runtime.call_mut_fallible(decode)
+                let decoded = match runtime {
+                    cpu::Owner::Gpu(actor) if terminate_unified_after_decode => {
+                        actor.call_mut_then_terminate(decode)
+                    }
+                    _ => runtime.run(Stage::Decoder, decode),
                 };
                 decoded.map_err(|error| Self::map_actor_error("unified-decoder", error))??
             }
