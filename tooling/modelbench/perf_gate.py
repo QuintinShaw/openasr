@@ -2057,6 +2057,22 @@ def execute_scope(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def host_environment() -> dict[str, str | None]:
+    def probe(read):
+        try:
+            return " ".join((read() or "").split()) or None
+        except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    return {
+        "os_pretty_name": probe(lambda: platform.freedesktop_os_release().get("PRETTY_NAME")),
+        "kernel": probe(platform.release),
+        "glibc": probe(lambda: os.confstr("CS_GNU_LIBC_VERSION")),
+        "gcc": probe(lambda: subprocess.check_output(["gcc", "--version"], encoding="utf-8", errors="replace",
+                                                     stderr=subprocess.DEVNULL, timeout=2).partition("\n")[0]),
+    }
+
+
 def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
     if args.gate_mode == "scope":
         return execute_scope(args)
@@ -2188,6 +2204,7 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
         protection_serial_max_reg_pct=args.protection_serial_max_reg_pct,
     )
     report["gate"] = evaluate_gate(report, gate_budgets, aa_noise=aa_noise)
+    report["host_env"] = host_environment()
     return report
 
 
@@ -2198,6 +2215,8 @@ def format_summary(report: dict[str, Any]) -> str:
     lines = [
         f"perf-gate ({report['gate_mode']} / {report['mode']}) model={report['model']} verdict={gate['verdict']}"
     ]
+    if "host_env" in report:
+        lines.append("  [host_env] " + "; ".join(f"{k}={v or 'unknown'}" for k, v in report["host_env"].items()))
     for key, cell in report["serial"].items():
         cand = cell["candidate"]
         parts = [f"cand={cand['warm_median_ms']:.1f}ms"]

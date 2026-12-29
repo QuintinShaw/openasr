@@ -648,7 +648,7 @@ class PerfGateTests(unittest.TestCase):
         self.assertIn("firered-llm", c3["cross_model_protection"]["models"])
         self.assertIn("moss-transcribe-diarize", c3["cross_model_protection"]["models"])
 
-        # 4. Cohere-only change -> REQUIRED protection for cohere-transcribe-nano (cohere_v2 uses SessionPool).
+        # 4. Canary also consumes Cohere's NeMo frontend.
         res4 = self.run_cli(
             [
                 "scope",
@@ -663,7 +663,7 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
         c4 = json.loads(res4.stdout)
         self.assertEqual(c4["cross_model_protection"]["status"], "REQUIRED")
-        self.assertEqual(c4["cross_model_protection"]["models"], ["cohere-transcribe-nano"])
+        self.assertEqual(c4["cross_model_protection"]["models"], ["canary", "cohere-transcribe-nano"])
         self.assertEqual(c4["cross_model_protection"]["unit_conformance_families"], [])
 
         # 5. Unknown core source file -> fail-closed REQUIRED.

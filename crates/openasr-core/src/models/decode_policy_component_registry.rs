@@ -358,6 +358,19 @@ pub(crate) const S2T_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescri
         ctc_blank_token_id: None,
     };
 
+pub(crate) const CANARY_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
+    BuiltinDecodePolicyComponentDescriptor {
+        decode_policy_id: crate::arch::CANARY_DECODE_POLICY_ID,
+        execution_kind: BuiltinDecodePolicyExecutionKind::Seq2SeqGreedyV0,
+        seq2seq_text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
+        seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
+        seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind::None,
+        seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::None,
+        longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
+        longform_profile: BuiltinDecodePolicyLongformProfile::ConservativeSeq2SeqV1,
+        ctc_blank_token_id: None,
+    };
+
 pub(crate) const PARAKEET_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
     BuiltinDecodePolicyComponentDescriptor {
         decode_policy_id: crate::PARAKEET_CTC_DECODE_POLICY_ID,

@@ -2,6 +2,142 @@
   "schema": "openasr.model-family-inventory.v1",
   "families": [
     {
+      "catalog_family_id": "canary",
+      "model_family": "canary",
+      "model_architecture": "canary",
+      "runtime_architecture_aliases": [
+        "canary"
+      ],
+      "adapter_id": "ggml-family-canary-runtime-v1",
+      "module_slug": "canary",
+      "language": {
+        "policy": "selects-via-prompt",
+        "default_language": "en",
+        "reject_reason": null,
+        "languages": [
+          "de",
+          "en",
+          "es",
+          "fr"
+        ],
+        "dialect_mode": "not-advertised",
+        "selectable_dialect_codes": []
+      },
+      "pack": {
+        "audio_frontend_id": "canary.log-mel128.16khz.mono.v0",
+        "decode_policy_id": "canary.greedy.seq2seq.v0",
+        "runtime_tensor_contract_id": "canary.runtime-tensors.v0",
+        "tokenizer_id": "canary.aggregate-spm.v0",
+        "hparam_schema": [
+          "canary.encoder.n_layers",
+          "canary.encoder.d_model",
+          "canary.encoder.n_heads",
+          "canary.encoder.ffn_dim",
+          "canary.encoder.conv_channels",
+          "canary.encoder.conv_kernel_size",
+          "canary.decoder.n_layers",
+          "canary.decoder.d_model",
+          "canary.decoder.n_heads",
+          "canary.decoder.ffn_dim",
+          "canary.vocab_size",
+          "canary.bos_token_id",
+          "canary.pad_token_id",
+          "canary.eos_token_id",
+          "canary.unk_token_id",
+          "canary.max_source_positions",
+          "canary.max_target_positions",
+          "canary.max_generated_tokens"
+        ],
+        "importer": {
+          "kind": "core-convert",
+          "symbol": "convert_local_canary_source_to_runtime_pack",
+          "relative_path": null
+        }
+      },
+      "execution": {
+        "executor_component_id": "canary.ggml-executor.v0",
+        "executor": "dedicated-runtime-executor-v1",
+        "execution_capabilities": {
+          "cpu": true,
+          "providers": [
+            {
+              "provider": "cuda",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "hip",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "metal",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "fresh_graph",
+                "capability_evidence_revision": 2
+              }
+            },
+            {
+              "provider": "vulkan",
+              "full_device": true,
+              "hybrid": false,
+              "decode_reuse_policy": {
+                "graph_mode": "reusable_graph",
+                "capability_evidence_revision": 2
+              }
+            }
+          ]
+        },
+        "streaming_partial_granularity": "revisable-snapshot",
+        "speaker_segmentation": "external",
+        "word_timestamp_source": "forced_aligner",
+        "emits_punctuation": true,
+        "supports_phrase_bias": false,
+        "phrase_bias_strategy": "unsupported",
+        "phrase_bias_required_tensor": null,
+        "supports_translation_task": false,
+        "supports_source_language_hint": true,
+        "adapter_binding": "unsupported",
+        "prepared_runtime": "family-owned",
+        "word_timestamp_strategy": "decode-invariant",
+        "invocation_span": {
+          "policy": "bounded",
+          "max_seconds": 40.0
+        }
+      },
+      "topology": {
+        "decode_driver": "shared-seq2seq-greedy",
+        "decode_driver_reason": null,
+        "block_stack": "shared",
+        "block_stack_reason": null,
+        "decoder_state": "encoder-decoder-self-and-cross-attention-kv"
+      },
+      "optimization": {
+        "prefer_cpu_decoder_for_multichunk_metal": false,
+        "auto_gpu_policy": "all-backends",
+        "encoder_attention_span": "global-quadratic",
+        "encoder_attention_max_safe_chunk_seconds": 30.0
+      },
+      "quantization": {
+        "tensor_classification": "semantic-roles-v1",
+        "quantized_axis": "first"
+      },
+      "conformance": {
+        "profile_id": "canary",
+        "reference_dumper_source": null
+      }
+    },
+    {
       "catalog_family_id": "cohere",
       "model_family": "cohere-transcribe",
       "model_architecture": "cohere-transcribe-conformer-transformer",

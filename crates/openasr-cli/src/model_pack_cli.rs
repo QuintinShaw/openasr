@@ -370,6 +370,12 @@ fn import_command(command: ImportCommand) -> Result<()> {
             package_id,
             quantization,
         } => import_s2t_local_command(&source_root, &output_root, &package_id, quantization),
+        ImportCommand::Canary {
+            source_root,
+            output_root,
+            package_id,
+            quantization,
+        } => import_canary_local_command(&source_root, &output_root, &package_id, quantization),
         ImportCommand::Moonshine {
             source_root,
             output_root,
@@ -887,6 +893,34 @@ fn import_s2t_local_command(
         .map_err(anyhow::Error::new)?;
     println!(
         "Imported s2t local source into runtime pack:\n- source: {}\n- output: {}\n- tensor_count: {}\n- vocab_size: {}",
+        source_root.display(),
+        result.output_path.display(),
+        result.tensor_count,
+        result.vocab_size
+    );
+    Ok(())
+}
+
+fn import_canary_local_command(
+    source_root: &Path,
+    output_root: &Path,
+    package_id: &str,
+    quantization: ImportCanaryQuantization,
+) -> Result<()> {
+    let request = openasr_core::CanaryImportRequest {
+        source_root: source_root.to_path_buf(),
+        output_root: output_root.to_path_buf(),
+        model_id: package_id.to_string(),
+        quantization: match quantization {
+            ImportCanaryQuantization::Fp16 => openasr_core::CanaryQuantizationMode::Fp16,
+            ImportCanaryQuantization::Q8_0 => openasr_core::CanaryQuantizationMode::Q8_0,
+        },
+    };
+    ensure_ggml_package_output_suffix(output_root)?;
+    let result = openasr_core::convert_local_canary_source_to_runtime_pack(&request)
+        .map_err(anyhow::Error::new)?;
+    println!(
+        "Imported Canary local source into runtime pack:\n- source: {}\n- output: {}\n- tensor_count: {}\n- vocab_size: {}",
         source_root.display(),
         result.output_path.display(),
         result.tensor_count,
