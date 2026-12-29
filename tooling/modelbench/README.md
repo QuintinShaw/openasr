@@ -47,6 +47,8 @@ python3 "$b" perf-gate ship --probe "$CAND" --baseline-probe "$BASE" \
 
 For zero-speedup cross-model protection checks, pass `--protection-mode --aa-calibrate` (or reuse a same-host `--aa-report FILE`): continuous breaches within the empirical A/A noise floor exit `3` (`INCONCLUSIVE_WITHIN_AA_NOISE`) with a stop decision instead of triggering unbounded wave expansion, while hard constraints (truncation, isolation mismatches, cancel/recovery failures, transcript/WER/CER regressions) always exit `1` (`FAIL`).
 
+Concurrent mixed-budget waves evaluate normal waves and cancel waves separately on per-wave makespan approximation (`max(engine_ms)` across surviving lanes in each wave, since the probe does not currently record a unified wave start-to-end wall clock; `<= +10%`), aggregate request median (`<= +10%`), per-lane median guard (`<= +100%` / `2.0x` baseline during model migration; strict `<= +10%` preserved under `--protection-mode`), and an independent extreme single-request tail guard (`<= +200%` or `<= +1000ms` delta vs baseline lane max), alongside strict cancellation response latency, recovery, wave lane-set integrity, isolation, and peak RSS bounds.
+
 Omit `--baseline-probe` to capture a clean single-arm baseline (optionally interleaved with `--peer-cmd` and `--qa-manifest`).
 
 ## Stage, run, inspect

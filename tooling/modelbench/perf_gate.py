@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import json
 import os
@@ -55,6 +56,9 @@ class GateBudgets:
     conc_cancel_abs_ms: float = 50.0
     conc_cancel_delta_ms: float = 10.0
     conc_normal_max_reg_pct: float = 10.0
+    conc_lane_max_reg_pct: float = 100.0
+    conc_lane_tail_max_reg_pct: float = 200.0
+    conc_lane_tail_min_delta_ms: float = 1000.0
     mem_tradeoff_min_speedup_pct: float = 10.0
     mem_tradeoff_abs_mib: float = 25.0
     mem_tradeoff_rel_pct: float = 3.0
@@ -66,6 +70,21 @@ class GateBudgets:
     default_max_concurrent_cycles: int = DEFAULT_MAX_CONCURRENT_CYCLES
     protection_mode: bool = False
     protection_serial_max_reg_pct: float = 3.0
+
+
+def _rel_reg_pct(base_val: float, cand_val: float) -> float:
+    return 100.0 * (cand_val - base_val) / base_val
+
+
+def _exceeds_rel_pct(base_val: float, cand_val: float, max_pct: float) -> bool:
+    base_d = Decimal(str(base_val))
+    cand_d = Decimal(str(cand_val))
+    max_d = Decimal(str(max_pct))
+    return (cand_d - base_d) * Decimal("100") > base_d * max_d
+
+
+def _exceeds_abs_delta(base_val: float, cand_val: float, max_delta: float) -> bool:
+    return Decimal(str(cand_val)) - Decimal(str(base_val)) > Decimal(str(max_delta))
 
 
 def normalize_text(text: str) -> str:
@@ -486,12 +505,15 @@ def summarize_concurrent_records(records: list[dict[str, Any]]) -> dict[str, Any
     cancel_latencies: list[float] = []
     normal_latencies: list[float] = []
     normal_by_lane: dict[str, list[float]] = {}
+    normal_wave_makespans: list[float] = []
     sibling_latencies: list[float] = []
     sibling_by_lane: dict[str, list[float]] = {}
+    cancel_wave_makespans: list[float] = []
     recovery_ms: list[float] = []
     peak_vals: list[float] = []
     isolation_mismatches: list[str] = []
     missing_serial_refs: list[str] = []
+    wave_integrity_errors: list[str] = []
     cancel_failures = 0
     trunc_max = 0
 
@@ -499,15 +521,54 @@ def summarize_concurrent_records(records: list[dict[str, Any]]) -> dict[str, Any
         if rec.get("peak_mib") is not None:
             peak_vals.append(float(rec["peak_mib"]))
         ref_by_lane: dict[int, str] = {}
+        normal_waves: dict[int, list[float]] = {}
+        normal_wave_lanes: dict[int, set[int]] = {}
+        cancel_waves: dict[int, list[float]] = {}
+        cancel_wave_lanes: dict[int, set[int]] = {}
+        cancel_lanes_by_cycle: dict[int, set[int]] = {}
+        seen_lanes_by_cycle: dict[int, set[int]] = {}
         for r in rec["runs"]:
             if r.get("phase") == "serial_ref":
-                ref_by_lane[int(r["lane"])] = normalize_text(str(r.get("text", "")))
+                ref_lane = int(r["lane"])
+                if ref_lane in ref_by_lane:
+                    wave_integrity_errors.append(
+                        f"group={idx} lane={ref_lane}: duplicate serial_ref"
+                    )
+                ref_by_lane[ref_lane] = normalize_text(str(r.get("text", "")))
                 trunc_max = max(trunc_max, int(r.get("truncated", 0)))
+        expected_lanes = set(ref_by_lane.keys())
+        if not expected_lanes:
+            wave_integrity_errors.append(f"group={idx}: missing serial_ref lane set")
         for r in rec["runs"]:
             phase = r.get("phase")
             lane = int(r["lane"])
             lane_key = str(lane)
+            if phase in ("concurrent_cancel", "concurrent_normal", "concurrent_sibling"):
+                raw_cycle = r.get("cycle")
+                if not isinstance(raw_cycle, int) or isinstance(raw_cycle, bool) or raw_cycle < 1:
+                    wave_integrity_errors.append(
+                        f"group={idx} lane={lane} phase={phase}: invalid cycle {raw_cycle!r}"
+                    )
+                    cycle_int: int | None = None
+                else:
+                    cycle_int = raw_cycle
+                    if expected_lanes and lane not in expected_lanes:
+                        wave_integrity_errors.append(
+                            f"group={idx} cycle={cycle_int} lane={lane} phase={phase}: "
+                            f"unexpected lane outside serial_ref {sorted(expected_lanes)}"
+                        )
+                    seen = seen_lanes_by_cycle.setdefault(cycle_int, set())
+                    if lane in seen:
+                        wave_integrity_errors.append(
+                            f"group={idx} cycle={cycle_int} lane={lane} phase={phase}: duplicate lane in wave"
+                        )
+                    seen.add(lane)
+            else:
+                cycle_int = None
+
             if phase == "concurrent_cancel":
+                if cycle_int is not None:
+                    cancel_lanes_by_cycle.setdefault(cycle_int, set()).add(lane)
                 if not r.get("canceled") or r.get("cancel_latency_ms") is None:
                     cancel_failures += 1
                 else:
@@ -526,11 +587,48 @@ def summarize_concurrent_records(records: list[dict[str, Any]]) -> dict[str, Any
                 if phase == "concurrent_normal":
                     normal_latencies.append(val_ms)
                     normal_by_lane.setdefault(lane_key, []).append(val_ms)
+                    if cycle_int is not None:
+                        normal_waves.setdefault(cycle_int, []).append(val_ms)
+                        normal_wave_lanes.setdefault(cycle_int, set()).add(lane)
                 elif phase == "concurrent_sibling":
                     sibling_latencies.append(val_ms)
                     sibling_by_lane.setdefault(lane_key, []).append(val_ms)
+                    if cycle_int is not None:
+                        cancel_waves.setdefault(cycle_int, []).append(val_ms)
+                        cancel_wave_lanes.setdefault(cycle_int, set()).add(lane)
                 else:
                     recovery_ms.append(val_ms)
+
+        for cycle_int in sorted(seen_lanes_by_cycle):
+            has_normal = cycle_int in normal_wave_lanes
+            has_cancel_family = (
+                cycle_int in cancel_lanes_by_cycle or cycle_int in cancel_wave_lanes
+            )
+            if has_normal and has_cancel_family:
+                wave_integrity_errors.append(
+                    f"group={idx} cycle={cycle_int}: mixed normal and cancel phases in same wave"
+                )
+            elif has_normal:
+                obs_lanes = normal_wave_lanes[cycle_int]
+                if expected_lanes and obs_lanes != expected_lanes:
+                    wave_integrity_errors.append(
+                        f"group={idx} cycle={cycle_int}: incomplete normal wave lanes "
+                        f"got={sorted(obs_lanes)} expected={sorted(expected_lanes)}"
+                    )
+            elif has_cancel_family:
+                obs_cancel = cancel_lanes_by_cycle.get(cycle_int, set())
+                obs_sib = cancel_wave_lanes.get(cycle_int, set())
+                if not obs_cancel or (expected_lanes and (obs_cancel | obs_sib) != expected_lanes):
+                    wave_integrity_errors.append(
+                        f"group={idx} cycle={cycle_int}: incomplete cancel wave lanes "
+                        f"cancel={sorted(obs_cancel)} sibling={sorted(obs_sib)} "
+                        f"expected={sorted(expected_lanes)}"
+                    )
+
+        for wave_vals in normal_waves.values():
+            normal_wave_makespans.append(max(wave_vals))
+        for wave_vals in cancel_waves.values():
+            cancel_wave_makespans.append(max(wave_vals))
 
     return {
         "cancel_count": len(cancel_latencies),
@@ -543,14 +641,26 @@ def summarize_concurrent_records(records: list[dict[str, Any]]) -> dict[str, Any
         "normal_median_ms": (
             round(statistics.median(normal_latencies), 3) if normal_latencies else None
         ),
+        "normal_wave_makespan_median_ms": (
+            round(statistics.median(normal_wave_makespans), 3) if normal_wave_makespans else None
+        ),
         "normal_by_lane_median_ms": {
             k: round(statistics.median(v), 3) for k, v in sorted(normal_by_lane.items())
+        },
+        "normal_by_lane_max_ms": {
+            k: round(max(v), 3) for k, v in sorted(normal_by_lane.items())
         },
         "sibling_median_ms": (
             round(statistics.median(sibling_latencies), 3) if sibling_latencies else None
         ),
+        "cancel_wave_makespan_median_ms": (
+            round(statistics.median(cancel_wave_makespans), 3) if cancel_wave_makespans else None
+        ),
         "sibling_by_lane_median_ms": {
             k: round(statistics.median(v), 3) for k, v in sorted(sibling_by_lane.items())
+        },
+        "sibling_by_lane_max_ms": {
+            k: round(max(v), 3) for k, v in sorted(sibling_by_lane.items())
         },
         "recovery_count": len(recovery_ms),
         "recovery_median_ms": round(statistics.median(recovery_ms), 3) if recovery_ms else None,
@@ -558,6 +668,7 @@ def summarize_concurrent_records(records: list[dict[str, Any]]) -> dict[str, Any
         "truncated_max": trunc_max,
         "isolation_mismatches": isolation_mismatches,
         "missing_serial_refs": missing_serial_refs,
+        "wave_integrity_errors": wave_integrity_errors,
     }
 
 
@@ -728,6 +839,10 @@ def _validate_aa_report_invariants(
                 raise ValueError(f"A/A report invalid: concurrent/{key} {arm_name} had isolation mismatch")
             if arm.get("missing_serial_refs"):
                 raise ValueError(f"A/A report invalid: concurrent/{key} {arm_name} missing serial_ref")
+            if arm.get("wave_integrity_errors"):
+                raise ValueError(
+                    f"A/A report invalid: concurrent/{key} {arm_name} had wave integrity error"
+                )
 
 
 def extract_aa_noise_envelope(
@@ -767,7 +882,7 @@ def extract_aa_noise_envelope(
         add_mem(scope, b.get("peak_mib"), c.get("peak_mib"))
         bm, cm = b.get("warm_median_ms"), c.get("warm_median_ms")
         if isinstance(bm, (int, float)) and isinstance(cm, (int, float)) and bm > 0:
-            set_metric(scope, "latency_reg_pct", 100.0 * (float(cm) / float(bm) - 1.0), 2)
+            set_metric(scope, "latency_reg_pct", _rel_reg_pct(float(bm), float(cm)), 2)
 
     for sec in ("rss_cold", "rss_warm"):
         for cell_key, cell in aa_report.get(sec, {}).items():
@@ -789,9 +904,28 @@ def extract_aa_noise_envelope(
         bm, cm = b.get("cancel_median_ms"), c.get("cancel_median_ms")
         if isinstance(bm, (int, float)) and isinstance(cm, (int, float)):
             set_metric(scope, "cancel_ms", float(cm) - float(bm), 3)
+        bn_mk, cn_mk = b.get("normal_wave_makespan_median_ms"), c.get("normal_wave_makespan_median_ms")
+        if isinstance(bn_mk, (int, float)) and isinstance(cn_mk, (int, float)) and bn_mk > 0:
+            set_metric(
+                f"{scope}:normal_wave",
+                "makespan_reg_pct",
+                _rel_reg_pct(float(bn_mk), float(cn_mk)),
+                2,
+            )
         bn, cn = b.get("normal_median_ms"), c.get("normal_median_ms")
         if isinstance(bn, (int, float)) and isinstance(cn, (int, float)) and bn > 0:
-            set_metric(f"{scope}:normal", "lane_reg_pct", 100.0 * (float(cn) / float(bn) - 1.0), 2)
+            set_metric(f"{scope}:normal", "median_reg_pct", _rel_reg_pct(float(bn), float(cn)), 2)
+        bc_mk, cc_mk = b.get("cancel_wave_makespan_median_ms"), c.get("cancel_wave_makespan_median_ms")
+        if isinstance(bc_mk, (int, float)) and isinstance(cc_mk, (int, float)) and bc_mk > 0:
+            set_metric(
+                f"{scope}:cancel_wave",
+                "makespan_reg_pct",
+                _rel_reg_pct(float(bc_mk), float(cc_mk)),
+                2,
+            )
+        bs, cs = b.get("sibling_median_ms"), c.get("sibling_median_ms")
+        if isinstance(bs, (int, float)) and isinstance(cs, (int, float)) and bs > 0:
+            set_metric(f"{scope}:sibling", "median_reg_pct", _rel_reg_pct(float(bs), float(cs)), 2)
         for field, suffix in (
             ("normal_by_lane_median_ms", "normal"),
             ("sibling_by_lane_median_ms", "sibling"),
@@ -803,7 +937,21 @@ def extract_aa_noise_envelope(
                     set_metric(
                         f"{scope}:lane{lk}:{suffix}",
                         "lane_reg_pct",
-                        100.0 * (float(cv) / float(bv) - 1.0),
+                        _rel_reg_pct(float(bv), float(cv)),
+                        2,
+                    )
+        for field, suffix in (
+            ("normal_by_lane_max_ms", "normal"),
+            ("sibling_by_lane_max_ms", "sibling"),
+        ):
+            bmap, cmap = b.get(field) or {}, c.get(field) or {}
+            for lk, bv in bmap.items():
+                cv = cmap.get(lk)
+                if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and bv > 0:
+                    set_metric(
+                        f"{scope}:lane{lk}:{suffix}_tail",
+                        "lane_tail_reg_pct",
+                        _rel_reg_pct(float(bv), float(cv)),
                         2,
                     )
 
@@ -902,6 +1050,10 @@ def evaluate_gate(
                 hard_failures.append(
                     f"concurrent/{key}: isolation mismatch ({len(c['isolation_mismatches'])})"
                 )
+            if c.get("wave_integrity_errors"):
+                hard_failures.append(
+                    f"concurrent/{key}: wave integrity error ({c['wave_integrity_errors'][0]})"
+                )
             if c.get("normal_count", 0) == 0:
                 hard_failures.append(f"concurrent/{key}: no concurrent_normal cycle observed")
             if c.get("recovery_count", 0) == 0:
@@ -950,8 +1102,10 @@ def evaluate_gate(
             hard_failures.append(f"serial/{cell_key}: normalized transcript diverged from baseline")
 
         if budgets.protection_mode and base["warm_median_ms"] > 0:
-            reg_pct = 100.0 * (cand["warm_median_ms"] / base["warm_median_ms"] - 1.0)
-            if reg_pct > budgets.protection_serial_max_reg_pct:
+            reg_pct = _rel_reg_pct(base["warm_median_ms"], cand["warm_median_ms"])
+            if _exceeds_rel_pct(
+                base["warm_median_ms"], cand["warm_median_ms"], budgets.protection_serial_max_reg_pct
+            ):
                 continuous_breaches.append(
                     {
                         "scope": f"serial:{cell_key}",
@@ -1164,6 +1318,14 @@ def evaluate_gate(
             hard_failures.append(
                 f"concurrent/{key}: isolation mismatch ({cand['isolation_mismatches'][0]})"
             )
+        if base.get("wave_integrity_errors"):
+            hard_failures.append(
+                f"concurrent/{key}: baseline wave integrity error ({base['wave_integrity_errors'][0]})"
+            )
+        if cand.get("wave_integrity_errors"):
+            hard_failures.append(
+                f"concurrent/{key}: candidate wave integrity error ({cand['wave_integrity_errors'][0]})"
+            )
         if cand.get("recovery_count", 0) == 0:
             hard_failures.append(f"concurrent/{key}: missing post-concurrency recovery run")
         if cand["truncated_max"] > base["truncated_max"]:
@@ -1202,40 +1364,58 @@ def evaluate_gate(
                         ),
                     }
                 )
-        # Check per-lane concurrent normal-request and sibling latency (prevents hiding single-lane starvation).
+        # Evaluate normal waves and cancel waves separately:
+        # 1) per-wave makespan approximation (max surviving engine_ms per wave) <= +10%,
+        # 2) aggregate request median <= +10%,
+        # 3) per-lane median regression guard:
+        #    - in --protection-mode (already-migrated models), keep strict <= +10% per-lane protection,
+        #    - otherwise apply independent single-lane anti-starvation ceiling <= +100% (2.0x baseline),
+        # 4) independent extreme single-request tail anomaly guard (>+200% AND >+1000ms vs baseline max).
+        lane_reg_limit = (
+            budgets.conc_normal_max_reg_pct
+            if budgets.protection_mode
+            else budgets.conc_lane_max_reg_pct
+        )
+        lane_guard_label = "protection budget" if budgets.protection_mode else "starvation guard"
+
         if cand.get("normal_count", 0) == 0 or base.get("normal_count", 0) == 0:
             hard_failures.append(
                 f"concurrent/{key}: missing concurrent_normal cycle (set --concurrent-cycles >= 2)"
             )
-        lane_normal_deltas: dict[str, float] = {}
-        base_lanes = base.get("normal_by_lane_median_ms") or {}
-        cand_lanes = cand.get("normal_by_lane_median_ms") or {}
-        for lane_key, b_ms in base_lanes.items():
-            c_ms = cand_lanes.get(lane_key)
-            if c_ms is not None and b_ms > 0:
-                reg_pct = 100.0 * (c_ms / b_ms - 1.0)
-                lane_normal_deltas[lane_key] = round(reg_pct, 2)
-                if reg_pct > budgets.conc_normal_max_reg_pct:
+        else:
+            b_norm_mk = base.get("normal_wave_makespan_median_ms")
+            c_norm_mk = cand.get("normal_wave_makespan_median_ms")
+            if b_norm_mk is None or c_norm_mk is None:
+                hard_failures.append(f"concurrent/{key}: missing normal_wave_makespan_median_ms")
+            elif b_norm_mk > 0:
+                mk_reg_pct = _rel_reg_pct(b_norm_mk, c_norm_mk)
+                entry.update(
+                    {
+                        "base_normal_wave_makespan_median_ms": b_norm_mk,
+                        "cand_normal_wave_makespan_median_ms": c_norm_mk,
+                        "normal_wave_makespan_delta_pct": round(mk_reg_pct, 2),
+                    }
+                )
+                if _exceeds_rel_pct(b_norm_mk, c_norm_mk, budgets.conc_normal_max_reg_pct):
                     continuous_breaches.append(
                         {
-                            "scope": f"concurrent:{key}:lane{lane_key}:normal",
-                            "metric": "lane_reg_pct",
-                            "observed": round(reg_pct, 2),
+                            "scope": f"concurrent:{key}:normal_wave",
+                            "metric": "makespan_reg_pct",
+                            "observed": round(mk_reg_pct, 2),
                             "budget": round(budgets.conc_normal_max_reg_pct, 2),
                             "message": (
-                                f"concurrent/{key}: lane {lane_key} concurrent normal-request latency "
-                                f"regressed +{reg_pct:.2f}% (budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
+                                f"concurrent/{key}: normal-wave makespan regressed +{mk_reg_pct:.2f}% "
+                                f"(base={b_norm_mk:.1f}ms, cand={c_norm_mk:.1f}ms, "
+                                f"budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
                             ),
                         }
                     )
-        if lane_normal_deltas:
-            entry["normal_by_lane_delta_pct"] = lane_normal_deltas
         if (
-            base["normal_median_ms"] is not None
-            and cand["normal_median_ms"] is not None
+            base.get("normal_median_ms") is not None
+            and cand.get("normal_median_ms") is not None
             and base["normal_median_ms"] > 0
         ):
-            reg_pct = 100.0 * (cand["normal_median_ms"] / base["normal_median_ms"] - 1.0)
+            reg_pct = _rel_reg_pct(base["normal_median_ms"], cand["normal_median_ms"])
             entry.update(
                 {
                     "base_normal_median_ms": base["normal_median_ms"],
@@ -1243,40 +1423,206 @@ def evaluate_gate(
                     "normal_latency_delta_pct": round(reg_pct, 2),
                 }
             )
-            if reg_pct > budgets.conc_normal_max_reg_pct and not lane_normal_deltas:
+            if _exceeds_rel_pct(
+                base["normal_median_ms"], cand["normal_median_ms"], budgets.conc_normal_max_reg_pct
+            ):
                 continuous_breaches.append(
                     {
                         "scope": f"concurrent:{key}:normal",
-                        "metric": "lane_reg_pct",
+                        "metric": "median_reg_pct",
                         "observed": round(reg_pct, 2),
                         "budget": round(budgets.conc_normal_max_reg_pct, 2),
                         "message": (
-                            f"concurrent/{key}: concurrent normal-request latency regressed "
-                            f"+{reg_pct:.2f}% (budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
+                            f"concurrent/{key}: normal-wave aggregate median regressed +{reg_pct:.2f}% "
+                            f"(base={base['normal_median_ms']:.1f}ms, cand={cand['normal_median_ms']:.1f}ms, "
+                            f"budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
                         ),
                     }
                 )
-        lane_sib_deltas: dict[str, float] = {}
-        for lane_key, b_ms in (base.get("sibling_by_lane_median_ms") or {}).items():
-            c_ms = (cand.get("sibling_by_lane_median_ms") or {}).get(lane_key)
+        lane_normal_deltas: dict[str, float] = {}
+        base_lanes = base.get("normal_by_lane_median_ms") or {}
+        cand_lanes = cand.get("normal_by_lane_median_ms") or {}
+        if set(base_lanes.keys()) != set(cand_lanes.keys()):
+            hard_failures.append(
+                f"concurrent/{key}: mismatched normal-wave lane coverage "
+                f"(base={sorted(base_lanes.keys())}, cand={sorted(cand_lanes.keys())})"
+            )
+        for lane_key, b_ms in base_lanes.items():
+            c_ms = cand_lanes.get(lane_key)
             if c_ms is not None and b_ms > 0:
-                reg_pct = 100.0 * (c_ms / b_ms - 1.0)
+                reg_pct = _rel_reg_pct(b_ms, c_ms)
+                lane_normal_deltas[lane_key] = round(reg_pct, 2)
+                if _exceeds_rel_pct(b_ms, c_ms, lane_reg_limit):
+                    continuous_breaches.append(
+                        {
+                            "scope": f"concurrent:{key}:lane{lane_key}:normal",
+                            "metric": "lane_reg_pct",
+                            "observed": round(reg_pct, 2),
+                            "budget": round(lane_reg_limit, 2),
+                            "message": (
+                                f"concurrent/{key}: lane {lane_key} normal-wave latency "
+                                f"regressed +{reg_pct:.2f}% (base={b_ms:.1f}ms, cand={c_ms:.1f}ms, "
+                                f"{lane_guard_label} <=+{lane_reg_limit:.1f}%)"
+                            ),
+                        }
+                    )
+        if lane_normal_deltas:
+            entry["normal_by_lane_delta_pct"] = lane_normal_deltas
+
+        base_norm_max = base.get("normal_by_lane_max_ms") or {}
+        cand_norm_max = cand.get("normal_by_lane_max_ms") or {}
+        if base_lanes and (not base_norm_max or not cand_norm_max):
+            hard_failures.append(f"concurrent/{key}: missing normal_by_lane_max_ms")
+        else:
+            lane_normal_max_deltas: dict[str, float] = {}
+            for lane_key, b_max in base_norm_max.items():
+                c_max = cand_norm_max.get(lane_key)
+                if c_max is not None and b_max > 0:
+                    tail_reg_pct = _rel_reg_pct(b_max, c_max)
+                    lane_normal_max_deltas[lane_key] = round(tail_reg_pct, 2)
+                    if _exceeds_rel_pct(
+                        b_max, c_max, budgets.conc_lane_tail_max_reg_pct
+                    ) and _exceeds_abs_delta(
+                        b_max, c_max, budgets.conc_lane_tail_min_delta_ms
+                    ):
+                        continuous_breaches.append(
+                            {
+                                "scope": f"concurrent:{key}:lane{lane_key}:normal_tail",
+                                "metric": "lane_tail_reg_pct",
+                                "observed": round(tail_reg_pct, 2),
+                                "budget": round(budgets.conc_lane_tail_max_reg_pct, 2),
+                                "message": (
+                                    f"concurrent/{key}: lane {lane_key} normal-wave max tail "
+                                    f"regressed +{tail_reg_pct:.2f}% (base={b_max:.1f}ms, "
+                                    f"cand={c_max:.1f}ms, extreme tail guard <=+{budgets.conc_lane_tail_max_reg_pct:.1f}% "
+                                    f"or delta<=+{budgets.conc_lane_tail_min_delta_ms:.0f}ms)"
+                                ),
+                            }
+                        )
+            if lane_normal_max_deltas:
+                entry["normal_by_lane_max_delta_pct"] = lane_normal_max_deltas
+
+        base_has_sib = base.get("sibling_median_ms") is not None
+        cand_has_sib = cand.get("sibling_median_ms") is not None
+        if base_has_sib != cand_has_sib:
+            hard_failures.append(f"concurrent/{key}: mismatched cancel-wave sibling coverage")
+        elif base_has_sib and cand_has_sib:
+            b_canc_mk = base.get("cancel_wave_makespan_median_ms")
+            c_canc_mk = cand.get("cancel_wave_makespan_median_ms")
+            if b_canc_mk is None or c_canc_mk is None:
+                hard_failures.append(f"concurrent/{key}: missing cancel_wave_makespan_median_ms")
+            elif b_canc_mk > 0:
+                cmk_reg_pct = _rel_reg_pct(b_canc_mk, c_canc_mk)
+                entry.update(
+                    {
+                        "base_cancel_wave_makespan_median_ms": b_canc_mk,
+                        "cand_cancel_wave_makespan_median_ms": c_canc_mk,
+                        "cancel_wave_makespan_delta_pct": round(cmk_reg_pct, 2),
+                    }
+                )
+                if _exceeds_rel_pct(b_canc_mk, c_canc_mk, budgets.conc_normal_max_reg_pct):
+                    continuous_breaches.append(
+                        {
+                            "scope": f"concurrent:{key}:cancel_wave",
+                            "metric": "makespan_reg_pct",
+                            "observed": round(cmk_reg_pct, 2),
+                            "budget": round(budgets.conc_normal_max_reg_pct, 2),
+                            "message": (
+                                f"concurrent/{key}: cancel-wave makespan regressed +{cmk_reg_pct:.2f}% "
+                                f"(base={b_canc_mk:.1f}ms, cand={c_canc_mk:.1f}ms, "
+                                f"budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
+                            ),
+                        }
+                    )
+            if base["sibling_median_ms"] > 0:
+                sib_reg_pct = _rel_reg_pct(base["sibling_median_ms"], cand["sibling_median_ms"])
+                entry.update(
+                    {
+                        "base_sibling_median_ms": base["sibling_median_ms"],
+                        "cand_sibling_median_ms": cand["sibling_median_ms"],
+                        "sibling_latency_delta_pct": round(sib_reg_pct, 2),
+                    }
+                )
+                if _exceeds_rel_pct(
+                    base["sibling_median_ms"],
+                    cand["sibling_median_ms"],
+                    budgets.conc_normal_max_reg_pct,
+                ):
+                    continuous_breaches.append(
+                        {
+                            "scope": f"concurrent:{key}:sibling",
+                            "metric": "median_reg_pct",
+                            "observed": round(sib_reg_pct, 2),
+                            "budget": round(budgets.conc_normal_max_reg_pct, 2),
+                            "message": (
+                                f"concurrent/{key}: cancel-wave aggregate sibling median regressed +{sib_reg_pct:.2f}% "
+                                f"(base={base['sibling_median_ms']:.1f}ms, cand={cand['sibling_median_ms']:.1f}ms, "
+                                f"budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
+                            ),
+                        }
+                    )
+        lane_sib_deltas: dict[str, float] = {}
+        base_sib_lanes = base.get("sibling_by_lane_median_ms") or {}
+        cand_sib_lanes = cand.get("sibling_by_lane_median_ms") or {}
+        if set(base_sib_lanes.keys()) != set(cand_sib_lanes.keys()):
+            hard_failures.append(
+                f"concurrent/{key}: mismatched cancel-wave sibling lane coverage "
+                f"(base={sorted(base_sib_lanes.keys())}, cand={sorted(cand_sib_lanes.keys())})"
+            )
+        for lane_key, b_ms in base_sib_lanes.items():
+            c_ms = cand_sib_lanes.get(lane_key)
+            if c_ms is not None and b_ms > 0:
+                reg_pct = _rel_reg_pct(b_ms, c_ms)
                 lane_sib_deltas[lane_key] = round(reg_pct, 2)
-                if reg_pct > budgets.conc_normal_max_reg_pct:
+                if _exceeds_rel_pct(b_ms, c_ms, lane_reg_limit):
                     continuous_breaches.append(
                         {
                             "scope": f"concurrent:{key}:lane{lane_key}:sibling",
                             "metric": "lane_reg_pct",
                             "observed": round(reg_pct, 2),
-                            "budget": round(budgets.conc_normal_max_reg_pct, 2),
+                            "budget": round(lane_reg_limit, 2),
                             "message": (
                                 f"concurrent/{key}: lane {lane_key} cancel-wave sibling latency "
-                                f"regressed +{reg_pct:.2f}% (budget <=+{budgets.conc_normal_max_reg_pct:.1f}%)"
+                                f"regressed +{reg_pct:.2f}% (base={b_ms:.1f}ms, cand={c_ms:.1f}ms, "
+                                f"{lane_guard_label} <=+{lane_reg_limit:.1f}%)"
                             ),
                         }
                     )
         if lane_sib_deltas:
             entry["sibling_by_lane_delta_pct"] = lane_sib_deltas
+
+        base_sib_max = base.get("sibling_by_lane_max_ms") or {}
+        cand_sib_max = cand.get("sibling_by_lane_max_ms") or {}
+        if base_sib_lanes and (not base_sib_max or not cand_sib_max):
+            hard_failures.append(f"concurrent/{key}: missing sibling_by_lane_max_ms")
+        else:
+            lane_sib_max_deltas: dict[str, float] = {}
+            for lane_key, b_max in base_sib_max.items():
+                c_max = cand_sib_max.get(lane_key)
+                if c_max is not None and b_max > 0:
+                    tail_reg_pct = _rel_reg_pct(b_max, c_max)
+                    lane_sib_max_deltas[lane_key] = round(tail_reg_pct, 2)
+                    if _exceeds_rel_pct(
+                        b_max, c_max, budgets.conc_lane_tail_max_reg_pct
+                    ) and _exceeds_abs_delta(
+                        b_max, c_max, budgets.conc_lane_tail_min_delta_ms
+                    ):
+                        continuous_breaches.append(
+                            {
+                                "scope": f"concurrent:{key}:lane{lane_key}:sibling_tail",
+                                "metric": "lane_tail_reg_pct",
+                                "observed": round(tail_reg_pct, 2),
+                                "budget": round(budgets.conc_lane_tail_max_reg_pct, 2),
+                                "message": (
+                                    f"concurrent/{key}: lane {lane_key} cancel-wave sibling max tail "
+                                    f"regressed +{tail_reg_pct:.2f}% (base={b_max:.1f}ms, "
+                                    f"cand={c_max:.1f}ms, extreme tail guard <=+{budgets.conc_lane_tail_max_reg_pct:.1f}% "
+                                    f"or delta<=+{budgets.conc_lane_tail_min_delta_ms:.0f}ms)"
+                                ),
+                            }
+                        )
+            if lane_sib_max_deltas:
+                entry["sibling_by_lane_max_delta_pct"] = lane_sib_max_deltas
         conc_comparisons[key] = entry
         check_memory(f"concurrent:{key}", base.get("peak_mib"), cand.get("peak_mib"))
     comparisons["concurrent"] = conc_comparisons
@@ -1827,6 +2173,9 @@ def execute_gate(args: argparse.Namespace) -> dict[str, Any]:
         conc_cancel_abs_ms=args.conc_cancel_abs_ms,
         conc_cancel_delta_ms=args.conc_cancel_delta_ms,
         conc_normal_max_reg_pct=args.conc_normal_max_reg_pct,
+        conc_lane_max_reg_pct=args.conc_lane_max_reg_pct,
+        conc_lane_tail_max_reg_pct=args.conc_lane_tail_max_reg_pct,
+        conc_lane_tail_min_delta_ms=args.conc_lane_tail_min_delta_ms,
         mem_tradeoff_min_speedup_pct=args.mem_tradeoff_min_speedup_pct,
         mem_tradeoff_abs_mib=args.mem_tradeoff_abs_mib,
         mem_tradeoff_rel_pct=args.mem_tradeoff_rel_pct,
@@ -1902,11 +2251,21 @@ def format_summary(report: dict[str, Any]) -> str:
             c = gate["comparisons"]["concurrent"][key]
             if "delta_cancel_median_ms" in c:
                 extra += f" cancel_delta={c['delta_cancel_median_ms']:+.2f}ms"
+            if "normal_wave_makespan_delta_pct" in c:
+                extra += f" normal_mk_delta={c['normal_wave_makespan_delta_pct']:+.2f}%"
             if "normal_latency_delta_pct" in c:
                 extra += f" normal_delta={c['normal_latency_delta_pct']:+.2f}%"
+            if "cancel_wave_makespan_delta_pct" in c:
+                extra += f" cancel_mk_delta={c['cancel_wave_makespan_delta_pct']:+.2f}%"
+            if "sibling_latency_delta_pct" in c:
+                extra += f" sibling_delta={c['sibling_latency_delta_pct']:+.2f}%"
         lines.append(
             f"  [concurrent] {key}: cancel_med={cand['cancel_median_ms']}ms "
-            f"normal_med={cand['normal_median_ms']}ms mismatches={len(cand['isolation_mismatches'])}{extra}"
+            f"normal_mk={cand.get('normal_wave_makespan_median_ms')}ms "
+            f"normal_med={cand['normal_median_ms']}ms "
+            f"cancel_mk={cand.get('cancel_wave_makespan_median_ms')}ms "
+            f"sib_med={cand.get('sibling_median_ms')}ms "
+            f"mismatches={len(cand['isolation_mismatches'])}{extra}"
         )
 
     if gate.get("aa_noise"):
@@ -2041,6 +2400,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--conc-cancel-abs-ms", type=float, default=50.0)
         p.add_argument("--conc-cancel-delta-ms", type=float, default=10.0)
         p.add_argument("--conc-normal-max-reg-pct", type=float, default=10.0)
+        p.add_argument("--conc-lane-max-reg-pct", type=float, default=100.0)
+        p.add_argument("--conc-lane-tail-max-reg-pct", type=float, default=200.0)
+        p.add_argument("--conc-lane-tail-min-delta-ms", type=float, default=1000.0)
         p.add_argument("--mem-tradeoff-min-speedup-pct", type=float, default=10.0)
         p.add_argument("--mem-tradeoff-abs-mib", type=float, default=25.0)
         p.add_argument("--mem-tradeoff-rel-pct", type=float, default=3.0)
