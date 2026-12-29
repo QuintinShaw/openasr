@@ -52,8 +52,7 @@ use crate::nn::encoder::{
 };
 
 use super::adaptor_graph::{
-    MossAdaptorError, MossAdaptorGraphWeights, MossAdaptorWeights,
-    load_moss_adaptor_weights_from_reader, run_moss_adaptor,
+    MossAdaptorError, MossAdaptorGraphWeights, MossAdaptorWeights, run_moss_adaptor,
 };
 use super::tensor_names::{
     ENC_CONV1_BIAS, ENC_CONV1_WEIGHT, ENC_CONV2_BIAS, ENC_CONV2_WEIGHT, ENC_OUT_NORM_BIAS,
@@ -371,7 +370,7 @@ pub(crate) fn load_moss_encoder_weights_from_reader(
 enum MossAdaptorRuntime {
     /// Exact CPU reference path. Its f32 allocation is admitted with the
     /// actor and is never constructed for an accelerated lane.
-    Host(MossAdaptorWeights),
+    Host(Arc<MossAdaptorWeights>),
     /// Native GGUF handles appended to the encoder graph on Metal/GPU.
     Device(MossAdaptorGraphWeights),
 }
@@ -400,11 +399,7 @@ impl MossEncoderRuntime {
     pub(crate) fn new_with_prepared_weights_from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         weights: Arc<MossEncoderWeights>,
-        host_adaptor_reader: Option<&GgufTensorDataReader>,
-        encoder_d_model: usize,
-        adaptor_merge_size: usize,
-        llm_dim: usize,
-        adaptor_norm_epsilon: f32,
+        host_adaptor: Option<Arc<MossAdaptorWeights>>,
         graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
     ) -> Result<Self, MossEncoderError> {
         let runner = GgmlCpuGraphRunner::new(graph_config)
@@ -413,19 +408,11 @@ impl MossEncoderRuntime {
             .load_gguf_weight_context_from_preflight(preflight)
             .map_err(|source| map_graph_error("load_gguf_weight_context", source))?;
         let adaptor = if graph_config.backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
-            let reader = host_adaptor_reader.ok_or_else(|| MossEncoderError::GraphExecution {
-                reason: "CPU adaptor construction requires the verified tensor reader".to_string(),
-            })?;
-            MossAdaptorRuntime::Host(
-                load_moss_adaptor_weights_from_reader(
-                    reader,
-                    encoder_d_model,
-                    adaptor_merge_size,
-                    llm_dim,
-                    adaptor_norm_epsilon,
-                )
-                .map_err(|source| MossEncoderError::Adaptor { source })?,
-            )
+            MossAdaptorRuntime::Host(host_adaptor.ok_or_else(|| {
+                MossEncoderError::GraphExecution {
+                    reason: "CPU adaptor weights unavailable".to_string(),
+                }
+            })?)
         } else {
             MossAdaptorRuntime::Device(
                 MossAdaptorGraphWeights::from_loaded(&loaded)

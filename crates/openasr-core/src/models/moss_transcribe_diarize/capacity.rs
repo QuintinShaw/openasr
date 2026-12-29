@@ -57,23 +57,39 @@ pub(crate) fn plan_moss_td_decoder_state(
             reason: error.to_string(),
         }
     })?;
-    let tokenizer =
-        super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata).map_err(|error| {
+    // Only the default prompt has a fixed size for an authenticated digest.
+    let slot = if input.backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+        && input.request_options.phrase_bias.is_none()
+    {
+        super::executor::cpu::qualified_source(&input.preflight.runtime_source)
+    } else {
+        None
+    };
+    let fixed_prompt_tokens = if let Some(&count) = slot.and_then(std::sync::OnceLock::get) {
+        count
+    } else {
+        let tokenizer =
+            super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata).map_err(|error| {
+                GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                    family,
+                    reason: error.to_string(),
+                }
+            })?;
+        let fixed_prompt_tokens = super::decode_prompt::moss_td_fixed_prompt_token_count(
+            &tokenizer,
+            input.request_options.phrase_bias.as_ref(),
+        )
+        .map_err(|error| {
             GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
                 family,
                 reason: error.to_string(),
             }
         })?;
-    let fixed_prompt_tokens = super::decode_prompt::moss_td_fixed_prompt_token_count(
-        &tokenizer,
-        input.request_options.phrase_bias.as_ref(),
-    )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: error.to_string(),
-        },
-    )?;
+        if let Some(slot) = slot {
+            let _ = slot.set(fixed_prompt_tokens);
+        }
+        fixed_prompt_tokens
+    };
     let geometry = moss_td_kv_geometry(&decoder);
     let spec = crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
         input.backend,
