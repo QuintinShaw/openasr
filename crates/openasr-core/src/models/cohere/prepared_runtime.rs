@@ -76,39 +76,15 @@ impl CoherePreparedRuntime {
     }
 
     pub(crate) fn retain_cpu_weight_residency(&self) -> Result<(), String> {
-        use crate::device::execution_memory::{
-            DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-        };
-        use crate::models::native_execution_services::{
-            current_memory_reservation_cohort_id, current_native_execution_memory_broker,
-        };
-        use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
+        use crate::models::native_execution_services::session::acquire_sealed_pack_weight_residency;
 
         if self.cpu_weight_residency.get().is_some() {
             return Ok(());
         }
-        let capacity_error = |reason: &str| {
-            SystemMemoryOwnerError::capacity_failure("cohere_weight_residency", reason).to_string()
-        };
-        let broker = current_native_execution_memory_broker()
-            .ok_or_else(|| capacity_error("no injected memory broker"))?;
-        let snapshot = DeviceMemorySnapshot {
-            free_bytes: crate::host::host_available_memory_bytes()
-                .ok_or_else(|| capacity_error("host available-memory observation unavailable"))?,
-            total_bytes: crate::host::host_total_memory_bytes()
-                .ok_or_else(|| capacity_error("host total-memory observation unavailable"))?,
-            confidence: MemoryObservationConfidence::DeviceSnapshot,
-        };
-        let mapping = self.preflight.runtime_source().backing_mmap();
-        let cohort = current_memory_reservation_cohort_id();
-        let (residency, _) = reserve_host_activation(snapshot, |snapshot| {
-            broker.acquire_open_pack_weight_residency(
-                MemoryDomainKey::SystemMemory,
-                Arc::clone(&mapping),
-                snapshot,
-                cohort,
-            )
-        })?;
+        let residency = acquire_sealed_pack_weight_residency(
+            self.preflight.runtime_source(),
+            "cohere_weight_residency",
+        )?;
         // Concurrent initializers join the same broker charge.
         let _ = self.cpu_weight_residency.set(residency);
         Ok(())

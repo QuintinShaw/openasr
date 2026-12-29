@@ -1,20 +1,14 @@
 use super::*;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
+use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
-};
-use crate::models::native_execution_services::{
-    current_memory_reservation_cohort_id, current_native_execution_memory_broker,
-    selection_evidence_requested,
+    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, Session, SessionPool,
+    SessionRequest, acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, SystemMemoryMaterialization,
 };
-use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
-use std::sync::{Condvar, Mutex, OnceLock};
+use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 type Binding = LoadedModel<PackWeightResidencyHandle>;
 type Error = MossTdExecutorError;
@@ -28,6 +22,7 @@ type Prepared = PreparedRuntimeHandle<MossTdPreparedRuntime>;
 
 struct Model {
     binding: Binding,
+    default_prompt_tokens: usize,
     prepared: Prepared,
     adaptor: Arc<MossAdaptorWeights>,
 }
@@ -85,26 +80,8 @@ fn ownership(reason: impl ToString) -> Error {
 }
 
 fn load(p: &crate::GgufRuntimeSourcePreflight) -> Result<Model, Error> {
-    let broker = current_native_execution_memory_broker()
-        .ok_or_else(|| ownership("no injected memory broker"))?;
-    let snapshot = DeviceMemorySnapshot {
-        free_bytes: crate::host::host_available_memory_bytes()
-            .ok_or_else(|| ownership("host available memory unavailable"))?,
-        total_bytes: crate::host::host_total_memory_bytes()
-            .ok_or_else(|| ownership("host total memory unavailable"))?,
-        confidence: MemoryObservationConfidence::DeviceSnapshot,
-    };
-    let mapping = p.runtime_source.backing_mmap();
-    let cohort = current_memory_reservation_cohort_id();
-    let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-        broker.acquire_open_pack_weight_residency(
-            MemoryDomainKey::SystemMemory,
-            Arc::clone(&mapping),
-            snapshot,
-            cohort,
-        )
-    })
-    .map_err(ownership)?;
+    let weights = acquire_sealed_pack_weight_residency(&p.runtime_source, "moss-td-cpu-model")
+        .map_err(ownership)?;
     let prepared =
         build_moss_td_prepared_runtime(p, GgmlCpuGraphBackend::Cpu).map_err(|error| {
             Error::PreparedRuntimeFailed {
@@ -114,7 +91,11 @@ fn load(p: &crate::GgufRuntimeSourcePreflight) -> Result<Model, Error> {
     let reader =
         crate::ggml_runtime::build_runtime_tensor_reader_from_preflight(p).map_err(ownership)?;
     let adaptor = load_adaptor(&reader, &prepared)?;
+    let default_prompt_tokens =
+        super::super::decode_prompt::moss_td_fixed_prompt_token_count(&prepared.tokenizer, None)
+            .map_err(ownership)?;
     Ok(Model {
+        default_prompt_tokens,
         binding: LoadedModel {
             preflight: p.clone(),
             weights,
@@ -125,51 +106,35 @@ fn load(p: &crate::GgufRuntimeSourcePreflight) -> Result<Model, Error> {
     })
 }
 
-fn prompt_slot(id: &str) -> Option<&'static OnceLock<usize>> {
-    static FP16: OnceLock<usize> = OnceLock::new();
-    static Q8: OnceLock<usize> = OnceLock::new();
-    match id {
-        "sha256:648fe154f4dc536d3b11b3561a0bd92fc54be5031da71150f32e451503ff8891" => Some(&FP16),
-        "sha256:137f8283052fced1192af6aa80c3bf984b37d3b19c82803a63f57025b76626ee" => Some(&Q8),
-        _ => None,
-    }
+// Eligibility comes from the signed bundled catalog, not from a digest
+// embedded in the decoder. The count itself belongs to the admitted model.
+fn qualified_digests() -> &'static [String] {
+    static DIGESTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    DIGESTS.get_or_init(|| {
+        crate::registry::embedded_model_quants("moss-transcribe-diarize")
+            .into_iter()
+            .flatten()
+            .filter(|pack| matches!(pack.quant.as_str(), "fp16" | "q8_0"))
+            .map(|pack| pack.sha256)
+            .collect()
+    })
 }
 
-pub(in crate::models::moss_transcribe_diarize) fn qualified_source(
-    source: &crate::GgmlRuntimeSource,
-) -> Option<&'static OnceLock<usize>> {
-    let id = source.trusted_store_content_id()?;
-    let slot = prompt_slot(&id)?;
-    if id != source.content_id() {
-        return None;
-    }
-    matches_sealed_generation(&crate::content_store::default_models_root()?, source)?;
-    Some(slot)
+fn qualified_source(source: &crate::GgmlRuntimeSource) -> bool {
+    is_sealed_store_source(source)
+        && source
+            .content_id()
+            .strip_prefix("sha256:")
+            .is_some_and(|digest| qualified_digests().iter().any(|id| id == digest))
 }
 
-// A display path may now point to a sealed copy. Compare the store's own
-// read-only object with the handle that actually backs the preflight.
-fn matches_sealed_generation(
-    root: &std::path::Path,
-    source: &crate::GgmlRuntimeSource,
-) -> Option<()> {
-    let path =
-        crate::content_store::object_path(root, source.content_id().strip_prefix("sha256:")?)
-            .ok()?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY);
-    }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !metadata.permissions().readonly() {
-        return None;
-    }
-    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
+// Permissions and replacement can change without an explicit local eviction.
+fn recheck(ticket: &SealedModelTicket, source: &crate::GgmlRuntimeSource) -> Result<(), Error> {
+    let sealed = is_sealed_store_source(source);
+    ticket.check().map_err(ownership)?;
+    sealed
         .then_some(())
+        .ok_or_else(|| ownership("sealed CPU model changed during checkout"))
 }
 
 pub(super) struct State {
@@ -177,122 +142,32 @@ pub(super) struct State {
     _model: PreparedRuntimeHandle<Model>,
 }
 
-// PreparedRuntimeCache waits unconditionally on a building slot. Keep peers
-// outside that wait, but release them at publication, not at session return.
-#[derive(Default)]
-struct ModelLoads {
-    active: Mutex<std::collections::HashSet<crate::StrongFileIdentity>>,
-    published: Condvar,
-}
-
-struct Loading<'a>(&'a ModelLoads, crate::StrongFileIdentity);
-
-impl Drop for Loading<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut active) = self.0.active.lock() {
-            active.remove(&self.1);
-        }
-        self.0.published.notify_all();
-    }
-}
-
-impl ModelLoads {
-    fn enter(
-        &self,
-        source: &crate::GgmlRuntimeSource,
-        control: &crate::TranscriptionControl,
-    ) -> Result<Loading<'_>, Error> {
-        let key = source.strong_file_identity();
-        loop {
-            if matches!(
-                control.wait_at_slice_boundary(),
-                crate::SliceBoundaryControl::Canceled
-            ) {
-                return Err(ownership("transcription canceled waiting for CPU model"));
-            }
-            let mut active = self
-                .active
-                .lock()
-                .map_err(|_| ownership("CPU load lock poisoned"))?;
-            if active.insert(key) {
-                return Ok(Loading(self, key));
-            }
-            // Cancel wakes the request control, not the publication condvar.
-            drop(
-                self.published
-                    .wait_timeout(active, std::time::Duration::from_millis(25))
-                    .map_err(|_| ownership("CPU load wait poisoned"))?,
-            );
-        }
-    }
-}
-
-// Pool epochs only cover requests that have already reserved a pool slot.
-// Carry the model generation across both the load and CPU permit queues.
-#[derive(Default)]
-struct Generation(std::sync::atomic::AtomicBool);
-
-impl Generation {
-    fn invalidate(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    // Store replacement and permission changes need not trigger local eviction.
-    fn recheck(&self, source: &crate::GgmlRuntimeSource) -> Result<(), Error> {
-        let sealed = crate::content_store::default_models_root()
-            .and_then(|root| matches_sealed_generation(&root, source));
-        self.check()?;
-        sealed.ok_or_else(|| ownership("sealed CPU model changed during checkout"))
-    }
-
-    fn check(&self) -> Result<(), Error> {
-        if self.0.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(ownership("CPU model evicted during checkout"));
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Cache {
-    generations: Mutex<std::collections::HashMap<String, Arc<Generation>>>,
-    loads: ModelLoads,
     sessions: SessionPool<Key, State>,
-    models: PreparedRuntimeCache<Model>,
+    models: SealedModelCache<Model>,
 }
 
 impl Cache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
-            generations: Mutex::default(),
-            loads: ModelLoads::default(),
             sessions: SessionPool::new("openasr-moss-cpu", limits),
-            models: PreparedRuntimeCache::default(),
+            models: SealedModelCache::default(),
         }
     }
-    fn generation(&self, id: &str) -> Result<Arc<Generation>, Error> {
-        let mut generations = self
-            .generations
-            .lock()
-            .map_err(|_| ownership("CPU generation lock poisoned"))?;
-        Ok(Arc::clone(generations.entry(id.to_owned()).or_default()))
+
+    pub(super) fn default_prompt_tokens(&self, source: &crate::GgmlRuntimeSource) -> Option<usize> {
+        let model = self.models.ready(source, ())?;
+        is_sealed_store_source(source).then_some(model.default_prompt_tokens)
     }
 
     pub(super) fn clear(&self) {
-        let mut generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, generation) in generations.drain() {
-            generation.invalidate();
-        }
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
     pub(super) fn evict(&self, id: &str) {
-        let mut generations = self.generations.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(generation) = generations.remove(id) {
-            generation.invalidate();
-        }
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|(k, ..)| k.content.pack_content_id == id);
-        self.models.evict_content_id(id);
     }
     pub(super) fn checkout(
         &self,
@@ -306,52 +181,49 @@ impl Cache {
             || options.serve_batch.enabled()
             || selection_evidence_requested()
             || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
-            || prompt_slot(p.runtime_source.content_id()).is_none()
         {
             return Ok(None);
         }
         let enc = moss_td_encoder_graph_config(backend);
         let dec = moss_td_runtime_graph_config(backend);
-        if !crate::models::graph_runtime_config::prefer_shared_cpu_owner(
-            backend,
-            enc,
-            dec,
-            runtime.reuse_mode(),
-        ) {
+        let Some(stages) = SessionRequest::cpu_stages(backend, enc, dec, runtime.reuse_mode())
+        else {
             return Ok(None);
-        }
-        let generation = self.generation(p.runtime_source.content_id())?;
-        if qualified_source(&p.runtime_source).is_none() {
-            // A raced eviction must not repopulate the fallback pool either.
-            generation.check()?;
+        };
+        let ticket = self
+            .models
+            .ticket(&p.runtime_source, ())
+            .map_err(ownership)?;
+        if !qualified_source(&p.runtime_source) {
+            ticket.check().map_err(ownership)?;
             return Ok(None);
         }
         let _demand = CpuSessionDemand::preparing();
-        let model = if let Some(model) = self.models.ready(&p.runtime_source) {
-            model
-        } else {
-            let _loading = self
-                .loads
-                .enter(&p.runtime_source, &request.execution_context.control)?;
-            self.models.get_or_try_insert_with(
-                &p.runtime_source,
-                PreparedRuntimeQuoteContext {
-                    model_architecture: request.selected_family.model_architecture,
-                    metadata: &p.metadata,
-                    tensor_index: &p.tensor_index,
-                    backend,
-                },
-                || {
-                    generation.recheck(&p.runtime_source)?;
-                    let model = load(p)?;
-                    generation.recheck(&p.runtime_source)?;
-                    Ok(model)
-                },
-                || ownership("CPU model cache poisoned"),
-                ownership,
-            )?
-        };
-        generation.check()?;
+        let control = &request.execution_context.control;
+        if matches!(
+            control.wait_at_slice_boundary(),
+            crate::SliceBoundaryControl::Canceled
+        ) {
+            return Err(ownership("transcription canceled waiting for CPU model"));
+        }
+        let model = self.models.get_or_try_insert_with(
+            &ticket,
+            || control.is_canceled(),
+            PreparedRuntimeQuoteContext {
+                model_architecture: request.selected_family.model_architecture,
+                metadata: &p.metadata,
+                tensor_index: &p.tensor_index,
+                backend,
+            },
+            || {
+                recheck(&ticket, &p.runtime_source)?;
+                let model = load(p)?;
+                recheck(&ticket, &p.runtime_source)?;
+                Ok(model)
+            },
+            ownership,
+            ownership,
+        )?;
         let source = &model.binding.preflight.runtime_source;
         let id = source.content_id();
         let key = MossTdUnifiedRuntimeCacheKey {
@@ -368,13 +240,13 @@ impl Cache {
             SessionRequest {
                 content_id: id,
                 control: &request.execution_context.control,
-                cpu: Some([enc, dec]),
+                cpu: Some(stages),
                 max_sessions: MOSS_TD_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
             },
             || {
                 // The pool has reserved its epoch now. Later evictions will
                 // invalidate the checkout even if the build is still running.
-                generation.recheck(&p.runtime_source)?;
+                recheck(&ticket, &p.runtime_source)?;
                 let bytes = MossTdDecoderRuntime::quoted_resident_system_memory_bytes(
                     &model.prepared.decoder_plan,
                 )
@@ -419,7 +291,7 @@ impl Cache {
             |error| MossTdGgmlExecutor::map_actor_error("cpu-session", error),
         )?;
         // Idle hits also wait for permits, but bypass the construction quote.
-        generation.recheck(&p.runtime_source)?;
+        recheck(&ticket, &p.runtime_source)?;
         Ok(Some((Arc::clone(&model.prepared), session)))
     }
 }

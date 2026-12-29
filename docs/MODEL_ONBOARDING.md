@@ -464,7 +464,7 @@ did before it was caught.
   on-disk tree. **A new family's executor added without a descriptor row turns
   CI red**; there is no parallel classification table or exemption escape hatch.
 - `k2_registered_families_reference_a_resident_cache` requires each ASR
-  module to use `AdmittedPinnedRuntimeActorCheckoutPool` in production
+  module to use the thread-affine `SessionPool` in production
   code. The pool waits on a busy offline owner and retains the checkout
   through commit or rollback. Imports, comments and test code do not count.
 - The executor's `offline_batching` policy is shared by calibration and

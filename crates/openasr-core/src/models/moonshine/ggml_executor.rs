@@ -442,12 +442,13 @@ impl MoonshineGgmlExecutor {
         // threshold even while the first team is idle. Keep stage budgets
         // independent and change only the thread that owns the two graphs.
         let shared_cpu = feature_key.permits_shared_cpu_owner()
-            && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+            && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
                 backend,
                 encoder_config,
                 decoder_config,
                 resolved_runtime.reuse_mode(),
-            );
+            )
+            .is_some();
         let ticket = if shared_cpu
             && !request.request_options.serve_batch.enabled()
             && !crate::models::native_execution_services::selection_evidence_requested()

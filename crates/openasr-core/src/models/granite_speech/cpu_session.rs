@@ -7,7 +7,6 @@ use super::{
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufRuntimeSourcePreflight};
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
-use crate::models::graph_runtime_config::prefer_shared_cpu_owner;
 use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
     LoadedModel, acquire_sealed_pack_weight_residency, is_sealed_store_source,
@@ -115,12 +114,13 @@ pub(super) fn eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
         && qualified_source(&request.runtime_source_preflight().runtime_source).is_some()
         && crate::adapter_pack::active_adapter_path(request.request_options.adapter_path.as_deref())
             .is_none()
-        && prefer_shared_cpu_owner(
+        && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
             backend,
             encoder_graph_config(backend),
             decoder_graph_config(backend),
             runtime.reuse_mode(),
         )
+        .is_some()
 }
 
 pub(super) fn check_cancel(

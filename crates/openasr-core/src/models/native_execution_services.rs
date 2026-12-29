@@ -31,8 +31,8 @@ use crate::device::{
     execution_memory::{
         AllocationLifetime, DeviceMemoryBrokerSet, DeviceMemoryPolicy,
         DeviceMemoryReservationBatch, DeviceMemorySnapshot, HostActivationForecast,
-        MappingEnvelopeHandle, MemoryDomainKey, MemoryReservationCohortId, PhaseSet,
-        PhysicalDeviceKey, QuoteConfidence,
+        MappingEnvelopeHandle, MappingReceipt, MemoryDomainKey, MemoryReservationCohortId,
+        PhaseSet, PhysicalDeviceKey, QuoteConfidence,
     },
     execution_policy::{
         DefaultExecutionPolicyResolver, ExecutionCandidate, ExecutionCandidateFailure,
@@ -2346,8 +2346,11 @@ fn reserve_pack_mapping(
             mapping.source.clone(),
             cohort_id,
             mapping.resource_id.clone(),
-            Some(services.scope_id),
-            RuntimeOwnerPlacement::HostNeutral,
+            Some(MappingReceipt {
+                collector,
+                content_id,
+                confidence: mapping.quote_confidence,
+            }),
         )
     })?;
     #[cfg(feature = "testing")]
@@ -2358,29 +2361,6 @@ fn reserve_pack_mapping(
         eprintln!(
             "mapping admission cohort={cohort_id:?} bytes={} ledger={usage:?}",
             mapping.source.bytes()
-        );
-    }
-    if collector.is_available()
-        && let Some(owner) = collector.host_neutral_owner_descriptor(
-            "mapping-envelope",
-            content_id,
-            Some(mapping.resource_id.as_str()),
-        )
-        && let Some(resource) = collector.resource_descriptor(
-            &mapping.resource_id,
-            &MemoryDomainKey::SystemMemory,
-            mapping.source.bytes(),
-            mapping.source.bytes(),
-            mapping.source.bytes(),
-            mapping.quote_confidence,
-            Some(mapping.snapshot.confidence),
-        )
-    {
-        services.memory_broker().attach_mapping_envelope_receipt(
-            &handle,
-            collector.clone(),
-            owner,
-            resource,
         );
     }
     Ok(BrokerActivationReservation::from_envelope(

@@ -136,12 +136,13 @@ impl Cache {
             || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
             || selection_evidence_requested()
             || super::super::execution_policy::parallel_static_overridden()
-            || !crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+            || crate::models::native_execution_services::session::SessionRequest::cpu_stages(
                 backend,
                 whisper_encoder_graph_config(backend),
                 whisper_decoder_graph_config(backend, WhisperDecoderPlacementPolicy::resolve()),
                 runtime.reuse_mode(),
             )
+            .is_none()
         {
             return Ok(None);
         }

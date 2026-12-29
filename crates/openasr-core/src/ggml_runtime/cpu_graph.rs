@@ -13436,12 +13436,6 @@ fn maybe_allocate_weight_buffer_from_host_ptr(
     let Some(buffer) = attempt.ok() else {
         return Ok(None);
     };
-    // The pack-level receipt is attached only after this stage's native
-    // HOST_IMPORT succeeded; the shared residency Arc makes the attach happen
-    // once across all co-located contexts/backends.
-    if let Some(residency) = residency.as_ref() {
-        residency.attach_receipt();
-    }
     Ok(Some((buffer, mmap, residency)))
 }
 

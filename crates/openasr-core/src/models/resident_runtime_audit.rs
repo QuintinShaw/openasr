@@ -79,8 +79,8 @@ const HOST_F32_LOADER_CALLS: &[&str] = &[
 ];
 
 /// Pooled file execution relies on the exclusive same-key wait and rollback
-/// behavior of this actor pool. A prepared-data cache alone cannot provide it.
-const OFFLINE_ACTOR_POOL: &str = "AdmittedPinnedRuntimeActorCheckoutPool";
+/// behavior of this session pool. A prepared-data cache alone cannot provide it.
+const OFFLINE_SESSION_POOL: &str = "SessionPool";
 
 /// Construction/publication surfaces are explicit so adding a new owner path
 /// requires an inventory row and a reviewable symbol, rather than merely adding a
@@ -105,32 +105,8 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
 )] = &[
     (
         ResidentSurface::Models,
-        "models/admitted_exclusive_object_pool.rs",
-        "AdmittedExclusiveObjectPool",
-        ResidentSiteStatus::Active,
-    ),
-    (
-        ResidentSurface::Models,
         "models/admitted_host_object_cache.rs",
         "AdmittedHostObjectCache",
-        ResidentSiteStatus::Active,
-    ),
-    (
-        ResidentSurface::Models,
-        "models/admitted_pinned_runtime_actor_pool.rs",
-        "AdmittedPinnedRuntimeActorCheckoutPool",
-        ResidentSiteStatus::Active,
-    ),
-    (
-        ResidentSurface::Models,
-        "models/admitted_pinned_runtime_actor_pool.rs",
-        "AdmittedPinnedRuntimeActorPool",
-        ResidentSiteStatus::Active,
-    ),
-    (
-        ResidentSurface::Models,
-        "models/admitted_pinned_runtime_actor_pool.rs",
-        "PinnedRuntimeActorCheckout",
         ResidentSiteStatus::Active,
     ),
     (
@@ -292,8 +268,8 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("diarize/vad/firered_stream/mod.rs", "try_allocate"),
     ("diarize/vad/firered_stream/streaming.rs", "try_allocate"),
     ("ggml_runtime/backend_memory_admission.rs", "attach_receipt"),
-    ("ggml_runtime/cpu_graph.rs", "attach_receipt"),
     ("ggml_runtime/cpu_graph.rs", "try_reserve_invocation"),
+    ("device/execution_memory.rs", "attach_receipt"),
     ("device/pack_weight_residency.rs", "attach_receipt"),
     ("models/native_execution_services.rs", "attach_receipt"),
     (
@@ -447,10 +423,7 @@ fn resident_symbol_class(symbol: &str) -> Option<&'static str> {
         Some("actor-pool")
     } else if lower.ends_with("actorcheckout") {
         Some("actor-checkout")
-    } else if lower == "admittedexclusiveobjectpool"
-        || lower == "admittedhostobjectcache"
-        || lower == "admittedpinnedruntimeactorpool"
-        || lower == "admittedpinnedruntimeactorcheckoutpool"
+    } else if lower == "admittedhostobjectcache"
         || lower == "builtinpreparedruntimecache"
         || lower == "preparedruntimecache"
         || lower == "auxiliaryruntimeownercache"
@@ -458,7 +431,6 @@ fn resident_symbol_class(symbol: &str) -> Option<&'static str> {
         || lower == "auxiliaryruntimecachekey"
         || lower == "residentcheckoutpool"
         || lower == "nativememoryallocationtransaction"
-        || lower == "pinnedruntimeactorcheckout"
     {
         Some("resident-owner")
     } else {
@@ -1100,8 +1072,7 @@ fn k2_registered_families_reference_a_resident_cache() {
         let mut common_shape = false;
         for file in rs_files {
             let production = ProductionSyntax::collect(&file);
-            actor |= production.references_identifier(OFFLINE_ACTOR_POOL)
-                || production.references_identifier("SessionPool");
+            actor |= production.references_identifier(OFFLINE_SESSION_POOL);
             capacity_key |= production.references_identifier("Seq2SeqResidentCapacity");
             common_shape |= production.references_identifier("CapacityKeyed")
                 || production.references_identifier("SharedDecoder");

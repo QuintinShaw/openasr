@@ -1,6 +1,4 @@
-pub(crate) mod admitted_exclusive_object_pool;
 pub(crate) mod admitted_host_object_cache;
-pub(crate) mod admitted_pinned_runtime_actor_pool;
 pub(crate) mod audio_frontend;
 pub(crate) mod aux_pack_registry;
 pub(crate) mod builtin_execution_dispatch;

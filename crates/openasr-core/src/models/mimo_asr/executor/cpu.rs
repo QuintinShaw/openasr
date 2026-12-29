@@ -100,13 +100,12 @@ fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig;
         GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
     );
     let decoder = crate::models::qwen::qwen_decoder_graph_config(backend);
-    crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+    crate::models::native_execution_services::session::SessionRequest::cpu_stages(
         backend,
         encoder,
         decoder,
         runtime.reuse_mode(),
     )
-    .then_some([encoder, decoder])
 }
 
 type Key = (

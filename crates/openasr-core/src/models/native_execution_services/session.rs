@@ -462,6 +462,28 @@ pub(crate) struct SessionRequest<'a> {
     pub(crate) max_sessions: usize,
 }
 
+impl SessionRequest<'_> {
+    /// One CPU owner can resize its team between serial stages. A scheduled
+    /// persistent decoder or a different placement needs its own owner.
+    pub(crate) fn cpu_stages(
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        encoder: GgmlCpuGraphConfig,
+        decoder: GgmlCpuGraphConfig,
+        reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
+    ) -> Option<[GgmlCpuGraphConfig; 2]> {
+        use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeReuseMode};
+        if backend != GgmlCpuGraphBackend::Cpu
+            || encoder.backend != backend
+            || decoder.backend != backend
+            || (reuse != GgmlDecodeReuseMode::FreshGraph && decoder.use_scheduler)
+            || !crate::models::graph_runtime_config::default_cpu_owners_enabled()
+        {
+            return None;
+        }
+        Some([encoder, decoder])
+    }
+}
+
 pub(crate) enum Stage {
     Encoder,
     Decoder,
@@ -2248,7 +2270,26 @@ mod cache {
         }
     }
 
+    impl<M, K> std::fmt::Debug for SealedModelCache<M, K> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SealedModelCache").finish_non_exhaustive()
+        }
+    }
+
     impl<M: HostNeutralPreparedRuntime, K: Clone + Eq + Hash> SealedModelCache<M, K> {
+        /// Planning may borrow immutable data but must never wait for a build.
+        pub(crate) fn ready(
+            &self,
+            source: &GgmlRuntimeSource,
+            extra_key: K,
+        ) -> Option<PreparedRuntimeHandle<M>> {
+            self.owners.ready(&(
+                Arc::from(source.content_id()),
+                source.strong_file_identity(),
+                extra_key,
+            ))
+        }
+
         pub(crate) fn ticket(
             &self,
             source: &GgmlRuntimeSource,

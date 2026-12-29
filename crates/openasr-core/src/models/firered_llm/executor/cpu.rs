@@ -111,12 +111,13 @@ fn session_eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
         && options.prompt_token_ids.is_none()
         && crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_none()
         && !selection_evidence_requested()
-        && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+        && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
             backend,
             firered_encoder_graph_config(backend),
             qwen_decoder_graph_config(backend),
             runtime.reuse_mode(),
         )
+        .is_some()
 }
 
 // Capacity partitions mutable KV storage, never the process-wide pack permit.

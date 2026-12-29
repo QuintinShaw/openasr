@@ -66,13 +66,13 @@ fn config(request: &GgmlAsrExecutionViewRequest) -> Option<GgmlCpuGraphConfig> {
         return None;
     }
     let encoder = sensevoice_encoder_graph_config(backend);
-    crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+    crate::models::native_execution_services::session::SessionRequest::cpu_stages(
         backend,
         encoder,
         encoder,
         runtime.reuse_mode(),
     )
-    .then_some(encoder)
+    .map(|[encoder, _]| encoder)
 }
 
 struct State {

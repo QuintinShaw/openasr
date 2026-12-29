@@ -4870,12 +4870,13 @@ fn execute_whisper_with_prepared_runtime(
         ),
     ) && whisper_word_timestamp_mode(request_options)
         != WhisperWordTimestampMode::CrossAttention
-        && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+        && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
             resolved_backend,
             whisper_encoder_graph_config(resolved_backend),
             decoder_graph_config,
             reuse_mode,
         )
+        .is_some()
         && !super::execution_policy::parallel_static_overridden();
     let use_unified_owner = whisper_should_checkout_unified_owner(
         skip_serve_batch,

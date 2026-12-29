@@ -107,12 +107,13 @@ impl CpuCache {
         let ticket = self.models.ticket(source, ()).map_err(cache_error)?;
         // Direct packs qualify by the same two catalog digests as store packs.
         let eligible = qualified(source.content_id())
-            && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+            && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
                 backend,
                 firered_encoder_graph_config(backend),
                 firered_decoder_graph_config(backend),
                 runtime.reuse_mode(),
-            );
+            )
+            .is_some();
         ticket.check().map_err(cache_error)?;
         Ok(eligible.then_some(ticket))
     }

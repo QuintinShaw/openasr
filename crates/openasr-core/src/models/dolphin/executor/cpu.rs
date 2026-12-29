@@ -99,13 +99,12 @@ fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig;
     }
     let encoder = DolphinEncoderRuntime::graph_config(backend);
     let decoder = dolphin_decoder_runner_config(backend);
-    crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+    crate::models::native_execution_services::session::SessionRequest::cpu_stages(
         backend,
         encoder,
         decoder,
         runtime.reuse_mode(),
     )
-    .then_some([encoder, decoder])
 }
 
 pub(super) struct CpuCache {

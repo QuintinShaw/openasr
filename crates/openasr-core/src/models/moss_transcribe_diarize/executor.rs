@@ -30,10 +30,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeOutputPlan, GgmlNativeGqaCapability,
     RequestBackendPreference, ResolvedFamilyRuntimeInput, request_backend_override,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -45,6 +41,9 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
 use crate::models::native_execution_services::current_execution_placement;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::prepared_runtime_cache::{
     PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
@@ -225,18 +224,15 @@ struct MossTdUnifiedActorState {
     _prepared_owner: PreparedRuntimeHandle<MossTdPreparedRuntime>,
 }
 
-type MossTdEncoderRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<MossTdEncoderRuntimeCacheKey, MossTdEncoderActorState>;
-type MossTdDecoderRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<MossTdDecoderRuntimeCacheKey, MossTdDecoderActorState>;
-type MossTdUnifiedRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<MossTdUnifiedRuntimeCacheKey, MossTdUnifiedActorState>;
+type MossTdEncoderRuntimePool = SessionPool<MossTdEncoderRuntimeCacheKey, MossTdEncoderActorState>;
+type MossTdDecoderRuntimePool = SessionPool<MossTdDecoderRuntimeCacheKey, MossTdDecoderActorState>;
+type MossTdUnifiedRuntimePool = SessionPool<MossTdUnifiedRuntimeCacheKey, MossTdUnifiedActorState>;
 type MossTdEncoderRuntimeActor =
-    PinnedRuntimeActorCheckout<MossTdEncoderRuntimeCacheKey, MossTdEncoderActorState>;
+    SessionCheckout<MossTdEncoderRuntimeCacheKey, MossTdEncoderActorState>;
 type MossTdDecoderRuntimeActor =
-    PinnedRuntimeActorCheckout<MossTdDecoderRuntimeCacheKey, MossTdDecoderActorState>;
+    SessionCheckout<MossTdDecoderRuntimeCacheKey, MossTdDecoderActorState>;
 type MossTdUnifiedRuntimeActor =
-    PinnedRuntimeActorCheckout<MossTdUnifiedRuntimeCacheKey, MossTdUnifiedActorState>;
+    SessionCheckout<MossTdUnifiedRuntimeCacheKey, MossTdUnifiedActorState>;
 
 enum Unified {
     Cpu(cpu::Lease),
@@ -248,7 +244,7 @@ impl Unified {
         &self,
         stage: Stage,
         op: impl FnOnce(&mut MossTdUnifiedActorState) -> Result<T, MossTdExecutorError> + Send + 'static,
-    ) -> Result<Result<T, MossTdExecutorError>, PinnedRuntimeActorError> {
+    ) -> Result<Result<T, MossTdExecutorError>, SessionError> {
         match self {
             Self::Cpu(session) => session.run(stage, move |state| op(&mut state.graphs)),
             Self::Gpu(actor) => actor.call_mut_fallible(op),
@@ -404,7 +400,7 @@ impl Default for MossTdGgmlExecutor {
     fn default() -> Self {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let limits = SessionPoolLimits::new(
             MOSS_TD_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             MOSS_TD_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
@@ -412,18 +408,9 @@ impl Default for MossTdGgmlExecutor {
         Self {
             cpu: Arc::new(cpu::Cache::new(limits)),
             prepared_runtimes: Arc::new(PreparedRuntimeCache::default()),
-            encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moss-td-encoder-owner",
-                limits,
-            )),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moss-td-decoder-owner",
-                limits,
-            )),
-            unified_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moss-td-unified-owner",
-                limits,
-            )),
+            encoder_runtimes: Arc::new(SessionPool::new("openasr-moss-td-encoder-owner", limits)),
+            decoder_runtimes: Arc::new(SessionPool::new("openasr-moss-td-decoder-owner", limits)),
+            unified_runtimes: Arc::new(SessionPool::new("openasr-moss-td-unified-owner", limits)),
         }
     }
 }
@@ -1027,7 +1014,7 @@ fn run_moss_td_decoder_with_cached_runtime(
 }
 
 impl MossTdGgmlExecutor {
-    fn map_actor_error(stage: &'static str, error: PinnedRuntimeActorError) -> MossTdExecutorError {
+    fn map_actor_error(stage: &'static str, error: SessionError) -> MossTdExecutorError {
         MossTdExecutorError::RuntimeOwnershipFailed {
             stage,
             reason: error.to_string(),
@@ -1688,6 +1675,23 @@ impl GgmlAsrViewExecutor for MossTdGgmlExecutor {
                 super::capacity::MOSS_TD_DECODER_STATE_STREAMS,
             ),
         )
+    }
+
+    fn plan_offline_decoder_state(
+        &self,
+        _selected_family: &crate::GgmlFamilyAdapterDescriptor,
+        input: &crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput<'_>,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderState, GgmlAsrExecutionError> {
+        let count = if input.backend == GgmlCpuGraphBackend::Cpu
+            && input.request_options.phrase_bias.is_none()
+        {
+            self.cpu
+                .default_prompt_tokens(input.preflight.runtime_source())
+        } else {
+            None
+        };
+        let plan = super::capacity::plan_with_prompt_count(input, count)?;
+        Ok(crate::models::ggml_asr_executor::GgmlAsrDecoderState::planned(plan, input.envelope))
     }
 
     fn execute_view(

@@ -41,15 +41,15 @@ use crate::models::native_execution_services::{
     current_execution_cache_attempt_id, current_native_execution_scope_id, current_runtime_receipts,
 };
 use crate::models::runtime_receipts::{
-    RuntimeOwnerGuard, RuntimeOwnerPlacement, RuntimeResourceGuard, RuntimeResourceState,
+    RuntimeOwnerGuard, RuntimeOwnerPlacement, RuntimeResourceGuard,
 };
 
 /// Process-local identity of one already-open pack weight mapping.
 ///
 /// Construct only from the live `Arc<Mmap>` that owns the host import. The
 /// identity is the Arc allocation pointer: clones of the same open mapping
-/// share it, and a separately admitted file (even at the same path) gets a
-/// fresh Arc and therefore a distinct identity. Generation tokens on the
+/// share it, including independent opens of one sealed file generation.
+/// A distinct Arc is a distinct charge. Generation tokens on the
 /// residency table handle ABA across drop/re-acquire of the same key; this
 /// type only names *which* open mapping is being charged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,10 +96,9 @@ struct PackWeightResidencyInner {
     broker: Arc<DeviceMemoryBrokerSet>,
     key: PackWeightResidencyKey,
     generation: u64,
-    charged_bytes: u64,
-    /// The unique pack-level receipt follows this same Arc as the sole broker
-    /// reservation. It is attached only after native host-import succeeds.
-    receipt: Mutex<Option<(RuntimeResourceGuard, RuntimeOwnerGuard)>>,
+    // Committed residency exists before the first native import completes.
+    // Keep its original receipt even if only a different root's import succeeds.
+    receipt: Option<(RuntimeResourceGuard, RuntimeOwnerGuard)>,
     /// Owns the exact mapping whose Arc allocation address forms `key`.
     /// Keeping this clone until the last residency handle drops makes address
     /// reuse impossible while the table can still upgrade `live`.
@@ -121,15 +120,10 @@ pub(crate) struct PackWeightResidencyHandle {
 }
 
 impl PackWeightResidencyHandle {
-    /// Attach the one pack-level receipt after the native host-import has
-    /// succeeded. Concurrent stage/backend contexts share this Arc and only
-    /// the first successful attach creates an owner/resource pair.
-    pub(crate) fn attach_receipt(&self) {
-        self.inner.attach_receipt();
-    }
-
     pub(crate) fn record_receipt_reuse(&self) {
-        self.inner.record_receipt_reuse();
+        if let Some((_, owner)) = &self.inner.receipt {
+            owner.record_reuse(current_execution_cache_attempt_id());
+        }
     }
 
     #[cfg(test)]
@@ -140,59 +134,6 @@ impl PackWeightResidencyHandle {
     #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.inner.generation
-    }
-}
-
-impl PackWeightResidencyInner {
-    fn attach_receipt(&self) {
-        let Some(collector) =
-            current_runtime_receipts().filter(|collector| collector.is_available())
-        else {
-            return;
-        };
-        let mut receipt = self
-            .receipt
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if receipt.is_some() {
-            return;
-        }
-        let Some(descriptor) =
-            collector.host_neutral_owner_descriptor("pack-weight-residency", None, None)
-        else {
-            return;
-        };
-        let owner = collector.start_owner(descriptor, current_execution_cache_attempt_id());
-        let Some(owner_id) = owner.owner_id() else {
-            return;
-        };
-        let Some(descriptor) = collector.resource_descriptor(
-            "pack-weight-residency",
-            &self.key.domain,
-            self.charged_bytes,
-            self.charged_bytes,
-            self.charged_bytes,
-            super::execution_memory::QuoteConfidence::CommittedUpperBound,
-            Some(super::execution_memory::MemoryObservationConfidence::DeviceSnapshot),
-        ) else {
-            return;
-        };
-        let Some(resource) = collector.acquire_resource(owner_id, descriptor) else {
-            return;
-        };
-        // Receipts are attached after the broker lease has already committed.
-        resource.set_state(RuntimeResourceState::Committed);
-        *receipt = Some((resource, owner));
-    }
-
-    fn record_receipt_reuse(&self) {
-        let receipt = self
-            .receipt
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if let Some((_, owner)) = receipt.as_ref() {
-            owner.record_reuse(current_execution_cache_attempt_id());
-        }
     }
 }
 
@@ -322,36 +263,14 @@ impl DeviceMemoryBrokerSet {
         } else {
             RuntimeOwnerPlacement::Unknown
         };
-        let mut batch = if key.domain == MemoryDomainKey::SystemMemory {
-            match self.try_consume_mapping_envelope(
+        let mut batch = if key.domain == MemoryDomainKey::SystemMemory
+            && let Some(batch) = self.try_consume_mapping_envelope(
                 key.mapping_identity,
                 bytes,
                 cohort_id,
                 resource_id.clone(),
             )? {
-                Some(batch) => batch,
-                None => {
-                    let mut request = super::execution_memory::DomainReservationRequest {
-                        domain: key.domain.clone(),
-                        snapshot,
-                        peak_bytes: bytes,
-                        retained_bytes: bytes,
-                        observed_peak_bytes: None,
-                        requires_reconciliation: false,
-                        resource_id: resource_id.clone(),
-                        cohort_id,
-                    }
-                    .already_open_file_backed();
-                    request.cohort_id = cohort_id;
-                    let mut batch = self.try_reserve_batch_for_scope_and_placement(
-                        vec![request],
-                        owner_scope_id,
-                        owner_placement,
-                    )?;
-                    batch.commit_quoted()?;
-                    batch
-                }
-            }
+            batch
         } else {
             let mut request = super::execution_memory::DomainReservationRequest {
                 domain: key.domain.clone(),
@@ -370,6 +289,25 @@ impl DeviceMemoryBrokerSet {
                 owner_scope_id,
                 owner_placement,
             )?;
+            // Publish a receipt for the mapping charge, not for a successful
+            // import. An import failure drops only that caller's pin. Any
+            // surviving peer must still reconcile against the charging root.
+            if let Some(collector) = current_runtime_receipts()
+                && Some(collector.scope_id()) == owner_scope_id
+                && let Some(owner) =
+                    collector.host_neutral_owner_descriptor("pack-weight-residency", None, None)
+                && let Some(resource) = collector.resource_descriptor(
+                    "pack-weight-residency",
+                    &key.domain,
+                    bytes,
+                    bytes,
+                    bytes,
+                    super::execution_memory::QuoteConfidence::CommittedUpperBound,
+                    Some(snapshot.confidence),
+                )
+            {
+                batch.attach_receipt(collector, owner, vec![(key.domain.clone(), resource)]);
+            }
             batch.commit_quoted()?;
             batch
         };
@@ -382,8 +320,7 @@ impl DeviceMemoryBrokerSet {
             broker: Arc::clone(self),
             key: key.clone(),
             generation,
-            charged_bytes: bytes,
-            receipt: Mutex::new(seeded_receipt),
+            receipt: seeded_receipt,
             mapping_owner,
         });
         let handle = PackWeightResidencyHandle {
@@ -522,6 +459,7 @@ pub(crate) fn new_pack_weight_residency_generation_counter() -> AtomicU64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::execution_memory::{MappingReceipt, QuoteConfidence};
     use super::*;
     use crate::device::execution_memory::{
         DeviceMemoryPolicy, DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
@@ -565,7 +503,6 @@ mod tests {
                 MemoryReservationCohortId::new(cohort),
                 "candidate".into(),
                 None,
-                RuntimeOwnerPlacement::HostNeutral,
             )
         };
         let forecast = activate(1, GIB, 1, snap).unwrap();
@@ -675,6 +612,105 @@ mod tests {
     }
 
     #[test]
+    fn cross_root_first_consumer_preserves_the_charged_roots_receipt() {
+        use crate::device::execution_memory::{DeviceMemoryUsage, MappingEnvelopeSource};
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::models::native_execution_services::{
+            NativeExecutionServices, install_native_execution_services,
+        };
+        use crate::models::runtime_receipts::LeaseReceiptShadow;
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy::default()));
+        let root = || {
+            NativeExecutionServices::new_with_broker(
+                Arc::new(DefaultExecutionPolicyResolver),
+                Arc::clone(&broker),
+            )
+            .unwrap()
+        };
+        let (a, b) = (root(), root());
+        let mapping = Arc::new(
+            memmap2::MmapMut::map_anon(4096)
+                .unwrap()
+                .make_read_only()
+                .unwrap(),
+        );
+        let snap = snapshot(8 * GIB, 8 * GIB);
+        let host = MemoryDomainKey::SystemMemory;
+        let open = |root: &NativeExecutionServices, cohort| {
+            broker
+                .open_mapping_envelope(
+                    snap,
+                    MappingEnvelopeSource::from_open_mapping(mapping.clone()),
+                    MemoryReservationCohortId::new(cohort),
+                    "shared".into(),
+                    Some(MappingReceipt {
+                        collector: root.runtime_receipts(),
+                        content_id: None,
+                        confidence: QuoteConfidence::CommittedUpperBound,
+                    }),
+                )
+                .unwrap()
+        };
+        let reconcile = || {
+            for root in [&a, &b] {
+                assert_eq!(
+                    root.runtime_receipts()
+                        .reconcile_live_leases_quiescent(&broker),
+                    LeaseReceiptShadow::Matched
+                );
+            }
+        };
+        // A does nothing after open. B joins and materializes first, even if
+        // A then rolls back before constructing any native owner of its own.
+        let first = open(&a, 1);
+        let _scope = install_native_execution_services(&b);
+        let second = open(&b, 2);
+        assert_eq!(broker.usage(&host).pending_bytes, 4096);
+        reconcile();
+        drop(first);
+        let (binding, charged) = broker
+            .acquire_open_pack_weight_residency(
+                host.clone(),
+                Arc::clone(&mapping),
+                snap,
+                Some(MemoryReservationCohortId::new(2)),
+            )
+            .unwrap();
+        assert_eq!(charged, 4096);
+        assert_eq!(broker.usage(&host).committed_bytes, 4096);
+        assert_eq!(broker.usage(&host).pending_bytes, 0);
+        reconcile();
+        assert_eq!(a.runtime_receipts().summary().live_resource_count, 1);
+        assert_eq!(b.runtime_receipts().summary().live_resource_count, 0);
+        drop(binding);
+        reconcile();
+        drop(second);
+        assert_eq!(broker.usage(&host), DeviceMemoryUsage::default());
+        reconcile();
+
+        // With no forecast the direct charge also owns a receipt at publication.
+        let (first, _) = {
+            let _scope = install_native_execution_services(&a);
+            broker
+                .acquire_open_pack_weight_residency(host.clone(), Arc::clone(&mapping), snap, None)
+                .unwrap()
+        };
+        let (peer, added) = broker
+            .acquire_open_pack_weight_residency(host.clone(), mapping, snap, None)
+            .unwrap();
+        assert_eq!(added, 0);
+        reconcile();
+        assert_eq!(a.runtime_receipts().summary().live_resource_count, 1);
+        assert_eq!(b.runtime_receipts().summary().live_resource_count, 0);
+        // The first native import fails, but a peer is still bound.
+        drop(first);
+        reconcile();
+        drop(peer);
+        assert_eq!(broker.usage(&host), DeviceMemoryUsage::default());
+        reconcile();
+    }
+
+    #[test]
     fn distinct_mapping_consumption_keeps_receipts_equal_to_live_leases() {
         use super::super::execution_memory::MappingEnvelopeSource;
         use crate::models::runtime_receipts::LeaseReceiptShadow;
@@ -693,59 +729,29 @@ mod tests {
                 MappingEnvelopeSource::for_test(0x123, total - remainder),
                 cohort,
                 "mapping".into(),
-                Some(collector.snapshot().scope_id),
-                RuntimeOwnerPlacement::HostNeutral,
+                Some(MappingReceipt {
+                    collector,
+                    content_id: None,
+                    confidence: QuoteConfidence::CommittedUpperBound,
+                }),
             )
             .unwrap();
-        let owner = collector
-            .host_neutral_owner_descriptor("mapping", None, None)
-            .unwrap();
-        let resource = collector
-            .resource_descriptor(
-                "mapping",
-                &MemoryDomainKey::SystemMemory,
-                total - remainder,
-                total - remainder,
-                total - remainder,
-                crate::device::execution_memory::QuoteConfidence::CommittedUpperBound,
-                Some(MemoryObservationConfidence::DeviceSnapshot),
-            )
-            .unwrap();
-        broker.attach_mapping_envelope_receipt(&envelope, collector.clone(), owner, resource);
         let second_envelope = broker
             .open_mapping_envelope(
                 snap,
                 MappingEnvelopeSource::for_test(0x124, remainder),
                 cohort,
                 "second-mapping".into(),
-                Some(collector.snapshot().scope_id),
-                RuntimeOwnerPlacement::HostNeutral,
+                Some(MappingReceipt {
+                    collector,
+                    content_id: None,
+                    confidence: QuoteConfidence::CommittedUpperBound,
+                }),
             )
             .unwrap();
-        let owner = collector
-            .host_neutral_owner_descriptor("second-mapping", None, None)
-            .unwrap();
-        let resource = collector
-            .resource_descriptor(
-                "second-mapping",
-                &MemoryDomainKey::SystemMemory,
-                remainder,
-                remainder,
-                remainder,
-                crate::device::execution_memory::QuoteConfidence::CommittedUpperBound,
-                Some(MemoryObservationConfidence::DeviceSnapshot),
-            )
-            .unwrap();
-        broker.attach_mapping_envelope_receipt(
-            &second_envelope,
-            collector.clone(),
-            owner,
-            resource,
-        );
         let (first, _) = broker
             .acquire_pack_weight_residency(key(0x123), total - remainder, snap, Some(cohort))
             .unwrap();
-        first.attach_receipt();
         assert_eq!(
             collector.reconcile_live_leases_quiescent(broker),
             LeaseReceiptShadow::Matched
@@ -757,7 +763,6 @@ mod tests {
         let (second, _) = broker
             .acquire_pack_weight_residency(key(0x124), remainder, snap, Some(cohort))
             .unwrap();
-        second.attach_receipt();
         assert_eq!(
             collector.reconcile_live_leases_quiescent(broker),
             LeaseReceiptShadow::Matched
@@ -792,7 +797,6 @@ mod tests {
             .acquire_pack_weight_residency(mapping.clone(), 4 * GIB, snap, None)
             .expect("first mapping owner");
         assert_eq!(charged, 4 * GIB);
-        first.attach_receipt();
         let (second, shared) = broker
             .acquire_pack_weight_residency(mapping, 4 * GIB, snap, None)
             .expect("second mapping owner");
@@ -926,7 +930,6 @@ mod tests {
                 cohort,
                 "candidate-activation-host-import".to_string(),
                 None,
-                RuntimeOwnerPlacement::HostNeutral,
             )
             .expect("host activation envelope");
         assert_eq!(
