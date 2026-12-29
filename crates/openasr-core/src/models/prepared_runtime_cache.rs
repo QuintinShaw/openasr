@@ -537,7 +537,7 @@ impl<T: HostNeutralPreparedRuntime> PreparedRuntimeCache<T> {
         )
     }
 
-    fn allocate_once<E, F, M, C>(
+    pub(crate) fn allocate_once<E, F, M, C>(
         pack_content_id: &str,
         quote: SystemMemoryAllocationQuote,
         build: F,

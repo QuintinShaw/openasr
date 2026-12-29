@@ -386,6 +386,14 @@ impl DeviceMemoryBrokerSet {
             receipt: Mutex::new(seeded_receipt),
             mapping_owner,
         });
+        let handle = PackWeightResidencyHandle {
+            inner: Arc::clone(&inner),
+            #[cfg(test)]
+            charged_bytes: bytes,
+        };
+        if key.domain == MemoryDomainKey::SystemMemory {
+            self.pin_converted_mapping(key.mapping_identity, &handle);
+        }
         table.insert(
             key,
             PackWeightResidencyEntry {
@@ -395,14 +403,7 @@ impl DeviceMemoryBrokerSet {
                 live: Arc::downgrade(&inner),
             },
         );
-        Ok((
-            PackWeightResidencyHandle {
-                inner,
-                #[cfg(test)]
-                charged_bytes: bytes,
-            },
-            bytes,
-        ))
+        Ok((handle, bytes))
     }
 
     /// Refund residency only when `generation` still owns the table entry.
@@ -568,23 +569,26 @@ mod tests {
             )
         };
         let forecast = activate(1, GIB, 1, snap).unwrap();
-        // A different cohort cannot use an uncommitted forecast.
-        assert!(matches!(
-            activate(1, GIB, 2, snap),
-            Err(MemoryPlanningError::DeviceBudgetExceeded { .. })
-        ));
+        let peer = activate(1, GIB, 2, snap).unwrap();
+        let duplicate = activate(1, GIB, 2, snap).unwrap();
+        let sibling = activate(1, GIB, 3, snap).unwrap();
+        assert_eq!(broker.usage(&host).pending_bytes, GIB);
+        drop((forecast, duplicate));
+        assert_eq!(broker.usage(&host).pending_bytes, GIB);
         let (bound, _) = broker
             .acquire_pack_weight_residency(
                 key(1),
                 GIB,
                 snap,
-                Some(MemoryReservationCohortId::new(1)),
+                Some(MemoryReservationCohortId::new(2)),
             )
             .unwrap();
-        drop(forecast);
         let generation = bound.generation();
+        drop((bound, peer));
+        // Even a rollback of the consuming builder cannot refund a sibling.
+        assert_eq!(broker.usage(&host).committed_bytes, GIB);
         let next = activate(1, GIB, 2, snap).unwrap();
-        drop(bound);
+        drop(sibling);
         assert_eq!(broker.usage(&host).pending_bytes, 0);
         assert_eq!(broker.usage(&host).committed_bytes, GIB);
         assert!(matches!(

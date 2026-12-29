@@ -17693,6 +17693,8 @@ mod tests {
 
     #[test]
     fn same_shape_persistent_graph_reuses_until_shape_changes() {
+        let request = GgmlGraphLifecycleCollector::new();
+        let _trace = request.install();
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
             .expect("cpu graph runner should initialize");
         let mut reuse = super::GgmlSameShapePersistentGraph::default();
@@ -17716,6 +17718,7 @@ mod tests {
             vec![1.0, 4.0, 9.0, 16.0]
         );
 
+        assert_eq!(request.graph_build_count(), 1);
         let (graph, reused) = reuse
             .builder_for_shape(&mut runner, shape)
             .expect("second same-shape open");
@@ -17727,11 +17730,17 @@ mod tests {
             graph.compute_output_f32(out, 4).expect("compute 2"),
             vec![4.0, 4.0, 25.0, 0.25]
         );
+        assert_eq!(
+            request.graph_build_count(),
+            1,
+            "stable steps must not rebuild"
+        );
 
         let (graph, reused) = reuse
             .builder_for_shape(&mut runner, super::GgmlGraphShapeKey::new(2, 1, 0, 0))
             .expect("shape change must rebuild");
         assert!(!reused, "a new shape must not reuse the previous session");
+        assert_eq!(request.graph_build_count(), 2);
         let input = graph
             .new_tensor_2d_f32(2, 1, "input")
             .expect("resized input");

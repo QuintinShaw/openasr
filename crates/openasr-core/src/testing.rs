@@ -10,6 +10,38 @@ use std::{
 #[cfg(test)]
 use sha2::{Digest, Sha256};
 
+/// Opt-in cold-load probe. Weak owners distinguish allocation generations
+/// without exposing addresses or keeping any pack resident for the next lane.
+#[cfg(feature = "testing")]
+pub(crate) fn observe_pack_mapping(
+    source: &crate::GgmlRuntimeSource,
+    mmap: &std::sync::Arc<memmap2::Mmap>,
+) {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    type Mappings =
+        std::collections::HashMap<(String, crate::StrongFileIdentity), Vec<Weak<memmap2::Mmap>>>;
+    static SEEN: OnceLock<Mutex<Mappings>> = OnceLock::new();
+    if std::env::var_os("OPENASR_TEST_MAPPING_CONTRACT").is_none() {
+        return;
+    }
+    let mut seen = SEEN.get_or_init(Mutex::default).lock().unwrap();
+    let key = (
+        source.content_id().to_owned(),
+        source.strong_file_identity(),
+    );
+    let identities = seen.entry(key).or_default();
+    let weak = Arc::downgrade(mmap);
+    if !identities.iter().any(|other| Weak::ptr_eq(other, &weak)) {
+        identities.push(weak);
+    }
+    eprintln!(
+        "mapping contract identities={} generations={} sealed={}",
+        identities.len(),
+        seen.len(),
+        crate::models::native_execution_services::session::is_sealed_store_source(source)
+    );
+}
+
 use crate::arch::{
     COHERE_TRANSCRIBE_AUDIO_FRONTEND_ID, COHERE_TRANSCRIBE_DECODE_POLICY_ID,
     COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID, COHERE_TRANSCRIBE_TOKENIZER_ID,

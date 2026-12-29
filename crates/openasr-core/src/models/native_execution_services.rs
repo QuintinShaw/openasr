@@ -2289,6 +2289,8 @@ fn quote_pack_activation_plan(
     String,
 > {
     let mmap = pack.preflight().runtime_source().backing_mmap();
+    #[cfg(feature = "testing")]
+    crate::testing::observe_pack_mapping(pack.preflight().runtime_source(), &mmap);
     let requested_bytes = pack.preflight().runtime_source().byte_len();
     if requested_bytes == 0 || mmap.is_empty() {
         return Err("verified pack mapping is empty and cannot be reserved as zero".to_string());
@@ -2399,6 +2401,16 @@ fn reserve_pack_mapping(
             RuntimeOwnerPlacement::HostNeutral,
         )
     })?;
+    #[cfg(feature = "testing")]
+    if std::env::var_os("OPENASR_TEST_MAPPING_CONTRACT").is_some() {
+        let usage = services
+            .memory_broker()
+            .usage(&MemoryDomainKey::SystemMemory);
+        eprintln!(
+            "mapping admission cohort={cohort_id:?} bytes={} ledger={usage:?}",
+            mapping.source.bytes()
+        );
+    }
     if collector.is_available()
         && let Some(owner) = collector.host_neutral_owner_descriptor(
             "mapping-envelope",

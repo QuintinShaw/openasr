@@ -437,7 +437,7 @@ impl GgmlRuntimeSource {
 
     /// Process-local identity of the already-open mapping. Clones of this
     /// runtime source retain the same `Arc<Mmap>` and therefore the same value;
-    /// a separately admitted file gets a distinct value even at the same path.
+    /// sealed opens share it only within the same digest and file generation.
     /// This is suitable for ephemeral weak caches that must not force the
     /// potentially expensive full-file `content_id()` hash.
     pub(crate) fn backing_mmap_identity(&self) -> usize {
@@ -717,9 +717,12 @@ pub fn validate_ggml_runtime_source_path(
     // actually reads, not just of whatever happened to be at `path` at
     // validation time. Mapping is a cheap `mmap(2)` (no read); the expensive
     // full-file hash only happens if/when `content_id()` is called.
-    let mut file = File::open(path).map_err(|source| GgmlRuntimeSourcePathError::OpenFile {
-        path: path.to_path_buf(),
-        source,
+    let object = crate::content_store::is_content_addressed_object_path(path);
+    let mut file = crate::content_store::open_pack_file(path, object).map_err(|source| {
+        GgmlRuntimeSourcePathError::OpenFile {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     // fstat on the fd we just opened, not a second `stat` on `path`: a
     // path-based stat here would itself be a race against whatever this
@@ -750,17 +753,31 @@ pub fn validate_ggml_runtime_source_path(
     // objects are admitted read-only, so this is what lets `content_id()`
     // trust the digest in an object's path instead of re-hashing its bytes.
     let opened_read_only = fd_metadata.permissions().readonly();
-    let mmap =
-        unsafe { Mmap::map(&file) }.map_err(|source| GgmlRuntimeSourcePathError::MapFile {
-            path: path.to_path_buf(),
-            source,
-        })?;
+    let sealed = || {
+        if !opened_read_only || !object {
+            return None;
+        }
+        let root = fs::canonicalize(crate::content_store::default_models_root()?).ok()?;
+        let canonical = fs::canonicalize(path).ok()?;
+        let digest =
+            crate::content_store::trusted_object_digest(&canonical, opened_read_only, &root)?;
+        crate::content_store::matches_sealed_object(&root, digest, stat_identity)
+            .then(|| digest.to_owned())
+    };
+    let mmap = crate::content_store::map_pack_file(
+        &file,
+        sealed().as_deref().map(|digest| (digest, stat_identity)),
+    )
+    .map_err(|source| GgmlRuntimeSourcePathError::MapFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     Ok(GgmlRuntimeSource {
         path: path.to_path_buf(),
         package_probe,
         file: Some(Arc::new(Mutex::new(file))),
-        mmap: Arc::new(mmap),
+        mmap,
         stat_identity,
         opened_read_only,
         content_id: OnceLock::new(),
@@ -795,6 +812,86 @@ mod tests {
 
     fn write_magic_file(path: &Path, bytes: &[u8]) {
         fs::write(path, bytes).expect("write probe fixture");
+    }
+
+    #[test]
+    fn concurrent_sealed_opens_share_exact_mapping() {
+        use std::sync::{Arc, Barrier};
+        let dir = tempdir().unwrap();
+        unsafe { std::env::set_var("OPENASR_HOME", dir.path()) };
+        let digest = "ab".repeat(32);
+        let object = write_object_at_layout(dir.path(), &digest, b"GGUFshared");
+        set_mode(&object, true);
+        let start = Barrier::new(4);
+        let maps = std::thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        validate_ggml_runtime_source_path(&object)
+                            .unwrap()
+                            .backing_mmap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let identities = maps
+            .iter()
+            .map(Arc::as_ptr)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(identities.len(), 1);
+        let lease =
+            crate::content_store::open_declared_lease(&dir.path().join("models"), &digest, 10)
+                .unwrap();
+        assert!(Arc::ptr_eq(&maps[0], &lease.mmap()));
+        let weak = Arc::downgrade(&maps[0]);
+        drop((maps, lease));
+        assert!(weak.upgrade().is_none());
+        set_mode(&object, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sealed_mapping_rejects_links_fifos_and_replacement_generations() {
+        use crate::models::native_execution_services::session::is_sealed_store_source;
+        let dir = tempdir().unwrap();
+        unsafe { std::env::set_var("OPENASR_HOME", dir.path()) };
+        let digest = "ef".repeat(32);
+        let object = write_object_at_layout(dir.path(), &digest, b"GGUFstable");
+        set_mode(&object, true);
+        let held = validate_ggml_runtime_source_path(&object).unwrap();
+        assert!(is_sealed_store_source(&held));
+        let old = dir.path().join("old");
+        fs::rename(&object, &old).unwrap();
+        std::os::unix::fs::symlink(&old, &object).unwrap();
+        assert!(!is_sealed_store_source(&held));
+        assert!(validate_ggml_runtime_source_path(&object).is_err());
+        fs::remove_file(&object).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&object)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!is_sealed_store_source(&held));
+        assert!(
+            crate::content_store::open_declared_lease(&dir.path().join("models"), &digest, 10)
+                .is_err()
+        );
+        fs::remove_file(&object).unwrap();
+        fs::copy(&old, &object).unwrap();
+        let replacement = validate_ggml_runtime_source_path(&object).unwrap();
+        assert!(is_sealed_store_source(&replacement));
+        assert!(!is_sealed_store_source(&held));
+        assert!(!std::sync::Arc::ptr_eq(&held.mmap, &replacement.mmap));
+        set_mode(&object, false);
+        let loose = validate_ggml_runtime_source_path(&object).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&loose.mmap, &replacement.mmap));
     }
 
     #[test]

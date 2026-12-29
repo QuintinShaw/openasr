@@ -536,6 +536,19 @@ impl GgmlGraphLifecycleCollector {
         }
     }
 
+    /// Count actual graph construction, not cache hits or reattachments. Install
+    /// one collector per request and sample at stable decode-step boundaries.
+    #[cfg(test)]
+    pub(crate) fn graph_build_count(&self) -> usize {
+        let state = self.state.lock().unwrap();
+        assert!(!state.overflowed, "incomplete graph contract trace");
+        state
+            .events
+            .iter()
+            .filter(|event| matches!(event.kind, GgmlGraphLifecycleEventKind::Created { .. }))
+            .count()
+    }
+
     pub(crate) fn observed_generation(
         &self,
         graph_generation: u64,

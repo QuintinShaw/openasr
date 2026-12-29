@@ -29,6 +29,7 @@ enum ProbeMode {
     Serial,
     Cancel,
     Concurrent,
+    ColdConcurrent,
 }
 
 #[derive(Debug)]
@@ -58,8 +59,9 @@ fn parse_mode(raw: &str) -> Result<ProbeMode, String> {
         "serial" => Ok(ProbeMode::Serial),
         "cancel" => Ok(ProbeMode::Cancel),
         "concurrent" => Ok(ProbeMode::Concurrent),
+        "cold-concurrent" => Ok(ProbeMode::ColdConcurrent),
         other => Err(format!(
-            "unsupported --mode '{other}' (expected serial|cancel|concurrent)"
+            "unsupported --mode '{other}' (expected serial|cancel|concurrent|cold-concurrent)"
         )),
     }
 }
@@ -635,10 +637,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 run_id += 1;
             }
         }
-        ProbeMode::Concurrent => {
+        ProbeMode::Concurrent | ProbeMode::ColdConcurrent => {
+            let cold = cfg.mode == ProbeMode::ColdConcurrent;
+            if cold && (cfg.concurrent_cycles != 1 || !cfg.cancel_ms.is_empty()) {
+                return Err("cold-concurrent requires one cycle and no cancellation".into());
+            }
             let lane_count = cfg.concurrent_budgets.len();
             // Serial reference pass per lane establishes exact expected transcripts and warms pools.
-            for (lane, &budget) in cfg.concurrent_budgets.iter().enumerate() {
+            for (lane, &budget) in cfg.concurrent_budgets.iter().enumerate().filter(|_| !cold) {
                 let wav = &cfg.wavs[lane % cfg.wavs.len()];
                 execute_one(
                     &backend,
@@ -711,6 +717,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 if !errors.is_empty() {
                     return Err(errors.join("; ").into());
                 }
+            }
+            if cold {
+                return Ok(());
             }
             // Final serial recovery check on lane 0.
             execute_one(
