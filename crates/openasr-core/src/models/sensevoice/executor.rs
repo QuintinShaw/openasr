@@ -15,6 +15,8 @@
 
 #![allow(dead_code)]
 
+mod cpu;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -549,6 +551,7 @@ fn sensevoice_runtime_system_memory_quote(
 #[derive(Clone)]
 pub(crate) struct SenseVoiceGgmlExecutor {
     runtime_pool: Arc<SenseVoiceRuntimePool>,
+    cpu: Arc<cpu::Cache>,
 }
 
 impl fmt::Debug for SenseVoiceGgmlExecutor {
@@ -563,6 +566,7 @@ impl Default for SenseVoiceGgmlExecutor {
     fn default() -> Self {
         Self {
             runtime_pool: new_sensevoice_runtime_pool(),
+            cpu: Arc::new(cpu::Cache::new()),
         }
     }
 }
@@ -597,6 +601,7 @@ impl SenseVoiceGgmlExecutor {
 
 impl SenseVoiceGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.runtime_pool
             .evict_where(|(key, _lane, _contract, _plan, _reuse)| {
                 key.pack_content_id == pack_content_id
@@ -632,6 +637,22 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
         crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
         crate::models::ggml_asr_executor::GgmlAsrExecutionError,
     > {
+        self.execute_transcription(request, true)
+    }
+
+    fn unload_idle_state(&self) {
+        self.cpu.clear();
+        self.runtime_pool.clear();
+    }
+}
+
+impl SenseVoiceGgmlExecutor {
+    fn execute_transcription(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        offline: bool,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrExecutionResult, GgmlAsrExecutionError>
+    {
         use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::GgmlAsrExecutionResult;
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
@@ -640,18 +661,22 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
             reason,
         };
         let preflight = request.runtime_source_preflight();
-        let output = transcribe_sensevoice_pcm_cached(
-            &self.runtime_pool,
-            &request.prepared_audio.samples_f32,
-            preflight,
-            request.request_options.language.as_deref(),
-            request.request_options.phrase_bias.as_ref(),
-            request.resolved_runtime,
-            request
-                .execution_context
-                .decode_work_progress_observer()
-                .cloned(),
-        )
+        let output = if let Some(config) = offline.then(|| cpu::config(request)).flatten() {
+            self.cpu.transcribe(request, config)
+        } else {
+            transcribe_sensevoice_pcm_cached(
+                &self.runtime_pool,
+                &request.prepared_audio.samples_f32,
+                preflight,
+                request.request_options.language.as_deref(),
+                request.request_options.phrase_bias.as_ref(),
+                request.resolved_runtime,
+                request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned(),
+            )
+        }
         .map_err(fail)?;
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
         // This model has no acoustic word timestamps.
@@ -665,10 +690,6 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
             carry_context: None,
             decode_truncation: None,
         })
-    }
-
-    fn unload_idle_state(&self) {
-        self.runtime_pool.clear();
     }
 }
 
@@ -698,7 +719,7 @@ impl GgmlAsrStreamingExecutor for SenseVoiceGgmlExecutor {
             request,
             STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
             SenseVoiceGgmlExecutor::execute_ctc_result,
-            <SenseVoiceGgmlExecutor as GgmlAsrViewExecutor>::execute_view,
+            |executor, view| executor.execute_transcription(view, false),
         );
         let session = GgmlAsrStreamingTranscriptSession::new(
             SENSEVOICE_STREAMING_EXECUTOR_ID,
