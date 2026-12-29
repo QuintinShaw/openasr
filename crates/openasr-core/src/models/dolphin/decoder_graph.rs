@@ -32,7 +32,7 @@
 //! the public surface is dead in a plain lib build until then.
 #![allow(dead_code)]
 
-use super::weights::{WeightBuilder, WeightError};
+use super::weights::{PackViews, WeightBuilder, WeightError};
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlMatmulPrecision, GgmlStaticTensor, StaticWeightBuilder,
@@ -261,6 +261,7 @@ impl DecoderLayerStaticWeights {
 }
 
 struct DecoderStaticWeights {
+    _views: Option<PackViews>,
     token_embed: GgmlStaticTensor,
     /// Full `[d_model, max_positions]` table; sliced per call via a graph view.
     pos_emb_full: GgmlStaticTensor,
@@ -543,7 +544,7 @@ fn build_causal_mask(tokens: usize) -> Vec<f32> {
     mask
 }
 
-fn dolphin_decoder_runner_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
+pub(super) fn dolphin_decoder_runner_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
     crate::models::graph_runtime_config::apply_request_execution_placement(GgmlCpuGraphConfig {
         context_bytes: GgmlCpuGraphConfig::metadata_context_bytes(
             DOLPHIN_DECODER_GRAPH_NODE_CAPACITY,
@@ -631,22 +632,20 @@ impl DolphinDecoderRescoreRuntime {
         let count = DOLPHIN_DECODER_ARENA_TENSORS_PER_LAYER
             .saturating_mul(config.num_layers)
             .saturating_add(DOLPHIN_DECODER_ARENA_FIXED_TENSORS);
+        let views = PackViews::new(&runner, provider, count).map_err(ggml_err("decoder_views"))?;
         let resident = StaticWeights::build(
             runner,
             count,
             |stage, source| DolphinDecoderError::Ggml { stage, source },
             |uploads| {
                 let mut builder = WeightBuilder {
+                    views: views.as_ref(),
                     uploads,
                     provider,
                     label: "dolphin_dec_weight",
                 };
-                // get_rows consumes an f32 embedding, not a native matmul weight.
-                let token_embed = builder.f32(
-                    "decoder.embed.0.weight",
-                    &[d, config.vocab_size],
-                    "weight_alloc_2d",
-                )?;
+                // CPU get_rows converts selected rows to f32, not the full table.
+                let token_embed = builder.w2("decoder.embed.0.weight", d, config.vocab_size)?;
                 let pos_emb_full = builder.f32(
                     "decoder.embed.1.pe",
                     &[d, config.max_positions],
@@ -661,6 +660,7 @@ impl DolphinDecoderRescoreRuntime {
                     builder.w2("decoder.output_layer.weight", d, config.vocab_size)?;
                 let output_bias = builder.w1("decoder.output_layer.bias", config.vocab_size)?;
                 Ok(DecoderStaticWeights {
+                    _views: views,
                     token_embed,
                     pos_emb_full,
                     layers,

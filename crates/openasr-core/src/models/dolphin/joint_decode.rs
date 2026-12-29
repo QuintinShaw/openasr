@@ -243,8 +243,9 @@ fn dolphin_ctc_head_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphCo
 /// rescore runtimes (see `executor::DolphinPreparedRuntime`), so warm calls
 /// skip the per-utterance weight re-upload the pre-runtime path paid.
 pub(crate) struct DolphinCtcHeadRuntime {
-    runner: GgmlCpuGraphRunner,
     arena: GgmlStaticTensorArena,
+    _loaded: Option<crate::ggml_runtime::GgmlLoadedWeightContext>,
+    runner: GgmlCpuGraphRunner,
     weight: GgmlStaticTensor,
     bias: GgmlStaticTensor,
     d_model: usize,
@@ -321,11 +322,26 @@ impl DolphinCtcHeadRuntime {
         // the provider keeps it quantized/f16, it binds at the stored ggml type
         // and the raw block bytes are uploaded verbatim (stays quantized in the
         // buffer); otherwise it binds f32.
-        let weight_handle = match native_weight {
-            Some(native) => arena
+        let loaded = provider
+            .cpu_preflight()
+            .map(|preflight| runner.load_gguf_weight_context_from_preflight(preflight))
+            .transpose()
+            .map_err(ggml("ctc_views"))?;
+        let weight_handle = match (&loaded, native_weight) {
+            (Some(context), _) => {
+                let matrix = context.tensor("ctc.ctc_lo.weight").ok_or_else(|| {
+                    DolphinJointDecodeError::MissingWeight {
+                        name: "ctc.ctc_lo.weight".into(),
+                    }
+                })?;
+                arena
+                    .reshape_loaded_tensor_2d(matrix, d_model, vocab, "dolphin_ctc_weight")
+                    .map_err(ggml("ctc_matrix_view"))?
+            }
+            (None, Some(native)) => arena
                 .new_matmul_weight_2d_typed(d_model, vocab, native.ggml_type, "dolphin_ctc_weight")
                 .map_err(ggml("weight_alloc_native"))?,
-            None => arena
+            (None, None) => arena
                 .new_tensor_2d_f32(d_model, vocab, "dolphin_ctc_weight")
                 .map_err(ggml("weight_alloc"))?,
         };
@@ -336,14 +352,15 @@ impl DolphinCtcHeadRuntime {
         // Upload the weight + bias into the arena backend buffer exactly once
         // (the first upload freezes further tensor creation).
         let mut arena = arena;
-        match (native_weight, weight) {
-            (Some(native), _) => arena
+        match (&loaded, native_weight, weight) {
+            (Some(_), _, _) => (),
+            (None, Some(native), _) => arena
                 .set_bytes_slice(weight_handle, native.bytes, "dolphin_ctc_weight")
                 .map_err(ggml("upload_weight_native"))?,
-            (None, Some(weight)) => arena
+            (None, None, Some(weight)) => arena
                 .set_f32_slice(weight_handle, weight, "dolphin_ctc_weight")
                 .map_err(ggml("upload_weight"))?,
-            (None, None) => unreachable!("ctc weight is fetched f32 when not native"),
+            (None, None, None) => unreachable!("ctc weight is fetched f32 when not native"),
         }
         arena
             .set_f32_slice(bias_handle, bias, "dolphin_ctc_bias")
@@ -352,6 +369,7 @@ impl DolphinCtcHeadRuntime {
         Ok(Self {
             runner,
             arena,
+            _loaded: loaded,
             weight: weight_handle,
             bias: bias_handle,
             d_model,
