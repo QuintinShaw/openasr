@@ -71,6 +71,11 @@ fn parakeet_tdt_resident_predictor_state_with_inputs(
     placement: Option<crate::device::execution_policy::ExecutionPlacement>,
     raw: Option<&str>,
 ) -> bool {
+    // A direct Metal predictor shares its submission with the next joint.
+    // The standalone joint reads the resident projection after a blank.
+    if config.backend == GgmlCpuGraphBackend::Metal && !config.use_scheduler {
+        return true;
+    }
     // CUDA's small host transfers are cheaper than the extra recurrent-state
     // CPY nodes on RTX 3060 (five-run q8 median regressed by 0.69%). Vulkan's
     // corresponding median improved by 3.72%, so keep the shared mechanism but
@@ -164,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_predictor_state_is_exact_vulkan_direct_only() {
+    fn discrete_resident_predictor_state_is_exact_vulkan_direct_only() {
         let mut direct_gpu =
             GgmlCpuGraphConfig::runtime_default_for_resolved_backend(GgmlCpuGraphBackend::Gpu);
         direct_gpu.use_scheduler = false;
@@ -206,10 +211,22 @@ mod tests {
             Some(ExecutionPlacement::Hybrid),
             None,
         ));
+    }
+
+    #[test]
+    fn direct_metal_keeps_predictor_state_for_the_combined_step() {
+        let mut config =
+            GgmlCpuGraphConfig::runtime_default_for_resolved_backend(GgmlCpuGraphBackend::Metal);
+        config.use_scheduler = false;
+        assert!(matches!(
+            TdtHeadPlan::for_request(config),
+            Ok(TdtHeadPlan::Graph { resident: true, .. })
+        ));
+        config.use_scheduler = true;
         assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
-            GgmlCpuGraphConfig::runtime_default_for_resolved_backend(GgmlCpuGraphBackend::Metal,),
+            config,
             Some(&exact_preference(ExecutionProvider::Metal)),
-            Some(ExecutionPlacement::FullDevice),
+            Some(ExecutionPlacement::Hybrid),
             None,
         ));
     }

@@ -1,15 +1,16 @@
 //! Device-resident Parakeet-TDT prediction network and joint head.
 //!
 //! The FastConformer encoder, predictor LSTM, and joint head share one runner
-//! and one mmap-backed loaded-weight context. Only recurrent state, one encoder
-//! frame, and logits cross the device boundary; predictor/joint weights never
-//! acquire a second host-f32 representation on accelerated routes.
+//! and one mmap-backed loaded-weight context. Direct Metal keeps the recurrent
+//! state on device and submits one graph per selection: predictor + joint after
+//! SOS or an emission, joint alone after a blank.
 
 use std::mem::size_of;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
-    GgmlLoadedWeightContext, GgmlPersistentGraphSession, GgmlStaticTensor, GgmlStaticTensorArena,
+    GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
+    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlLoadedWeightContext, GgmlPersistentGraphSession,
+    GgmlStaticTensor, GgmlStaticTensorArena,
 };
 
 use super::greedy::{ParakeetTdtDecodeBackend, TdtLogits};
@@ -18,6 +19,7 @@ use super::runtime_contract::ParakeetTdtExecutionMetadata;
 struct PredictorStepGraph {
     session: GgmlPersistentGraphSession,
     token: GgmlCpuTensor<'static>,
+    combined_joint: Option<CombinedJoint>,
     h_inputs: Vec<GgmlCpuTensor<'static>>,
     c_inputs: Vec<GgmlCpuTensor<'static>>,
     pred_proj_output: Option<GgmlCpuTensor<'static>>,
@@ -27,6 +29,15 @@ struct PredictorStepGraph {
 
 struct JointStepGraph {
     session: GgmlPersistentGraphSession,
+    bindings: JointBindings,
+}
+
+struct CombinedJoint {
+    bindings: JointBindings,
+    pending_token: Option<i32>,
+}
+
+struct JointBindings {
     encoder_frame: GgmlCpuTensor<'static>,
     pred_proj: Option<GgmlCpuTensor<'static>>,
     logits: GgmlCpuTensor<'static>,
@@ -181,7 +192,7 @@ impl ParakeetTdtDeviceDecoder {
                 "parakeet_tdt_resident_predictor_projection",
             )?;
             let predictor = Self::build_resident_predictor(
-                runner, loaded, &arena, &h, &c, pred_proj, metadata,
+                runner, loaded, &arena, &h, &c, pred_proj, metadata, trace,
             )?;
             let joint = Self::build_joint(
                 runner,
@@ -340,6 +351,7 @@ impl ParakeetTdtDeviceDecoder {
         Ok(PredictorStepGraph {
             session,
             token,
+            combined_joint: None,
             h_inputs,
             c_inputs,
             pred_proj_output: Some(pred_proj),
@@ -356,6 +368,7 @@ impl ParakeetTdtDeviceDecoder {
         c_state: &[GgmlStaticTensor],
         pred_proj_state: GgmlStaticTensor,
         metadata: ParakeetTdtExecutionMetadata,
+        trace: bool,
     ) -> Result<PredictorStepGraph, GgmlCpuGraphError> {
         if h_state.len() != metadata.pred_layers || c_state.len() != metadata.pred_layers {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -416,10 +429,21 @@ impl ParakeetTdtDeviceDecoder {
         pred_proj = graph.add(pred_proj, loaded_tensor(loaded, "joint.pred.bias")?)?;
         let write_pred_proj = graph.cpy(pred_proj, state_arena.graph_tensor(pred_proj_state))?;
         graph.add_side_effect_root(write_pred_proj)?;
-        graph.prepare_side_effects_for_upload()?;
+        // Use the fresh projection here. The copy above also preserves it for
+        // any subsequent blanks, which must not advance the LSTM again.
+        let combined_joint = if graph.backend_kind() == GgmlCpuGraphBackend::Metal {
+            Some(CombinedJoint {
+                bindings: Self::joint_bindings(graph, loaded, Some(pred_proj), metadata, trace)?,
+                pending_token: None,
+            })
+        } else {
+            graph.prepare_side_effects_for_upload()?;
+            None
+        };
         Ok(PredictorStepGraph {
             session,
             token,
+            combined_joint,
             h_inputs: Vec::new(),
             c_inputs: Vec::new(),
             pred_proj_output: None,
@@ -436,7 +460,23 @@ impl ParakeetTdtDeviceDecoder {
         trace: bool,
     ) -> Result<JointStepGraph, GgmlCpuGraphError> {
         let mut session = runner.start_persistent_graph_session_with_node_capacity(32)?;
-        let graph = session.builder();
+        let bindings = Self::joint_bindings(
+            session.builder(),
+            loaded,
+            resident_projection,
+            metadata,
+            trace,
+        )?;
+        Ok(JointStepGraph { session, bindings })
+    }
+
+    fn joint_bindings(
+        graph: &mut GgmlCpuGraphBuilder<'static>,
+        loaded: &GgmlLoadedWeightContext,
+        resident_projection: Option<GgmlCpuTensor<'static>>,
+        metadata: ParakeetTdtExecutionMetadata,
+        trace: bool,
+    ) -> Result<JointBindings, GgmlCpuGraphError> {
         let encoder_frame =
             graph.new_tensor_1d_f32(metadata.joint_hidden, "parakeet_tdt_joint_encoder")?;
         graph.set_input(encoder_frame)?;
@@ -471,8 +511,7 @@ impl ParakeetTdtDeviceDecoder {
             graph.prepare_outputs_for_upload(&[out])?;
             (out, None)
         };
-        Ok(JointStepGraph {
-            session,
+        Ok(JointBindings {
             encoder_frame,
             pred_proj: resident_projection.is_none().then_some(projection),
             logits,
@@ -486,6 +525,12 @@ impl ParakeetTdtDeviceDecoder {
         let Self {
             predictor, state, ..
         } = self;
+        if let Some(combined) = &mut predictor.combined_joint {
+            // begin() resets h/c and overwrites any unconsumed final emission
+            // with SOS. No predictor work is needed after the last selection.
+            combined.pending_token = Some(token);
+            return Ok(());
+        }
         let graph = predictor.session.builder();
         graph
             .set_i32_slice(predictor.token, &[token], "parakeet_tdt_predictor_token")
@@ -569,6 +614,7 @@ impl ParakeetTdtDecodeBackend for ParakeetTdtDeviceDecoder {
 
     fn logits<'a>(&'a mut self, encoder_frame: &[f32]) -> Result<TdtLogits<'a>, String> {
         let Self {
+            predictor,
             joint,
             state,
             logits,
@@ -582,7 +628,17 @@ impl ParakeetTdtDecodeBackend for ParakeetTdtDeviceDecoder {
                 joint_hidden
             ));
         }
-        let graph = joint.session.builder();
+        let (graph, joint) = if let Some(combined) = &mut predictor.combined_joint
+            && let Some(token) = combined.pending_token.take()
+        {
+            let graph = predictor.session.builder();
+            graph
+                .set_i32_slice(predictor.token, &[token], "parakeet_tdt_predictor_token")
+                .map_err(|error| error.to_string())?;
+            (graph, &combined.bindings)
+        } else {
+            (joint.session.builder(), &joint.bindings)
+        };
         graph
             .set_f32_slice(
                 joint.encoder_frame,
