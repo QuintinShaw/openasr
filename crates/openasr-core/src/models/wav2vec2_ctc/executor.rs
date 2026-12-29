@@ -42,6 +42,7 @@ use crate::models::system_memory_owner::{
 };
 use crate::{NativeAsrSession, WAV2VEC2_CTC_GGML_ADAPTER_ID};
 
+use super::cpu_session::CpuSessions;
 use super::encoder_graph::Wav2Vec2CtcEncoderGraph;
 use super::encoder_weights::{
     Wav2Vec2EncoderWeights, load_wav2vec2_ctc_encoder_weights, plan_wav2vec2_system_memory,
@@ -54,8 +55,11 @@ use super::runtime_contract::{
 use super::tokenizer::Wav2Vec2Tokenizer;
 
 type Wav2Vec2RuntimeCacheKey = (PackContentKey, ExecutionLaneKey);
-type Wav2Vec2RuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>;
+struct Wav2Vec2RuntimePool {
+    actors:
+        AdmittedPinnedRuntimeActorCheckoutPool<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>,
+    stream_generation: Option<crate::StrongFileIdentity>,
+}
 type Wav2Vec2RuntimeActor =
     PinnedRuntimeActorCheckout<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>;
 
@@ -139,7 +143,7 @@ pub(crate) fn transcribe_wav2vec2_ctc_pcm(
 }
 
 fn transcribe_wav2vec2_ctc_pcm_cached(
-    runtime_pool: &Wav2Vec2RuntimePool,
+    runtime_pool: &Arc<Wav2Vec2RuntimePool>,
     samples: &[f32],
     preflight: &crate::GgufRuntimeSourcePreflight,
     phrase_bias: Option<&PhraseBiasConfig>,
@@ -163,7 +167,7 @@ fn transcribe_wav2vec2_ctc_pcm_cached(
 }
 
 fn decode_wav2vec2_ctc_pcm_cached(
-    runtime_pool: &Wav2Vec2RuntimePool,
+    runtime_pool: &Arc<Wav2Vec2RuntimePool>,
     samples: &[f32],
     preflight: &crate::GgufRuntimeSourcePreflight,
     phrase_bias: Option<&PhraseBiasConfig>,
@@ -177,41 +181,54 @@ fn decode_wav2vec2_ctc_pcm_cached(
         .map_err(|error| error.to_string())?
 }
 
-fn new_wav2vec2_runtime_pool() -> Arc<Wav2Vec2RuntimePool> {
-    Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-        "openasr-wav2vec2-ctc-runtime-owner",
-        AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-            WAV2VEC2_CTC_RUNTIME_MAX_IDLE_ENTRIES,
-            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-            WAV2VEC2_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
+fn new_wav2vec2_runtime_pool(
+    stream_generation: Option<crate::StrongFileIdentity>,
+) -> Arc<Wav2Vec2RuntimePool> {
+    Arc::new(Wav2Vec2RuntimePool {
+        stream_generation,
+        actors: AdmittedPinnedRuntimeActorCheckoutPool::new(
+            "openasr-wav2vec2-ctc-runtime-owner",
+            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                WAV2VEC2_CTC_RUNTIME_MAX_IDLE_ENTRIES,
+                crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+                WAV2VEC2_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
+            ),
         ),
-    ))
+    })
 }
 
 fn checkout_wav2vec2_prepared_runtime(
-    runtime_pool: &Wav2Vec2RuntimePool,
+    runtime_pool: &Arc<Wav2Vec2RuntimePool>,
     preflight: &crate::GgufRuntimeSourcePreflight,
     resolved_backend: GgmlCpuGraphBackend,
 ) -> Result<Wav2Vec2RuntimeActor, String> {
     let backend = wav2vec2_ctc_encoder_graph_config(resolved_backend).backend;
+    let source = preflight.runtime_source();
     let key = (
-        PackContentKey::for_runtime_source(&preflight.runtime_source),
+        PackContentKey::for_runtime_source(source),
         current_execution_lane_key(backend),
     );
+    let build_key = key.clone();
+    let pool = Arc::clone(runtime_pool);
     let preflight = preflight.clone();
     let pack_content_id = preflight.runtime_source.content_id().to_string();
-    runtime_pool.checkout_or_try_build_with(
+    runtime_pool.actors.checkout_or_try_build_with(
         key,
         move || {
             let reader = build_runtime_tensor_reader_from_preflight(&preflight)
                 .map_err(|error| error.to_string())?;
             let metadata = parse_wav2vec2_ctc_execution_metadata(&preflight.metadata)
                 .map_err(|error| error.to_string())?;
+            let tokenizer_bytes = crate::models::runtime_memory::tokenizer_btree_quote_bytes(
+                preflight.metadata(),
+                "wav2vec2-ctc",
+            )
+            .map_err(|error| error.to_string())?;
             let quote = wav2vec2_runtime_system_memory_quote(
-                &preflight.metadata,
                 &preflight.tensor_index,
                 metadata,
                 &pack_content_id,
+                tokenizer_bytes,
             )
             .map_err(|error| error.to_string())?;
             Ok((
@@ -219,7 +236,7 @@ fn checkout_wav2vec2_prepared_runtime(
                 (preflight, reader, metadata, quote, backend),
             ))
         },
-        |(preflight, reader, metadata, quote, backend)| {
+        move |(preflight, reader, metadata, quote, backend)| {
             let measured_peak = quote.peak_bytes;
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
                 let tokenizer = Wav2Vec2Tokenizer::from_metadata(&preflight.metadata)?;
@@ -228,6 +245,14 @@ fn checkout_wav2vec2_prepared_runtime(
                 validate_wav2vec2_block_stack(metadata, &weights)?;
                 let graph = Wav2Vec2CtcEncoderGraph::new(&weights, metadata, &preflight, backend)
                     .map_err(|error| error.to_string())?;
+                if graph.retains_source_mapping()
+                    && pool.stream_generation
+                        != Some(preflight.runtime_source().strong_file_identity())
+                {
+                    // Only a stream-local pool pinned to this sealed generation
+                    // can reuse mapped weights under the content/lane key.
+                    pool.actors.evict_where(|key| key == &build_key);
+                }
                 let runtime = Wav2Vec2CtcPreparedRuntime { tokenizer, graph };
                 let retained = runtime.retained_system_memory_bytes()?;
                 // The count-only plan is the authoritative peak quote. Loader
@@ -249,14 +274,12 @@ fn checkout_wav2vec2_prepared_runtime(
     )
 }
 
-fn wav2vec2_runtime_system_memory_quote(
-    gguf_metadata: &GgufMetadata,
+pub(super) fn wav2vec2_runtime_system_memory_quote(
     tensor_index: &crate::GgufTensorIndex,
     metadata: Wav2Vec2CtcExecutionMetadata,
     pack_content_id: &str,
+    tokenizer_bytes: u64,
 ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
-    let tokenizer_bytes =
-        crate::models::runtime_memory::tokenizer_btree_quote_bytes(gguf_metadata, "wav2vec2-ctc")?;
     let plan = plan_wav2vec2_system_memory(tensor_index, metadata)?;
     let retained_bytes = checked_sum(
         [tokenizer_bytes, plan.graph_retained_bytes],
@@ -323,7 +346,7 @@ impl Wav2Vec2CtcPreparedRuntime {
     }
 }
 
-fn validate_wav2vec2_block_stack(
+pub(super) fn validate_wav2vec2_block_stack(
     metadata: Wav2Vec2CtcExecutionMetadata,
     weights: &Wav2Vec2EncoderWeights,
 ) -> Result<(), String> {
@@ -375,7 +398,7 @@ pub(crate) fn decode_wav2vec2_ctc_result(
     decode_wav2vec2_ctc_result_with_progress(output, tokenizer, phrase_bias, None)
 }
 
-fn decode_wav2vec2_ctc_result_with_progress(
+pub(super) fn decode_wav2vec2_ctc_result_with_progress(
     output: &super::encoder_graph::Wav2Vec2CtcEncoderOutput,
     tokenizer: &Wav2Vec2Tokenizer,
     phrase_bias: Option<&PhraseBiasConfig>,
@@ -421,6 +444,7 @@ pub(crate) fn wav2vec2_ctc_result_to_transcription(
 /// Dedicated GgmlAsrViewExecutor for wav2vec2-ctc (DedicatedRuntimeExecutorV1).
 #[derive(Clone)]
 pub(crate) struct Wav2Vec2CtcGgmlExecutor {
+    cpu_sessions: Arc<CpuSessions>,
     runtime_pool: Arc<Wav2Vec2RuntimePool>,
 }
 
@@ -435,12 +459,28 @@ impl fmt::Debug for Wav2Vec2CtcGgmlExecutor {
 impl Default for Wav2Vec2CtcGgmlExecutor {
     fn default() -> Self {
         Self {
-            runtime_pool: new_wav2vec2_runtime_pool(),
+            cpu_sessions: Arc::new(CpuSessions::default()),
+            runtime_pool: new_wav2vec2_runtime_pool(None),
         }
     }
 }
 
 impl Wav2Vec2CtcGgmlExecutor {
+    fn for_stream(&self, source: &crate::GgmlRuntimeSource, backend: GgmlCpuGraphBackend) -> Self {
+        // The CTC driver clones one verified pack for warm-up, partials and final.
+        // Its private pool cannot outlive that stream or serve another generation.
+        // Keep discrete GPU uploads in the shared bounded pool. A backend
+        // retaining a mapping there is still detached at materialization.
+        if backend != GgmlCpuGraphBackend::Gpu && super::cpu_session::is_sealed(source) {
+            Self {
+                cpu_sessions: Arc::clone(&self.cpu_sessions),
+                runtime_pool: new_wav2vec2_runtime_pool(Some(source.strong_file_identity())),
+            }
+        } else {
+            self.clone()
+        }
+    }
+
     fn execute_ctc_result(
         &self,
         request: &GgmlAsrExecutionViewRequest,
@@ -464,8 +504,23 @@ impl Wav2Vec2CtcGgmlExecutor {
 
 impl Wav2Vec2CtcGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu_sessions.evict(pack_content_id);
         self.runtime_pool
-            .evict_where(|(key, _lane)| key.pack_content_id == pack_content_id);
+            .actors
+            .evict_where(|(key, ..)| key.pack_content_id == pack_content_id);
+    }
+
+    fn clear_idle_state(&self) {
+        self.cpu_sessions.clear();
+        self.runtime_pool.actors.clear();
+    }
+
+    fn execute_streaming_view(
+        &self,
+        request: &GgmlAsrExecutionViewRequest<'_>,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrExecutionResult, GgmlAsrExecutionError>
+    {
+        self.execute_inner(request, false)
     }
 }
 
@@ -494,11 +549,24 @@ impl GgmlAsrViewExecutor for Wav2Vec2CtcGgmlExecutor {
 
     fn execute_view(
         &self,
-        request: &crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest,
-    ) -> Result<
-        crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
-        crate::models::ggml_asr_executor::GgmlAsrExecutionError,
-    > {
+        request: &GgmlAsrExecutionViewRequest<'_>,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrExecutionResult, GgmlAsrExecutionError>
+    {
+        self.execute_inner(request, true)
+    }
+
+    fn unload_idle_state(&self) {
+        self.clear_idle_state();
+    }
+}
+
+impl Wav2Vec2CtcGgmlExecutor {
+    fn execute_inner(
+        &self,
+        request: &GgmlAsrExecutionViewRequest<'_>,
+        offline: bool,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrExecutionResult, GgmlAsrExecutionError>
+    {
         use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::{GgmlAsrExecutionError, GgmlAsrExecutionResult};
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
@@ -508,20 +576,28 @@ impl GgmlAsrViewExecutor for Wav2Vec2CtcGgmlExecutor {
         };
         // Fail-closed: consume the already-admitted Gate-0 proof, then run the
         // cached prepared-runtime path against that exact source generation.
-        let preflight = request.runtime_source_preflight();
-        let output = transcribe_wav2vec2_ctc_pcm_cached(
-            &self.runtime_pool,
-            &request.prepared_audio.samples_f32,
-            preflight,
-            request.request_options.phrase_bias.as_ref(),
-            request.request_options.word_timestamps,
-            request.resolved_runtime.backend(),
-            request
-                .execution_context
-                .decode_work_progress_observer()
-                .cloned(),
-        )
-        .map_err(fail)?;
+        let session_output = if offline {
+            self.cpu_sessions.transcribe(request).map_err(fail)?
+        } else {
+            None
+        };
+        let output = if let Some(output) = session_output {
+            output
+        } else {
+            transcribe_wav2vec2_ctc_pcm_cached(
+                &self.runtime_pool,
+                &request.prepared_audio.samples_f32,
+                request.runtime_source_preflight(),
+                request.request_options.phrase_bias.as_ref(),
+                request.request_options.word_timestamps,
+                request.resolved_runtime.backend(),
+                request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned(),
+            )
+            .map_err(fail)?
+        };
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
         Ok(GgmlAsrExecutionResult {
             transcription: Transcription::segment_if_nonempty(
@@ -533,10 +609,6 @@ impl GgmlAsrViewExecutor for Wav2Vec2CtcGgmlExecutor {
             carry_context: None,
             decode_truncation: None,
         })
-    }
-
-    fn unload_idle_state(&self) {
-        self.runtime_pool.clear();
     }
 }
 
@@ -563,13 +635,16 @@ impl GgmlAsrStreamingExecutor for Wav2Vec2CtcGgmlExecutor {
         // Gate-off → snapshot driver; gate-on → incremental/windowed
         // driver. The FINAL is byte-identical either way; only partials differ.
         let driver = build_ctc_streaming_driver(
-            self.clone(),
+            self.for_stream(
+                request.verified_pack.preflight().runtime_source(),
+                request.resolved_runtime.backend(),
+            ),
             WAV2VEC2_CTC_STREAMING_EXECUTOR_ID,
             WAV2VEC2_CTC_GGML_ADAPTER_ID,
             request,
             STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
             Wav2Vec2CtcGgmlExecutor::execute_ctc_result,
-            <Wav2Vec2CtcGgmlExecutor as GgmlAsrViewExecutor>::execute_view,
+            Wav2Vec2CtcGgmlExecutor::execute_streaming_view,
         );
         let session = GgmlAsrStreamingTranscriptSession::new(
             WAV2VEC2_CTC_STREAMING_EXECUTOR_ID,
@@ -580,7 +655,7 @@ impl GgmlAsrStreamingExecutor for Wav2Vec2CtcGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        self.runtime_pool.clear();
+        self.clear_idle_state();
     }
 }
 
@@ -588,6 +663,66 @@ impl GgmlAsrStreamingExecutor for Wav2Vec2CtcGgmlExecutor {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn sealed_stream_reuses_the_warm_up_actor_for_the_first_partial() {
+        use crate::content_store::{admit_file, open_declared_lease};
+        use crate::device::execution_policy::ExecutionIntent;
+        use crate::models::native_execution_services::{
+            install_activation_reservation_context, install_native_execution_services,
+            quote_and_reserve_candidate_activation, resolve_candidate_activation_lane,
+            test_native_execution_services,
+        };
+        use crate::models::pack_verifier::PackVerifier;
+
+        let temp = tempfile::tempdir().unwrap();
+        let loose = temp.path().join("direct.oasr");
+        super::super::cpu_session::tests::write_fixture(&loose);
+        let root = temp.path().join("store");
+        let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+        let lease = open_declared_lease(&root, &installed.digest, installed.size_bytes).unwrap();
+        let pack = PackVerifier.verify_admission_lease(&lease).unwrap();
+        crate::test_process_env::with_test_process_env(
+            [("OPENASR_MODELS_DIR", Some(root.into_os_string()))],
+            || {
+                let services = test_native_execution_services();
+                let _services = install_native_execution_services(&services);
+                let candidate =
+                    resolve_candidate_activation_lane(&services, &pack, ExecutionIntent::CpuOnly)
+                        .unwrap();
+                let reservation =
+                    quote_and_reserve_candidate_activation(&services, &candidate, &pack).unwrap();
+                let _cohort = install_activation_reservation_context(Some(reservation.context()));
+                let p = pack.preflight();
+                let executor = Wav2Vec2CtcGgmlExecutor::default();
+                let gpu = executor.for_stream(p.runtime_source(), GgmlCpuGraphBackend::Gpu);
+                assert!(Arc::ptr_eq(&gpu.runtime_pool, &executor.runtime_pool));
+                let stream = executor.for_stream(p.runtime_source(), GgmlCpuGraphBackend::Cpu);
+                let pool = &stream.runtime_pool;
+                assert!(!Arc::ptr_eq(pool, &executor.runtime_pool));
+                let backend = GgmlCpuGraphBackend::Cpu;
+                let decode = |samples| {
+                    decode_wav2vec2_ctc_pcm_cached(pool, &vec![0.0; samples], p, None, backend)
+                        .unwrap()
+                };
+                let actor_id = || {
+                    let key = (
+                        PackContentKey::for_runtime_source(p.runtime_source()),
+                        current_execution_lane_key(backend),
+                    );
+                    assert!(pool.actors.has_idle(&key));
+                    checkout_wav2vec2_prepared_runtime(pool, p, backend)
+                        .unwrap()
+                        .call_mut(|_| std::thread::current().id())
+                        .unwrap()
+                };
+                decode(3_200);
+                let warm = actor_id();
+                decode(6_400);
+                assert_eq!(actor_id(), warm);
+            },
+        );
+    }
 
     fn read_wav_mono_16k(path: &Path) -> Option<Vec<f32>> {
         let bytes = std::fs::read(path).ok()?;

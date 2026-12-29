@@ -216,6 +216,12 @@ pub(crate) struct Wav2Vec2CtcEncoderGraph {
 }
 
 impl Wav2Vec2CtcEncoderGraph {
+    pub(super) fn retains_source_mapping(&self) -> bool {
+        self.loaded_weights
+            .as_ref()
+            .is_some_and(|weights| weights.resident_host_import_capability().is_some())
+    }
+
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = SystemMemoryCapacity::default();
         bytes.add_vec(

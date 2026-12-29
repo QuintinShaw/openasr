@@ -13,7 +13,8 @@ pub use package_import::{
     Wav2Vec2CtcImportRequest, Wav2Vec2CtcImportResult, Wav2Vec2CtcQuantizationMode,
     convert_local_wav2vec2_ctc_source_to_runtime_pack,
 };
-pub(crate) mod encoder_graph;
+pub(crate) mod cpu_session;
+mod encoder_graph;
 pub(crate) mod encoder_weights;
 pub(crate) mod executor;
 pub(crate) mod frontend;

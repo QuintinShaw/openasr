@@ -25,6 +25,15 @@ pub(crate) struct S2tTokenizer {
 }
 
 impl S2tTokenizer {
+    pub(super) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        bytes.add_vec(&self.tokens, "s2t tokenizer tokens")?;
+        for token in &self.tokens {
+            bytes.add_string(token, "s2t tokenizer token text")?;
+        }
+        Ok(bytes.finish())
+    }
+
     pub(crate) fn from_metadata(metadata: &GgufMetadata) -> Result<Self, NativeAsrError> {
         let model =
             required_metadata_string(metadata, TOKENIZER_GGML_MODEL_KEY, S2T_TOKENIZER_FAMILY)?;

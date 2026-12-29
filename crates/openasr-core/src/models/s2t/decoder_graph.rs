@@ -135,6 +135,10 @@ pub(crate) struct S2tDecoderGraphRuntime {
 }
 
 impl S2tDecoderGraphRuntime {
+    pub(super) fn retains_source_mapping(&self) -> bool {
+        self._loaded.resident_host_import_capability().is_some()
+    }
+
     pub(crate) fn new(
         weights: S2tDecoderWeights,
         metadata: S2tExecutionMetadata,

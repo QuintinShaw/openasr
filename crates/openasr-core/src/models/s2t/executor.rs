@@ -53,7 +53,7 @@ use crate::models::system_memory_owner::{
 
 use super::decoder_graph::{S2tDecoderError, S2tDecoderGraphRuntime};
 use super::decoder_weights::load_s2t_decoder_weights;
-use super::encoder_graph::S2tEncoderGraphRuntime;
+use super::encoder_graph::{S2tEncoderGraphRuntime, S2tEncoderOutput};
 use super::encoder_weights::load_s2t_encoder_weights;
 use super::frontend::{S2tFbankFeatures, S2tFrontend, S2tFrontendError};
 use super::runtime_contract::{
@@ -61,6 +61,10 @@ use super::runtime_contract::{
     S2tExecutionMetadata, S2tRuntimeContractError, parse_s2t_execution_metadata,
 };
 use super::tokenizer::S2tTokenizer;
+
+#[path = "cpu_session.rs"]
+mod cpu_session;
+use cpu_session::{CpuSessions, is_sealed};
 
 const FAMILY: &str = "s2t";
 pub(crate) const S2T_STREAMING_EXECUTOR_ID: &str = "s2t-ggml-snapshot-streaming-executor-v1";
@@ -77,7 +81,12 @@ const STATE_STREAMS: &[GgmlAsrDecoderStateStreamContract] = &[
     GgmlAsrDecoderStateStreamContract::new(STATE_IDS.cross_attention, StateKind::CrossAttentionKv),
 ];
 
-type RuntimeKey = (PackContentKey, ExecutionLaneKey, Seq2SeqResidentCapacity);
+type RuntimeKey = (
+    PackContentKey,
+    ExecutionLaneKey,
+    Seq2SeqResidentCapacity,
+    Option<crate::StrongFileIdentity>,
+);
 type RuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<RuntimeKey, S2tPreparedRuntime>;
 type RuntimeCheckout = PinnedRuntimeActorCheckout<RuntimeKey, S2tPreparedRuntime>;
 
@@ -334,14 +343,107 @@ fn validate_block_stacks(
 }
 
 struct S2tPreparedRuntime {
+    graphs: S2tGraphs,
+    tokenizer: S2tTokenizer,
+}
+
+struct S2tGraphs {
     encoder: S2tEncoderGraphRuntime,
     decoder: S2tDecoderGraphRuntime,
-    tokenizer: S2tTokenizer,
+}
+
+impl S2tGraphs {
+    fn load(
+        preflight: &GgufRuntimeSourcePreflight,
+        metadata: S2tExecutionMetadata,
+        state: Seq2SeqDecoderState,
+        backend: GgmlCpuGraphBackend,
+    ) -> Result<Self, S2tExecutorError> {
+        validate_block_stacks(metadata, preflight.metadata())?;
+        let reader = build_runtime_tensor_reader_from_preflight(preflight)
+            .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
+        let enc_weights = load_s2t_encoder_weights(&reader, &metadata)
+            .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
+        let dec_weights =
+            load_s2t_decoder_weights(&reader, &metadata).map_err(S2tDecoderError::from)?;
+        let encoder = S2tEncoderGraphRuntime::new(&enc_weights, metadata, preflight, backend)
+            .map_err(|error| S2tExecutorError::Encoder(error.to_string()))?;
+        let mut decoder = S2tDecoderGraphRuntime::new(dec_weights, metadata, preflight, backend)?;
+        decoder.prepare_state(state)?;
+        Ok(Self { encoder, decoder })
+    }
+
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        self.encoder
+            .retained_system_memory_bytes()?
+            .checked_add(self.decoder.retained_system_memory_bytes()?)
+            .ok_or_else(|| "s2t graph byte count overflowed".to_string())
+    }
+
+    fn encode(
+        &mut self,
+        features: S2tFbankFeatures,
+        metadata: S2tExecutionMetadata,
+        expected_encoded: usize,
+        context: &crate::RequestExecutionContext,
+    ) -> Result<S2tEncoderOutput, S2tExecutorError> {
+        S2tExecutorError::canceled_if(context.is_canceled())?;
+        let encoded = self
+            .encoder
+            .encode(&features.data, features.n_frames)
+            .map_err(|error| {
+                if context.is_canceled() {
+                    S2tExecutorError::Canceled(Seq2SeqGreedyDecodeError::Canceled)
+                } else {
+                    S2tExecutorError::Encoder(error.to_string())
+                }
+            })?;
+        if encoded.frame_count != expected_encoded
+            || encoded.hidden_size != metadata.d_model
+            || encoded.frame_count.checked_mul(encoded.hidden_size) != Some(encoded.rows.len())
+        {
+            return Err(S2tExecutorError::EncoderShape);
+        }
+        Ok(encoded)
+    }
+
+    fn decode(
+        &mut self,
+        encoded: S2tEncoderOutput,
+        tokenizer: &S2tTokenizer,
+        state: Seq2SeqDecoderState,
+        context: &crate::RequestExecutionContext,
+        #[cfg(test)] capture_alignment: bool,
+    ) -> Result<S2tRunOutput, S2tExecutorError> {
+        S2tExecutorError::canceled_if(context.is_canceled())?;
+        #[cfg(test)]
+        {
+            self.decoder.capture_alignment = capture_alignment;
+        }
+        let decode = self.decoder.decode(
+            &encoded.rows,
+            encoded.frame_count,
+            state,
+            |tokens| {
+                tokenizer.decode_text_token_ids(tokens).map_err(|error| {
+                    Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+                        reason: error.to_string(),
+                    }
+                })
+            },
+            context,
+        )?;
+        S2tExecutorError::canceled_if(context.is_canceled())?;
+        Ok(S2tRunOutput {
+            decode,
+            #[cfg(test)]
+            alignment: self.decoder.alignment.take(),
+        })
+    }
 }
 
 struct S2tRuntimeMemoryQuote {
     allocation: SystemMemoryAllocationQuote,
-    tokenizer_bytes: u64,
     construction_headroom_bytes: u64,
 }
 
@@ -354,10 +456,9 @@ fn construction_peak_bytes(retained: u64, headroom: u64) -> Result<u64, S2tExecu
 fn runtime_system_memory_quote(
     preflight: &GgufRuntimeSourcePreflight,
     metadata: S2tExecutionMetadata,
+    tokenizer_bytes: u64,
 ) -> Result<S2tRuntimeMemoryQuote, S2tExecutorError> {
-    let quote_error = |error: String| S2tExecutorError::Prepare(error);
-    let tokenizer = tokenizer_btree_quote_bytes(preflight.metadata(), FAMILY)
-        .map_err(|error| quote_error(error.to_string()))?;
+    let quote_error = S2tExecutorError::Prepare;
     // Native tensor buffers and KV storage are separately admitted by ggml.
     // Bound the encoder handle and owned descriptor (including its heap
     // name/shape storage), not just the pointer bound to the backend tensor.
@@ -395,7 +496,7 @@ fn runtime_system_memory_quote(
         )
         .map_err(quote_error)?;
     retained
-        .add(tokenizer, "s2t tokenizer tables")
+        .add(tokenizer_bytes, "s2t tokenizer tables")
         .map_err(quote_error)?;
     let retained = retained.finish();
     let peak = construction_peak_bytes(retained, encoder_bytes)?;
@@ -410,7 +511,6 @@ fn runtime_system_memory_quote(
     .map_err(|error| quote_error(error.to_string()))?;
     Ok(S2tRuntimeMemoryQuote {
         allocation,
-        tokenizer_bytes: tokenizer,
         construction_headroom_bytes: encoder_bytes,
     })
 }
@@ -423,12 +523,14 @@ struct S2tRunOutput {
 
 #[derive(Clone)]
 pub(crate) struct S2tGgmlExecutor {
+    cpu_sessions: Arc<CpuSessions>,
     runtime_pool: Arc<RuntimePool>,
 }
 
 impl Default for S2tGgmlExecutor {
     fn default() -> Self {
         Self {
+            cpu_sessions: Arc::new(CpuSessions::default()),
             runtime_pool: Arc::new(RuntimePool::new(
                 "openasr-s2t-runtime-owner",
                 AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
@@ -448,66 +550,55 @@ impl S2tGgmlExecutor {
         metadata: S2tExecutionMetadata,
         state: Seq2SeqDecoderState,
         backend: GgmlCpuGraphBackend,
+        sealed: bool,
     ) -> Result<RuntimeCheckout, S2tExecutorError> {
+        let source = preflight.runtime_source();
         let key = (
-            PackContentKey::for_runtime_source(preflight.runtime_source()),
+            PackContentKey::for_runtime_source(source),
             current_execution_lane_key(backend),
             state.resident_capacity(),
+            sealed.then(|| source.strong_file_identity()),
         );
+        let build_key = key.clone();
+        let pool = Arc::clone(&self.runtime_pool);
         self.runtime_pool.checkout_or_try_build_with(
             key,
             || {
-                let quote = runtime_system_memory_quote(preflight, metadata)?;
+                let tokenizer_bytes = tokenizer_btree_quote_bytes(preflight.metadata(), FAMILY)
+                    .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
+                let quote = runtime_system_memory_quote(preflight, metadata, tokenizer_bytes)?;
                 Ok((quote.allocation.retained_bytes, (preflight.clone(), quote)))
             },
             move |(preflight, quote)| {
                 let S2tRuntimeMemoryQuote {
                     allocation,
-                    tokenizer_bytes,
                     construction_headroom_bytes,
                 } = quote;
                 match SystemMemoryOwner::try_allocate_transaction(allocation, || {
-                    validate_block_stacks(metadata, preflight.metadata())?;
-                    let reader = build_runtime_tensor_reader_from_preflight(&preflight)
-                        .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
                     let tokenizer = S2tTokenizer::from_metadata(preflight.metadata())
                         .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
-                    let enc_weights = load_s2t_encoder_weights(&reader, &metadata)
-                        .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
-                    let dec_weights = load_s2t_decoder_weights(&reader, &metadata)
-                        .map_err(S2tDecoderError::from)?;
-                    let encoder =
-                        S2tEncoderGraphRuntime::new(&enc_weights, metadata, &preflight, backend)
-                            .map_err(|error| S2tExecutorError::Encoder(error.to_string()))?;
-                    let mut decoder =
-                        S2tDecoderGraphRuntime::new(dec_weights, metadata, &preflight, backend)?;
-                    decoder.prepare_state(state)?;
-                    let mut retained = SystemMemoryCapacity::default();
-                    let encoder_bytes = encoder
-                        .retained_system_memory_bytes()
-                        .map_err(S2tExecutorError::Prepare)?;
-                    let decoder_bytes = decoder
-                        .retained_system_memory_bytes()
-                        .map_err(S2tExecutorError::Prepare)?;
-                    retained
-                        .add(encoder_bytes, "s2t encoder")
-                        .map_err(S2tExecutorError::Prepare)?;
-                    retained
-                        .add(decoder_bytes, "s2t decoder")
-                        .map_err(S2tExecutorError::Prepare)?;
-                    retained
-                        .add(tokenizer_bytes, "s2t tokenizer")
-                        .map_err(S2tExecutorError::Prepare)?;
-                    let retained = retained.finish();
+                    let graphs = S2tGraphs::load(&preflight, metadata, state, backend)?;
+                    if !sealed
+                        && (graphs.encoder.retains_source_mapping()
+                            || graphs.decoder.retains_source_mapping())
+                    {
+                        // Detach mapped owners before publication. Copied
+                        // device weights can still return to the legacy pool.
+                        pool.evict_where(|key| key == &build_key);
+                    }
+                    let retained = construction_peak_bytes(
+                        graphs
+                            .retained_system_memory_bytes()
+                            .map_err(S2tExecutorError::Prepare)?,
+                        tokenizer
+                            .retained_system_memory_bytes()
+                            .map_err(S2tExecutorError::Prepare)?,
+                    )?;
                     // Allocator capacities can differ from their logical shape. Use
                     // the same transient bound with the capacities measured above.
                     let peak = construction_peak_bytes(retained, construction_headroom_bytes)?;
                     Ok(SystemMemoryAllocationOutcome::new(
-                        S2tPreparedRuntime {
-                            encoder,
-                            decoder,
-                            tokenizer,
-                        },
+                        S2tPreparedRuntime { graphs, tokenizer },
                         peak,
                         retained,
                     ))
@@ -526,6 +617,7 @@ impl S2tGgmlExecutor {
     fn execute_audio(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
+        offline: bool,
         #[cfg(test)] capture_alignment: bool,
     ) -> Result<S2tRunOutput, S2tExecutorError> {
         if request.selected_family.adapter_id != S2T_GGML_ADAPTER_ID {
@@ -543,6 +635,9 @@ impl S2tGgmlExecutor {
             });
         }
         let preflight = request.runtime_source_preflight();
+        let sealed = is_sealed(preflight.runtime_source());
+        let demand = (offline && cpu_session::eligible(request, sealed))
+            .then(crate::models::native_execution_services::session::CpuSessionDemand::preparing);
         let metadata = parse_s2t_execution_metadata(preflight.metadata())?;
         let state = Seq2SeqDecoderState::from_request_state(&request.decoder_state, STATE_IDS)?;
         let (expected_features, expected_encoded) =
@@ -550,71 +645,65 @@ impl S2tGgmlExecutor {
         state
             .cross_attention
             .validate_exact_shape(StateKind::CrossAttentionKv, expected_encoded)?;
-        let S2tFbankFeatures {
-            data,
-            n_frames,
-            n_mels,
-        } = S2tFrontend::new().features_from_samples(&audio.samples_f32)?;
-        if n_frames != expected_features
-            || n_mels != metadata.n_mels
-            || n_frames.checked_mul(n_mels) != Some(data.len())
+        let features = S2tFrontend::new().features_from_samples(&audio.samples_f32)?;
+        if features.n_frames != expected_features
+            || features.n_mels != metadata.n_mels
+            || features.n_frames.checked_mul(features.n_mels) != Some(features.data.len())
         {
             return Err(S2tExecutorError::FeatureShape);
         }
         S2tExecutorError::canceled_if(context.is_canceled())?;
+        if let Some(demand) = demand {
+            use crate::models::native_execution_services::session::Stage;
+            let runtime = self.cpu_sessions.checkout(request, metadata, state)?;
+            drop(demand);
+            let encode_context = Arc::clone(&context);
+            let encoded = runtime.run(Stage::Encoder, move |runtime| {
+                runtime
+                    .graphs
+                    .encode(features, metadata, expected_encoded, &encode_context)
+            })??;
+            return runtime.run(Stage::Decoder, move |runtime| {
+                runtime.graphs.decode(
+                    encoded,
+                    &runtime.model.tokenizer,
+                    state,
+                    &context,
+                    #[cfg(test)]
+                    capture_alignment,
+                )
+            })?;
+        }
         let runtime = self.checkout_runtime(
             preflight,
             metadata,
             state,
             request.resolved_runtime.backend(),
+            sealed,
         )?;
         runtime.call_mut_fallible(move |runtime| {
-            S2tExecutorError::canceled_if(context.is_canceled())?;
-            let encoded = runtime.encoder.encode(&data, n_frames).map_err(|error| {
-                if context.is_canceled() {
-                    S2tExecutorError::Canceled(Seq2SeqGreedyDecodeError::Canceled)
-                } else {
-                    S2tExecutorError::Encoder(error.to_string())
-                }
-            })?;
-            if encoded.frame_count != expected_encoded
-                || encoded.hidden_size != metadata.d_model
-                || encoded.frame_count.checked_mul(encoded.hidden_size) != Some(encoded.rows.len())
-            {
-                return Err(S2tExecutorError::EncoderShape);
-            }
-            #[cfg(test)]
-            {
-                runtime.decoder.capture_alignment = capture_alignment;
-            }
-            let decode = runtime.decoder.decode(
-                &encoded.rows,
-                encoded.frame_count,
+            let encoded = runtime
+                .graphs
+                .encode(features, metadata, expected_encoded, &context)?;
+            runtime.graphs.decode(
+                encoded,
+                &runtime.tokenizer,
                 state,
-                |tokens| {
-                    runtime
-                        .tokenizer
-                        .decode_text_token_ids(tokens)
-                        .map_err(|error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                            reason: error.to_string(),
-                        })
-                },
                 &context,
-            )?;
-            Ok(S2tRunOutput {
-                decode,
                 #[cfg(test)]
-                alignment: runtime.decoder.alignment.take(),
-            })
+                capture_alignment,
+            )
         })?
     }
 
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
+        offline: bool,
     ) -> Result<GgmlAsrExecutionResult, S2tExecutorError> {
         let output = self.execute_audio(
             request,
+            offline,
             #[cfg(test)]
             false,
         )?;
@@ -636,7 +725,7 @@ impl S2tGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request).map_err(|error| {
+        self.execute_inner(request, false).map_err(|error| {
             error.into_execution_error(
                 S2T_STREAMING_EXECUTOR_ID,
                 request.selected_family.adapter_id,
@@ -675,7 +764,7 @@ impl GgmlAsrViewExecutor for S2tGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request).map_err(|error| {
+        self.execute_inner(request, true).map_err(|error| {
             error.into_execution_error(
                 S2T_EXECUTOR_COMPONENT_ID,
                 request.selected_family.adapter_id,
@@ -684,11 +773,13 @@ impl GgmlAsrViewExecutor for S2tGgmlExecutor {
     }
 
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu_sessions.evict(pack_content_id);
         self.runtime_pool
-            .evict_where(|(content, _, _)| content.pack_content_id == pack_content_id);
+            .evict_where(|(content, ..)| content.pack_content_id == pack_content_id);
     }
 
     fn unload_idle_state(&self) {
+        self.cpu_sessions.clear();
         self.runtime_pool.clear();
     }
 }
@@ -714,7 +805,7 @@ impl GgmlAsrStreamingExecutor for S2tGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        self.runtime_pool.clear();
+        GgmlAsrViewExecutor::unload_idle_state(self);
     }
 }
 
@@ -792,7 +883,8 @@ mod tests {
         let (_dir, preflight, metadata) = decoder_fixture(
             TinyGgufFixtureSpec::s2t_oasr_v1_runtime_ready("s2t-host-memory"),
         );
-        let memory = runtime_system_memory_quote(&preflight, metadata).unwrap();
+        let tokenizer_bytes = tokenizer_btree_quote_bytes(preflight.metadata(), FAMILY).unwrap();
+        let memory = runtime_system_memory_quote(&preflight, metadata, tokenizer_bytes).unwrap();
         assert_eq!(
             memory.allocation.peak_bytes - memory.allocation.retained_bytes,
             memory.construction_headroom_bytes,
@@ -939,7 +1031,7 @@ mod tests {
         let _lane = install_resolved_execution_lane(current_execution_lane_key(expected_backend));
         let executor = S2tGgmlExecutor::default();
         let output = executor
-            .execute_audio(&request, true)
+            .execute_audio(&request, true, true)
             .expect("run real S2T pipeline");
         let capture = output
             .alignment
