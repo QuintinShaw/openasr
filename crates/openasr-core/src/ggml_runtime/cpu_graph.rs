@@ -811,12 +811,8 @@ impl GgmlCpuGraphBackend {
     /// GPU-class backends (Metal and the generic discrete-GPU lane:
     /// HIP/CUDA/Vulkan), as opposed to the CPU backend.
     ///
-    /// These run the decode graph on a single GPU backend (no CPU-fallback
-    /// scheduler) and can build a fixed-span-KV decode graph once and reuse it
-    /// across tokens — each token re-encodes only the refreshed inputs. The CPU
-    /// compute path mis-recomputes such an in-place-KV reused graph (and so does
-    /// the multi-backend scheduler path, whose `sched_alloc_graph` drops the
-    /// per-token inputs), so both must rebuild every token instead.
+    /// This is a placement classification, not a graph reuse capability.
+    /// Only the resolved decode plan authorizes persistent KV writes.
     pub fn is_gpu_class(self) -> bool {
         matches!(self, Self::Metal | Self::Gpu)
     }
@@ -1349,6 +1345,18 @@ impl ResolvedFamilyRuntimeInput {
             ),
             ..self
         }
+    }
+
+    /// Only the qualified offline seq2seq plan can reuse CPU graphs. Keep the
+    /// provider default fresh: reuse also admits batch and device-only paths
+    /// that do not share this single-sequence KV contract. Unlike the LLM
+    /// specialization, preserve both compact and host-logit selection.
+    pub(crate) fn for_serial_cpu_seq2seq(mut self) -> Self {
+        if self.backend == GgmlCpuGraphBackend::Cpu {
+            self.decode_evidence.reuse = GgmlLaneReuseEvidence::validated();
+            self.reuse_mode = self.decode_evidence.reuse.mode();
+        }
+        self
     }
 
     /// Specialize a serial, resident-KV CPU decoder without authorizing reuse
@@ -16134,6 +16142,53 @@ mod tests {
     }
 
     #[test]
+    fn serial_cpu_seq2seq_preserves_selection_and_requires_every_reuse_proof() {
+        use super::{
+            GgmlDecodeLogitsConsumers, GgmlDecodeReuseMode, GgmlLaneEvidence::Unknown,
+            GgmlLaneReuseEvidence, RequestBackendPreference, ResolvedFamilyRuntimeInput,
+        };
+        let cpu = ResolvedFamilyRuntimeInput::resolve(
+            Some(RequestBackendPreference::CpuOnly),
+            AutoGpuPolicy::AllBackends,
+        );
+        for plan in [
+            cpu,
+            cpu.with_logits_consumers(GgmlDecodeLogitsConsumers::none().with_suppression(true)),
+        ] {
+            let serial = plan.for_serial_cpu_seq2seq();
+            assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::FreshGraph);
+            assert_eq!(serial.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
+            assert_eq!(serial.output_plan(), plan.output_plan());
+            assert_eq!(serial.output_contract(), plan.output_contract());
+        }
+        let proof = cpu.for_serial_cpu_seq2seq().decode_evidence.reuse;
+        for incomplete in [
+            GgmlLaneReuseEvidence {
+                persistent_input_refresh: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                persistent_output_refresh: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                reusable_kv_graph: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                scheduler_compatibility: Unknown,
+                ..proof
+            },
+            GgmlLaneReuseEvidence {
+                capture_compatibility: Unknown,
+                ..proof
+            },
+        ] {
+            assert_eq!(incomplete.mode(), GgmlDecodeReuseMode::FreshGraph);
+        }
+    }
+
+    #[test]
     fn decode_output_planner_is_explicit_and_fail_closed() {
         use super::{
             GgmlDecodeOutputContract, GgmlDecodeOutputPlan, GgmlLaneDecodeEvidence,
@@ -17781,6 +17836,11 @@ mod tests {
         let mut session = runner
             .start_persistent_graph_session_with_node_capacity(4_096)
             .expect("reuse-sized session must park the idle runner context");
+        assert_eq!(
+            session._context.mem_size(),
+            GgmlCpuGraphConfig::metadata_context_bytes(4_096),
+            "a smaller session must not inherit the oversized prefill arena"
+        );
         assert_eq!(
             runner.runner_graph_context_bytes_for_test(),
             0,

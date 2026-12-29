@@ -2701,6 +2701,83 @@ mod tests {
     }
 
     #[test]
+    fn serial_cpu_reuse_refreshes_resident_rows_and_masks_canceled_history() {
+        use crate::ggml_runtime::{
+            arm_thread_job_cancel_flag, disarm_thread_job_cancel_flag_if_current,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        for use_scheduler in [false, true] {
+            let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig {
+                use_scheduler,
+                ..GgmlCpuGraphConfig::conservative_default()
+            })
+            .unwrap();
+            let kv = allocate_zeroed_llm_resident_kv_arena(
+                &runner,
+                1,
+                2,
+                4,
+                1,
+                1,
+                "history",
+                LlmKvCacheSpec::DEFAULT,
+            )
+            .unwrap();
+            // Reuse the same storage after abort. A stale high-scoring row
+            // from the first request must not win the next request's softmax.
+            for request in 0..2 {
+                let mut session = runner
+                    .start_persistent_graph_session_with_node_capacity(64)
+                    .unwrap();
+                let graph = session.builder();
+                let src = graph.new_tensor_2d_f32(2, 1, "key").unwrap();
+                let row = graph.new_tensor_1d_i32(1, "position").unwrap();
+                let mask = graph.new_tensor_2d_f16(4, 1, "mask").unwrap();
+                for input in [src, row, mask] {
+                    graph.set_input(input).unwrap();
+                }
+                let keys = graph
+                    .set_kv_rows(kv.graph_tensors()[0].0, src, row)
+                    .unwrap();
+                let scores = graph.mul_mat(keys, src).unwrap();
+                let out = graph.soft_max_ext(scores, Some(mask), 1.0, 0.0).unwrap();
+                graph.set_output(out).unwrap();
+                graph.prepare_outputs_for_upload(&[out]).unwrap();
+                for (position, value) in [1.0, if request == 0 { 20.0 } else { 1.0 }]
+                    .into_iter()
+                    .enumerate()
+                {
+                    graph.set_f32_slice(src, &[value, 0.0], "key").unwrap();
+                    graph
+                        .set_i32_slice(row, &[position as i32], "position")
+                        .unwrap();
+                    let bits = build_fixed_kv_attention_mask_bits(4, position + 1).unwrap();
+                    graph.set_f16_bits_slice(mask, &bits, "mask").unwrap();
+                    let expected = match (request, position) {
+                        (_, 0) => [1., 0., 0., 0.],
+                        (0, _) => [0., 1., 0., 0.],
+                        _ => [0.5, 0.5, 0., 0.],
+                    };
+                    assert_eq!(graph.compute_output_f32(out, 4).unwrap(), expected);
+                }
+                if request == 0 {
+                    let cancel = Arc::new(AtomicBool::new(true));
+                    let previous = arm_thread_job_cancel_flag(Some(Arc::clone(&cancel)));
+                    let result = graph.compute_output_f32(out, 4);
+                    assert!(disarm_thread_job_cancel_flag_if_current(&cancel, previous));
+                    assert!(matches!(result, Err(GgmlCpuGraphError::Aborted)));
+                    assert!(session.is_poisoned());
+                }
+                assert_eq!(
+                    session.prepared_graph_capture_allowed_for_test(),
+                    Some(true)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn seq2seq_layer_stack_runs_layers_in_order() {
         let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
             .expect("cpu graph runner should initialize");

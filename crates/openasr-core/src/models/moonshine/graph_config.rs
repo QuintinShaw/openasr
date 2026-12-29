@@ -107,8 +107,8 @@ pub(crate) fn moonshine_decoder_graph_config_with_placement(
     placement: Option<ExecutionPlacement>,
 ) -> GgmlCpuGraphConfig {
     let mut config = moonshine_runtime_graph_config_with_scheduler_default(backend, None);
-    // Linux has no secondary CPU scheduler participants. Keep building fresh
-    // graphs but let the direct runner reuse its grow-to-fit step buffer.
+    // Linux has no secondary CPU scheduler participants. The direct runner
+    // supports both persistent token graphs and the fresh-step buffer pool.
     #[cfg(target_os = "linux")]
     if backend == GgmlCpuGraphBackend::Cpu
         && config.backend == GgmlCpuGraphBackend::Cpu
