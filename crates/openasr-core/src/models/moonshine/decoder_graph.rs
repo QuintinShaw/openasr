@@ -406,6 +406,13 @@ fn reuse_mode_allows_persistent_graph(reuse_mode: GgmlDecodeReuseMode) -> bool {
 }
 
 impl MoonshineDecoderGraphRuntime {
+    pub(super) const LAYER_BYTES: usize = size_of::<MoonshineDecoderLayerRuntime>();
+    pub(super) const CROSS_LAYER_BYTES: usize = size_of::<MoonshineCrossLayerRuntime>();
+
+    pub(super) fn layer_capacities(&self) -> (usize, usize) {
+        (self.layers.capacity(), self.cross_layers.capacity())
+    }
+
     fn supports_reusable_decode_graph(&self) -> bool {
         reuse_mode_allows_persistent_graph(self.reuse_mode)
     }
@@ -451,6 +458,10 @@ impl MoonshineDecoderGraphRuntime {
                 })
             }
         }
+    }
+
+    pub(super) fn warm_fresh_decoder(&self) -> bool {
+        self.reuse_mode == GgmlDecodeReuseMode::FreshGraph && self.resident_kv.is_some()
     }
 
     fn ensure_resident_self_kv_arena(&mut self) -> Result<(), MoonshineDecoderGraphError> {
@@ -683,7 +694,7 @@ impl MoonshineDecoderGraphRuntime {
         let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
         // Bind the per-layer 2-D linears (self/cross attn + ffn) zero-copy from the
         // mmap'd pack (native q8_0 [in,out]); the loader supplies them meta-only, so
-        // binding is mandatory. Only CPU consumes a native F32 embedding directly.
+        // binding is mandatory. Only CPU consumes a mapped embedding directly.
         let (loaded_weights, preflight) = match runtime_source {
             RuntimeWeightSource::Verified(preflight) => (
                 Some(
@@ -745,7 +756,10 @@ impl MoonshineDecoderGraphRuntime {
         let weight = &decoder_weights.embedding;
         let pack_embedding =
             preflight.filter(|source| super::weights::pack_f32_embedding(&source.tensor_index));
-        let embedding = if pack_embedding.is_some()
+        let session_q8 = weight.values.is_empty()
+            && preflight
+                .is_some_and(|source| super::weights::pack_q8_embedding(&source.tensor_index));
+        let embedding = if (pack_embedding.is_some() || session_q8)
             && backend == GgmlCpuGraphBackend::Cpu
             && runner.backend_kind() == GgmlCpuGraphBackend::Cpu
         {
@@ -754,12 +768,16 @@ impl MoonshineDecoderGraphRuntime {
                 .and_then(|ctx| {
                     ctx.tensor_with_layout(
                         &weight.name,
-                        crate::ggml_runtime::GgufWeightTensorElementType::F32.ggml_type(),
+                        if session_q8 {
+                            crate::ggml_runtime::GGML_TYPE_Q8_0
+                        } else {
+                            crate::ggml_runtime::GGML_TYPE_F32
+                        },
                         &[metadata.d_model as u64, metadata.vocab_size as u64],
                     )
                 })
                 .ok_or_else(|| MoonshineDecoderGraphError::GraphExecutionFailed {
-                    reason: "missing or incompatible F32 tied embedding".to_string(),
+                    reason: "missing or incompatible tied embedding".to_string(),
                 })?;
             TiedEmbedding::Loaded(tensor)
         } else {
@@ -3160,8 +3178,18 @@ mod tests {
         let path =
             PathBuf::from(std::env::var_os(MOONSHINE_BATCH_REAL_PACK_ENV).expect("pack path"));
         let preflight = read_runtime_source_preflight(&path);
-        let prepared = super::super::prepared_runtime::build_moonshine_prepared_runtime(&preflight)
-            .expect("prepared runtime");
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let session = super::super::ggml_executor::cpu::eligible(&preflight.runtime_source);
+        let model = session.then(|| super::super::ggml_executor::cpu::load(&preflight).unwrap());
+        let prepared =
+            super::super::prepared_runtime::prepare(&preflight, model).expect("prepared runtime");
+        if session {
+            assert!(prepared.decoder_weights.embedding.values.is_empty());
+        }
         let metadata = prepared.metadata;
         let backend = GgmlCpuGraphBackend::Cpu;
         let mut state = decoder_state(metadata, 32);
@@ -3182,6 +3210,9 @@ mod tests {
             .expect("CPU runtime")
         };
         let mut runtime = new_runtime();
+        if session {
+            assert!(matches!(runtime.embedding, TiedEmbedding::Loaded(_)));
+        }
         assert!(
             runtime
                 .cross_layers

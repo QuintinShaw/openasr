@@ -134,6 +134,12 @@ pub(crate) struct MoonshineEncoderGraphRuntime {
 }
 
 impl MoonshineEncoderGraphRuntime {
+    pub(super) const LAYER_BYTES: usize = size_of::<MoonshineEncoderLayerRuntime>();
+
+    pub(super) fn layer_capacity(&self) -> usize {
+        self.layers.capacity()
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         weights: &MoonshineEncoderWeights,

@@ -273,6 +273,7 @@ pub(crate) fn load_moonshine_encoder_weights(
 pub(crate) fn load_moonshine_decoder_weights(
     reader: &GgufTensorDataReader,
     metadata: MoonshineExecutionMetadata,
+    cpu_session: bool,
 ) -> Result<MoonshineDecoderWeights, MoonshineWeightLoadError> {
     let mut embedding = load_matrix_meta_only(
         reader,
@@ -280,7 +281,9 @@ pub(crate) fn load_moonshine_decoder_weights(
         metadata.d_model,
         metadata.vocab_size,
     )?;
-    if pack_f32_embedding(reader.tensor_index()) {
+    if pack_f32_embedding(reader.tensor_index())
+        || (cpu_session && pack_q8_embedding(reader.tensor_index()))
+    {
         // Preserve the copy path's checked storage width, element count and byte range.
         reader
             .weight_tensor_payload_by_name(&embedding.name)
@@ -406,6 +409,14 @@ fn load_any(
         dims,
         values,
     })
+}
+
+pub(super) fn pack_q8_embedding(index: &crate::GgufTensorIndex) -> bool {
+    cfg!(target_endian = "little")
+        && index.get("dec.emb.weight").is_some_and(|tensor| {
+            tensor.ggml_type == crate::ggml_runtime::GGML_TYPE_Q8_0
+                && tensor.offset_bytes.is_multiple_of(2)
+        })
 }
 
 pub(super) fn pack_f32_embedding(index: &crate::GgufTensorIndex) -> bool {
