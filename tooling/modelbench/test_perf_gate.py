@@ -644,7 +644,8 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
         c3 = json.loads(res3.stdout)
         self.assertEqual(c3["cross_model_protection"]["status"], "REQUIRED")
-        self.assertEqual(c3["cross_model_protection"]["models"], ["funasr-nano"])
+        self.assertIn("funasr-nano", c3["cross_model_protection"]["models"])
+        self.assertIn("firered-llm", c3["cross_model_protection"]["models"])
         self.assertIn("moss_transcribe_diarize", c3["cross_model_protection"]["unit_conformance_families"])
 
         # 4. Cohere-only change -> UNIT_CONFORMANCE_ONLY for cohere_v2, no LLM perf protection.
