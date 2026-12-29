@@ -179,7 +179,8 @@ pub(crate) fn greedy_decode_frames_with_limit(
         &mut emit_probabilities,
         0,
         &|| false,
-    )?;
+    )
+    .map_err(|e| e.to_string())?;
     let text = tokenizer.decode(&emitted)?;
     Ok(XasrGreedyDecodeResult {
         token_ids: emitted,
@@ -204,7 +205,7 @@ pub(crate) fn greedy_decode_frames_with_limit(
 /// The probability is computed only on emission (non-blank), so blank-only
 /// frames pay nothing extra.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn greedy_decode_frames_incremental(
+pub(super) fn greedy_decode_frames_incremental(
     encoder_frames: &[f32],
     frame_count: usize,
     encoder_dim: usize,
@@ -218,7 +219,7 @@ pub(crate) fn greedy_decode_frames_incremental(
     emit_probabilities: &mut Vec<f32>,
     frame_offset: usize,
     is_canceled: &dyn Fn() -> bool,
-) -> Result<usize, String> {
+) -> Result<usize, DecodeError> {
     let mut backend = HostXasrGreedyDecodeBackend::new(decoder, joiner);
     greedy_decode_frames_incremental_with_backend(
         encoder_frames,
@@ -236,8 +237,22 @@ pub(crate) fn greedy_decode_frames_incremental(
     )
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(super) enum DecodeError {
+    #[error("xasr transcription canceled")]
+    Canceled,
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for DecodeError {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeBackend>(
+pub(super) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeBackend>(
     encoder_frames: &[f32],
     frame_count: usize,
     encoder_dim: usize,
@@ -250,7 +265,7 @@ pub(crate) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeB
     emit_probabilities: &mut Vec<f32>,
     frame_offset: usize,
     is_canceled: &dyn Fn() -> bool,
-) -> Result<usize, String> {
+) -> Result<usize, DecodeError> {
     let expected = frame_count
         .checked_mul(encoder_dim)
         .ok_or_else(|| "xasr greedy encoder shape overflow".to_string())?;
@@ -258,7 +273,8 @@ pub(crate) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeB
         return Err(format!(
             "xasr greedy got {} encoder values, expected {expected}",
             encoder_frames.len()
-        ));
+        )
+        .into());
     }
     let start_len = emitted.len();
     let mut decoder_projection_valid = false;
@@ -268,9 +284,7 @@ pub(crate) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeB
         // each encoder-frame boundary in addition to the shared graph-abort
         // callback used by device graph execution.
         if is_canceled() {
-            return Err(format!(
-                "xasr-zipformer decode canceled at encoder frame {frame_idx}"
-            ));
+            return Err(DecodeError::Canceled);
         }
         let remaining_frames = frame_count - frame_idx;
         let remaining_values = &encoder_frames[frame_idx * encoder_dim..];
@@ -284,12 +298,16 @@ pub(crate) fn greedy_decode_frames_incremental_with_backend<B: XasrGreedyDecodeB
         let speculative_evidence = backend.take_selection_evidence();
         if speculative_blank_prefix_len.is_none() && speculative_evidence.is_some() {
             return Err(
-                "xasr backend produced selection evidence without a speculative result".to_string(),
+                "xasr backend produced selection evidence without a speculative result"
+                    .to_string()
+                    .into(),
             );
         }
         if let Some(blank_prefix_len) = speculative_blank_prefix_len {
             if blank_prefix_len > remaining_frames {
-                return Err("xasr speculative blank prefix exceeds remaining frames".to_string());
+                return Err("xasr speculative blank prefix exceeds remaining frames"
+                    .to_string()
+                    .into());
             }
             for output_index in 0..blank_prefix_len {
                 record_selection_receipt(speculative_evidence.as_ref(), output_index, blank_id);
@@ -484,7 +502,7 @@ mod tests {
             &|| true,
         )
         .expect_err("a canceled decode must fail closed");
-        assert!(error.contains("canceled"), "{error}");
+        assert!(matches!(error, super::DecodeError::Canceled));
         assert!(
             emitted.is_empty(),
             "cancel polling must remain frame-local and emit nothing"
@@ -600,7 +618,10 @@ mod tests {
         )
         .expect_err("speculative prefix beyond remaining frames must fail closed");
 
-        assert!(error.contains("exceeds remaining frames"), "{error}");
+        assert!(
+            error.to_string().contains("exceeds remaining frames"),
+            "{error}"
+        );
         assert!(emitted.is_empty());
     }
 

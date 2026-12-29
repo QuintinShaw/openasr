@@ -12,6 +12,8 @@ use super::runtime_contract::{
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum XasrWeightsError {
+    #[error("xasr weight loading canceled")]
+    Canceled,
     #[error("xasr-zipformer tensor read failed: {0}")]
     Read(#[from] GgufTensorDataReadError),
     #[error("xasr-zipformer tensor '{name}' has rank {rank}, expected {expected_rank}")]

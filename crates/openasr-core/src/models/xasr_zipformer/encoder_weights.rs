@@ -341,6 +341,9 @@ fn load_stack_weights(
     let dim = metadata.encoder_dims[stack];
     let mut layers = Vec::with_capacity(metadata.num_encoder_layers[stack]);
     for layer in 0..metadata.num_encoder_layers[stack] {
+        if crate::ggml_runtime::thread_job_cancel_requested() {
+            return Err(XasrWeightsError::Canceled);
+        }
         layers.push(load_layer_weights(
             reader, contract, metadata, stack, layer,
         )?);

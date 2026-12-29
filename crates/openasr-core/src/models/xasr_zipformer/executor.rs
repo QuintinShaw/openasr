@@ -16,10 +16,11 @@ use crate::models::ggml_asr_executor::{
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 
+use super::cpu_session::{CpuSessions, is_sealed};
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XASR_SAMPLE_RATE_HZ};
 use super::runtime::{
     XasrRuntimeActorPool, XasrZipformerPreparedRuntime, checkout_prepared_runtime,
-    new_runtime_actor_pool,
+    runtime_actor_pool,
 };
 use super::streaming_decoder::XasrIncrementalDecoder;
 
@@ -29,7 +30,7 @@ pub(crate) struct XasrZipformerTranscription {
     pub words: Vec<WordTimestamp>,
 }
 
-fn transcription_from_decode(
+pub(super) fn transcription_from_decode(
     runtime: &XasrZipformerPreparedRuntime,
     result: crate::models::xasr_zipformer::greedy::XasrGreedyDecodeResult,
     word_timestamps: bool,
@@ -121,7 +122,7 @@ fn transcribe_xasr_zipformer_pcm_cached(
         .map_err(|error| error.to_string())?
 }
 
-fn pcm_duration_seconds(samples: &[f32]) -> f32 {
+pub(super) fn pcm_duration_seconds(samples: &[f32]) -> f32 {
     samples.len() as f32 / 16_000.0_f32
 }
 
@@ -136,21 +137,48 @@ fn reject_xasr_phrase_bias(
 
 #[derive(Debug)]
 pub(crate) struct XasrZipformerGgmlExecutor {
+    cpu_sessions: CpuSessions,
     runtime_pool: XasrRuntimeActorPool,
+    // Legacy graph owners retain native file-backed tensor views even on GPU.
+    // A loose file may live for one request/stream, but never return idle.
+    transient_pool: XasrRuntimeActorPool,
 }
 
 impl Default for XasrZipformerGgmlExecutor {
     fn default() -> Self {
         Self {
-            runtime_pool: new_runtime_actor_pool(),
+            cpu_sessions: CpuSessions::default(),
+            runtime_pool: runtime_actor_pool(true),
+            transient_pool: runtime_actor_pool(false),
         }
     }
 }
 
 impl XasrZipformerGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
-        self.runtime_pool
-            .evict_where(|(key, _lane, _speculation)| key.pack_content_id == pack_content_id);
+        self.cpu_sessions.invalidate(Some(pack_content_id));
+        for pool in [&self.runtime_pool, &self.transient_pool] {
+            pool.evict_where(|(key, ..)| key.pack_content_id == pack_content_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cpu_sessions(&self) -> &CpuSessions {
+        &self.cpu_sessions
+    }
+
+    fn legacy_pool(&self, sealed: bool) -> &XasrRuntimeActorPool {
+        if sealed {
+            &self.runtime_pool
+        } else {
+            &self.transient_pool
+        }
+    }
+
+    fn clear_idle_state(&self) {
+        self.cpu_sessions.invalidate(None);
+        self.runtime_pool.clear();
+        self.transient_pool.clear();
     }
 }
 
@@ -201,21 +229,31 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
             .ok_or_else(|| {
                 fail("xasr request is missing its candidate-resolved execution lane".to_string())
             })?;
-        let output = transcribe_xasr_zipformer_pcm_cached(
-            &self.runtime_pool,
-            &request.prepared_audio.samples_f32,
-            preflight,
-            request.request_options.phrase_bias.as_ref(),
-            request.request_options.word_timestamps,
-            request.resolved_runtime.backend(),
-            execution_lane,
-            std::sync::Arc::clone(&request.execution_context.control),
-            request
-                .execution_context
-                .decode_work_progress_observer()
-                .cloned(),
-        )
-        .map_err(fail)?;
+        let snapshot = self.cpu_sessions.snapshot(preflight.runtime_source());
+        let sealed = is_sealed(preflight.runtime_source());
+        let output = if let Some(output) = self
+            .cpu_sessions
+            .transcribe(request, execution_lane, sealed, snapshot)
+            .map_err(fail)?
+        {
+            output
+        } else {
+            transcribe_xasr_zipformer_pcm_cached(
+                self.legacy_pool(sealed),
+                &request.prepared_audio.samples_f32,
+                preflight,
+                request.request_options.phrase_bias.as_ref(),
+                request.request_options.word_timestamps,
+                request.resolved_runtime.backend(),
+                execution_lane,
+                std::sync::Arc::clone(&request.execution_context.control),
+                request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned(),
+            )
+            .map_err(fail)?
+        };
         let duration = pcm_duration_seconds(&request.prepared_audio.samples_f32);
         Ok(GgmlAsrExecutionResult {
             transcription: Transcription::segment_if_nonempty(
@@ -227,6 +265,10 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
             carry_context: None,
             decode_truncation: None,
         })
+    }
+
+    fn unload_idle_state(&self) {
+        self.clear_idle_state();
     }
 }
 
@@ -264,7 +306,7 @@ impl GgmlAsrStreamingExecutor for XasrZipformerGgmlExecutor {
 
         let preflight = request.runtime_source_preflight();
         let runtime = checkout_prepared_runtime(
-            &self.runtime_pool,
+            self.legacy_pool(is_sealed(preflight.runtime_source())),
             preflight,
             request.resolved_runtime.backend(),
             &request.execution_lane,
@@ -293,10 +335,8 @@ impl GgmlAsrStreamingExecutor for XasrZipformerGgmlExecutor {
         Ok(Box::new(session))
     }
 
-    /// The executor-owned actor pool is the only X-ASR state resident outside
-    /// a live session, so idle unload must clear it explicitly.
     fn unload_idle_state(&self) {
-        self.runtime_pool.clear();
+        self.clear_idle_state();
     }
 }
 
