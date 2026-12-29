@@ -127,7 +127,7 @@ impl GraniteSpeechEncoderConfig {
     }
 }
 
-fn encoder_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
+pub(super) fn encoder_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
     const GRAPH_SIZE: usize = 16_384;
     crate::models::graph_runtime_config::apply_request_execution_placement(GgmlCpuGraphConfig {
         context_bytes: GgmlCpuGraphConfig::metadata_context_bytes(GRAPH_SIZE),

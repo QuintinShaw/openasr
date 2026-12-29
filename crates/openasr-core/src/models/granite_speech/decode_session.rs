@@ -281,7 +281,7 @@ const GRANITE_HOST_KV_RESOURCE_ID: &str = "granite-speech.decoder.host-self-kv";
 
 /// One allocation transaction for the complete CPU-path KV owner.
 ///
-/// Each layer is a fixed-length token-major `[position, kv_head, head_dim]`
+/// Each layer is a fixed-capacity token-major `[position, kv_head, head_dim]`
 /// array. The prefill graph emits that layout directly and every incremental
 /// graph writes exactly one row, so no history-sized staging allocation is
 /// ever needed after this owner commits.
@@ -293,6 +293,7 @@ struct GraniteHostKvState {
 
 impl GraniteHostKvState {
     fn try_allocate(
+        backend: GgmlCpuGraphBackend,
         num_layers: usize,
         max_positions: usize,
         kv_heads: usize,
@@ -309,8 +310,13 @@ impl GraniteHostKvState {
             reason: error.to_string(),
         })?;
         SystemMemoryOwner::try_allocate(quote, || {
-            let state =
-                Self::try_allocate_unadmitted(num_layers, max_positions, kv_heads, head_dim)?;
+            let state = Self::try_allocate_unadmitted(
+                backend,
+                num_layers,
+                max_positions,
+                kv_heads,
+                head_dim,
+            )?;
             let actual_bytes = state.actual_capacity_bytes()?;
             Ok(SystemMemoryAllocationOutcome::new(
                 state,
@@ -324,6 +330,7 @@ impl GraniteHostKvState {
     }
 
     fn try_allocate_unadmitted(
+        backend: GgmlCpuGraphBackend,
         num_layers: usize,
         max_positions: usize,
         kv_heads: usize,
@@ -345,7 +352,11 @@ impl GraniteHostKvState {
                 values
                     .try_reserve_exact(layer_len)
                     .map_err(|error| format!("granite host KV layer allocation failed: {error}"))?;
-                values.resize(layer_len, 0.0);
+                // Reserve and charge the full span, but on CPU only touch pages
+                // as rows become graph destinations. Never grow the allocation.
+                if backend != GgmlCpuGraphBackend::Cpu {
+                    values.resize(layer_len, 0.0);
+                }
                 layers.push(values);
             }
             Ok(layers)
@@ -770,6 +781,7 @@ impl GraniteSpeechDecodeSession {
         // this storage; no provisional SystemMemory gate is held while ggml
         // performs its own native-memory transaction.
         let mut host_kv = GraniteHostKvState::try_allocate(
+            self.runner.backend_kind(),
             self.config.num_layers,
             capacity.logical_positions(),
             self.config.num_kv_heads,
@@ -1536,10 +1548,14 @@ fn run_prefill_graph(
             .iter_mut()
             .zip(host_kv.v_history.iter_mut()),
     ) {
-        if k_history.len() < written_len || v_history.len() < written_len {
+        if k_history.capacity() < written_len || v_history.capacity() < written_len {
             return Err(GraniteSpeechDecoderError::Shape {
                 reason: "granite admitted host KV storage is smaller than prefill".to_string(),
             });
+        }
+        if k_history.len() < written_len {
+            k_history.resize(written_len, 0.0);
+            v_history.resize(written_len, 0.0);
         }
         destinations.push((*k_tap, &mut k_history[..written_len]));
         destinations.push((*v_tap, &mut v_history[..written_len]));
@@ -1927,7 +1943,7 @@ fn run_decode_step_graph(
         .k_history
         .iter()
         .chain(host_kv.v_history.iter())
-        .any(|history| history.len() < row_end)
+        .any(|history| history.len() < history_len || history.capacity() < row_end)
     {
         return Err(GraniteSpeechDecoderError::Shape {
             reason: "granite admitted host KV storage is smaller than decode step".to_string(),
@@ -2143,6 +2159,10 @@ fn run_decode_step_graph(
             .iter_mut()
             .zip(host_kv.v_history.iter_mut()),
     ) {
+        if k_history.len() < row_end {
+            k_history.resize(row_end, 0.0);
+            v_history.resize(row_end, 0.0);
+        }
         destinations.push((*k_tap, &mut k_history[history_len..row_end]));
         destinations.push((*v_tap, &mut v_history[history_len..row_end]));
     }
@@ -2390,6 +2410,15 @@ mod tests {
             "CPU must not allocate resident KV"
         );
         let host_kv = session.host_kv.as_ref().expect("CPU host KV owner");
+        let width = config.num_kv_heads * config.head_dim;
+        assert!(
+            host_kv
+                .k_history
+                .iter()
+                .chain(&host_kv.v_history)
+                .all(|rows| rows.len() == prompt.len() * width
+                    && rows.capacity() >= logical_positions * width)
+        );
         let k_allocations: Vec<(*const f32, usize)> = host_kv
             .k_history
             .iter()
@@ -2424,6 +2453,13 @@ mod tests {
             assert_bit_identical(step, &inc, &reference);
             assert_eq!(session.cached_positions(), prompt.len() + generated.len());
             let host_kv = session.host_kv.as_ref().expect("CPU host KV owner");
+            assert!(
+                host_kv
+                    .k_history
+                    .iter()
+                    .chain(&host_kv.v_history)
+                    .all(|rows| rows.len() == sequence.len() * width)
+            );
             assert_eq!(
                 host_kv
                     .k_history

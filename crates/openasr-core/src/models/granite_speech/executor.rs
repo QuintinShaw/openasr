@@ -40,9 +40,13 @@ use super::decode_session::{
     GraniteSpeechDecodeSession, GraniteSpeechKvCacheCapacity, GraniteSpeechKvCacheCapacityError,
 };
 use super::decoder_graph::GraniteSpeechDecoderConfig;
-use super::encoder_graph::{GraniteSpeechEncoderConfig, GraniteSpeechEncoderRuntime};
+use super::encoder_graph::{
+    GraniteSpeechEncoderConfig, GraniteSpeechEncoderRuntime, encoder_graph_config,
+};
 use super::prompt::{build_audio_prompt_token_ids, build_granite_speech_prompt_text};
-use super::qformer::{GraniteSpeechProjectorConfig, GraniteSpeechProjectorRuntime};
+use super::qformer::{
+    GraniteSpeechProjectorConfig, GraniteSpeechProjectorOutput, GraniteSpeechProjectorRuntime,
+};
 use super::runtime_contract::{
     parse_decoder_metadata, parse_encoder_metadata, parse_projector_metadata,
 };
@@ -68,10 +72,16 @@ use crate::models::ggml_asr_executor::{
 use crate::models::mapped_token_embedding::{
     MappedTokenEmbeddingTable, load_mapped_token_embedding_table_from_reader,
 };
+use crate::models::native_execution_services::session::{
+    CpuSessionDemand, Session, SessionPool, SessionRequest, Stage,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
+use crate::models::prepared_runtime_cache::{
+    PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
-use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeError;
+use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner,
@@ -79,7 +89,31 @@ use crate::models::system_memory_owner::{
 
 use crate::arch::{GRANITE_SPEECH_DECODE_POLICY_ID, GRANITE_SPEECH_GGML_ADAPTER_ID};
 
+#[path = "cpu_session.rs"]
+pub(super) mod cpu;
+
 const GRANITE_SPEECH_TOKEN_EMBEDDING: &str = "language_model.model.embed_tokens.weight";
+
+enum PreparedTokenizer {
+    Local(GraniteSpeechTokenizer),
+    Shared(PreparedRuntimeHandle<cpu::Model>),
+}
+
+impl PreparedTokenizer {
+    fn tokenizer(&self) -> &GraniteSpeechTokenizer {
+        match self {
+            Self::Local(tokenizer) => tokenizer,
+            Self::Shared(model) => &model.tokenizer,
+        }
+    }
+
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        match self {
+            Self::Local(tokenizer) => tokenizer.retained_system_memory_bytes(),
+            Self::Shared(_) => Ok(0), // Charged by the loaded model.
+        }
+    }
+}
 
 /// Everything granite-speech materializes from a pack that does NOT depend on
 /// the per-request audio, kept resident across requests: the keep-quantized
@@ -110,17 +144,19 @@ struct GraniteSpeechPreparedRuntime {
     encoder_config: GraniteSpeechEncoderConfig,
     projector_config: GraniteSpeechProjectorConfig,
     decoder_config: GraniteSpeechDecoderConfig,
-    tokenizer: GraniteSpeechTokenizer,
     encoder: GraniteSpeechEncoderRuntime,
     projector: GraniteSpeechProjectorRuntime,
     session: GraniteSpeechDecodeSession,
     embed_table: MappedTokenEmbeddingTable,
+    // Drop on-owner graph state before releasing the shared model handle.
+    tokenizer: PreparedTokenizer,
 }
 
 impl GraniteSpeechPreparedRuntime {
     fn quoted_system_memory_bytes(
         preflight: &GgufRuntimeSourcePreflight,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
+        local_tokenizer: bool,
     ) -> Result<(u64, u64), GraniteSpeechGgmlExecutorError> {
         let metadata = &preflight.metadata;
         let encoder_config = parse_encoder_metadata(metadata).map_err(|error| {
@@ -138,12 +174,15 @@ impl GraniteSpeechPreparedRuntime {
                 reason: error.to_string(),
             }
         })?;
-        let tokenizer_retained = GraniteSpeechTokenizer::quoted_retained_system_memory_bytes(
-            metadata,
-        )
-        .map_err(|error| GraniteSpeechGgmlExecutorError::TokenizerFailed {
-            reason: error.to_string(),
-        })?;
+        let tokenizer_retained = if local_tokenizer {
+            GraniteSpeechTokenizer::quoted_retained_system_memory_bytes(metadata).map_err(
+                |error| GraniteSpeechGgmlExecutorError::TokenizerFailed {
+                    reason: error.to_string(),
+                },
+            )?
+        } else {
+            0
+        };
         let reader = build_runtime_tensor_reader_from_preflight(preflight).map_err(|error| {
             GraniteSpeechGgmlExecutorError::DecodeFailed {
                 reason: error.to_string(),
@@ -256,6 +295,7 @@ impl GraniteSpeechPreparedRuntime {
         backend: GgmlCpuGraphBackend,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
         reuse_mode: GgmlDecodeReuseMode,
+        model: Option<PreparedRuntimeHandle<cpu::Model>>,
     ) -> Result<Self, GraniteSpeechGgmlExecutorError> {
         let metadata = &preflight.metadata;
         let encoder_config = parse_encoder_metadata(metadata).map_err(|error| {
@@ -273,11 +313,16 @@ impl GraniteSpeechPreparedRuntime {
                 reason: error.to_string(),
             }
         })?;
-        let tokenizer = GraniteSpeechTokenizer::from_gguf_metadata(metadata).map_err(|error| {
-            GraniteSpeechGgmlExecutorError::TokenizerFailed {
-                reason: error.to_string(),
-            }
-        })?;
+        let tokenizer = match model {
+            Some(model) => PreparedTokenizer::Shared(model),
+            None => PreparedTokenizer::Local(
+                GraniteSpeechTokenizer::from_gguf_metadata(metadata).map_err(|error| {
+                    GraniteSpeechGgmlExecutorError::TokenizerFailed {
+                        reason: error.to_string(),
+                    }
+                })?,
+            ),
+        };
         // Keep the vocabulary matrix in its already-open file mapping. Prompt
         // assembly gathers its handful of text rows in one batch; incremental
         // decode gathers exactly one row per generated token.
@@ -373,6 +418,15 @@ type GraniteSpeechPreparedRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
 type GraniteSpeechPreparedRuntimeActor =
     PinnedRuntimeActorCheckout<GraniteSpeechPreparedRuntimeCacheKey, GraniteSpeechPreparedRuntime>;
 
+// KV capacity is validated/reset per request, not baked into the reusable
+// shell. Reuse mode is baked in; distinct admitted files also cannot share it.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct GraniteSpeechCpuSessionKey {
+    runtime: GraniteSpeechPreparedRuntimeCacheKey,
+    file: crate::StrongFileIdentity,
+    reuse: GgmlDecodeReuseMode,
+}
+
 const GRANITE_SPEECH_EXECUTOR_ID: &str = crate::arch::GRANITE_SPEECH_EXECUTOR_COMPONENT_ID;
 /// Greedy decode stop token (`<|end_of_text|>` in the packed GPT-2 BPE
 /// table). Shared with the runtime contract validator, which fails closed on
@@ -450,6 +504,8 @@ const GRANITE_SPEECH_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
 #[derive(Clone)]
 pub(crate) struct GraniteSpeechGgmlExecutor {
     prepared_runtimes: Arc<GraniteSpeechPreparedRuntimePool>,
+    cpu_sessions: Arc<SessionPool<GraniteSpeechCpuSessionKey, GraniteSpeechPreparedRuntime>>,
+    cpu_models: Arc<PreparedRuntimeCache<cpu::Model>>,
 }
 
 impl std::fmt::Debug for GraniteSpeechGgmlExecutor {
@@ -462,15 +518,18 @@ impl std::fmt::Debug for GraniteSpeechGgmlExecutor {
 
 impl Default for GraniteSpeechGgmlExecutor {
     fn default() -> Self {
+        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+            GRANITE_SPEECH_RUNTIME_MAX_IDLE_ENTRIES,
+            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+            GRANITE_SPEECH_RUNTIME_MAX_INSTANCES_PER_KEY,
+        );
         Self {
             prepared_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-granite-speech-runtime-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                    GRANITE_SPEECH_RUNTIME_MAX_IDLE_ENTRIES,
-                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    GRANITE_SPEECH_RUNTIME_MAX_INSTANCES_PER_KEY,
-                ),
+                limits,
             )),
+            cpu_sessions: Arc::new(SessionPool::new("openasr-granite-speech-cpu", limits)),
+            cpu_models: Arc::default(),
         }
     }
 }
@@ -507,6 +566,7 @@ impl GraniteSpeechGgmlExecutor {
                     GraniteSpeechPreparedRuntime::quoted_system_memory_bytes(
                         &quote_preflight,
                         greedy_step_output_mode,
+                        true,
                     )?;
                 let quote = SystemMemoryAllocationQuote::new(
                     format!("granite-speech-runtime:{content_id}"),
@@ -522,6 +582,7 @@ impl GraniteSpeechGgmlExecutor {
                     backend,
                     greedy_step_output_mode,
                     reuse_mode,
+                    None,
                 )?;
                 let retained = prepared.retained_system_memory_bytes()?;
                 let peak = retained
@@ -544,18 +605,103 @@ impl GraniteSpeechGgmlExecutor {
         )
     }
 
+    fn checkout_cpu_session(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        output_mode: DeviceGreedyStepOutputMode,
+    ) -> Result<
+        Session<GraniteSpeechCpuSessionKey, GraniteSpeechPreparedRuntime>,
+        GraniteSpeechGgmlExecutorError,
+    > {
+        let control = &request.execution_context.control;
+        cpu::check_cancel(control)?;
+        let preflight = request.runtime_source_preflight();
+        let source = &preflight.runtime_source;
+        let backend = GgmlCpuGraphBackend::Cpu;
+        let model = self.cpu_models.get_or_try_insert_with(
+            source,
+            PreparedRuntimeQuoteContext {
+                model_architecture: request.selected_family.model_architecture,
+                metadata: &preflight.metadata,
+                tensor_index: &preflight.tensor_index,
+                backend,
+            },
+            || cpu::Model::load(preflight),
+            || capacity_error("granite-speech model cache unavailable"),
+            |error| capacity_error(error.to_string()),
+        )?;
+        let reuse_mode = request.resolved_runtime.reuse_mode();
+        let key = GraniteSpeechCpuSessionKey {
+            runtime: (
+                PackContentKey::for_runtime_source(source),
+                current_execution_lane_key(backend),
+                output_mode,
+                request.resolved_runtime.output_plan(),
+            ),
+            file: source.strong_file_identity(),
+            reuse: reuse_mode,
+        };
+        let build_model = Arc::clone(&model);
+        self.cpu_sessions.checkout_session(
+            key,
+            SessionRequest {
+                content_id: source.content_id(),
+                control,
+                cpu: Some([
+                    encoder_graph_config(backend),
+                    super::decode_session::decoder_graph_config(backend),
+                ]),
+                max_sessions: GRANITE_SPEECH_RUNTIME_MAX_INSTANCES_PER_KEY,
+            },
+            || {
+                let (peak, retained) = GraniteSpeechPreparedRuntime::quoted_system_memory_bytes(
+                    &model.loaded.preflight,
+                    output_mode,
+                    false,
+                )?;
+                SystemMemoryAllocationQuote::new(
+                    format!("granite-speech-cpu-session:{}", source.content_id()),
+                    peak,
+                    retained,
+                )
+                .map_err(|error| capacity_error(error.to_string()))
+            },
+            move || {
+                GraniteSpeechPreparedRuntime::build(
+                    &build_model.loaded.preflight,
+                    backend,
+                    output_mode,
+                    reuse_mode,
+                    Some(Arc::clone(&build_model)),
+                )
+            },
+            |state| {
+                state
+                    .retained_system_memory_bytes()
+                    .map_err(|error| error.to_string())
+            },
+            Self::map_actor_error,
+        )
+    }
+
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         self.prepared_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
+        self.cpu_sessions
+            .evict_where(|key| key.runtime.0.pack_content_id == pack_content_id);
+        self.cpu_models.evict_content_id(pack_content_id);
     }
 
     fn clear_runtime_actors(&self) {
         self.prepared_runtimes.clear();
+        self.cpu_sessions.clear();
+        self.cpu_models.clear();
     }
 
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
+        offline: bool,
     ) -> Result<GgmlAsrExecutionResult, GraniteSpeechGgmlExecutorError> {
         if request.selected_family.adapter_id != GRANITE_SPEECH_GGML_ADAPTER_ID {
             return Err(GraniteSpeechGgmlExecutorError::AdapterMismatch {
@@ -564,6 +710,11 @@ impl GraniteSpeechGgmlExecutor {
             });
         }
 
+        let backend = request.resolved_runtime.backend();
+        let demand = (offline && cpu::eligible(request)).then(CpuSessionDemand::preparing);
+        if demand.is_some() {
+            cpu::check_cancel(&request.execution_context.control)?;
+        }
         let preflight = request.runtime_source_preflight();
         let samples = downmix_prepared_audio(&request.prepared_audio);
         // Duration gate before any frontend / encoder / projector work: the
@@ -578,7 +729,6 @@ impl GraniteSpeechGgmlExecutor {
                 reason: error.to_string(),
             }
         })?;
-        let backend = request.resolved_runtime.backend();
         let greedy_step_output_mode =
             device_greedy_step_output_mode_for_resolved_runtime(request.resolved_runtime);
         // KWB (keyword-list biasing): the model's own documented prompt
@@ -593,13 +743,6 @@ impl GraniteSpeechGgmlExecutor {
                 capacity.validate_hard_cap(super::capacity::GRANITE_SPEECH_DECODER_MAX_POSITIONS)
             })
             .map_err(|source| GraniteSpeechGgmlExecutorError::DecoderStateCapacity { source })?;
-        let actor = self.checkout_prepared_runtime(
-            preflight,
-            backend,
-            greedy_step_output_mode,
-            request.resolved_runtime.reuse_mode(),
-            request.resolved_runtime.output_plan(),
-        )?;
         let control = Arc::clone(&request.execution_context.control);
         let decode_work_progress = request
             .execution_context
@@ -609,107 +752,134 @@ impl GraniteSpeechGgmlExecutor {
             .execution_context
             .unstable_decode_text_observer()
             .cloned();
-        let result = actor
-            .call_mut(move |prepared| {
-                let decode_result = (|| {
-                    let encoder_result =
-                        prepared
-                            .encoder
-                            .encode(&prepared.encoder_config, &features, frames, false);
-                    let encoder_release = prepared.encoder.release_transient_compute_memory();
-                    let encoder_output = match (encoder_result, encoder_release) {
-                        (Ok(output), Ok(())) => output,
-                        (Err(error), _) | (Ok(_), Err(error)) => {
-                            return Err(GraniteSpeechGgmlExecutorError::EncoderFailed {
-                                reason: error.to_string(),
-                            });
-                        }
-                    };
-                    let projector_result = prepared.projector.project(
-                        &prepared.projector_config,
-                        &encoder_output.encoder_out,
-                        encoder_output.frames,
-                    );
-                    let projector_release = prepared.projector.release_transient_compute_memory();
-                    let projector_output = match (projector_result, projector_release) {
-                        (Ok(output), Ok(())) => output,
-                        (Err(error), _) | (Ok(_), Err(error)) => {
-                            return Err(GraniteSpeechGgmlExecutorError::ProjectorFailed {
-                                reason: error.to_string(),
-                            });
-                        }
-                    };
-                    let prompt_token_ids = build_audio_prompt_token_ids(
-                        &prepared.tokenizer,
-                        &prompt_text,
-                        projector_output.tokens,
-                    )
-                    .map_err(|error| {
-                        GraniteSpeechGgmlExecutorError::PromptFailed {
+        let encode = move |prepared: &mut GraniteSpeechPreparedRuntime| {
+            let encoder_result =
+                prepared
+                    .encoder
+                    .encode(&prepared.encoder_config, &features, frames, false);
+            let encoder_release = prepared.encoder.release_transient_compute_memory();
+            let encoder_output = match (encoder_result, encoder_release) {
+                (Ok(output), Ok(())) => output,
+                (Err(error), _) | (Ok(_), Err(error)) => {
+                    return Err(GraniteSpeechGgmlExecutorError::EncoderFailed {
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            let projector_result = prepared.projector.project(
+                &prepared.projector_config,
+                &encoder_output.encoder_out,
+                encoder_output.frames,
+            );
+            let projector_release = prepared.projector.release_transient_compute_memory();
+            let projector_output = match (projector_result, projector_release) {
+                (Ok(output), Ok(())) => output,
+                (Err(error), _) | (Ok(_), Err(error)) => {
+                    return Err(GraniteSpeechGgmlExecutorError::ProjectorFailed {
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            Ok(projector_output)
+        };
+        let decode =
+            move |prepared: &mut GraniteSpeechPreparedRuntime,
+                  projector_output: GraniteSpeechProjectorOutput|
+                  -> Result<Seq2SeqGreedyDecodeResult, GraniteSpeechGgmlExecutorError> {
+                let tokenizer = prepared.tokenizer.tokenizer();
+                let prompt_token_ids =
+                    build_audio_prompt_token_ids(tokenizer, &prompt_text, projector_output.tokens)
+                        .map_err(|error| GraniteSpeechGgmlExecutorError::PromptFailed {
                             reason: error.to_string(),
+                        })?;
+                let measured_positions =
+                    crate::capacity::topology::causal_prefix_positions_with_context_cap(
+                        super::capacity::GRANITE_SPEECH_SELF_KV_STATE_ID,
+                        prompt_token_ids.len(),
+                        GRANITE_SPEECH_MAX_GENERATED_TOKENS,
+                        super::capacity::GRANITE_SPEECH_DECODER_MAX_POSITIONS,
+                    )
+                    .map_err(|_| {
+                        GraniteSpeechGgmlExecutorError::DecoderStateCapacity {
+                            source: GraniteSpeechKvCacheCapacityError::LogicalPositionOverflow,
                         }
                     })?;
-                    let measured_positions =
-                        crate::capacity::topology::causal_prefix_positions_with_context_cap(
-                            super::capacity::GRANITE_SPEECH_SELF_KV_STATE_ID,
-                            prompt_token_ids.len(),
-                            GRANITE_SPEECH_MAX_GENERATED_TOKENS,
-                            super::capacity::GRANITE_SPEECH_DECODER_MAX_POSITIONS,
-                        )
-                        .map_err(|_| {
-                            GraniteSpeechGgmlExecutorError::DecoderStateCapacity {
-                                source: GraniteSpeechKvCacheCapacityError::LogicalPositionOverflow,
+                let kv_capacity = kv_capacity
+                    .validate_measured_logical_positions(measured_positions)
+                    .map_err(
+                        |source| GraniteSpeechGgmlExecutorError::DecoderStateCapacity { source },
+                    )?;
+                let decode_config = BuiltinSeq2SeqDecodePolicyConfigInput {
+                    initial_prompt_tokens: prompt_token_ids.clone(),
+                    eot_token_id: GRANITE_SPEECH_EOT_TOKEN_ID,
+                    vocab_size: prepared.decoder_config.vocab_size,
+                    max_generated_tokens: GRANITE_SPEECH_MAX_GENERATED_TOKENS,
+                };
+                let decode_text_token_ids =
+                    |token_ids: &[u32]| -> Result<String, Seq2SeqGreedyDecodeError> {
+                        tokenizer.decode_text_token_ids(token_ids).map_err(|error| {
+                            Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
+                                reason: error.to_string(),
                             }
-                        })?;
-                    let kv_capacity =
-                        kv_capacity
-                            .validate_measured_logical_positions(measured_positions)
-                            .map_err(|source| {
-                                GraniteSpeechGgmlExecutorError::DecoderStateCapacity { source }
-                            })?;
-                    let decode_config = BuiltinSeq2SeqDecodePolicyConfigInput {
-                        initial_prompt_tokens: prompt_token_ids.clone(),
-                        eot_token_id: GRANITE_SPEECH_EOT_TOKEN_ID,
-                        vocab_size: prepared.decoder_config.vocab_size,
-                        max_generated_tokens: GRANITE_SPEECH_MAX_GENERATED_TOKENS,
+                        })
                     };
-                    let decode_text_token_ids =
-                        |token_ids: &[u32]| -> Result<String, Seq2SeqGreedyDecodeError> {
-                            prepared
-                                .tokenizer
-                                .decode_text_token_ids(token_ids)
-                                .map_err(|error| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                                    reason: error.to_string(),
-                                })
-                        };
-                    let mut step_executor = GraniteSpeechResidentAudioDecodeStepExecutor::new(
-                        &mut prepared.session,
-                        &prepared.embed_table,
-                        prompt_token_ids,
-                        projector_output.projected,
-                        kv_capacity,
-                    );
-                    run_builtin_seq2seq_decode_policy(
-                        GRANITE_SPEECH_DECODE_POLICY_ID,
-                        &decode_config,
-                        &(),
-                        None,
-                        &mut step_executor,
-                        &decode_text_token_ids,
-                        &control,
-                        decode_work_progress.as_ref(),
-                        unstable_decode_text.as_ref(),
-                    )
-                    .map_err(|error| {
-                        GraniteSpeechGgmlExecutorError::DecodeFailed {
-                            reason: error.to_string(),
-                        }
-                    })
-                })();
-                prepared.session.release_session_scoped_buffers();
-                decode_result
-            })
-            .map_err(Self::map_actor_error)??;
+                let mut step_executor = GraniteSpeechResidentAudioDecodeStepExecutor::new(
+                    &mut prepared.session,
+                    &prepared.embed_table,
+                    prompt_token_ids,
+                    projector_output.projected,
+                    kv_capacity,
+                );
+                run_builtin_seq2seq_decode_policy(
+                    GRANITE_SPEECH_DECODE_POLICY_ID,
+                    &decode_config,
+                    &(),
+                    None,
+                    &mut step_executor,
+                    &decode_text_token_ids,
+                    &control,
+                    decode_work_progress.as_ref(),
+                    unstable_decode_text.as_ref(),
+                )
+                .map_err(|error| GraniteSpeechGgmlExecutorError::DecodeFailed {
+                    reason: error.to_string(),
+                })
+            };
+        let result = if let Some(demand) = demand {
+            let session = self.checkout_cpu_session(request, greedy_step_output_mode)?;
+            drop(demand);
+            let control = Arc::clone(&request.execution_context.control);
+            let projector_output = session
+                .run(Stage::Encoder, move |prepared| {
+                    cpu::check_cancel(&control)?;
+                    encode(prepared)
+                })
+                .map_err(Self::map_actor_error)??;
+            let control = Arc::clone(&request.execution_context.control);
+            session
+                .run(Stage::Decoder, move |prepared| {
+                    cpu::check_cancel(&control)?;
+                    let result = decode(prepared, projector_output);
+                    prepared.session.release_session_scoped_buffers();
+                    result
+                })
+                .map_err(Self::map_actor_error)??
+        } else {
+            let actor = self.checkout_prepared_runtime(
+                preflight,
+                backend,
+                greedy_step_output_mode,
+                request.resolved_runtime.reuse_mode(),
+                request.resolved_runtime.output_plan(),
+            )?;
+            actor
+                .call_mut(move |prepared| {
+                    let result = encode(prepared).and_then(|output| decode(prepared, output));
+                    prepared.session.release_session_scoped_buffers();
+                    result
+                })
+                .map_err(Self::map_actor_error)??
+        };
         let audio_duration_seconds = request.prepared_audio.samples_f32.len() as f32
             / request.prepared_audio.sample_rate_hz.max(1) as f32;
         Ok(GgmlAsrExecutionResult {
@@ -776,7 +946,7 @@ impl GgmlAsrViewExecutor for GraniteSpeechGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, true)
             .map_err(|error| granite_speech_execute_error_to_ggml(self, error, request))
     }
 
@@ -817,7 +987,7 @@ impl GraniteSpeechGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, false)
             .map_err(|error| granite_speech_execute_error_to_ggml(self, error, request))
     }
 }
@@ -881,6 +1051,32 @@ mod tests {
             GgmlDecodeOutputPlan::NativeFirstMaxToken,
         );
         assert_ne!(full_logits, compact);
+    }
+
+    #[test]
+    fn cpu_session_cache_isolates_open_files_and_runner_reuse_modes() {
+        let key = GraniteSpeechCpuSessionKey {
+            runtime: (
+                PackContentKey::new("sha256:granite-speech-session-fixture"),
+                current_execution_lane_key(GgmlCpuGraphBackend::Cpu),
+                DeviceGreedyStepOutputMode::FullLogits,
+                GgmlDecodeOutputPlan::FullLogits,
+            ),
+            file: crate::StrongFileIdentity::test_fixture(1),
+            reuse: GgmlDecodeReuseMode::FreshGraph,
+        };
+        let other_file = GraniteSpeechCpuSessionKey {
+            file: crate::StrongFileIdentity::test_fixture(2),
+            ..key.clone()
+        };
+        let other_reuse = GraniteSpeechCpuSessionKey {
+            reuse: GgmlDecodeReuseMode::ReusableGraph,
+            ..key.clone()
+        };
+        assert_eq!(key.runtime, other_file.runtime);
+        assert_eq!(key.runtime, other_reuse.runtime);
+        assert_ne!(key, other_file);
+        assert_ne!(key, other_reuse);
     }
 
     /// Points at a real converted granite-speech `.oasr` pack via
@@ -1116,7 +1312,12 @@ mod tests {
         let first_text = transcribe();
         let first = backend.execution_services().runtime_receipts().snapshot();
         let second_text = transcribe();
-        backend.assert_fixture_actor_reused("openasr-granite-speech-runtime-owner", &first);
+        let pool = if cpu::eligible(&request) {
+            "openasr-granite-speech-cpu"
+        } else {
+            "openasr-granite-speech-runtime-owner"
+        };
+        backend.assert_fixture_actor_reused(pool, &first);
         (first_text, second_text)
     }
 

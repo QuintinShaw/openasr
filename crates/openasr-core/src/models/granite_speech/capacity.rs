@@ -249,28 +249,46 @@ pub(crate) fn plan_granite_speech_decoder_state(
                 reason: error.to_string(),
             }
         })?;
-    let tokenizer = super::tokenizer::GraniteSpeechTokenizer::from_gguf_metadata(metadata)
-        .map_err(
-            |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+    // Planning precedes session checkout. Reuse only the exact count from a
+    // successful default-prompt tokenization, never a keyword-dependent size.
+    let cached = if input.backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+        && input.request_options.phrase_bias.is_none()
+    {
+        super::executor::cpu::qualified_source(&input.preflight.runtime_source)
+    } else {
+        None
+    };
+    let fixed_prompt_tokens = if let Some(&count) = cached.and_then(std::sync::OnceLock::get) {
+        count
+    } else {
+        let tokenizer = super::tokenizer::GraniteSpeechTokenizer::from_gguf_metadata(metadata)
+            .map_err(
+                |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                    family,
+                    reason: error.to_string(),
+                },
+            )?;
+        let prompt_text = super::prompt::build_granite_speech_prompt_text(
+            input.request_options.phrase_bias.as_ref(),
+        );
+        let one_audio_prompt =
+            super::prompt::build_audio_prompt_token_ids(&tokenizer, &prompt_text, 1).map_err(
+                |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                    family,
+                    reason: error.to_string(),
+                },
+            )?;
+        let count = one_audio_prompt.len().checked_sub(1).ok_or_else(|| {
+            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
                 family,
-                reason: error.to_string(),
-            },
-        )?;
-    let prompt_text =
-        super::prompt::build_granite_speech_prompt_text(input.request_options.phrase_bias.as_ref());
-    let one_audio_prompt = super::prompt::build_audio_prompt_token_ids(&tokenizer, &prompt_text, 1)
-        .map_err(
-            |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            },
-        )?;
-    let fixed_prompt_tokens = one_audio_prompt.len().checked_sub(1).ok_or_else(|| {
-        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: "granite prompt did not contain its one dummy audio token".to_string(),
+                reason: "granite prompt did not contain its one dummy audio token".to_string(),
+            }
+        })?;
+        if let Some(slot) = cached {
+            let _ = slot.set(count);
         }
-    })?;
+        count
+    };
     let residence = match input.backend {
         crate::ggml_runtime::GgmlCpuGraphBackend::Cpu => GraniteSpeechKvResidence::Host,
         crate::ggml_runtime::GgmlCpuGraphBackend::Metal
