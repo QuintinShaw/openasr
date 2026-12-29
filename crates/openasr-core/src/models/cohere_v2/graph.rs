@@ -28,6 +28,29 @@ impl<'a> Ops<'_, 'a> {
             })
     }
 
+    // The first projection reads a single input channel and the next
+    // convolution is depthwise. Keep half the full-resolution activation
+    // live at a time and join after downsampling, before channels mix.
+    fn cpu_subsample(&self, input: Tensor<'a>) -> Result<Tensor<'a>> {
+        let g = self.g;
+        let half = |start: usize| -> Result<_> {
+            const N: usize = 128;
+            let kernel = |name| {
+                let w = g.view_1d(self.w(name)?, 9 * N, start * 9 * size_of::<u16>())?;
+                g.reshape_4d(w, 3, 3, 1, N)
+            };
+            let bias = |name| {
+                let b = g.view_1d(self.w(name)?, N, start * size_of::<f32>())?;
+                g.reshape_4d(b, 1, 1, N, 1)
+            };
+            let x = g.conv_2d(kernel("enc.pre.conv.0.weight")?, input, 2, 2, 1, 1, 1, 1)?;
+            let x = g.silu(g.add(x, bias("enc.pre.conv.0.bias")?)?)?;
+            let x = g.depthwise_conv_2d(kernel("enc.pre.conv.2.weight")?, x, 2, 2, 1, 1, 1, 1)?;
+            g.add(x, bias("enc.pre.conv.2.bias")?)
+        };
+        g.concat(half(0)?, half(128)?, 2)
+    }
+
     fn norm(&self, x: Tensor<'a>, prefix: &str) -> Result<Tensor<'a>> {
         apply_rms_norm(
             self.g,
@@ -284,13 +307,20 @@ pub(super) fn encode(
         fused,
     };
     let mut x = g.reshape_4d(input, 128, frames, 1, 1)?;
-    for (layer, stride, depthwise) in [
+    let layers_pre = [
         (0, 2, false),
         (2, 2, true),
         (3, 1, false),
         (5, 2, true),
         (6, 1, false),
-    ] {
+    ];
+    let remaining = if g.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
+        x = op.cpu_subsample(x)?;
+        &layers_pre[2..]
+    } else {
+        &layers_pre[..]
+    };
+    for &(layer, stride, depthwise) in remaining {
         let prefix = format!("enc.pre.conv.{layer}");
         let w = op.w(&format!("{prefix}.weight"))?;
         let p = stride - 1;

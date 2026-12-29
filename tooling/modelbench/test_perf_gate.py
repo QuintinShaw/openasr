@@ -648,7 +648,7 @@ class PerfGateTests(unittest.TestCase):
         self.assertIn("firered-llm", c3["cross_model_protection"]["models"])
         self.assertIn("moss_transcribe_diarize", c3["cross_model_protection"]["unit_conformance_families"])
 
-        # 4. Cohere-only change -> UNIT_CONFORMANCE_ONLY for cohere_v2, no LLM perf protection.
+        # 4. Cohere-only change -> REQUIRED protection for cohere-transcribe-nano (cohere_v2 uses SessionPool).
         res4 = self.run_cli(
             [
                 "scope",
@@ -662,9 +662,9 @@ class PerfGateTests(unittest.TestCase):
         )
         self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
         c4 = json.loads(res4.stdout)
-        self.assertEqual(c4["cross_model_protection"]["status"], "UNIT_CONFORMANCE_ONLY")
-        self.assertEqual(c4["cross_model_protection"]["models"], [])
-        self.assertEqual(c4["cross_model_protection"]["unit_conformance_families"], ["cohere_v2"])
+        self.assertEqual(c4["cross_model_protection"]["status"], "REQUIRED")
+        self.assertEqual(c4["cross_model_protection"]["models"], ["cohere-transcribe-nano"])
+        self.assertEqual(c4["cross_model_protection"]["unit_conformance_families"], [])
 
         # 5. Unknown core source file -> fail-closed REQUIRED.
         res5 = self.run_cli(

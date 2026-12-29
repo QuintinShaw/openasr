@@ -20,6 +20,7 @@ use crate::models::seq2seq_greedy_decode::*;
 use crate::{GgmlFamilyAdapterDescriptor, NativeAsrSession};
 
 mod batch;
+mod cpu;
 
 pub(crate) const EXECUTOR_ID: &str = "cohere-transcribe-v2.ggml.executor.v1";
 pub(crate) const ADAPTER_ID: &str = "cohere-transcribe-v2.ggml.v1";
@@ -28,6 +29,7 @@ pub(crate) const ADAPTER_ID: &str = "cohere-transcribe-v2.ggml.v1";
 pub(crate) struct CohereV2Executor {
     prepared: PreparedRuntimeCache<PreparedRuntime>,
     weight_owners: CohereV2WeightOwnerPool,
+    cpu: std::sync::Arc<cpu::Cache>,
     batch: batch::PendingSlices,
 }
 
@@ -218,27 +220,53 @@ fn transcribe(
             decode_truncation: result.stop_reason.into_decode_truncation(None),
         })
     };
-    if req.request_options.concurrent_slice_width > 1
+    let cpu = lane.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu;
+    // Streaming warmup, partials and offline views share the same lane slot.
+    let pooled = cpu && cpu::eligible(preflight.runtime_source());
+    let owners = &executor.weight_owners;
+    if !pooled
+        && req.request_options.concurrent_slice_width > 1
         && let Some(context) =
             crate::models::native_execution_services::current_native_execution_context()
                 .filter(|c| c.permits_shared_slices())
     {
         return executor
             .batch
-            .execute(req, lane, context, input, &executor.weight_owners, decode);
+            .execute(req, lane, context, input, owners, decode);
     }
 
-    let owner = executor.weight_owners.checkout(preflight, lane)?;
-    owner
+    let finish = move |owner: &mut CohereV2WeightOwner, encoded: Vec<f32>| {
+        let cache = prepare_decoder(owner, &[encoded], shape)?;
+        decode(&mut Decoder {
+            runner: &mut owner.runner,
+            weights: &owner.weights,
+            cache,
+            evidence: None,
+        })
+    };
+    if pooled {
+        use crate::models::native_execution_services::session::Stage;
+        let session = executor.cpu.checkout(req, lane)?;
+        let result = (|| {
+            let encoded = session
+                .run(Stage::Encoder, move |s| input.encode(&mut s.owner))
+                .map_err(|e| fail(e.to_string()))??;
+            session
+                .run(Stage::Decoder, move |s| finish(&mut s.owner, encoded))
+                .map_err(|e| fail(e.to_string()))?
+        })();
+        if result.is_err() {
+            // The failed actor has joined. Release its mapped model before
+            // returning the sole permit, not on a canceled waiter's behalf.
+            executor.cpu.evict(preflight.runtime_source().content_id());
+        }
+        return result;
+    }
+    owners
+        .checkout(preflight, lane)?
         .call_mut_fallible(move |owner| {
             let encoded = input.encode(owner)?;
-            let cache = prepare_decoder(owner, &[encoded], shape)?;
-            decode(&mut Decoder {
-                runner: &mut owner.runner,
-                weights: &owner.weights,
-                cache,
-                evidence: None,
-            })
+            finish(owner, encoded)
         })
         .map_err(|e| fail(e.to_string()))?
 }
@@ -298,10 +326,12 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         self.prepared.evict_content_id(pack_content_id);
         self.weight_owners.evict_content_id(pack_content_id);
+        self.cpu.evict(pack_content_id);
     }
     fn unload_idle_state(&self) {
         self.prepared.clear();
         self.weight_owners.clear();
+        self.cpu.clear();
     }
     fn offline_batching(
         &self,
@@ -341,6 +371,7 @@ impl GgmlAsrStreamingExecutor for CohereV2Executor {
     fn unload_idle_state(&self) {
         self.prepared.clear();
         self.weight_owners.clear();
+        self.cpu.clear();
     }
     fn start_streaming_session(
         &self,

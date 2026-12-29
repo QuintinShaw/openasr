@@ -20,10 +20,10 @@ use crate::models::native_execution_services::ExecutionLaneKey;
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::system_memory_owner::SystemMemoryOwner;
 
-const COHERE_V2_WEIGHT_OWNER_MAX_IDLE_ENTRIES: usize = 2;
+pub(super) const COHERE_V2_WEIGHT_OWNER_MAX_IDLE_ENTRIES: usize = 2;
 // Each owner binds a full pack on the selected device. Slice workers can
 // prepare audio concurrently, but must not duplicate the pack on that lane.
-const COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY: usize = 1;
+pub(super) const COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY: usize = 1;
 
 type CohereV2WeightOwnerActor = PinnedRuntimeActorCheckout<OfflineWeightKey, CohereV2WeightOwner>;
 type CohereV2WeightOwnerActorPool =
@@ -42,11 +42,22 @@ pub(super) struct CohereV2WeightOwner {
 #[derive(Clone)]
 pub(super) struct CohereV2WeightOwnerPool {
     actors: Arc<CohereV2WeightOwnerActorPool>,
+    transient: Arc<CohereV2WeightOwnerActorPool>,
 }
 
 impl Default for CohereV2WeightOwnerPool {
     fn default() -> Self {
         Self {
+            // Preserve serialized legacy CPU admission, but never return a
+            // caller-controlled mapping to an idle slot.
+            transient: Arc::new(CohereV2WeightOwnerActorPool::new(
+                "openasr-cohere-v2-transient",
+                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                    0,
+                    0,
+                    COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY,
+                ),
+            )),
             actors: Arc::new(CohereV2WeightOwnerActorPool::new(
                 "openasr-cohere-v2-weight-owner",
                 AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
@@ -56,6 +67,28 @@ impl Default for CohereV2WeightOwnerPool {
                 ),
             )),
         }
+    }
+}
+
+impl CohereV2WeightOwner {
+    pub(super) fn config(lane: &ExecutionLaneKey) -> GgmlCpuGraphConfig {
+        let mut config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(lane.backend());
+        config.set_graph_node_capacity(16_384);
+        config
+    }
+
+    pub(super) fn load(
+        config: GgmlCpuGraphConfig,
+        preflight: &GgufRuntimeSourcePreflight,
+    ) -> Result<Self, GgmlAsrExecutionError> {
+        let graph_error = |error| {
+            GgmlAsrExecutionError::from_ggml_cpu_graph_error(EXECUTOR_ID, ADAPTER_ID, error)
+        };
+        let runner = GgmlCpuGraphRunner::new(config).map_err(graph_error)?;
+        let weights = runner
+            .load_gguf_weight_context_from_preflight(preflight)
+            .map_err(graph_error)?;
+        Ok(Self { runner, weights })
     }
 }
 
@@ -74,29 +107,23 @@ impl CohereV2WeightOwnerPool {
             lane.clone(),
         );
         let build_preflight = preflight.clone();
-        self.actors.checkout_or_try_build_with(
+        let actors = if lane.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
+            &self.transient
+        } else {
+            &self.actors
+        };
+        actors.checkout_or_try_build_with(
             key,
             move || Ok((0, build_preflight)),
             move |preflight| {
-                let mut config =
-                    GgmlCpuGraphConfig::runtime_default_for_resolved_backend(lane.backend());
-                config.set_graph_node_capacity(16_384);
-                let graph_error = |error| {
-                    GgmlAsrExecutionError::from_ggml_cpu_graph_error(EXECUTOR_ID, ADAPTER_ID, error)
-                };
-                let runner = GgmlCpuGraphRunner::new(config).map_err(graph_error)?;
-                let weights = runner
-                    .load_gguf_weight_context_from_preflight(&preflight)
-                    .map_err(graph_error)?;
+                let owner =
+                    CohereV2WeightOwner::load(CohereV2WeightOwner::config(&lane), &preflight)?;
 
                 // The loaded context owns the backend's real host import or
                 // device copy allocation. The generic actor shell has no
                 // separate host payload to charge, and charging it here would
                 // double-account that native allocation.
-                Ok(SystemMemoryOwner::without_allocation(CohereV2WeightOwner {
-                    runner,
-                    weights,
-                }))
+                Ok(SystemMemoryOwner::without_allocation(owner))
             },
             |error| {
                 GgmlAsrExecutionError::executor_failed(EXECUTOR_ID, ADAPTER_ID, error.to_string())
