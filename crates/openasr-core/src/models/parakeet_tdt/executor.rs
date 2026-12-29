@@ -1051,9 +1051,20 @@ mod tests {
                 .map(|step| step.token_id)
                 .collect::<Vec<_>>()
         };
+        let cpu_steps = traced(GgmlCpuGraphBackend::Cpu, &cpu_candidate);
+        let placement = crate::GgmlExecutionTelemetryCollector::new();
+        let _placement_guard = placement.install();
+        let metal_steps = traced(GgmlCpuGraphBackend::Metal, &candidate);
+        assert_eq!(cpu_steps, metal_steps);
+        let metadata =
+            parse_parakeet_tdt_execution_metadata(&verified.preflight().metadata).unwrap();
+        assert!(metal_steps.contains(&metadata.blank_token_id));
+        let observed = placement.snapshot();
+        assert_eq!(observed.scheduler_graph_computes, 0);
         assert_eq!(
-            traced(GgmlCpuGraphBackend::Cpu, &cpu_candidate),
-            traced(GgmlCpuGraphBackend::Metal, &candidate)
+            observed.direct_graph_computes,
+            1 + metal_steps.len() as u64,
+            "one encoder submission plus one joint submission per selection, including blanks"
         );
     }
 }
