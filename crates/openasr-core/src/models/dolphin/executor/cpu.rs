@@ -99,12 +99,15 @@ fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<DolphinRuntimeWeights,
     .map_err(|e| e.to_string())
 }
 
-fn qualified(id: &str) -> bool {
-    matches!(
-        id,
-        "sha256:8e6dac3908f96871c3b887eb13880dbf516b35946aa7ae4e0a1f142ba8a2941e"
-            | "sha256:95554064292e0e63461b07839a254bd232030809bcb1b64b1dc34aee26767eec"
-    )
+// A digest qualifies the layout, not the lifetime of the file. Only the
+// store's sealed object may back live graph views across requests.
+fn qualified(id: &str, sealed: Option<&str>) -> bool {
+    sealed == Some(id)
+        && matches!(
+            id,
+            "sha256:8e6dac3908f96871c3b887eb13880dbf516b35946aa7ae4e0a1f142ba8a2941e"
+                | "sha256:95554064292e0e63461b07839a254bd232030809bcb1b64b1dc34aee26767eec"
+        )
 }
 
 pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig; 2]> {
@@ -115,13 +118,14 @@ pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuG
         || request.request_options.adapter_path.is_some()
         || request.request_options.phrase_bias.is_some()
         || selection_evidence_requested()
-        || !qualified(
-            request
-                .runtime_source_preflight()
-                .runtime_source
-                .content_id(),
-        )
     {
+        return None;
+    }
+    let source = &request.runtime_source_preflight().runtime_source;
+    if !qualified(
+        source.content_id(),
+        source.trusted_store_content_id().as_deref(),
+    ) {
         return None;
     }
     let encoder = DolphinEncoderRuntime::graph_config(backend);
@@ -288,7 +292,7 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
 
 #[cfg(test)]
 #[test]
-fn only_qualified_multilingual_small_packs_use_views() {
+fn only_sealed_qualified_multilingual_small_packs_use_views() {
     let catalog: serde_json::Value = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../model-registry/catalog.public.json"
@@ -298,8 +302,10 @@ fn only_qualified_multilingual_small_packs_use_views() {
     for model in catalog["models"].as_array().unwrap() {
         for pack in model["quants"].as_array().unwrap() {
             let hash = pack["sha256"].as_str().unwrap();
-            assert!(!qualified(hash));
-            if qualified(&format!("sha256:{hash}")) {
+            let id = format!("sha256:{hash}");
+            assert!(!qualified(&id, None));
+            assert!(!qualified(&id, Some(hash)));
+            if qualified(&id, Some(&id)) {
                 assert_eq!(model["id"], "dolphin-small");
                 accepted.push(pack["quant"].as_str().unwrap());
             }
