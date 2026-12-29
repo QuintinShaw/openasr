@@ -138,6 +138,7 @@ impl ParakeetCtcEncoderGraph {
                 conv_kernel: metadata.conv_kernel,
                 subsampling_channels: metadata.subsampling_channels,
                 scale_input: true,
+                allow_f16_glu: false,
             },
             metadata.n_mels,
             mel.n_mels,

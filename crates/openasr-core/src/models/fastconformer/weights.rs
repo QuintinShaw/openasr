@@ -1,9 +1,6 @@
 //! Shared FastConformer encoder weight loading: generic GGUF tensor reads,
-//! the conv BatchNorm1d fold, zero-bias synthesis for bias-free checkpoints,
-//! and the bound-linear payload drops that keep peak RSS down. Carried over
-//! byte-for-byte from `parakeet_ctc::encoder_weights` /
-//! `parakeet_tdt::encoder_weights` (which were identical modulo TDT's
-//! zero-bias synthesis and error-type names).
+//! the conv BatchNorm1d fold, optional projection biases and bound-linear
+//! payload drops that keep peak RSS down.
 
 use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
 use crate::models::tensor_binding::TensorReadGuard;
@@ -13,8 +10,7 @@ use super::FastConformerWeightsError;
 const CONV_BN_EPSILON: f32 = 1.0e-5;
 
 /// A host weight: its stored dims (from the GGUF index) + dequantized f32
-/// values. Bias slots a bias-free checkpoint does not ship are synthesized
-/// as zeros (see [`zero_bias`]); shape validators read `dims`, not `values`.
+/// values. Shape validators read `dims`, not `values`.
 #[derive(Debug, Clone)]
 pub(crate) struct NamedTensor {
     pub name: String,
@@ -50,37 +46,37 @@ pub(crate) struct FastConformerLayerWeights {
     pub ff1_norm_weight: NamedTensor,
     pub ff1_norm_bias: NamedTensor,
     pub ff1_up_weight: NamedTensor,
-    pub ff1_up_bias: NamedTensor,
+    pub ff1_up_bias: Option<NamedTensor>,
     pub ff1_down_weight: NamedTensor,
-    pub ff1_down_bias: NamedTensor,
+    pub ff1_down_bias: Option<NamedTensor>,
     pub attn_norm_weight: NamedTensor,
     pub attn_norm_bias: NamedTensor,
     pub attn_q_weight: NamedTensor,
-    pub attn_q_bias: NamedTensor,
+    pub attn_q_bias: Option<NamedTensor>,
     pub attn_k_weight: NamedTensor,
-    pub attn_k_bias: NamedTensor,
+    pub attn_k_bias: Option<NamedTensor>,
     pub attn_v_weight: NamedTensor,
-    pub attn_v_bias: NamedTensor,
+    pub attn_v_bias: Option<NamedTensor>,
     pub attn_out_weight: NamedTensor,
-    pub attn_out_bias: NamedTensor,
+    pub attn_out_bias: Option<NamedTensor>,
     pub attn_pos_weight: NamedTensor,
     pub attn_pos_bias_u: NamedTensor,
     pub attn_pos_bias_v: NamedTensor,
     pub conv_norm_weight: NamedTensor,
     pub conv_norm_bias: NamedTensor,
     pub conv_pw1_weight: NamedTensor,
-    pub conv_pw1_bias: NamedTensor,
+    pub conv_pw1_bias: Option<NamedTensor>,
     /// BatchNorm folded into these two at load (so the graph sees a plain dw conv).
     pub conv_dw_weight: NamedTensor,
     pub conv_dw_bias: NamedTensor,
     pub conv_pw2_weight: NamedTensor,
-    pub conv_pw2_bias: NamedTensor,
+    pub conv_pw2_bias: Option<NamedTensor>,
     pub ff2_norm_weight: NamedTensor,
     pub ff2_norm_bias: NamedTensor,
     pub ff2_up_weight: NamedTensor,
-    pub ff2_up_bias: NamedTensor,
+    pub ff2_up_bias: Option<NamedTensor>,
     pub ff2_down_weight: NamedTensor,
-    pub ff2_down_bias: NamedTensor,
+    pub ff2_down_bias: Option<NamedTensor>,
     pub out_norm_weight: NamedTensor,
     pub out_norm_bias: NamedTensor,
 }
@@ -112,10 +108,7 @@ pub(crate) fn load_named<E: FastConformerWeightsError>(
     })
 }
 
-/// Zero bias for a projection a bias-free checkpoint does not ship (NeMo/HF
-/// `attention_bias`/`convolution_bias`/FFN-bias all false, e.g.
-/// parakeet-tdt-0.6b-v3). The shared conformer block is bias-shaped; a zero
-/// bias is the mathematical identity, nothing model-specific is fabricated.
+/// A missing depthwise bias starts at zero, then receives the folded BatchNorm shift.
 fn zero_bias(name: String, len: usize) -> NamedTensor {
     NamedTensor {
         name,
@@ -125,60 +118,55 @@ fn zero_bias(name: String, len: usize) -> NamedTensor {
 }
 
 /// Load one FastConformer conformer-block layer's weights + fold its conv
-/// BatchNorm. `bias_present` is the family's "does the checkpoint ship
-/// attention/conv/FFN biases" knob: `true` loads every bias tensor from the
-/// pack (parakeet-ctc); `false` synthesizes zero biases of the right width
-/// (parakeet-tdt-0.6b-v3, whose HF conversion has no bias tensors at all).
+/// BatchNorm. Bias-free checkpoints omit all ten projection additions.
 pub(crate) fn load_fastconformer_layer<E: FastConformerWeightsError>(
     reader: &GgufTensorDataReader,
     guard: &TensorReadGuard,
     layer: usize,
     d_model: usize,
-    ffn_dim: usize,
     bias_present: bool,
 ) -> Result<FastConformerLayerWeights, E> {
     let n = |suffix: &str| format!("enc.blk.{layer}.{suffix}");
-    let bias = |suffix: &str, len: usize| -> Result<NamedTensor, E> {
-        if bias_present {
-            load_named::<E>(reader, guard, &n(suffix))
-        } else {
-            Ok(zero_bias(n(suffix), len))
-        }
+    let bias = |suffix: &str| {
+        bias_present
+            .then(|| load_named::<E>(reader, guard, &n(suffix)))
+            .transpose()
     };
     let mut weights = FastConformerLayerWeights {
         ff1_norm_weight: load_named::<E>(reader, guard, &n("ff1.norm.weight"))?,
         ff1_norm_bias: load_named::<E>(reader, guard, &n("ff1.norm.bias"))?,
         ff1_up_weight: load_named::<E>(reader, guard, &n("ff1.up.weight"))?,
-        ff1_up_bias: bias("ff1.up.bias", ffn_dim)?,
+        ff1_up_bias: bias("ff1.up.bias")?,
         ff1_down_weight: load_named::<E>(reader, guard, &n("ff1.down.weight"))?,
-        ff1_down_bias: bias("ff1.down.bias", d_model)?,
+        ff1_down_bias: bias("ff1.down.bias")?,
         attn_norm_weight: load_named::<E>(reader, guard, &n("attn.norm.weight"))?,
         attn_norm_bias: load_named::<E>(reader, guard, &n("attn.norm.bias"))?,
         attn_q_weight: load_named::<E>(reader, guard, &n("attn.q.weight"))?,
-        attn_q_bias: bias("attn.q.bias", d_model)?,
+        attn_q_bias: bias("attn.q.bias")?,
         attn_k_weight: load_named::<E>(reader, guard, &n("attn.k.weight"))?,
-        attn_k_bias: bias("attn.k.bias", d_model)?,
+        attn_k_bias: bias("attn.k.bias")?,
         attn_v_weight: load_named::<E>(reader, guard, &n("attn.v.weight"))?,
-        attn_v_bias: bias("attn.v.bias", d_model)?,
+        attn_v_bias: bias("attn.v.bias")?,
         attn_out_weight: load_named::<E>(reader, guard, &n("attn.out.weight"))?,
-        attn_out_bias: bias("attn.out.bias", d_model)?,
+        attn_out_bias: bias("attn.out.bias")?,
         attn_pos_weight: load_named::<E>(reader, guard, &n("attn.pos.weight"))?,
         attn_pos_bias_u: load_named::<E>(reader, guard, &n("attn.pos_bias_u"))?,
         attn_pos_bias_v: load_named::<E>(reader, guard, &n("attn.pos_bias_v"))?,
         conv_norm_weight: load_named::<E>(reader, guard, &n("conv.norm.weight"))?,
         conv_norm_bias: load_named::<E>(reader, guard, &n("conv.norm.bias"))?,
         conv_pw1_weight: load_named::<E>(reader, guard, &n("conv.pw1.weight"))?,
-        conv_pw1_bias: bias("conv.pw1.bias", d_model.saturating_mul(2))?,
+        conv_pw1_bias: bias("conv.pw1.bias")?,
         conv_dw_weight: load_named::<E>(reader, guard, &n("conv.dw.weight"))?,
-        conv_dw_bias: bias("conv.dw.bias", d_model)?,
+        conv_dw_bias: bias("conv.dw.bias")?
+            .unwrap_or_else(|| zero_bias(n("conv.dw.bias"), d_model)),
         conv_pw2_weight: load_named::<E>(reader, guard, &n("conv.pw2.weight"))?,
-        conv_pw2_bias: bias("conv.pw2.bias", d_model)?,
+        conv_pw2_bias: bias("conv.pw2.bias")?,
         ff2_norm_weight: load_named::<E>(reader, guard, &n("ff2.norm.weight"))?,
         ff2_norm_bias: load_named::<E>(reader, guard, &n("ff2.norm.bias"))?,
         ff2_up_weight: load_named::<E>(reader, guard, &n("ff2.up.weight"))?,
-        ff2_up_bias: bias("ff2.up.bias", ffn_dim)?,
+        ff2_up_bias: bias("ff2.up.bias")?,
         ff2_down_weight: load_named::<E>(reader, guard, &n("ff2.down.weight"))?,
-        ff2_down_bias: bias("ff2.down.bias", d_model)?,
+        ff2_down_bias: bias("ff2.down.bias")?,
         out_norm_weight: load_named::<E>(reader, guard, &n("out.norm.weight"))?,
         out_norm_bias: load_named::<E>(reader, guard, &n("out.norm.bias"))?,
     };
@@ -362,6 +350,6 @@ mod tests {
         let _: Result<NamedTensor, TestError> = load_named(reader, guard, "x");
         let _: Result<Vec<NamedTensor>, TestError> = load_fastconformer_subsampling(reader, guard);
         let _: Result<FastConformerLayerWeights, TestError> =
-            load_fastconformer_layer(reader, guard, 0, 1024, 4096, true);
+            load_fastconformer_layer(reader, guard, 0, 1024, true);
     }
 }

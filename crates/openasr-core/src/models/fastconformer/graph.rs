@@ -153,36 +153,36 @@ pub(crate) struct LayerArena {
     ff1_norm_weight: GgmlStaticTensor,
     ff1_norm_bias: GgmlStaticTensor,
     ff1_up_weight: WeightSlot,
-    ff1_up_bias: GgmlStaticTensor,
+    ff1_up_bias: Option<GgmlStaticTensor>,
     ff1_down_weight: WeightSlot,
-    ff1_down_bias: GgmlStaticTensor,
+    ff1_down_bias: Option<GgmlStaticTensor>,
     attn_norm_weight: GgmlStaticTensor,
     attn_norm_bias: GgmlStaticTensor,
     attn_q_weight: WeightSlot,
-    attn_q_bias: GgmlStaticTensor,
+    attn_q_bias: Option<GgmlStaticTensor>,
     attn_k_weight: WeightSlot,
-    attn_k_bias: GgmlStaticTensor,
+    attn_k_bias: Option<GgmlStaticTensor>,
     attn_v_weight: WeightSlot,
-    attn_v_bias: GgmlStaticTensor,
+    attn_v_bias: Option<GgmlStaticTensor>,
     attn_out_weight: WeightSlot,
-    attn_out_bias: GgmlStaticTensor,
+    attn_out_bias: Option<GgmlStaticTensor>,
     attn_pos_weight: WeightSlot,
     attn_pos_bias_u: GgmlStaticTensor,
     attn_pos_bias_v: GgmlStaticTensor,
     conv_norm_weight: GgmlStaticTensor,
     conv_norm_bias: GgmlStaticTensor,
     conv_pw1_weight: WeightSlot,
-    conv_pw1_bias: GgmlStaticTensor,
+    conv_pw1_bias: Option<GgmlStaticTensor>,
     conv_dw_weight: GgmlStaticTensor,
     conv_dw_bias: GgmlStaticTensor,
     conv_pw2_weight: WeightSlot,
-    conv_pw2_bias: GgmlStaticTensor,
+    conv_pw2_bias: Option<GgmlStaticTensor>,
     ff2_norm_weight: GgmlStaticTensor,
     ff2_norm_bias: GgmlStaticTensor,
     ff2_up_weight: WeightSlot,
-    ff2_up_bias: GgmlStaticTensor,
+    ff2_up_bias: Option<GgmlStaticTensor>,
     ff2_down_weight: WeightSlot,
-    ff2_down_bias: GgmlStaticTensor,
+    ff2_down_bias: Option<GgmlStaticTensor>,
     out_norm_weight: GgmlStaticTensor,
     out_norm_bias: GgmlStaticTensor,
 }
@@ -211,40 +211,46 @@ pub(crate) fn alloc_layer<E: FastConformerGraphError>(
     loaded: Option<&GgmlLoadedWeightContext>,
     layer: &FastConformerLayerWeights,
 ) -> Result<LayerArena, E> {
+    let bias = |weight: &Option<NamedTensor>, step| {
+        weight
+            .as_ref()
+            .map(|w| alloc_static::<E>(arena, w, step))
+            .transpose()
+    };
     Ok(LayerArena {
         ff1_norm_weight: alloc_static(arena, &layer.ff1_norm_weight, "ff1_norm_w")?,
         ff1_norm_bias: alloc_static(arena, &layer.ff1_norm_bias, "ff1_norm_b")?,
         ff1_up_weight: bind_loaded(loaded, &layer.ff1_up_weight.name)?,
-        ff1_up_bias: alloc_static(arena, &layer.ff1_up_bias, "ff1_up_b")?,
+        ff1_up_bias: bias(&layer.ff1_up_bias, "ff1_up_b")?,
         ff1_down_weight: bind_loaded(loaded, &layer.ff1_down_weight.name)?,
-        ff1_down_bias: alloc_static(arena, &layer.ff1_down_bias, "ff1_down_b")?,
+        ff1_down_bias: bias(&layer.ff1_down_bias, "ff1_down_b")?,
         attn_norm_weight: alloc_static(arena, &layer.attn_norm_weight, "attn_norm_w")?,
         attn_norm_bias: alloc_static(arena, &layer.attn_norm_bias, "attn_norm_b")?,
         attn_q_weight: bind_loaded(loaded, &layer.attn_q_weight.name)?,
-        attn_q_bias: alloc_static(arena, &layer.attn_q_bias, "attn_q_b")?,
+        attn_q_bias: bias(&layer.attn_q_bias, "attn_q_b")?,
         attn_k_weight: bind_loaded(loaded, &layer.attn_k_weight.name)?,
-        attn_k_bias: alloc_static(arena, &layer.attn_k_bias, "attn_k_b")?,
+        attn_k_bias: bias(&layer.attn_k_bias, "attn_k_b")?,
         attn_v_weight: bind_loaded(loaded, &layer.attn_v_weight.name)?,
-        attn_v_bias: alloc_static(arena, &layer.attn_v_bias, "attn_v_b")?,
+        attn_v_bias: bias(&layer.attn_v_bias, "attn_v_b")?,
         attn_out_weight: bind_loaded(loaded, &layer.attn_out_weight.name)?,
-        attn_out_bias: alloc_static(arena, &layer.attn_out_bias, "attn_out_b")?,
+        attn_out_bias: bias(&layer.attn_out_bias, "attn_out_b")?,
         attn_pos_weight: bind_loaded(loaded, &layer.attn_pos_weight.name)?,
         attn_pos_bias_u: alloc_static(arena, &layer.attn_pos_bias_u, "attn_pos_u")?,
         attn_pos_bias_v: alloc_static(arena, &layer.attn_pos_bias_v, "attn_pos_v")?,
         conv_norm_weight: alloc_static(arena, &layer.conv_norm_weight, "conv_norm_w")?,
         conv_norm_bias: alloc_static(arena, &layer.conv_norm_bias, "conv_norm_b")?,
         conv_pw1_weight: bind_loaded(loaded, &layer.conv_pw1_weight.name)?,
-        conv_pw1_bias: alloc_static(arena, &layer.conv_pw1_bias, "conv_pw1_b")?,
+        conv_pw1_bias: bias(&layer.conv_pw1_bias, "conv_pw1_b")?,
         conv_dw_weight: alloc_static_f16(arena, &layer.conv_dw_weight, "conv_dw_w")?,
         conv_dw_bias: alloc_static(arena, &layer.conv_dw_bias, "conv_dw_b")?,
         conv_pw2_weight: bind_loaded(loaded, &layer.conv_pw2_weight.name)?,
-        conv_pw2_bias: alloc_static(arena, &layer.conv_pw2_bias, "conv_pw2_b")?,
+        conv_pw2_bias: bias(&layer.conv_pw2_bias, "conv_pw2_b")?,
         ff2_norm_weight: alloc_static(arena, &layer.ff2_norm_weight, "ff2_norm_w")?,
         ff2_norm_bias: alloc_static(arena, &layer.ff2_norm_bias, "ff2_norm_b")?,
         ff2_up_weight: bind_loaded(loaded, &layer.ff2_up_weight.name)?,
-        ff2_up_bias: alloc_static(arena, &layer.ff2_up_bias, "ff2_up_b")?,
+        ff2_up_bias: bias(&layer.ff2_up_bias, "ff2_up_b")?,
         ff2_down_weight: bind_loaded(loaded, &layer.ff2_down_weight.name)?,
-        ff2_down_bias: alloc_static(arena, &layer.ff2_down_bias, "ff2_down_b")?,
+        ff2_down_bias: bias(&layer.ff2_down_bias, "ff2_down_b")?,
         out_norm_weight: alloc_static(arena, &layer.out_norm_weight, "out_norm_w")?,
         out_norm_bias: alloc_static(arena, &layer.out_norm_bias, "out_norm_b")?,
     })
@@ -259,32 +265,38 @@ pub(crate) fn upload_layer<E: FastConformerGraphError>(
     h: &LayerArena,
 ) -> Result<(), E> {
     upload_static_f16(arena, h.conv_dw_weight, &layer.conv_dw_weight, "conv_dw_w")?;
-    let pairs: [(GgmlStaticTensor, &NamedTensor); 23] = [
+    let pairs = [
         (h.ff1_norm_weight, &layer.ff1_norm_weight),
         (h.ff1_norm_bias, &layer.ff1_norm_bias),
-        (h.ff1_up_bias, &layer.ff1_up_bias),
-        (h.ff1_down_bias, &layer.ff1_down_bias),
         (h.attn_norm_weight, &layer.attn_norm_weight),
         (h.attn_norm_bias, &layer.attn_norm_bias),
-        (h.attn_q_bias, &layer.attn_q_bias),
-        (h.attn_k_bias, &layer.attn_k_bias),
-        (h.attn_v_bias, &layer.attn_v_bias),
-        (h.attn_out_bias, &layer.attn_out_bias),
         (h.attn_pos_bias_u, &layer.attn_pos_bias_u),
         (h.attn_pos_bias_v, &layer.attn_pos_bias_v),
         (h.conv_norm_weight, &layer.conv_norm_weight),
         (h.conv_norm_bias, &layer.conv_norm_bias),
-        (h.conv_pw1_bias, &layer.conv_pw1_bias),
         (h.conv_dw_bias, &layer.conv_dw_bias),
-        (h.conv_pw2_bias, &layer.conv_pw2_bias),
         (h.ff2_norm_weight, &layer.ff2_norm_weight),
         (h.ff2_norm_bias, &layer.ff2_norm_bias),
-        (h.ff2_up_bias, &layer.ff2_up_bias),
-        (h.ff2_down_bias, &layer.ff2_down_bias),
         (h.out_norm_weight, &layer.out_norm_weight),
         (h.out_norm_bias, &layer.out_norm_bias),
     ];
-    for (tensor, weight) in pairs {
+    let biases = [
+        (h.ff1_up_bias, layer.ff1_up_bias.as_ref()),
+        (h.ff1_down_bias, layer.ff1_down_bias.as_ref()),
+        (h.attn_q_bias, layer.attn_q_bias.as_ref()),
+        (h.attn_k_bias, layer.attn_k_bias.as_ref()),
+        (h.attn_v_bias, layer.attn_v_bias.as_ref()),
+        (h.attn_out_bias, layer.attn_out_bias.as_ref()),
+        (h.conv_pw1_bias, layer.conv_pw1_bias.as_ref()),
+        (h.conv_pw2_bias, layer.conv_pw2_bias.as_ref()),
+        (h.ff2_up_bias, layer.ff2_up_bias.as_ref()),
+        (h.ff2_down_bias, layer.ff2_down_bias.as_ref()),
+    ];
+    for (tensor, weight) in pairs.into_iter().chain(
+        biases
+            .into_iter()
+            .filter_map(|(handle, weight)| handle.zip(weight)),
+    ) {
         upload_static(arena, tensor, weight, "layer_weight")?;
     }
     Ok(())
@@ -302,36 +314,36 @@ pub(crate) fn conformer_weights<'a>(
         ff1_norm_weight: g(h.ff1_norm_weight),
         ff1_norm_bias: g(h.ff1_norm_bias),
         ff1_up_weight: b(h.ff1_up_weight),
-        ff1_up_bias: g(h.ff1_up_bias),
+        ff1_up_bias: h.ff1_up_bias.map(g),
         ff1_down_weight: b(h.ff1_down_weight),
-        ff1_down_bias: g(h.ff1_down_bias),
+        ff1_down_bias: h.ff1_down_bias.map(g),
         attn_norm_weight: g(h.attn_norm_weight),
         attn_norm_bias: g(h.attn_norm_bias),
         attn_q_weight: b(h.attn_q_weight),
-        attn_q_bias: g(h.attn_q_bias),
+        attn_q_bias: h.attn_q_bias.map(g),
         attn_k_weight: b(h.attn_k_weight),
-        attn_k_bias: g(h.attn_k_bias),
+        attn_k_bias: h.attn_k_bias.map(g),
         attn_v_weight: b(h.attn_v_weight),
-        attn_v_bias: g(h.attn_v_bias),
+        attn_v_bias: h.attn_v_bias.map(g),
         attn_out_weight: b(h.attn_out_weight),
-        attn_out_bias: g(h.attn_out_bias),
+        attn_out_bias: h.attn_out_bias.map(g),
         attn_pos_weight: b(h.attn_pos_weight),
         attn_pos_bias_u: g(h.attn_pos_bias_u),
         attn_pos_bias_v: g(h.attn_pos_bias_v),
         conv_norm_weight: g(h.conv_norm_weight),
         conv_norm_bias: g(h.conv_norm_bias),
         conv_pw1_weight: b(h.conv_pw1_weight),
-        conv_pw1_bias: g(h.conv_pw1_bias),
+        conv_pw1_bias: h.conv_pw1_bias.map(g),
         conv_dw_weight: g(h.conv_dw_weight),
         conv_dw_bias: g(h.conv_dw_bias),
         conv_pw2_weight: b(h.conv_pw2_weight),
-        conv_pw2_bias: g(h.conv_pw2_bias),
+        conv_pw2_bias: h.conv_pw2_bias.map(g),
         ff2_norm_weight: g(h.ff2_norm_weight),
         ff2_norm_bias: g(h.ff2_norm_bias),
         ff2_up_weight: b(h.ff2_up_weight),
-        ff2_up_bias: g(h.ff2_up_bias),
+        ff2_up_bias: h.ff2_up_bias.map(g),
         ff2_down_weight: b(h.ff2_down_weight),
-        ff2_down_bias: g(h.ff2_down_bias),
+        ff2_down_bias: h.ff2_down_bias.map(g),
         out_norm_weight: g(h.out_norm_weight),
         out_norm_bias: g(h.out_norm_bias),
     }
@@ -472,10 +484,10 @@ impl FastConformerEncoderCore {
             )));
         }
         // The arena holds one resident inverse-timescale tensor, 11
-        // subsampling tensors, 24 tensors per Conformer layer, and the family
+        // subsampling tensors, up to 24 tensors per Conformer layer, and the family
         // tail supplied by the caller. Bulk linears are mmap-backed
         // `WeightSlot::Loaded` values and do not consume arena metadata. Size
-        // this context from that exact contract instead of duplicating the
+        // this context from that upper bound instead of duplicating the
         // runner's historical flat 768 MiB reservation.
         let arena_tensor_capacity = 12usize
             .saturating_add(layers.len().saturating_mul(24))
@@ -615,6 +627,8 @@ pub(crate) struct FastConformerStackConfig {
     pub conv_kernel: usize,
     pub subsampling_channels: usize,
     pub scale_input: bool,
+    /// Opt in only for packs qualified with half-precision GLU expansion.
+    pub allow_f16_glu: bool,
 }
 
 /// Output of the shared subsampling + conformer stack: the last block's
@@ -871,8 +885,25 @@ pub(crate) fn build_conformer_stack<'a, E: FastConformerGraphError>(
         rel_shift_nb2: (2 * frame - 1) * frame * element,
         rel_shift_offset: (frame - 1) * element,
     };
+    let narrow_glu = config.allow_f16_glu
+        && cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu",
+            feature = "openmp"
+        ))
+        && graph.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+        && frame > 1;
     for handles in layers {
-        let weights = conformer_weights(arena, handles);
+        let mut weights = conformer_weights(arena, handles);
+        // The GLU expansion is stored as F32 even in quantized packs. Narrow
+        // it in graph scratch for the CPU F16 x F32 matrix kernel. Keep the
+        // projection into the residual at full precision.
+        if narrow_glu {
+            weights.conv_pw1_weight = graph
+                .cast_to_f16(weights.conv_pw1_weight)
+                .map_err(build_err("cast_conv_pw1"))?;
+        }
         let block = conformer_block(graph, state, pos_enc, block_config, weights, conv_map)?;
         state = block.output;
     }

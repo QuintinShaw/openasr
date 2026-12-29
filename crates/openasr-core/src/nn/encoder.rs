@@ -49,43 +49,43 @@ pub(crate) struct ConformerBlockConfig {
 /// Per-block graph tensors, in submodule order: FF1 (macaron) → rel-pos
 /// attention → conv (GLU + depthwise) → FF2 (macaron) → final norm. `_weight`
 /// is a projection matrix (caller uploads it transposed for `mul_mat`); biases
-/// are f32 vectors; `attn_pos_bias_u/v` are 1-D `[d_model]` and reshaped in
+/// are optional f32 vectors for projections; `attn_pos_bias_u/v` are 1-D `[d_model]` and reshaped in
 /// graph; `conv_dw_weight` is f16 post BN-fold (the caller's responsibility).
 #[derive(Clone, Copy)]
 pub(crate) struct ConformerBlockWeights<'a> {
     pub ff1_norm_weight: GgmlCpuTensor<'a>,
     pub ff1_norm_bias: GgmlCpuTensor<'a>,
     pub ff1_up_weight: GgmlCpuTensor<'a>,
-    pub ff1_up_bias: GgmlCpuTensor<'a>,
+    pub ff1_up_bias: Option<GgmlCpuTensor<'a>>,
     pub ff1_down_weight: GgmlCpuTensor<'a>,
-    pub ff1_down_bias: GgmlCpuTensor<'a>,
+    pub ff1_down_bias: Option<GgmlCpuTensor<'a>>,
     pub attn_norm_weight: GgmlCpuTensor<'a>,
     pub attn_norm_bias: GgmlCpuTensor<'a>,
     pub attn_q_weight: GgmlCpuTensor<'a>,
-    pub attn_q_bias: GgmlCpuTensor<'a>,
+    pub attn_q_bias: Option<GgmlCpuTensor<'a>>,
     pub attn_k_weight: GgmlCpuTensor<'a>,
-    pub attn_k_bias: GgmlCpuTensor<'a>,
+    pub attn_k_bias: Option<GgmlCpuTensor<'a>>,
     pub attn_v_weight: GgmlCpuTensor<'a>,
-    pub attn_v_bias: GgmlCpuTensor<'a>,
+    pub attn_v_bias: Option<GgmlCpuTensor<'a>>,
     pub attn_out_weight: GgmlCpuTensor<'a>,
-    pub attn_out_bias: GgmlCpuTensor<'a>,
+    pub attn_out_bias: Option<GgmlCpuTensor<'a>>,
     pub attn_pos_weight: GgmlCpuTensor<'a>,
     pub attn_pos_bias_u: GgmlCpuTensor<'a>,
     pub attn_pos_bias_v: GgmlCpuTensor<'a>,
     pub conv_norm_weight: GgmlCpuTensor<'a>,
     pub conv_norm_bias: GgmlCpuTensor<'a>,
     pub conv_pw1_weight: GgmlCpuTensor<'a>,
-    pub conv_pw1_bias: GgmlCpuTensor<'a>,
+    pub conv_pw1_bias: Option<GgmlCpuTensor<'a>>,
     pub conv_dw_weight: GgmlCpuTensor<'a>,
     pub conv_dw_bias: GgmlCpuTensor<'a>,
     pub conv_pw2_weight: GgmlCpuTensor<'a>,
-    pub conv_pw2_bias: GgmlCpuTensor<'a>,
+    pub conv_pw2_bias: Option<GgmlCpuTensor<'a>>,
     pub ff2_norm_weight: GgmlCpuTensor<'a>,
     pub ff2_norm_bias: GgmlCpuTensor<'a>,
     pub ff2_up_weight: GgmlCpuTensor<'a>,
-    pub ff2_up_bias: GgmlCpuTensor<'a>,
+    pub ff2_up_bias: Option<GgmlCpuTensor<'a>>,
     pub ff2_down_weight: GgmlCpuTensor<'a>,
-    pub ff2_down_bias: GgmlCpuTensor<'a>,
+    pub ff2_down_bias: Option<GgmlCpuTensor<'a>>,
     pub out_norm_weight: GgmlCpuTensor<'a>,
     pub out_norm_bias: GgmlCpuTensor<'a>,
 }
@@ -154,20 +154,24 @@ where
             residual: "ggml_add(ff1_residual)",
         },
         |graph, value| {
-            let ff1 = graph
-                .mul_mat(weights.ff1_up_weight, value)
-                .map_err(|source| map_err("ggml_mul_mat(ff1_up)", source))?;
-            graph
-                .add(ff1, weights.ff1_up_bias)
-                .map_err(|source| map_err("ggml_add(ff1_up_bias)", source))
+            linear_with_bias(
+                graph,
+                weights.ff1_up_weight,
+                value,
+                weights.ff1_up_bias,
+                "ff1_up",
+                map_err,
+            )
         },
         |graph, value| {
-            let ff1 = graph
-                .mul_mat(weights.ff1_down_weight, value)
-                .map_err(|source| map_err("ggml_mul_mat(ff1_down)", source))?;
-            graph
-                .add(ff1, weights.ff1_down_bias)
-                .map_err(|source| map_err("ggml_add(ff1_down_bias)", source))
+            linear_with_bias(
+                graph,
+                weights.ff1_down_weight,
+                value,
+                weights.ff1_down_bias,
+                "ff1_down",
+                map_err,
+            )
         },
         map_err,
     )?;
@@ -188,24 +192,30 @@ where
         },
         map_err,
     )?;
-    let mut q = graph
-        .mul_mat(weights.attn_q_weight, attn_norm)
-        .map_err(|source| map_err("ggml_mul_mat(attn_q)", source))?;
-    q = graph
-        .add(q, weights.attn_q_bias)
-        .map_err(|source| map_err("ggml_add(attn_q_bias)", source))?;
-    let mut k = graph
-        .mul_mat(weights.attn_k_weight, attn_norm)
-        .map_err(|source| map_err("ggml_mul_mat(attn_k)", source))?;
-    k = graph
-        .add(k, weights.attn_k_bias)
-        .map_err(|source| map_err("ggml_add(attn_k_bias)", source))?;
-    let v = graph
-        .mul_mat(weights.attn_v_weight, attn_norm)
-        .map_err(|source| map_err("ggml_mul_mat(attn_v)", source))?;
-    let v = graph
-        .add(v, weights.attn_v_bias)
-        .map_err(|source| map_err("ggml_add(attn_v_bias)", source))?;
+    let q = linear_with_bias(
+        graph,
+        weights.attn_q_weight,
+        attn_norm,
+        weights.attn_q_bias,
+        "attn_q",
+        map_err,
+    )?;
+    let k = linear_with_bias(
+        graph,
+        weights.attn_k_weight,
+        attn_norm,
+        weights.attn_k_bias,
+        "attn_k",
+        map_err,
+    )?;
+    let v = linear_with_bias(
+        graph,
+        weights.attn_v_weight,
+        attn_norm,
+        weights.attn_v_bias,
+        "attn_v",
+        map_err,
+    )?;
     let r = graph
         .mul_mat(weights.attn_pos_weight, pos_enc)
         .map_err(|source| map_err("ggml_mul_mat(attn_pos)", source))?;
@@ -290,7 +300,7 @@ where
         v,
         attention_layout,
         STANDARD_HEAD_PERMUTE_AXES,
-        true,
+        false,
         AttentionReshapeSteps {
             reshape: "ggml_reshape_3d(attn_v)",
             permute: "ggml_permute(attn_v)",
@@ -298,7 +308,7 @@ where
         },
         map_err,
     )?;
-    let mut attn_out = relative_position_attention_context(
+    let attn_out = relative_position_attention_context(
         graph,
         RelativePositionAttentionInputs {
             q_u,
@@ -324,12 +334,14 @@ where
         },
         map_err,
     )?;
-    attn_out = graph
-        .mul_mat(weights.attn_out_weight, attn_out)
-        .map_err(|source| map_err("ggml_mul_mat(attn_out)", source))?;
-    attn_out = graph
-        .add(attn_out, weights.attn_out_bias)
-        .map_err(|source| map_err("ggml_add(attn_out_bias)", source))?;
+    let attn_out = linear_with_bias(
+        graph,
+        weights.attn_out_weight,
+        attn_out,
+        weights.attn_out_bias,
+        "attn_out",
+        map_err,
+    )?;
     state = graph
         .add(attn_input, attn_out)
         .map_err(|source| map_err("ggml_add(attn_residual)", source))?;
@@ -353,78 +365,25 @@ where
     let pw1 = graph
         .reshape_2d(weights.conv_pw1_weight, d_model, d_model * 2)
         .map_err(|source| map_err("ggml_reshape_2d(conv_pw1_weight)", source))?;
-    let mut conv = graph
-        .mul_mat(pw1, conv_norm)
-        .map_err(|source| map_err("ggml_mul_mat(conv_pw1)", source))?;
-    conv = graph
-        .add(conv, weights.conv_pw1_bias)
-        .map_err(|source| map_err("ggml_add(conv_pw1_bias)", source))?;
-    let conv_view_row_stride = d_model * std::mem::size_of::<f32>();
-    let conv_plane_stride = (d_model * 2) * std::mem::size_of::<f32>();
-    let conv_main = graph
-        .view_3d(
-            conv,
-            d_model,
-            1,
-            frame_count,
-            conv_view_row_stride,
-            conv_plane_stride,
-            0,
-        )
-        .map_err(|source| map_err("ggml_view_3d(conv_main)", source))?;
-    let conv_gate = graph
-        .view_3d(
-            conv,
-            d_model,
-            1,
-            frame_count,
-            conv_view_row_stride,
-            conv_plane_stride,
-            d_model * std::mem::size_of::<f32>(),
-        )
-        .map_err(|source| map_err("ggml_view_3d(conv_gate)", source))?;
-    let conv_main = graph
-        .cont(conv_main)
-        .map_err(|source| map_err("ggml_cont(conv_main)", source))?;
-    let conv_gate = graph
-        .cont(conv_gate)
-        .map_err(|source| map_err("ggml_cont(conv_gate)", source))?;
-    let conv_main = graph
-        .reshape_2d(conv_main, d_model, frame_count)
-        .map_err(|source| map_err("ggml_reshape_2d(conv_main)", source))?;
-    let conv_gate = graph
-        .reshape_2d(conv_gate, d_model, frame_count)
-        .map_err(|source| map_err("ggml_reshape_2d(conv_gate)", source))?;
-    conv = graph
-        .mul(
-            conv_main,
-            graph
-                .sigmoid(conv_gate)
-                .map_err(|source| map_err("ggml_sigmoid(conv_gate)", source))?,
-        )
-        .map_err(|source| map_err("ggml_mul(conv_glu)", source))?;
-    let conv_glu_tap = conv;
-    let dw_weight = graph
-        .reshape_4d(weights.conv_dw_weight, conv_kernel, 1, 1, d_model)
-        .map_err(|source| map_err("ggml_reshape_4d(conv_dw_weight)", source))?;
-    conv = graph
-        .transpose(conv)
-        .map_err(|source| map_err("ggml_transpose(conv_glu)", source))?;
-    conv = graph
-        .cont(conv)
-        .map_err(|source| map_err("ggml_cont(conv_glu_t)", source))?;
-    let conv_4d = graph
-        .reshape_4d(conv, frame_count, 1, d_model, 1)
-        .map_err(|source| map_err("ggml_reshape_4d(conv_in_4d)", source))?;
-    let mut conv = graph
-        .depthwise_conv_2d(dw_weight, conv_4d, 1, 1, (conv_kernel - 1) / 2, 0, 1, 1)
-        .map_err(|source| map_err("ggml_conv_2d_dw(conv_dw)", source))?;
-    conv = graph
-        .permute(conv, 1, 2, 0, 3)
-        .map_err(|source| map_err("ggml_permute(conv_dw_out)", source))?;
-    conv = graph
-        .cont(conv)
-        .map_err(|source| map_err("ggml_cont(conv_dw_out)", source))?;
+    let conv = linear_with_bias(
+        graph,
+        pw1,
+        conv_norm,
+        weights.conv_pw1_bias,
+        "conv_pw1",
+        map_err,
+    )?;
+    let conv_glu_tap = crate::nn::conv::channel_glu(graph, conv, d_model, frame_count)
+        .map_err(|source| map_err("conv_glu", source))?;
+    let mut conv = crate::nn::conv::temporal_depthwise(
+        graph,
+        conv_glu_tap,
+        weights.conv_dw_weight,
+        d_model,
+        frame_count,
+        conv_kernel,
+    )
+    .map_err(|source| map_err("conv_dw", source))?;
     let conv_dw_bias = graph
         .reshape_4d(weights.conv_dw_bias, d_model, 1, 1, 1)
         .map_err(|source| map_err("ggml_reshape_4d(conv_dw_bias)", source))?;
@@ -438,12 +397,7 @@ where
         .silu(conv)
         .map_err(|source| map_err("ggml_silu(conv_dw)", source))?;
     let conv_dw_act_tap = conv;
-    conv = graph
-        .mul_mat(pw2, conv)
-        .map_err(|source| map_err("ggml_mul_mat(conv_pw2)", source))?;
-    conv = graph
-        .add(conv, weights.conv_pw2_bias)
-        .map_err(|source| map_err("ggml_add(conv_pw2_bias)", source))?;
+    conv = linear_with_bias(graph, pw2, conv, weights.conv_pw2_bias, "conv_pw2", map_err)?;
     state = graph
         .add(conv_input, conv)
         .map_err(|source| map_err("ggml_add(conv_residual)", source))?;
@@ -476,20 +430,24 @@ where
             residual: "ggml_add(ff2_residual)",
         },
         |graph, value| {
-            let ff2 = graph
-                .mul_mat(weights.ff2_up_weight, value)
-                .map_err(|source| map_err("ggml_mul_mat(ff2_up)", source))?;
-            graph
-                .add(ff2, weights.ff2_up_bias)
-                .map_err(|source| map_err("ggml_add(ff2_up_bias)", source))
+            linear_with_bias(
+                graph,
+                weights.ff2_up_weight,
+                value,
+                weights.ff2_up_bias,
+                "ff2_up",
+                map_err,
+            )
         },
         |graph, value| {
-            let ff2 = graph
-                .mul_mat(weights.ff2_down_weight, value)
-                .map_err(|source| map_err("ggml_mul_mat(ff2_down)", source))?;
-            graph
-                .add(ff2, weights.ff2_down_bias)
-                .map_err(|source| map_err("ggml_add(ff2_down_bias)", source))
+            linear_with_bias(
+                graph,
+                weights.ff2_down_weight,
+                value,
+                weights.ff2_down_bias,
+                "ff2_down",
+                map_err,
+            )
         },
         map_err,
     )?;
@@ -656,7 +614,7 @@ fn linear_with_bias<'a, E, F>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     weight: GgmlCpuTensor<'a>,
     input: GgmlCpuTensor<'a>,
-    bias: GgmlCpuTensor<'a>,
+    bias: Option<GgmlCpuTensor<'a>>,
     step: &'static str,
     map_err: F,
 ) -> Result<GgmlCpuTensor<'a>, E>
@@ -666,9 +624,12 @@ where
     let projected = graph
         .mul_mat(weight, input)
         .map_err(|source| map_err(step, source))?;
-    graph
-        .add(projected, bias)
-        .map_err(|source| map_err(step, source))
+    match bias {
+        Some(bias) => graph
+            .add(projected, bias)
+            .map_err(|source| map_err(step, source)),
+        None => Ok(projected),
+    }
 }
 
 /// Assemble one standard pre-norm Transformer encoder block, reproducing the
@@ -711,7 +672,7 @@ where
         graph,
         weights.attn_q_weight,
         x,
-        weights.attn_q_bias,
+        Some(weights.attn_q_bias),
         "attn_q",
         map_err,
     )?;
@@ -719,7 +680,7 @@ where
         graph,
         weights.attn_k_weight,
         x,
-        weights.attn_k_bias,
+        Some(weights.attn_k_bias),
         "attn_k",
         map_err,
     )?;
@@ -727,7 +688,7 @@ where
         graph,
         weights.attn_v_weight,
         x,
-        weights.attn_v_bias,
+        Some(weights.attn_v_bias),
         "attn_v",
         map_err,
     )?;
@@ -828,7 +789,7 @@ where
         graph,
         weights.attn_out_weight,
         context,
-        weights.attn_out_bias,
+        Some(weights.attn_out_bias),
         "attn_out",
         map_err,
     )?;
@@ -867,7 +828,7 @@ where
                 graph,
                 weights.ffn_up_weight,
                 value,
-                weights.ffn_up_bias,
+                Some(weights.ffn_up_bias),
                 "ffn_up",
                 map_err,
             )
@@ -877,7 +838,7 @@ where
                 graph,
                 weights.ffn_down_weight,
                 value,
-                weights.ffn_down_bias,
+                Some(weights.ffn_down_bias),
                 "ffn_down",
                 map_err,
             )
@@ -1212,6 +1173,38 @@ where
 mod tests {
     use super::*;
     use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphRunner};
+
+    #[test]
+    fn projection_applies_only_the_supplied_bias_to_every_frame() {
+        for biased in [false, true] {
+            let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig {
+                backend: GgmlCpuGraphBackend::Cpu,
+                ..GgmlCpuGraphConfig::conservative_default()
+            })
+            .unwrap();
+            let mut graph = runner.start_graph();
+            let w = graph.new_tensor_2d_f32(2, 2, "weight").unwrap();
+            let x = graph.new_tensor_2d_f32(2, 2, "frames").unwrap();
+            let bias = biased.then(|| graph.new_tensor_1d_f32(2, "bias").unwrap());
+            for tensor in [w, x].into_iter().chain(bias) {
+                graph.set_input(tensor).unwrap();
+            }
+            let out =
+                linear_with_bias(&mut graph, w, x, bias, "project", identity_map_err).unwrap();
+            graph.set_output(out).unwrap();
+            graph.set_f32_slice(w, &[1., 2., 3., 4.], "weight").unwrap();
+            graph.set_f32_slice(x, &[1., 0., 0., 2.], "frames").unwrap();
+            if let Some(bias) = bias {
+                graph.set_f32_slice(bias, &[5., -1.], "bias").unwrap();
+            }
+            let expected = if biased {
+                [6., 2., 9., 7.]
+            } else {
+                [1., 3., 4., 8.]
+            };
+            assert_eq!(graph.compute_output_f32(out, 4).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn sanm_graph_capacity_is_architecture_bounded_and_power_of_two() {

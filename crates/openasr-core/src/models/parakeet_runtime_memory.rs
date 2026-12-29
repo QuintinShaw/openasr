@@ -63,7 +63,7 @@ const BOUND_LAYER_SUFFIXES: &[&str] = &[
     "ff2.down.weight",
 ];
 
-const SYNTHETIC_BIAS_SUFFIXES: &[&str] = &[
+const OPTIONAL_BIAS_SUFFIXES: &[&str] = &[
     "ff1.up.bias",
     "ff1.down.bias",
     "attn.q.bias",
@@ -71,7 +71,6 @@ const SYNTHETIC_BIAS_SUFFIXES: &[&str] = &[
     "attn.v.bias",
     "attn.out.bias",
     "conv.pw1.bias",
-    "conv.dw.bias",
     "conv.pw2.bias",
     "ff2.up.bias",
     "ff2.down.bias",
@@ -101,7 +100,6 @@ pub(crate) struct FastConformerSystemMemoryPlan {
 pub(crate) struct FastConformerMemoryTopology<'a> {
     pub(crate) n_layers: usize,
     pub(crate) hidden_size: usize,
-    pub(crate) ffn_dim: usize,
     pub(crate) checkpoint_has_projection_biases: bool,
     pub(crate) bound_tail_weight: &'a str,
     pub(crate) retained_tail_bias: &'a str,
@@ -184,6 +182,10 @@ pub(crate) fn plan_fastconformer_system_memory(
         for suffix in LAYER_SUFFIXES {
             let name = format!("enc.blk.{layer}.{suffix}");
             let bound = BOUND_LAYER_SUFFIXES.contains(suffix);
+            if !topology.checkpoint_has_projection_biases && OPTIONAL_BIAS_SUFFIXES.contains(suffix)
+            {
+                continue;
+            }
             if tensor_index.get(&name).is_some() {
                 layer_stable = add(
                     layer_stable,
@@ -197,11 +199,8 @@ pub(crate) fn plan_fastconformer_system_memory(
                         "parakeet layer bound construction bytes",
                     )?;
                 }
-            } else if !topology.checkpoint_has_projection_biases
-                && SYNTHETIC_BIAS_SUFFIXES.contains(suffix)
-            {
-                let elements =
-                    synthetic_bias_elements(suffix, topology.hidden_size, topology.ffn_dim);
+            } else if !topology.checkpoint_has_projection_biases && *suffix == "conv.dw.bias" {
+                let elements = topology.hidden_size;
                 layer_stable = add(
                     layer_stable,
                     synthetic_named_tensor_bytes(&name, elements)?,
@@ -343,14 +342,6 @@ pub(crate) fn graph_retained_bytes(
     Ok(bytes.finish())
 }
 
-fn synthetic_bias_elements(suffix: &str, hidden_size: usize, ffn_dim: usize) -> usize {
-    match suffix {
-        "ff1.up.bias" | "ff2.up.bias" => ffn_dim,
-        "conv.pw1.bias" => hidden_size.saturating_mul(2),
-        _ => hidden_size,
-    }
-}
-
 fn synthetic_named_tensor_bytes(
     name: &str,
     elements: usize,
@@ -366,44 +357,53 @@ fn synthetic_named_tensor_bytes(
     )
 }
 
-fn fastconformer_layer_tensors(layer: &FastConformerLayerWeights) -> [&NamedTensor; 35] {
+fn fastconformer_layer_tensors(
+    layer: &FastConformerLayerWeights,
+) -> impl Iterator<Item = &NamedTensor> {
     [
         &layer.ff1_norm_weight,
         &layer.ff1_norm_bias,
         &layer.ff1_up_weight,
-        &layer.ff1_up_bias,
         &layer.ff1_down_weight,
-        &layer.ff1_down_bias,
         &layer.attn_norm_weight,
         &layer.attn_norm_bias,
         &layer.attn_q_weight,
-        &layer.attn_q_bias,
         &layer.attn_k_weight,
-        &layer.attn_k_bias,
         &layer.attn_v_weight,
-        &layer.attn_v_bias,
         &layer.attn_out_weight,
-        &layer.attn_out_bias,
         &layer.attn_pos_weight,
         &layer.attn_pos_bias_u,
         &layer.attn_pos_bias_v,
         &layer.conv_norm_weight,
         &layer.conv_norm_bias,
         &layer.conv_pw1_weight,
-        &layer.conv_pw1_bias,
         &layer.conv_dw_weight,
         &layer.conv_dw_bias,
         &layer.conv_pw2_weight,
-        &layer.conv_pw2_bias,
         &layer.ff2_norm_weight,
         &layer.ff2_norm_bias,
         &layer.ff2_up_weight,
-        &layer.ff2_up_bias,
         &layer.ff2_down_weight,
-        &layer.ff2_down_bias,
         &layer.out_norm_weight,
         &layer.out_norm_bias,
     ]
+    .into_iter()
+    .chain(
+        [
+            layer.ff1_up_bias.as_ref(),
+            layer.ff1_down_bias.as_ref(),
+            layer.attn_q_bias.as_ref(),
+            layer.attn_k_bias.as_ref(),
+            layer.attn_v_bias.as_ref(),
+            layer.attn_out_bias.as_ref(),
+            layer.conv_pw1_bias.as_ref(),
+            layer.conv_pw2_bias.as_ref(),
+            layer.ff2_up_bias.as_ref(),
+            layer.ff2_down_bias.as_ref(),
+        ]
+        .into_iter()
+        .flatten(),
+    )
 }
 
 fn add(lhs: u64, rhs: u64, label: &str) -> Result<u64, SystemMemoryOwnerError> {

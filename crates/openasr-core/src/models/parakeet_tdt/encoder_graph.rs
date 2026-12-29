@@ -4,8 +4,8 @@
 //! for v3) and the joint ENCODER PROJECTION (`enc.proj`, d_model -> joint
 //! hidden) applied in-graph instead of a CTC head. Output is the per-frame
 //! projected encoder representation the shared TDT greedy control loop
-//! consumes. CPU evaluates predictor/joint with its scalar oracle; accelerated
-//! routes keep those neural stages in persistent device graphs.
+//! consumes. Qualified offline CPU sessions and accelerated routes run the
+//! predictor and joint in persistent graphs; other CPU paths use the host oracle.
 
 use super::graph_config::TdtHeadPlan;
 use crate::ggml_runtime::{
@@ -69,6 +69,7 @@ pub(crate) struct ParakeetTdtEncoderGraph {
     core: FastConformerEncoderCore,
     enc_proj_weight: WeightSlot,
     enc_proj_bias: GgmlStaticTensor,
+    allow_f16_glu: bool,
 }
 
 impl ParakeetTdtEncoderGraph {
@@ -131,7 +132,14 @@ impl ParakeetTdtEncoderGraph {
             core,
             enc_proj_weight,
             enc_proj_bias,
+            allow_f16_glu: false,
         })
+    }
+
+    /// Only the offline CPU session has passed the exact pack qualification gate.
+    pub(super) fn with_f16_glu(mut self) -> Self {
+        self.allow_f16_glu = true;
+        self
     }
 
     pub(crate) fn device_decoder_mut(&mut self) -> Option<&mut ParakeetTdtDeviceDecoder> {
@@ -160,6 +168,7 @@ impl ParakeetTdtEncoderGraph {
                 // Metadata-driven: parakeet-ctc's HF checkpoint scales, v3's
                 // does NOT (the HF conversion folded NeMo's xscaling away).
                 scale_input: metadata.scale_input,
+                allow_f16_glu: self.allow_f16_glu,
             },
             metadata.n_mels,
             mel.n_mels,

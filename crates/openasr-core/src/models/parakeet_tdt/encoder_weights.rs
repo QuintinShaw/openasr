@@ -1,15 +1,13 @@
 //! Load a parakeet-tdt `.oasr` pack into host weights: the FastConformer
 //! encoder stack (the shared `models::fastconformer::weights` skeleton --
-//! BatchNorm fold + zero-bias synthesis for the checkpoint's missing
+//! BatchNorm fold + optional handling of the checkpoint's missing
 //! attn/conv/FFN biases -- `parakeet_ctc::encoder_weights` also builds on),
 //! the encoder joint projection, and the CPU oracle's prediction-network /
 //! joint tensors (parakeet-tdt-only, no `parakeet_ctc` equivalent). Accelerated
 //! execution binds those latter tensors directly from the verified pack.
 //!
 //! The v3 checkpoint has NO attention/conv/FFN biases (`attention_bias` /
-//! `convolution_bias` false), so the shared loader synthesizes zero biases
-//! for the shared `nn::encoder::conformer_block`, which is bias-shaped. Zero
-//! biases are mathematically identity -- nothing model-specific is fabricated.
+//! `convolution_bias` false), so the shared graph skips their additions.
 
 use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
 use crate::models::fastconformer::{self, FastConformerLayerWeights, FastConformerWeightsError};
@@ -48,8 +46,7 @@ impl FastConformerWeightsError for ParakeetTdtWeightsError {
     }
 }
 
-/// v3 ships no attn/conv/FFN bias tensors at all -- the shared loader
-/// synthesizes zero biases of the right width for every layer.
+/// The v3 checkpoint omits projection biases.
 pub(crate) type ParakeetTdtEncoderLayerWeights = FastConformerLayerWeights;
 
 #[derive(Debug, Clone)]
@@ -199,17 +196,10 @@ pub(crate) fn load_parakeet_tdt_encoder_weights(
 
     let mut layers = Vec::with_capacity(metadata.n_layers);
     for layer in 0..metadata.n_layers {
-        // bias_present = false: v3 ships no attn/conv/FFN bias tensors; the
-        // shared loader synthesizes zero biases of the right width instead.
         layers.push(fastconformer::load_fastconformer_layer::<
             ParakeetTdtWeightsError,
         >(
-            reader,
-            &guard,
-            layer,
-            metadata.hidden_size,
-            metadata.ffn_dim,
-            false,
+            reader, &guard, layer, metadata.hidden_size, false
         )?);
     }
 
@@ -366,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_tdt_weights_with_synthesized_zero_biases_when_pack_present() {
+    fn loads_tdt_weights_without_projection_biases_when_pack_present() {
         let Some(path) = pack_path() else {
             eprintln!("skipping: parakeet-tdt-0.6b-v3 pack not present");
             return;
@@ -380,11 +370,9 @@ mod tests {
         let weights = load_parakeet_tdt_encoder_weights(&reader, &metadata).expect("weights");
         assert_eq!(weights.layers.len(), 24);
         let l0 = &weights.layers[0];
-        // Bias-free checkpoint: synthesized zero biases with the right widths.
-        assert_eq!(l0.attn_q_bias.values, vec![0.0; 1024]);
-        assert_eq!(l0.ff1_up_bias.values.len(), 4096);
-        assert!(l0.ff1_up_bias.values.iter().all(|&v| v == 0.0));
-        assert_eq!(l0.conv_pw1_bias.values.len(), 2048);
+        assert!(l0.attn_q_bias.is_none());
+        assert!(l0.ff1_up_bias.is_none());
+        assert!(l0.conv_pw1_bias.is_none());
         // BN fold ran over the synthesized dw bias: beta - mean*scale is NOT
         // all-zero for a trained BN.
         assert!(l0.conv_dw_bias.values.iter().any(|&v| v != 0.0));

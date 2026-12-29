@@ -391,7 +391,7 @@ fn parakeet_tdt_contract_geometry_fields(
         head_dim,
         n_mels,
         subsampling_channels,
-        // v3 ships no attn/conv/FFN bias tensors; the loader synthesizes zeros.
+        // v3 ships no attn/conv/FFN bias tensors.
         bias_present: false,
     }
 }
@@ -647,7 +647,7 @@ mod tests {
             .collect();
         assert_eq!(names.len(), descriptors.len(), "names must be unique");
         // The bias-free checkpoint must NOT be required to carry projection
-        // biases: the loader synthesizes them as zeros.
+        // biases: their additions are omitted from the graph.
         for forbidden in ["enc.blk.0.ff1.up.bias", "enc.blk.0.attn.q.bias"] {
             assert!(
                 !names.contains(forbidden),

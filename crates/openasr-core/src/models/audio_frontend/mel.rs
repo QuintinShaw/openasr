@@ -329,8 +329,46 @@ fn slaney_f64_espnet_filterbank(config: FilterbankConfig, fft_bins: usize) -> Ve
     filters
 }
 
+/// Project frame-major power through a mel-major filterbank. Triangular rows
+/// have compact support; keep the original summation order within each band.
+pub(crate) fn project_power(power: &[f32], fft_bins: usize, filters: &[f32]) -> Vec<f32> {
+    let bands: Vec<_> = filters
+        .chunks_exact(fft_bins)
+        .map(|row| {
+            let start = row.iter().position(|&w| w != 0.0).unwrap_or(row.len());
+            let end = row.iter().rposition(|&w| w != 0.0).map_or(start, |i| i + 1);
+            (row, start..end)
+        })
+        .collect();
+    let mut values = Vec::with_capacity(power.len() / fft_bins * bands.len());
+    for frame in power.chunks_exact(fft_bins) {
+        let finite = frame.iter().all(|v| v.is_finite());
+        for (filter, band) in &bands {
+            // Extreme inputs must retain IEEE zero times infinity/NaN behavior.
+            let span = if finite { band.clone() } else { 0..fft_bins };
+            let energy = frame[span.clone()]
+                .iter()
+                .zip(&filter[span])
+                .map(|(p, w)| p * w)
+                .fold(0.0, |sum, value| sum + value);
+            values.push(energy);
+        }
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_bands_match_dense_projection_including_empty_and_nonfinite_rows() {
+        let filters = [0., 1., 0., 0.5, 0., 0., 0., 0., 0., 0.];
+        let power = [2., 3., 4., 5., 6., f32::INFINITY, 1., 2., 3., 4.];
+        let values = super::project_power(&power, 5, &filters);
+        assert_eq!(&values[..2], &[5.5, 0.0]);
+        assert_eq!(values.len(), 4);
+        assert!(values[2..].iter().all(|x| x.is_nan()));
+    }
+
     use super::*;
 
     /// Exact reimplementation of the pre-refactor

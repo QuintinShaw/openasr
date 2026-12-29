@@ -863,7 +863,6 @@ fn conv_module<'a>(
     let map = ggml_err(stage);
     let conv_inner = config.conv_inner_dim();
     let kernel = config.conv_kernel_size;
-    let padding = kernel / 2;
 
     let normed = affine_ln(
         graph,
@@ -875,39 +874,16 @@ fn conv_module<'a>(
     )?;
     let up = linear(graph, weights.conv_up_w, normed, weights.conv_up_b, stage)?;
 
-    // GLU(dim=channel): first half is the value branch, second half the gate.
-    let f32_size = std::mem::size_of::<f32>();
-    let up_nb1 = 2 * conv_inner * f32_size;
-    let value = graph
-        .view_2d(up, conv_inner, frames, up_nb1, 0)
-        .map_err(map)?;
-    let value = graph.cont(value).map_err(map)?;
-    let gate = graph
-        .view_2d(up, conv_inner, frames, up_nb1, conv_inner * f32_size)
-        .map_err(map)?;
-    let gate = graph.cont(gate).map_err(map)?;
-    let gate = graph.sigmoid(gate).map_err(map)?;
-    let glu_out = graph.mul(value, gate).map_err(map)?;
-
-    // Depthwise temporal conv: transpose to [frames, channels] so the conv's
-    // spatial (width) axis is time, then back.
-    let transposed = graph.transpose(glu_out).map_err(map)?;
-    let transposed = graph.cont(transposed).map_err(map)?;
-    let as_4d = graph
-        .reshape_4d(transposed, frames, 1, conv_inner, 1)
-        .map_err(map)?;
-    // As with the relative-position table, the pack preserves the source
-    // `[channels, 1, kernel]` extent order while the direct ggml depthwise op
-    // consumes `[kernel, 1, 1, channels]`; contiguous bytes are identical.
-    let conv_dw_w = graph
-        .reshape_4d(weights.conv_dw_w, kernel, 1, 1, conv_inner)
-        .map_err(map)?;
-    let conv = graph
-        .depthwise_conv_2d(conv_dw_w, as_4d, 1, 1, padding, 0, 1, 1)
-        .map_err(map)?;
-    let conv = graph.permute(conv, 1, 2, 0, 3).map_err(map)?;
-    let conv = graph.cont(conv).map_err(map)?;
-    let conv = graph.reshape_2d(conv, conv_inner, frames).map_err(map)?;
+    let glu_out = crate::nn::conv::channel_glu(graph, up, conv_inner, frames).map_err(map)?;
+    let conv = crate::nn::conv::temporal_depthwise(
+        graph,
+        glu_out,
+        weights.conv_dw_w,
+        conv_inner,
+        frames,
+        kernel,
+    )
+    .map_err(map)?;
 
     // Folded BatchNorm1d + SiLU.
     let conv = graph.mul(conv, weights.conv_bn_scale).map_err(map)?;
