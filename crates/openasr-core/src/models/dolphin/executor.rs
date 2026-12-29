@@ -13,6 +13,8 @@
 
 #![allow(dead_code)]
 
+mod cpu;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -143,8 +145,21 @@ fn insert_pool_tensor(
 pub(crate) fn load_dolphin_runtime_weights_from_pack(
     reader: &GgufTensorDataReader,
 ) -> Result<DolphinRuntimeWeights, GgufTensorDataReadError> {
-    let mut weights = DolphinRuntimeWeights::default();
+    load_table(reader, None)
+}
+
+fn load_table(
+    reader: &GgufTensorDataReader,
+    model: Option<cpu::Model>,
+) -> Result<DolphinRuntimeWeights, GgufTensorDataReadError> {
+    let mut weights = DolphinRuntimeWeights {
+        model,
+        ..Default::default()
+    };
     for tensor in reader.tensor_index().tensors() {
+        if weights.model.is_some() && tensor.name == "decoder.embed.0.weight" {
+            continue;
+        }
         insert_pool_tensor(&mut weights, reader, &tensor.name, &tensor.dims)?;
     }
     Ok(weights)
@@ -220,13 +235,20 @@ pub(crate) struct DolphinPipelineOutput {
 pub(crate) struct DolphinRuntimeWeights {
     f32_tensors: HashMap<String, Vec<f32>>,
     native_weights: HashMap<String, GgufOwnedWeightTensorPayload>,
+    model: Option<cpu::Model>,
 }
 
 impl DolphinRuntimeWeights {
-    fn quoted_system_memory_bytes(reader: &GgufTensorDataReader) -> Result<(u64, u64), String> {
+    fn quoted_system_memory_bytes(
+        index: &crate::GgufTensorIndex,
+        mapped: bool,
+    ) -> Result<(u64, u64), String> {
         let mut retained = 0u64;
         let mut peak = 0u64;
-        for tensor in reader.tensor_index().tensors() {
+        for tensor in index.tensors() {
+            if mapped && tensor.name == "decoder.embed.0.weight" {
+                continue;
+            }
             let key_bytes = u64::try_from(tensor.name.len())
                 .map_err(|_| "dolphin tensor name length exceeds u64".to_string())?;
             let native_candidate = is_native_matmul_weight(&tensor.name, &tensor.dims);
@@ -310,6 +332,10 @@ impl DolphinRuntimeWeights {
 }
 
 impl DolphinWeightProvider for DolphinRuntimeWeights {
+    fn cpu_preflight(&self) -> Option<&crate::GgufRuntimeSourcePreflight> {
+        self.model.as_ref().map(|model| &model.preflight)
+    }
+
     fn tensor(&self, name: &str) -> Option<&[f32]> {
         self.f32_tensors.get(name).map(Vec::as_slice)
     }
@@ -352,6 +378,16 @@ pub(crate) struct DolphinPreparedRuntime {
 }
 
 impl DolphinPreparedRuntime {
+    fn quote(
+        weights: &DolphinRuntimeWeights,
+        metadata: &GgufMetadata,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, String> {
+        let (peak, retained) = Self::quoted_system_memory_bytes(weights, metadata)?;
+        SystemMemoryAllocationQuote::new(format!("dolphin-prepared-runtime:{id}"), peak, retained)
+            .map_err(|e| e.to_string())
+    }
+
     fn quoted_system_memory_bytes(
         weights: &DolphinRuntimeWeights,
         metadata: &GgufMetadata,
@@ -775,6 +811,7 @@ const DOLPHIN_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
 pub(crate) struct DolphinGgmlExecutor {
     weights: Arc<DolphinRuntimeWeightsCache>,
     prepared_runtimes: Arc<DolphinPreparedRuntimePool>,
+    cpu: Arc<cpu::CpuCache>,
 }
 
 impl std::fmt::Debug for DolphinGgmlExecutor {
@@ -788,17 +825,19 @@ impl std::fmt::Debug for DolphinGgmlExecutor {
 impl Default for DolphinGgmlExecutor {
     fn default() -> Self {
         let host_budget = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
+        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+            DOLPHIN_RUNTIME_MAX_IDLE_ENTRIES,
+            host_budget,
+            DOLPHIN_RUNTIME_MAX_INSTANCES_PER_KEY,
+        );
         Self {
+            cpu: Arc::new(cpu::CpuCache::new(limits)),
             weights: Arc::new(AdmittedHostObjectCache::new(
                 AdmittedHostObjectCacheLimits::new(DOLPHIN_RUNTIME_MAX_IDLE_ENTRIES, host_budget),
             )),
             prepared_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-dolphin-runtime-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                    DOLPHIN_RUNTIME_MAX_IDLE_ENTRIES,
-                    host_budget,
-                    DOLPHIN_RUNTIME_MAX_INSTANCES_PER_KEY,
-                ),
+                limits,
             )),
         }
     }
@@ -818,7 +857,10 @@ impl DolphinGgmlExecutor {
             key,
             || {
                 let (peak_bytes, retained_bytes) =
-                    DolphinRuntimeWeights::quoted_system_memory_bytes(reader)?;
+                    DolphinRuntimeWeights::quoted_system_memory_bytes(
+                        reader.tensor_index(),
+                        false,
+                    )?;
                 let quote = SystemMemoryAllocationQuote::new(
                     format!("dolphin-runtime-weights:{content_id}"),
                     peak_bytes,
@@ -864,18 +906,9 @@ impl DolphinGgmlExecutor {
         self.prepared_runtimes.checkout_or_try_build_with(
             key,
             move || {
-                let (peak_bytes, retained_bytes) =
-                    DolphinPreparedRuntime::quoted_system_memory_bytes(
-                        &quote_weights,
-                        &quote_metadata,
-                    )?;
-                let quote = SystemMemoryAllocationQuote::new(
-                    format!("dolphin-prepared-runtime:{content_id}"),
-                    peak_bytes,
-                    retained_bytes,
-                )
-                .map_err(|error| error.to_string())?;
-                Ok((retained_bytes, (quote, weights, metadata)))
+                let quote =
+                    DolphinPreparedRuntime::quote(&quote_weights, &quote_metadata, &content_id)?;
+                Ok((quote.retained_bytes, (quote, weights, metadata)))
             },
             move |(quote, weights, metadata)| match SystemMemoryOwner::try_allocate_transaction(
                 quote,
@@ -903,6 +936,7 @@ impl DolphinGgmlExecutor {
     }
 
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.prepared_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.weights
@@ -910,6 +944,7 @@ impl DolphinGgmlExecutor {
     }
 
     fn clear_runtime_state(&self) {
+        self.cpu.clear();
         self.prepared_runtimes.clear();
         self.weights.clear();
     }
@@ -944,6 +979,20 @@ impl GgmlAsrViewExecutor for DolphinGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
+        self.execute_inner(request, true)
+    }
+
+    fn unload_idle_state(&self) {
+        self.clear_runtime_state();
+    }
+}
+
+impl DolphinGgmlExecutor {
+    fn execute_inner(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        offline: bool,
+    ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: crate::arch::DOLPHIN_EXECUTOR_COMPONENT_ID,
             adapter_id: request.selected_family.adapter_id,
@@ -961,22 +1010,7 @@ impl GgmlAsrViewExecutor for DolphinGgmlExecutor {
         // `auto_gpu_policy = AllBackends`), carried as an explicit field --
         // never re-derived from a thread-local here.
         let backend = request.resolved_runtime.backend();
-        let reader = build_runtime_tensor_reader_from_preflight(preflight)
-            .map_err(|error| fail(format!("dolphin pack tensor reader failed: {error}")))?;
-        // The immutable dequantized/native-mapped table is admitted once per
-        // content id. Backend-bound mutable runtimes are then checked out from
-        // owner-thread actors keyed by the exact content and execution lane.
-        let weights = self
-            .cached_runtime_weights(&preflight.runtime_source, &reader)
-            .map_err(fail)?;
-        let actor = self
-            .checkout_prepared_runtime(
-                &preflight.runtime_source,
-                Arc::clone(&preflight.metadata),
-                weights,
-                backend,
-            )
-            .map_err(fail)?;
+
         let metadata = Arc::clone(&preflight.metadata);
         let samples = request.prepared_audio.samples_f32.to_owned_pcm_slice();
         let language = request.request_options.language.clone();
@@ -990,22 +1024,43 @@ impl GgmlAsrViewExecutor for DolphinGgmlExecutor {
             .cloned();
         // Thread the request language into the decode prefix builder; an
         // unsupported code / missing region token fails closed here (typed).
-        let output = actor
-            .call_mut(move |state| {
-                run_dolphin_pipeline_with_progress(
-                    &mut state.runtime,
-                    &state._weights,
-                    &metadata,
-                    &samples,
-                    DOLPHIN_REFERENCE_RESCORE_CTC_WEIGHT,
-                    language.as_deref(),
-                    phrase_bias.as_ref(),
-                    &|| control.is_canceled(),
-                    decode_work_progress.as_ref(),
-                )
-            })
-            .map_err(|error| fail(error.to_string()))?
-            .map_err(fail)?;
+        let run = move |state: &mut DolphinPreparedRuntimeActorState| {
+            run_dolphin_pipeline_with_progress(
+                &mut state.runtime,
+                &state._weights,
+                &metadata,
+                &samples,
+                DOLPHIN_REFERENCE_RESCORE_CTC_WEIGHT,
+                language.as_deref(),
+                phrase_bias.as_ref(),
+                &|| control.is_canceled(),
+                decode_work_progress.as_ref(),
+            )
+        };
+        let output = if let Some(configs) = offline.then(|| cpu::configs(request)).flatten() {
+            use crate::models::native_execution_services::session::Stage;
+            // One synchronous job covers frontend, encoder and joint decode.
+            self.cpu
+                .checkout(request, configs)
+                .map_err(fail)?
+                .run(Stage::Encoder, run)
+        } else {
+            let reader = build_runtime_tensor_reader_from_preflight(preflight)
+                .map_err(|error| fail(format!("dolphin pack tensor reader failed: {error}")))?;
+            let weights = self
+                .cached_runtime_weights(&preflight.runtime_source, &reader)
+                .map_err(fail)?;
+            self.checkout_prepared_runtime(
+                &preflight.runtime_source,
+                Arc::clone(&preflight.metadata),
+                weights,
+                backend,
+            )
+            .map_err(fail)?
+            .call_mut(run)
+        }
+        .map_err(|error| fail(error.to_string()))?
+        .map_err(fail)?;
 
         let duration = request.prepared_audio.samples_f32.len() as f32
             / request.prepared_audio.sample_rate_hz.max(1) as f32;
@@ -1020,10 +1075,6 @@ impl GgmlAsrViewExecutor for DolphinGgmlExecutor {
             carry_context: None,
             decode_truncation: None,
         })
-    }
-
-    fn unload_idle_state(&self) {
-        self.clear_runtime_state();
     }
 }
 
@@ -1075,7 +1126,7 @@ impl GgmlAsrStreamingExecutor for DolphinGgmlExecutor {
             "dolphin",
             request,
             STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT.with_minimum_encodable_samples(min_samples),
-            <DolphinGgmlExecutor as GgmlAsrViewExecutor>::execute_view,
+            |executor, request| executor.execute_inner(request, false),
         )
     }
 }

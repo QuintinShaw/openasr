@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 
-use super::weights::{WeightBuilder, WeightError};
+use super::weights::{PackViews, WeightBuilder, WeightError};
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlStaticTensor, StaticWeightBuilder, StaticWeights,
@@ -173,6 +173,10 @@ pub(crate) struct DolphinNativeWeight<'a> {
 
 /// Weight source keyed by the WeNet `encoder.*`/`decoder.*`/`ctc.*` tensor name.
 pub(crate) trait DolphinWeightProvider {
+    fn cpu_preflight(&self) -> Option<&crate::GgufRuntimeSourcePreflight> {
+        None
+    }
+
     /// Dequantized (or raw-f32) view: 1-D vectors, convs, position tables, the
     /// decoder token embedding (get_rows), CMVN, and any rank-2 weight the
     /// provider keeps in f32.
@@ -435,6 +439,7 @@ impl BlockStaticWeights {
 }
 
 struct EncoderStaticWeights {
+    _views: Option<PackViews>,
     pos_table: GgmlStaticTensor,
     embed: EmbedStaticWeights,
     blocks: Vec<BlockStaticWeights>,
@@ -1135,23 +1140,34 @@ impl DolphinEncoderRuntime {
         backend: GgmlCpuGraphBackend,
         pos_capacity_frames: usize,
     ) -> Result<Self, DolphinEncoderError> {
-        let graph_config = crate::models::graph_runtime_config::apply_request_execution_placement(
-            GgmlCpuGraphConfig {
-                context_bytes: GgmlCpuGraphConfig::metadata_context_bytes(
-                    DOLPHIN_ENCODER_GRAPH_NODE_CAPACITY,
-                ),
-                graph_size: DOLPHIN_ENCODER_GRAPH_NODE_CAPACITY,
-                n_threads: GgmlCpuGraphConfig::resolve_runtime_thread_count_for(
-                    backend,
-                    crate::ggml_runtime::GgmlCpuGraphThreadingWorkload::EncoderPrelude,
-                ),
+        let graph_config = Self::graph_config(backend);
+        Self::build(config, provider, pos_capacity_frames, graph_config)
+    }
+
+    pub(super) fn graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
+        crate::models::graph_runtime_config::apply_request_execution_placement(GgmlCpuGraphConfig {
+            context_bytes: GgmlCpuGraphConfig::metadata_context_bytes(
+                DOLPHIN_ENCODER_GRAPH_NODE_CAPACITY,
+            ),
+            graph_size: DOLPHIN_ENCODER_GRAPH_NODE_CAPACITY,
+            n_threads: GgmlCpuGraphConfig::resolve_runtime_thread_count_for(
                 backend,
-                // CPU/unscoped callers retain the bounded gallocr scheduler. The
-                // active policy placement is applied last: FullDevice must be direct,
-                // while Dolphin's qualified Vulkan split uses Hybrid.
-                use_scheduler: true,
-            },
-        );
+                crate::ggml_runtime::GgmlCpuGraphThreadingWorkload::EncoderPrelude,
+            ),
+            backend,
+            // CPU/unscoped callers retain the bounded gallocr scheduler. The
+            // active policy placement is applied last: FullDevice must be direct,
+            // while Dolphin's qualified Vulkan split uses Hybrid.
+            use_scheduler: true,
+        })
+    }
+
+    fn build(
+        config: &DolphinEncoderConfig,
+        provider: &dyn DolphinWeightProvider,
+        pos_capacity_frames: usize,
+        graph_config: GgmlCpuGraphConfig,
+    ) -> Result<Self, DolphinEncoderError> {
         let runner = GgmlCpuGraphRunner::new(graph_config).map_err(ggml_err("runner_init"))?;
         let count = DOLPHIN_ENCODER_ARENA_TENSORS_PER_BLOCK
             .saturating_mul(config.num_blocks)
@@ -1169,12 +1185,14 @@ impl DolphinEncoderRuntime {
             ),
             super::package_import::DolphinLanguageScheme::CnDialect => None,
         };
+        let views = PackViews::new(&runner, provider, count).map_err(ggml_err("encoder_views"))?;
         let resident = StaticWeights::build(
             runner,
             count,
             |stage, source| DolphinEncoderError::Ggml { stage, source },
             |uploads| {
                 let mut builder = WeightBuilder {
+                    views: views.as_ref(),
                     uploads,
                     provider,
                     label: "dolphin_weight",
@@ -1202,6 +1220,7 @@ impl DolphinEncoderRuntime {
                     )?,
                 };
                 Ok(EncoderStaticWeights {
+                    _views: views,
                     embed,
                     blocks,
                     after_norm_w,
