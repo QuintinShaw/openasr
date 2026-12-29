@@ -36,8 +36,8 @@ use crate::arch::{
     COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID, OpenAsrArchitectureRegistry, OpenAsrBlockStackStrategy,
 };
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlDecodeReuseMode, GgufRuntimeSourcePreflight,
-    ResolvedFamilyRuntimeInput,
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0, GgmlCpuGraphBackend, GgmlDecodeOutputPlan,
+    GgmlDecodeReuseMode, GgufRuntimeSourcePreflight, ResolvedFamilyRuntimeInput,
 };
 use crate::models::admitted_pinned_runtime_actor_pool::{
     AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
@@ -53,14 +53,14 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ, build_seq2seq_streaming_session,
 };
-use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
-use crate::models::prepared_runtime_cache::PreparedRuntimeHandle;
-use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
-use crate::models::runtime_prepared_registry::{
-    BuiltinPreparedRuntime, BuiltinPreparedRuntimeCache, BuiltinPreparedRuntimeRegistryError,
-    PreparedRuntimeLookup,
+use crate::models::native_execution_services::session::{
+    CpuSessionDemand, Session, SessionPool, SessionRequest, Stage,
 };
-use crate::models::seq2seq_decoder_state::Seq2SeqResidentCapacity;
+use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
+use crate::models::prepared_runtime_cache::PreparedRuntimeCache;
+use crate::models::runtime_cache_coordinator::{PackContentKey, canonical_runtime_cache_path};
+use crate::models::runtime_prepared_registry::BuiltinPreparedRuntimeRegistryError;
+use crate::models::seq2seq_decoder_state::{Seq2SeqDecoderState, Seq2SeqResidentCapacity};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
@@ -93,6 +93,7 @@ type CohereDecoderRuntimeCacheKey = (
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CohereUnifiedRuntimeCacheKey {
     content: PackContentKey,
+    cpu_generation: Option<(crate::StrongFileIdentity, usize)>,
     lane: ExecutionLaneKey,
     resident_capacity: Seq2SeqResidentCapacity,
     output_plan: GgmlDecodeOutputPlan,
@@ -107,7 +108,7 @@ struct CohereUnifiedRuntimeCacheKey {
 /// them, including while the actor is idle in the checkout pool.
 struct CohereEncoderRuntimeActorState {
     runtime: CohereTranscribeEncoderGraphRuntime,
-    _prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+    _prepared_owner: model_load::Owner,
 }
 
 impl std::fmt::Debug for CohereEncoderRuntimeActorState {
@@ -119,13 +120,13 @@ impl std::fmt::Debug for CohereEncoderRuntimeActorState {
 
 struct CohereDecoderRuntimeActorState {
     runtime: CohereDecoderGraphRuntime,
-    _prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+    _prepared_owner: model_load::Owner,
 }
 
 struct CohereUnifiedRuntimeActorState {
     encoder: CohereTranscribeEncoderGraphRuntime,
     decoder: CohereDecoderGraphRuntime,
-    _prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+    _prepared_owner: model_load::Owner,
 }
 
 impl std::fmt::Debug for CohereUnifiedRuntimeActorState {
@@ -158,8 +159,23 @@ type CohereEncoderRuntimeActor =
     PinnedRuntimeActorCheckout<CohereEncoderRuntimeCacheKey, CohereEncoderRuntimeActorState>;
 type CohereDecoderRuntimeActor =
     PinnedRuntimeActorCheckout<CohereDecoderRuntimeCacheKey, CohereDecoderRuntimeActorState>;
-type CohereUnifiedRuntimeActor =
-    PinnedRuntimeActorCheckout<CohereUnifiedRuntimeCacheKey, CohereUnifiedRuntimeActorState>;
+enum CohereUnifiedRuntimeActor {
+    Cpu(Session<CohereUnifiedRuntimeCacheKey, CohereUnifiedRuntimeActorState>),
+    Gpu(PinnedRuntimeActorCheckout<CohereUnifiedRuntimeCacheKey, CohereUnifiedRuntimeActorState>),
+}
+
+impl CohereUnifiedRuntimeActor {
+    fn run<O: Send + 'static, E: Send + 'static>(
+        &self,
+        stage: Stage,
+        job: impl FnOnce(&mut CohereUnifiedRuntimeActorState) -> Result<O, E> + Send + 'static,
+    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+        match self {
+            Self::Cpu(session) => session.run(stage, job),
+            Self::Gpu(actor) => actor.call_mut_fallible(job),
+        }
+    }
+}
 
 // Test-only build counters, incremented from inside the two caches' `build`
 // closures below -- lets a same-thread test pin "a second call against the
@@ -247,6 +263,36 @@ impl CohereUnifiedRuntimeActorState {
     }
 }
 
+mod model_load;
+
+fn cohere_cpu_session_pack(
+    model_id: Option<&str>,
+    tensor_types: impl Iterator<Item = i32>,
+) -> bool {
+    let tier = match model_id {
+        Some("cohere-transcribe-03-2026") => None,
+        Some(id) => match id.split_once(':') {
+            Some(("cohere-transcribe-03-2026", tag)) => match crate::canonical_quant_tag(tag) {
+                "fp16" => Some(GGML_TYPE_F16),
+                "q8_0" => Some(GGML_TYPE_Q8_0),
+                _ => return false,
+            },
+            _ => return false,
+        },
+        None => return false,
+    };
+    let mut actual = GGML_TYPE_F32;
+    for storage in tensor_types {
+        match storage {
+            GGML_TYPE_Q8_0 => actual = GGML_TYPE_Q8_0,
+            GGML_TYPE_F16 if actual == GGML_TYPE_F32 => actual = GGML_TYPE_F16,
+            GGML_TYPE_F32 | GGML_TYPE_F16 => (),
+            _ => return false,
+        }
+    }
+    actual != GGML_TYPE_F32 && tier.is_none_or(|tier| tier == actual)
+}
+
 fn cohere_unified_runtime_enabled(
     allow_unified_runtime: bool,
     resolved_runtime: ResolvedFamilyRuntimeInput,
@@ -328,10 +374,12 @@ impl LayerCountResolver for CohereLayerCountResolver {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CohereTranscribeGgmlExecutor {
-    runtime_cache_by_path: BuiltinPreparedRuntimeCache,
+    model_builds: model_load::ModelBuilds,
+    runtime_cache_by_path: PreparedRuntimeCache<model_load::MappedRuntime>,
     encoder_runtimes: Arc<CohereEncoderRuntimePool>,
     decoder_runtimes: Arc<CohereDecoderRuntimePool>,
     unified_gpu_runtimes: Arc<CohereUnifiedRuntimePool>,
+    cpu_sessions: Arc<SessionPool<CohereUnifiedRuntimeCacheKey, CohereUnifiedRuntimeActorState>>,
     serve_batch_engines: CohereServeBatchEngineRegistry,
 }
 
@@ -345,7 +393,8 @@ impl Default for CohereTranscribeGgmlExecutor {
             COHERE_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
         Self {
-            runtime_cache_by_path: BuiltinPreparedRuntimeCache::default(),
+            model_builds: model_load::ModelBuilds::default(),
+            runtime_cache_by_path: PreparedRuntimeCache::default(),
             encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-cohere-encoder-owner",
                 limits,
@@ -358,6 +407,7 @@ impl Default for CohereTranscribeGgmlExecutor {
                 "openasr-cohere-unified-gpu-owner",
                 limits,
             )),
+            cpu_sessions: Arc::new(SessionPool::new("openasr-coh-cpu", limits)),
             serve_batch_engines: CohereServeBatchEngineRegistry::default(),
         }
     }
@@ -392,17 +442,27 @@ impl CohereTranscribeGgmlExecutor {
         // Snapshot the exact request lane once at the boundary. Every owner and
         // cache below receives this identity; none may re-read ambient TLS.
         let execution_lane = current_execution_lane_key(backend);
+        // The legacy Cohere CPU runner computes full logits even when the
+        // shared planner authorizes native first-max. Keep that behavior and
+        // the request's plan unchanged when selecting its owner.
+        let cpu_demand = (allow_unified_runtime
+            && backend == GgmlCpuGraphBackend::Cpu
+            && !request.request_options.serve_batch.enabled()
+            && request.request_options.adapter_path.is_none()
+            && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::FreshGraph
+            && cohere_cpu_session_pack(
+                preflight.metadata().get_string("openasr.model.id"),
+                preflight
+                    .tensor_index()
+                    .tensors()
+                    .iter()
+                    .map(|t| t.ggml_type),
+            )
+            && model_load::sealed_cpu_source(preflight.runtime_source()).is_some())
+        .then(CpuSessionDemand::preparing);
         emit_cohere_debug_timing_if_enabled("runtime_preflight", preflight_start, None);
         let prepared_runtime_start = debug_timing_start();
-        let prepared_runtime_owner = self.runtime_cache_by_path.prepared_runtime_for_preflight(
-            PreparedRuntimeLookup {
-                model_architecture: request.selected_family.model_architecture,
-                preflight,
-                backend,
-            },
-            map_prepared_runtime_registry_error,
-            cohere_runtime_cache_slot_unavailable,
-        )?;
+        let prepared_runtime_owner = self.prepare_for_route(request, cpu_demand.is_some())?;
         let prepared_runtime = prepared_runtime_owner
             .as_ref()
             .as_cohere_transcribe()
@@ -438,6 +498,7 @@ impl CohereTranscribeGgmlExecutor {
             skip_serve_batch,
             allow_unified_runtime,
             execution_lane,
+            cpu_demand,
         )
     }
 
@@ -447,12 +508,13 @@ impl CohereTranscribeGgmlExecutor {
         preflight: &GgufRuntimeSourcePreflight,
         request: &GgmlAsrExecutionViewRequest,
         prepared_runtime: &CoherePreparedRuntime,
-        prepared_runtime_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_runtime_owner: model_load::Owner,
         features: CohereTranscribeMelFeatures,
-        decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
+        decoder_state: Seq2SeqDecoderState,
         skip_serve_batch: bool,
         allow_unified_runtime: bool,
         execution_lane: ExecutionLaneKey,
+        cpu_demand: Option<CpuSessionDemand>,
     ) -> Result<GgmlAsrExecutionResult, CohereTranscribeGgmlExecutorError> {
         let runtime_source = &preflight.runtime_source;
         let runtime_path = runtime_source.path();
@@ -551,7 +613,15 @@ impl CohereTranscribeGgmlExecutor {
             resolved_runtime,
             skip_serve_batch || !allow_unified_runtime || serve_batch_active,
         );
-        let unified_gpu_runtime = if cohere_unified_runtime_enabled(
+        let unified_runtime = if cpu_demand.is_some() {
+            Some(self.checkout_cpu_session(
+                request,
+                prepared_runtime,
+                Arc::clone(&prepared_runtime_owner),
+                decoder_state,
+                execution_lane.clone(),
+            )?)
+        } else if cohere_unified_runtime_enabled(
             allow_unified_runtime,
             resolved_runtime,
             request.request_options.adapter_path.is_some(),
@@ -571,9 +641,10 @@ impl CohereTranscribeGgmlExecutor {
         } else {
             None
         };
+        drop(cpu_demand);
         let encoder_start = debug_timing_start();
-        let encoder_output = match unified_gpu_runtime.as_ref() {
-            Some(actor) => self.encode_with_unified_gpu_runtime(actor, features),
+        let encoder_output = match unified_runtime.as_ref() {
+            Some(actor) => self.encode_with_unified_runtime(actor, features),
             None => self.encode_with_owned_cohere_encoder_runtime(
                 preflight,
                 features,
@@ -594,8 +665,8 @@ impl CohereTranscribeGgmlExecutor {
         emit_cohere_debug_encoder_preview_if_enabled(&encoder_output);
         let decoder_start = debug_timing_start();
         let audio_duration = audio_duration_seconds(&request.prepared_audio);
-        let decode = if let Some(actor) = unified_gpu_runtime.as_ref() {
-            self.decode_with_unified_gpu_runtime(
+        let decode = if let Some(actor) = unified_runtime.as_ref() {
+            self.decode_with_unified_runtime(
                 actor,
                 &prepared_runtime.tokenizer,
                 prepared_runtime.metadata,
@@ -737,8 +808,11 @@ impl CohereTranscribeGgmlExecutor {
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.unified_gpu_runtimes
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
-        shutdown_cohere_serve_batch_engines(&self.serve_batch_engines);
+        self.model_builds.invalidate(Some(pack_content_id));
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
+        self.cpu_sessions
+            .evict_where(|key| key.content.pack_content_id == pack_content_id);
+        shutdown_cohere_serve_batch_engines(&self.serve_batch_engines);
     }
 }
 
@@ -770,10 +844,107 @@ impl CohereTranscribeGgmlExecutor {
         }
     }
 
+    fn checkout_cpu_session(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        model: &CoherePreparedRuntime,
+        prepared_owner: model_load::Owner,
+        decoder_state: Seq2SeqDecoderState,
+        lane: ExecutionLaneKey,
+    ) -> Result<CohereUnifiedRuntimeActor, CohereTranscribeGgmlExecutorError> {
+        let source = model.preflight.runtime_source();
+        let content_id = source.content_id();
+        let key = CohereUnifiedRuntimeCacheKey {
+            content: PackContentKey::for_runtime_source(source),
+            // The session pins this allocation, so its address cannot be
+            // reused while a stale session or queued checkout still owns it.
+            cpu_generation: Some((
+                source.strong_file_identity(),
+                Arc::as_ptr(&prepared_owner) as usize,
+            )),
+            lane,
+            resident_capacity: decoder_state.resident_capacity(),
+            output_plan: request.resolved_runtime.output_plan(),
+            reuse_mode: request.resolved_runtime.reuse_mode(),
+        };
+        let capacity_error = |reason| CohereTranscribeGgmlExecutorError::RuntimeOwnershipFailed {
+            stage: "cpu-session",
+            reason,
+        };
+        let backend = GgmlCpuGraphBackend::Cpu;
+        let generation = Arc::downgrade(&prepared_owner);
+        let session = self.cpu_sessions.checkout_session(
+            key.clone(),
+            SessionRequest {
+                content_id,
+                control: &request.execution_context.control,
+                cpu: Some([
+                    cohere_encoder_graph_config(backend),
+                    cohere_decoder_graph_config(backend, false),
+                ]),
+                max_sessions: COHERE_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
+            },
+            || {
+                CohereUnifiedRuntimeActorState::system_memory_quote(
+                    model.metadata,
+                    decoder_state,
+                    content_id,
+                    DeviceGreedyStepOutputMode::FullLogits,
+                )
+                .map_err(capacity_error)
+            },
+            move || {
+                let model = prepared_owner
+                    .as_ref()
+                    .as_cohere_transcribe()
+                    .ok_or_else(|| {
+                        capacity_error("CPU session received a non-Cohere prepared model".into())
+                    })?;
+                model
+                    .retain_cpu_weight_residency()
+                    .map_err(capacity_error)?;
+                let encoder = CohereTranscribeEncoderGraphRuntime::new(
+                    &model.encoder_weights,
+                    model.metadata,
+                    &model.preflight,
+                    backend,
+                )
+                .map_err(map_encoder_error)?;
+                let loaded = encoder.loaded_weight_context().ok_or_else(|| {
+                    capacity_error("CPU encoder did not retain the loaded weight context".into())
+                })?;
+                let decoder = CohereDecoderGraphRuntime::new_with_shared_cpu_weights(
+                    &model.decoder_weights,
+                    model.metadata,
+                    decoder_state,
+                    loaded.clone(),
+                )
+                .map_err(map_decoder_error)?;
+                Ok(CohereUnifiedRuntimeActorState {
+                    encoder,
+                    decoder,
+                    _prepared_owner: prepared_owner,
+                })
+            },
+            CohereUnifiedRuntimeActorState::retained_system_memory_bytes,
+            |error| Self::map_actor_error("cpu-session", error),
+        )?;
+        // Eviction detaches the model first. If it raced a queued checkout,
+        // invalidate only that old session before its staged return can commit.
+        if !self
+            .runtime_cache_by_path
+            .ready(source)
+            .is_some_and(|current| std::sync::Weak::ptr_eq(&generation, &Arc::downgrade(&current)))
+        {
+            self.cpu_sessions.evict_where(|candidate| candidate == &key);
+        }
+        Ok(CohereUnifiedRuntimeActor::Cpu(session))
+    }
+
     fn checkout_unified_gpu_runtime(
         &self,
         preflight: &GgufRuntimeSourcePreflight,
-        prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_owner: model_load::Owner,
         metadata: super::runtime_contract::CohereTranscribeExecutionMetadata,
         decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
         cross_hidden_size: usize,
@@ -784,6 +955,7 @@ impl CohereTranscribeGgmlExecutor {
     ) -> Result<CohereUnifiedRuntimeActor, CohereTranscribeGgmlExecutorError> {
         let key = CohereUnifiedRuntimeCacheKey {
             content: PackContentKey::for_runtime_source(&preflight.runtime_source),
+            cpu_generation: None,
             lane: lane.clone(),
             resident_capacity: decoder_state.resident_capacity(),
             output_plan: resolved_runtime.output_plan(),
@@ -901,13 +1073,13 @@ impl CohereTranscribeGgmlExecutor {
                 }
             },
             |error| Self::map_actor_error("unified-runtime", error),
-        )
+        ).map(CohereUnifiedRuntimeActor::Gpu)
     }
 
     fn checkout_encoder_runtime(
         &self,
         preflight: &GgufRuntimeSourcePreflight,
-        prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_owner: model_load::Owner,
         backend: GgmlCpuGraphBackend,
         lane: ExecutionLaneKey,
     ) -> Result<CohereEncoderRuntimeActor, CohereTranscribeGgmlExecutorError> {
@@ -972,7 +1144,7 @@ impl CohereTranscribeGgmlExecutor {
         features: CohereTranscribeMelFeatures,
         backend: GgmlCpuGraphBackend,
         lane: ExecutionLaneKey,
-        prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_owner: model_load::Owner,
     ) -> Result<super::encoder_graph::CohereTranscribeEncoderOutput, CohereTranscribeEncoderError>
     {
         let actor = self
@@ -995,14 +1167,14 @@ impl CohereTranscribeGgmlExecutor {
             })?
     }
 
-    fn encode_with_unified_gpu_runtime(
+    fn encode_with_unified_runtime(
         &self,
         actor: &CohereUnifiedRuntimeActor,
         features: CohereTranscribeMelFeatures,
     ) -> Result<super::encoder_graph::CohereTranscribeEncoderOutput, CohereTranscribeEncoderError>
     {
         actor
-            .call_mut_fallible(move |state| {
+            .run(Stage::Encoder, move |state| {
                 let encode_result = state.encoder.encode(&features);
                 let release_result = state.encoder.release_transient_compute_memory();
                 match (encode_result, release_result) {
@@ -1019,7 +1191,7 @@ impl CohereTranscribeGgmlExecutor {
     fn checkout_decoder_runtime(
         &self,
         pack_content_id: &str,
-        prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_owner: model_load::Owner,
         decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
         cross_hidden_size: usize,
         backend: GgmlCpuGraphBackend,
@@ -1107,7 +1279,7 @@ impl CohereTranscribeGgmlExecutor {
         control: &Arc<crate::TranscriptionControl>,
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
         unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
-        prepared_owner: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
+        prepared_owner: model_load::Owner,
     ) -> Result<super::decoder_graph::CohereDecoderGraphDecodeOutput, CohereDecoderGraphError> {
         let actor = self
             .checkout_decoder_runtime(
@@ -1154,7 +1326,7 @@ impl CohereTranscribeGgmlExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn decode_with_unified_gpu_runtime(
+    fn decode_with_unified_runtime(
         &self,
         actor: &CohereUnifiedRuntimeActor,
         tokenizer: &super::tokenizer::CohereTranscribeTokenizer,
@@ -1178,7 +1350,7 @@ impl CohereTranscribeGgmlExecutor {
         let decode_work_progress = decode_work_progress.cloned();
         let unstable_decode_text = unstable_decode_text.cloned();
         actor
-            .call_mut_fallible(move |state| {
+            .run(Stage::Decoder, move |state| {
                 state.decoder.activate_decoder_state(decoder_state)?;
                 run_cohere_decoder_graph_short_form_with_runtime(
                     &mut state.decoder,
@@ -1242,7 +1414,7 @@ impl GgmlAsrViewExecutor for CohereTranscribeGgmlExecutor {
     ) -> Result<crate::models::ggml_asr_executor::GgmlAsrDecoderState, GgmlAsrExecutionError> {
         if let Some(owner) = self
             .runtime_cache_by_path
-            .ready_for_preflight(input.preflight)
+            .ready(input.preflight.runtime_source())
             && let Some(prepared) = owner.as_ref().as_cohere_transcribe()
         {
             let plan =
@@ -1273,7 +1445,9 @@ impl GgmlAsrViewExecutor for CohereTranscribeGgmlExecutor {
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
+        self.model_builds.invalidate(None);
         self.runtime_cache_by_path.clear();
+        self.cpu_sessions.clear();
     }
 }
 
@@ -1331,7 +1505,9 @@ impl GgmlAsrStreamingExecutor for CohereTranscribeGgmlExecutor {
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
+        self.model_builds.invalidate(None);
         self.runtime_cache_by_path.clear();
+        self.cpu_sessions.clear();
     }
 }
 
@@ -1669,7 +1845,9 @@ mod tests {
             crate::models::ggml_asr_executor::GgmlAsrDecoderState::planned_for_test(plan, envelope);
     }
 
-    fn runtime_ready_request(runtime_path: PathBuf) -> GgmlAsrExecutionViewRequest<'static> {
+    pub(super) fn runtime_ready_request(
+        runtime_path: PathBuf,
+    ) -> GgmlAsrExecutionViewRequest<'static> {
         let runtime_source_preflight =
             crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index(
                 &runtime_path,
@@ -1706,6 +1884,366 @@ mod tests {
         };
         plan_request_decoder_state(&mut request, None);
         request
+    }
+
+    #[test]
+    fn cohere_cpu_session_pack_requires_the_target_identity_and_storage() {
+        use crate::ggml_runtime::GGML_TYPE_Q4_K;
+        let fp16 = [GGML_TYPE_F32, GGML_TYPE_F16];
+        let q8 = [GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_F32];
+        for (id, types, expected) in [
+            (
+                Some("cohere-transcribe-03-2026:fp16"),
+                fp16.as_slice(),
+                true,
+            ),
+            (Some("cohere-transcribe-03-2026:q8_0"), q8.as_slice(), true),
+            (Some("cohere-transcribe-03-2026"), q8.as_slice(), true),
+            (Some("cohere-transcribe-03-2026:fp16"), q8.as_slice(), false),
+            (
+                Some("cohere-transcribe-03-2026:q8_0"),
+                fp16.as_slice(),
+                false,
+            ),
+            (Some("cohere-transcribe-03-2026:q4_k"), q8.as_slice(), false),
+            (
+                Some("cohere-transcribe-03-2026"),
+                &[GGML_TYPE_Q8_0, GGML_TYPE_Q4_K],
+                false,
+            ),
+            (Some("cohere-transcribe-03-2026"), &[GGML_TYPE_F32], false),
+            (Some("cohere-transcribe-2.0:q8_0"), q8.as_slice(), false),
+            (None, fp16.as_slice(), false),
+        ] {
+            assert_eq!(
+                cohere_cpu_session_pack(id, types.iter().copied()),
+                expected,
+                "{id:?}, {types:?}"
+            );
+        }
+    }
+
+    fn with_cohere_cpu_candidate<T, E>(
+        request: &GgmlAsrExecutionViewRequest,
+        run: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        use crate::device::execution_policy::{
+            ExecutionCandidate, ExecutionDeviceSnapshot, ExecutionPlacement,
+        };
+        use crate::models::native_execution_services::{
+            CandidateActivationQuoteSource, install_candidate_activation_quote,
+            run_execution_candidate_attempt,
+        };
+        let _quote = install_candidate_activation_quote(CandidateActivationQuoteSource::Pack(
+            request.verified_pack.clone(),
+        ));
+        let candidate = ExecutionCandidate {
+            device: ExecutionDeviceSnapshot {
+                route: ResolvedExecutionRoute::cpu(),
+                ggml_kind: crate::ggml_runtime::GgmlBackendKind::Cpu,
+                memory: None,
+                buffer_alignment: None,
+            },
+            placement: ExecutionPlacement::CpuOnly,
+        };
+        let outcome = run_execution_candidate_attempt(&request.execution_services, &candidate, run);
+        assert!(
+            outcome.candidate_failure.is_none(),
+            "{:?}",
+            outcome.candidate_failure
+        );
+        outcome.result
+    }
+
+    fn write_cohere_q8_fixture(
+        path: &Path,
+        source_path: &Path,
+        spec: &TinyGgufFixtureSpec,
+        weight: &str,
+    ) {
+        use crate::GgufMetadataValue;
+        use crate::ggml_runtime::{
+            GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
+            write_gguf_file_v0,
+        };
+        use crate::models::runtime_preflight::{
+            build_runtime_tensor_reader_from_preflight,
+            load_runtime_source_metadata_and_tensor_index,
+        };
+        // The tiny fixture writer only sizes unquantized payloads. Use the
+        // production GGUF writer to serialize the Q8_0 blocks and offsets.
+        write_tiny_gguf_runtime_source(source_path, spec).unwrap();
+        let preflight = load_runtime_source_metadata_and_tensor_index(source_path).unwrap();
+        let reader = build_runtime_tensor_reader_from_preflight(&preflight).unwrap();
+        let metadata = preflight
+            .metadata()
+            .values()
+            .iter()
+            .map(|(key, value)| {
+                let value = match value {
+                    GgufMetadataValue::String(value) => GgufWriteValue::String(value.clone()),
+                    GgufMetadataValue::U32(value) => GgufWriteValue::U32(*value),
+                    GgufMetadataValue::U64(value) => GgufWriteValue::U64(*value),
+                    GgufMetadataValue::F32(value) => GgufWriteValue::F32(*value),
+                    GgufMetadataValue::Bool(value) => GgufWriteValue::Bool(*value),
+                    GgufMetadataValue::StringArray(value) => {
+                        GgufWriteValue::StringArray(value.clone())
+                    }
+                    GgufMetadataValue::U32Array(value) => GgufWriteValue::U32Array(value.clone()),
+                };
+                (key.clone(), value)
+            })
+            .collect();
+        let tensors = preflight
+            .tensor_index()
+            .tensors()
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry.ggml_type, GGML_TYPE_F32);
+                let (tensor_type, data) = if entry.name == weight {
+                    let values = reader
+                        .host_tensor_f32_copy_by_name(weight, &entry.dims)
+                        .unwrap();
+                    let ty = GgufWriteTensorType::Q8_0;
+                    (
+                        ty,
+                        quantize_f32_to_ggml_tensor_data(ty, &entry.dims, &values).unwrap(),
+                    )
+                } else {
+                    (
+                        GgufWriteTensorType::F32,
+                        reader
+                            .host_tensor_bytes_by_name(&entry.name)
+                            .unwrap()
+                            .bytes
+                            .to_vec(),
+                    )
+                };
+                GgufWriteTensor {
+                    name: entry.name.clone(),
+                    dims: entry.dims.clone(),
+                    tensor_type,
+                    data,
+                }
+            })
+            .collect::<Vec<_>>();
+        write_gguf_file_v0(path, &metadata, &tensors).unwrap();
+    }
+
+    #[test]
+    fn cohere_cpu_session_matches_legacy_decode_and_respects_request_modes() {
+        use crate::api::backend::WorkProgressObserver;
+        use crate::models::serve_batch_env::ServeBatchPolicy;
+        for tier in ["fp16", "q8_0"] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("cohere-runtime.gguf");
+            // 32-aligned input rows work for both F16 and Q8_0.
+            let weight = super::super::tensor_names::decoder_layer_tensor_names(0).ffn_down_weight;
+            let spec = TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready(format!(
+                "cohere-transcribe-03-2026:{tier}"
+            ));
+            if tier == "fp16" {
+                write_tiny_gguf_runtime_source(&path, &spec.with_tensor_f16(weight)).unwrap();
+            } else {
+                write_cohere_q8_fixture(&path, &temp.path().join("source.gguf"), &spec, &weight);
+            }
+            let root = temp.path().join("models");
+            let _env = crate::test_process_env::TestProcessEnvGuard::new([(
+                "OPENASR_MODELS_DIR",
+                Some(root.clone().into_os_string()),
+            )]);
+            let direct = runtime_ready_request(path.clone());
+            let source = direct.runtime_source_preflight().runtime_source();
+            let object = crate::content_store::object_path(
+                &root,
+                source.content_id().strip_prefix("sha256:").unwrap(),
+            )
+            .unwrap();
+            std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+            std::fs::copy(&path, &object).unwrap();
+            crate::content_store::seal_object(&object).unwrap();
+            let executor = CohereTranscribeGgmlExecutor::default();
+            with_cohere_cpu_candidate(&direct, || executor.execute_view(&direct)).unwrap();
+            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
+            let mut request = runtime_ready_request(object);
+            let legacy =
+                with_cohere_cpu_candidate(&request, || executor.execute_streaming(&request))
+                    .expect("legacy decode");
+            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
+            request.request_options.adapter_path = Some("unsupported.oadp".into());
+            let adapter = with_cohere_cpu_candidate(&request, || executor.execute_view(&request))
+                .expect("unchanged adapter fallback at the model boundary");
+            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
+            assert_eq!(adapter.transcription, legacy.transcription);
+            request.request_options.adapter_path = None;
+            request.request_options.serve_batch = ServeBatchPolicy {
+                max_native_sessions: 2,
+            };
+            let batch = with_cohere_cpu_candidate(&request, || executor.execute_view(&request))
+                .expect("serve-batch policy still falls back to the legacy CPU owner");
+            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
+            assert_eq!(batch.transcription, legacy.transcription);
+            request.request_options.serve_batch = ServeBatchPolicy::serial();
+            let old_builds = cohere_runtime_build_counts_for_test();
+            for _ in 0..2 {
+                let pooled =
+                    with_cohere_cpu_candidate(&request, || executor.execute_view(&request))
+                        .expect("CPU session decode");
+                assert_eq!(executor.cpu_sessions.usage_for_test().0, 1);
+                assert_eq!(cohere_runtime_build_counts_for_test(), old_builds);
+                assert_eq!(pooled.transcription, legacy.transcription);
+                assert_eq!(pooled.decode_truncation, legacy.decode_truncation);
+            }
+
+            let control = Arc::new(crate::TranscriptionControl::new());
+            let cancel_request = GgmlAsrExecutionViewRequest {
+                execution_context: Arc::new(
+                    crate::RequestExecutionContext::new(None, Arc::clone(&control))
+                        .with_decode_work_progress_observer(WorkProgressObserver::new(
+                            move |_, _| control.request_cancel(),
+                        )),
+                ),
+                ..request.clone()
+            };
+            assert!(
+                with_cohere_cpu_candidate(&cancel_request, || executor
+                    .execute_view(&cancel_request))
+                .is_err()
+            );
+            assert!(cancel_request.execution_context.is_canceled());
+            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
+            let recovered = with_cohere_cpu_candidate(&request, || executor.execute_view(&request))
+                .expect("CPU session recovers");
+            assert_eq!(recovered.transcription, legacy.transcription);
+        }
+    }
+
+    #[test]
+    fn cohere_cpu_session_joins_a_failed_owner_and_keeps_the_model_charged() {
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::models::graph_runtime_config::request_inference_threads_override;
+        use crate::models::native_execution_services::install_native_execution_services;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cohere-runtime.gguf");
+        let spec =
+            TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("cohere-transcribe-03-2026:fp16")
+                .with_tensor_f16(super::super::tensor_names::DEC_HEAD_WEIGHT);
+        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let request = runtime_ready_request(path);
+        let services = &request.execution_services;
+        let _scope = install_native_execution_services(services);
+        let executor = CohereTranscribeGgmlExecutor::default();
+        assert!(!Arc::ptr_eq(
+            &executor.cpu_sessions,
+            &executor.unified_gpu_runtimes
+        ));
+        let owner = with_cohere_cpu_candidate(&request, || {
+            let owner = executor.prepare_model(&request)?;
+            // A second cold miss must not wait for the outer decode commit.
+            executor.runtime_cache_by_path.clear();
+            let control = Arc::new(crate::TranscriptionControl::new());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let _services = install_native_execution_services(services);
+                    let mut other = request.clone();
+                    other.execution_context = Arc::new(crate::RequestExecutionContext::new(
+                        None,
+                        Arc::clone(&control),
+                    ));
+                    tx.send(executor.prepare_model(&other)).unwrap();
+                });
+                let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+                control.request_cancel();
+                let current = result.unwrap()?;
+                assert!(!Arc::ptr_eq(&current, &owner));
+                Ok::<_, CohereTranscribeGgmlExecutorError>(current)
+            })
+        })
+        .unwrap();
+        let model = owner.as_ref().as_cohere_transcribe().unwrap();
+        let checkout = || {
+            executor
+                .checkout_cpu_session(
+                    &request,
+                    model,
+                    Arc::clone(&owner),
+                    Seq2SeqDecoderState::from_request_state(
+                        &request.decoder_state,
+                        super::super::capacity::COHERE_DECODER_STATE_IDS,
+                    )
+                    .unwrap(),
+                    current_execution_lane_key(GgmlCpuGraphBackend::Cpu),
+                )
+                .expect("CPU session checkout")
+        };
+        let before = Arc::strong_count(&owner);
+        let owner_thread = || {
+            assert!(request_inference_threads_override().is_some_and(|n| n > 0));
+            std::thread::current().id()
+        };
+        let first = with_cohere_cpu_candidate(&request, || {
+            let failed = checkout();
+            assert_eq!(Arc::strong_count(&owner), before + 1);
+            assert_eq!(request_inference_threads_override(), None);
+            let first = failed
+                .run(Stage::Encoder, move |_| Ok::<_, ()>(owner_thread()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                failed
+                    .run(Stage::Decoder, move |_| Err::<(), _>(owner_thread()))
+                    .unwrap(),
+                Err(first)
+            );
+            assert_eq!(
+                Arc::strong_count(&owner),
+                before,
+                "failed owner must already have joined"
+            );
+            Err::<(), _>(first)
+        })
+        .unwrap_err();
+
+        let retained =
+            owner.committed_requested_bytes() + model.preflight.runtime_source().byte_len();
+        let committed = || {
+            services
+                .memory_broker()
+                .usage(&MemoryDomainKey::SystemMemory)
+                .committed_bytes
+        };
+        assert_eq!(
+            committed(),
+            retained,
+            "the cached model must still own its Rust and file-backed charges"
+        );
+        let recovered = with_cohere_cpu_candidate(&request, || {
+            checkout()
+                .run(Stage::Encoder, move |_| Ok::<_, ()>(owner_thread()))
+                .unwrap()
+        })
+        .unwrap();
+        assert_ne!(recovered, first);
+        executor.evict_prepared_runtime_content_id(model.preflight.runtime_source().content_id());
+        // Resume a request that obtained its model before eviction but did
+        // not enter the session pool until after the replacement was cached.
+        let replacement = executor.prepare_model(&request).unwrap();
+        assert!(!Arc::ptr_eq(&owner, &replacement));
+        with_cohere_cpu_candidate(&request, || {
+            checkout().run(Stage::Encoder, |_| Ok::<_, ()>(())).unwrap()
+        })
+        .unwrap();
+        assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &executor.prepare_model(&request).unwrap()
+        ));
+        executor.evict_prepared_runtime_content_id(model.preflight.runtime_source().content_id());
+        drop(replacement);
+        drop(owner);
+        assert_eq!(committed(), 0);
     }
 
     #[test]
@@ -2161,30 +2699,11 @@ mod tests {
         let executor = CohereTranscribeGgmlExecutor::default();
 
         let request = runtime_ready_request(runtime_path.clone());
-        let preflight = request.runtime_source_preflight();
         let runtime_a = executor
-            .runtime_cache_by_path
-            .prepared_runtime_for_preflight(
-                PreparedRuntimeLookup {
-                    model_architecture: request.selected_family.model_architecture,
-                    preflight,
-                    backend: request.resolved_runtime.backend(),
-                },
-                map_prepared_runtime_registry_error,
-                cohere_runtime_cache_slot_unavailable,
-            )
+            .prepare_model(&request)
             .expect("prepared runtime should build");
         let runtime_b = executor
-            .runtime_cache_by_path
-            .prepared_runtime_for_preflight(
-                PreparedRuntimeLookup {
-                    model_architecture: request.selected_family.model_architecture,
-                    preflight,
-                    backend: request.resolved_runtime.backend(),
-                },
-                map_prepared_runtime_registry_error,
-                cohere_runtime_cache_slot_unavailable,
-            )
+            .prepare_model(&request)
             .expect("prepared runtime should reuse cache");
         assert!(Arc::ptr_eq(&runtime_a, &runtime_b));
     }
@@ -2211,24 +2730,9 @@ mod tests {
 
             let shared = CohereTranscribeGgmlExecutor::default();
             let request = runtime_ready_request(runtime_path);
-            let preflight = request.runtime_source_preflight();
-
-            // Cold fetch through the exact call `execute_inner` makes
-            // internally for the offline path (`with_cohere_transcribe_runtime_for_preflight`
-            // -> `prepared_runtime_for_preflight`), captured directly so its
-            // Arc identity is observable (`execute`'s return type does not
-            // expose it).
+            // Capture the offline lookup directly to observe its Arc identity.
             let runtime_via_offline_style_lookup = shared
-                .runtime_cache_by_path
-                .prepared_runtime_for_preflight(
-                    PreparedRuntimeLookup {
-                        model_architecture: request.selected_family.model_architecture,
-                        preflight,
-                        backend: request.resolved_runtime.backend(),
-                    },
-                    map_prepared_runtime_registry_error,
-                    cohere_runtime_cache_slot_unavailable,
-                )
+                .prepare_model(&request)
                 .expect("offline-style lookup should build the prepared runtime");
 
             // Real streaming entry, real decode, through the same shared
@@ -2241,16 +2745,7 @@ mod tests {
             // reused `runtime_cache_by_path` rather than materializing its
             // own separate prepared runtime.
             let runtime_after_streaming_entry = shared
-                .runtime_cache_by_path
-                .prepared_runtime_for_preflight(
-                    PreparedRuntimeLookup {
-                        model_architecture: request.selected_family.model_architecture,
-                        preflight,
-                        backend: request.resolved_runtime.backend(),
-                    },
-                    map_prepared_runtime_registry_error,
-                    cohere_runtime_cache_slot_unavailable,
-                )
+                .prepare_model(&request)
                 .expect("post-streaming lookup should still be cached");
 
             assert!(

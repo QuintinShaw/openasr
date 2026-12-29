@@ -195,6 +195,10 @@ impl CohereTranscribeEncoderGraphRuntime {
         (self.runner.backend_kind(), self.runner.uses_scheduler())
     }
 
+    pub(super) fn loaded_weight_context(&self) -> Option<&GgmlLoadedWeightContext> {
+        self.loaded_weights.as_ref()
+    }
+
     pub(crate) fn loaded_weight_binding_identity(
         &self,
     ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
