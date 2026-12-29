@@ -1027,9 +1027,7 @@ pub(crate) fn resolve_qwen_family_production_kv_cache_policy(
 }
 
 /// Resident K/V graphs are authorized only by the immutable planner result.
-/// GPU class and scheduler-off are placement, not proof. HIP and Vulkan
-/// reuse is now planner-validated (ReusableGraph + FullLogits); CUDA and
-/// Metal stay FreshGraph and must materialize host KV. Compact first-max is
+/// GPU class and scheduler-off are placement, not proof. Compact first-max is
 /// a separate output_plan and cannot keep an empty ResidentOnly owner while
 /// the decode path rebuilds a growing graph.
 pub(crate) fn qwen_llm_uses_resident_kv_graph(
@@ -3143,9 +3141,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         {
             self.reuse = None;
         }
-        if self.serial_cpu_resident_kv() {
-            self.last_fused_compute_evidence = None;
-        }
+        self.last_fused_compute_evidence = None;
         self.runner.release_cpu_step_buffer_pool();
     }
 
@@ -3231,7 +3227,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     /// trip the kernel bug now run through the unfused
     /// `llm_naive_masked_attention` graph instead of the fused kernel
     /// (`llm_prefill_uses_flash_attention`), so the host-cache chunk can be
-    /// wide (8). CPU/Metal keep flash at width 8 (trusted at every span).
+    /// wide (8). CPU/Metal keep flash at width 8 for materialized KV.
     pub(crate) fn safe_multi_query_prefill_chunk_size_for(
         &self,
         token_count: usize,
@@ -3239,7 +3235,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         if !self.use_native_gqa {
             return None;
         }
-        if self.runner.backend_kind().is_gpu_class() {
+        if self.runner.backend_kind() == GgmlCpuGraphBackend::Gpu {
             return Some(qwen_llm_safe_gpu_prefill_query_tokens_for_backend(
                 self.runner.backend_capabilities(),
                 token_count,
@@ -3342,14 +3338,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         )?;
 
         let build_started_at = std::time::Instant::now();
-        let mut graph = if project_logits
-            && self.fused_logits_head.is_some()
-            && self.runner.backend_kind() == GgmlCpuGraphBackend::Metal
-        {
-            self.runner.start_fresh_decode_step()
-        } else {
-            self.runner.start_graph()
-        };
+        let mut graph = self.runner.start_graph();
         let hidden_tensor = graph.new_tensor_2d_f32(dims.d_model, 1, "qwen_llm_whole_hidden")?;
         let row_indices = graph.new_tensor_1d_i32(1, "qwen_llm_whole_row_index")?;
         let positions = graph.new_tensor_1d_i32(1, "qwen_llm_whole_position")?;
@@ -3953,6 +3942,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         &mut self,
         hidden: &[f32],
     ) -> Result<Option<u32>, GgmlCpuGraphError> {
+        if !self.supports_fused_top1() {
+            return Ok(None);
+        }
         let Some(fused_logits_head) = self.fused_logits_head.as_ref() else {
             return Ok(None);
         };
@@ -4164,6 +4156,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     }
 
     fn resident_prefill_width(&self, tokens: usize) -> usize {
+        if self.runner.backend_kind() == GgmlCpuGraphBackend::Metal {
+            // Bound the work between cancellation checks even for a long audio prefix.
+            return 128;
+        }
         if !self.serial_cpu_resident_kv() {
             return QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS;
         }
@@ -4327,9 +4323,19 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             QwenResidentPrefillInput::TokenIds { .. } => QwenReusableDecodeInputKind::TokenIds,
         };
         let serial_cpu = self.serial_cpu_resident_kv();
+        if position_offset == 0
+            && self
+                .reuse
+                .as_mut()
+                .is_some_and(|graph| graph.builder().needs_lifecycle_instrumentation())
+        {
+            self.reuse = None;
+        }
+        let reseed = position_offset == 0 && self.reuse.is_some() && n_seq == 1;
         if !self.reused_graph_matches_input(n_seq, max_positions, input_kind) {
             self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, None, input_kind)?;
-        } else if position_offset == 0 && serial_cpu {
+        }
+        if reseed {
             // A shorter follow-up request must not inherit even masked values
             // (e.g. non-finite V rows) from a previous or canceled prompt.
             if let Err(error) = self.zero_reused_batched_slot(0, max_positions) {
@@ -8741,6 +8747,22 @@ mod tests {
     }
 
     #[test]
+    fn resident_prefill_masks_use_absolute_positions_across_chunks_and_tail() {
+        let capacity = 4096;
+        for (offset, width) in [(0, 32), (32, 128), (384, 21), (4095, 1)] {
+            let positions = (offset..offset + width).collect::<Vec<_>>();
+            let mask =
+                build_fixed_kv_attention_mask_bits_for_query_rows(capacity, width, 1, &positions)
+                    .unwrap();
+            assert_eq!(mask.len(), capacity * width);
+            for (row, position) in mask.chunks_exact(capacity).zip(positions) {
+                assert!(row[..=position].iter().all(|&bit| bit == 0));
+                assert!(row[position + 1..].iter().all(|&bit| bit == 0xfc00));
+            }
+        }
+    }
+
+    #[test]
     fn resident_prefill_chunk_preserves_each_sequence_token_span() {
         const D_MODEL: usize = 2;
         for n_seq in [2, 3] {
@@ -9663,6 +9685,98 @@ mod tests {
     fn qwen_llm_policy_prefill_real_pack_selected_backend_matches_serial() {
         let report = run_qwen_real_pack_prefill_parity(Qwen3AsrPrefillParityMode::Policy);
         report.assert_close();
+    }
+
+    #[test]
+    #[ignore = "requires OPENASR_QWEN_PREFILL_REAL_PACK and a Metal device"]
+    fn metal_resident_prefill_matches_incremental_prefixes_and_resets() {
+        let source = validate_ggml_runtime_source_path(qwen_prefill_real_pack_path()).unwrap();
+        let metadata = qwen_prefill_execution_metadata(
+            &read_gguf_metadata_from_runtime_source(&source).unwrap(),
+        );
+        let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();
+        let plan = QwenWholeDecoderPlan::for_qwen3_asr(&reader, metadata).unwrap();
+        let preflight = crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source(&source).unwrap();
+        let runtime = ResolvedFamilyRuntimeInput::resolve(
+            Some(crate::ggml_runtime::RequestBackendPreference::Accelerated),
+            crate::ggml_runtime::AutoGpuPolicy::AllBackends,
+        );
+        assert_eq!(runtime.backend(), GgmlCpuGraphBackend::Metal);
+        assert!(qwen_llm_uses_resident_kv_graph(runtime));
+        let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
+            &plan, &preflight, runtime,
+        )
+        .unwrap();
+        let control = std::sync::Arc::new(crate::TranscriptionControl::new());
+        let width = metadata.llm_d_model;
+        let mut hidden = deterministic_prefill_hidden(width, 514);
+        // On production KV, overwrite a row in the middle of the prefix. The
+        // result must be independent of all future values, including those in
+        // the same prefill chunk. Repeat after a long-to-short reset.
+        for (count, position) in [(513, 500), (129, 100), (33, 30)] {
+            let mut probe = |hidden: &[f32]| {
+                decoder
+                    .run_prefill_into_reused_batched(
+                        &hidden[..count * width],
+                        count,
+                        1,
+                        544,
+                        1_000_000.0,
+                        &control,
+                    )
+                    .unwrap();
+                decoder
+                    .run_step_reused_batched(
+                        &hidden[position * width..(position + 1) * width],
+                        &[position],
+                        1_000_000.0,
+                        544,
+                    )
+                    .unwrap()
+                    .hidden
+            };
+            let expected = probe(&hidden);
+            hidden[(position + 1) * width..count * width].fill(0.0);
+            assert_eq!(probe(&hidden), expected);
+        }
+        // Isolate the chunked GEMM vs incremental GEMV comparison from Q8
+        // rounding of every synthetic history row.
+        decoder.reuse = None;
+        decoder
+            .set_kv_cache_policy(LlmKvCachePolicy::Default)
+            .unwrap();
+        let mut reference = Vec::new();
+        for (position, row) in hidden.chunks_exact(width).enumerate() {
+            let step = decoder
+                .run_step_reused_batched(row, &[position], 1_000_000.0, 544)
+                .unwrap();
+            reference.push(step.hidden);
+        }
+        for count in [32, 33, 128, 129, 513, 31] {
+            let end = count * width;
+            let prefix = decoder
+                .run_prefill_into_reused_batched(
+                    &hidden[..end],
+                    count,
+                    1,
+                    544,
+                    1_000_000.0,
+                    &control,
+                )
+                .unwrap();
+            let next = decoder
+                .run_step_reused_batched(&hidden[end..end + width], &[count], 1_000_000.0, 544)
+                .unwrap();
+            for (actual, expected) in [
+                (prefix.hidden, &reference[count - 1]),
+                (next.hidden, &reference[count]),
+            ] {
+                assert_eq!(actual.len(), width);
+                let mut diff = VectorDiffStats::default();
+                diff.extend_pairs(&actual, expected);
+                assert!(diff.cosine() > 0.999, "prefix {count}: {diff:?}");
+            }
+        }
     }
 
     #[test]

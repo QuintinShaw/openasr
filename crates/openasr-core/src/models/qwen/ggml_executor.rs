@@ -64,7 +64,8 @@ use crate::models::lora_adapter::{
 };
 use crate::models::native_execution_services::session::{
     CpuSessionDemand, Session, SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
-    SessionRequest, Stage,
+    SessionRequest, SessionWorker, SharedSessionPool, SharedSessionPoolLimits, Stage,
+    allocate_session,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
@@ -155,11 +156,25 @@ impl std::fmt::Debug for Qwen3AsrDecoderRuntimeActorState {
 
 /// All ordinary Qwen native stages live and die on this one owner thread.
 /// GPU-class runners therefore resolve one thread-local raw backend and their
-/// pack-wide weight loads coalesce into one Rc binding. A lease exclusively
-/// owns any resident KV until the next prompt resets it or the actor retires.
-struct Qwen3AsrRuntimeOwnerState {
+/// pack-wide weight loads coalesce into one Rc binding. Each decoder command
+/// owns the resident KV exclusively until the entire sequence or batch ends.
+pub(super) struct Qwen3AsrRuntimeOwnerState {
     audio_encoder: Qwen3AsrAudioEncoderRuntime,
     decoder: Qwen3AsrDecoderRuntimeActorState,
+}
+
+impl Qwen3AsrRuntimeOwnerState {
+    pub(super) fn batch_decoder(
+        &mut self,
+    ) -> (
+        &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        &mut Qwen3AsrLlmLogitsHeadRuntime,
+    ) {
+        (
+            &mut self.decoder.whole_decoder,
+            &mut self.decoder.logits_head_runtime,
+        )
+    }
 }
 
 impl std::fmt::Debug for Qwen3AsrRuntimeOwnerState {
@@ -232,11 +247,37 @@ type Qwen3AsrAudioEncoderRuntimeActor =
     SessionCheckout<Qwen3AsrAudioEncoderRuntimeCacheKey, Qwen3AsrAudioEncoderRuntimeActorState>;
 type Qwen3AsrDecoderRuntimeActor =
     SessionCheckout<Qwen3AsrDecoderRuntimeCacheKey, Qwen3AsrDecoderRuntimeActorState>;
-type Qwen3AsrRuntimeOwnerActor = Session<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>;
+pub(super) type QwenGpuOwner = Arc<SessionWorker<Qwen3AsrRuntimeOwnerState>>;
+
+enum Qwen3AsrRuntimeOwnerActor {
+    Cpu(Box<Session<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>>),
+    Gpu(QwenGpuOwner),
+}
+
+impl Qwen3AsrRuntimeOwnerActor {
+    fn run<O: Send + 'static, E: Send + 'static>(
+        &self,
+        stage: Stage,
+        op: impl FnOnce(&mut Qwen3AsrRuntimeOwnerState) -> Result<O, E> + Send + 'static,
+    ) -> Result<Result<O, E>, SessionError> {
+        match self {
+            Self::Cpu(actor) => actor.run(stage, op),
+            Self::Gpu(actor) => {
+                // An ordinary request error (including cooperative cancel) is
+                // not a command-channel failure. The stage cleans its buffers
+                // before replying; rollback can evict this worker without
+                // dropping already accepted commands from unrelated requests.
+                let result = actor.call_mut(op);
+                actor.join_if_terminated();
+                result
+            }
+        }
+    }
+}
 
 enum Qwen3AsrDecoderActorCheckout {
     Unified(Qwen3AsrRuntimeOwnerActor),
-    Split(Qwen3AsrDecoderRuntimeActor),
+    Split(Box<Qwen3AsrDecoderRuntimeActor>),
 }
 
 impl Qwen3AsrDecoderActorCheckout {
@@ -270,8 +311,8 @@ fn qwen_decode_owners(
     native_gqa: GgmlNativeGqaCapability,
     unified_eligible: bool,
 ) -> Qwen3AsrDecodeOwners {
-    // Serve-batch has its own decoder owner. Direct streaming (including
-    // activation warmup) bypasses it, but can reuse the unified GPU owner.
+    // Batching selects the queue, not the GPU weight owner. Streaming and
+    // activation warmup bypass collection but use the same pinned worker.
     if let Some(config) = Qwen3AsrServeBatchConfig::from_policy(serve_batch_policy).filter(|_| {
         !skip_serve_batch
             && !adapter_active
@@ -297,11 +338,12 @@ fn qwen_unified_runtime_owner_enabled(
     // Native GQA is a kernel choice (and fail-closed on HIP). The unified
     // owner only coalesces encoder+decoder onto one ggml thread so device
     // weights upload once; it must not require GQA.
-    if backend != GgmlCpuGraphBackend::Gpu
+    if !backend.is_gpu_class()
         || resolved_runtime.reuse_mode() != GgmlDecodeReuseMode::ReusableGraph
         || !native_logits_runtime
         || placement != Some(ExecutionPlacement::FullDevice)
-        || !crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(backend_preference)
+        || (backend != GgmlCpuGraphBackend::Metal
+            && !crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(backend_preference))
     {
         return false;
     }
@@ -551,6 +593,7 @@ pub(crate) struct Qwen3AsrGgmlExecutor {
     audio_encoder_runtimes: Arc<Qwen3AsrAudioEncoderRuntimePool>,
     decoder_runtimes: Arc<Qwen3AsrDecoderRuntimePool>,
     sessions: Arc<Qwen3AsrRuntimeOwnerPool>,
+    gpu_sessions: Arc<SharedSessionPool<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>>,
     serve_batch_engines: Qwen3AsrServeBatchEngineRegistry,
     lora_adapters: ResolvedLoraAdapterCache,
 }
@@ -572,6 +615,13 @@ impl Default for Qwen3AsrGgmlExecutor {
             )),
             decoder_runtimes: Arc::new(SessionPool::new("openasr-qwen3-decoder-owner", limits)),
             sessions: Arc::new(SessionPool::new("openasr-qwen3-session", limits)),
+            gpu_sessions: Arc::new(SharedSessionPool::new(
+                "openasr-qwen3-gpu-session",
+                SharedSessionPoolLimits::new(
+                    QWEN3_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
+                    max_committed_requested_bytes,
+                ),
+            )),
             serve_batch_engines: Qwen3AsrServeBatchEngineRegistry::default(),
             lora_adapters: ResolvedLoraAdapterCache::default(),
         }
@@ -732,45 +782,58 @@ impl Qwen3AsrGgmlExecutor {
                 ]
             }),
         };
-        self.sessions.checkout_session(
-            key,
-            request,
-            || {
-                SystemMemoryAllocationQuote::new(
-                    format!("qwen-session:{content_id}"),
-                    retained,
-                    retained,
-                )
-                .map_err(|error| {
-                    Qwen3AsrGgmlExecutorError::RuntimeOwnershipFailed {
-                        stage: "session",
-                        reason: error.to_string(),
-                    }
-                })
-            },
-            move || {
-                // Keep the encoder binding live while constructing the decoder:
-                // discrete GPU runners coalesce into one owner-local Rc binding.
-                let audio_encoder =
-                    Qwen3AsrAudioEncoderRuntime::new_from_preflight(&preflight, backend)
-                        .map_err(map_audio_encoder_error)?;
-                let decoder = Qwen3AsrDecoderRuntimeActorState::build(
-                    &preflight,
-                    prepared_runtime_owner,
-                    None,
-                    resolved_runtime,
-                    qkv_execution_mode,
-                )?;
-                let state = Qwen3AsrRuntimeOwnerState {
-                    audio_encoder,
-                    decoder,
-                };
-                validate_unified_runtime_owner_state(&state, decoder_backend)?;
-                Ok(state)
-            },
-            |state| state.decoder.whole_decoder.retained_system_memory_bytes(),
-            |error| Self::map_actor_error("session", error),
-        )
+        let quote = || {
+            SystemMemoryAllocationQuote::new(
+                format!("qwen-session:{content_id}"),
+                retained,
+                retained,
+            )
+            .map_err(|error| Qwen3AsrGgmlExecutorError::RuntimeOwnershipFailed {
+                stage: "session",
+                reason: error.to_string(),
+            })
+        };
+        let build = move || {
+            // Keep the encoder binding live while constructing the decoder:
+            // direct GPU runners coalesce into one owner-local Rc binding.
+            let audio_encoder =
+                Qwen3AsrAudioEncoderRuntime::new_from_preflight(&preflight, backend)
+                    .map_err(map_audio_encoder_error)?;
+            let decoder = Qwen3AsrDecoderRuntimeActorState::build(
+                &preflight,
+                prepared_runtime_owner,
+                None,
+                resolved_runtime,
+                qkv_execution_mode,
+            )?;
+            let state = Qwen3AsrRuntimeOwnerState {
+                audio_encoder,
+                decoder,
+            };
+            validate_unified_runtime_owner_state(&state, decoder_backend)?;
+            Ok(state)
+        };
+        let measure = |state: &Qwen3AsrRuntimeOwnerState| {
+            state.decoder.whole_decoder.retained_system_memory_bytes()
+        };
+        let map = |error| Self::map_actor_error("session", error);
+        if backend.is_gpu_class() {
+            // Never hold an exclusive checkout while waiting for other jobs to
+            // join a batch. Only commands, not graph or weight pointers, cross threads.
+            let owner = self.gpu_sessions.get_or_try_insert_with_owner_receipt(
+                key,
+                None,
+                || Ok((retained, quote()?)),
+                move |quote| allocate_session(quote, build, measure, map),
+                map,
+            )?;
+            Ok(Qwen3AsrRuntimeOwnerActor::Gpu(Arc::new(owner)))
+        } else {
+            self.sessions
+                .checkout_session(key, request, quote, build, measure, map)
+                .map(Box::new)
+                .map(Qwen3AsrRuntimeOwnerActor::Cpu)
+        }
     }
 
     fn execute_inner(
@@ -879,27 +942,27 @@ impl Qwen3AsrGgmlExecutor {
         let native_gqa = qwen_llm_effective_native_gqa_capability(
             request.resolved_runtime.native_gqa_capability(),
         );
-        // The serve-batch owner loads the pack itself; it needs the path, not
-        // the content id.
+        // Batch collection must not mix distinct runtime paths.
         let runtime_cache_path = canonical_runtime_cache_path(runtime_source.path());
         let adapter_active = adapter.is_some();
         let native_logits_runtime = prepared_runtime.logits_head.supports_native_runtime();
+        let unified_gpu = !adapter_active
+            && qwen_unified_runtime_owner_enabled(
+                request.resolved_runtime,
+                native_gqa,
+                native_logits_runtime,
+                backend_preference.as_ref(),
+                placement,
+            );
         let owners = qwen_decode_owners(
             request.request_options.serve_batch,
             skip_serve_batch,
             adapter_active,
             request.resolved_runtime.reuse_mode(),
             native_gqa,
-            cpu_session
-                || qwen_unified_runtime_owner_enabled(
-                    request.resolved_runtime,
-                    native_gqa,
-                    native_logits_runtime,
-                    backend_preference.as_ref(),
-                    placement,
-                ),
+            cpu_session || unified_gpu,
         );
-        let unified_runtime_enabled = owners == Qwen3AsrDecodeOwners::Unified;
+        let unified_runtime_enabled = unified_gpu || owners == Qwen3AsrDecodeOwners::Unified;
         // Rumble can bind Q/K/V from its decoder's existing pack on CPU and
         // Metal without materializing another full set of projection weights.
         let split_rumble = metadata.audio_start_token_id == super::rumble::AUDIO_START
@@ -1046,6 +1109,10 @@ impl Qwen3AsrGgmlExecutor {
                 &self.serve_batch_engines,
                 serve_batch_config,
                 Qwen3AsrServeBatchJob {
+                    gpu_owner: match unified_runtime {
+                        Some(Qwen3AsrRuntimeOwnerActor::Gpu(owner)) => Some(owner),
+                        _ => None,
+                    },
                     runtime_cache_path,
                     runtime_source_preflight: preflight.clone(),
                     build_identity:
@@ -1090,22 +1157,21 @@ impl Qwen3AsrGgmlExecutor {
         let whole_decoder_started_at = qwen_decode_profile_start();
         let decoder_actor = match unified_runtime {
             Some(actor) => Qwen3AsrDecoderActorCheckout::Unified(actor),
-            None => Qwen3AsrDecoderActorCheckout::Split(self.checkout_decoder_runtime(
+            None => Qwen3AsrDecoderActorCheckout::Split(Box::new(self.checkout_decoder_runtime(
                 preflight,
                 Arc::clone(prepared_runtime_owner),
                 adapter,
                 request.resolved_runtime,
                 native_gqa,
                 qkv_execution_mode,
-            )?),
+            )?)),
         };
         qwen_decode_profile_log_opt("decoder_actor_checkout", whole_decoder_started_at);
 
         // The host KV owner is request-scoped, while the whole decoder and its
         // logits runtime stay resident in the pinned owner actor. Mode must
         // match `supports_graph_reuse`: ResidentOnly is legal only when the
-        // decoder will actually seed a resident graph. A GPU-class Metal lane
-        // that the planner still marks FreshGraph must materialize host KV.
+        // decoder will actually seed a resident graph.
         let kv_cache_started_at = qwen_decode_profile_start();
         let host_mode = qwen_host_kv_mode_for_resolved_runtime(request.resolved_runtime);
         let kv_cache_spec = super::llm_transformer::resolve_qwen_family_production_kv_cache_policy(
@@ -1196,8 +1262,8 @@ impl Qwen3AsrGgmlExecutor {
                 state
                     .logits_head_runtime
                     .release_request_compute_residency();
-                // A valid truncated prefix must not retire a fallible unified
-                // actor. Cancellation and real decode errors still do.
+                // A valid truncated prefix is a successful response, not an
+                // operation failure on the exclusive CPU session.
                 qwen_complete_decode_result(result, decode_text_token_ids_for_actor)
             })
             .map_err(|error| Self::map_actor_error("decoder", error))?;
@@ -1355,6 +1421,8 @@ impl Qwen3AsrGgmlExecutor {
         self.decoder_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.sessions
+            .evict_where(|key| key.content.pack_content_id == pack_content_id);
+        self.gpu_sessions
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
         self.lora_adapters.evict_base_content_id(pack_content_id);
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
@@ -2302,6 +2370,7 @@ impl GgmlAsrViewExecutor for Qwen3AsrGgmlExecutor {
         self.audio_encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.sessions.clear();
+        self.gpu_sessions.clear();
         self.lora_adapters.clear();
         self.runtime_cache_by_path.clear();
     }
@@ -2362,12 +2431,7 @@ impl GgmlAsrStreamingExecutor for Qwen3AsrGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
-        shutdown_qwen_serve_batch_engines(&self.serve_batch_engines);
-        self.audio_encoder_runtimes.clear();
-        self.decoder_runtimes.clear();
-        self.sessions.clear();
-        self.lora_adapters.clear();
-        self.runtime_cache_by_path.clear();
+        GgmlAsrViewExecutor::unload_idle_state(self);
     }
 }
 

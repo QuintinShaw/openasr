@@ -2042,12 +2042,12 @@ fn whisper_serve_batch_requires_planner_reusable_graph() {
     assert!(!whisper_can_use_serve_batch(
         crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph,
         &request_options,
-        true
+        GgmlCpuGraphBackend::Gpu
     ));
     assert!(whisper_can_use_serve_batch(
         crate::ggml_runtime::GgmlDecodeReuseMode::ReusableGraph,
         &request_options,
-        true
+        GgmlCpuGraphBackend::Gpu
     ));
 }
 
@@ -2057,8 +2057,29 @@ fn whisper_serve_batch_rejects_unproven_reuse() {
     assert!(!whisper_can_use_serve_batch(
         crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph,
         &request_options,
-        false
+        GgmlCpuGraphBackend::Gpu
     ));
+}
+
+#[test]
+fn metal_batch_preserves_language_probe_and_requested_alignment() {
+    let may_batch = |options: &GgmlAsrExecutionOptions| {
+        whisper_can_use_serve_batch(
+            GgmlDecodeReuseMode::ReusableGraph,
+            options,
+            GgmlCpuGraphBackend::Metal,
+        )
+    };
+    let mut options = GgmlAsrExecutionOptions::default();
+    assert!(!may_batch(&options));
+    options.language = Some(" ".into());
+    assert!(!may_batch(&options));
+    options.language = Some("en".into());
+    assert!(may_batch(&options));
+    options.word_timestamps = true;
+    assert!(!may_batch(&options));
+    options.word_timestamps_forced_for_diarization = true;
+    assert!(may_batch(&options));
 }
 
 #[test]

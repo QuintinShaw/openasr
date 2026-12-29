@@ -1514,6 +1514,9 @@ pub(crate) fn record_request_execution_facts(
 }
 
 #[cfg(test)]
+mod gpu_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -190,10 +190,19 @@ const WHISPER_ENCODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 
 fn whisper_can_use_serve_batch(
     reuse_mode: GgmlDecodeReuseMode,
-    _request_options: &GgmlAsrExecutionOptions,
-    _allow_persistent_session_reuse: bool,
+    request_options: &GgmlAsrExecutionOptions,
+    backend: GgmlCpuGraphBackend,
 ) -> bool {
+    // The batch decoder neither probes language nor collects alignment heads.
+    // Enabling Metal graph reuse must not change either request contract.
     reusable_decode_graph_supported(reuse_mode)
+        && (backend != GgmlCpuGraphBackend::Metal
+            || (request_options
+                .language
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && whisper_word_timestamp_mode(request_options)
+                    != WhisperWordTimestampMode::CrossAttention))
 }
 
 /// Only offline, non-batched requests can keep both stages on one owner.
@@ -451,6 +460,7 @@ struct WhisperDecoderPersistentStaticSession {
     // Field order is load-bearing: the prepared graph borrows cache tensors,
     // and the cache in turn borrows the runner's backend.
     reuse: Option<Seq2SeqReusableDecodeGraph>,
+    reuse_config: Option<WhisperDecoderGraphExecutionConfig>,
     cache: WhisperDecoderPersistentWeightCache,
     runner: GgmlCpuGraphRunner,
     graph_config: GgmlCpuGraphConfig,
@@ -870,6 +880,9 @@ impl WhisperDecoderActorJob {
                     reason: "actor session was not initialized".to_string(),
                 }
             })?;
+            // The allocation is keyed by resident capacity, but each request
+            // must use its own validated logical schedule, even on a cache hit.
+            session.decoder_state = self.decoder_state;
             if let Some(expected) = self.expected_loaded_weight_binding {
                 let actual = session
                     .cache
@@ -968,14 +981,25 @@ impl WhisperDecoderActorJob {
                 self.reuse_mode,
             )
         })();
-        if let Some(session) = state.session.as_mut() {
-            session.reuse = None;
-            let _ = session.runner.release_request_compute_residency();
-        }
-        if !self.allow_persistent_session_reuse {
-            // Request-scoped graph/KV state must be destroyed on the owner
-            // thread on success and on every early error path.
+        if result.is_err() || !self.allow_persistent_session_reuse {
+            // Never return partial KV or a failed compute to the idle pool.
             state.session = None;
+        } else if let Some(session) = state.session.as_mut() {
+            // A direct Metal step graph borrows only session-owned tensors.
+            // Cross KV is repopulated and the prompt restarts at position zero.
+            if session.graph_config.backend != GgmlCpuGraphBackend::Metal
+                || session.runner.uses_scheduler()
+                || !reusable_decode_graph_supported(self.reuse_mode)
+                || session
+                    .reuse
+                    .as_ref()
+                    .is_some_and(Seq2SeqReusableDecodeGraph::is_poisoned)
+            {
+                session.reuse = None;
+            }
+            if session.reuse.is_none() {
+                let _ = session.runner.release_request_compute_residency();
+            }
         }
         result
     }
@@ -4312,7 +4336,12 @@ impl WhisperGgmlExecutor {
             reason: error.to_string(),
         })?;
         let preflight = request.runtime_source_preflight();
-        let reuse_runtime_state = request.request_options.longform_mode_enabled();
+        // Short Metal clips use the same bounded, capacity-keyed actors as
+        // windows. Keep request-scoped teardown on constrained placements.
+        let reuse_runtime_state = request.request_options.longform_mode_enabled()
+            || (request.resolved_runtime.backend() == GgmlCpuGraphBackend::Metal
+                && current_execution_placement() == Some(ExecutionPlacement::FullDevice)
+                && reusable_decode_graph_supported(request.resolved_runtime.reuse_mode()));
         let failed = |error: WhisperGgmlExecutorError| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: GgmlAsrViewExecutor::executor_id(self),
             adapter_id: request.selected_family.adapter_id,
@@ -4612,7 +4641,7 @@ fn decoder_persistent_session_matches_runtime(
             .is_some_and(|required| required <= decoder_state.self_attention.logical_positions);
     session.graph_config == graph_config
         && session.loaded_f16_weight_mode == loaded_f16_weight_mode
-        && session.decoder_state == decoder_state
+        && session.decoder_state.resident_capacity() == decoder_state.resident_capacity()
         && session.plan.input_shape.encoder_frames == prelude_plan.output_frames
         && session.plan.input_shape.hidden_size == execution.encoder_hidden_size
         && session.plan.layers.len() == execution.decoder_layers
@@ -4739,6 +4768,7 @@ fn build_whisper_decoder_persistent_static_session(
         runner,
         cache,
         reuse: None,
+        reuse_config: None,
         graph_config,
         loaded_f16_weight_mode,
         plan,
@@ -4859,7 +4889,8 @@ fn execute_whisper_with_prepared_runtime(
             )
         });
     let can_use_serve_batch = !skip_serve_batch
-        && whisper_can_use_serve_batch(reuse_mode, request_options, allow_persistent_session_reuse);
+        && !decoder_graph_config.use_scheduler
+        && whisper_can_use_serve_batch(reuse_mode, request_options, resolved_backend);
     let will_use_serve_batch = serve_batch_config.is_some() && can_use_serve_batch;
     let shared_cpu = small_float_cpu_decoder(
         decoder_graph_config,
@@ -6282,6 +6313,10 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
         }
         let logits_start = Instant::now();
         let use_reusable_graph = !input.generated_tokens.is_empty()
+            && !self.decoder_graph_runner.uses_scheduler()
+            && self
+                .decoder_persistent_weights
+                .supports_cross_attention_for_plan(plan_lookup.plan.as_ref())
             && !self.decoder_graph_config.collect_cross_attention
             && reusable_decode_graph_supported(self.reuse_mode);
         let step_logits = if use_reusable_graph {
@@ -6608,6 +6643,22 @@ fn run_whisper_decode_loop(
     } else {
         None
     };
+    let decoder_graph_config = WhisperDecoderGraphExecutionConfig {
+        attention_heads: execution.decoder_attention_heads,
+        use_self_flash_attention: whisper_decoder_self_flash_attention_enabled(),
+        use_cross_flash_attention: decoder_cross_flash_attention,
+        collect_cross_attention: decoder_collect_cross_attention,
+        layer_norm_epsilon: 1.0e-5_f32,
+    };
+    if decoder_persistent_static.reuse_config != Some(decoder_graph_config)
+        || decoder_persistent_static
+            .reuse
+            .as_mut()
+            .is_some_and(|graph| graph.builder().needs_lifecycle_instrumentation())
+    {
+        decoder_persistent_static.reuse = None;
+        decoder_persistent_static.reuse_config = Some(decoder_graph_config);
+    }
     let mut step_runner = WhisperGreedyDecodeStepRunnerAdapter {
         incremental_threads,
         execution,
@@ -6616,13 +6667,7 @@ fn run_whisper_decode_loop(
         decode_loop_start,
         decode_steps_completed: 0,
         plan_cache_base,
-        decoder_graph_config: WhisperDecoderGraphExecutionConfig {
-            attention_heads: execution.decoder_attention_heads,
-            use_self_flash_attention: whisper_decoder_self_flash_attention_enabled(),
-            use_cross_flash_attention: decoder_cross_flash_attention,
-            collect_cross_attention: decoder_collect_cross_attention,
-            layer_norm_epsilon: 1.0e-5_f32,
-        },
+        decoder_graph_config,
         decoder_persistent_weights,
         decoder_self_kv_state: WhisperDecoderSelfKvCacheState::new(),
         decoder_reuse: &mut decoder_persistent_static.reuse,

@@ -102,6 +102,7 @@ impl Qwen3AsrServeBatchPromptInput {
 
 #[derive(Debug, Clone)]
 pub(super) struct Qwen3AsrServeBatchJob {
+    pub gpu_owner: Option<super::ggml_executor::QwenGpuOwner>,
     pub runtime_cache_path: PathBuf,
     /// The exact preflight provenance unit used by the submitting executor.
     /// The owner thread must use this instead of reparsing a path.
@@ -162,6 +163,14 @@ struct Qwen3AsrServeBatchPreparedRef<'a> {
 }
 
 impl Qwen3AsrServeBatchJob {
+    fn shares_owner(&self, other: &Self) -> bool {
+        match (&self.gpu_owner, &other.gpu_owner) {
+            (Some(a), Some(b)) => a.same_owner(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     fn backend(&self) -> GgmlCpuGraphBackend {
         self.resolved_runtime.backend()
     }
@@ -227,7 +236,7 @@ pub(super) enum Qwen3AsrServeBatchError {
     OwnerFailed { reason: String },
     #[error("qwen serve batch decode failed: {reason}")]
     DecodeFailed { reason: String },
-    /// Cooperative cancel observed between prefill chunks. Display text carries
+    /// Cooperative cancel observed between graph calls. Display text carries
     /// the stable "canceled by transcription control" marker so
     /// `dispatch_error_to_backend` rewrites to `TranscriptionCanceled`.
     #[error("qwen serve batch canceled by transcription control")]
@@ -627,7 +636,7 @@ impl Drop for Qwen3AsrServeBatchEngine {
 }
 
 fn qwen_owner_thread_loop(
-    receiver: Receiver<Qwen3AsrServeBatchEnvelope>,
+    mut receiver: Receiver<Qwen3AsrServeBatchEnvelope>,
     config: Qwen3AsrServeBatchConfig,
     reuse: Arc<ServeBatchReuseSignal>,
     ready: Arc<AtomicBool>,
@@ -657,6 +666,7 @@ fn qwen_owner_thread_loop(
             |first, next| {
                 first.job.build_identity == next.job.build_identity
                     && first.job.runtime_cache_path == next.job.runtime_cache_path
+                    && first.job.shares_owner(&next.job)
                     && NativeExecutionContext::can_share_graph(
                         first.native_execution_context.as_ref(),
                         next.native_execution_context.as_ref(),
@@ -672,7 +682,40 @@ fn qwen_owner_thread_loop(
                 batch.len()
             );
         }
-        deferred = state.decode_continuous_batch(batch, &receiver, deferred, config);
+        if let Some(owner) = batch[0].job.gpu_owner.clone() {
+            // Move the queue endpoint for the duration of the batch so refill
+            // and rebucketing stay on the same thread as the resident KV.
+            let _context = batch[0]
+                .native_execution_context
+                .clone()
+                .map(install_native_execution_context);
+            let result = owner.call_mut(move |runtime| {
+                let (decoder, logits) = runtime.batch_decoder();
+                let pending = Qwen3AsrOwnerThreadState::decode_continuous_batch(
+                    batch,
+                    &receiver,
+                    deferred,
+                    config,
+                    |_| Ok((&mut *decoder, &mut *logits)),
+                );
+                decoder.release_session_scoped_buffers();
+                logits.release_request_compute_residency();
+                (receiver, pending)
+            });
+            let Ok(queue) = result else {
+                reuse.close_and_drop();
+                break;
+            };
+            (receiver, deferred) = queue;
+        } else {
+            deferred = Qwen3AsrOwnerThreadState::decode_continuous_batch(
+                batch,
+                &receiver,
+                deferred,
+                config,
+                |slot| state.decoder_for(slot),
+            );
+        }
     }
 }
 
@@ -710,12 +753,20 @@ impl Qwen3AsrOwnerThreadState {
         )
     }
 
-    fn decode_continuous_batch(
-        &mut self,
+    fn decode_continuous_batch<'a>(
         batch: Vec<Qwen3AsrServeBatchEnvelope>,
         receiver: &Receiver<Qwen3AsrServeBatchEnvelope>,
         mut deferred: VecDeque<Qwen3AsrServeBatchEnvelope>,
         config: Qwen3AsrServeBatchConfig,
+        decoder_for: impl FnOnce(
+            &Qwen3AsrBatchSlot,
+        ) -> Result<
+            (
+                &'a mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+                &'a mut Qwen3AsrLlmLogitsHeadRuntime,
+            ),
+            Qwen3AsrServeBatchError,
+        >,
     ) -> VecDeque<Qwen3AsrServeBatchEnvelope> {
         if batch.is_empty() {
             return deferred;
@@ -772,7 +823,7 @@ impl Qwen3AsrOwnerThreadState {
                 .iter()
                 .find_map(|slot| slot.as_ref().map(|active| &active.slot))
                 .expect("active slot count checked above");
-            self.decoder_for(decoder_slot)
+            decoder_for(decoder_slot)
         };
         let (decoder, logits_runtime) = match decoder_and_logits_result {
             Ok(runtimes) => runtimes,
@@ -825,6 +876,26 @@ impl Qwen3AsrOwnerThreadState {
         let mut graph_initialized = false;
         loop {
             if graph_initialized {
+                // A queued refill may otherwise force replay of an entire
+                // canceled prefix before the next per-token stop check.
+                for index in 0..slots.len() {
+                    if slots[index]
+                        .as_ref()
+                        .is_some_and(|active| active.slot.job.execution_context.is_canceled())
+                    {
+                        Self::fail_slot(
+                            &mut slots,
+                            index,
+                            decoder,
+                            max_positions,
+                            true,
+                            Qwen3AsrServeBatchError::Canceled,
+                        );
+                    }
+                }
+                if slots.iter().all(Option::is_none) {
+                    break;
+                }
                 Self::refill_free_slots(
                     &mut slots,
                     decoder,
@@ -860,7 +931,10 @@ impl Qwen3AsrOwnerThreadState {
                 .map(crate::models::native_execution_services::install_native_execution_context);
 
             for slot_index in 0..slots.len() {
-                let max_tokens_error = slots[slot_index].as_ref().and_then(|active| {
+                let stop_error = slots[slot_index].as_ref().and_then(|active| {
+                    if active.slot.job.execution_context.is_canceled() {
+                        return Some(Qwen3AsrServeBatchError::Canceled);
+                    }
                     if active.slot.generated_tokens.len()
                         >= active.slot.job.decode_config.max_generated_tokens
                     {
@@ -882,7 +956,7 @@ impl Qwen3AsrOwnerThreadState {
                         None
                     }
                 });
-                if let Some(error) = max_tokens_error {
+                if let Some(error) = stop_error {
                     Self::fail_slot(
                         &mut slots,
                         slot_index,
@@ -1010,7 +1084,7 @@ impl Qwen3AsrOwnerThreadState {
                     max_positions,
                 )
             };
-            let step = match step {
+            let mut step = match step {
                 Ok(step) => {
                     graph_initialized = true;
                     step
@@ -1031,6 +1105,16 @@ impl Qwen3AsrOwnerThreadState {
                     let Some(active) = slots[slot_index].as_mut() else {
                         return Ok(());
                     };
+                    // A single active lane on the shared decoder can already
+                    // include the output projection. It has no hidden rows.
+                    if let Some(logits) = step.fused_logits.take() {
+                        if n_seq != 1 || logits.len() != active.slot.job.metadata.vocab_size {
+                            return Err(Qwen3AsrServeBatchError::DecodeFailed {
+                                reason: "qwen serve batch fused logits shape mismatch".into(),
+                            });
+                        }
+                        return active.slot.select_next_token_from_logits(logits);
+                    }
                     let start = slot_index.checked_mul(d_model).ok_or_else(|| {
                         Qwen3AsrServeBatchError::DecodeFailed {
                             reason: "qwen serve batch hidden scatter offset overflowed".to_string(),
@@ -1144,7 +1228,7 @@ impl Qwen3AsrOwnerThreadState {
             }
         }
 
-        for (group_token_count, group) in groups {
+        for (group_token_count, mut group) in groups {
             if group.len() > 1 {
                 if let Some(chunk_size) =
                     decoder.safe_multi_query_prefill_chunk_size_for(group_token_count)
@@ -1153,15 +1237,12 @@ impl Qwen3AsrOwnerThreadState {
                         decoder,
                         logits_runtime,
                         entries,
-                        &group,
+                        &mut group,
                         chunk_size,
+                        &mut failures,
                     ) {
                         failures.extend(group.into_iter().map(|entry_index| {
                             let mapped = match &error {
-                                // Preserve typed cancel so dispatch keeps the
-                                // TranscriptionCanceled path (not a generic
-                                // decode failure) for every group member that
-                                // shared the multi-query prefill.
                                 Qwen3AsrServeBatchError::Canceled => {
                                     Qwen3AsrServeBatchError::Canceled
                                 }
@@ -1199,8 +1280,9 @@ impl Qwen3AsrOwnerThreadState {
         decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
         logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
         entries: &mut [Qwen3AsrPrefillSlotRef<'_>],
-        group: &[usize],
+        group: &mut Vec<usize>,
         chunk_size: usize,
+        failures: &mut Vec<(usize, Qwen3AsrServeBatchError)>,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         if chunk_size == 0 {
             return Err(Qwen3AsrServeBatchError::DecodeFailed {
@@ -1214,7 +1296,7 @@ impl Qwen3AsrOwnerThreadState {
             .job
             .prompt_input
             .hidden_size(entries[first].slot.job.metadata);
-        for &entry_index in group {
+        for &entry_index in group.iter() {
             let slot = &entries[entry_index].slot;
             if slot.job.prompt_input.token_count() != token_count
                 || slot.job.prompt_input.hidden_size(slot.job.metadata) != hidden_size
@@ -1230,18 +1312,23 @@ impl Qwen3AsrOwnerThreadState {
             }
         }
 
-        let n_seq = group.len();
         let require_even_chunks = decoder.prefill_chunks_require_even_width();
         let mut position_offset = 0usize;
-        let mut final_hidden_by_sequence = vec![None; n_seq];
+        let mut final_hidden_by_sequence = vec![None; group.len()];
         while position_offset < token_count {
-            // L1.2 cooperative cancel between multi-query prefill chunks.
-            // Multi-query groups share one graph step, so any member cancel
-            // aborts the shared chunk (existing all-or-nothing group model).
-            for &entry_index in group {
-                ensure_serve_batch_prefill_not_canceled(
-                    &entries[entry_index].slot.job.execution_context,
-                )?;
+            // Each slot owns its host prefix until the initial resident seed.
+            // Compact only the next chunk's inputs, never cancel a healthy peer.
+            group.retain(|&index| {
+                let entry = &entries[index];
+                if entry.slot.job.execution_context.is_canceled() {
+                    failures.push((entry.slot_index, Qwen3AsrServeBatchError::Canceled));
+                    return false;
+                }
+                true
+            });
+            let n_seq = group.len();
+            if n_seq == 0 {
+                return Ok(());
             }
             let remaining = token_count - position_offset;
             let chunk_len = if require_even_chunks {
@@ -1270,7 +1357,7 @@ impl Qwen3AsrOwnerThreadState {
                 }
             })?;
             let mut hidden = Vec::with_capacity(hidden_len.saturating_mul(n_seq));
-            for &entry_index in group {
+            for &entry_index in group.iter() {
                 let input = entries[entry_index].slot.job.prompt_input.host()?;
                 hidden.extend_from_slice(
                     input
@@ -1664,10 +1751,22 @@ impl Qwen3AsrOwnerThreadState {
         decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
         max_positions: usize,
     ) -> Result<(), Qwen3AsrServeBatchError> {
-        let dummy_seed_layers = Self::dummy_seed_layers_for_inactive_slots(slots, max_positions)?;
-        for active in slots.iter_mut().filter_map(Option::as_mut) {
-            active.slot.ensure_generated_host_kv_replayed(decoder)?;
+        // The old slot indices are no longer valid after compaction. Rebuild
+        // canceled rows as empty seeds rather than zeroing a peer's old row.
+        for entry in slots.iter_mut() {
+            let Some(active) = entry else { continue };
+            match active.slot.ensure_generated_host_kv_replayed(decoder) {
+                Err(Qwen3AsrServeBatchError::Canceled) => {
+                    let _ = active.reply.send(Err(Qwen3AsrServeBatchError::Canceled));
+                    *entry = None;
+                }
+                other => other?,
+            }
         }
+        if slots.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let dummy_seed_layers = Self::dummy_seed_layers_for_inactive_slots(slots, max_positions)?;
         let seed_layers = slots
             .iter()
             .enumerate()
@@ -1698,10 +1797,11 @@ impl Qwen3AsrOwnerThreadState {
     ) -> Option<Qwen3AsrServeBatchEnvelope> {
         let active = slots.iter().flatten().next()?;
         pop_fifo_refill(deferred, receiver, |next| {
-            NativeExecutionContext::can_share_graph(
-                active.native_execution_context.as_ref(),
-                next.native_execution_context.as_ref(),
-            )
+            active.slot.job.shares_owner(&next.job)
+                && NativeExecutionContext::can_share_graph(
+                    active.native_execution_context.as_ref(),
+                    next.native_execution_context.as_ref(),
+                )
         })
     }
 
@@ -2367,7 +2467,13 @@ impl Qwen3AsrBatchSlot {
                 reason: "qwen serve batch host KV replay prefix moved backwards".to_string(),
             });
         }
-        while written_prefix < target_prefix {
+        loop {
+            if self.job.execution_context.is_canceled() {
+                return Err(Qwen3AsrServeBatchError::Canceled);
+            }
+            if written_prefix == target_prefix {
+                return Ok(());
+            }
             let generated_index = written_prefix
                 .checked_sub(self.cache_prompt_tokens)
                 .ok_or_else(|| Qwen3AsrServeBatchError::DecodeFailed {
@@ -2403,7 +2509,6 @@ impl Qwen3AsrBatchSlot {
                 }
             })?;
         }
-        Ok(())
     }
 
     fn reseed_host_kv_target_prefix(&self) -> Result<usize, Qwen3AsrServeBatchError> {
@@ -2490,6 +2595,9 @@ impl Qwen3AsrBatchSlot {
     }
 
     fn finish(self) -> Result<GgmlAsrExecutionResult, Qwen3AsrServeBatchError> {
+        if self.job.execution_context.is_canceled() {
+            return Err(Qwen3AsrServeBatchError::Canceled);
+        }
         // A slot that never ran a step (admitted then drained) has no stop
         // reason; treat that as a normal completion rather than inventing a
         // truncation the decode never reported.
@@ -3114,6 +3222,7 @@ mod tests {
         )
         .expect("fixture decode schedule");
         Qwen3AsrServeBatchJob {
+            gpu_owner: None,
             runtime_cache_path: fixture.runtime_path.clone(),
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
@@ -3647,6 +3756,91 @@ mod tests {
         with_serve_batch_env(Some("9"), || {
             let error = Qwen3AsrServeBatchConfig::from_env().expect_err("oversized");
             assert!(matches!(error, Qwen3AsrServeBatchError::InvalidEnv { .. }));
+        });
+    }
+
+    #[test]
+    fn canceled_group_member_does_not_cancel_peer_prefill() {
+        with_qwen_direct_cpu_backend_for_test(|| {
+            let (_temp, fixture) = write_qwen_tiny_serve_batch_fixture();
+            let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+                &fixture.layer_attention_projections,
+                Some(&fixture.runtime_source),
+                GgmlCpuGraphBackend::Cpu,
+            )
+            .unwrap();
+            let mut logits = fixture
+                .logits_head
+                .new_runtime(GgmlCpuGraphBackend::Cpu)
+                .unwrap();
+            let make_slot = || {
+                let job = qwen_fixture_job(&fixture, 4);
+                let positions = job.kv_capacity.resident_positions();
+                Qwen3AsrBatchSlot::new(job, positions).unwrap()
+            };
+            let mut canceled = make_slot();
+            let mut peer = make_slot();
+            canceled.job.execution_context.control.request_cancel();
+            let failures = Qwen3AsrOwnerThreadState::prefill_and_select_slot_entries(
+                &mut decoder,
+                &mut logits,
+                &mut [
+                    Qwen3AsrPrefillSlotRef {
+                        slot_index: 0,
+                        slot: &mut canceled,
+                    },
+                    Qwen3AsrPrefillSlotRef {
+                        slot_index: 1,
+                        slot: &mut peer,
+                    },
+                ],
+            );
+            assert!(matches!(
+                failures.as_slice(),
+                [(0, Qwen3AsrServeBatchError::Canceled)]
+            ));
+            assert_eq!(peer.generated_tokens.len(), 1);
+            peer.job.execution_context.control.request_cancel();
+            assert!(matches!(
+                peer.finish(),
+                Err(Qwen3AsrServeBatchError::Canceled)
+            ));
+        });
+    }
+
+    #[test]
+    fn canceled_replay_drops_only_its_slot_before_reseed() {
+        with_qwen_direct_cpu_backend_for_test(|| {
+            let (_temp, fixture) = write_qwen_tiny_serve_batch_fixture();
+            let backend = GgmlCpuGraphBackend::Cpu;
+            let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+                &fixture.layer_attention_projections,
+                Some(&fixture.runtime_source),
+                backend,
+            )
+            .unwrap();
+            let mut logits = fixture.logits_head.new_runtime(backend).unwrap();
+            let span = qwen_fixture_job(&fixture, 4)
+                .kv_capacity
+                .resident_positions();
+            let mut make = || qwen_prefilled_active_slot(&fixture, &mut decoder, &mut logits, span);
+            let mut canceled = make();
+            let peer = make();
+            let (reply, result) = mpsc::channel();
+            canceled.reply = reply;
+            // Replaying this invalid row would fail the entire group.
+            canceled.slot.generated_tokens = vec![u32::MAX, 0];
+            canceled.slot.job.execution_context.control.request_cancel();
+            let mut slots = [Some(canceled), Some(peer)];
+            Qwen3AsrOwnerThreadState::reseed_rebucketed_slots(&mut slots, &mut decoder, span)
+                .unwrap();
+            assert!(matches!(
+                result.try_recv(),
+                Ok(Err(Qwen3AsrServeBatchError::Canceled))
+            ));
+            assert!(slots[0].is_none());
+            let peer = slots[1].take().unwrap();
+            assert!(peer.slot.finish().is_ok());
         });
     }
 
