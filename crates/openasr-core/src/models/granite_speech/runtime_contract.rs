@@ -743,8 +743,8 @@ fn invalid_tensor_shape(
 }
 
 /// Validate the packed GPT-2 BPE tokenizer the executor materializes from
-/// `tokenizer.ggml.*` metadata: it must parse through the production
-/// constructor, and the dense token table must actually carry the audio
+/// `tokenizer.ggml.*` metadata: validate the production constructor's inputs
+/// without allocating its lookup tables. The dense token table must carry the audio
 /// placeholder at the pack's declared index -- a drift between the declared
 /// `audio_token_index` and the baked token table would break the prompt
 /// splice at decode time, so it fails closed here at admission.
@@ -753,23 +753,14 @@ fn validate_granite_speech_packed_tokenizer(
     audio_token_index: u32,
 ) -> Result<(), GraniteSpeechRuntimeContractError> {
     let tokens_key = super::package_import::TOKENIZER_GGML_TOKENS_KEY;
-    super::tokenizer::GraniteSpeechTokenizer::from_gguf_metadata(preflight.metadata()).map_err(
-        |error| GraniteSpeechRuntimeContractError::InvalidMetadataValue {
-            key: super::package_import::TOKENIZER_GGML_MODEL_KEY,
-            reason: error.to_string(),
-        },
-    )?;
-    let tokens = crate::models::oasr_metadata::required_metadata_string_array(
-        preflight.metadata(),
-        tokens_key,
-        GRANITE_SPEECH_CONTRACT_FAMILY,
-    )
-    .map_err(
-        |error| GraniteSpeechRuntimeContractError::InvalidMetadataValue {
-            key: tokens_key,
-            reason: error.to_string(),
-        },
-    )?;
+    let (tokens, _) =
+        super::tokenizer::GraniteSpeechTokenizer::validated_gguf_tables(preflight.metadata())
+            .map_err(
+                |error| GraniteSpeechRuntimeContractError::InvalidMetadataValue {
+                    key: super::package_import::TOKENIZER_GGML_MODEL_KEY,
+                    reason: error.to_string(),
+                },
+            )?;
     if (GRANITE_SPEECH_EOT_TOKEN_ID as usize) >= tokens.len() {
         return Err(GraniteSpeechRuntimeContractError::InvalidMetadataValue {
             key: tokens_key,
