@@ -557,6 +557,30 @@ pub(crate) static GRANITE_SPEECH_HPARAM_SCHEMA: &[&str] = &[
 ];
 
 // ── s2t (facebook/s2t-small-librispeech-asr: Speech2Text transformer enc-dec) ─
+pub(crate) const CANARY_ENCODER_LAYERS_KEY: &str = "canary.encoder.n_layers";
+pub(crate) const CANARY_DECODER_LAYERS_KEY: &str = "canary.decoder.n_layers";
+
+pub(crate) static CANARY_HPARAM_SCHEMA: &[&str] = &[
+    CANARY_ENCODER_LAYERS_KEY,
+    "canary.encoder.d_model",
+    "canary.encoder.n_heads",
+    "canary.encoder.ffn_dim",
+    "canary.encoder.conv_channels",
+    "canary.encoder.conv_kernel_size",
+    CANARY_DECODER_LAYERS_KEY,
+    "canary.decoder.d_model",
+    "canary.decoder.n_heads",
+    "canary.decoder.ffn_dim",
+    "canary.vocab_size",
+    "canary.bos_token_id",
+    "canary.pad_token_id",
+    "canary.eos_token_id",
+    "canary.unk_token_id",
+    "canary.max_source_positions",
+    "canary.max_target_positions",
+    "canary.max_generated_tokens",
+];
+
 pub(crate) static S2T_HPARAM_SCHEMA: &[&str] = &[
     "s2t.encoder.n_layers",
     "s2t.decoder.n_layers",

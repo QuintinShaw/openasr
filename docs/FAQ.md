@@ -67,6 +67,19 @@ Use the per-family importer on a local HF-style source directory:
 (Qwen adds `q3_k`). `openasr pull` installs already-published packs; it does not
 replace local importer workflows. There is no `quantize` command.
 
+For NVIDIA Canary-180M-Flash, start with a local `.nemo` archive. Install
+CPU PyTorch, safetensors, sentencepiece and PyYAML in a Python environment,
+then extract to a new directory and import either `fp16` or `q8_0`:
+
+```sh
+python3 tooling/canary/extract_nemo_source.py canary-180m-flash.nemo canary-source
+openasr model-pack import canary canary-source canary.oasr --package-id canary-180m-flash --quantization q8_0
+openasr transcribe --offline --model canary-180m-flash --model-pack canary.oasr --language de clip.wav
+```
+
+This local-only importer supports transcription in `en` (default), `de`, `es`
+and `fr`, not translation. It does not install a catalog entry.
+
 ## Can I validate or inspect a local pack?
 
 Yes. `openasr verify <path.oasr>` and `openasr show <path.oasr>` probe a

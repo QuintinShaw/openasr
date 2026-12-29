@@ -25,6 +25,22 @@ python3 "$b" profile "$work"/*.log
 
 Counters are per log, not additive. They may include different requests and cold/warm samples. `inference` is inclusive; a token build is nested inside the decoder loop. Empty counters mean no recognized instrumentation. Disable profiling for final measurement. [Probe protocol](PROBE.md) describes best-of-N vs median and the limits of backend claims.
 
+## Diagnose offline
+
+```sh
+python3 "$b" profile "$work/warm.log" > "$work/timings.json"
+python3 "$b" diagnose amdahl "$work/timings.json" --total-ms "$warm_ms" --stage "$stage"
+python3 "$b" diagnose recipes
+python3 "$b" diagnose race --budgets 0,1,2,4
+python3 "$b" perf-gate fast --probe "$CAND" --model "$id" --pack "$pack" --wav "$short_wav" \
+  --budgets 0,1,2,4 --skip-cancel --skip-concurrent --out "$work/race.json"
+python3 "$b" diagnose race --budgets 0,1,2,4 --report "$work/race.json"
+```
+
+Amdahl bounds assume each selected stage becomes free while everything else stays fixed. `null` speedup means no finite upper bound. `--total-ms` and the selected counter must cover the same work; use one `profile` output record or a JSON object mapping stage names to milliseconds. For aggregate trace durations use `--metric sum_ms` and a matching aggregate total. Do not add nested counters or mix per-token medians with per-request totals.
+
+`race` enumerates a small set of CPU thread budgets and reads one `fast` report; it does not launch probes. It retains the default as a fallback, excludes candidates with different transcripts or truncation, and prunes slower samples outside `--slack-pct`. This is a screening margin, not a noise estimate. Rerun retained budgets on an independent sample and use the full gate for delivery. Optionally pass `--wisdom FILE --device ID --graph-signature ID --build-fingerprint SHA256` on both calls to save and retrieve an advisory shortlist. Include relevant shapes, precision and scenario in the graph signature and use the candidate probe digest as the build fingerprint. Cache hints never suppress a run or qualify a candidate.
+
 ## Perf gate (scope contract, speed, RSS split, cancellation, mixed-budget concurrency)
 
 First emit the dependency-aware verification contract shared by the primary agent and independent reviewer (`SKIPPED` when changes are isolated to one model family; `REQUIRED` with affected peer models when shared runtime or `nn/` modules change):
@@ -49,7 +65,7 @@ For zero-speedup cross-model protection checks, pass `--protection-mode --aa-cal
 
 Concurrent mixed-budget waves evaluate normal waves and cancel waves separately on per-wave makespan approximation (`max(engine_ms)` across surviving lanes in each wave, since the probe does not currently record a unified wave start-to-end wall clock; `<= +10%`), aggregate request median (`<= +10%`), per-lane median guard (`<= +100%` / `2.0x` baseline during model migration; strict `<= +10%` preserved under `--protection-mode`), and an independent extreme single-request tail guard (`<= +200%` or `<= +1000ms` delta vs baseline lane max), alongside strict cancellation response latency, recovery, wave lane-set integrity, isolation, and peak RSS bounds.
 
-Omit `--baseline-probe` to capture a clean single-arm baseline (optionally interleaved with `--peer-cmd` and `--qa-manifest`).
+Omit `--baseline-probe` to capture a clean single-arm baseline (optionally interleaved with `--peer-cmd` and `--qa-manifest`). Fast and ship reports include `host_env` (OS release, kernel, glibc and `gcc --version`) for comparison context only; absent values do not change the verdict.
 
 ## Stage, run, inspect
 

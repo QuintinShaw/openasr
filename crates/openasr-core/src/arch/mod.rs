@@ -28,6 +28,7 @@ use block_stack::{
     OpenAsrStageDescriptor,
 };
 use hparams::{
+    CANARY_DECODER_LAYERS_KEY, CANARY_ENCODER_LAYERS_KEY, CANARY_HPARAM_SCHEMA,
     COHERE_TRANSCRIBE_DECODER_LAYERS_KEY, COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY,
     COHERE_TRANSCRIBE_HPARAM_SCHEMA, COHERE_V2_HPARAM_SCHEMA, DOLPHIN_HPARAM_SCHEMA,
     FIRERED_AED_HPARAM_SCHEMA, FIRERED_LLM_HPARAM_SCHEMA, FUNASR_NANO_HPARAM_SCHEMA,
@@ -217,6 +218,16 @@ pub(crate) const S2T_TOKENIZER_ID: &str = "s2t.spm-bpe.v0";
 pub(crate) const S2T_DECODE_POLICY_ID: &str = "s2t.greedy.seq2seq.v0";
 pub(crate) const S2T_RUNTIME_TENSOR_CONTRACT_ID: &str = "s2t.runtime-tensors.v0";
 pub(crate) const S2T_EXECUTOR_COMPONENT_ID: &str = "s2t.ggml-executor.v0";
+
+// Canary-180M-Flash: FastConformer encoder + Transformer seq2seq decoder.
+pub(crate) const CANARY_GGML_ARCHITECTURE_ID: &str = "canary";
+pub(crate) const CANARY_GGML_ADAPTER_ID: &str = "ggml-family-canary-runtime-v1";
+pub(crate) const CANARY_MODEL_FAMILY: &str = "canary";
+pub(crate) const CANARY_AUDIO_FRONTEND_ID: &str = "canary.log-mel128.16khz.mono.v0";
+pub(crate) const CANARY_TOKENIZER_ID: &str = "canary.aggregate-spm.v0";
+pub(crate) const CANARY_DECODE_POLICY_ID: &str = "canary.greedy.seq2seq.v0";
+pub(crate) const CANARY_RUNTIME_TENSOR_CONTRACT_ID: &str = "canary.runtime-tensors.v0";
+pub(crate) const CANARY_EXECUTOR_COMPONENT_ID: &str = "canary.ggml-executor.v0";
 
 // X-ASR Zipformer (GilgameshWind/X-ASR-zh-en, streaming RNN-T transducer).
 pub const XASR_ZIPFORMER_GGML_ARCHITECTURE_ID: &str = "xasr-zipformer-transducer";
@@ -753,6 +764,7 @@ const QWEN_RECOGNIZED_LANGUAGES: &[&str] = &[
     "ja", "ko", "mk", "ms", "nl", "pl", "pt", "ro", "ru", "sv", "th", "tr", "vi", "zh",
 ];
 const ENGLISH_RECOGNIZED_LANGUAGES: &[&str] = &["en"];
+const CANARY_RECOGNIZED_LANGUAGES: &[&str] = &["de", "en", "es", "fr"];
 const PARAKEET_TDT_RECOGNIZED_LANGUAGES: &[&str] = &[
     "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt",
     "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
@@ -941,6 +953,7 @@ pub(crate) enum SkeletonFixtureKind {
     FireRedAed,
     FireRed2Llm,
     S2T,
+    Canary,
     FunasrNano,
     MimoAsr,
     MossTranscribeDiarize,
@@ -3483,6 +3496,89 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
             skeleton_fixture: Some(SkeletonFixtureKind::S2T),
         },
     },
+    OpenAsrArchitectureDescriptor {
+        resident_footprint: runtime_footprint::CANARY_RESIDENT_FOOTPRINT,
+        identity: OpenAsrIdentityContract {
+            runtime_architecture_aliases: &[CANARY_GGML_ARCHITECTURE_ID],
+            model_family: CANARY_MODEL_FAMILY,
+            model_architecture: CANARY_GGML_ARCHITECTURE_ID,
+            adapter_id: CANARY_GGML_ADAPTER_ID,
+            catalog_family_id: "canary",
+            module_slug: "canary",
+            recognized_languages: CANARY_RECOGNIZED_LANGUAGES,
+            language_family_hint: LanguageFamilyHint::SelectsViaPrompt {
+                default_language: "en",
+            },
+            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
+        },
+        pack_contract: OpenAsrPackContract {
+            audio_frontend_id: CANARY_AUDIO_FRONTEND_ID,
+            runtime_tensor_contract_id: CANARY_RUNTIME_TENSOR_CONTRACT_ID,
+            tokenizer_id: CANARY_TOKENIZER_ID,
+            pack_import: core_pack_import!(canary::convert_local_canary_source_to_runtime_pack),
+            hparam_schema: CANARY_HPARAM_SCHEMA,
+            runtime_validator:
+                crate::models::canary::runtime_contract::validate_runtime_pack_contract,
+        },
+        execution_contract: OpenAsrExecutionContract {
+            executor_component_id: CANARY_EXECUTOR_COMPONENT_ID,
+            runtime_factory:
+                crate::models::executor_component_registry::materialize_builtin_executor::<
+                    crate::models::canary::executor::CanaryGgmlExecutor,
+                >,
+            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
+            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
+            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
+            supports_translation_task: false,
+            supports_source_language_hint: true,
+            adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
+            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
+            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
+            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
+            speaker_segmentation: SpeakerSegmentationSource::External,
+            word_timestamp_source: WordTimestampSource::ForcedAligner,
+            default_file_policy: None,
+            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
+            invocation_span: OpenAsrInvocationSpan::Bounded { max_seconds: 40.0 },
+            emits_punctuation: Some(true),
+        },
+        topology_contract: OpenAsrTopologyContract {
+            decoder_state_topology:
+                OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
+            decode_driver: OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
+                policy: decode_policy::CANARY_DECODE_POLICY_COMPONENT,
+            },
+            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
+                orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
+                encoder_stage: Some(OpenAsrStageDescriptor {
+                    block_kind: OpenAsrBlockKind::ConformerBlock,
+                    layer_count_hparam: CANARY_ENCODER_LAYERS_KEY,
+                    tensor_name_scope: "enc.blk",
+                }),
+                decoder_stage: Some(OpenAsrStageDescriptor {
+                    block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
+                    layer_count_hparam: CANARY_DECODER_LAYERS_KEY,
+                    tensor_name_scope: "dec.blk",
+                }),
+            }),
+        },
+        optimization_contract: OpenAsrOptimizationContract {
+            prefer_cpu_decoder_for_multichunk_metal: false,
+            auto_gpu_policy: AutoGpuPolicy::AllBackends,
+            encoder_attention_span: OpenAsrEncoderAttentionSpan::GlobalQuadratic {
+                max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
+            },
+        },
+        quantization_contract: OpenAsrQuantizationContract {
+            tensor_classification: crate::models::canary::package_import::TENSOR_QUANTIZATION_CONTRACT,
+        },
+        conformance_contract: OpenAsrConformanceContract {
+            profile_id: "canary",
+            reference_dumper_source: None,
+            skeleton_exemption: None,
+            skeleton_fixture: Some(SkeletonFixtureKind::Canary),
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -3792,6 +3888,7 @@ mod tests {
             (MIMO_ASR_GGML_ADAPTER_ID, false, false),
             (MOSS_TD_GGML_ADAPTER_ID, false, false),
             (S2T_GGML_ADAPTER_ID, false, false),
+            (CANARY_GGML_ADAPTER_ID, false, true),
             (GRANITE_SPEECH_GGML_ADAPTER_ID, false, false),
         ];
 
@@ -3925,6 +4022,11 @@ mod tests {
                 SpeakerSegmentationSource::External,
                 Some(false),
             ),
+            (
+                CANARY_GGML_ARCHITECTURE_ID,
+                SpeakerSegmentationSource::External,
+                Some(true),
+            ),
         ];
         let forced_aligner_word_timestamps = std::collections::BTreeSet::from([
             DOLPHIN_GGML_ARCHITECTURE_ID,
@@ -3937,6 +4039,7 @@ mod tests {
             GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
             COHERE_V2_GGML_ARCHITECTURE_ID,
             S2T_GGML_ARCHITECTURE_ID,
+            CANARY_GGML_ARCHITECTURE_ID,
         ]);
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -4066,6 +4169,7 @@ mod tests {
     fn builtin_architectures_declare_semantic_invocation_spans() {
         let expected = [
             (WHISPER_GGML_ARCHITECTURE_ID, Some(30.0)),
+            (CANARY_GGML_ARCHITECTURE_ID, Some(40.0)),
             (FIRERED_LLM_GGML_ARCHITECTURE_ID, Some(40.0)),
             (FUNASR_NANO_GGML_ARCHITECTURE_ID, Some(40.0)),
             (MIMO_ASR_GGML_ARCHITECTURE_ID, Some(30.0)),
@@ -4151,6 +4255,7 @@ mod tests {
                 AutoGpuPolicy::AllBackends,
             ),
             (S2T_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
+            (CANARY_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
         ];
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let mut seen = std::collections::BTreeSet::new();
@@ -4387,6 +4492,12 @@ mod tests {
             ),
             (
                 S2T_GGML_ARCHITECTURE_ID,
+                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
+                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
+                },
+            ),
+            (
+                CANARY_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                 },
