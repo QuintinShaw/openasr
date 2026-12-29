@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+mod cpu;
+
 use std::fmt;
 use std::sync::Arc;
 
@@ -167,14 +169,18 @@ fn decode_parakeet_ctc_pcm_cached(
         .map_err(|error| error.to_string())?
 }
 
+fn pool_limits() -> AdmittedPinnedRuntimeActorCheckoutPoolLimits {
+    AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        PARAKEET_CTC_RUNTIME_MAX_IDLE_ENTRIES,
+        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+        PARAKEET_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
+    )
+}
+
 fn new_parakeet_ctc_runtime_pool() -> Arc<ParakeetCtcRuntimePool> {
     Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
         "openasr-parakeet-ctc-runtime-owner",
-        AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-            PARAKEET_CTC_RUNTIME_MAX_IDLE_ENTRIES,
-            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-            PARAKEET_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
-        ),
+        pool_limits(),
     ))
 }
 
@@ -214,38 +220,11 @@ fn checkout_parakeet_ctc_prepared_runtime(
         },
         |(preflight, reader, metadata, quote, plan, backend)| {
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
-                let tokenizer_bytes = tokenizer.retained_system_memory_bytes()?;
-                let weights = load_parakeet_ctc_encoder_weights(&reader, &metadata)
-                    .map_err(|error| error.to_string())?;
-                validate_parakeet_block_stack(metadata, &weights)?;
-                let weights_bytes = weights.retained_system_memory_bytes()?;
-                let graph = ParakeetCtcEncoderGraph::new(&weights, metadata, &preflight, backend)
-                    .map_err(|error| error.to_string())?;
-                let graph_bytes = graph.retained_system_memory_bytes()?;
-                drop(weights);
-
-                let retained = checked_sum(
-                    [tokenizer_bytes, graph_bytes],
-                    "parakeet-ctc measured runtime retained bytes",
-                )
-                .map_err(|error| error.to_string())?;
-                let measured_build_peak = checked_sum(
-                    [tokenizer_bytes, weights_bytes, graph_bytes],
-                    "parakeet-ctc measured runtime build peak",
-                )
-                .map_err(|error| error.to_string())?;
-                let planned_build_peak = tokenizer_bytes
-                    .checked_add(plan.build_peak_bytes)
-                    .ok_or_else(|| "parakeet-ctc measured build peak overflowed".to_string())?;
-                let runtime = ParakeetCtcPreparedRuntime {
-                    metadata,
-                    tokenizer,
-                    graph,
-                };
+                let (runtime, measured_build_peak, retained) =
+                    build_runtime(&preflight, &reader, metadata, backend, plan)?;
                 Ok(SystemMemoryAllocationOutcome::new(
                     runtime,
-                    measured_build_peak.max(planned_build_peak),
+                    measured_build_peak,
                     retained,
                 ))
             }) {
@@ -258,6 +237,48 @@ fn checkout_parakeet_ctc_prepared_runtime(
         },
         |error| error.to_string(),
     )
+}
+
+fn build_runtime(
+    preflight: &GgufRuntimeSourcePreflight,
+    reader: &GgufTensorDataReader,
+    metadata: ParakeetCtcExecutionMetadata,
+    backend: GgmlCpuGraphBackend,
+    plan: FastConformerSystemMemoryPlan,
+) -> Result<(ParakeetCtcPreparedRuntime, u64, u64), String> {
+    let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
+    let tokenizer_bytes = tokenizer.retained_system_memory_bytes()?;
+    let weights =
+        load_parakeet_ctc_encoder_weights(reader, &metadata).map_err(|error| error.to_string())?;
+    validate_parakeet_block_stack(metadata, &weights)?;
+    let weights_bytes = weights.retained_system_memory_bytes()?;
+    let graph = ParakeetCtcEncoderGraph::new(&weights, metadata, preflight, backend)
+        .map_err(|error| error.to_string())?;
+    let graph_bytes = graph.retained_system_memory_bytes()?;
+    drop(weights);
+
+    let retained = checked_sum(
+        [tokenizer_bytes, graph_bytes],
+        "parakeet-ctc measured runtime retained bytes",
+    )
+    .map_err(|error| error.to_string())?;
+    let measured_build_peak = checked_sum(
+        [tokenizer_bytes, weights_bytes, graph_bytes],
+        "parakeet-ctc measured runtime build peak",
+    )
+    .map_err(|error| error.to_string())?;
+    let planned_build_peak = tokenizer_bytes
+        .checked_add(plan.build_peak_bytes)
+        .ok_or_else(|| "parakeet-ctc measured build peak overflowed".to_string())?;
+    Ok((
+        ParakeetCtcPreparedRuntime {
+            metadata,
+            tokenizer,
+            graph,
+        },
+        measured_build_peak.max(planned_build_peak),
+        retained,
+    ))
 }
 
 fn parakeet_ctc_runtime_system_memory_quote(
@@ -436,6 +457,7 @@ pub(crate) fn parakeet_ctc_result_to_transcription(
 #[derive(Clone)]
 pub(crate) struct ParakeetCtcGgmlExecutor {
     runtime_pool: Arc<ParakeetCtcRuntimePool>,
+    cpu: Arc<cpu::CpuCache>,
 }
 
 impl fmt::Debug for ParakeetCtcGgmlExecutor {
@@ -450,6 +472,7 @@ impl Default for ParakeetCtcGgmlExecutor {
     fn default() -> Self {
         Self {
             runtime_pool: new_parakeet_ctc_runtime_pool(),
+            cpu: Arc::new(cpu::CpuCache::new(pool_limits())),
         }
     }
 }
@@ -478,12 +501,18 @@ impl ParakeetCtcGgmlExecutor {
 
 impl ParakeetCtcGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.runtime_pool
             .evict_where(|(key, _lane)| key.pack_content_id == pack_content_id);
     }
 }
 
 impl GgmlAsrViewExecutor for ParakeetCtcGgmlExecutor {
+    fn unload_idle_state(&self) {
+        self.cpu.clear();
+        self.runtime_pool.clear();
+    }
+
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
         ParakeetCtcGgmlExecutor::evict_prepared_runtime_content_id(self, pack_content_id);
     }
@@ -513,6 +542,17 @@ impl GgmlAsrViewExecutor for ParakeetCtcGgmlExecutor {
         crate::models::ggml_asr_executor::GgmlAsrExecutionResult,
         crate::models::ggml_asr_executor::GgmlAsrExecutionError,
     > {
+        self.transcribe_view(request, true)
+    }
+}
+
+impl ParakeetCtcGgmlExecutor {
+    fn transcribe_view(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        offline: bool,
+    ) -> Result<crate::models::ggml_asr_executor::GgmlAsrExecutionResult, GgmlAsrExecutionError>
+    {
         use crate::api::backend::Transcription;
         use crate::models::ggml_asr_executor::{GgmlAsrExecutionError, GgmlAsrExecutionResult};
         let fail = |reason: String| GgmlAsrExecutionError::ExecutorFailed {
@@ -520,21 +560,43 @@ impl GgmlAsrViewExecutor for ParakeetCtcGgmlExecutor {
             adapter_id: request.selected_family.adapter_id,
             reason,
         };
-        // Fail-closed: consume the already-admitted Gate-0 proof, then run the
-        // cached prepared-runtime path against that exact source generation.
-        let preflight = request.runtime_source_preflight();
-        let output = transcribe_parakeet_ctc_pcm_cached(
-            &self.runtime_pool,
-            &request.prepared_audio.samples_f32,
-            preflight,
-            request.request_options.phrase_bias.as_ref(),
-            request.request_options.word_timestamps,
-            request.resolved_runtime.backend(),
-            request
-                .execution_context
-                .decode_work_progress_observer()
-                .cloned(),
-        )
+        let output = if offline && request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu {
+            if let Some(session) = self.cpu.checkout(request).map_err(fail)? {
+                let samples = request.prepared_audio.samples_f32.to_vec();
+                let bias = request.request_options.phrase_bias.clone();
+                let timestamps = request.request_options.word_timestamps;
+                let progress = request
+                    .execution_context
+                    .decode_work_progress_observer()
+                    .cloned();
+                let control = Arc::clone(&request.execution_context.control);
+                session
+                    .run(
+                        crate::models::native_execution_services::session::Stage::Encoder,
+                        move |state| {
+                            if control.is_canceled() {
+                                return Err("transcription canceled".to_string());
+                            }
+                            let result = state.runtime.transcribe(
+                                &samples,
+                                bias.as_ref(),
+                                timestamps,
+                                progress.as_ref(),
+                            )?;
+                            if control.is_canceled() {
+                                return Err("transcription canceled".to_string());
+                            }
+                            Ok(result)
+                        },
+                    )
+                    .map_err(|e| fail(e.to_string()))?
+            } else {
+                // Never retain a loose CPU mapping beyond this request.
+                Self::transcribe_cached(request, &new_parakeet_ctc_runtime_pool())
+            }
+        } else {
+            Self::transcribe_cached(request, &self.runtime_pool)
+        }
         .map_err(fail)?;
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
         Ok(GgmlAsrExecutionResult {
@@ -547,6 +609,25 @@ impl GgmlAsrViewExecutor for ParakeetCtcGgmlExecutor {
             carry_context: None,
             decode_truncation: None,
         })
+    }
+
+    fn transcribe_cached(
+        request: &GgmlAsrExecutionViewRequest,
+        pool: &ParakeetCtcRuntimePool,
+    ) -> Result<ParakeetCtcTranscription, String> {
+        let preflight = request.runtime_source_preflight();
+        transcribe_parakeet_ctc_pcm_cached(
+            pool,
+            &request.prepared_audio.samples_f32,
+            preflight,
+            request.request_options.phrase_bias.as_ref(),
+            request.request_options.word_timestamps,
+            request.resolved_runtime.backend(),
+            request
+                .execution_context
+                .decode_work_progress_observer()
+                .cloned(),
+        )
     }
 }
 
@@ -579,7 +660,7 @@ impl GgmlAsrStreamingExecutor for ParakeetCtcGgmlExecutor {
             request,
             STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
             ParakeetCtcGgmlExecutor::execute_ctc_result,
-            <ParakeetCtcGgmlExecutor as GgmlAsrViewExecutor>::execute_view,
+            |executor, request| executor.transcribe_view(request, false),
         );
         let session = GgmlAsrStreamingTranscriptSession::new(
             PARAKEET_CTC_STREAMING_EXECUTOR_ID,
@@ -590,6 +671,7 @@ impl GgmlAsrStreamingExecutor for ParakeetCtcGgmlExecutor {
     }
 
     fn unload_idle_state(&self) {
+        self.cpu.clear();
         self.runtime_pool.clear();
     }
 }
