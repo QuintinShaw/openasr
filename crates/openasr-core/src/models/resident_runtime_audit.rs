@@ -1071,14 +1071,15 @@ fn k2_registered_families_reference_a_resident_cache() {
         let mut common_shape = false;
         for file in rs_files {
             let production = ProductionSyntax::collect(&file);
-            actor |= production.references_identifier(OFFLINE_ACTOR_POOL);
+            actor |= production.references_identifier(OFFLINE_ACTOR_POOL)
+                || production.references_identifier("SessionPool");
             capacity_key |= production.references_identifier("Seq2SeqResidentCapacity");
             common_shape |= production.references_identifier("CapacityKeyed")
                 || production.references_identifier("SharedDecoder");
         }
         assert!(
             actor,
-            "K2 resident-runtime gate: family '{family}' needs {OFFLINE_ACTOR_POOL} \
+            "K2 resident-runtime gate: family '{family}' needs an exclusive session pool \
              for offline weight reuse"
         );
         assert!(

@@ -1,4 +1,6 @@
+use crate::models::native_execution_services::session::matches_sealed_generation;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
@@ -52,34 +54,57 @@ fn cold_sealed_waiter_cancels_before_the_builder_finishes() {
         backend: GgmlCpuGraphBackend::Cpu,
     };
     let control = crate::TranscriptionControl::new();
-    let flag = control.cancel_flag();
-    let initial = Arc::strong_count(&flag);
+    let ticket = sessions.models.ticket(source, ()).unwrap();
+    let (entered, entering) = mpsc::sync_channel(1);
     let (send, recv) = mpsc::channel();
     std::thread::scope(|scope| {
         let model = sessions
-            .model(source, &crate::TranscriptionControl::new(), quote, || {
-                scope.spawn(|| {
-                    let result =
-                        sessions.model(source, &control, quote, || panic!("duplicate load"));
-                    send.send(result.err().map(|e| e.to_string())).unwrap();
-                });
-                // The pool borrows a clone of the flag for the entire wait.
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while Arc::strong_count(&flag) == initial {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
-                control.request_cancel();
-                assert!(
-                    recv.recv_timeout(Duration::from_secs(5))
-                        .unwrap()
-                        .unwrap()
-                        .contains("canceled")
-                );
-                Model::load(p)
-            })
+            .models
+            .get_or_try_insert_with(
+                &ticket,
+                || false,
+                quote,
+                || {
+                    scope.spawn(|| {
+                        let result = sessions.models.get_or_try_insert_with(
+                            &ticket,
+                            || {
+                                let _ = entered.try_send(());
+                                control.is_canceled()
+                            },
+                            quote,
+                            || panic!("duplicate load"),
+                            cache_error,
+                            |e| S2tExecutorError::Prepare(e.to_string()),
+                        );
+                        send.send(result.err().map(|e| e.to_string())).unwrap();
+                    });
+                    entering.recv_timeout(Duration::from_secs(5)).unwrap();
+                    control.request_cancel();
+                    assert!(
+                        recv.recv_timeout(Duration::from_secs(5))
+                            .unwrap()
+                            .unwrap()
+                            .contains("canceled")
+                    );
+                    Model::load(p)
+                },
+                cache_error,
+                |e| S2tExecutorError::Prepare(e.to_string()),
+            )
             .unwrap();
-        assert!(Arc::ptr_eq(&model, &sessions.models.ready(source).unwrap()));
+        let hit = sessions
+            .models
+            .get_or_try_insert_with(
+                &ticket,
+                || false,
+                quote,
+                || panic!("rebuilt after publication"),
+                cache_error,
+                |e| S2tExecutorError::Prepare(e.to_string()),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&model, &hit));
     });
 }
 
@@ -155,7 +180,7 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     .verify_candidate(PackCandidate::new(loose.clone()))
                     .unwrap();
                 let source = pack.preflight().runtime_source();
-                assert!(!is_sealed(source));
+                assert!(!is_sealed_store_source(source));
                 let weak = Arc::downgrade(&source.backing_mmap());
                 let output = run(
                     pack,
@@ -172,7 +197,7 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
             let expected = loose_run();
             assert_eq!(loose_run(), expected);
             let sealed = open_sealed();
-            assert!(is_sealed(sealed.preflight().runtime_source()));
+            assert!(is_sealed_store_source(sealed.preflight().runtime_source()));
             assert_eq!(
                 run(
                     sealed,
