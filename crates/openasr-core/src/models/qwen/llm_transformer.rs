@@ -3141,9 +3141,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         {
             self.reuse = None;
         }
-        if self.serial_cpu_resident_kv() {
-            self.last_fused_compute_evidence = None;
-        }
+        self.last_fused_compute_evidence = None;
         self.runner.release_cpu_step_buffer_pool();
     }
 
@@ -3944,6 +3942,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         &mut self,
         hidden: &[f32],
     ) -> Result<Option<u32>, GgmlCpuGraphError> {
+        if !self.supports_fused_top1() {
+            return Ok(None);
+        }
         let Some(fused_logits_head) = self.fused_logits_head.as_ref() else {
             return Ok(None);
         };
@@ -4322,6 +4323,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             QwenResidentPrefillInput::TokenIds { .. } => QwenReusableDecodeInputKind::TokenIds,
         };
         let serial_cpu = self.serial_cpu_resident_kv();
+        if position_offset == 0
+            && self
+                .reuse
+                .as_mut()
+                .is_some_and(|graph| graph.builder().needs_lifecycle_instrumentation())
+        {
+            self.reuse = None;
+        }
         let reseed = position_offset == 0 && self.reuse.is_some() && n_seq == 1;
         if !self.reused_graph_matches_input(n_seq, max_positions, input_kind) {
             self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, None, input_kind)?;

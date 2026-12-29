@@ -1081,6 +1081,12 @@ mod pool {
 
     type Reply<O> = mpsc::Receiver<Result<O, Error>>;
 
+    #[cfg(test)]
+    thread_local! {
+        // Let a test cancel an in-flight command only after its peer is queued.
+        pub(crate) static NEXT_SUBMISSION: std::cell::Cell<Option<mpsc::Sender<thread::ThreadId>>> = const { std::cell::Cell::new(None) };
+    }
+
     impl<R> std::fmt::Debug for SessionWorker<R> {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_tuple("SessionWorker")
@@ -1235,6 +1241,10 @@ mod pool {
                 .tx
                 .send(Command::Run(Box::new(run)))
                 .map_err(|_| Error::WorkerTerminated)?;
+            #[cfg(test)]
+            if let Some(sender) = NEXT_SUBMISSION.take() {
+                let _ = sender.send(self.worker.id);
+            }
             Ok(reply)
         }
 
@@ -2109,6 +2119,7 @@ mod pool {
             assert_eq!(get().call_mut(|id| *id).unwrap(), id);
             journal.finish(false);
             let second = get();
+            assert!(!first.same_owner(&second));
             assert_ne!(second.call_mut(|id| *id).unwrap(), id);
             let journal = ExecutionCacheJournalScope::begin();
             second.call_mut(|_| ()).unwrap();
@@ -2142,6 +2153,7 @@ mod pool {
             };
             let first = get();
             let peer = get();
+            assert!(first.same_owner(&peer));
             let original = first.call_mut(|id| **id).unwrap();
             let flag = Arc::new(AtomicBool::new(true));
             {

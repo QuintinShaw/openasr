@@ -6650,7 +6650,12 @@ fn run_whisper_decode_loop(
         collect_cross_attention: decoder_collect_cross_attention,
         layer_norm_epsilon: 1.0e-5_f32,
     };
-    if decoder_persistent_static.reuse_config != Some(decoder_graph_config) {
+    if decoder_persistent_static.reuse_config != Some(decoder_graph_config)
+        || decoder_persistent_static
+            .reuse
+            .as_mut()
+            .is_some_and(|graph| graph.builder().needs_lifecycle_instrumentation())
+    {
         decoder_persistent_static.reuse = None;
         decoder_persistent_static.reuse_config = Some(decoder_graph_config);
     }

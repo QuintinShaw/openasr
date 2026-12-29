@@ -9746,6 +9746,13 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         }
     }
 
+    /// KV roots are registered at construction. At a request boundary rebuild
+    /// an uninstrumented graph once if the next caller needs a compute witness;
+    /// never infer KV writes after the fact or mint graph IDs on ordinary calls.
+    pub(crate) fn needs_lifecycle_instrumentation(&self) -> bool {
+        self.lifecycle.is_none() && super::current_graph_lifecycle_collector().is_some()
+    }
+
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned_after_failed_compute
             || self
