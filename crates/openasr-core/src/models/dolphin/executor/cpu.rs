@@ -110,6 +110,25 @@ fn qualified(id: &str, sealed: Option<&str>) -> bool {
         )
 }
 
+// The display path can have been replaced since verification. Compare the
+// held mapping's generation with the store's own object, never with a second
+// open of the caller-controlled path. No bytes from this check feed a graph.
+fn matches_sealed_generation(
+    root: &std::path::Path,
+    source: &crate::GgmlRuntimeSource,
+) -> Option<()> {
+    let path =
+        crate::content_store::object_path(root, source.content_id().strip_prefix("sha256:")?)
+            .ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || !metadata.permissions().readonly() {
+        return None;
+    }
+    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
+        .then_some(())
+}
+
 pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig; 2]> {
     let runtime = request.resolved_runtime;
     let backend = runtime.backend();
@@ -128,6 +147,7 @@ pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuG
     ) {
         return None;
     }
+    matches_sealed_generation(&crate::content_store::default_models_root()?, source)?;
     let encoder = DolphinEncoderRuntime::graph_config(backend);
     let decoder = dolphin_decoder_runner_config(backend);
     crate::models::graph_runtime_config::prefer_shared_cpu_owner(
@@ -288,6 +308,34 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
     drop(head);
     drop(b);
     assert_eq!(broker.pack_weight_residency_live_count(), 0);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn replacing_a_path_with_the_sealed_object_does_not_authorize_the_old_mapping() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let direct = dir.path().join("direct.oasr");
+    fs::write(&direct, b"GGUFsame bytes").unwrap();
+    crate::content_store::seal_object(&direct).unwrap();
+    let held = crate::validate_ggml_runtime_source_path(&direct).unwrap();
+    let id = held.content_id();
+    let root = dir.path().join("models");
+    let object =
+        crate::content_store::object_path(&root, id.strip_prefix("sha256:").unwrap()).unwrap();
+    fs::create_dir_all(object.parent().unwrap()).unwrap();
+    fs::copy(&direct, &object).unwrap();
+    crate::content_store::seal_object(&object).unwrap();
+    fs::rename(&direct, dir.path().join("original")).unwrap();
+    std::os::unix::fs::symlink(&object, &direct).unwrap();
+    let current = crate::validate_ggml_runtime_source_path(&direct).unwrap();
+    assert_eq!(current.content_id(), id);
+    assert_eq!(
+        held.current_strong_file_identity(),
+        Some(held.strong_file_identity())
+    );
+    assert!(matches_sealed_generation(&root, &current).is_some());
+    assert!(matches_sealed_generation(&root, &held).is_none());
 }
 
 #[cfg(test)]
