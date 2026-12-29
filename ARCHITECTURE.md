@@ -87,6 +87,15 @@ tokenization request-local, and leaves serve batching on its existing path.
 Streaming, selection traces and accelerated execution
 retain their prior paths. See [graph cancellation](docs/design/graph-cancellation.md).
 
+CPU graph reuse is a separate decision from model sharing and compact token
+selection. On Linux x86-64 GNU with OpenMP, offline Moonshine Tiny (unquantized
+or Q8_0) reuses one graph for incremental steps within a request. The graph
+updates resident KV rows and
+masks the unwritten tail. It does not reuse a previous request's token history.
+Other families, adapters, serve batching, streaming and
+explicit scheduler or thread environment overrides keep their existing plans.
+An API thread budget is not an environment override.
+
 For local file Voice ID, the architecture descriptor selects exactly one source
 of recording-local speaker turns:
 

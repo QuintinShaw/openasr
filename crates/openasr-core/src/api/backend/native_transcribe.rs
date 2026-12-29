@@ -5129,7 +5129,17 @@ fn run_dispatch_once(
                 .map(|t| t.ggml_type),
         )
     } else {
-        resolved_runtime
+        crate::models::graph_runtime_config::serial_seq2seq_runtime(
+            resolved_runtime,
+            selected_family.adapter_id,
+            runtime_preflight.metadata.get_string("openasr.model.id"),
+            &request_options,
+            runtime_preflight
+                .tensor_index
+                .tensors()
+                .iter()
+                .map(|t| t.ggml_type),
+        )
     };
     let execution_lane =
         crate::models::native_execution_services::ExecutionLaneKey::from_candidate(
