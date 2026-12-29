@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -11,8 +11,10 @@ use super::prompt::{
 };
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
 use super::tokenizer::CohereTranscribeTokenizer;
+use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
+use crate::models::native_execution_services::session::LoadedModel;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 
 use super::decoder_weights::load_cohere_transcribe_decoder_weights_for_runtime_from_reader;
@@ -23,13 +25,18 @@ use super::runtime_contract::{
     validate_cohere_transcribe_runtime_tensors_with_index,
 };
 
+pub(crate) type CoherePreparedRuntime = LoadedModel<CoherePreparedWeights>;
+
 #[derive(Debug, Clone)]
-pub(crate) struct CoherePreparedRuntime {
+pub(crate) struct CoherePreparedWeights {
     pub metadata: CohereTranscribeExecutionMetadata,
     pub tokenizer: Arc<CohereTranscribeTokenizer>,
     pub frontend_plan: CohereTranscribeFrontendPlan,
     pub encoder_weights: Arc<CohereTranscribeEncoderWeights>,
     pub decoder_weights: Arc<CohereTranscribeDecoderWeights>,
+    // CPU sessions join this file-backed charge. Tearing down a session must
+    // not release the cached model's mapping or refund its residency.
+    cpu_weight_residency: OnceLock<PackWeightResidencyHandle>,
 }
 
 impl CoherePreparedRuntime {
@@ -43,6 +50,17 @@ impl CoherePreparedRuntime {
         let mut quote = crate::models::prepared_runtime_cache::PreparedRuntimeQuoteBuilder::new::<
             Self,
         >(pack_content_id);
+        quote.add_owned_bytes(
+            Self::binding_bytes(context.metadata, context.tensor_index, pack_content_id).map_err(
+                |reason| {
+                    crate::models::system_memory_owner::SystemMemoryOwnerError::capacity_failure(
+                        "cohere model binding",
+                        reason,
+                    )
+                },
+            )?,
+            "cohere model binding",
+        )?;
         quote.add_tokenizer_metadata(context.metadata, true)?;
         for tensor in context.tensor_index.tensors() {
             // Cohere's runtime-ready matrices/vectors retain mmap-backed owned
@@ -57,8 +75,55 @@ impl CoherePreparedRuntime {
         quote.finish()
     }
 
+    pub(crate) fn retain_cpu_weight_residency(&self) -> Result<(), String> {
+        use crate::device::execution_memory::{
+            DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
+        };
+        use crate::models::native_execution_services::{
+            current_memory_reservation_cohort_id, current_native_execution_memory_broker,
+        };
+        use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
+
+        if self.cpu_weight_residency.get().is_some() {
+            return Ok(());
+        }
+        let capacity_error = |reason: &str| {
+            SystemMemoryOwnerError::capacity_failure("cohere_weight_residency", reason).to_string()
+        };
+        let broker = current_native_execution_memory_broker()
+            .ok_or_else(|| capacity_error("no injected memory broker"))?;
+        let snapshot = DeviceMemorySnapshot {
+            free_bytes: crate::host::host_available_memory_bytes()
+                .ok_or_else(|| capacity_error("host available-memory observation unavailable"))?,
+            total_bytes: crate::host::host_total_memory_bytes()
+                .ok_or_else(|| capacity_error("host total-memory observation unavailable"))?,
+            confidence: MemoryObservationConfidence::DeviceSnapshot,
+        };
+        let mapping = self.preflight.runtime_source().backing_mmap();
+        let cohort = current_memory_reservation_cohort_id();
+        let (residency, _) = reserve_host_activation(snapshot, |snapshot| {
+            broker.acquire_open_pack_weight_residency(
+                MemoryDomainKey::SystemMemory,
+                Arc::clone(&mapping),
+                snapshot,
+                cohort,
+            )
+        })?;
+        // Concurrent initializers join the same broker charge.
+        let _ = self.cpu_weight_residency.set(residency);
+        Ok(())
+    }
+
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        bytes.add(
+            Self::binding_bytes(
+                self.preflight.metadata(),
+                self.preflight.tensor_index(),
+                self.preflight.runtime_source().content_id(),
+            )?,
+            "cohere model binding",
+        )?;
         bytes.add(
             self.tokenizer.retained_system_memory_bytes()?,
             "cohere prepared tokenizer",
@@ -245,12 +310,16 @@ pub(crate) fn build_cohere_prepared_runtime(
             weights_start.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(CoherePreparedRuntime {
-        metadata,
-        tokenizer: Arc::new(tokenizer),
-        frontend_plan,
-        encoder_weights: Arc::new(encoder_weights),
-        decoder_weights: Arc::new(decoder_weights),
+    Ok(LoadedModel {
+        preflight: preflight.clone(),
+        weights: CoherePreparedWeights {
+            metadata,
+            tokenizer: Arc::new(tokenizer),
+            frontend_plan,
+            encoder_weights: Arc::new(encoder_weights),
+            decoder_weights: Arc::new(decoder_weights),
+            cpu_weight_residency: OnceLock::new(),
+        },
     })
 }
 
