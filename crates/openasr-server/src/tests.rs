@@ -3345,6 +3345,67 @@ async fn set_default_model_http_keeps_previous_selection_when_persist_fails() {
     );
 }
 
+#[test]
+fn default_activation_rejects_mismatched_contract_and_evidence_before_persist() {
+    let _openasr_device = OpenasrDeviceEnvGuard::unset();
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let path = write_installed_pack_ref(
+        home,
+        "whisper-identity",
+        "whisper-identity:q4",
+        "q4_0",
+        "q4",
+        "whisper-identity",
+    );
+    let pack = installed_pack_by_pull(home, "whisper-identity:q4");
+    let verified = openasr_core::PackVerifier
+        .verify_candidate(openasr_core::PackCandidate::new(path.clone()))
+        .unwrap();
+    let supervisor = NativeExecutionSupervisor::default();
+    let resolve = |pull: String| {
+        openasr_core::resolve_default_model_activation(
+            supervisor.execution_services().as_ref(),
+            &verified,
+            openasr_core::ExecutionTarget::Cpu.into(),
+            pull,
+            path.clone(),
+        )
+        .unwrap()
+    };
+    let candidate = resolve(pack.pull.clone());
+    let other = resolve("different-pull:q4".to_string());
+    let preference = QuantPreference::pinned(&pack.quant);
+    let mode = DefaultModelActivationMode::PersistSelection;
+    let mismatch = other.facts().attest_and_commit::<String>(
+        home,
+        &pack,
+        preference.clone(),
+        mode,
+        None,
+        |_| panic!("a mismatched pack must not be probed"),
+    );
+    assert_eq!(
+        mismatch.unwrap_err(),
+        "activation attestation contract identity mismatch"
+    );
+    let mismatch =
+        candidate
+            .facts()
+            .attest_and_commit::<String>(home, &pack, preference, mode, None, |_| {
+                Ok(other.facts().identity())
+            });
+    assert_eq!(
+        mismatch.unwrap_err(),
+        "activation attestation evidence identity mismatch"
+    );
+    assert!(
+        openasr_core::default_selection::read_active_model_selection_v2(home)
+            .unwrap()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn set_default_model_failure_matrix_preserves_precommit_state() {
     use axum::body::Body;
@@ -4963,16 +5024,16 @@ fn set_default_model_http_stage_does_not_publish_live() {
         "production model routes must not restore the legacy path-only rebind"
     );
     let owner_impl = source
-        .split("impl NativeActivationStagedOwner")
+        .split("impl<'a> NativeActivationGuard")
         .nth(1)
-        .expect("NativeActivationStagedOwner impl");
+        .expect("NativeActivationGuard impl");
     let stage = owner_impl
         .split("fn discard_candidate")
         .next()
         .expect("stage precedes discard");
     assert!(
         stage.contains("fn stage("),
-        "expected NativeActivationStagedOwner::stage in source audit window"
+        "expected NativeActivationGuard::stage in source audit window"
     );
     assert!(
         !stage.contains("rebind_native_model_pack"),
@@ -4982,13 +5043,9 @@ fn set_default_model_http_stage_does_not_publish_live() {
         .split("pub(crate) fn activate_default_model_blocking")
         .nth(1)
         .expect("activate_default_model_blocking")
-        .split("struct NativeActivationStagedOwner")
+        .split("struct NativeActivationGuard")
         .next()
         .expect("activation body");
-    assert!(
-        !set_default.contains("NoopActivationReservation"),
-        "set_default_model must not reserve with NoopActivationReservation"
-    );
     assert!(
         set_default.contains(".quote()") && set_default.contains(".reserve(services.as_ref())"),
         "set_default_model must separate quote observation from broker reservation"
@@ -5003,7 +5060,7 @@ fn set_default_model_http_stage_does_not_publish_live() {
         "set_default_model must quote the pack being activated on its real lane: {set_default}"
     );
     let persist_idx = set_default
-        .find("commit_activation")
+        .find("attest_and_commit")
         .expect("persist/commit must exist");
     let publish_idx = set_default
         .find("publish_attested_native_model")

@@ -2,7 +2,8 @@ pub(super) mod cpu;
 
 use super::prepared_runtime::CpuSource;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, Session, SessionPool, SessionRequest, Stage,
+    CpuSessionDemand, SealedModelCache, SealedModelCacheError, SealedModelTicket, Session,
+    SessionCheckout, SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage,
 };
 use std::sync::Arc;
 
@@ -37,10 +38,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeOutputContract, GgmlDecodeOutputPlan,
     GgmlDecodeReuseMode, GgufRuntimeSourcePreflight, RequestBackendPreference,
     ResolvedFamilyRuntimeInput,
-};
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
 };
 use crate::models::device_greedy_token::DeviceGreedyStepOutputMode;
 use crate::models::ggml_asr_executor::{
@@ -127,7 +124,6 @@ struct MoonshineDecoderActorState {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct MoonshineUnifiedRuntimeCacheKey {
     content: PackContentKey,
-    generation: u64,
     source_identity: crate::StrongFileIdentity,
     lane: ExecutionLaneKey,
     encoder_config: MoonshineGraphConfigIdentity,
@@ -148,7 +144,7 @@ struct MoonshineUnifiedActorState {
 
 #[derive(Clone)]
 enum Prepared {
-    Cpu(PreparedRuntimeHandle<cpu::Model>, u64),
+    Cpu(PreparedRuntimeHandle<cpu::Model>),
     Direct(PreparedRuntimeHandle<MoonshinePreparedRuntime>),
 }
 
@@ -156,7 +152,7 @@ impl std::ops::Deref for Prepared {
     type Target = MoonshinePreparedRuntime;
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Cpu(model, _) => &model.0,
+            Self::Cpu(model) => &model.0,
             Self::Direct(runtime) => runtime,
         }
     }
@@ -176,22 +172,18 @@ impl Prepared {
     }
 }
 
-type MoonshineEncoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    MoonshineEncoderRuntimeCacheKey,
-    MoonshineEncoderActorState,
->;
-type MoonshineDecoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    MoonshineDecoderRuntimeCacheKey,
-    MoonshineDecoderActorState,
->;
+type MoonshineEncoderRuntimePool =
+    SessionPool<MoonshineEncoderRuntimeCacheKey, MoonshineEncoderActorState>;
+type MoonshineDecoderRuntimePool =
+    SessionPool<MoonshineDecoderRuntimeCacheKey, MoonshineDecoderActorState>;
 type MoonshineUnifiedRuntimePool =
     SessionPool<MoonshineUnifiedRuntimeCacheKey, MoonshineUnifiedActorState>;
 type MoonshineEncoderRuntimeActor =
-    PinnedRuntimeActorCheckout<MoonshineEncoderRuntimeCacheKey, MoonshineEncoderActorState>;
+    SessionCheckout<MoonshineEncoderRuntimeCacheKey, MoonshineEncoderActorState>;
 type MoonshineDecoderRuntimeActor =
-    PinnedRuntimeActorCheckout<MoonshineDecoderRuntimeCacheKey, MoonshineDecoderActorState>;
+    SessionCheckout<MoonshineDecoderRuntimeCacheKey, MoonshineDecoderActorState>;
 enum MoonshineUnifiedRuntimeActor {
-    Direct(PinnedRuntimeActorCheckout<MoonshineUnifiedRuntimeCacheKey, MoonshineUnifiedActorState>),
+    Direct(SessionCheckout<MoonshineUnifiedRuntimeCacheKey, MoonshineUnifiedActorState>),
     Cpu(Session<MoonshineUnifiedRuntimeCacheKey, MoonshineUnifiedActorState>),
 }
 
@@ -200,7 +192,7 @@ impl MoonshineUnifiedRuntimeActor {
         &self,
         stage: Stage,
         op: impl FnOnce(&mut MoonshineUnifiedActorState) -> Result<O, E> + Send + 'static,
-    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+    ) -> Result<Result<O, E>, SessionError> {
         match self {
             Self::Direct(actor) => actor.call_mut_fallible(op),
             Self::Cpu(session) => session.run(stage, op),
@@ -274,8 +266,7 @@ enum MoonshineGgmlExecutorError {
 #[derive(Clone)]
 pub(crate) struct MoonshineGgmlExecutor {
     runtime_cache_by_path: PreparedRuntimeCache<MoonshinePreparedRuntime>,
-    cpu_models: PreparedRuntimeCache<cpu::Model>,
-    cpu_loads: Arc<cpu::Loads>,
+    cpu_models: Arc<SealedModelCache<cpu::Model>>,
     serve_batch_engines: MoonshineServeBatchEngineRegistry,
     encoder_runtimes: Arc<MoonshineEncoderRuntimePool>,
     decoder_runtimes: Arc<MoonshineDecoderRuntimePool>,
@@ -295,36 +286,26 @@ impl Default for MoonshineGgmlExecutor {
     fn default() -> Self {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let limits = SessionPoolLimits::new(
             MOONSHINE_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             MOONSHINE_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
         Self {
             runtime_cache_by_path: PreparedRuntimeCache::default(),
-            cpu_models: PreparedRuntimeCache::default(),
-            cpu_loads: Arc::default(),
+            cpu_models: Arc::default(),
             serve_batch_engines: MoonshineServeBatchEngineRegistry::default(),
-            encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moonshine-encoder-owner",
-                limits,
-            )),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moonshine-decoder-owner",
-                limits,
-            )),
+            encoder_runtimes: Arc::new(SessionPool::new("openasr-moonshine-encoder-owner", limits)),
+            decoder_runtimes: Arc::new(SessionPool::new("openasr-moonshine-decoder-owner", limits)),
             cpu_sessions: Arc::new(SessionPool::new(
                 "openasr-moonshine-cpu",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                SessionPoolLimits::new(
                     MOONSHINE_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
                     max_committed_requested_bytes,
                     MOONSHINE_CPU_SESSION_SLOTS,
                 ),
             )),
-            unified_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-moonshine-unified-owner",
-                limits,
-            )),
+            unified_runtimes: Arc::new(SessionPool::new("openasr-moonshine-unified-owner", limits)),
             lora_adapters: ResolvedLoraAdapterCache::default(),
         }
     }
@@ -461,26 +442,34 @@ impl MoonshineGgmlExecutor {
         // threshold even while the first team is idle. Keep stage budgets
         // independent and change only the thread that owns the two graphs.
         let shared_cpu = feature_key.permits_shared_cpu_owner()
-            && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+            && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
                 backend,
                 encoder_config,
                 decoder_config,
                 resolved_runtime.reuse_mode(),
-            );
-        let generation = if shared_cpu
+            )
+            .is_some();
+        let ticket = if shared_cpu
             && !request.request_options.serve_batch.enabled()
             && !crate::models::native_execution_services::selection_evidence_requested()
         {
-            self.cpu_loads.admit(&preflight.runtime_source)
+            let source = &preflight.runtime_source;
+            let ticket = self
+                .cpu_models
+                .ticket(source, ())
+                .map_err(cpu::cache_error)?;
+            let eligible = cpu::eligible(source);
+            ticket.check().map_err(cpu::cache_error)?;
+            eligible.then_some(ticket)
         } else {
             None
         };
-        let demand = generation.map(|_| CpuSessionDemand::preparing());
-        let prepared_runtime = self.prepared_runtime_for_preflight(
-            preflight,
-            backend,
-            generation.map(|epoch| (epoch, &*request.execution_context.control)),
-        )?;
+        let admission = ticket
+            .as_ref()
+            .map(|ticket| (ticket, &*request.execution_context.control));
+        let demand = admission.map(|_| CpuSessionDemand::preparing());
+        let prepared_runtime =
+            self.prepared_runtime_for_preflight(preflight, backend, admission)?;
         let features = moonshine_waveform_from_prepared_audio(
             &request.prepared_audio,
             prepared_runtime.metadata.sample_rate_hz,
@@ -511,7 +500,7 @@ impl MoonshineGgmlExecutor {
                 encoder_execution_lane.clone(),
                 greedy_step_output_mode,
                 feature_key,
-                demand.as_ref().map(|_| &*request.execution_context.control),
+                admission,
             )?)
         } else {
             None
@@ -643,7 +632,7 @@ impl MoonshineGgmlExecutor {
         &self,
         preflight: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
-        cpu_admission: Option<(u64, &crate::TranscriptionControl)>,
+        cpu_admission: Option<(&SealedModelTicket, &crate::TranscriptionControl)>,
     ) -> Result<Prepared, MoonshineGgmlExecutorError> {
         let source = &preflight.runtime_source;
         let context = PreparedRuntimeQuoteContext {
@@ -660,14 +649,12 @@ impl MoonshineGgmlExecutor {
                 reason: error.to_string(),
             }
         };
-        if let Some((generation, control)) = cpu_admission {
-            self.cpu_loads
-                .prepare(
-                    &self.cpu_models,
-                    generation,
-                    source,
-                    context,
+        if let Some((ticket, control)) = cpu_admission {
+            self.cpu_models
+                .get_or_try_insert_with(
+                    ticket,
                     || control.is_canceled(),
+                    context,
                     || {
                         let model = cpu::load(preflight).map_err(|reason| {
                             MoonshineGgmlExecutorError::RuntimeOwnershipFailed {
@@ -679,8 +666,10 @@ impl MoonshineGgmlExecutor {
                             .map(cpu::Model)
                             .map_err(map_prepared_runtime_error)
                     },
+                    cpu::cache_error,
+                    capacity,
                 )
-                .map(|(model, generation)| Prepared::Cpu(model, generation))
+                .map(Prepared::Cpu)
         } else {
             self.runtime_cache_by_path
                 .get_or_try_insert_with(
@@ -703,11 +692,11 @@ impl MoonshineGgmlExecutor {
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.decoder_runtimes
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
-        self.cpu_loads.invalidate(Some(pack_content_id), || {
-            self.cpu_models.evict_content_id(pack_content_id);
-        });
-        self.cpu_sessions
-            .evict_where(|key| key.content.pack_content_id == pack_content_id);
+        {
+            let _fence = self.cpu_models.evict(pack_content_id);
+            self.cpu_sessions
+                .evict_where(|key| key.content.pack_content_id == pack_content_id);
+        }
         self.unified_runtimes
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
         self.lora_adapters.evict_base_content_id(pack_content_id);
@@ -718,10 +707,7 @@ impl MoonshineGgmlExecutor {
         shutdown_moonshine_serve_batch_engines(&self.serve_batch_engines);
     }
 
-    fn map_actor_error(
-        stage: &'static str,
-        error: PinnedRuntimeActorError,
-    ) -> MoonshineGgmlExecutorError {
+    fn map_actor_error(stage: &'static str, error: SessionError) -> MoonshineGgmlExecutorError {
         MoonshineGgmlExecutorError::RuntimeOwnershipFailed {
             stage,
             reason: error.to_string(),
@@ -938,14 +924,10 @@ impl MoonshineGgmlExecutor {
         lane: ExecutionLaneKey,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
         feature_key: MoonshineDecodeFeatureKey,
-        cpu_control: Option<&crate::api::backend::TranscriptionControl>,
+        cpu_admission: Option<(&SealedModelTicket, &crate::TranscriptionControl)>,
     ) -> Result<MoonshineUnifiedRuntimeActor, MoonshineGgmlExecutorError> {
         let backend = resolved_runtime.backend();
         let key = MoonshineUnifiedRuntimeCacheKey {
-            generation: match &prepared {
-                Prepared::Cpu(_, generation) => *generation,
-                Prepared::Direct(_) => 0,
-            },
             content: PackContentKey::for_runtime_source(&preflight.runtime_source),
             source_identity: preflight.runtime_source.strong_file_identity(),
             lane,
@@ -1008,26 +990,24 @@ impl MoonshineGgmlExecutor {
                 prepared,
             })
         };
-        if let Some(control) = cpu_control {
+        if let Some((ticket, control)) = cpu_admission {
             let session = self.cpu_sessions.checkout_session(
-                key.clone(),
+                key,
                 SessionRequest {
                     content_id,
                     control,
                     cpu: Some([encoder_config, decoder_config]),
                     max_sessions: MOONSHINE_CPU_SESSION_SLOTS,
                 },
-                || cpu::quote(metadata, content_id),
+                || {
+                    ticket.check().map_err(cpu::cache_error)?;
+                    cpu::quote(metadata, content_id)
+                },
                 build,
                 cpu::measure,
                 |error| Self::map_actor_error("cpu-session", error),
             )?;
-            // The shared pool captures its epoch *after* waiting for a CPU
-            // permit. Detach a pre-eviction model that crossed that wait while
-            // the checkout is still live, before any deferred return to idle.
-            if !self.cpu_loads.current(content_id, key.generation) {
-                self.cpu_sessions.evict_where(|candidate| candidate == &key);
-            }
+            ticket.check().map_err(cpu::cache_error)?;
             return Ok(MoonshineUnifiedRuntimeActor::Cpu(session));
         }
         self.unified_runtimes
@@ -1205,8 +1185,10 @@ impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
         self.encoder_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_runtimes.clear();
-        self.cpu_loads.invalidate(None, || self.cpu_models.clear());
-        self.cpu_sessions.clear();
+        {
+            let _fence = self.cpu_models.clear();
+            self.cpu_sessions.clear();
+        }
         self.lora_adapters.clear();
         self.runtime_cache_by_path.clear();
     }

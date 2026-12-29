@@ -933,6 +933,16 @@ mod tests {
         let services = services();
         let broker = services.memory_broker();
         let scope_id = services.scope_id();
+        let collector = services.runtime_receipts().clone();
+        fn receipt(
+            collector: &crate::models::runtime_receipts::RuntimeReceiptCollector,
+        ) -> crate::device::execution_memory::MappingReceipt<'_> {
+            crate::device::execution_memory::MappingReceipt {
+                collector,
+                content_id: None,
+                confidence: crate::device::execution_memory::QuoteConfidence::CommittedUpperBound,
+            }
+        }
         let domain = MemoryDomainKey::SystemMemory;
         let snapshot = DeviceMemorySnapshot {
             free_bytes: 8 * 1024 * 1024 * 1024,
@@ -948,8 +958,7 @@ mod tests {
                 MappingEnvelopeSource::for_test(1, 1024),
                 primary_cohort,
                 "primary-mapping".to_string(),
-                Some(scope_id),
-                RuntimeOwnerPlacement::HostNeutral,
+                Some(receipt(services.runtime_receipts())),
             )
             .unwrap();
         let auxiliary_broker = Arc::clone(broker);
@@ -967,8 +976,7 @@ mod tests {
                         MappingEnvelopeSource::for_test(2, 256),
                         current_memory_reservation_cohort_id().unwrap(),
                         "auxiliary-mapping".to_string(),
-                        Some(scope_id),
-                        RuntimeOwnerPlacement::HostNeutral,
+                        Some(receipt(&collector)),
                     )
                     .map_err(|error| error.to_string())?;
                 let host = auxiliary_broker

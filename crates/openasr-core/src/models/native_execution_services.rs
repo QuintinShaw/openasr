@@ -15,7 +15,6 @@ use std::{
     ffi::{CStr, c_char, c_void},
     fmt,
     hash::{Hash, Hasher},
-    rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -32,8 +31,8 @@ use crate::device::{
     execution_memory::{
         AllocationLifetime, DeviceMemoryBrokerSet, DeviceMemoryPolicy,
         DeviceMemoryReservationBatch, DeviceMemorySnapshot, HostActivationForecast,
-        MappingEnvelopeHandle, MemoryDomainKey, MemoryReservationCohortId, PhaseSet,
-        PhysicalDeviceKey, QuoteConfidence,
+        MappingEnvelopeHandle, MappingReceipt, MemoryDomainKey, MemoryReservationCohortId,
+        PhaseSet, PhysicalDeviceKey, QuoteConfidence,
     },
     execution_policy::{
         DefaultExecutionPolicyResolver, ExecutionCandidate, ExecutionCandidateFailure,
@@ -67,13 +66,10 @@ use super::{
     builtin_execution_dispatch::{
         build_builtin_ggml_execution_dispatch, build_builtin_ggml_streaming_execution_dispatch,
     },
-    candidate_activation_transaction::{
-        ActivationReservation, ActivationStage, AttestationFailure, AttestationOutcome,
+    default_model_activation::{
         DefaultModelActivationFacts, DefaultModelActivationIdentity, DefaultModelActivationLane,
         DefaultModelActivationPlan, DefaultModelResidentComponentPlan,
-        DefaultModelResidentTopologyPlan, ExecutionCandidateAttemptEvidence,
-        ExecutionCandidateAttemptJournalFactory, ExecutionCandidateAttemptOwner,
-        NativeCandidateAttemptFacts, ResolvedExecutionFacts, TypedAttestation,
+        DefaultModelResidentTopologyPlan,
     },
     executor_component_registry::BuiltinStatefulExecutorScope,
     ggml_asr_executor::GgmlAsrExecutionDispatch,
@@ -1579,65 +1575,19 @@ pub(crate) struct ExecutionCandidateAttemptOutcome<T, E> {
     pub(crate) candidate_failure: Option<ExecutionCandidateFailure>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NativeCandidateAttemptAttestError;
-
-struct NativeCandidateAttemptAttestation<T, E, F> {
-    identity: NativeCandidateAttemptFacts,
-    candidate: ExecutionCandidate,
-    operation: RefCell<Option<F>>,
-    failure_sink: ExecutionCandidateFailureSink,
-    placement_collector: Option<GgmlExecutionTelemetryCollector>,
-    outcome: Rc<RefCell<Option<ExecutionCandidateAttemptOutcome<T, E>>>>,
+// On unwind, roll the staged returns back before releasing (or quarantining)
+// the forecast that admitted them. Field order is also the normal drop order.
+struct CandidateAdmission {
+    journal: ExecutionCacheJournalScope,
+    reservation: Option<BrokerActivationReservation>,
 }
 
-impl<T, E, F> TypedAttestation<NativeCandidateAttemptFacts, NativeCandidateAttemptFacts>
-    for NativeCandidateAttemptAttestation<T, E, F>
-where
-    F: FnOnce() -> Result<T, E>,
-{
-    type Identity = NativeCandidateAttemptFacts;
-    type Evidence = ExecutionCandidateAttemptEvidence;
-    type Error = NativeCandidateAttemptAttestError;
+struct AttemptReceipt<'a>(Option<&'a NativeExecutionReceiptCollector>);
 
-    fn identity(&self) -> &Self::Identity {
-        &self.identity
-    }
-
-    fn attest(
-        &self,
-        facts: &ResolvedExecutionFacts<
-            NativeCandidateAttemptFacts,
-            NativeCandidateAttemptFacts,
-            Self::Identity,
-        >,
-    ) -> Result<Self::Evidence, AttestationFailure<Self::Error>> {
-        debug_assert_eq!(facts.identity(), &self.identity);
-        let operation = self
-            .operation
-            .borrow_mut()
-            .take()
-            .expect("candidate attempt attestation runs once");
-        let result = operation();
-        let mut candidate_failure = self.failure_sink.failure();
-        if result.is_ok() && candidate_failure.is_none() {
-            candidate_failure = self.placement_collector.as_ref().and_then(|collector| {
-                observed_placement_violation(&self.candidate, &collector.snapshot())
-            });
-        }
-        let committed = result.is_ok() && candidate_failure.is_none();
-        *self.outcome.borrow_mut() = Some(ExecutionCandidateAttemptOutcome {
-            result,
-            candidate_failure,
-        });
-        if committed {
-            Ok(ExecutionCandidateAttemptEvidence::new(
-                self.identity.clone(),
-            ))
-        } else {
-            Err(AttestationFailure::Rejected(
-                NativeCandidateAttemptAttestError,
-            ))
+impl Drop for AttemptReceipt<'_> {
+    fn drop(&mut self) {
+        if let Some(receipt) = self.0.take() {
+            receipt.finish_candidate_attempt(false);
         }
     }
 }
@@ -1825,23 +1775,22 @@ impl BrokerActivationReservation {
     pub const fn context(&self) -> ActivationReservationContext {
         self.context
     }
-}
 
-impl ActivationReservation for BrokerActivationReservation {
-    type Error = String;
-
-    fn release(&mut self) -> Result<(), Self::Error> {
-        drop(self.batch.take());
-        drop(self.envelope.take());
-        Ok(())
-    }
-
-    fn quarantine(&mut self) -> Result<(), Self::Error> {
+    /// Abandon an uncertain allocation without crediting it as available.
+    /// Mapping pins are ordinary shared leases, never an opaque allocation.
+    pub fn quarantine(&mut self) {
         if let Some(mut batch) = self.batch.take() {
             batch.quarantine();
         }
         drop(self.envelope.take());
-        Ok(())
+    }
+}
+
+impl Drop for BrokerActivationReservation {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.quarantine();
+        }
     }
 }
 
@@ -2144,7 +2093,7 @@ fn resolve_default_model_activation_for_candidate(
     );
     Ok(ResolvedDefaultModelActivation {
         verified_pack: pack.clone(),
-        facts: ResolvedExecutionFacts::new(plan, lane, identity),
+        facts: DefaultModelActivationFacts::new(plan, lane, identity),
     })
 }
 
@@ -2289,6 +2238,8 @@ fn quote_pack_activation_plan(
     String,
 > {
     let mmap = pack.preflight().runtime_source().backing_mmap();
+    #[cfg(feature = "testing")]
+    crate::testing::observe_pack_mapping(pack.preflight().runtime_source(), &mmap);
     let requested_bytes = pack.preflight().runtime_source().byte_len();
     if requested_bytes == 0 || mmap.is_empty() {
         return Err("verified pack mapping is empty and cannot be reserved as zero".to_string());
@@ -2395,31 +2346,21 @@ fn reserve_pack_mapping(
             mapping.source.clone(),
             cohort_id,
             mapping.resource_id.clone(),
-            Some(services.scope_id),
-            RuntimeOwnerPlacement::HostNeutral,
+            Some(MappingReceipt {
+                collector,
+                content_id,
+                confidence: mapping.quote_confidence,
+            }),
         )
     })?;
-    if collector.is_available()
-        && let Some(owner) = collector.host_neutral_owner_descriptor(
-            "mapping-envelope",
-            content_id,
-            Some(mapping.resource_id.as_str()),
-        )
-        && let Some(resource) = collector.resource_descriptor(
-            &mapping.resource_id,
-            &MemoryDomainKey::SystemMemory,
-            mapping.source.bytes(),
-            mapping.source.bytes(),
-            mapping.source.bytes(),
-            mapping.quote_confidence,
-            Some(mapping.snapshot.confidence),
-        )
-    {
-        services.memory_broker().attach_mapping_envelope_receipt(
-            &handle,
-            collector.clone(),
-            owner,
-            resource,
+    #[cfg(feature = "testing")]
+    if std::env::var_os("OPENASR_TEST_MAPPING_CONTRACT").is_some() {
+        let usage = services
+            .memory_broker()
+            .usage(&MemoryDomainKey::SystemMemory);
+        eprintln!(
+            "mapping admission cohort={cohort_id:?} bytes={} ledger={usage:?}",
+            mapping.source.bytes()
         );
     }
     Ok(BrokerActivationReservation::from_envelope(
@@ -2595,11 +2536,8 @@ pub(crate) fn quote_and_reserve_candidate_activation(
 
 /// Runs a complete allocation/execution operation inside one candidate's
 /// dynamic context and captures its typed failure side channel before the
-/// context is restored. This is the single production runner: it walks
-/// [`super::candidate_activation_transaction::CandidateActivationTransaction`]
-/// internally so offline, streaming, serve-batch, and auxiliary callers share
-/// prepare -> reserve -> materialize -> AttestationPending -> attest -> commit.
-/// Quote is obtained first; reservation is a broker batch, not a Noop.
+/// context is restored. Keep the broker reservation live through operation,
+/// placement attestation and publication. The cache journal rolls back on unwind.
 pub(crate) fn run_execution_candidate_attempt<T, E>(
     services: &NativeExecutionServices,
     candidate: &ExecutionCandidate,
@@ -2629,8 +2567,7 @@ pub(crate) fn run_execution_candidate_attempt<T, E>(
     if let Some(receipt) = &receipt {
         receipt.begin_candidate_attempt();
     }
-    let facts = NativeCandidateAttemptFacts::new(candidate.clone());
-    let outcome_slot = Rc::new(RefCell::new(None));
+    let mut receipt_guard = AttemptReceipt(receipt.as_ref());
     let (result, candidate_failure, committed, receipt_placement) = {
         let _observation_guard = observation_transaction
             .as_ref()
@@ -2641,84 +2578,41 @@ pub(crate) fn run_execution_candidate_attempt<T, E>(
         if receipt.is_some() {
             services.runtime_receipts.begin_request_event_window();
         }
-        let journal_scope = ExecutionCacheJournalScope::begin();
-        let reservation = match quote_and_reserve_current_candidate_activation(services, candidate)
-        {
-            Ok(reservation) => reservation,
+        let mut admission = CandidateAdmission {
+            journal: ExecutionCacheJournalScope::begin(),
+            reservation: None,
+        };
+        match quote_and_reserve_current_candidate_activation(services, candidate) {
+            Ok(reservation) => admission.reservation = Some(reservation),
             Err(reason) => {
-                let failure =
-                    ExecutionCandidateFailure::capacity("candidate-activation-reserve", reason);
-                record_current_execution_candidate_failure(failure.clone());
-                let result = operation();
-                let mut candidate_failure = failure_sink.failure().or(Some(failure));
-                if result.is_ok() && candidate_failure.is_none() {
-                    candidate_failure = placement_collector.as_ref().and_then(|collector| {
-                        observed_placement_violation(candidate, &collector.snapshot())
-                    });
-                }
-                journal_scope.finish(false);
-                if let Some(receipt) = &receipt {
-                    receipt.finish_candidate_attempt(false);
-                }
-                return ExecutionCandidateAttemptOutcome {
-                    result,
-                    candidate_failure,
-                };
-            }
-        };
-        let contract = NativeCandidateAttemptAttestation {
-            identity: facts.clone(),
-            candidate: candidate.clone(),
-            operation: RefCell::new(Some(operation)),
-            failure_sink: failure_sink.clone(),
-            placement_collector: placement_collector.clone(),
-            outcome: Rc::clone(&outcome_slot),
-        };
-        let resolved = ResolvedExecutionFacts::new(facts.clone(), facts.clone(), facts.clone());
-        let prepared = ExecutionCandidateAttemptJournalFactory::bind(move |commit| {
-            journal_scope.finish(commit);
-        })
-        .prepare(facts, resolved);
-        debug_assert_eq!(prepared.stage(), ActivationStage::Prepared);
-        let reserved = prepared.reserve(reservation);
-        debug_assert_eq!(reserved.stage(), ActivationStage::Reserved);
-        let materialized = reserved.materialize(std::iter::once(ExecutionCandidateAttemptOwner));
-        debug_assert_eq!(materialized.stage(), ActivationStage::Materialized);
-        let pending = materialized.begin_attestation(contract);
-        debug_assert_eq!(pending.stage(), ActivationStage::AttestationPending);
-        match pending.attest() {
-            AttestationOutcome::Attested(attested) => {
-                debug_assert_eq!(attested.stage(), ActivationStage::Attested);
-                attested
-                    .commit_attempt()
-                    .expect("candidate attempt journal publication cannot fail");
-            }
-            AttestationOutcome::Rejected { transaction, .. } => {
-                let _ = transaction.rollback_attempt();
-            }
-            AttestationOutcome::MustQuarantine { transaction, .. } => {
-                let _ = transaction.quarantine_attempt();
+                // The caller supplies the opaque error type. Record the typed
+                // failure before invoking its existing error translation path.
+                failure_sink.record(ExecutionCandidateFailure::capacity(
+                    "candidate-activation-reserve",
+                    reason,
+                ));
             }
         }
-        let outcome = outcome_slot
-            .borrow_mut()
-            .take()
-            .expect("candidate attempt attestation stored an outcome");
-        let committed = outcome.result.is_ok() && outcome.candidate_failure.is_none();
+        let result = operation();
+        let mut candidate_failure = failure_sink.failure();
+        if result.is_ok() && candidate_failure.is_none() {
+            candidate_failure = placement_collector.as_ref().and_then(|collector| {
+                observed_placement_violation(candidate, &collector.snapshot())
+            });
+        }
+        let committed =
+            admission.reservation.is_some() && result.is_ok() && candidate_failure.is_none();
+        admission.journal.finish(committed);
+        drop(admission.reservation);
         let receipt_placement = receipt_collector
             .as_ref()
             .map(GgmlExecutionTelemetryCollector::snapshot);
-        (
-            outcome.result,
-            outcome.candidate_failure,
-            committed,
-            receipt_placement,
-        )
+        (result, candidate_failure, committed, receipt_placement)
     };
     if committed && let Some((parent, attempt)) = observation_transaction {
         parent.append(attempt.observations());
     }
-    if let Some(receipt) = receipt {
+    if let Some(receipt) = receipt_guard.0.take() {
         receipt.finish_candidate_attempt(committed);
         if committed {
             receipt.record_placement(receipt_placement.unwrap_or_default());
@@ -2757,40 +2651,34 @@ pub struct NativeExecutionServices {
     memory_broker: Arc<DeviceMemoryBrokerSet>,
     runtime_receipts: RuntimeReceiptCollector,
     auxiliary_runtime_owners: super::policy_resolved_aux_runtime::AuxiliaryRuntimeOwnerCache,
-    firered_punc_actors: super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+    firered_punc_actors: session::SharedSessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         super::firered_punc::runtime::FireRedPuncRuntime,
     >,
-    nemotron_segmenter_actors:
-        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
-            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-            crate::diarize::nemotron::runtime::Runtime,
-        >,
-    diarizen_segmenter_actors:
-        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
-            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-            crate::diarize::segment::DiariZenRuntime,
-        >,
-    pyannote_segmenter_actors:
-        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
-            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-            crate::diarize::segment::PyannetGgmlRuntime,
-        >,
-    redimnet_runtime_actors:
-        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool<
-            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-            crate::diarize::embed::RedimNetResidentRuntime,
-        >,
-    wespeaker_runtime_actors:
-        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool<
-            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-            crate::diarize::embed::WeSpeakerResidentRuntime,
-        >,
-    firered_stream_vad_realtime_actors:
-        super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool<
-            super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
-            crate::diarize::vad::FireRedRealtimeVadRuntime,
-        >,
+    nemotron_segmenter_actors: session::SharedSessionPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::nemotron::runtime::Runtime,
+    >,
+    diarizen_segmenter_actors: session::SharedSessionPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::segment::DiariZenRuntime,
+    >,
+    pyannote_segmenter_actors: session::SharedSessionPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::segment::PyannetGgmlRuntime,
+    >,
+    redimnet_runtime_actors: session::SessionPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::embed::RedimNetResidentRuntime,
+    >,
+    wespeaker_runtime_actors: session::SessionPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::embed::WeSpeakerResidentRuntime,
+    >,
+    firered_stream_vad_realtime_actors: session::SessionPool<
+        super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
+        crate::diarize::vad::FireRedRealtimeVadRuntime,
+    >,
     firered_stream_vad_embedded: crate::diarize::vad::StreamVadEmbeddedSlot,
     loaded_weight_owners: crate::ggml_runtime::LoadedWeightOwnerCache,
     dispatches: NativeExecutionDispatches,
@@ -2851,65 +2739,58 @@ impl NativeExecutionServices {
             runtime_receipts: receipt_factory(scope_id),
             auxiliary_runtime_owners:
                 super::policy_resolved_aux_runtime::AuxiliaryRuntimeOwnerCache::default(),
-            firered_punc_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
-                    "openasr-firered-punc-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(
-                        4,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    ),
+            firered_punc_actors: session::SharedSessionPool::new(
+                "openasr-firered-punc-owner",
+                session::SharedSessionPoolLimits::new(
+                    4,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                 ),
-            nemotron_segmenter_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
-                    "openasr-nemotron-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(
-                        4,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    ),
+            ),
+            nemotron_segmenter_actors: session::SharedSessionPool::new(
+                "openasr-nemotron-owner",
+                session::SharedSessionPoolLimits::new(
+                    4,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                 ),
-            diarizen_segmenter_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
-                    "openasr-diarizen-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(
-                        4,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    ),
+            ),
+            diarizen_segmenter_actors: session::SharedSessionPool::new(
+                "openasr-diarizen-owner",
+                session::SharedSessionPoolLimits::new(
+                    4,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                 ),
-            pyannote_segmenter_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
-                    "openasr-pyannote-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(
-                        4,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    ),
+            ),
+            pyannote_segmenter_actors: session::SharedSessionPool::new(
+                "openasr-pyannote-owner",
+                session::SharedSessionPoolLimits::new(
+                    4,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                 ),
-            redimnet_runtime_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool::new(
-                    "openasr-redimnet-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                        crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                        crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
-                    ),
+            ),
+            redimnet_runtime_actors: session::SessionPool::new(
+                "openasr-redimnet-owner",
+                session::SessionPoolLimits::new(
+                    crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+                    crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
                 ),
-            wespeaker_runtime_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool::new(
-                    "openasr-wespeaker-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                        crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                        crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
-                    ),
+            ),
+            wespeaker_runtime_actors: session::SessionPool::new(
+                "openasr-wespeaker-owner",
+                session::SessionPoolLimits::new(
+                    crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+                    crate::diarize::embed::EMBEDDER_MAX_BATCH_WORKERS,
                 ),
-            firered_stream_vad_realtime_actors:
-                super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool::new(
-                    "openasr-firered-vad-realtime-owner",
-                    super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                        1,
-                        crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                        4,
-                    ),
+            ),
+            firered_stream_vad_realtime_actors: session::SessionPool::new(
+                "openasr-firered-vad-realtime-owner",
+                session::SessionPoolLimits::new(
+                    1,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+                    4,
                 ),
+            ),
             firered_stream_vad_embedded: Arc::new(Mutex::new(None)),
             loaded_weight_owners: crate::ggml_runtime::LoadedWeightOwnerCache::new(scope_id),
             dispatches: NativeExecutionDispatches { offline, streaming },
@@ -2982,7 +2863,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn firered_punc_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+    ) -> &session::SharedSessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         super::firered_punc::runtime::FireRedPuncRuntime,
     > {
@@ -2991,7 +2872,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn nemotron_segmenter_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+    ) -> &session::SharedSessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::nemotron::runtime::Runtime,
     > {
@@ -3000,7 +2881,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn diarizen_segmenter_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+    ) -> &session::SharedSessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::segment::DiariZenRuntime,
     > {
@@ -3009,7 +2890,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn pyannote_segmenter_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool<
+    ) -> &session::SharedSessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::segment::PyannetGgmlRuntime,
     > {
@@ -3018,7 +2899,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn redimnet_runtime_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool<
+    ) -> &session::SessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::embed::RedimNetResidentRuntime,
     > {
@@ -3027,7 +2908,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn wespeaker_runtime_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool<
+    ) -> &session::SessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::embed::WeSpeakerResidentRuntime,
     > {
@@ -3036,7 +2917,7 @@ impl NativeExecutionServices {
 
     pub(crate) fn firered_stream_vad_realtime_actors(
         &self,
-    ) -> &super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool<
+    ) -> &session::SessionPool<
         super::policy_resolved_aux_runtime::AuxiliaryPinnedRuntimeCacheKey,
         crate::diarize::vad::FireRedRealtimeVadRuntime,
     > {
@@ -4355,28 +4236,24 @@ mod tests {
 
     #[test]
     fn offline_candidate_cannot_wait_on_its_own_uncommitted_return() {
-        use super::super::admitted_exclusive_object_pool::{
-            AdmittedExclusiveObjectPool, AdmittedExclusiveObjectPoolLimits,
-        };
         use super::super::system_memory_owner::SystemMemoryOwner;
+        use super::session::{SessionPool, SessionPoolLimits};
 
         let services = test_native_execution_services();
         let candidate = cpu_candidate();
-        let pool =
-            AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(2, 1024, 2));
+        let pool = SessionPool::new("offline-claim", SessionPoolLimits::new(2, 1024, 2));
         let _guard =
             install_activation_reservation_context(Some(ActivationReservationContext::mint()));
         let checkout = |value| {
-            pool.checkout_or_try_build(
+            pool.checkout_or_try_build_with(
                 "same",
-                None,
                 || Ok::<_, String>((16, ())),
-                |()| {
+                move |()| {
                     Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
                         value, 16,
                     ))
                 },
-                |reason| reason,
+                |reason| reason.to_string(),
             )
         };
 
@@ -4391,12 +4268,12 @@ mod tests {
 
         let retry = run_execution_candidate_attempt(services.as_ref(), &candidate, || {
             let next = checkout(3)?;
-            assert_eq!(**next, 3);
+            assert_eq!(next.call_mut(|value| *value).unwrap(), 3);
             Ok::<_, String>(())
         });
         retry.result.unwrap();
         assert_eq!(pool.usage_for_test(), (1, 16));
-        assert_eq!(**checkout(4).unwrap(), 3);
+        assert_eq!(checkout(4).unwrap().call_mut(|value| *value).unwrap(), 3);
     }
 
     #[test]
@@ -4725,9 +4602,9 @@ mod tests {
     fn failed_candidate_evicts_the_exact_published_pinned_actor() {
         let services = test_native_execution_services();
         let candidate = cpu_candidate();
-        let pool = super::super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPool::new(
+        let pool = super::session::SharedSessionPool::new(
             "candidate-rollback-pinned-actor-test",
-            super::super::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorPoolLimits::new(1, 64),
+            super::session::SharedSessionPoolLimits::new(1, 64),
         );
         let builds = Arc::new(AtomicUsize::new(0));
         let get_actor = || {

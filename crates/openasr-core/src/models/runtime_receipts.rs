@@ -366,6 +366,10 @@ pub struct RuntimeReceiptCollector {
 }
 
 impl RuntimeReceiptCollector {
+    pub(crate) fn scope_id(&self) -> NativeExecutionScopeId {
+        self.scope_id
+    }
+
     pub(crate) fn new(scope_id: NativeExecutionScopeId) -> Self {
         Self::new_with_capacity_and_entropy(scope_id, DEFAULT_EVENT_CAPACITY, |key| {
             getrandom::fill(key).map_err(|_| ())

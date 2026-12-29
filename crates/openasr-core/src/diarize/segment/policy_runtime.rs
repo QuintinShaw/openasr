@@ -14,7 +14,7 @@ use crate::{
     device::execution_policy::{ExecutionCandidate, ExecutionIntent},
     ggml_runtime::GgmlCpuGraphBackend,
     models::{
-        admitted_pinned_runtime_actor_pool::PinnedRuntimeActor,
+        native_execution_services::session::SessionWorker,
         policy_resolved_aux_runtime::{
             AuxiliaryPinnedRuntimeCacheKey, AuxiliaryRuntimeCacheKey, PolicyResolvedAuxRuntime,
             PolicyResolvedAuxRuntimeError, resolve_auxiliary_execution_plan,
@@ -65,8 +65,8 @@ fn actor_receipt_descriptor(
 }
 
 type SharedPyannote = AdmittedHostObject<PyannoteSegmenter>;
-type PyannoteActor = PinnedRuntimeActor<PyannetGgmlRuntime>;
-type DiariZenActor = PinnedRuntimeActor<diarizen::DiariZenRuntime>;
+type PyannoteActor = SessionWorker<PyannetGgmlRuntime>;
+type DiariZenActor = SessionWorker<diarizen::DiariZenRuntime>;
 
 enum PyannoteRuntimeOwner {
     Host(SharedPyannote),

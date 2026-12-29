@@ -1,7 +1,6 @@
 //! Immutable model admission and mutable, thread-affine session leases.
 //! The existing prepared cache owns the model; a failed checkout only retires
 //! the session. Never put a request, KV state or a backend handle in the model.
-use crate::models::admitted_pinned_runtime_actor_pool::PinnedRuntimeActorCheckout;
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner,
@@ -18,7 +17,27 @@ use super::super::graph_runtime_config::{
     request_inference_threads_override,
 };
 use crate::ggml_runtime::{GgmlCpuGraphConfig, GgufRuntimeSourcePreflight};
-use crate::models::admitted_pinned_runtime_actor_pool::PinnedRuntimeActorError;
+use std::fmt;
+
+/// A path digest alone cannot authorize caching a replaced mapping.
+pub(crate) fn is_sealed_store_source(source: &crate::GgmlRuntimeSource) -> bool {
+    let Some(id) = source.trusted_store_content_id() else {
+        return false;
+    };
+    id == source.content_id()
+        && crate::content_store::default_models_root()
+            .is_some_and(|root| matches_sealed_generation(&root, source, &id))
+}
+
+pub(crate) fn matches_sealed_generation(
+    root: &std::path::Path,
+    source: &crate::GgmlRuntimeSource,
+    id: &str,
+) -> bool {
+    id.strip_prefix("sha256:").is_some_and(|digest| {
+        crate::content_store::matches_sealed_object(root, digest, source.strong_file_identity())
+    })
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoadedModel<W> {
@@ -73,9 +92,87 @@ impl<W> std::ops::Deref for LoadedModel<W> {
     }
 }
 
-// Reuse the admitted pool's single-flight, receipt journal, eviction epochs,
-// poison handling and synchronous join. Backend objects never cross threads.
-pub(crate) use crate::models::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool as SessionPool;
+pub(crate) use cache::*;
+pub(crate) use pool::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionError {
+    CachePoisoned,
+    PoolFailure { reason: String },
+    WorkerSpawnFailed { reason: String },
+    BuildPanicked { message: String },
+    OperationPanicked { message: String },
+    ReentrantCall,
+    WorkerTerminated,
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CachePoisoned => write!(f, "pinned runtime actor cache lock poisoned"),
+            Self::PoolFailure { reason } => {
+                write!(f, "pinned runtime actor checkout pool failed: {reason}")
+            }
+            Self::WorkerSpawnFailed { reason } => {
+                write!(f, "pinned runtime actor worker spawn failed: {reason}")
+            }
+            Self::BuildPanicked { message } => {
+                write!(f, "pinned runtime actor build panicked: {message}")
+            }
+            Self::OperationPanicked { message } => {
+                write!(f, "pinned runtime actor operation panicked: {message}")
+            }
+            Self::ReentrantCall => write!(
+                f,
+                "pinned runtime actor cannot synchronously call itself from its owner thread"
+            ),
+            Self::WorkerTerminated => write!(f, "pinned runtime actor worker terminated"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SharedSessionPoolLimits {
+    pub(crate) max_entries: usize,
+    pub(crate) max_committed_requested_bytes: u64,
+}
+
+impl SharedSessionPoolLimits {
+    pub(crate) const fn new(max_entries: usize, max_committed_requested_bytes: u64) -> Self {
+        Self {
+            max_entries,
+            max_committed_requested_bytes,
+        }
+    }
+}
+
+/// Limits for families that need more than one mutable runtime for the same
+/// content/lane key. `max_instances_per_key` bounds active plus idle actors;
+/// callers beyond that bound wait for an exclusive checkout rather than
+/// serializing all inference calls through one actor or starting an unbounded
+/// build storm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionPoolLimits {
+    pub(crate) max_idle_entries: usize,
+    pub(crate) max_idle_committed_requested_bytes: u64,
+    pub(crate) max_instances_per_key: usize,
+}
+
+impl SessionPoolLimits {
+    pub(crate) const fn new(
+        max_idle_entries: usize,
+        max_idle_committed_requested_bytes: u64,
+        max_instances_per_key: usize,
+    ) -> Self {
+        Self {
+            max_idle_entries,
+            max_idle_committed_requested_bytes,
+            max_instances_per_key,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Usage {
@@ -153,7 +250,7 @@ impl ProcessCpuThreadBudget {
         max_sessions: usize,
         requested: usize,
         canceled: impl Fn() -> bool,
-    ) -> Result<CpuSessionPermit<'a>, PinnedRuntimeActorError> {
+    ) -> Result<CpuSessionPermit<'a>, SessionError> {
         let mut usage = self
             .usage
             .lock()
@@ -178,7 +275,7 @@ impl ProcessCpuThreadBudget {
             if canceled() {
                 usage.queue.retain(|queued| queued.id != id);
                 self.wake.notify_all();
-                return Err(PinnedRuntimeActorError::PoolFailure {
+                return Err(SessionError::PoolFailure {
                     reason: "transcription canceled waiting for CPU session".into(),
                 });
             }
@@ -299,7 +396,7 @@ impl CpuSessionPermit<'static> {
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
         control: &crate::TranscriptionControl,
-    ) -> Result<Self, PinnedRuntimeActorError> {
+    ) -> Result<Self, SessionError> {
         let budget = ProcessCpuThreadBudget::process();
         let requested = request_inference_threads_override().unwrap_or_else(|| {
             if super::super::graph_runtime_config::linux_x86_openmp()
@@ -365,19 +462,55 @@ pub(crate) struct SessionRequest<'a> {
     pub(crate) max_sessions: usize,
 }
 
+impl SessionRequest<'_> {
+    /// One CPU owner can resize its team between serial stages. A scheduled
+    /// persistent decoder or a different placement needs its own owner.
+    pub(crate) fn cpu_stages(
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        encoder: GgmlCpuGraphConfig,
+        decoder: GgmlCpuGraphConfig,
+        reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
+    ) -> Option<[GgmlCpuGraphConfig; 2]> {
+        use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeReuseMode};
+        if backend != GgmlCpuGraphBackend::Cpu
+            || encoder.backend != backend
+            || decoder.backend != backend
+            || (reuse != GgmlDecodeReuseMode::FreshGraph && decoder.use_scheduler)
+            || !crate::models::graph_runtime_config::default_cpu_owners_enabled()
+        {
+            return None;
+        }
+        Some([encoder, decoder])
+    }
+}
+
 pub(crate) enum Stage {
     Encoder,
     Decoder,
 }
 
-pub(crate) struct Session<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
-    // Return (or synchronously retire) the checkout before reopening the slot.
-    actor: PinnedRuntimeActorCheckout<K, R>,
-    cpu: Option<(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2])>,
+fn allocate_session<R, E>(
+    quote: SystemMemoryAllocationQuote,
+    build: impl FnOnce() -> Result<R, E>,
+    measure: fn(&R) -> Result<u64, String>,
+    map: fn(SessionError) -> E,
+) -> Result<SystemMemoryOwner<R>, E> {
+    let failure = |reason| map(SessionError::PoolFailure { reason });
+    SystemMemoryOwner::try_allocate_transaction(quote, || {
+        let state = build()?;
+        let actual = measure(&state).map_err(failure)?;
+        Ok(SystemMemoryAllocationOutcome::new(state, actual, actual))
+    })
+    .map_err(|error| match error {
+        SystemMemoryAllocationTransactionError::Allocation(e) => e,
+        SystemMemoryAllocationTransactionError::Capacity(e) => failure(e.to_string()),
+    })
 }
 
-fn failure(reason: String) -> PinnedRuntimeActorError {
-    PinnedRuntimeActorError::PoolFailure { reason }
+pub(crate) struct Session<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
+    // Return (or synchronously retire) the checkout before reopening the slot.
+    checkout: SessionCheckout<K, R>,
+    cpu: Option<(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2])>,
 }
 
 impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
@@ -388,7 +521,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
         build: impl FnOnce() -> Result<R, E> + Send + 'static,
         measure: fn(&R) -> Result<u64, String>,
-        map: fn(PinnedRuntimeActorError) -> E,
+        map: fn(SessionError) -> E,
     ) -> Result<Session<K, R>, E> {
         let SessionRequest {
             content_id,
@@ -403,7 +536,12 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
                     .map_err(map)
             })
             .transpose()?;
-        let actor = self.checkout_or_try_build_with(
+        // A direct executor caller can supply a control without an enclosing
+        // backend job scope. Keep the pool wait and cold build cancelable too.
+        let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
+            .is_none()
+            .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()));
+        let checkout = self.checkout_or_try_build_with(
             key,
             || {
                 // Only a cold owner needs a construction quote. The pool
@@ -411,22 +549,10 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
                 let quote = quote()?;
                 Ok((quote.retained_bytes, quote))
             },
-            move |quote| {
-                SystemMemoryOwner::try_allocate_transaction(quote, || {
-                    let state = build()?;
-                    let actual = measure(&state).map_err(|reason| map(failure(reason)))?;
-                    Ok(SystemMemoryAllocationOutcome::new(state, actual, actual))
-                })
-                .map_err(|error| match error {
-                    SystemMemoryAllocationTransactionError::Allocation(e) => e,
-                    SystemMemoryAllocationTransactionError::Capacity(e) => {
-                        map(failure(e.to_string()))
-                    }
-                })
-            },
+            move |quote| allocate_session(quote, build, measure, map),
             map,
         )?;
-        Ok(Session { actor, cpu })
+        Ok(Session { checkout, cpu })
     }
 }
 
@@ -435,14 +561,14 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
         &self,
         stage: Stage,
         op: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
-    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+    ) -> Result<Result<O, E>, SessionError> {
         let _threads = self
             .cpu
             .as_ref()
             .map(|(permit, configs)| permit.stage(stage, configs));
-        let result = self.actor.call_mut_fallible(op);
+        let result = self.checkout.call_mut_fallible(op);
         if !matches!(result, Ok(Ok(_))) {
-            self.actor.join_if_terminated();
+            self.checkout.join_if_terminated();
         }
         result
     }
@@ -451,7 +577,6 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPoolLimits;
     use crate::models::native_execution_services::{
         install_native_execution_services, test_native_execution_services,
     };
@@ -733,10 +858,7 @@ mod tests {
             let services = test_native_execution_services();
             let _root = install_native_execution_services(&services);
             let journal = super::super::ExecutionCacheJournalScope::begin();
-            let pool = SessionPool::new(
-                "journal-session-test",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(2, 1024, 1),
-            );
+            let pool = SessionPool::new("journal-session-test", SessionPoolLimits::new(2, 1024, 1));
             let session = pool
                 .checkout_session(
                     32usize,
@@ -786,10 +908,7 @@ mod tests {
     fn one_owner_runs_both_stages_and_rebuilds_only_the_poisoned_session() {
         let services = test_native_execution_services();
         let _root = install_native_execution_services(&services);
-        let pool = SessionPool::new(
-            "session-test",
-            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(2, 1024, 1),
-        );
+        let pool = SessionPool::new("session-test", SessionPoolLimits::new(2, 1024, 1));
         let control = crate::TranscriptionControl::new();
         let config = GgmlCpuGraphConfig::conservative_default();
         let model = Arc::new(AtomicUsize::new(0));
@@ -841,5 +960,1861 @@ mod tests {
         pool.clear();
         assert_eq!(Arc::strong_count(&model), 1);
         assert_eq!(request_inference_threads_override(), original);
+    }
+}
+
+mod pool {
+    use std::collections::{HashMap, VecDeque};
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use super::{
+        SessionError as Error, SessionPoolLimits as Limits, SharedSessionPoolLimits as SharedLimits,
+    };
+    use crate::ggml_runtime::{InheritedJobCancelGuard, thread_job_cancel_flag};
+    use crate::models::admitted_host_object_cache::{
+        AdmittedHostObjectCacheLimits, SingleFlightWeightedCache, SingleFlightWeightedLookup,
+    };
+    use crate::models::native_execution_services::{
+        ExecutionCacheAttemptId, NativeExecutionContextGuard, current_execution_cache_attempt_id,
+        current_execution_lane, current_native_execution_context, current_runtime_receipts,
+        in_offline_batch, install_native_execution_context, stage_execution_cache_commit,
+        stage_execution_cache_rollback,
+    };
+    use crate::models::runtime_receipts::RuntimeOwnerDescriptor;
+    use crate::models::system_memory_owner::SystemMemoryOwner;
+
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        match payload.downcast::<String>() {
+            Ok(message) => *message,
+            Err(other) => other
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("<non-string panic payload>")
+                .to_owned(),
+        }
+    }
+
+    fn descriptor(name: &str, key: &impl Hash) -> Option<RuntimeOwnerDescriptor> {
+        let collector = current_runtime_receipts()?;
+        // Never pass model paths, content IDs or arbitrary key Debug output to receipts.
+        let [a, b] = [0_u8, 1].map(|tag| {
+            let mut hasher = DefaultHasher::new();
+            tag.hash(&mut hasher);
+            key.hash(&mut hasher);
+            hasher.finish()
+        });
+        let lane = current_execution_lane().and_then(|lane| lane.receipt_projection(&collector));
+        collector.owner_descriptor(
+            "pinned-runtime-actor",
+            Some(&format!("{a:016x}{b:016x}")),
+            Some(name),
+            lane,
+        )
+    }
+
+    // Capture at submission, not at worker creation: both the CPU grant and the
+    // cancellation source can change between successive calls on the same owner.
+    fn job_context() -> impl FnOnce() -> (
+        Option<NativeExecutionContextGuard>,
+        Option<InheritedJobCancelGuard>,
+    ) {
+        let context = current_native_execution_context();
+        let cancel = thread_job_cancel_flag();
+        move || {
+            (
+                context.map(install_native_execution_context),
+                cancel.as_ref().map(InheritedJobCancelGuard::arm),
+            )
+        }
+    }
+
+    enum Startup<E> {
+        Ready(u64),
+        Failed(E),
+        Panicked(String),
+    }
+
+    enum Command<R> {
+        Run(Box<dyn FnOnce(&mut R) -> bool + Send>),
+        Reuse(Option<ExecutionCacheAttemptId>),
+        Stop,
+    }
+
+    struct Worker<R> {
+        tx: mpsc::Sender<Command<R>>,
+        id: thread::ThreadId,
+        join: Mutex<Option<JoinHandle<()>>>,
+        alive: Arc<AtomicBool>,
+        bytes: u64,
+    }
+
+    impl<R> Worker<R> {
+        fn join(&self) {
+            if self.id != thread::current().id()
+                && let Some(handle) = self.join.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl<R> Drop for Worker<R> {
+        fn drop(&mut self) {
+            // An operation may itself drop the last shared handle. In that case
+            // Stop still follows accepted work, but joining would deadlock.
+            let _ = self.tx.send(Command::Stop);
+            self.join();
+        }
+    }
+
+    /// Only commands cross threads. R, its memory lease and the owner receipt
+    /// are created and destroyed on the backend thread, in that destruction order.
+    pub(crate) struct SessionWorker<R> {
+        worker: Arc<Worker<R>>,
+        rollback: Option<Arc<dyn Fn() + Send + Sync>>,
+    }
+
+    type Reply<O> = mpsc::Receiver<Result<O, Error>>;
+
+    impl<R: 'static> SessionWorker<R> {
+        fn start<E: Send + 'static>(
+            name: &'static str,
+            owner: Option<RuntimeOwnerDescriptor>,
+            build: impl FnOnce() -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: &impl Fn(Error) -> E,
+        ) -> Result<Self, E> {
+            let (tx, rx) = mpsc::channel::<Command<R>>();
+            let (ready, result) = mpsc::sync_channel(1);
+            let enter = job_context();
+            let handle = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let (receipt, mut runtime) = match panic::catch_unwind(AssertUnwindSafe(|| {
+                        let _guards = enter();
+                        let runtime = build()?;
+                        let receipt = owner.and_then(|desc| {
+                            current_runtime_receipts().map(|collector| {
+                                collector.start_owner(desc, current_execution_cache_attempt_id())
+                            })
+                        });
+                        Ok::<_, E>((receipt, runtime))
+                    })) {
+                        Ok(Ok(pair)) => pair,
+                        Ok(Err(error)) => {
+                            let _ = ready.send(Startup::Failed(error));
+                            return;
+                        }
+                        Err(payload) => {
+                            let _ = ready.send(Startup::Panicked(panic_message(payload)));
+                            return;
+                        }
+                    };
+                    if ready
+                        .send(Startup::Ready(runtime.committed_requested_bytes()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                    drop(ready);
+                    while let Ok(command) = rx.recv() {
+                        match command {
+                            Command::Run(run) => {
+                                if !run(&mut runtime) {
+                                    break;
+                                }
+                            }
+                            Command::Reuse(id) => {
+                                if let Some(owner) = &receipt {
+                                    owner.record_reuse(id);
+                                }
+                            }
+                            Command::Stop => break,
+                        }
+                    }
+                    drop(runtime);
+                    drop(receipt);
+                })
+                .map_err(|e| {
+                    map(Error::WorkerSpawnFailed {
+                        reason: e.to_string(),
+                    })
+                })?;
+            let bytes = match result.recv() {
+                Ok(Startup::Ready(bytes)) => bytes,
+                failed => {
+                    let _ = handle.join();
+                    return Err(match failed {
+                        Ok(Startup::Failed(error)) => error,
+                        Ok(Startup::Panicked(message)) => map(Error::BuildPanicked { message }),
+                        _ => map(Error::WorkerTerminated),
+                    });
+                }
+            };
+            Ok(Self {
+                worker: Arc::new(Worker {
+                    tx,
+                    id: handle.thread().id(),
+                    join: Mutex::new(Some(handle)),
+                    alive: Arc::new(AtomicBool::new(true)),
+                    bytes,
+                }),
+                rollback: None,
+            })
+        }
+
+        fn alive(&self) -> bool {
+            self.worker.alive.load(Ordering::Acquire)
+        }
+
+        pub(crate) fn join_if_terminated(&self) {
+            if !self.alive() {
+                self.worker.join();
+            }
+        }
+
+        fn reuse(&self) {
+            let _ = self
+                .worker
+                .tx
+                .send(Command::Reuse(current_execution_cache_attempt_id()));
+        }
+
+        fn submit<O: Send + 'static>(
+            &self,
+            operation: impl FnOnce(&mut R) -> O + Send + 'static,
+            reusable: fn(&O) -> bool,
+        ) -> Result<Reply<O>, Error> {
+            if self.worker.id == thread::current().id() {
+                return Err(Error::ReentrantCall);
+            }
+            if !self.alive() {
+                return Err(Error::WorkerTerminated);
+            }
+            if let Some(rollback) = &self.rollback
+                && current_execution_cache_attempt_id().is_some()
+            {
+                let rollback = Arc::clone(rollback);
+                stage_execution_cache_rollback(move || rollback());
+            }
+            let alive = Arc::clone(&self.worker.alive);
+            let (send, reply) = mpsc::sync_channel(1);
+            let enter = job_context();
+            let run = move |runtime: &mut R| {
+                let result = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let _guards = enter();
+                    operation(runtime)
+                }))
+                .map_err(|payload| Error::OperationPanicked {
+                    message: panic_message(payload),
+                });
+                let keep = result.as_ref().is_ok_and(reusable);
+                if !keep {
+                    alive.store(false, Ordering::Release);
+                }
+                let _ = send.send(result);
+                keep
+            };
+            self.worker
+                .tx
+                .send(Command::Run(Box::new(run)))
+                .map_err(|_| Error::WorkerTerminated)?;
+            Ok(reply)
+        }
+
+        pub(crate) fn call_mut<O: Send + 'static>(
+            &self,
+            operation: impl FnOnce(&mut R) -> O + Send + 'static,
+        ) -> Result<O, Error> {
+            receive(self.submit(operation, |_| true)?)
+        }
+
+        pub(crate) fn call_mut_fallible<O: Send + 'static, E: Send + 'static>(
+            &self,
+            operation: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
+        ) -> Result<Result<O, E>, Error> {
+            receive(self.submit(operation, Result::is_ok)?)
+        }
+
+        pub(crate) fn call_mut_then_terminate<O: Send + 'static>(
+            &self,
+            operation: impl FnOnce(&mut R) -> O + Send + 'static,
+        ) -> Result<O, Error> {
+            receive(self.submit(operation, |_| false)?)
+        }
+    }
+
+    fn receive<O>(reply: Reply<O>) -> Result<O, Error> {
+        reply.recv().map_err(|_| Error::WorkerTerminated)?
+    }
+
+    #[derive(Default)]
+    struct Entry {
+        generation: u64,
+        building: bool,
+        instances: usize,
+        offline_claims: Vec<ExecutionCacheAttemptId>,
+    }
+
+    struct State<K, R> {
+        entries: HashMap<K, Entry>,
+        // One small, bounded queue is both the lookup index and the LRU.
+        idle: VecDeque<(K, SessionWorker<R>)>,
+        bytes: u64,
+    }
+
+    impl<K, R> State<K, R> {
+        fn take(&mut self, index: usize) -> (K, SessionWorker<R>) {
+            let item = self.idle.remove(index).expect("index in idle queue");
+            self.bytes -= item.1.worker.bytes;
+            item
+        }
+
+        fn make_room(&mut self, limits: Limits, bytes: u64) -> Vec<(K, SessionWorker<R>)> {
+            let mut victims = Vec::new();
+            // Only called for retainable quotes/owners, so subtraction is safe.
+            while self.idle.len() >= limits.max_idle_entries
+                || self.bytes > limits.max_idle_committed_requested_bytes - bytes
+            {
+                victims.push(self.take(0));
+            }
+            victims
+        }
+    }
+
+    struct Pool<K, R> {
+        state: Mutex<State<K, R>>,
+        wake: Condvar,
+        limits: Limits,
+        name: &'static str,
+    }
+
+    impl<K: Eq + Hash, R> Pool<K, R> {
+        fn fits(&self, bytes: u64) -> bool {
+            self.limits.max_idle_entries != 0
+                && bytes <= self.limits.max_idle_committed_requested_bytes
+        }
+
+        fn release(&self, key: &K, claim: Option<ExecutionCacheAttemptId>, building: bool) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = state
+                .entries
+                .get_mut(key)
+                .expect("live instance owns its entry");
+            if building {
+                entry.building = false;
+            }
+            if let Some(id) = claim {
+                entry.offline_claims.retain(|other| *other != id);
+            }
+            entry.instances -= 1;
+            if entry.instances == 0 {
+                state.entries.remove(key);
+            }
+            self.wake.notify_all();
+        }
+
+        fn retire(&self, victims: Vec<(K, SessionWorker<R>)>) {
+            for (key, worker) in victims {
+                // GPU teardown must finish without the lock, but inside the cap.
+                drop(worker);
+                self.release(&key, None, false);
+            }
+        }
+    }
+
+    // The same permit spans checkout and journal staging. If the
+    // callback is discarded (rollback or worker without a journal), Drop retires
+    // the worker instead of publishing it. An idle entry keeps the instance count.
+    struct Lease<K: Eq + Hash, R> {
+        pool: Arc<Pool<K, R>>,
+        key: K,
+        claim: Option<ExecutionCacheAttemptId>,
+        generation: u64,
+        retain: bool,
+        worker: Option<SessionWorker<R>>,
+    }
+
+    impl<K: Eq + Hash, R> Drop for Lease<K, R> {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                drop(worker);
+                self.pool.release(&self.key, self.claim, false);
+            }
+        }
+    }
+
+    impl<K: Eq + Hash + Clone, R: 'static> Lease<K, R> {
+        fn publish(mut self) {
+            let worker = self.worker.as_ref().expect("completed checkout");
+            let bytes = worker.worker.bytes;
+            if !self.retain || !self.pool.fits(bytes) || !worker.alive() {
+                return;
+            }
+            let Ok(mut state) = self.pool.state.lock() else {
+                return;
+            };
+            let entry = state.entries.get_mut(&self.key).expect("checked out key");
+            if entry.generation != self.generation {
+                return;
+            }
+            if let Some(id) = self.claim {
+                entry.offline_claims.retain(|other| *other != id);
+            }
+            let victims = state.make_room(self.pool.limits, bytes);
+            state.bytes += bytes;
+            state
+                .idle
+                .push_back((self.key.clone(), self.worker.take().unwrap()));
+            drop(state);
+            self.pool.wake.notify_all();
+            self.pool.retire(victims);
+        }
+    }
+
+    pub(crate) struct SessionCheckout<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
+        lease: Option<Lease<K, R>>,
+    }
+
+    impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> std::ops::Deref for SessionCheckout<K, R> {
+        type Target = SessionWorker<R>;
+
+        fn deref(&self) -> &Self::Target {
+            self.lease
+                .as_ref()
+                .and_then(|lease| lease.worker.as_ref())
+                .expect("live checkout")
+        }
+    }
+
+    impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Drop for SessionCheckout<K, R> {
+        fn drop(&mut self) {
+            if let Some(lease) = self.lease.take() {
+                stage_execution_cache_commit(move || lease.publish());
+            }
+        }
+    }
+
+    pub(crate) struct SessionPool<K, R>(Arc<Pool<K, R>>);
+
+    impl<K, R> std::fmt::Debug for SessionPool<K, R> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SessionPool")
+                .field("name", &self.0.name)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
+        pub(crate) fn new(name: &'static str, limits: Limits) -> Self {
+            assert!(limits.max_instances_per_key > 0);
+            Self(Arc::new(Pool {
+                state: Mutex::new(State {
+                    entries: HashMap::new(),
+                    idle: VecDeque::new(),
+                    bytes: 0,
+                }),
+                wake: Condvar::new(),
+                limits,
+                name,
+            }))
+        }
+
+        pub(crate) fn has_idle(&self, key: &K) -> bool {
+            self.0.state.lock().is_ok_and(|state| {
+                state
+                    .idle
+                    .iter()
+                    .any(|(k, worker)| k == key && worker.alive())
+            })
+        }
+
+        pub(crate) fn clear(&self) {
+            self.evict_where(|_| true);
+        }
+
+        pub(crate) fn evict_where(&self, mut predicate: impl FnMut(&K) -> bool) {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut victims = Vec::new();
+            let mut keys = Vec::new();
+            for (key, entry) in &mut state.entries {
+                if predicate(key) {
+                    entry.generation = entry.generation.wrapping_add(1);
+                    keys.push(key.clone());
+                }
+            }
+            for i in (0..state.idle.len()).rev() {
+                if keys.contains(&state.idle[i].0) {
+                    victims.push(state.take(i));
+                }
+            }
+            drop(state);
+            self.0.retire(victims);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn usage_for_test(&self) -> (usize, u64) {
+            let state = self.0.state.lock().unwrap();
+            (state.idle.len(), state.bytes)
+        }
+
+        pub(crate) fn checkout_or_try_build_with<E: Send + 'static, A: Send + 'static>(
+            &self,
+            key: K,
+            quote: impl FnOnce() -> Result<(u64, A), E>,
+            build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: impl Fn(Error) -> E,
+        ) -> Result<SessionCheckout<K, R>, E> {
+            self.checkout_or_try_build_with_owner_receipt(key, None, quote, build, map)
+        }
+
+        pub(crate) fn checkout_or_try_build_with_owner_receipt<
+            E: Send + 'static,
+            A: Send + 'static,
+        >(
+            &self,
+            key: K,
+            owner: Option<RuntimeOwnerDescriptor>,
+            quote: impl FnOnce() -> Result<(u64, A), E>,
+            build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: impl Fn(Error) -> E,
+        ) -> Result<SessionCheckout<K, R>, E> {
+            let pool = &self.0;
+            let cancel = thread_job_cancel_flag();
+            let offline = in_offline_batch();
+            let claim = offline.then(current_execution_cache_attempt_id).flatten();
+            let limit = if offline {
+                1
+            } else {
+                pool.limits.max_instances_per_key
+            };
+            let poisoned = |_| map(Error::CachePoisoned);
+            let (generation, idle) = loop {
+                if cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Err(map(Error::PoolFailure {
+                        reason: "transcription canceled while waiting for a runtime owner".into(),
+                    }));
+                }
+                let mut state = pool.state.lock().map_err(poisoned)?;
+                let entry = state.entries.entry(key.clone()).or_default();
+                if claim.is_some_and(|id| entry.offline_claims.contains(&id)) {
+                    drop(state);
+                    return Err(map(Error::PoolFailure {
+                        reason: "offline candidate already holds this runtime owner until commit"
+                            .into(),
+                    }));
+                }
+                let generation = entry.generation;
+                // Offline requests can use any warm worker but cannot grow the pool.
+                if let Some(index) = state.idle.iter().rposition(|(k, _)| k == &key) {
+                    let item = state.take(index);
+                    if !item.1.alive() {
+                        drop(state);
+                        pool.retire(vec![item]);
+                        continue;
+                    }
+                    state
+                        .entries
+                        .get_mut(&key)
+                        .unwrap()
+                        .offline_claims
+                        .extend(claim);
+                    break (generation, Some(item.1));
+                }
+                let entry = state.entries.get_mut(&key).unwrap();
+                if !entry.building && entry.instances < limit {
+                    entry.offline_claims.extend(claim);
+                    entry.instances += 1;
+                    entry.building = true;
+                    break (generation, None);
+                }
+                // Flipping the cancellation atomic does not signal the condvar.
+                if cancel.is_some() {
+                    drop(
+                        pool.wake
+                            .wait_timeout(state, Duration::from_millis(25))
+                            .map_err(|_| map(Error::CachePoisoned))?,
+                    );
+                } else {
+                    drop(pool.wake.wait(state).map_err(poisoned)?);
+                }
+            };
+            let (worker, retain) = if let Some(worker) = idle {
+                worker.reuse();
+                (worker, true)
+            } else {
+                let built = panic::catch_unwind(AssertUnwindSafe(|| {
+                    let (bytes, allocation) = quote()?;
+                    let retain = pool.fits(bytes);
+                    if retain {
+                        let victims = pool
+                            .state
+                            .lock()
+                            .map_err(poisoned)?
+                            .make_room(pool.limits, bytes);
+                        pool.retire(victims);
+                    }
+                    let owner = owner.or_else(|| descriptor(pool.name, &key));
+                    let worker =
+                        SessionWorker::start(pool.name, owner, move || build(allocation), &map)?;
+                    Ok::<_, E>((worker, retain))
+                }));
+                match built {
+                    Ok(Ok(result)) => {
+                        let mut state = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.entries.get_mut(&key).unwrap().building = false;
+                        pool.wake.notify_all();
+                        result
+                    }
+                    Ok(Err(error)) => {
+                        pool.release(&key, claim, true);
+                        return Err(error);
+                    }
+                    Err(payload) => {
+                        pool.release(&key, claim, true);
+                        return Err(map(Error::PoolFailure {
+                            reason: format!(
+                                "exclusive owner build panicked: {}",
+                                panic_message(payload)
+                            ),
+                        }));
+                    }
+                }
+            };
+            crate::stage_timing::log_detail_event(
+                "native_runtime",
+                format_args!(
+                    "stage=actor_checkout worker={} thread={:?}",
+                    pool.name, worker.worker.id
+                ),
+            );
+            Ok(SessionCheckout {
+                lease: Some(Lease {
+                    pool: Arc::clone(pool),
+                    key,
+                    generation,
+                    retain,
+                    claim,
+                    worker: Some(worker),
+                }),
+            })
+        }
+    }
+
+    pub(crate) struct SessionCall<K: Clone + Eq + Hash + Send + 'static, R: 'static, O> {
+        reply: Reply<O>,
+        checkout: SessionCheckout<K, R>,
+    }
+
+    impl<K: Clone + Eq + Hash + Send + 'static, R: 'static, O> SessionCall<K, R, O> {
+        pub(crate) fn join(self) -> Result<O, Error> {
+            let result = receive(self.reply);
+            drop(self.checkout);
+            result
+        }
+    }
+
+    pub(crate) fn call_session_async<K, R, O>(
+        checkout: SessionCheckout<K, R>,
+        operation: impl FnOnce(&mut R) -> O + Send + 'static,
+    ) -> Result<SessionCall<K, R, O>, Error>
+    where
+        K: Clone + Eq + Hash + Send + 'static,
+        R: 'static,
+        O: Send + 'static,
+    {
+        let reply = checkout.submit(operation, |_| true)?;
+        Ok(SessionCall { reply, checkout })
+    }
+
+    pub(crate) fn call_session_fallible_async<K, R, O, E>(
+        checkout: SessionCheckout<K, R>,
+        operation: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
+    ) -> Result<SessionCall<K, R, Result<O, E>>, Error>
+    where
+        K: Clone + Eq + Hash + Send + 'static,
+        R: 'static,
+        O: Send + 'static,
+        E: Send + 'static,
+    {
+        let reply = checkout.submit(operation, Result::is_ok)?;
+        Ok(SessionCall { reply, checkout })
+    }
+
+    /// Auxiliary policies share one FIFO worker per key. Only the command endpoint
+    /// lives in the cache: the rollback binding belongs to each call site and must
+    /// not create a reference cycle with its cache.
+    pub(crate) struct SharedSessionPool<K, R> {
+        name: &'static str,
+        cache: SingleFlightWeightedCache<K, Arc<Worker<R>>>,
+    }
+
+    impl<K: Clone + Eq + Hash + Send + Sync + 'static, R: 'static> SharedSessionPool<K, R> {
+        pub(crate) fn new(name: &'static str, limits: SharedLimits) -> Self {
+            Self {
+                name,
+                cache: SingleFlightWeightedCache::new(AdmittedHostObjectCacheLimits::new(
+                    limits.max_entries,
+                    limits.max_committed_requested_bytes,
+                )),
+            }
+        }
+
+        pub(crate) fn clear(&self) {
+            self.cache.clear();
+        }
+
+        pub(crate) fn evict_where(&self, predicate: impl FnMut(&K) -> bool) {
+            self.cache.evict_where(predicate);
+        }
+
+        #[cfg(test)]
+        pub(crate) fn get_or_try_insert_with<E: Send + 'static, A: Send + 'static>(
+            &self,
+            key: K,
+            quote: impl FnOnce() -> Result<(u64, A), E>,
+            build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: impl Fn(Error) -> E,
+        ) -> Result<SessionWorker<R>, E> {
+            self.get_or_try_insert_with_owner_receipt(key, None, quote, build, map)
+        }
+
+        pub(crate) fn get_or_try_insert_with_owner_receipt<E: Send + 'static, A: Send + 'static>(
+            &self,
+            key: K,
+            owner: Option<RuntimeOwnerDescriptor>,
+            quote: impl FnOnce() -> Result<(u64, A), E>,
+            build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: impl Fn(Error) -> E,
+        ) -> Result<SessionWorker<R>, E> {
+            let attempt = current_execution_cache_attempt_id();
+            let poisoned = |_| map(Error::CachePoisoned);
+            let mut session = loop {
+                match self
+                    .cache
+                    .lookup_or_reserve(key.clone(), attempt)
+                    .map_err(poisoned)?
+                {
+                    SingleFlightWeightedLookup::Ready(worker) => {
+                        let session = SessionWorker {
+                            worker,
+                            rollback: None,
+                        };
+                        if session.alive() {
+                            session.reuse();
+                            break session;
+                        }
+                        // A staged value is visible only to its own attempt. The
+                        // same attempt may retry a failed operation before commit.
+                        self.cache.evict_visible_if(&key, attempt, |old| {
+                            Arc::ptr_eq(old, &session.worker)
+                        });
+                    }
+                    SingleFlightWeightedLookup::Build(permit) => {
+                        let (quoted, allocation) = quote()?;
+                        let retain = permit.make_room_for(quoted).map_err(poisoned)?;
+                        let owner = owner.or_else(|| descriptor(self.name, &key));
+                        let session = SessionWorker::start(
+                            self.name,
+                            owner,
+                            move || build(allocation),
+                            &map,
+                        )?;
+                        let worker = Arc::clone(&session.worker);
+                        let bytes = worker.bytes;
+                        if let Some(id) = attempt {
+                            let publication =
+                                permit.stage(worker, bytes, retain, id).map_err(poisoned)?;
+                            stage_execution_cache_commit(move || {
+                                let _ = publication.commit();
+                            });
+                        } else {
+                            permit.publish(worker, bytes, retain).map_err(poisoned)?;
+                        }
+                        break session;
+                    }
+                }
+            };
+            let cache = self.cache.clone();
+            let expected = Arc::downgrade(&session.worker);
+            session.rollback = Some(Arc::new(move || {
+                cache.evict_ready_if(&key, |cached| Arc::as_ptr(cached) == expected.as_ptr());
+            }));
+            Ok(session)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::device::execution_memory::MemoryDomainKey;
+        use crate::device::execution_policy::{
+            ExecutionCandidate, ExecutionDeviceSnapshot, ExecutionPlacement,
+        };
+        use crate::device::execution_route::ResolvedExecutionRoute;
+        use crate::ggml_runtime::{GgmlBackendKind, thread_job_cancel_requested};
+        use crate::models::native_execution_services::{
+            ActivationReservationContext, CandidateActivationQuoteSource,
+            install_activation_reservation_context, install_candidate_activation_quote,
+            install_native_execution_services, run_execution_candidate_attempt,
+            test_native_execution_services,
+        };
+        use crate::models::system_memory_owner::{
+            SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
+        };
+        use std::rc::Rc;
+        use std::sync::atomic::AtomicUsize;
+
+        type TestPool = SessionPool<&'static str, Rc<usize>>;
+        type Checkout = SessionCheckout<&'static str, Rc<usize>>;
+
+        fn checkout(pool: &TestPool, key: &'static str, bytes: u64) -> Checkout {
+            pool.checkout_or_try_build_with(
+                key,
+                || Ok((bytes, ())),
+                move |()| {
+                    Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                        Rc::new(1),
+                        bytes,
+                    ))
+                },
+                |error| error.to_string(),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn canceled_job_refunds_worker_permit_memory_and_receipts_before_retry() {
+            struct Pinned(Rc<thread::ThreadId>, Arc<AtomicUsize>);
+            impl Drop for Pinned {
+                fn drop(&mut self) {
+                    assert_eq!(self.0.as_ref(), &thread::current().id());
+                    self.1.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let services = test_native_execution_services();
+            let _root = install_native_execution_services(&services);
+            let pool = SessionPool::new("cancel-owner", Limits::new(1, 4096, 1));
+            let live = Arc::new(AtomicUsize::new(0));
+            let usage = || {
+                services
+                    .memory_broker()
+                    .usage(&MemoryDomainKey::SystemMemory)
+            };
+            let receipts = || {
+                let summary = services.runtime_receipts().summary();
+                (summary.live_owner_count, summary.live_resource_count)
+            };
+            let before = (usage(), receipts());
+            for _ in 0..2 {
+                let flag = Arc::new(AtomicBool::new(false));
+                let _job = InheritedJobCancelGuard::arm(&flag);
+                let expected = Arc::clone(&flag);
+                let count = Arc::clone(&live);
+                let worker = pool
+                    .checkout_or_try_build_with(
+                        "private-owner-key",
+                        || Ok((4096, ())),
+                        move |()| {
+                            assert!(Arc::ptr_eq(&thread_job_cancel_flag().unwrap(), &expected));
+                            let quote =
+                                SystemMemoryAllocationQuote::new("session-test", 4096, 4096)
+                                    .unwrap();
+                            SystemMemoryOwner::try_allocate(quote, || {
+                                count.fetch_add(1, Ordering::SeqCst);
+                                let runtime = Pinned(Rc::new(thread::current().id()), count);
+                                Ok(SystemMemoryAllocationOutcome::new(runtime, 4096, 4096))
+                            })
+                            .map_err(|e| e.to_string())
+                        },
+                        |error| error.to_string(),
+                    )
+                    .unwrap();
+                assert_eq!(live.load(Ordering::SeqCst), 1);
+                assert_eq!(usage().committed_bytes, before.0.committed_bytes + 4096);
+                assert!(receipts().0 > before.1.0);
+                assert!(
+                    !format!("{:?}", services.runtime_receipts().snapshot())
+                        .contains("private-owner-key")
+                );
+                let (release, wait) = mpsc::channel();
+                let task = call_session_fallible_async(worker, move |runtime| {
+                    assert_eq!(runtime.0.as_ref(), &thread::current().id());
+                    wait.recv().unwrap();
+                    if thread_job_cancel_requested() {
+                        Err("canceled")
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap();
+                flag.store(true, Ordering::Release);
+                release.send(()).unwrap();
+                assert_eq!(task.join().unwrap(), Err("canceled"));
+                assert_eq!(live.load(Ordering::SeqCst), 0);
+                assert_eq!(pool.usage_for_test(), (0, 0));
+                assert!(pool.0.state.lock().unwrap().entries.is_empty());
+                assert_eq!((usage(), receipts()), before);
+            }
+        }
+
+        #[test]
+        fn weighted_eviction_clear_and_oversize_do_not_republish() {
+            let pool = TestPool::new("lru", Limits::new(3, 64, 2));
+            drop(checkout(&pool, "a", 32));
+            drop(checkout(&pool, "b", 32));
+            drop(checkout(&pool, "a", 32));
+            drop(checkout(&pool, "c", 32));
+            assert!(pool.has_idle(&"a"));
+            assert!(!pool.has_idle(&"b"));
+            let old = checkout(&pool, "a", 32);
+            pool.evict_where(|key| *key == "a");
+            drop(old);
+            drop(checkout(&pool, "huge", u64::MAX));
+            assert_eq!(pool.usage_for_test(), (1, 32));
+            assert!(pool.has_idle(&"c"));
+            let during_clear = pool
+                .checkout_or_try_build_with(
+                    "d",
+                    || {
+                        pool.clear();
+                        Ok((1, ()))
+                    },
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(2),
+                            1,
+                        ))
+                    },
+                    |error| error.to_string(),
+                )
+                .unwrap();
+            drop(during_clear);
+            assert_eq!(pool.usage_for_test(), (0, 0));
+        }
+
+        #[test]
+        fn same_key_teardown_holds_capacity_without_holding_the_pool_mutex() {
+            struct BlockingDrop(mpsc::Sender<()>, mpsc::Receiver<()>);
+            impl Drop for BlockingDrop {
+                fn drop(&mut self) {
+                    self.0.send(()).unwrap();
+                    self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            }
+            let pool = SessionPool::new("teardown", Limits::new(1, 64, 1));
+            let (entered, dropping) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            let checkout = pool
+                .checkout_or_try_build_with(
+                    1,
+                    || Ok((32, ())),
+                    move |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            BlockingDrop(entered, wait),
+                            32,
+                        ))
+                    },
+                    |error| error.to_string(),
+                )
+                .unwrap();
+            drop(checkout);
+            let cancel = Arc::new(AtomicBool::new(false));
+            thread::scope(|scope| {
+                let clear = scope.spawn(|| pool.clear());
+                dropping.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(pool.0.state.try_lock().unwrap().entries[&1].instances, 1);
+                let waiter = scope.spawn(|| {
+                    let _guard = InheritedJobCancelGuard::arm(&cancel);
+                    pool.checkout_or_try_build_with(
+                        1,
+                        || panic!("owner still retiring"),
+                        |()| unreachable!(),
+                        |error| error,
+                    )
+                    .err()
+                });
+                cancel.store(true, Ordering::Release);
+                assert!(matches!(
+                    waiter.join().unwrap(),
+                    Some(Error::PoolFailure { .. })
+                ));
+                resume.send(()).unwrap();
+                clear.join().unwrap();
+            });
+            assert!(pool.0.state.lock().unwrap().entries.is_empty());
+        }
+
+        #[test]
+        fn failed_build_panic_and_final_call_are_retryable() {
+            let pool = TestPool::new("retry", Limits::new(1, 64, 1));
+            let failed = pool.checkout_or_try_build_with(
+                "a",
+                || Ok((1, ())),
+                |()| panic!("build"),
+                |error| error,
+            );
+            assert!(matches!(failed, Err(Error::BuildPanicked { .. })));
+            let session = checkout(&pool, "a", 32);
+            let result: Result<(), Error> = session.call_mut(|_| panic!("operation"));
+            assert!(matches!(result, Err(Error::OperationPanicked { .. })));
+            drop(session);
+            let session = checkout(&pool, "a", 32);
+            assert_eq!(session.call_mut_then_terminate(|value| **value).unwrap(), 1);
+            drop(session);
+            assert_eq!(pool.usage_for_test(), (0, 0));
+        }
+
+        #[test]
+        fn offline_claim_survives_staging_but_not_rollback() {
+            let services = test_native_execution_services();
+            let _root = install_native_execution_services(&services);
+            let _batch =
+                install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+            let _quote =
+                install_candidate_activation_quote(CandidateActivationQuoteSource::Declared(
+                    SystemMemoryAllocationQuote::new("session-test", 4096, 4096).unwrap(),
+                ));
+            let candidate = ExecutionCandidate {
+                device: ExecutionDeviceSnapshot {
+                    route: ResolvedExecutionRoute::cpu(),
+                    ggml_kind: GgmlBackendKind::Cpu,
+                    memory: None,
+                    buffer_alignment: None,
+                },
+                placement: ExecutionPlacement::CpuOnly,
+            };
+            let pool = TestPool::new("offline", Limits::new(2, 64, 2));
+            let outcome = run_execution_candidate_attempt(&services, &candidate, || {
+                drop(checkout(&pool, "key", 32));
+                assert!(!pool.has_idle(&"key"));
+                let duplicate = pool.checkout_or_try_build_with(
+                    "key",
+                    || panic!("duplicate quote"),
+                    |()| unreachable!(),
+                    |error| error,
+                );
+                assert!(matches!(duplicate, Err(Error::PoolFailure { .. })));
+                Err::<(), _>("cancel")
+            });
+            assert_eq!(outcome.result, Err("cancel"));
+            assert!(pool.0.state.lock().unwrap().entries.is_empty());
+            drop(checkout(&pool, "key", 32));
+            assert!(pool.has_idle(&"key"));
+        }
+
+        #[test]
+        fn busy_same_key_can_grow_and_each_submission_gets_its_own_thread_grant() {
+            use crate::models::graph_runtime_config::{
+                install_request_inference_threads_override, request_inference_threads_override,
+            };
+            let services = test_native_execution_services();
+            let _root = install_native_execution_services(&services);
+            let pool = TestPool::new("parallel", Limits::new(2, 64, 2));
+            let (release, wait) = mpsc::channel();
+            let pending = {
+                let _threads = install_request_inference_threads_override(Some(2));
+                let first = pool
+                    .checkout_or_try_build_with(
+                        "key",
+                        || Ok((32, ())),
+                        |()| {
+                            let grant = request_inference_threads_override().unwrap();
+                            Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                                Rc::new(grant),
+                                32,
+                            ))
+                        },
+                        |error| error,
+                    )
+                    .unwrap();
+                let _threads = install_request_inference_threads_override(Some(3));
+                call_session_async(first, move |grant| {
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    (
+                        **grant,
+                        request_inference_threads_override(),
+                        thread::current().id(),
+                    )
+                })
+                .unwrap()
+            };
+            let second = checkout(&pool, "key", 32);
+            let id = second.call_mut(|_| thread::current().id()).unwrap();
+            assert_eq!(pool.usage_for_test(), (0, 0));
+            release.send(()).unwrap();
+            let (built, submitted, first_id) = pending.join().unwrap();
+            assert_ne!(first_id, id);
+            assert_eq!((built, submitted), (2, Some(3)));
+            let warm = checkout(&pool, "key", 32);
+            assert_eq!(
+                warm.call_mut(|_| request_inference_threads_override())
+                    .unwrap(),
+                None
+            );
+            drop((second, warm));
+            assert_eq!(pool.usage_for_test(), (2, 64));
+        }
+
+        #[test]
+        fn shared_rollback_detaches_only_the_worker_used_by_this_attempt() {
+            use crate::models::native_execution_services::ExecutionCacheJournalScope;
+            let services = test_native_execution_services();
+            let _root = install_native_execution_services(&services);
+            let pool = SharedSessionPool::new("shared", SharedLimits::new(1, 32));
+            let get = || {
+                pool.get_or_try_insert_with(
+                    "key",
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            thread::current().id(),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+                .unwrap()
+            };
+            let first = get();
+            let id = first.call_mut(|id| *id).unwrap();
+            let journal = ExecutionCacheJournalScope::begin();
+            assert_eq!(get().call_mut(|id| *id).unwrap(), id);
+            journal.finish(false);
+            let second = get();
+            assert_ne!(second.call_mut(|id| *id).unwrap(), id);
+            let journal = ExecutionCacheJournalScope::begin();
+            second.call_mut(|_| ()).unwrap();
+            pool.evict_where(|key| *key == "key");
+            std::thread::scope(|scope| {
+                let replacement = scope
+                    .spawn(|| get().call_mut(|id| *id).unwrap())
+                    .join()
+                    .unwrap();
+                journal.finish(false);
+                assert_eq!(get().call_mut(|id| *id).unwrap(), replacement);
+            });
+        }
+
+        #[test]
+        fn shared_worker_serializes_callers_and_does_not_retain_job_state() {
+            let pool = SharedSessionPool::new("shared", SharedLimits::new(1, 32));
+            let get = || {
+                pool.get_or_try_insert_with(
+                    "a",
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(thread::current().id()),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+                .unwrap()
+            };
+            let first = get();
+            let peer = get();
+            let original = first.call_mut(|id| **id).unwrap();
+            let flag = Arc::new(AtomicBool::new(true));
+            {
+                let _job = InheritedJobCancelGuard::arm(&flag);
+                assert!(first.call_mut(|_| thread_job_cancel_requested()).unwrap());
+            }
+            assert!(
+                peer.call_mut(|_| thread_job_cancel_flag().is_none())
+                    .unwrap()
+            );
+            assert_eq!(peer.call_mut(|id| **id).unwrap(), original);
+            assert_eq!(
+                first.call_mut(move |_| peer.call_mut(|_| ())).unwrap(),
+                Err(Error::ReentrantCall)
+            );
+            assert_eq!(
+                first.call_mut_fallible(|_| Err::<(), _>(7)).unwrap(),
+                Err(7)
+            );
+            assert_ne!(get().call_mut(|id| **id).unwrap(), original);
+            pool.clear();
+        }
+    }
+}
+
+mod cache {
+    use std::collections::HashMap;
+    use std::hash::Hash;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+    use std::time::Duration;
+
+    use crate::device::execution_memory::{
+        DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
+    };
+    use crate::device::pack_weight_residency::PackWeightResidencyHandle;
+    use crate::models::admitted_host_object_cache::{
+        AdmittedHostObjectCache, AdmittedHostObjectCacheLimits,
+        DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES,
+    };
+    use crate::models::native_execution_services::{
+        current_memory_reservation_cohort_id, current_native_execution_memory_broker,
+    };
+    use crate::models::prepared_runtime_cache::{
+        HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
+        PreparedRuntimeQuoteContext,
+    };
+    use crate::models::runtime_cache_coordinator::is_cacheable_pack_content_id;
+    use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
+    use crate::{GgmlRuntimeSource, StrongFileIdentity};
+
+    type ModelKey<K> = (Arc<str>, StrongFileIdentity, K);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+    pub(crate) enum SealedModelCacheError {
+        #[error("transcription canceled waiting for model")]
+        Canceled,
+        #[error("model evicted during checkout")]
+        Evicted,
+        #[error("sealed model cache unavailable")]
+        Unavailable,
+        #[error("sealed model requires a cacheable content identity")]
+        UncacheableSource,
+    }
+
+    /// An eviction generation, captured before inspecting the store or queueing.
+    /// It does not keep any model or mapping alive.
+    pub(crate) struct SealedModelTicket<K = ()> {
+        key: ModelKey<K>,
+        revoked: Arc<AtomicBool>,
+    }
+
+    impl<K> SealedModelTicket<K> {
+        /// Check after qualification (even a miss), inside the session's cold
+        /// quote, and after checkout (which can also return a queued hot hit).
+        pub(crate) fn check(&self) -> Result<(), SealedModelCacheError> {
+            if self.revoked.load(Ordering::Acquire) {
+                return Err(SealedModelCacheError::Evicted);
+            }
+            Ok(())
+        }
+    }
+
+    struct BuildRegistry<K> {
+        // Content-wide generations fence every file identity and model variant.
+        // Weak entries avoid retaining a generation history for inactive packs.
+        generations: HashMap<Arc<str>, Weak<AtomicBool>>,
+        active: HashMap<ModelKey<K>, Arc<Condvar>>,
+    }
+
+    impl<K> Default for BuildRegistry<K> {
+        fn default() -> Self {
+            Self {
+                generations: HashMap::new(),
+                active: HashMap::new(),
+            }
+        }
+    }
+
+    struct Building<'a, K: Eq + Hash> {
+        registry: &'a Mutex<BuildRegistry<K>>,
+        key: &'a ModelKey<K>,
+    }
+
+    impl<K: Eq + Hash> Drop for Building<'_, K> {
+        fn drop(&mut self) {
+            let mut registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wake) = registry.active.remove(self.key) {
+                wake.notify_all();
+            }
+        }
+    }
+
+    /// Keeps new tickets out until the caller also detaches any paired session
+    /// cache. Do not reenter this model cache while holding the fence.
+    #[must_use = "hold the fence until the paired session cache is detached"]
+    pub(crate) struct SealedModelEviction<'a, K> {
+        _registry: MutexGuard<'a, BuildRegistry<K>>,
+    }
+
+    /// Bounded immutable host-model ownership. The registry only makes cold
+    /// lookups cancellable and fences eviction; the admitted cache owns values,
+    /// retention accounting, and reuse receipts.
+    pub(crate) struct SealedModelCache<M, K = ()> {
+        owners: AdmittedHostObjectCache<ModelKey<K>, M>,
+        registry: Mutex<BuildRegistry<K>>,
+    }
+
+    enum ModelLookup<'a, M, K: Eq + Hash> {
+        Ready(PreparedRuntimeHandle<M>),
+        Build(Building<'a, K>),
+    }
+
+    impl<M, K: Clone + Eq + Hash> Default for SealedModelCache<M, K> {
+        fn default() -> Self {
+            Self {
+                owners: AdmittedHostObjectCache::new(AdmittedHostObjectCacheLimits::new(
+                    DEFAULT_ADMITTED_HOST_OBJECT_CACHE_MAX_ENTRIES,
+                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+                )),
+                registry: Mutex::default(),
+            }
+        }
+    }
+
+    impl<M, K> std::fmt::Debug for SealedModelCache<M, K> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("SealedModelCache").finish_non_exhaustive()
+        }
+    }
+
+    impl<M: HostNeutralPreparedRuntime, K: Clone + Eq + Hash> SealedModelCache<M, K> {
+        /// Planning may borrow immutable data but must never wait for a build.
+        pub(crate) fn ready(
+            &self,
+            source: &GgmlRuntimeSource,
+            extra_key: K,
+        ) -> Option<PreparedRuntimeHandle<M>> {
+            self.owners.ready(&(
+                Arc::from(source.content_id()),
+                source.strong_file_identity(),
+                extra_key,
+            ))
+        }
+
+        pub(crate) fn ticket(
+            &self,
+            source: &GgmlRuntimeSource,
+            extra_key: K,
+        ) -> Result<SealedModelTicket<K>, SealedModelCacheError> {
+            self.ticket_for(
+                source.content_id(),
+                source.strong_file_identity(),
+                extra_key,
+            )
+        }
+
+        fn ticket_for(
+            &self,
+            content_id: &str,
+            file: StrongFileIdentity,
+            extra_key: K,
+        ) -> Result<SealedModelTicket<K>, SealedModelCacheError> {
+            let mut registry = self
+                .registry
+                .lock()
+                .map_err(|_| SealedModelCacheError::Unavailable)?;
+            let (content, revoked) = registry
+                .generations
+                .get_key_value(content_id)
+                .and_then(|(content, flag)| flag.upgrade().map(|flag| (Arc::clone(content), flag)))
+                .unwrap_or_else(|| {
+                    registry
+                        .generations
+                        .retain(|_, flag| flag.strong_count() != 0);
+                    let content: Arc<str> = Arc::from(content_id);
+                    let flag = Arc::new(AtomicBool::new(false));
+                    registry
+                        .generations
+                        .insert(Arc::clone(&content), Arc::downgrade(&flag));
+                    (content, flag)
+                });
+            Ok(SealedModelTicket {
+                key: (content, file, extra_key),
+                revoked,
+            })
+        }
+
+        fn lookup<'a>(
+            &'a self,
+            ticket: &'a SealedModelTicket<K>,
+            canceled: &impl Fn() -> bool,
+        ) -> Result<ModelLookup<'a, M, K>, SealedModelCacheError> {
+            let mut registry = self
+                .registry
+                .lock()
+                .map_err(|_| SealedModelCacheError::Unavailable)?;
+            ticket.check()?;
+            if !registry
+                .generations
+                .get(&ticket.key.0)
+                .is_some_and(|current| std::ptr::eq(current.as_ptr(), Arc::as_ptr(&ticket.revoked)))
+            {
+                return Err(SealedModelCacheError::Unavailable);
+            }
+            loop {
+                ticket.check()?;
+                if canceled() {
+                    return Err(SealedModelCacheError::Canceled);
+                }
+                if let Some(owner) = self.owners.ready(&ticket.key) {
+                    return Ok(ModelLookup::Ready(owner));
+                }
+                let Some(wake) = registry.active.get(&ticket.key).cloned() else {
+                    registry
+                        .active
+                        .insert(ticket.key.clone(), Arc::new(Condvar::new()));
+                    return Ok(ModelLookup::Build(Building {
+                        registry: &self.registry,
+                        key: &ticket.key,
+                    }));
+                };
+                // Only cancellation needs bounded polling. Publication, failed
+                // builds and eviction notify waiters under the registry mutex.
+                registry = wake
+                    .wait_timeout(registry, Duration::from_millis(25))
+                    .map_err(|_| SealedModelCacheError::Unavailable)?
+                    .0;
+            }
+        }
+
+        /// After obtaining a ticket, qualify the sealed source before calling this.
+        /// Quote and build must use the same held preflight as that ticket. The
+        /// cancellation predicate must be nonblocking (normally a control flag).
+        pub(crate) fn get_or_try_insert_with<E>(
+            &self,
+            ticket: &SealedModelTicket<K>,
+            canceled: impl Fn() -> bool,
+            quote_context: PreparedRuntimeQuoteContext<'_>,
+            build: impl FnOnce() -> Result<M, E>,
+            map_cache_error: impl Fn(SealedModelCacheError) -> E,
+            map_capacity_error: impl Fn(SystemMemoryOwnerError) -> E,
+        ) -> Result<PreparedRuntimeHandle<M>, E> {
+            let id = &ticket.key.0;
+            if !is_cacheable_pack_content_id(id) {
+                return Err(map_cache_error(SealedModelCacheError::UncacheableSource));
+            }
+            let check = || {
+                ticket.check().map_err(&map_cache_error)?;
+                if canceled() {
+                    return Err(map_cache_error(SealedModelCacheError::Canceled));
+                }
+                Ok(())
+            };
+            let unavailable = || map_cache_error(SealedModelCacheError::Unavailable);
+            let owner = match self.lookup(ticket, &canceled).map_err(&map_cache_error)? {
+                ModelLookup::Ready(owner) => owner,
+                ModelLookup::Build(_building) => self.owners.get_or_try_insert_with(
+                    ticket.key.clone(),
+                    || {
+                        // At this point the host slot is reserved. If eviction
+                        // was earlier, stop; if later, it detaches this slot.
+                        check()?;
+                        let quote = M::system_memory_quote(quote_context, id)
+                            .map_err(&map_capacity_error)?;
+                        check()?;
+                        Ok((quote.retained_bytes, quote))
+                    },
+                    |quote| {
+                        check()?;
+                        let owner = PreparedRuntimeCache::<M>::allocate_once(
+                            id,
+                            quote,
+                            || {
+                                check()?;
+                                let model = build()?;
+                                check()?;
+                                Ok(model)
+                            },
+                            &unavailable,
+                            &map_capacity_error,
+                            "",
+                        )?;
+                        check()?;
+                        // Immutable model publication is immediate, independent
+                        // of the enclosing candidate's mutable session journal.
+                        Ok(owner)
+                    },
+                    unavailable,
+                )?,
+            };
+            ticket.check().map_err(map_cache_error)?;
+            Ok(owner)
+        }
+
+        pub(crate) fn evict(&self, content_id: &str) -> SealedModelEviction<'_, K> {
+            self.invalidate(Some(content_id))
+        }
+
+        pub(crate) fn clear(&self) -> SealedModelEviction<'_, K> {
+            self.invalidate(None)
+        }
+
+        fn invalidate(&self, id: Option<&str>) -> SealedModelEviction<'_, K> {
+            let mut registry = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            registry.generations.retain(|content, flag| {
+                if id.is_some_and(|id| id != content.as_ref()) {
+                    return true;
+                }
+                if let Some(flag) = flag.upgrade() {
+                    flag.store(true, Ordering::Release);
+                }
+                false
+            });
+            // Keep the running builder registered until it exits, even across
+            // eviction. A replacement cannot start a duplicate same-key load.
+            for ((content, ..), wake) in &registry.active {
+                if id.is_none_or(|id| id == content.as_ref()) {
+                    wake.notify_all();
+                }
+            }
+            if let Some(id) = id {
+                self.owners
+                    .evict_where(|(content, ..)| content.as_ref() == id);
+            } else {
+                self.owners.clear();
+            }
+            SealedModelEviction {
+                _registry: registry,
+            }
+        }
+    }
+
+    /// Admit residency for the already-open mapping of a qualified sealed source.
+    /// This does not reopen the pack or include its mapped bytes in the model's
+    /// separate Rust-owned capacity quote.
+    pub(crate) fn acquire_sealed_pack_weight_residency(
+        source: &GgmlRuntimeSource,
+        capacity_stage: &'static str,
+    ) -> Result<PackWeightResidencyHandle, String> {
+        let capacity =
+            |reason| SystemMemoryOwnerError::capacity_failure(capacity_stage, reason).to_string();
+        let broker = current_native_execution_memory_broker()
+            .ok_or_else(|| capacity("no injected memory broker"))?;
+        let snapshot = DeviceMemorySnapshot {
+            free_bytes: crate::host::host_available_memory_bytes()
+                .ok_or_else(|| capacity("host available memory unavailable"))?,
+            total_bytes: crate::host::host_total_memory_bytes()
+                .ok_or_else(|| capacity("host total memory unavailable"))?,
+            confidence: MemoryObservationConfidence::DeviceSnapshot,
+        };
+        let mapping = source.backing_mmap();
+        let cohort = current_memory_reservation_cohort_id();
+        let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
+            broker.acquire_open_pack_weight_residency(
+                MemoryDomainKey::SystemMemory,
+                Arc::clone(&mapping),
+                snapshot,
+                cohort,
+            )
+        })?;
+        Ok(weights)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::ggml_runtime::GgmlCpuGraphBackend;
+        use crate::models::native_execution_services::{
+            ExecutionCacheJournalScope, install_native_execution_services,
+            test_native_execution_services,
+        };
+        use crate::models::prepared_runtime_cache::SystemMemoryMaterialization;
+        use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
+        use std::sync::mpsc;
+
+        const DEADLINE: Duration = Duration::from_secs(5);
+        const PACK: &str = "test:model";
+
+        struct Model(usize);
+
+        impl SystemMemoryMaterialization for Model {
+            fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+                Ok(0)
+            }
+        }
+
+        impl HostNeutralPreparedRuntime for Model {
+            const RETAINS_SOURCE_MAPPING: bool = true;
+
+            fn system_memory_quote(
+                _: PreparedRuntimeQuoteContext<'_>,
+                content_id: &str,
+            ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+                SystemMemoryAllocationQuote::new(content_id, 0, 0)
+            }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Error {
+            Cache(SealedModelCacheError),
+            Build,
+            Capacity(String),
+        }
+
+        fn fixture_context<'a>(
+            metadata: &'a crate::GgufMetadata,
+            index: &'a crate::GgufTensorIndex,
+        ) -> PreparedRuntimeQuoteContext<'a> {
+            PreparedRuntimeQuoteContext {
+                model_architecture: "fixture",
+                metadata,
+                tensor_index: index,
+                backend: GgmlCpuGraphBackend::Cpu,
+            }
+        }
+
+        fn load<K: Clone + Eq + Hash>(
+            cache: &SealedModelCache<Model, K>,
+            ticket: &SealedModelTicket<K>,
+            context: PreparedRuntimeQuoteContext<'_>,
+            canceled: impl Fn() -> bool,
+            build: impl FnOnce() -> Result<Model, Error>,
+        ) -> Result<PreparedRuntimeHandle<Model>, Error> {
+            cache.get_or_try_insert_with(ticket, canceled, context, build, Error::Cache, |error| {
+                Error::Capacity(error.to_string())
+            })
+        }
+
+        #[test]
+        fn sealed_model_cache_keys_by_file_and_extra_key_but_evicts_by_content() {
+            let cache = SealedModelCache::default();
+            let ticket = |id, file, extra| {
+                cache
+                    .ticket_for(id, StrongFileIdentity::test_fixture(file), extra)
+                    .unwrap()
+            };
+            let metadata = crate::GgufMetadata::default();
+            let index = crate::GgufTensorIndex::empty_for_test("fixture.oasr".into());
+            let context = fixture_context(&metadata, &index);
+            let load_value = |ticket: &SealedModelTicket<u8>, value| {
+                load(&cache, ticket, context, || false, || Ok(Model(value)))
+            };
+            let first = ticket(PACK, 1, 0);
+            let other_file = ticket(PACK, 2, 0);
+            let other_extra = ticket(PACK, 1, 1);
+            let unrelated = ticket("test:other", 1, 0);
+            let retained = load_value(&first, 1).unwrap();
+            assert!(Arc::ptr_eq(&retained, &load_value(&first, 2).unwrap()));
+            assert_eq!(load_value(&other_file, 3).unwrap().0, 3);
+            assert_eq!(load_value(&other_extra, 4).unwrap().0, 4);
+            let other = load_value(&unrelated, 5).unwrap();
+
+            drop(cache.evict(PACK));
+            for stale in [&first, &other_file, &other_extra] {
+                assert!(cache.owners.ready(&stale.key).is_none());
+                assert_eq!(
+                    load(&cache, stale, context, || false, || panic!("stale build")).err(),
+                    Some(Error::Cache(SealedModelCacheError::Evicted)),
+                );
+            }
+            assert_eq!(retained.0, 1, "eviction must not drop an outstanding owner");
+            assert!(Arc::ptr_eq(&other, &load_value(&unrelated, 6).unwrap()));
+            let replacement_ticket = ticket(PACK, 1, 0);
+            let replacement = load_value(&replacement_ticket, 7).unwrap();
+            assert_eq!(replacement.0, 7);
+            drop(cache.clear());
+            assert_eq!(
+                replacement_ticket.check(),
+                Err(SealedModelCacheError::Evicted)
+            );
+            assert_eq!(unrelated.check(), Err(SealedModelCacheError::Evicted));
+            assert_eq!(cache.owners.usage_for_test(), (0, 0));
+        }
+
+        #[test]
+        fn sealed_model_cache_cancels_a_waiter_and_publishes_before_candidate_finishes() {
+            let cache = SealedModelCache::default();
+            let metadata = crate::GgufMetadata::default();
+            let index = crate::GgufTensorIndex::empty_for_test("fixture.oasr".into());
+            let context = fixture_context(&metadata, &index);
+            let ticket = cache
+                .ticket_for(PACK, StrongFileIdentity::test_fixture(1), ())
+                .unwrap();
+            let control = crate::TranscriptionControl::new();
+            let (building_tx, building_rx) = mpsc::channel();
+            let (finish_tx, finish_rx) = mpsc::channel();
+            let (rollback_tx, rollback_rx) = mpsc::channel();
+            let (canceled_tx, canceled_rx) = mpsc::sync_channel(1);
+            let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+            let (joined_tx, joined_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let (cache, ticket) = (&cache, &ticket);
+                let builder = scope.spawn(move || {
+                    let journal = ExecutionCacheJournalScope::begin();
+                    let value = load(
+                        cache,
+                        ticket,
+                        context,
+                        || false,
+                        || {
+                            building_tx.send(()).unwrap();
+                            finish_rx.recv_timeout(DEADLINE).unwrap();
+                            Ok(Model(42))
+                        },
+                    )
+                    .unwrap();
+                    rollback_rx.recv_timeout(DEADLINE).unwrap();
+                    journal.finish(false);
+                    value
+                });
+                building_rx.recv_timeout(DEADLINE).unwrap();
+                let waiter_control = &control;
+                let canceled = scope.spawn(move || {
+                    load(
+                        cache,
+                        ticket,
+                        context,
+                        || {
+                            let canceled = waiter_control.is_canceled();
+                            let _ = canceled_tx.try_send(());
+                            canceled
+                        },
+                        || panic!("canceled waiter started a build"),
+                    )
+                });
+                canceled_rx.recv_timeout(DEADLINE).unwrap();
+                control.request_cancel();
+                assert_eq!(
+                    canceled.join().unwrap().err(),
+                    Some(Error::Cache(SealedModelCacheError::Canceled)),
+                );
+
+                scope.spawn(move || {
+                    let result = load(
+                        cache,
+                        ticket,
+                        context,
+                        || {
+                            let _ = waiting_tx.try_send(());
+                            false
+                        },
+                        || panic!("same-key waiter built another model"),
+                    );
+                    joined_tx.send(result).unwrap();
+                });
+                waiting_rx.recv_timeout(DEADLINE).unwrap();
+                finish_tx.send(()).unwrap();
+                let joined = joined_rx.recv_timeout(DEADLINE).unwrap().unwrap();
+                rollback_tx.send(()).unwrap();
+                assert!(Arc::ptr_eq(&joined, &builder.join().unwrap()));
+                assert!(Arc::ptr_eq(
+                    &joined,
+                    &cache.owners.ready(&ticket.key).unwrap(),
+                ));
+            });
+        }
+
+        #[test]
+        fn sealed_model_cache_rejects_inflight_and_waiting_tickets_after_clear() {
+            let cache = SealedModelCache::default();
+            let metadata = crate::GgufMetadata::default();
+            let index = crate::GgufTensorIndex::empty_for_test("fixture.oasr".into());
+            let context = fixture_context(&metadata, &index);
+            let file = StrongFileIdentity::test_fixture(1);
+            let ticket = cache.ticket_for(PACK, file, ()).unwrap();
+            let (building_tx, building_rx) = mpsc::channel();
+            let (finish_tx, finish_rx) = mpsc::channel();
+            let (waiting_tx, waiting_rx) = mpsc::sync_channel(1);
+            let (stale_tx, stale_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let (cache, ticket) = (&cache, &ticket);
+                let builder = scope.spawn(move || {
+                    load(
+                        cache,
+                        ticket,
+                        context,
+                        || false,
+                        || {
+                            building_tx.send(()).unwrap();
+                            finish_rx.recv_timeout(DEADLINE).unwrap();
+                            Ok(Model(1))
+                        },
+                    )
+                });
+                building_rx.recv_timeout(DEADLINE).unwrap();
+                scope.spawn(move || {
+                    let stale = load(
+                        cache,
+                        ticket,
+                        context,
+                        || {
+                            let _ = waiting_tx.try_send(());
+                            false
+                        },
+                        || panic!("revoked waiter started a build"),
+                    );
+                    stale_tx.send(stale.err()).unwrap();
+                });
+                waiting_rx.recv_timeout(DEADLINE).unwrap();
+                drop(cache.clear());
+                assert_eq!(
+                    stale_rx.recv_timeout(DEADLINE).unwrap(),
+                    Some(Error::Cache(SealedModelCacheError::Evicted)),
+                );
+                finish_tx.send(()).unwrap();
+                assert_eq!(
+                    builder.join().unwrap().err(),
+                    Some(Error::Cache(SealedModelCacheError::Evicted)),
+                );
+            });
+            assert!(cache.owners.ready(&ticket.key).is_none());
+            let fresh = cache.ticket_for(PACK, file, ()).unwrap();
+            let rebuilt = load(&cache, &fresh, context, || false, || Ok(Model(2))).unwrap();
+            assert_eq!(rebuilt.0, 2);
+        }
+
+        #[test]
+        fn sealed_model_cache_releases_failed_or_panicked_build_for_retry() {
+            let cache = SealedModelCache::default();
+            let metadata = crate::GgufMetadata::default();
+            let index = crate::GgufTensorIndex::empty_for_test("fixture.oasr".into());
+            let context = fixture_context(&metadata, &index);
+            let ticket = cache
+                .ticket_for(PACK, StrongFileIdentity::test_fixture(1), ())
+                .unwrap();
+            assert_eq!(
+                load(&cache, &ticket, context, || false, || Err(Error::Build)).err(),
+                Some(Error::Build),
+            );
+            assert_eq!(
+                load(
+                    &cache,
+                    &ticket,
+                    context,
+                    || false,
+                    || panic!("fixture panic")
+                )
+                .err(),
+                Some(Error::Cache(SealedModelCacheError::Unavailable)),
+            );
+            assert!(cache.owners.ready(&ticket.key).is_none());
+            let rebuilt = load(&cache, &ticket, context, || false, || Ok(Model(3))).unwrap();
+            assert_eq!(rebuilt.0, 3);
+        }
+
+        #[test]
+        fn sealed_pack_weight_residency_uses_the_injected_broker_and_held_mapping() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("fixture.oasr");
+            std::fs::write(&path, b"GGUFfixture bytes").unwrap();
+            let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+            let error = acquire_sealed_pack_weight_residency(&source, "fixture_residency")
+                .expect_err("no scope has installed a broker");
+            assert!(error.contains("no injected memory broker"));
+
+            let services = test_native_execution_services();
+            let _scope = install_native_execution_services(&services);
+            let broker = current_native_execution_memory_broker().unwrap();
+            let first = acquire_sealed_pack_weight_residency(&source, "fixture_residency").unwrap();
+            let second =
+                acquire_sealed_pack_weight_residency(&source, "fixture_residency").unwrap();
+            assert_eq!(broker.pack_weight_residency_live_count(), 1);
+            drop(first);
+            assert_eq!(broker.pack_weight_residency_live_count(), 1);
+            drop(second);
+            assert_eq!(broker.pack_weight_residency_live_count(), 0);
+        }
     }
 }

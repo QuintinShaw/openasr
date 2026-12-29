@@ -11,7 +11,7 @@ use crate::{
     },
     ggml_runtime::GgufRuntimeSourcePreflight,
     models::{
-        admitted_pinned_runtime_actor_pool::{PinnedRuntimeActor, PinnedRuntimeActorError},
+        native_execution_services::session::{SessionError, SessionWorker},
         native_execution_services::{CandidateActivationQuoteSource, current_runtime_receipts},
         policy_resolved_aux_runtime::{
             AuxiliaryPinnedRuntimeCacheKey, PolicyResolvedAuxRuntime,
@@ -32,7 +32,7 @@ const REPRESENTATION: &str = "nemotron-3-diarization.ggml.v1";
 const HOST_STATE: u64 = 1 << 20;
 const HOST_SCRATCH: u64 = 4 << 20;
 
-type Actor = PinnedRuntimeActor<Runtime>;
+type Actor = SessionWorker<Runtime>;
 type ChunkOutput = (Vec<f32>, Vec<f32>, Vec<f32>);
 
 // Choose once for the session. Replay on a different candidate must
@@ -191,12 +191,12 @@ fn load_actor(
 // Retry only a lost handle, never a model error or our own cancellation.
 // No speaker state is committed until this chunk returns successfully.
 fn run_chunk<R, T>(
-    actor: &mut PinnedRuntimeActor<R>,
-    refresh: &dyn Fn() -> Result<PinnedRuntimeActor<R>, String>,
-    call: impl Fn(&PinnedRuntimeActor<R>) -> Result<Result<T, String>, PinnedRuntimeActorError>,
+    actor: &mut SessionWorker<R>,
+    refresh: &dyn Fn() -> Result<SessionWorker<R>, String>,
+    call: impl Fn(&SessionWorker<R>) -> Result<Result<T, String>, SessionError>,
 ) -> Result<T, String> {
     match call(actor) {
-        Err(PinnedRuntimeActorError::WorkerTerminated)
+        Err(SessionError::WorkerTerminated)
             if !crate::ggml_runtime::thread_job_cancel_requested() =>
         {
             *actor = refresh()?;
@@ -209,8 +209,8 @@ fn run_chunk<R, T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::admitted_pinned_runtime_actor_pool::{
-        AdmittedPinnedRuntimeActorPool, AdmittedPinnedRuntimeActorPoolLimits,
+    use crate::models::native_execution_services::session::{
+        SharedSessionPool, SharedSessionPoolLimits,
     };
 
     #[test]
@@ -226,10 +226,8 @@ mod tests {
 
     #[test]
     fn cancelled_peer_does_not_end_the_surviving_speaker_session() {
-        let pool = AdmittedPinnedRuntimeActorPool::new(
-            "speaker-cancel-test",
-            AdmittedPinnedRuntimeActorPoolLimits::new(1, 64),
-        );
+        let pool =
+            SharedSessionPool::new("speaker-cancel-test", SharedSessionPoolLimits::new(1, 64));
         let acquire = || {
             pool.get_or_try_insert_with(
                 "weights",
@@ -248,7 +246,7 @@ mod tests {
             a.call_mut_fallible(|_| Err::<(), _>("cancelled")).unwrap(),
             Err("cancelled")
         );
-        let increment = |actor: &PinnedRuntimeActor<u32>| {
+        let increment = |actor: &SessionWorker<u32>| {
             actor.call_mut_fallible(|n| {
                 *n += 1;
                 Ok(*n)

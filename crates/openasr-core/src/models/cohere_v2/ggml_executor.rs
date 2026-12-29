@@ -222,9 +222,13 @@ fn transcribe(
     };
     let cpu = lane.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu;
     // Streaming warmup, partials and offline views share the same lane slot.
-    let pooled = cpu && cpu::eligible(preflight.runtime_source());
+    let ticket = if cpu {
+        executor.cpu.qualified_ticket(preflight.runtime_source())?
+    } else {
+        None
+    };
     let owners = &executor.weight_owners;
-    if !pooled
+    if ticket.is_none()
         && req.request_options.concurrent_slice_width > 1
         && let Some(context) =
             crate::models::native_execution_services::current_native_execution_context()
@@ -244,9 +248,9 @@ fn transcribe(
             evidence: None,
         })
     };
-    if pooled {
+    if let Some(ticket) = ticket {
         use crate::models::native_execution_services::session::Stage;
-        let session = executor.cpu.checkout(req, lane)?;
+        let session = executor.cpu.checkout(req, lane, ticket)?;
         let result = (|| {
             let encoded = session
                 .run(Stage::Encoder, move |s| input.encode(&mut s.owner))

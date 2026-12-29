@@ -19,10 +19,6 @@ use crate::arch::{
 };
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReader};
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout,
-};
 use crate::models::ctc_greedy_decode::CtcGreedyDecodeResult;
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
 use crate::models::decode_policy_component_registry::run_builtin_ctc_decode_policy;
@@ -32,6 +28,9 @@ use crate::models::ggml_asr_executor::{
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::incremental_streaming_driver::STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionPool, SessionPoolLimits,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::checked_sum;
@@ -56,12 +55,10 @@ use super::tokenizer::Wav2Vec2Tokenizer;
 
 type Wav2Vec2RuntimeCacheKey = (PackContentKey, ExecutionLaneKey);
 struct Wav2Vec2RuntimePool {
-    actors:
-        AdmittedPinnedRuntimeActorCheckoutPool<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>,
+    actors: SessionPool<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>,
     stream_generation: Option<crate::StrongFileIdentity>,
 }
-type Wav2Vec2RuntimeActor =
-    PinnedRuntimeActorCheckout<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>;
+type Wav2Vec2RuntimeActor = SessionCheckout<Wav2Vec2RuntimeCacheKey, Wav2Vec2CtcPreparedRuntime>;
 
 const WAV2VEC2_CTC_RUNTIME_MAX_IDLE_ENTRIES: usize = 4;
 const WAV2VEC2_CTC_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 4;
@@ -186,9 +183,9 @@ fn new_wav2vec2_runtime_pool(
 ) -> Arc<Wav2Vec2RuntimePool> {
     Arc::new(Wav2Vec2RuntimePool {
         stream_generation,
-        actors: AdmittedPinnedRuntimeActorCheckoutPool::new(
+        actors: SessionPool::new(
             "openasr-wav2vec2-ctc-runtime-owner",
-            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+            SessionPoolLimits::new(
                 WAV2VEC2_CTC_RUNTIME_MAX_IDLE_ENTRIES,
                 crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                 WAV2VEC2_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
@@ -471,7 +468,9 @@ impl Wav2Vec2CtcGgmlExecutor {
         // Its private pool cannot outlive that stream or serve another generation.
         // Keep discrete GPU uploads in the shared bounded pool. A backend
         // retaining a mapping there is still detached at materialization.
-        if backend != GgmlCpuGraphBackend::Gpu && super::cpu_session::is_sealed(source) {
+        if backend != GgmlCpuGraphBackend::Gpu
+            && crate::models::native_execution_services::session::is_sealed_store_source(source)
+        {
             Self {
                 cpu_sessions: Arc::clone(&self.cpu_sessions),
                 runtime_pool: new_wav2vec2_runtime_pool(Some(source.strong_file_identity())),

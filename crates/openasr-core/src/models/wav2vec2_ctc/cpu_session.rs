@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use super::encoder_graph::Wav2Vec2CtcEncoderGraph;
@@ -12,35 +11,26 @@ use super::frontend::Wav2Vec2Frontend;
 use super::graph_config::wav2vec2_ctc_encoder_graph_config;
 use super::runtime_contract::parse_wav2vec2_ctc_execution_metadata;
 use super::tokenizer::Wav2Vec2Tokenizer;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
+use crate::StrongFileIdentity;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeReuseMode, GgufRuntimeSourcePreflight};
-use crate::models::admitted_exclusive_object_pool::{
-    AdmittedExclusiveObjectPool, AdmittedExclusiveObjectPoolLimits, AdmittedExclusivePoolOwner,
-};
-use crate::models::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPoolLimits;
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
-use crate::models::native_execution_services::drop_execution_candidate_value_without_cache_publication;
+use crate::models::native_execution_services::session::SessionPoolLimits;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SessionPool, SessionRequest, Stage,
+    CpuSessionDemand, LoadedModel, SealedModelCache, SessionPool, SessionRequest, Stage,
+    acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::native_execution_services::{
-    ExecutionLaneKey, current_execution_lane_key, current_memory_reservation_cohort_id,
-    current_native_execution_memory_broker, selection_evidence_requested,
+    ExecutionLaneKey, current_execution_lane_key, selection_evidence_requested,
 };
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
-    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::tokenizer_btree_quote_bytes;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationQuote, SystemMemoryOwnerError, reserve_host_activation,
-};
-use crate::{GgmlRuntimeSource, StrongFileIdentity};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 type Binding = LoadedModel<PackWeightResidencyHandle>;
 type Key = (
@@ -92,24 +82,10 @@ impl SystemMemoryMaterialization for Model {
 
 impl Model {
     fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
-        let broker = current_native_execution_memory_broker().ok_or("no injected memory broker")?;
-        let snapshot = DeviceMemorySnapshot {
-            free_bytes: crate::host::host_available_memory_bytes()
-                .ok_or("host available memory unavailable")?,
-            total_bytes: crate::host::host_total_memory_bytes()
-                .ok_or("host total memory unavailable")?,
-            confidence: MemoryObservationConfidence::DeviceSnapshot,
-        };
-        let mapping = preflight.runtime_source().backing_mmap();
-        let cohort = current_memory_reservation_cohort_id();
-        let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-            broker.acquire_open_pack_weight_residency(
-                MemoryDomainKey::SystemMemory,
-                Arc::clone(&mapping),
-                snapshot,
-                cohort,
-            )
-        })?;
+        let weights = acquire_sealed_pack_weight_residency(
+            preflight.runtime_source(),
+            "wav2vec2-ctc-cpu-model",
+        )?;
         Ok(Self {
             binding: LoadedModel {
                 preflight: preflight.clone(),
@@ -120,63 +96,23 @@ impl Model {
     }
 }
 
-// Trust the admitted content ID, not a loose file's memoized hash. The pack
-// verifier supplies the separate format/shape proof on the execution request.
-pub(super) fn is_sealed(source: &GgmlRuntimeSource) -> bool {
-    let Some(id) = source.trusted_store_content_id() else {
-        return false;
-    };
-    id == source.content_id()
-        && crate::content_store::default_models_root()
-            .is_some_and(|root| matches_sealed_generation(&root, source, &id))
-}
-
-fn matches_sealed_generation(root: &Path, source: &GgmlRuntimeSource, id: &str) -> bool {
-    // Never reopen the caller-controlled display path as an identity proof.
-    let Some(file) = id
-        .strip_prefix("sha256:")
-        .and_then(|digest| crate::content_store::object_path(root, digest).ok())
-        .and_then(|path| std::fs::File::open(path).ok())
-    else {
-        return false;
-    };
-    file.metadata().ok().is_some_and(|metadata| {
-        metadata.is_file()
-            && metadata.permissions().readonly()
-            && StrongFileIdentity::of_file(&file, &metadata) == Some(source.strong_file_identity())
-    })
-}
-
 struct State {
     graph: Wav2Vec2CtcEncoderGraph,
     model: PreparedRuntimeHandle<Model>,
 }
 
-// A synchronization permit only; the prepared cache owns all model bytes.
-struct LoadPermit;
-
-impl AdmittedExclusivePoolOwner for LoadPermit {
-    fn committed_requested_bytes(&self) -> u64 {
-        0
-    }
-}
-
 pub(super) struct CpuSessions {
-    loads: AdmittedExclusiveObjectPool<(String, StrongFileIdentity), LoadPermit>,
-    models: PreparedRuntimeCache<Model>,
+    models: SealedModelCache<Model>,
     sessions: SessionPool<Key, State>,
 }
 
 impl Default for CpuSessions {
     fn default() -> Self {
         Self {
-            loads: AdmittedExclusiveObjectPool::new(AdmittedExclusiveObjectPoolLimits::new(
-                0, 0, 1,
-            )),
-            models: PreparedRuntimeCache::default(),
+            models: SealedModelCache::default(),
             sessions: SessionPool::new(
                 "openasr-wav2vec2-ctc-cpu-session",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                SessionPoolLimits::new(
                     4,
                     crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                     CPU_SESSIONS,
@@ -188,47 +124,14 @@ impl Default for CpuSessions {
 
 impl CpuSessions {
     pub(super) fn clear(&self) {
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
 
     pub(super) fn evict(&self, id: &str) {
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|(content, ..)| content.pack_content_id == id);
-        self.models.evict_content_id(id);
-    }
-
-    fn model(
-        &self,
-        source: &GgmlRuntimeSource,
-        control: &crate::TranscriptionControl,
-        quote: PreparedRuntimeQuoteContext<'_>,
-        build: impl FnOnce() -> Result<Model, String>,
-    ) -> Result<PreparedRuntimeHandle<Model>, String> {
-        if let Some(model) = self.models.ready(source) {
-            return Ok(model);
-        }
-        // Only one caller may enter the cache's non-cancelable cold lookup.
-        let permit = self.loads.checkout_or_try_build(
-            (
-                source.content_id().to_owned(),
-                source.strong_file_identity(),
-            ),
-            Some(&control.cancel_flag()),
-            || Ok((0, ())),
-            |()| Ok(LoadPermit),
-            std::convert::identity,
-        )?;
-        let model = self.models.get_or_try_insert_with(
-            source,
-            quote,
-            build,
-            || "wav2vec2-ctc CPU model cache poisoned".to_string(),
-            |e| e.to_string(),
-        );
-        // Release before session admission, not at candidate commit.
-        drop_execution_candidate_value_without_cache_publication(permit);
-        model
     }
 
     pub(super) fn transcribe(
@@ -245,8 +148,13 @@ impl CpuSessions {
             || selection_evidence_requested()
             || request.verified_pack.model_architecture()
                 != crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID
-            || !is_sealed(source)
         {
+            return Ok(None);
+        }
+        let ticket = self.models.ticket(source, ()).map_err(|e| e.to_string())?;
+        let sealed = is_sealed_store_source(source);
+        ticket.check().map_err(|e| e.to_string())?;
+        if !sealed {
             return Ok(None);
         }
         let demand = CpuSessionDemand::preparing();
@@ -261,9 +169,9 @@ impl CpuSessions {
         let metadata = parse_wav2vec2_ctc_execution_metadata(p.metadata())
             .map_err(|error| error.to_string())?;
         let config = wav2vec2_ctc_encoder_graph_config(backend);
-        let model = self.model(
-            source,
-            &context.control,
+        let model = self.models.get_or_try_insert_with(
+            &ticket,
+            || context.control.is_canceled(),
             PreparedRuntimeQuoteContext {
                 model_architecture: request.selected_family.model_architecture,
                 metadata: p.metadata(),
@@ -271,6 +179,8 @@ impl CpuSessions {
                 backend,
             },
             || Model::load(p),
+            |e| e.to_string(),
+            |e| e.to_string(),
         )?;
         let id = source.content_id();
         let lease = self.sessions.checkout_session(
@@ -287,6 +197,7 @@ impl CpuSessions {
                 max_sessions: CPU_SESSIONS,
             },
             || {
+                ticket.check().map_err(|e| e.to_string())?;
                 wav2vec2_runtime_system_memory_quote(p.tensor_index(), metadata, id, 0)
                     .map_err(|e| e.to_string())
             },
@@ -304,6 +215,7 @@ impl CpuSessions {
             |state| state.graph.retained_system_memory_bytes(),
             |e| e.to_string(),
         )?;
+        ticket.check().map_err(|e| e.to_string())?;
         drop(demand);
         let phrase_bias = options.phrase_bias.clone();
         let timestamps = options.word_timestamps;

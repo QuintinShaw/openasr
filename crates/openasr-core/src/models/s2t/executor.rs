@@ -23,10 +23,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlLoadedTensor, GgufMetadata, GgufRuntimeSourcePreflight,
     GgufTensorMetadata,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStateContract, GgmlAsrDecoderStatePlanningError,
     GgmlAsrDecoderStatePlanningInput, GgmlAsrDecoderStateStreamContract, GgmlAsrExecutionError,
@@ -37,6 +33,8 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, StreamingPartialTuning,
     build_seq2seq_streaming_session,
 };
+use crate::models::native_execution_services::session::{SessionCheckout, SessionPool};
+use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_contract::required_u64_scalar;
@@ -64,7 +62,10 @@ use super::tokenizer::S2tTokenizer;
 
 #[path = "cpu_session.rs"]
 mod cpu_session;
-use cpu_session::{CpuSessions, is_sealed};
+use crate::models::native_execution_services::session::{
+    SealedModelCacheError, is_sealed_store_source,
+};
+use cpu_session::CpuSessions;
 
 const FAMILY: &str = "s2t";
 pub(crate) const S2T_STREAMING_EXECUTOR_ID: &str = "s2t-ggml-snapshot-streaming-executor-v1";
@@ -87,8 +88,8 @@ type RuntimeKey = (
     Seq2SeqResidentCapacity,
     Option<crate::StrongFileIdentity>,
 );
-type RuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<RuntimeKey, S2tPreparedRuntime>;
-type RuntimeCheckout = PinnedRuntimeActorCheckout<RuntimeKey, S2tPreparedRuntime>;
+type RuntimePool = SessionPool<RuntimeKey, S2tPreparedRuntime>;
+type RuntimeCheckout = SessionCheckout<RuntimeKey, S2tPreparedRuntime>;
 
 #[derive(Debug, Error)]
 enum S2tExecutorError {
@@ -117,7 +118,7 @@ enum S2tExecutorError {
     #[error(transparent)]
     Decoder(#[from] S2tDecoderError),
     #[error(transparent)]
-    Actor(#[from] PinnedRuntimeActorError),
+    Actor(#[from] SessionError),
     #[error(transparent)]
     Canceled(Seq2SeqGreedyDecodeError),
 }
@@ -533,7 +534,7 @@ impl Default for S2tGgmlExecutor {
             cpu_sessions: Arc::new(CpuSessions::default()),
             runtime_pool: Arc::new(RuntimePool::new(
                 "openasr-s2t-runtime-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                SessionPoolLimits::new(
                     4,
                     crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                     2,
@@ -541,6 +542,10 @@ impl Default for S2tGgmlExecutor {
             )),
         }
     }
+}
+
+fn cache_error(error: SealedModelCacheError) -> S2tExecutorError {
+    S2tExecutorError::Prepare(error.to_string())
 }
 
 impl S2tGgmlExecutor {
@@ -583,7 +588,7 @@ impl S2tGgmlExecutor {
                             || graphs.decoder.retains_source_mapping())
                     {
                         // Detach mapped owners before publication. Copied
-                        // device weights can still return to the legacy pool.
+                        // device weights can still return to the direct pool.
                         pool.evict_where(|key| key == &build_key);
                     }
                     let retained = construction_peak_bytes(
@@ -635,7 +640,13 @@ impl S2tGgmlExecutor {
             });
         }
         let preflight = request.runtime_source_preflight();
-        let sealed = is_sealed(preflight.runtime_source());
+        let ticket = self
+            .cpu_sessions
+            .models
+            .ticket(preflight.runtime_source(), ())
+            .map_err(cache_error)?;
+        let sealed = is_sealed_store_source(preflight.runtime_source());
+        ticket.check().map_err(cache_error)?;
         let demand = (offline && cpu_session::eligible(request, sealed))
             .then(crate::models::native_execution_services::session::CpuSessionDemand::preparing);
         let metadata = parse_s2t_execution_metadata(preflight.metadata())?;
@@ -655,7 +666,9 @@ impl S2tGgmlExecutor {
         S2tExecutorError::canceled_if(context.is_canceled())?;
         if let Some(demand) = demand {
             use crate::models::native_execution_services::session::Stage;
-            let runtime = self.cpu_sessions.checkout(request, metadata, state)?;
+            let runtime = self
+                .cpu_sessions
+                .checkout(request, metadata, state, &ticket)?;
             drop(demand);
             let encode_context = Arc::clone(&context);
             let encoded = runtime.run(Stage::Encoder, move |runtime| {

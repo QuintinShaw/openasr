@@ -55,7 +55,7 @@ pub(crate) fn linux_x86_openmp() -> bool {
     )) && matches!(option_env!("OPENASR_GGML_OPENMP"), None | Some("1"))
 }
 
-fn default_cpu_owners_enabled() -> bool {
+pub(super) fn default_cpu_owners_enabled() -> bool {
     linux_x86_openmp()
         && !has_explicit_thread_override()
         && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
@@ -88,24 +88,6 @@ pub(crate) fn serial_seq2seq_runtime(
     } else {
         runtime
     }
-}
-
-/// libgomp counts parked workers from other owner threads when deciding
-/// whether to shorten barrier spins. Sequential CPU stages can instead
-/// resize a single team without changing either stage's compute budget.
-/// Keep the owner choice stable across requests with different thread caps.
-pub(crate) fn prefer_shared_cpu_owner(
-    backend: GgmlCpuGraphBackend,
-    encoder: GgmlCpuGraphConfig,
-    decoder: GgmlCpuGraphConfig,
-    reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
-) -> bool {
-    default_cpu_owners_enabled()
-        && backend == GgmlCpuGraphBackend::Cpu
-        && encoder.backend == backend
-        && decoder.backend == backend
-        // Only direct CPU decoders qualified for shared-owner persistence.
-        && (reuse == crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph || !decoder.use_scheduler)
 }
 
 /// Make the policy candidate's placement an executable request contract.
@@ -267,8 +249,9 @@ mod tests {
     }
 
     #[test]
-    fn shared_owner_requires_two_cpu_stages_and_preserves_request_budgets() {
+    fn session_requires_two_cpu_stages_and_preserves_request_budgets() {
         use crate::ggml_runtime::GgmlDecodeReuseMode::{FreshGraph, ReusableGraph};
+        use crate::models::native_execution_services::session::SessionRequest;
         use GgmlCpuGraphBackend::{Cpu, Gpu};
         let cpu = GgmlCpuGraphConfig {
             backend: Cpu,
@@ -278,22 +261,22 @@ mod tests {
             backend: Gpu,
             ..cpu
         };
-        assert!(!prefer_shared_cpu_owner(Gpu, cpu, cpu, FreshGraph));
-        assert!(!prefer_shared_cpu_owner(Cpu, cpu, gpu, FreshGraph));
-        assert!(!prefer_shared_cpu_owner(Cpu, gpu, cpu, FreshGraph));
+        assert!(SessionRequest::cpu_stages(Gpu, cpu, cpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_stages(Cpu, cpu, gpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_stages(Cpu, gpu, cpu, FreshGraph).is_none());
         let scheduled = GgmlCpuGraphConfig {
             use_scheduler: true,
             ..cpu
         };
-        assert!(!prefer_shared_cpu_owner(Cpu, cpu, scheduled, ReusableGraph));
+        assert!(SessionRequest::cpu_stages(Cpu, cpu, scheduled, ReusableGraph).is_none());
         assert_eq!(
-            prefer_shared_cpu_owner(Cpu, cpu, cpu, ReusableGraph),
-            prefer_shared_cpu_owner(Cpu, cpu, cpu, FreshGraph)
+            SessionRequest::cpu_stages(Cpu, cpu, cpu, ReusableGraph).is_some(),
+            SessionRequest::cpu_stages(Cpu, cpu, cpu, FreshGraph).is_some()
         );
         for cap in [None, Some(2), Some(8)] {
             let _guard = install_request_inference_threads_override(cap);
             assert_eq!(
-                prefer_shared_cpu_owner(Cpu, cpu, cpu, FreshGraph),
+                SessionRequest::cpu_stages(Cpu, cpu, cpu, FreshGraph).is_some(),
                 linux_x86_openmp()
                     && !has_explicit_thread_override()
                     && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()

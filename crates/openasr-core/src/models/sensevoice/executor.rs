@@ -35,10 +35,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputContract, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
     ResolvedFamilyRuntimeInput,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout,
-};
 use crate::models::ctc_greedy_decode::{CtcGreedyDecodeResult, IncrementalCtcGreedyDecoder};
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
 use crate::models::decode_policy_component_registry::{
@@ -50,6 +46,9 @@ use crate::models::ggml_asr_executor::{
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::incremental_streaming_driver::STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionPool, SessionPoolLimits,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::checked_sum;
@@ -76,10 +75,8 @@ type SenseVoiceRuntimeCacheKey = (
     GgmlDecodeOutputPlan,
     GgmlDecodeReuseMode,
 );
-type SenseVoiceRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<SenseVoiceRuntimeCacheKey, SenseVoicePreparedRuntime>;
-type SenseVoiceRuntimeActor =
-    PinnedRuntimeActorCheckout<SenseVoiceRuntimeCacheKey, SenseVoicePreparedRuntime>;
+type SenseVoiceRuntimePool = SessionPool<SenseVoiceRuntimeCacheKey, SenseVoicePreparedRuntime>;
+type SenseVoiceRuntimeActor = SessionCheckout<SenseVoiceRuntimeCacheKey, SenseVoicePreparedRuntime>;
 
 const SENSEVOICE_RUNTIME_MAX_IDLE_ENTRIES: usize = 4;
 const SENSEVOICE_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 4;
@@ -415,9 +412,9 @@ fn transcribe_sensevoice_pcm_cached(
 }
 
 fn new_sensevoice_runtime_pool() -> Arc<SenseVoiceRuntimePool> {
-    Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+    Arc::new(SessionPool::new(
         "openasr-sensevoice-runtime-owner",
-        AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        SessionPoolLimits::new(
             SENSEVOICE_RUNTIME_MAX_IDLE_ENTRIES,
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
             SENSEVOICE_RUNTIME_MAX_INSTANCES_PER_KEY,
@@ -661,8 +658,13 @@ impl SenseVoiceGgmlExecutor {
             reason,
         };
         let preflight = request.runtime_source_preflight();
-        let output = if let Some(config) = offline.then(|| cpu::config(request)).flatten() {
-            self.cpu.transcribe(request, config)
+        let pooled = if offline {
+            self.cpu.transcribe(request).map_err(fail)?
+        } else {
+            None
+        };
+        let output = if let Some(output) = pooled {
+            output
         } else {
             transcribe_sensevoice_pcm_cached(
                 &self.runtime_pool,
@@ -676,8 +678,8 @@ impl SenseVoiceGgmlExecutor {
                     .decode_work_progress_observer()
                     .cloned(),
             )
-        }
-        .map_err(fail)?;
+            .map_err(fail)?
+        };
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0_f32;
         // This model has no acoustic word timestamps.
         Ok(GgmlAsrExecutionResult {

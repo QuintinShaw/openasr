@@ -28,10 +28,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlNativeGqaCapability, RequestBackendPreference,
     ResolvedFamilyRuntimeInput,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -42,6 +38,8 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
+use crate::models::native_execution_services::session::{SessionCheckout, SessionPool};
+use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::qwen::{
     Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
@@ -170,9 +168,9 @@ type MimoAsrPreparedRuntimeCacheKey = (
 );
 
 type MimoAsrPreparedRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
+    SessionPool<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
 type MimoAsrPreparedRuntimeActor =
-    PinnedRuntimeActorCheckout<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
+    SessionCheckout<MimoAsrPreparedRuntimeCacheKey, MimoAsrPreparedRuntime>;
 
 const MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES: usize = 2;
 const MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 2;
@@ -195,7 +193,7 @@ impl Default for MimoAsrGgmlExecutor {
     fn default() -> Self {
         Self {
             cpu: Arc::new(cpu::CpuCache::new(runtime_limits())),
-            prepared_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            prepared_runtimes: Arc::new(SessionPool::new(
                 "openasr-mimo-asr-runtime-owner",
                 runtime_limits(),
             )),
@@ -203,8 +201,8 @@ impl Default for MimoAsrGgmlExecutor {
     }
 }
 
-fn runtime_limits() -> AdmittedPinnedRuntimeActorCheckoutPoolLimits {
-    AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+fn runtime_limits() -> SessionPoolLimits {
+    SessionPoolLimits::new(
         MIMO_ASR_RUNTIME_MAX_IDLE_ENTRIES,
         crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
         MIMO_ASR_RUNTIME_MAX_INSTANCES_PER_KEY,
@@ -534,7 +532,7 @@ fn mimo_native_gqa_candidate(
 }
 
 impl MimoAsrGgmlExecutor {
-    fn map_actor_error(error: PinnedRuntimeActorError) -> MimoAsrExecutorError {
+    fn map_actor_error(error: SessionError) -> MimoAsrExecutorError {
         MimoAsrExecutorError::RuntimeOwnershipFailed {
             stage: "prepared-runtime",
             reason: error.to_string(),

@@ -23,10 +23,6 @@ use crate::arch::{
 };
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReader};
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout,
-};
 use crate::models::ctc_greedy_decode::CtcGreedyDecodeResult;
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
 use crate::models::decode_policy_component_registry::run_builtin_ctc_decode_policy;
@@ -36,6 +32,9 @@ use crate::models::ggml_asr_executor::{
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::incremental_streaming_driver::STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionPool, SessionPoolLimits,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::parakeet_runtime_memory::{
     FastConformerMemoryTopology, FastConformerSystemMemoryPlan, checked_sum,
@@ -61,10 +60,8 @@ const PARAKEET_CTC_RUNTIME_MAX_IDLE_ENTRIES: usize = 4;
 const PARAKEET_CTC_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 4;
 
 type ParakeetCtcRuntimeKey = (PackContentKey, ExecutionLaneKey);
-type ParakeetCtcRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<ParakeetCtcRuntimeKey, ParakeetCtcPreparedRuntime>;
-type ParakeetCtcRuntimeActor =
-    PinnedRuntimeActorCheckout<ParakeetCtcRuntimeKey, ParakeetCtcPreparedRuntime>;
+type ParakeetCtcRuntimePool = SessionPool<ParakeetCtcRuntimeKey, ParakeetCtcPreparedRuntime>;
+type ParakeetCtcRuntimeActor = SessionCheckout<ParakeetCtcRuntimeKey, ParakeetCtcPreparedRuntime>;
 
 /// Resolves the parakeet block-stack `layer_count_hparam` against the parsed
 /// metadata (HONESTY CONTRACT: reads the named hparam, NOT `weights.layers.len()`,
@@ -169,8 +166,8 @@ fn decode_parakeet_ctc_pcm_cached(
         .map_err(|error| error.to_string())?
 }
 
-fn pool_limits() -> AdmittedPinnedRuntimeActorCheckoutPoolLimits {
-    AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+fn pool_limits() -> SessionPoolLimits {
+    SessionPoolLimits::new(
         PARAKEET_CTC_RUNTIME_MAX_IDLE_ENTRIES,
         crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
         PARAKEET_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
@@ -178,7 +175,7 @@ fn pool_limits() -> AdmittedPinnedRuntimeActorCheckoutPoolLimits {
 }
 
 fn new_parakeet_ctc_runtime_pool() -> Arc<ParakeetCtcRuntimePool> {
-    Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+    Arc::new(SessionPool::new(
         "openasr-parakeet-ctc-runtime-owner",
         pool_limits(),
     ))

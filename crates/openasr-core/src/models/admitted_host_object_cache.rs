@@ -274,6 +274,15 @@ where
     /// caller observed. Candidate rollback may race clear/rebuild for the same
     /// key; a stale failure must never evict the replacement owner.
     pub(crate) fn evict_ready_if(&self, key: &K, predicate: impl FnOnce(&V) -> bool) -> bool {
+        self.evict_visible_if(key, None, predicate)
+    }
+
+    pub(crate) fn evict_visible_if(
+        &self,
+        key: &K,
+        attempt: Option<ExecutionCacheAttemptId>,
+        predicate: impl FnOnce(&V) -> bool,
+    ) -> bool {
         let (detached, removed) = if let Ok(mut state) = self.inner.state.lock() {
             let Some(slot) = state.entries.get(key).map(|entry| Arc::clone(&entry.slot)) else {
                 return false;
@@ -284,6 +293,11 @@ where
                 .ok()
                 .is_some_and(|slot_state| match &*slot_state {
                     WeightedSlotState::Ready(value) => predicate(value),
+                    WeightedSlotState::Staged { attempt_id, value }
+                        if Some(*attempt_id) == attempt =>
+                    {
+                        predicate(value)
+                    }
                     WeightedSlotState::Empty
                     | WeightedSlotState::Building
                     | WeightedSlotState::Staged { .. } => false,

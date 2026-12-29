@@ -1,10 +1,10 @@
 use super::*;
 use crate::models::native_execution_services::session::Stage;
 use crate::models::native_execution_services::{
-    ActivationReservationContext, install_activation_reservation_context,
-    install_native_execution_services, test_native_execution_services,
+    ActivationReservationContext, current_native_execution_memory_broker,
+    install_activation_reservation_context, install_native_execution_services,
+    test_native_execution_services,
 };
-use crate::models::pack_verifier::VerifiedPack;
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
 use std::{fs, path::Path};
 const ARCH: &str = crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID;
@@ -64,7 +64,12 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     let id = held.content_id().to_owned();
     let executor = ParakeetCtcGgmlExecutor::default();
     let cache = &executor.cpu;
-    assert!(cache.model(&held, &live).unwrap().is_none());
+    let prepare_model = |pack: &VerifiedPack| {
+        cache.with_qualified_ticket(pack, &live, |ticket| {
+            cache.model(pack.preflight(), ticket, || live.is_canceled())
+        })
+    };
+    assert!(prepare_model(&held).unwrap().is_none());
     assert_eq!(broker.pack_weight_residency_live_count(), 0);
     let root = crate::content_store::default_models_root().unwrap();
     assert!(!root.exists());
@@ -72,7 +77,10 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     fs::create_dir_all(wrong.parent().unwrap()).unwrap();
     fs::copy(&direct, &wrong).unwrap();
     crate::content_store::seal_object(&wrong).unwrap();
-    assert!(cache.model(&pack(&wrong), &live).is_err());
+    assert_eq!(
+        prepare_model(&pack(&wrong)).err().as_deref(),
+        Some("sealed pack digest mismatch")
+    );
     assert_eq!(broker.pack_weight_residency_live_count(), 0);
     let object =
         crate::content_store::object_path(&root, id.strip_prefix("sha256:").unwrap()).unwrap();
@@ -91,19 +99,19 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
             .as_deref(),
         Some(id.as_str())
     );
-    assert!(cache.model(&stale, &live).unwrap().is_none());
+    assert!(prepare_model(&stale).unwrap().is_none());
     let current = pack(&object);
     for action in [WaitAction::Cancel, WaitAction::Evict, WaitAction::Clear] {
         check_cold_waiter(cache, &current, action);
         assert_eq!(broker.pack_weight_residency_live_count(), 0);
     }
-    let model = cache.model(&current, &live).unwrap().unwrap();
+    let model = prepare_model(&current).unwrap().unwrap();
     assert!(Arc::ptr_eq(
         &model,
-        &cache.model(&current, &live).unwrap().unwrap()
+        &prepare_model(&current).unwrap().unwrap()
     ));
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
-    assert!(cache.model(&stale, &live).unwrap().is_none());
+    assert!(prepare_model(&stale).unwrap().is_none());
     use crate::models::ggml_asr_executor::{
         GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrExecutionRequest,
         GgmlAsrPreparedAudio,
@@ -162,14 +170,18 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
             .is_err()
     );
     assert_eq!(run(1600), expected);
-    assert!(cache.current(&model));
+    let source = current.preflight().runtime_source();
+    let first = cache.models.ticket(source, ()).unwrap();
+    first.check().unwrap();
     cache.evict(&id);
-    assert!(!cache.current(&model));
-    let reloaded = cache.model(&current, &live).unwrap().unwrap();
-    assert!(cache.current(&reloaded));
-    assert!(!cache.current(&model));
+    assert_eq!(first.check(), Err(SealedModelCacheError::Evicted));
+    let fresh = cache.models.ticket(source, ()).unwrap();
+    let reloaded = prepare_model(&current).unwrap().unwrap();
+    assert!(!Arc::ptr_eq(&model, &reloaded));
+    fresh.check().unwrap();
+    assert_eq!(first.check(), Err(SealedModelCacheError::Evicted));
     cache.clear();
-    assert!(!cache.current(&reloaded));
+    assert_eq!(fresh.check(), Err(SealedModelCacheError::Evicted));
     drop(reloaded);
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
     drop(model);
@@ -184,7 +196,7 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
                 .unwrap()
                 .success()
         );
-        assert!(cache.model(&current, &live).unwrap().is_none());
+        assert!(prepare_model(&current).unwrap().is_none());
     }
 }
 
@@ -197,28 +209,34 @@ enum WaitAction {
 fn check_cold_waiter(cache: &CpuCache, pack: &VerifiedPack, action: WaitAction) {
     use std::sync::mpsc;
     use std::time::Duration;
-    let source = &pack.preflight().runtime_source;
-    let first = crate::TranscriptionControl::new();
+    let proof = pack.preflight();
+    let source = proof.runtime_source();
     let second = crate::TranscriptionControl::new();
-    let key = (
-        source.content_id().to_owned(),
-        source.strong_file_identity(),
-    );
+    let context = PreparedRuntimeQuoteContext {
+        model_architecture: ARCH,
+        metadata: proof.metadata(),
+        tensor_index: proof.tensor_index(),
+        backend: GgmlCpuGraphBackend::Cpu,
+    };
+    let (waiting, waiting_rx) = mpsc::sync_channel(1);
     let (done, result) = mpsc::channel();
-    let ticket = cache.cold.ticket(source.content_id());
+    let first = cache.models.ticket(source, ()).unwrap();
     std::thread::scope(|scope| {
-        let built = cache
-            .cold
-            .prepare(source, &first, &ticket, || {
+        let built = cache.models.get_or_try_insert_with(
+            &first,
+            || false,
+            context,
+            || {
                 scope.spawn(|| {
-                    done.send(cache.model(pack, &second).map(|model| model.is_some()))
-                        .unwrap();
+                    let outcome = cache.with_qualified_ticket(pack, &second, |ticket| {
+                        cache.model(proof, ticket, || {
+                            let _ = waiting.try_send(());
+                            second.is_canceled()
+                        })
+                    });
+                    done.send(outcome.map(|model| model.is_some())).unwrap();
                 });
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                while Arc::strong_count(&cache.cold.active.lock().unwrap()[&key]) == 1 {
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
+                waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 match action {
                     WaitAction::Cancel => second.request_cancel(),
                     WaitAction::Evict => cache.evict(source.content_id()),
@@ -229,11 +247,12 @@ fn check_cold_waiter(cache: &CpuCache, pack: &VerifiedPack, action: WaitAction) 
                     WaitAction::Cancel => assert!(outcome.unwrap_err().contains("canceled")),
                     _ => assert!(!outcome.unwrap()),
                 }
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(built.is_some(), matches!(action, WaitAction::Cancel));
-        assert!(cache.cold.active.lock().unwrap().is_empty());
-        assert!(cache.models.ready(source).is_none());
+                Err("fixture build finished".to_string())
+            },
+            |e| e.to_string(),
+            |e| e.to_string(),
+        );
+        assert_eq!(built.err().as_deref(), Some("fixture build finished"));
+        assert_eq!(first.check().is_ok(), matches!(action, WaitAction::Cancel));
     });
 }

@@ -3281,9 +3281,12 @@ mod tests {
                 owner.activate_decoder_state(state).unwrap();
                 owner.populate_cross_attention_cache(&encoder).unwrap();
             }
+            let lifecycle = crate::ggml_runtime::GgmlGraphLifecycleCollector::new();
             for step_index in 0..=generated.len() {
                 let prefix = [&prompt[..], &generated[..step_index]].concat();
                 let reference = oracle.compute_full_prefix_step_logits(&prefix).unwrap();
+                // Trace only the actual autoregressive step, not the independent prefix oracle.
+                let _trace = reusable.then(|| lifecycle.install());
                 let actual = MoonshineDecoderStepExecutor {
                     runtime: &mut runtime,
                 }
@@ -3294,6 +3297,13 @@ mod tests {
                 })
                 .unwrap()
                 .logits;
+                if reusable {
+                    assert_eq!(
+                        lifecycle.graph_build_count(),
+                        1,
+                        "expected one incremental graph for {frames} frames through step {step_index}"
+                    );
+                }
                 assert_argmax_matches(&reference, &actual);
                 assert!(
                     reference

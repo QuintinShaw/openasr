@@ -71,7 +71,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use memmap2::Mmap;
@@ -96,6 +96,75 @@ pub enum ContentStoreError {
     ObjectCollision { path: PathBuf },
     #[error(transparent)]
     Preflight(#[from] Box<crate::PullError>),
+}
+
+/// Always inspect the descriptor after opening. In particular a FIFO swapped
+/// in between validation and open must not wait for a writer.
+pub(crate) fn open_pack_file(path: &Path, store_object: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = if store_object { libc::O_NOFOLLOW } else { 0 };
+        options.custom_flags(flags | libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    #[cfg(not(unix))]
+    if store_object && fs::symlink_metadata(path)?.is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "linked store object",
+        ));
+    }
+    options.open(path)
+}
+
+pub(crate) fn sealed_identity(file: &File) -> Option<crate::StrongFileIdentity> {
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || !metadata.permissions().readonly() {
+        return None;
+    }
+    crate::StrongFileIdentity::of_file(file, &metadata)
+}
+
+/// Only the descriptor of the digest's own store object can authorize reuse.
+/// Keep this check independent of the runtime source's display path and memo.
+pub(crate) fn matches_sealed_object(
+    root: &Path,
+    digest: &str,
+    identity: crate::StrongFileIdentity,
+) -> bool {
+    object_path(root, digest)
+        .ok()
+        .and_then(|path| open_pack_file(&path, true).ok())
+        .and_then(|file| sealed_identity(&file))
+        == Some(identity)
+}
+
+/// The mapping, not the file name or digest, is the physical broker resource.
+/// Serialize only mmap and weak publication; no hashing or parsing under lock.
+pub(crate) fn map_pack_file(
+    file: &File,
+    sealed: Option<(&str, crate::StrongFileIdentity)>,
+) -> io::Result<Arc<Mmap>> {
+    type Registry = std::collections::HashMap<(String, crate::StrongFileIdentity), Weak<Mmap>>;
+    static MAPPINGS: OnceLock<Mutex<Registry>> = OnceLock::new();
+    let map = || unsafe { Mmap::map(file) }.map(Arc::new);
+    let Some((digest, identity)) = sealed else {
+        return map();
+    };
+    let key = (format!("sha256:{digest}"), identity);
+    let mut mappings = MAPPINGS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(mapping) = mappings.get(&key).and_then(Weak::upgrade) {
+        return Ok(mapping);
+    }
+    mappings.retain(|_, weak| weak.strong_count() != 0);
+    let mapping = map()?;
+    mappings.insert(key, Arc::downgrade(&mapping));
+    Ok(mapping)
 }
 
 /// An owned, immutable checkout of one content-addressed object.
@@ -521,7 +590,7 @@ fn open_object(
     digest: &str,
 ) -> Result<(PathBuf, ContentLease), ContentStoreError> {
     let path = object_path(models_root, digest)?;
-    let file = File::open(&path).map_err(|source| ContentStoreError::Io {
+    let file = open_pack_file(&path, true).map_err(|source| ContentStoreError::Io {
         path: path.clone(),
         source,
     })?;
@@ -538,7 +607,19 @@ fn open_object(
             ),
         });
     }
-    let lease = ContentLease::from_file(digest.to_string(), path.clone(), file)?;
+    let mmap =
+        map_pack_file(&file, sealed_identity(&file).map(|id| (digest, id))).map_err(|source| {
+            ContentStoreError::Io {
+                path: path.clone(),
+                source,
+            }
+        })?;
+    let lease = ContentLease {
+        digest: digest.to_string(),
+        path: path.clone(),
+        file,
+        mmap,
+    };
     Ok((path, lease))
 }
 

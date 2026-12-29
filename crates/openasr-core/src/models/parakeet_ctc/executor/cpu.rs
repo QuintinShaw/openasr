@@ -2,27 +2,23 @@
 mod tests;
 
 use super::*;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgmlDecodeReuseMode;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
+    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelCacheError, SealedModelTicket,
+    Session, SessionPool, SessionRequest, acquire_sealed_pack_weight_residency,
+    is_sealed_store_source,
 };
 use crate::models::native_execution_services::{
-    current_execution_lane_key, current_memory_reservation_cohort_id,
-    current_native_execution_memory_broker, selection_evidence_requested,
+    current_execution_lane_key, selection_evidence_requested,
 };
+use crate::models::pack_verifier::VerifiedPack;
 use crate::models::prepared_runtime_cache::{
-    PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+    HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
 };
-use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
 
-type Model = LoadedModel<PackWeightResidencyHandle>;
+type Binding = LoadedModel<PackWeightResidencyHandle>;
 type Key = (
     PackContentKey,
     ExecutionLaneKey,
@@ -36,241 +32,122 @@ pub(super) struct State {
     retained: u64,
 }
 
-// Unlike runtime checkouts, a model build must wake its waiters immediately,
-// not when the enclosing candidate commits after inference. The host cache
-// owns publication; this only bounds cancellation latency on a cold miss.
-type Generation = (String, crate::StrongFileIdentity);
-#[derive(Default)]
-struct ColdBuilds {
-    // Waiters can outlive both the builder and the host cache slot. Keep a
-    // revocable ticket only for requests still acquiring a binding.
-    tickets: Mutex<HashMap<String, Weak<AtomicBool>>>,
-    active: Mutex<HashMap<Generation, Arc<Condvar>>>,
+struct Model {
+    binding: Binding,
 }
 
-struct Building<'a>(&'a ColdBuilds, Generation);
+impl HostNeutralPreparedRuntime for Model {
+    const RETAINS_SOURCE_MAPPING: bool = true;
 
-impl Drop for Building<'_> {
-    fn drop(&mut self) {
-        let mut builds = self
-            .0
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(wake) = builds.remove(&self.1) {
-            wake.notify_all();
-        }
+    fn system_memory_quote(
+        context: PreparedRuntimeQuoteContext<'_>,
+        id: &str,
+    ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
+        let bytes = Binding::binding_bytes(context.metadata, context.tensor_index, id).map_err(
+            |reason| SystemMemoryOwnerError::capacity_failure("parakeet-ctc-model", reason),
+        )?;
+        SystemMemoryAllocationQuote::new(format!("parakeet-ctc-model:{id}"), bytes, bytes)
     }
 }
 
-impl ColdBuilds {
-    fn ticket(&self, id: &str) -> Arc<AtomicBool> {
-        let mut tickets = self
-            .tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tickets.retain(|_, ticket| ticket.strong_count() != 0);
-        if let Some(ticket) = tickets.get(id).and_then(Weak::upgrade) {
-            return ticket;
-        }
-        let ticket = Arc::new(AtomicBool::new(false));
-        tickets.insert(id.to_owned(), Arc::downgrade(&ticket));
-        ticket
+impl SystemMemoryMaterialization for Model {
+    fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let proof = &self.binding.preflight;
+        Binding::binding_bytes(
+            &proof.metadata,
+            &proof.tensor_index,
+            proof.runtime_source.content_id(),
+        )
     }
+}
 
-    fn invalidate(&self, id: Option<&str>) {
-        let mut tickets = self
-            .tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tickets.retain(|key, ticket| {
-            if id.is_some_and(|id| id != key) {
-                return true;
-            }
-            if let Some(ticket) = ticket.upgrade() {
-                ticket.store(true, Ordering::Release);
-            }
-            false
-        });
-    }
-
-    fn prepare<T>(
-        &self,
-        source: &crate::GgmlRuntimeSource,
-        control: &crate::TranscriptionControl,
-        revoked: &AtomicBool,
-        build: impl FnOnce() -> Result<T, String>,
-    ) -> Result<Option<T>, String> {
-        let key = (
-            source.content_id().to_owned(),
-            source.strong_file_identity(),
-        );
-        let mut builds = self
-            .active
-            .lock()
-            .map_err(|_| "model build lock poisoned".to_string())?;
-        loop {
-            if control.is_canceled() {
-                return Err("transcription canceled waiting for model".into());
-            }
-            if revoked.load(Ordering::Acquire) {
-                return Ok(None);
-            }
-            let Some(wake) = builds.get(&key).cloned() else {
-                builds.insert(key.clone(), Arc::new(Condvar::new()));
-                drop(builds);
-                let _building = Building(self, key);
-                let result = build()?;
-                if revoked.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                return Ok(Some(result));
-            };
-            // Cancellation does not signal this condition variable. Use the
-            // same cancellation check interval as the exclusive owner pool.
-            builds = wake
-                .wait_timeout(builds, std::time::Duration::from_millis(25))
-                .map_err(|_| "model build lock poisoned".to_string())?
-                .0;
+impl Model {
+    fn load(proof: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
+        let source = &proof.runtime_source;
+        // No catalog allowlist: authenticate the held bytes once per cold binding.
+        if source.freshly_hashed_content_id() != source.content_id() {
+            return Err("sealed pack digest mismatch".into());
         }
+        let weights = acquire_sealed_pack_weight_residency(source, "parakeet_ctc_residency")?;
+        Ok(Self {
+            binding: LoadedModel {
+                preflight: proof.clone(),
+                weights,
+            },
+        })
     }
 }
 
 pub(super) struct CpuCache {
-    cold: ColdBuilds,
     sessions: SessionPool<Key, State>,
-    models: PreparedRuntimeCache<Model>,
-}
-
-// A display path can be retargeted to another copy after verification. Only
-// open the store's own object for comparison; graph bytes come from preflight.
-fn sealed(source: &crate::GgmlRuntimeSource) -> Option<()> {
-    let id = source.trusted_store_content_id()?;
-    if id != source.content_id()
-        || source.package_probe().format != crate::GgmlPackageFormat::GgufCompatible
-    {
-        return None;
-    }
-    let root = crate::content_store::default_models_root()?;
-    let path = crate::content_store::object_path(&root, id.strip_prefix("sha256:")?).ok()?;
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The store path can be replaced by a FIFO after verification.
-        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-    }
-    let file = options.open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !metadata.permissions().readonly() {
-        return None;
-    }
-    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
-        .then_some(())
-}
-
-fn load(proof: &GgufRuntimeSourcePreflight) -> Result<Model, String> {
-    let source = &proof.runtime_source;
-    // No catalog allowlist: authenticate the held bytes once per cold binding.
-    if source.freshly_hashed_content_id() != source.content_id() {
-        return Err("sealed pack digest mismatch".into());
-    }
-    let capacity = |reason| {
-        SystemMemoryOwnerError::capacity_failure("parakeet_ctc_residency", reason).to_string()
-    };
-    let broker = current_native_execution_memory_broker()
-        .ok_or_else(|| capacity("no injected memory broker"))?;
-    let snapshot = DeviceMemorySnapshot {
-        free_bytes: crate::host::host_available_memory_bytes()
-            .ok_or_else(|| capacity("host available memory unavailable"))?,
-        total_bytes: crate::host::host_total_memory_bytes()
-            .ok_or_else(|| capacity("host total memory unavailable"))?,
-        confidence: MemoryObservationConfidence::DeviceSnapshot,
-    };
-    let cohort = current_memory_reservation_cohort_id();
-    let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-        broker.acquire_open_pack_weight_residency(
-            MemoryDomainKey::SystemMemory,
-            source.backing_mmap(),
-            snapshot,
-            cohort,
-        )
-    })?;
-    Ok(LoadedModel {
-        preflight: proof.clone(),
-        weights,
-    })
+    models: SealedModelCache<Model>,
 }
 
 impl CpuCache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
             sessions: SessionPool::new("openasr-parakeet-ctc-cpu", limits),
-            models: PreparedRuntimeCache::default(),
-            cold: ColdBuilds::default(),
+            models: SealedModelCache::default(),
         }
     }
     pub(super) fn clear(&self) {
-        self.cold.invalidate(None);
-        self.models.clear();
+        let _fence = self.models.clear();
         self.sessions.clear();
     }
     pub(super) fn evict(&self, id: &str) {
-        // Invalidate bindings first; the pool epoch covers builds already quoted.
-        self.cold.invalidate(Some(id));
-        self.models.evict_content_id(id);
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|(key, ..)| key.pack_content_id == id);
     }
-    fn model(
+
+    fn with_qualified_ticket<T>(
         &self,
-        pack: &crate::models::pack_verifier::VerifiedPack,
+        pack: &VerifiedPack,
         control: &crate::TranscriptionControl,
-    ) -> Result<Option<PreparedRuntimeHandle<Model>>, String> {
-        let proof = pack.preflight();
-        let source = &proof.runtime_source;
-        let revoked = self.cold.ticket(source.content_id());
-        if pack.model_architecture() != crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID
-            || sealed(source).is_none()
-        {
+        checkout: impl FnOnce(&SealedModelTicket) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let source = &pack.preflight().runtime_source;
+        let ticket = self.models.ticket(source, ()).map_err(|e| e.to_string())?;
+        let qualified = pack.model_architecture() == crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID
+            && source.package_probe().format == crate::GgmlPackageFormat::GgufCompatible
+            && is_sealed_store_source(source);
+        let result = ticket.check().map_err(|e| e.to_string()).and_then(|()| {
+            if qualified {
+                checkout(&ticket).map(Some)
+            } else {
+                Ok(None)
+            }
+        });
+        // A queued hot checkout skips the cold quote. Fall back locally if
+        // eviction invalidated the ticket without canceling the request.
+        let checked = ticket.check();
+        if checked == Err(SealedModelCacheError::Evicted) && !control.is_canceled() {
             return Ok(None);
         }
-        if let Some(model) = self.models.ready(source) {
-            return Ok(Some(model));
-        }
-        let mut stale = false;
-        let result = self.cold.prepare(source, control, &revoked, || {
-            self.models.get_or_try_insert_with(
-                source,
-                PreparedRuntimeQuoteContext {
-                    model_architecture: crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                    metadata: &proof.metadata,
-                    tensor_index: &proof.tensor_index,
-                    backend: GgmlCpuGraphBackend::Cpu,
-                },
-                || {
-                    // The cache now owns a slot: a later eviction detaches
-                    // it, while an earlier one must prevent a fresh load.
-                    if revoked.load(Ordering::Acquire) {
-                        stale = true;
-                        return Err("model evicted before load".into());
-                    }
-                    load(proof)
-                },
-                || "parakeet-ctc model cache poisoned".into(),
-                |e| e.to_string(),
-            )
-        });
-        if stale { Ok(None) } else { result }
+        let value = result?;
+        checked.map_err(|e| e.to_string())?;
+        Ok(value)
     }
 
-    // Called inside the cold session quote, after the pool captured its epoch.
-    // A queued request can outlive eviction and even a reload of the same file.
-    fn current(&self, model: &PreparedRuntimeHandle<Model>) -> bool {
-        self.models
-            .ready(&model.preflight.runtime_source)
-            .is_some_and(|ready| Arc::ptr_eq(&ready, model))
+    fn model(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+        ticket: &SealedModelTicket,
+        canceled: impl Fn() -> bool,
+    ) -> Result<PreparedRuntimeHandle<Model>, String> {
+        self.models.get_or_try_insert_with(
+            ticket,
+            canceled,
+            PreparedRuntimeQuoteContext {
+                model_architecture: crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
+                metadata: &proof.metadata,
+                tensor_index: &proof.tensor_index,
+                backend: GgmlCpuGraphBackend::Cpu,
+            },
+            || Model::load(proof),
+            |e| e.to_string(),
+            |e| e.to_string(),
+        )
     }
 
     pub(super) fn checkout(
@@ -290,10 +167,22 @@ impl CpuCache {
             return Err("transcription canceled".into());
         }
         let _demand = CpuSessionDemand::preparing();
-        let Some(model) = self.model(&request.verified_pack, control)? else {
-            return Ok(None);
-        };
-        let proof = &model.preflight;
+        self.with_qualified_ticket(&request.verified_pack, control, |ticket| {
+            self.checkout_qualified(request, ticket)
+        })
+    }
+
+    fn checkout_qualified(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+        ticket: &SealedModelTicket,
+    ) -> Result<Session<Key, State>, String> {
+        let backend = request.resolved_runtime.backend();
+        let control = &request.execution_context.control;
+        let model = self.model(request.runtime_source_preflight(), ticket, || {
+            control.is_canceled()
+        })?;
+        let proof = &model.binding.preflight;
         let source = &proof.runtime_source;
         let content_id = source.content_id();
         let key = (
@@ -315,8 +204,7 @@ impl CpuCache {
         )
         .map_err(|e| e.to_string())?;
         let peak = quote.peak_bytes;
-        let mut stale = false;
-        let session = self.sessions.checkout_session(
+        self.sessions.checkout_session(
             key,
             SessionRequest {
                 content_id,
@@ -325,17 +213,15 @@ impl CpuCache {
                 max_sessions: PARAKEET_CTC_RUNTIME_MAX_INSTANCES_PER_KEY,
             },
             || {
-                if !self.current(&model) {
-                    stale = true;
-                    return Err("model evicted during checkout".into());
-                }
+                ticket.check().map_err(|e| e.to_string())?;
                 Ok(quote)
             },
             move || {
-                let reader = build_runtime_tensor_reader_from_preflight(&owner.preflight)
-                    .map_err(|e| e.to_string())?;
+                let proof = &owner.binding.preflight;
+                let reader =
+                    build_runtime_tensor_reader_from_preflight(proof).map_err(|e| e.to_string())?;
                 let (runtime, actual, retained) =
-                    build_runtime(&owner.preflight, &reader, metadata, backend, plan)?;
+                    build_runtime(proof, &reader, metadata, backend, plan)?;
                 if actual > peak {
                     return Err(SystemMemoryOwnerError::capacity_failure(
                         "parakeet_ctc_cpu",
@@ -351,12 +237,6 @@ impl CpuCache {
             },
             |state| Ok(state.retained),
             |e| e.to_string(),
-        );
-        // Finish an evicted request through the request-local, non-retaining path.
-        if stale && !control.is_canceled() {
-            Ok(None)
-        } else {
-            session.map(Some)
-        }
+        )
     }
 }

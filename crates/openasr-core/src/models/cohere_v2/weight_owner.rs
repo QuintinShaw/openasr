@@ -11,12 +11,11 @@ use super::{ADAPTER_ID, EXECUTOR_ID};
 use crate::ggml_runtime::{
     GgmlCpuGraphConfig, GgmlCpuGraphRunner, GgmlLoadedWeightContext, GgufRuntimeSourcePreflight,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout,
-};
 use crate::models::ggml_asr_executor::{GgmlAsrExecutionError, OfflineWeightKey};
 use crate::models::native_execution_services::ExecutionLaneKey;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionPool, SessionPoolLimits,
+};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::system_memory_owner::SystemMemoryOwner;
 
@@ -25,9 +24,8 @@ pub(super) const COHERE_V2_WEIGHT_OWNER_MAX_IDLE_ENTRIES: usize = 2;
 // prepare audio concurrently, but must not duplicate the pack on that lane.
 pub(super) const COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY: usize = 1;
 
-type CohereV2WeightOwnerActor = PinnedRuntimeActorCheckout<OfflineWeightKey, CohereV2WeightOwner>;
-type CohereV2WeightOwnerActorPool =
-    AdmittedPinnedRuntimeActorCheckoutPool<OfflineWeightKey, CohereV2WeightOwner>;
+type CohereV2WeightOwnerActor = SessionCheckout<OfflineWeightKey, CohereV2WeightOwner>;
+type CohereV2WeightOwnerActorPool = SessionPool<OfflineWeightKey, CohereV2WeightOwner>;
 
 /// Native state that must stay on the thread/lane that created it.
 ///
@@ -52,15 +50,11 @@ impl Default for CohereV2WeightOwnerPool {
             // caller-controlled mapping to an idle slot.
             transient: Arc::new(CohereV2WeightOwnerActorPool::new(
                 "openasr-cohere-v2-transient",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                    0,
-                    0,
-                    COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY,
-                ),
+                SessionPoolLimits::new(0, 0, COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY),
             )),
             actors: Arc::new(CohereV2WeightOwnerActorPool::new(
                 "openasr-cohere-v2-weight-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                SessionPoolLimits::new(
                     COHERE_V2_WEIGHT_OWNER_MAX_IDLE_ENTRIES,
                     crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                     COHERE_V2_WEIGHT_OWNER_MAX_INSTANCES_PER_KEY,

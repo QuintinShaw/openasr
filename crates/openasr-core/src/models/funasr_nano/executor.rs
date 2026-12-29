@@ -25,10 +25,6 @@ use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputPlan, RequestBackendPreference, request_backend_override,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -40,14 +36,13 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest, Stage,
+    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelCacheError, SealedModelTicket,
+    Session, SessionCheckout, SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
-use crate::models::prepared_runtime_cache::{
-    PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
-};
+use crate::models::prepared_runtime_cache::{PreparedRuntimeHandle, PreparedRuntimeQuoteContext};
 use crate::models::qwen::qwen_decoder_graph_config;
 use crate::models::qwen::{
     Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
@@ -98,20 +93,14 @@ struct FunasrNanoEncoderAdapterRuntime {
     adapter: FunasrNanoAdapterGraph,
 }
 
-type FunasrNanoEncoderAdapterRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FunasrNanoEncoderAdapterRuntimeCacheKey,
-    FunasrNanoEncoderAdapterRuntime,
->;
-type FunasrNanoDecoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FunasrNanoDecoderRuntimeCacheKey,
-    FunasrNanoDecoderRuntime,
->;
-type FunasrNanoEncoderAdapterRuntimeActor = PinnedRuntimeActorCheckout<
-    FunasrNanoEncoderAdapterRuntimeCacheKey,
-    FunasrNanoEncoderAdapterRuntime,
->;
+type FunasrNanoEncoderAdapterRuntimePool =
+    SessionPool<FunasrNanoEncoderAdapterRuntimeCacheKey, FunasrNanoEncoderAdapterRuntime>;
+type FunasrNanoDecoderRuntimePool =
+    SessionPool<FunasrNanoDecoderRuntimeCacheKey, FunasrNanoDecoderRuntime>;
+type FunasrNanoEncoderAdapterRuntimeActor =
+    SessionCheckout<FunasrNanoEncoderAdapterRuntimeCacheKey, FunasrNanoEncoderAdapterRuntime>;
 type FunasrNanoDecoderRuntimeActor =
-    PinnedRuntimeActorCheckout<FunasrNanoDecoderRuntimeCacheKey, FunasrNanoDecoderRuntime>;
+    SessionCheckout<FunasrNanoDecoderRuntimeCacheKey, FunasrNanoDecoderRuntime>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FunasrNanoUnifiedRuntimeCacheKey {
@@ -130,14 +119,12 @@ struct FunasrNanoUnifiedRuntime {
     _model: Option<PreparedRuntimeHandle<LoadedModel<FunasrNanoTokenizer>>>,
 }
 
-type FunasrNanoUnifiedRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FunasrNanoUnifiedRuntimeCacheKey,
-    FunasrNanoUnifiedRuntime,
->;
+type FunasrNanoUnifiedRuntimePool =
+    SessionPool<FunasrNanoUnifiedRuntimeCacheKey, FunasrNanoUnifiedRuntime>;
 
 enum FunasrNanoUnifiedRuntimeActor {
     Cpu(Session<FunasrNanoUnifiedRuntimeCacheKey, FunasrNanoUnifiedRuntime>),
-    Gpu(PinnedRuntimeActorCheckout<FunasrNanoUnifiedRuntimeCacheKey, FunasrNanoUnifiedRuntime>),
+    Gpu(SessionCheckout<FunasrNanoUnifiedRuntimeCacheKey, FunasrNanoUnifiedRuntime>),
 }
 
 impl FunasrNanoUnifiedRuntimeActor {
@@ -145,7 +132,7 @@ impl FunasrNanoUnifiedRuntimeActor {
         &self,
         stage: Stage,
         job: impl FnOnce(&mut FunasrNanoUnifiedRuntime) -> Result<O, E> + Send + 'static,
-    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+    ) -> Result<Result<O, E>, SessionError> {
         match self {
             Self::Cpu(session) => session.run(stage, job),
             Self::Gpu(actor) => actor.call_mut_fallible(job),
@@ -376,7 +363,7 @@ fn encode_funasr_nano_with_runtime(
 pub(crate) struct FunasrNanoGgmlExecutor {
     encoder_adapter_runtimes: Arc<FunasrNanoEncoderAdapterRuntimePool>,
     decoder_runtimes: Arc<FunasrNanoDecoderRuntimePool>,
-    models: PreparedRuntimeCache<LoadedModel<FunasrNanoTokenizer>>,
+    models: Arc<SealedModelCache<LoadedModel<FunasrNanoTokenizer>>>,
     sessions: Arc<SessionPool<FunasrNanoUnifiedRuntimeCacheKey, FunasrNanoUnifiedRuntime>>,
     unified_gpu_runtimes: Arc<FunasrNanoUnifiedRuntimePool>,
 }
@@ -394,24 +381,24 @@ impl Default for FunasrNanoGgmlExecutor {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
         let limits = || {
-            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+            SessionPoolLimits::new(
                 FUNASR_NANO_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
                 max_committed_requested_bytes,
                 FUNASR_NANO_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
             )
         };
         Self {
-            encoder_adapter_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            encoder_adapter_runtimes: Arc::new(SessionPool::new(
                 "openasr-funasr-nano-encoder-adapter-owner",
                 limits(),
             )),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            decoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-funasr-nano-decoder-owner",
                 limits(),
             )),
-            models: PreparedRuntimeCache::default(),
+            models: Arc::default(),
             sessions: Arc::new(SessionPool::new("openasr-funasr-nano-cpu-owner", limits())),
-            unified_gpu_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            unified_gpu_runtimes: Arc::new(SessionPool::new(
                 "openasr-funasr-nano-unified-gpu-owner",
                 limits(),
             )),
@@ -420,10 +407,7 @@ impl Default for FunasrNanoGgmlExecutor {
 }
 
 impl FunasrNanoGgmlExecutor {
-    fn map_actor_error(
-        stage: &'static str,
-        error: PinnedRuntimeActorError,
-    ) -> FunasrNanoExecutorError {
+    fn map_actor_error(stage: &'static str, error: SessionError) -> FunasrNanoExecutorError {
         FunasrNanoExecutorError::RuntimeOwnershipFailed {
             stage,
             reason: error.to_string(),
@@ -540,17 +524,23 @@ impl FunasrNanoGgmlExecutor {
         })
     }
 
+    fn cache_error(error: SealedModelCacheError) -> FunasrNanoExecutorError {
+        FunasrNanoExecutorError::RuntimeOwnershipFailed {
+            stage: "model",
+            reason: error.to_string(),
+        }
+    }
+
     fn cpu_model(
         &self,
+        ticket: &SealedModelTicket,
+        control: &crate::TranscriptionControl,
         preflight: &crate::GgufRuntimeSourcePreflight,
     ) -> Result<PreparedRuntimeHandle<LoadedModel<FunasrNanoTokenizer>>, FunasrNanoExecutorError>
     {
-        let error = |reason| FunasrNanoExecutorError::RuntimeOwnershipFailed {
-            stage: "model",
-            reason,
-        };
         self.models.get_or_try_insert_with(
-            &preflight.runtime_source,
+            ticket,
+            || control.is_canceled(),
             PreparedRuntimeQuoteContext {
                 model_architecture: crate::arch::FUNASR_NANO_GGML_ARCHITECTURE_ID,
                 metadata: preflight.metadata(),
@@ -558,13 +548,17 @@ impl FunasrNanoGgmlExecutor {
                 backend: GgmlCpuGraphBackend::Cpu,
             },
             || Self::load_model(preflight),
-            || error("model cache unavailable".into()),
-            |e| error(e.to_string()),
+            Self::cache_error,
+            |error| FunasrNanoExecutorError::RuntimeOwnershipFailed {
+                stage: "model",
+                reason: error.to_string(),
+            },
         )
     }
 
     fn checkout_session(
         &self,
+        ticket: Option<&SealedModelTicket>,
         control: &crate::TranscriptionControl,
         model: &PreparedRuntimeHandle<LoadedModel<FunasrNanoTokenizer>>,
         encoder_metadata: super::runtime_contract::FunasrNanoEncoderMetadata,
@@ -616,49 +610,54 @@ impl FunasrNanoGgmlExecutor {
                 )
                 .map(FunasrNanoUnifiedRuntimeActor::Gpu);
         }
+        let ticket = ticket.ok_or_else(|| FunasrNanoExecutorError::RuntimeOwnershipFailed {
+            stage: "model",
+            reason: "CPU session requires a model ticket".into(),
+        })?;
         let owner = Arc::clone(model);
-        self.sessions
-            .checkout_session(
-                key,
-                SessionRequest {
-                    content_id: preflight.runtime_source.content_id(),
-                    control,
-                    cpu: Some([
-                        sensevoice_encoder_graph_config(backend),
-                        qwen_decoder_graph_config(backend),
-                    ]),
-                    max_sessions: FUNASR_NANO_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
-                },
-                quote,
-                move || {
-                    let audio = Self::build_audio(
-                        &owner.preflight,
-                        encoder_metadata,
-                        adapter_metadata,
-                        backend,
-                    )?;
-                    let decoder = FunasrNanoDecoderRuntime::new_from_preflight(
-                        &owner.preflight,
-                        decoder_metadata,
-                        resolved_runtime,
-                    )
-                    .map_err(|error| {
-                        FunasrNanoExecutorError::DecoderFailed {
-                            reason: error.to_string(),
-                        }
-                    })?;
-                    let runtime = FunasrNanoUnifiedRuntime {
-                        audio,
-                        decoder: SystemMemoryOwner::without_allocation(decoder),
-                        _model: Some(owner),
-                    };
-                    validate_funasr_nano_unified_runtime(&runtime, backend)?;
-                    Ok(runtime)
-                },
-                |state| state.decoder.retained_system_memory_bytes(),
-                map,
-            )
-            .map(FunasrNanoUnifiedRuntimeActor::Cpu)
+        let session = self.sessions.checkout_session(
+            key,
+            SessionRequest {
+                content_id: preflight.runtime_source.content_id(),
+                control,
+                cpu: Some([
+                    sensevoice_encoder_graph_config(backend),
+                    qwen_decoder_graph_config(backend),
+                ]),
+                max_sessions: FUNASR_NANO_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
+            },
+            || {
+                ticket.check().map_err(Self::cache_error)?;
+                quote()
+            },
+            move || {
+                let audio = Self::build_audio(
+                    &owner.preflight,
+                    encoder_metadata,
+                    adapter_metadata,
+                    backend,
+                )?;
+                let decoder = FunasrNanoDecoderRuntime::new_from_preflight(
+                    &owner.preflight,
+                    decoder_metadata,
+                    resolved_runtime,
+                )
+                .map_err(|error| FunasrNanoExecutorError::DecoderFailed {
+                    reason: error.to_string(),
+                })?;
+                let runtime = FunasrNanoUnifiedRuntime {
+                    audio,
+                    decoder: SystemMemoryOwner::without_allocation(decoder),
+                    _model: Some(owner),
+                };
+                validate_funasr_nano_unified_runtime(&runtime, backend)?;
+                Ok(runtime)
+            },
+            |state| state.decoder.retained_system_memory_bytes(),
+            map,
+        )?;
+        ticket.check().map_err(Self::cache_error)?;
+        Ok(FunasrNanoUnifiedRuntimeActor::Cpu(session))
     }
 
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
@@ -668,7 +667,7 @@ impl FunasrNanoGgmlExecutor {
             .evict_where(|key| key.0.pack_content_id == pack_content_id);
         self.unified_gpu_runtimes
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
-        self.models.evict_content_id(pack_content_id);
+        let _fence = self.models.evict(pack_content_id);
         self.sessions
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
     }
@@ -677,8 +676,8 @@ impl FunasrNanoGgmlExecutor {
         self.encoder_adapter_runtimes.clear();
         self.decoder_runtimes.clear();
         self.unified_gpu_runtimes.clear();
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
 
     fn execute_inner(
@@ -739,9 +738,14 @@ impl FunasrNanoGgmlExecutor {
             && backend == GgmlCpuGraphBackend::Cpu
             && request.resolved_runtime.reuse_mode()
                 == crate::ggml_runtime::GgmlDecodeReuseMode::ReusableGraph;
+        // Offline reusable CPU graphs accept direct packs as well as store packs.
+        let ticket = cpu
+            .then(|| self.models.ticket(&preflight.runtime_source, ()))
+            .transpose()
+            .map_err(Self::cache_error)?;
         let demand = cpu.then(CpuSessionDemand::preparing);
-        let tokenizer = if cpu {
-            self.cpu_model(preflight)?
+        let tokenizer = if let Some(ticket) = ticket.as_ref() {
+            self.cpu_model(ticket, &request.execution_context.control, preflight)?
         } else {
             Arc::new(SystemMemoryOwner::without_allocation(Self::load_model(
                 preflight,
@@ -799,6 +803,7 @@ impl FunasrNanoGgmlExecutor {
                 placement,
             ) {
             Some(self.checkout_session(
+                ticket.as_ref(),
                 &request.execution_context.control,
                 &tokenizer,
                 encoder_metadata,
@@ -1077,8 +1082,15 @@ mod tests {
                 p.runtime_source.content_id(),
             )
             .unwrap();
-            let model = executor.cpu_model(&p).unwrap();
-            assert!(Arc::ptr_eq(&model, &executor.cpu_model(&p).unwrap()));
+            let control = crate::TranscriptionControl::new();
+            let ticket = executor.models.ticket(&p.runtime_source, ()).unwrap();
+            let model = executor.cpu_model(&ticket, &control, &p).unwrap();
+            assert!(Arc::ptr_eq(
+                &model,
+                &executor.cpu_model(&ticket, &control, &p).unwrap()
+            ));
+            executor.evict_prepared_runtime_content_id(p.runtime_source.content_id());
+            assert!(executor.cpu_model(&ticket, &control, &p).is_err());
             drop(p);
             let measured = model.retained_system_memory_bytes().unwrap();
             assert_eq!(
@@ -1102,8 +1114,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let p = model_fixture(tmp.path(), 1);
         let executor = FunasrNanoGgmlExecutor::default();
-        let model = executor.cpu_model(&p).unwrap();
         let control = crate::TranscriptionControl::new();
+        let ticket = executor.models.ticket(&p.runtime_source, ()).unwrap();
+        let model = executor.cpu_model(&ticket, &control, &p).unwrap();
         let resolved = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
             Some(RequestBackendPreference::CpuOnly),
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
@@ -1112,6 +1125,7 @@ mod tests {
         let checkout = || {
             executor
                 .checkout_session(
+                    Some(&ticket),
                     &control,
                     &model,
                     parse_funasr_nano_encoder_metadata(p.metadata()).unwrap(),
