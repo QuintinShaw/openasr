@@ -123,6 +123,12 @@ fn s2t_encoder_flash_attention_enabled() -> bool {
 }
 
 impl S2tEncoderGraphRuntime {
+    pub(super) fn retains_source_mapping(&self) -> bool {
+        self.loaded_weights
+            .resident_host_import_capability()
+            .is_some()
+    }
+
     pub(crate) fn new(
         weights: &S2tEncoderWeights,
         metadata: S2tExecutionMetadata,
