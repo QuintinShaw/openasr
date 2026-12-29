@@ -1,5 +1,7 @@
-//! File and live audio share the same pinned weights and RNNT stream.
+//! File and live audio use the same RNNT stream implementation.
 //! Predictor state and acoustic history are always local to an utterance.
+
+mod cpu;
 
 use crate::NativeAsrSession;
 use crate::api::backend::{Transcription, WordTimestamp};
@@ -37,20 +39,25 @@ type RuntimeKey = (PackContentKey, ExecutionLaneKey);
 type NemotronStreamingRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<RuntimeKey, Runtime>;
 pub(super) type RuntimeActor = PinnedRuntimeActorCheckout<RuntimeKey, Runtime>;
 
+const MAX_SESSIONS: usize = 4;
+
 pub(crate) struct NemotronStreamingGgmlExecutor {
     runtime_pool: NemotronStreamingRuntimePool,
+    cpu: cpu::CpuCache,
 }
 
 impl Default for NemotronStreamingGgmlExecutor {
     fn default() -> Self {
+        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+            4,
+            crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
+            MAX_SESSIONS,
+        );
         Self {
+            cpu: cpu::CpuCache::new(limits),
             runtime_pool: AdmittedPinnedRuntimeActorCheckoutPool::new(
                 "openasr-nemotron-streaming-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-                    4,
-                    crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
-                    4,
-                ),
+                limits,
             ),
         }
     }
@@ -58,6 +65,7 @@ impl Default for NemotronStreamingGgmlExecutor {
 
 impl NemotronStreamingGgmlExecutor {
     pub(crate) fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
+        self.cpu.evict(pack_content_id);
         self.runtime_pool
             .evict_where(|(key, _)| key.pack_content_id == pack_content_id);
     }
@@ -152,6 +160,7 @@ fn aligned_words(
 
 impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
     fn unload_idle_state(&self) {
+        self.cpu.clear();
         self.runtime_pool.clear();
     }
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
@@ -180,13 +189,13 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
             .execution_context
             .native_execution_lane()
             .ok_or_else(|| fail("missing Nemotron streaming execution lane".into()))?;
-        let actor = self
-            .checkout(
-                request.runtime_source_preflight(),
-                request.resolved_runtime.backend(),
-                lane,
-            )
-            .map_err(fail)?;
+        let backend = request.resolved_runtime.backend();
+        if lane.backend() != backend {
+            return Err(fail(
+                "Nemotron streaming lane disagrees with resolved backend".into(),
+            ));
+        }
+        let _lane = install_resolved_execution_lane(lane.clone());
         let samples = request.prepared_audio.samples_f32.to_vec();
         let timestamps = request.request_options.word_timestamps;
         let control = std::sync::Arc::clone(&request.execution_context.control);
@@ -194,44 +203,62 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
             .execution_context
             .decode_work_progress_observer()
             .cloned();
-        let transcription = actor
-            .call_mut_fallible(move |runtime| -> Result<Transcription, String> {
-                let canceled = || control.is_canceled();
-                let mut completed = 0;
-                for chunk in samples.chunks(5120) {
-                    stream.push(runtime, chunk, false, &canceled)?;
-                    completed += chunk.len();
-                    if completed < samples.len()
-                        && let Some(observer) = &progress
-                    {
-                        observer.report(completed, samples.len());
-                    }
-                }
-                stream.push(runtime, &[], true, &canceled)?;
-                let text = tokenizer::decode(&runtime.tokens, &stream.ids)?;
-                let duration = samples.len() as f32 / 16_000.0;
-                let words = if timestamps {
-                    aligned_words(
-                        &runtime.tokens,
-                        &stream.ids,
-                        &stream.frames,
-                        &stream.probabilities,
-                        duration,
-                    )?
-                } else {
-                    Vec::new()
-                };
-                if !samples.is_empty()
-                    && let Some(observer) = progress
+        let transcribe = move |runtime: &mut Runtime| -> Result<Transcription, String> {
+            let canceled = || control.is_canceled();
+            let mut completed = 0;
+            for chunk in samples.chunks(5120) {
+                stream.push(runtime, chunk, false, &canceled)?;
+                completed += chunk.len();
+                if completed < samples.len()
+                    && let Some(observer) = &progress
                 {
-                    observer.report(samples.len(), samples.len());
+                    observer.report(completed, samples.len());
                 }
-                Ok(Transcription::segment_if_nonempty(
-                    text, duration, words, None,
-                ))
-            })
-            .map_err(|err| fail(err.to_string()))?
-            .map_err(fail)?;
+            }
+            stream.push(runtime, &[], true, &canceled)?;
+            let text = tokenizer::decode(&runtime.tokens, &stream.ids)?;
+            let duration = samples.len() as f32 / 16_000.0;
+            let words = if timestamps {
+                aligned_words(
+                    &runtime.tokens,
+                    &stream.ids,
+                    &stream.frames,
+                    &stream.probabilities,
+                    duration,
+                )?
+            } else {
+                Vec::new()
+            };
+            if !samples.is_empty()
+                && let Some(observer) = progress
+            {
+                observer.report(samples.len(), samples.len());
+            }
+            Ok(Transcription::segment_if_nonempty(
+                text, duration, words, None,
+            ))
+        };
+        let transcription = if let Some(session) = self.cpu.checkout(request).map_err(fail)? {
+            session.run(
+                crate::models::native_execution_services::session::Stage::Encoder,
+                move |state| transcribe(&mut state.runtime),
+            )
+        } else {
+            // A loose CPU pack must not leave a mapped actor in the live pool.
+            let local;
+            let owner = if backend == GgmlCpuGraphBackend::Cpu {
+                local = Self::default();
+                &local
+            } else {
+                self
+            };
+            owner
+                .checkout(request.runtime_source_preflight(), backend, lane)
+                .map_err(fail)?
+                .call_mut_fallible(transcribe)
+        }
+        .map_err(|err| fail(err.to_string()))?
+        .map_err(fail)?;
         Ok(GgmlAsrExecutionResult {
             transcription,
             carry_context: None,
@@ -274,6 +301,7 @@ impl GgmlAsrStreamingExecutor for NemotronStreamingGgmlExecutor {
         )?))
     }
     fn unload_idle_state(&self) {
+        self.cpu.clear();
         self.runtime_pool.clear();
     }
 }
