@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
-use std::sync::mpsc;
+use std::path::Path;
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use super::*;
 use crate::api::backend::WorkProgressObserver;
@@ -14,6 +16,8 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,
 };
 use crate::models::graph_runtime_config::install_request_inference_threads_override;
+#[cfg(unix)]
+use crate::models::native_execution_services::session::matches_sealed_generation;
 use crate::models::native_execution_services::{
     current_execution_lane_key, install_candidate_activation_pack,
     install_native_execution_services, resolve_candidate_activation_lane,
@@ -74,13 +78,13 @@ impl Fault {
 }
 
 thread_local! {
-    static MISS: RefCell<Option<Pause>> = const { RefCell::new(None) };
+    static MODEL_LOOKUP: RefCell<Option<Pause>> = const { RefCell::new(None) };
     static CHECKOUT: RefCell<Option<Pause>> = const { RefCell::new(None) };
     static FAULT: Cell<Fault> = const { Cell::new(Fault::None) };
 }
 
-pub(super) fn after_miss() {
-    if let Some(pause) = MISS.take() {
+pub(super) fn before_model_lookup() {
+    if let Some(pause) = MODEL_LOOKUP.take() {
         pause.wait();
     }
 }
@@ -208,7 +212,7 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     .verify_candidate(PackCandidate::new(loose.clone()))
                     .unwrap();
                 let source = pack.preflight().runtime_source();
-                assert!(!is_sealed(source));
+                assert!(!is_sealed_store_source(source));
                 let weak = Arc::downgrade(&source.backing_mmap());
                 let output: GgmlAsrExecutionResult = run(
                     pack,
@@ -225,7 +229,7 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
             let expected = loose_run();
             assert_eq!(loose_run(), expected);
             let sealed = open_sealed();
-            assert!(is_sealed(sealed.preflight().runtime_source()));
+            assert!(is_sealed_store_source(sealed.preflight().runtime_source()));
             let id = sealed.preflight().runtime_source().content_id().to_owned();
             let cache = executor.cpu_sessions();
             let normal = || {
@@ -234,19 +238,19 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     crate::RequestExecutionContext::uncancellable("sealed"),
                 )
             };
-            for pause_at_miss in [true, false] {
+            for pause_before_model_lookup in [true, false] {
                 let (pause, reached, release) = rendezvous();
                 std::thread::scope(|scope| {
                     let stale = scope.spawn(|| {
-                        if pause_at_miss {
-                            MISS.set(Some(pause));
+                        if pause_before_model_lookup {
+                            MODEL_LOOKUP.set(Some(pause));
                         } else {
                             CHECKOUT.set(Some(pause));
                         }
                         normal()
                     });
                     reached.recv_timeout(Duration::from_secs(20)).unwrap();
-                    if pause_at_miss {
+                    if pause_before_model_lookup {
                         executor.evict_prepared_runtime_content_id(&id);
                     } else {
                         GgmlAsrViewExecutor::unload_idle_state(&executor);
@@ -264,9 +268,9 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 assert_eq!(cache.sessions.usage_for_test().0, 0);
                 assert_eq!(broker.pack_weight_residency_live_count(), 0);
             }
-            // Both callers miss. Resume the second after the first has
-            // published the model but before its candidate has committed.
-            let (miss, missed, resume) = rendezvous();
+            // Resume the peer's model lookup after publication but before the
+            // publishing caller has committed its candidate.
+            let (lookup, lookup_ready, resume) = rendezvous();
 
             let control = Arc::new(crate::TranscriptionControl::new());
             let (reached_decode, reached) = mpsc::sync_channel(1);
@@ -286,7 +290,7 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 let run = &run;
                 let open_sealed = &open_sealed;
                 let survivor = scope.spawn(move || {
-                    MISS.set(Some(miss));
+                    MODEL_LOOKUP.set(Some(lookup));
                     let pack = open_sealed();
                     let context = crate::RequestExecutionContext::uncancellable("peer");
                     let context = if parallel {
@@ -304,7 +308,7 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                     };
                     run(pack, context)
                 });
-                missed.recv_timeout(Duration::from_secs(20)).unwrap();
+                lookup_ready.recv_timeout(Duration::from_secs(20)).unwrap();
                 let canceled = scope.spawn(|| run(open_sealed(), context));
                 reached
                     .recv_timeout(Duration::from_secs(20))

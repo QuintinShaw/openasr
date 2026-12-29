@@ -9,8 +9,8 @@ use crate::models::native_execution_services::session::{
     CpuSessionDemand, SealedModelCacheError, is_sealed_store_source,
 };
 use crate::models::native_execution_services::session::{
-    LoadedModel, SealedModelCache, SealedModelTicket, SessionRequest,
-    acquire_sealed_pack_weight_residency, pool::Session,
+    LoadedModel, SealedModelCache, SealedModelTicket, Session, SessionRequest,
+    acquire_sealed_pack_weight_residency,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
@@ -125,7 +125,7 @@ pub(super) struct CpuCache {
 }
 
 impl CpuCache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
             sessions: SessionPool::new("openasr-mimo-cpu", limits),
             models: SealedModelCache::default(),

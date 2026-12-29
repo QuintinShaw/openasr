@@ -11,10 +11,6 @@ use crate::arch::{
     NEMOTRON_STREAMING_SESSION_COMPONENT_ID as SESSION,
 };
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufRuntimeSourcePreflight};
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout,
-};
 use crate::models::frame_sync_streaming_driver::FrameSyncStreamingTranscriptDriver;
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStateContract, GgmlAsrExecutionError, GgmlAsrExecutionResult,
@@ -22,6 +18,9 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrViewExecutor,
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionPool, SessionPoolLimits,
+};
 use crate::models::native_execution_services::{ExecutionLaneKey, install_resolved_execution_lane};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::sentencepiece_word_timestamps::{
@@ -36,8 +35,8 @@ use super::streaming_decoder::IncrementalDecoder;
 use super::tokenizer;
 
 type RuntimeKey = (PackContentKey, ExecutionLaneKey);
-type NemotronStreamingRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<RuntimeKey, Runtime>;
-pub(super) type RuntimeActor = PinnedRuntimeActorCheckout<RuntimeKey, Runtime>;
+type NemotronStreamingRuntimePool = SessionPool<RuntimeKey, Runtime>;
+pub(super) type RuntimeActor = SessionCheckout<RuntimeKey, Runtime>;
 
 const MAX_SESSIONS: usize = 4;
 
@@ -48,17 +47,14 @@ pub(crate) struct NemotronStreamingGgmlExecutor {
 
 impl Default for NemotronStreamingGgmlExecutor {
     fn default() -> Self {
-        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let limits = SessionPoolLimits::new(
             4,
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
             MAX_SESSIONS,
         );
         Self {
             cpu: cpu::CpuCache::new(limits),
-            runtime_pool: AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-nemotron-streaming-owner",
-                limits,
-            ),
+            runtime_pool: SessionPool::new("openasr-nemotron-streaming-owner", limits),
         }
     }
 }

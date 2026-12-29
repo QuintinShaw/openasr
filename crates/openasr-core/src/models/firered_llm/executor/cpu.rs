@@ -1,22 +1,20 @@
 use super::*;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::models::firered_aed::graph_config::firered_encoder_graph_config;
+use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
     CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
 };
-use crate::models::native_execution_services::{
-    current_memory_reservation_cohort_id, current_native_execution_memory_broker,
-    selection_evidence_requested,
+use crate::models::native_execution_services::session::{
+    SealedModelCache, SealedModelCacheError, SealedModelTicket,
+    acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
-    PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteBuilder,
+    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
 use crate::models::qwen::qwen_decoder_graph_config;
-use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
+use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 // Keep the BPE table under the same admission as the immutable source proof.
 // The broker accounts mapped tensor pages separately from these owned bytes.
@@ -79,32 +77,14 @@ fn ownership(reason: String) -> FireRedLlmExecutorError {
     }
 }
 
+fn cache_error(error: SealedModelCacheError) -> FireRedLlmExecutorError {
+    ownership(error.to_string())
+}
+
 fn load(preflight: &crate::GgufRuntimeSourcePreflight) -> Result<Model, FireRedLlmExecutorError> {
-    let capacity = |reason| {
-        ownership(
-            SystemMemoryOwnerError::capacity_failure("firered_llm_residency", reason).to_string(),
-        )
-    };
-    let broker = current_native_execution_memory_broker()
-        .ok_or_else(|| capacity("no injected memory broker"))?;
-    let snapshot = DeviceMemorySnapshot {
-        free_bytes: crate::host::host_available_memory_bytes()
-            .ok_or_else(|| capacity("host available memory unavailable"))?,
-        total_bytes: crate::host::host_total_memory_bytes()
-            .ok_or_else(|| capacity("host total memory unavailable"))?,
-        confidence: MemoryObservationConfidence::DeviceSnapshot,
-    };
-    let mapping = preflight.runtime_source.backing_mmap();
-    let cohort = current_memory_reservation_cohort_id();
-    let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-        broker.acquire_open_pack_weight_residency(
-            MemoryDomainKey::SystemMemory,
-            Arc::clone(&mapping),
-            snapshot,
-            cohort,
-        )
-    })
-    .map_err(ownership)?;
+    let weights =
+        acquire_sealed_pack_weight_residency(preflight.runtime_source(), "firered_llm_residency")
+            .map_err(ownership)?;
     Ok(Model {
         binding: LoadedModel {
             preflight: preflight.clone(),
@@ -114,55 +94,29 @@ fn load(preflight: &crate::GgufRuntimeSourcePreflight) -> Result<Model, FireRedL
     })
 }
 
-// A matching hash on a direct path is not proof of immutability. Only the
-// sealed store object may outlive the request as a shared CPU mapping.
 const QUALIFIED_Q4_K: &str =
     "sha256:8f42a5895c778f58c9bc9d4a03c9f3776c763b7295690f7e272f39328f8e1e93";
 
-fn qualified(source: &crate::ggml_runtime::GgmlRuntimeSource) -> bool {
-    source.trusted_store_content_id().as_deref() == Some(QUALIFIED_Q4_K)
-        && source.content_id() == QUALIFIED_Q4_K
-        && crate::content_store::default_models_root()
-            .and_then(|root| matches_sealed_generation(&root, source))
-            .is_some()
+fn qualified(source: &crate::GgmlRuntimeSource) -> bool {
+    source.content_id() == QUALIFIED_Q4_K && is_sealed_store_source(source)
 }
 
-// The caller's path may now point at a different file with identical bytes.
-// Compare the held mapping to the store object, not a reopen of that path.
-fn matches_sealed_generation(
-    root: &std::path::Path,
-    source: &crate::GgmlRuntimeSource,
-) -> Option<()> {
-    let path =
-        crate::content_store::object_path(root, source.content_id().strip_prefix("sha256:")?)
-            .ok()?;
-    let file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !metadata.permissions().readonly() {
-        return None;
-    }
-    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
-        .then_some(())
-}
-
-pub(super) fn demand(request: &GgmlAsrExecutionViewRequest) -> Option<CpuSessionDemand> {
+fn session_eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
     let runtime = request.resolved_runtime;
     let backend = runtime.backend();
     let options = &request.request_options;
-    (backend == GgmlCpuGraphBackend::Cpu
+    backend == GgmlCpuGraphBackend::Cpu
         && !options.serve_batch.enabled()
         && options.prompt.is_none()
         && options.prompt_token_ids.is_none()
         && crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_none()
         && !selection_evidence_requested()
-        && qualified(&request.runtime_source_preflight().runtime_source)
         && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
             backend,
             firered_encoder_graph_config(backend),
             qwen_decoder_graph_config(backend),
             runtime.reuse_mode(),
-        ))
-    .then(CpuSessionDemand::preparing)
+        )
 }
 
 // Capacity partitions mutable KV storage, never the process-wide pack permit.
@@ -188,7 +142,7 @@ impl Owner {
         &self,
         stage: Stage,
         job: impl FnOnce(&mut FireRedLlmUnifiedRuntimeState) -> Result<O, E> + Send + 'static,
-    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+    ) -> Result<Result<O, E>, SessionError> {
         match self {
             Self::Cpu(session) => session.run(stage, move |state| job(&mut state.graphs)),
             Self::Gpu(actor) => actor.call_mut_fallible(job),
@@ -198,31 +152,48 @@ impl Owner {
 
 pub(super) struct Cache {
     sessions: SessionPool<Key, State>,
-    models: PreparedRuntimeCache<Model>,
+    models: SealedModelCache<Model>,
 }
 
 impl Cache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
             sessions: SessionPool::new("openasr-firered-llm-cpu", limits),
-            models: PreparedRuntimeCache::default(),
+            models: SealedModelCache::default(),
         }
     }
     pub(super) fn clear(&self) {
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
     pub(super) fn evict(&self, id: &str) {
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|(key, ..)| key.content.pack_content_id == id);
-        self.models.evict_content_id(id);
     }
+    pub(super) fn demand(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+    ) -> Result<Option<(CpuSessionDemand, SealedModelTicket)>, FireRedLlmExecutorError> {
+        if !session_eligible(request) {
+            return Ok(None);
+        }
+        let source = request.runtime_source_preflight().runtime_source();
+        let ticket = self.models.ticket(source, ()).map_err(cache_error)?;
+        let qualified = qualified(source);
+        ticket.check().map_err(cache_error)?;
+        Ok(qualified.then(|| (CpuSessionDemand::preparing(), ticket)))
+    }
+
     pub(super) fn model(
         &self,
         preflight: &crate::GgufRuntimeSourcePreflight,
+        ticket: &SealedModelTicket,
+        control: &crate::TranscriptionControl,
     ) -> Result<PreparedRuntimeHandle<Model>, FireRedLlmExecutorError> {
         self.models.get_or_try_insert_with(
-            &preflight.runtime_source,
+            ticket,
+            || control.is_canceled(),
             PreparedRuntimeQuoteContext {
                 model_architecture: crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
                 metadata: &preflight.metadata,
@@ -230,7 +201,7 @@ impl Cache {
                 backend: GgmlCpuGraphBackend::Cpu,
             },
             || load(preflight),
-            || ownership("model cache unavailable".into()),
+            cache_error,
             |e| ownership(e.to_string()),
         )
     }
@@ -239,10 +210,11 @@ impl Cache {
         control: &crate::TranscriptionControl,
         runtime: ResolvedFamilyRuntimeInput,
         capacity: Qwen3AsrKvCacheCapacity,
-        model: &PreparedRuntimeHandle<Model>,
+        model: (&PreparedRuntimeHandle<Model>, &SealedModelTicket),
         encoder: FireRedAedExecutionMetadata,
         decoder: FireRedLlmDecoderMetadata,
     ) -> Result<Owner, FireRedLlmExecutorError> {
+        let (model, ticket) = model;
         let preflight = &model.binding.preflight;
         let source = &preflight.runtime_source;
         let backend = runtime.backend();
@@ -253,62 +225,65 @@ impl Cache {
             output_plan: runtime.output_plan(),
         };
         let owner = Arc::clone(model);
-        self.sessions
-            .checkout_session(
-                (
-                    key,
-                    source.strong_file_identity(),
-                    runtime.reuse_mode(),
-                    capacity.resident_positions(),
-                ),
-                SessionRequest {
-                    content_id: source.content_id(),
-                    control,
-                    cpu: Some([
-                        firered_encoder_graph_config(backend),
-                        qwen_decoder_graph_config(backend),
-                    ]),
-                    max_sessions: FIRERED_LLM_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
-                },
-                || {
-                    FireRedLlmUnifiedRuntimeState::system_memory_quote(
-                        preflight, encoder, decoder, backend,
-                    )
-                    .map_err(|reason| {
-                        FireRedLlmExecutorError::RuntimeOwnershipFailed {
-                            stage: "cpu-session",
-                            reason,
-                        }
-                    })
-                },
-                move || {
-                    Ok(State {
-                        graphs: FireRedLlmUnifiedRuntimeState::build(
-                            &owner.binding.preflight,
-                            encoder,
-                            decoder,
-                            runtime,
-                        )?,
-                        _model: owner,
-                    })
-                },
-                |state| state.graphs.retained_system_memory_bytes(),
-                |error| FireRedLlmGgmlExecutor::map_actor_error("cpu-session", error),
-            )
-            .map(Owner::Cpu)
+        let session = self.sessions.checkout_session(
+            (
+                key,
+                source.strong_file_identity(),
+                runtime.reuse_mode(),
+                capacity.resident_positions(),
+            ),
+            SessionRequest {
+                content_id: source.content_id(),
+                control,
+                cpu: Some([
+                    firered_encoder_graph_config(backend),
+                    qwen_decoder_graph_config(backend),
+                ]),
+                max_sessions: FIRERED_LLM_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
+            },
+            || {
+                ticket.check().map_err(cache_error)?;
+                FireRedLlmUnifiedRuntimeState::system_memory_quote(
+                    preflight, encoder, decoder, backend,
+                )
+                .map_err(|reason| {
+                    FireRedLlmExecutorError::RuntimeOwnershipFailed {
+                        stage: "cpu-session",
+                        reason,
+                    }
+                })
+            },
+            move || {
+                Ok(State {
+                    graphs: FireRedLlmUnifiedRuntimeState::build(
+                        &owner.binding.preflight,
+                        encoder,
+                        decoder,
+                        runtime,
+                    )?,
+                    _model: owner,
+                })
+            },
+            |state| state.graphs.retained_system_memory_bytes(),
+            |error| FireRedLlmGgmlExecutor::map_actor_error("cpu-session", error),
+        )?;
+        ticket.check().map_err(cache_error)?;
+        Ok(Owner::Cpu(session))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::models::native_execution_services::session::matches_sealed_generation;
     use crate::models::native_execution_services::{
         CandidateActivationQuoteSource, install_candidate_activation_quote,
         install_native_execution_services, run_execution_candidate_attempt,
         test_native_execution_services,
     };
 
-    fn fixture(dir: &std::path::Path, extra: usize) -> crate::GgufRuntimeSourcePreflight {
+    fn write_fixture(dir: &std::path::Path, extra: usize) -> std::path::PathBuf {
         let path = dir.join(format!("llm-{extra}.oasr"));
         let spec =
             crate::testing::TinyGgufFixtureSpec::firered_llm_oasr_v1_runtime_ready("firered2-llm")
@@ -320,7 +295,28 @@ mod tests {
                 .with_string_array_metadata("tokenizer.ggml.merges", ["t 1"])
                 .with_string_array_metadata("fixture.unused", ["x".repeat(extra)]);
         crate::testing::write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-        crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path).unwrap()
+        path
+    }
+
+    fn store_env(dir: &std::path::Path) -> crate::test_process_env::TestProcessEnvGuard {
+        crate::test_process_env::TestProcessEnvGuard::new([
+            ("OPENASR_HOME", Some(dir.into())),
+            (
+                "OPENASR_MODELS_DIR",
+                Some(dir.join("models").into_os_string()),
+            ),
+        ])
+    }
+
+    fn sealed_fixture(dir: &std::path::Path, extra: usize) -> crate::GgufRuntimeSourcePreflight {
+        let loose = write_fixture(dir, extra);
+        let pack =
+            crate::content_store::admit_file(&loose, &dir.join("models"), |_| Ok(())).unwrap();
+        let p =
+            crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&pack.object_path)
+                .unwrap();
+        assert!(is_sealed_store_source(p.runtime_source()));
+        p
     }
 
     fn cpu_candidate() -> crate::device::execution_policy::ExecutionCandidate {
@@ -339,12 +335,14 @@ mod tests {
         services: &crate::models::native_execution_services::NativeExecutionServices,
         cache: &Cache,
         p: &crate::GgufRuntimeSourcePreflight,
+        ticket: &SealedModelTicket,
     ) -> PreparedRuntimeHandle<Model> {
         let _quote = install_candidate_activation_quote(CandidateActivationQuoteSource::Declared(
             SystemMemoryAllocationQuote::new("llm-model", 1048576, 1048576).unwrap(),
         ));
-        let attempt =
-            run_execution_candidate_attempt(services, &cpu_candidate(), || cache.model(p));
+        let attempt = run_execution_candidate_attempt(services, &cpu_candidate(), || {
+            cache.model(p, ticket, &crate::TranscriptionControl::new())
+        });
         assert!(attempt.candidate_failure.is_none());
         attempt.result.unwrap()
     }
@@ -373,8 +371,8 @@ mod tests {
             held.current_strong_file_identity(),
             Some(held.strong_file_identity())
         );
-        assert!(matches_sealed_generation(&root, &current).is_some());
-        assert!(matches_sealed_generation(&root, &held).is_none());
+        assert!(matches_sealed_generation(&root, &current, id));
+        assert!(!matches_sealed_generation(&root, &held, id));
     }
 
     #[test]
@@ -401,8 +399,9 @@ mod tests {
             format!("sha256:{}", q4["sha256"].as_str().unwrap())
         );
         let tmp = tempfile::tempdir().unwrap();
-        let p = fixture(tmp.path(), 1);
-        assert!(!qualified(&p.runtime_source));
+        let path = write_fixture(tmp.path(), 1);
+        let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+        assert!(!qualified(&source));
     }
 
     #[test]
@@ -411,9 +410,12 @@ mod tests {
         let _root = install_native_execution_services(&services);
         let executor = FireRedLlmGgmlExecutor::default();
         let tmp = tempfile::tempdir().unwrap();
+        let _env = store_env(tmp.path());
         let broker = services.memory_broker();
         let charged = |extra| {
-            let p = fixture(tmp.path(), extra);
+            let p = sealed_fixture(tmp.path(), extra);
+            let ticket = executor.cpu.models.ticket(p.runtime_source(), ()).unwrap();
+            let control = crate::TranscriptionControl::new();
             let id = p.runtime_source.content_id();
             let quote = Model::system_memory_quote(
                 PreparedRuntimeQuoteContext {
@@ -425,8 +427,11 @@ mod tests {
                 id,
             )
             .unwrap();
-            let model = admitted(&services, &executor.cpu, &p);
-            assert!(Arc::ptr_eq(&model, &executor.cpu.model(&p).unwrap()));
+            let model = admitted(&services, &executor.cpu, &p, &ticket);
+            assert!(Arc::ptr_eq(
+                &model,
+                &executor.cpu.model(&p, &ticket, &control).unwrap()
+            ));
             let measured = model.retained_system_memory_bytes().unwrap();
             let binding = LoadedModel::<PackWeightResidencyHandle>::binding_bytes(
                 p.metadata(),
@@ -440,6 +445,10 @@ mod tests {
                 quote.retained_bytes.max(measured)
             );
             executor.evict_prepared_runtime_content_id(id);
+            assert!(matches!(
+                ticket.check(),
+                Err(SealedModelCacheError::Evicted)
+            ));
             assert_eq!(broker.pack_weight_residency_live_count(), 1);
             drop(model);
             assert_eq!(broker.pack_weight_residency_live_count(), 0);
@@ -455,9 +464,11 @@ mod tests {
         let services = test_native_execution_services();
         let _root = install_native_execution_services(&services);
         let tmp = tempfile::tempdir().unwrap();
-        let p = fixture(tmp.path(), 1);
+        let _env = store_env(tmp.path());
+        let p = sealed_fixture(tmp.path(), 1);
         let executor = FireRedLlmGgmlExecutor::default();
-        let model = admitted(&services, &executor.cpu, &p);
+        let ticket = executor.cpu.models.ticket(p.runtime_source(), ()).unwrap();
+        let model = admitted(&services, &executor.cpu, &p, &ticket);
         let control = crate::TranscriptionControl::new();
         let runtime = ResolvedFamilyRuntimeInput::resolve(
             Some(RequestBackendPreference::CpuOnly),
@@ -468,7 +479,7 @@ mod tests {
                 control,
                 runtime,
                 Qwen3AsrKvCacheCapacity::new(64, 128).unwrap(),
-                &model,
+                (&model, &ticket),
                 parse_firered_llm_encoder_metadata(p.metadata()).unwrap(),
                 parse_firered_llm_decoder_metadata(p.metadata()).unwrap(),
             )
@@ -515,6 +526,9 @@ mod tests {
         });
         assert!(recovered.candidate_failure.is_none());
         assert_ne!(recovered.result.unwrap(), encoder);
-        assert!(Arc::ptr_eq(&model, &executor.cpu.model(&p).unwrap()));
+        assert!(Arc::ptr_eq(
+            &model,
+            &executor.cpu.model(&p, &ticket, &control).unwrap()
+        ));
     }
 }

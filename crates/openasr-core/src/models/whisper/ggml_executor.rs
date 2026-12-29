@@ -34,15 +34,14 @@ use crate::ggml_runtime::{
     GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight, HostF16Bits,
     HostTensorBytes, RequestBackendPreference, request_backend_override,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError, call_checked_out_actor_mut_async,
-};
 use crate::models::ggml_asr_executor::{GgmlAsrCarryContext, OfflineBatching, OfflineWeightKey};
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_WHISPER_SEQ2SEQ, build_seq2seq_streaming_session,
 };
 use crate::models::native_execution_services::session::Stage;
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionError, SessionPool, SessionPoolLimits, call_session_async,
+};
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
@@ -489,24 +488,18 @@ type WhisperUnifiedPersistentSessionKey = (
     WhisperLoadedF16WeightMode,
 );
 
-type WhisperEncoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    WhisperEncoderPersistentSessionKey,
-    WhisperEncoderRuntimeActorState,
->;
-type WhisperDecoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    WhisperDecoderPersistentSessionKey,
-    WhisperDecoderRuntimeActorState,
->;
-type WhisperUnifiedRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    WhisperUnifiedPersistentSessionKey,
-    WhisperUnifiedRuntimeActorState,
->;
+type WhisperEncoderRuntimePool =
+    SessionPool<WhisperEncoderPersistentSessionKey, WhisperEncoderRuntimeActorState>;
+type WhisperDecoderRuntimePool =
+    SessionPool<WhisperDecoderPersistentSessionKey, WhisperDecoderRuntimeActorState>;
+type WhisperUnifiedRuntimePool =
+    SessionPool<WhisperUnifiedPersistentSessionKey, WhisperUnifiedRuntimeActorState>;
 type WhisperEncoderRuntimeActor =
-    PinnedRuntimeActorCheckout<WhisperEncoderPersistentSessionKey, WhisperEncoderRuntimeActorState>;
+    SessionCheckout<WhisperEncoderPersistentSessionKey, WhisperEncoderRuntimeActorState>;
 type WhisperDecoderRuntimeActor =
-    PinnedRuntimeActorCheckout<WhisperDecoderPersistentSessionKey, WhisperDecoderRuntimeActorState>;
+    SessionCheckout<WhisperDecoderPersistentSessionKey, WhisperDecoderRuntimeActorState>;
 type WhisperUnifiedRuntimeActor =
-    PinnedRuntimeActorCheckout<WhisperUnifiedPersistentSessionKey, WhisperUnifiedRuntimeActorState>;
+    SessionCheckout<WhisperUnifiedPersistentSessionKey, WhisperUnifiedRuntimeActorState>;
 
 const WHISPER_DECODER_GRAPH_RUNNER_ID: &str = "whisper-decoder-graph-ggml-v0";
 const WHISPER_ENCODER_PRELUDE_RUNNER_ID: &str = "whisper-cpu-encoder-prelude-ggml-v0";
@@ -3678,12 +3671,12 @@ impl Default for WhisperGgmlExecutor {
     fn default() -> Self {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let encoder_limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let encoder_limits = SessionPoolLimits::new(
             WHISPER_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             WHISPER_ENCODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
-        let decoder_limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let decoder_limits = SessionPoolLimits::new(
             WHISPER_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             WHISPER_DECODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
@@ -3694,16 +3687,16 @@ impl Default for WhisperGgmlExecutor {
             encoder_graph_runner: Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
             runtime_cache_by_path: PreparedRuntimeCache::default(),
             serve_batch_engines: WhisperServeBatchEngineRegistry::default(),
-            encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            encoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-whisper-encoder-owner",
                 encoder_limits,
             )),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            decoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-whisper-decoder-owner",
                 decoder_limits,
             )),
             cpu: Arc::new(cpu::Cache::new(encoder_limits)),
-            unified_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            unified_runtimes: Arc::new(SessionPool::new(
                 "openasr-whisper-unified-owner",
                 encoder_limits,
             )),
@@ -3864,10 +3857,7 @@ fn whisper_unified_runtime_enabled(
     )
 }
 
-fn map_whisper_actor_error(
-    stage: &'static str,
-    error: PinnedRuntimeActorError,
-) -> WhisperGgmlExecutorError {
+fn map_whisper_actor_error(stage: &'static str, error: SessionError) -> WhisperGgmlExecutorError {
     WhisperGgmlExecutorError::RuntimeOwnershipFailed {
         stage,
         reason: error.to_string(),
@@ -5265,7 +5255,7 @@ fn execute_whisper_with_prepared_runtime(
         allow_persistent_session_reuse,
     ) {
         let (encoder_tx, encoder_rx) = std::sync::mpsc::sync_channel(1);
-        let pending_decoder = call_checked_out_actor_mut_async(decoder_actor, move |state| {
+        let pending_decoder = call_session_async(decoder_actor, move |state| {
             decoder_job.run(state, WhisperEncoderResultDelivery::Pending(encoder_rx))
         })
         .map_err(|error| map_whisper_actor_error("decoder", error))?;

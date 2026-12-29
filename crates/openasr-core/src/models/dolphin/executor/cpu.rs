@@ -1,22 +1,20 @@
 use super::super::decoder_graph::dolphin_decoder_runner_config;
 use super::*;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgufRuntimeSourcePreflight};
 use crate::models::native_execution_services::session::{
     CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
 };
+use crate::models::native_execution_services::session::{
+    SealedModelCache, acquire_sealed_pack_weight_residency, is_sealed_store_source,
+};
 use crate::models::native_execution_services::{
-    current_execution_lane_key, current_memory_reservation_cohort_id,
-    current_native_execution_memory_broker, selection_evidence_requested,
+    current_execution_lane_key, selection_evidence_requested,
 };
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeQuoteContext,
-    SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
-use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
+use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 pub(super) type Model = LoadedModel<PackWeightResidencyHandle>;
 type Key = (
@@ -66,27 +64,8 @@ impl SystemMemoryMaterialization for DolphinRuntimeWeights {
 }
 
 fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<DolphinRuntimeWeights, String> {
-    let capacity =
-        |reason| SystemMemoryOwnerError::capacity_failure("dolphin_residency", reason).to_string();
-    let broker = current_native_execution_memory_broker()
-        .ok_or_else(|| capacity("no injected memory broker"))?;
-    let snapshot = DeviceMemorySnapshot {
-        free_bytes: crate::host::host_available_memory_bytes()
-            .ok_or_else(|| capacity("host available memory unavailable"))?,
-        total_bytes: crate::host::host_total_memory_bytes()
-            .ok_or_else(|| capacity("host total memory unavailable"))?,
-        confidence: MemoryObservationConfidence::DeviceSnapshot,
-    };
-    let mapping = preflight.runtime_source.backing_mmap();
-    let cohort = current_memory_reservation_cohort_id();
-    let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-        broker.acquire_open_pack_weight_residency(
-            MemoryDomainKey::SystemMemory,
-            Arc::clone(&mapping),
-            snapshot,
-            cohort,
-        )
-    })?;
+    let weights =
+        acquire_sealed_pack_weight_residency(preflight.runtime_source(), "dolphin_residency")?;
     let reader =
         build_runtime_tensor_reader_from_preflight(preflight).map_err(|e| e.to_string())?;
     load_table(
@@ -99,37 +78,15 @@ fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<DolphinRuntimeWeights,
     .map_err(|e| e.to_string())
 }
 
-// A digest qualifies the layout, not the lifetime of the file. Only the
-// store's sealed object may back live graph views across requests.
-fn qualified(id: &str, sealed: Option<&str>) -> bool {
-    sealed == Some(id)
-        && matches!(
-            id,
-            "sha256:8e6dac3908f96871c3b887eb13880dbf516b35946aa7ae4e0a1f142ba8a2941e"
-                | "sha256:95554064292e0e63461b07839a254bd232030809bcb1b64b1dc34aee26767eec"
-        )
+fn qualified_content_id(id: &str) -> bool {
+    matches!(
+        id,
+        "sha256:8e6dac3908f96871c3b887eb13880dbf516b35946aa7ae4e0a1f142ba8a2941e"
+            | "sha256:95554064292e0e63461b07839a254bd232030809bcb1b64b1dc34aee26767eec"
+    )
 }
 
-// The display path can have been replaced since verification. Compare the
-// held mapping's generation with the store's own object, never with a second
-// open of the caller-controlled path. No bytes from this check feed a graph.
-fn matches_sealed_generation(
-    root: &std::path::Path,
-    source: &crate::GgmlRuntimeSource,
-) -> Option<()> {
-    let path =
-        crate::content_store::object_path(root, source.content_id().strip_prefix("sha256:")?)
-            .ok()?;
-    let file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !metadata.permissions().readonly() {
-        return None;
-    }
-    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
-        .then_some(())
-}
-
-pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig; 2]> {
+fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig; 2]> {
     let runtime = request.resolved_runtime;
     let backend = runtime.backend();
     if backend != GgmlCpuGraphBackend::Cpu
@@ -140,14 +97,6 @@ pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuG
     {
         return None;
     }
-    let source = &request.runtime_source_preflight().runtime_source;
-    if !qualified(
-        source.content_id(),
-        source.trusted_store_content_id().as_deref(),
-    ) {
-        return None;
-    }
-    matches_sealed_generation(&crate::content_store::default_models_root()?, source)?;
     let encoder = DolphinEncoderRuntime::graph_config(backend);
     let decoder = dolphin_decoder_runner_config(backend);
     crate::models::graph_runtime_config::prefer_shared_cpu_owner(
@@ -161,36 +110,45 @@ pub(super) fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuG
 
 pub(super) struct CpuCache {
     sessions: SessionPool<Key, DolphinPreparedRuntimeActorState>,
-    models: PreparedRuntimeCache<DolphinRuntimeWeights>,
+    models: SealedModelCache<DolphinRuntimeWeights>,
 }
 
 impl CpuCache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
             sessions: SessionPool::new("openasr-dolphin-cpu", limits),
-            models: PreparedRuntimeCache::default(),
+            models: SealedModelCache::default(),
         }
     }
     pub(super) fn clear(&self) {
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
     pub(super) fn evict(&self, id: &str) {
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|((content, _), _, _)| content.pack_content_id == id);
-        self.models.evict_content_id(id);
     }
     pub(super) fn checkout(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        configs: [GgmlCpuGraphConfig; 2],
-    ) -> Result<Lease, String> {
-        let _demand = CpuSessionDemand::preparing();
+    ) -> Result<Option<Lease>, String> {
+        let Some(configs) = configs(request) else {
+            return Ok(None);
+        };
         let proof = request.runtime_source_preflight();
-        let source = &proof.runtime_source;
+        let source = proof.runtime_source();
+        let ticket = self.models.ticket(source, ()).map_err(|e| e.to_string())?;
+        let qualified = qualified_content_id(source.content_id()) && is_sealed_store_source(source);
+        ticket.check().map_err(|e| e.to_string())?;
+        if !qualified {
+            return Ok(None);
+        }
+        let _demand = CpuSessionDemand::preparing();
         let backend = request.resolved_runtime.backend();
         let weights = self.models.get_or_try_insert_with(
-            source,
+            &ticket,
+            || request.execution_context.control.is_canceled(),
             PreparedRuntimeQuoteContext {
                 model_architecture: request.selected_family.model_architecture,
                 metadata: &proof.metadata,
@@ -198,7 +156,7 @@ impl CpuCache {
                 backend,
             },
             || load(proof),
-            || "dolphin model cache poisoned".to_string(),
+            |e| e.to_string(),
             |e| e.to_string(),
         )?;
         let key = (
@@ -208,7 +166,7 @@ impl CpuCache {
         let content_id = source.content_id();
         let build_weights = Arc::clone(&weights);
         let metadata = Arc::clone(&proof.metadata);
-        self.sessions.checkout_session(
+        let session = self.sessions.checkout_session(
             (
                 key,
                 source.strong_file_identity(),
@@ -220,7 +178,10 @@ impl CpuCache {
                 cpu: Some(configs),
                 max_sessions: DOLPHIN_RUNTIME_MAX_INSTANCES_PER_KEY,
             },
-            || DolphinPreparedRuntime::quote(&weights, &proof.metadata, content_id),
+            || {
+                ticket.check().map_err(|e| e.to_string())?;
+                DolphinPreparedRuntime::quote(&weights, &proof.metadata, content_id)
+            },
             move || {
                 Ok(DolphinPreparedRuntimeActorState {
                     runtime: build_dolphin_prepared_runtime(&build_weights, &metadata, backend)?,
@@ -229,7 +190,9 @@ impl CpuCache {
             },
             |state| state.runtime.retained_system_memory_bytes(),
             |e| e.to_string(),
-        )
+        )?;
+        ticket.check().map_err(|e| e.to_string())?;
+        Ok(Some(session))
     }
 }
 
@@ -248,9 +211,9 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
     };
     let _guard = install_native_execution_services(&services);
     let _group = install_activation_reservation_context(Some(ActivationReservationContext::mint()));
-    let broker = current_native_execution_memory_broker().unwrap();
+    let broker = services.memory_broker();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("views.gguf");
+    let path = dir.path().join("views.oasr");
     let matrix = |name: &str| GgufWriteTensor {
         name: name.into(),
         dims: vec![3, 8],
@@ -276,13 +239,22 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
         ],
     )
     .unwrap();
-    let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+    let root = dir.path().join("models");
+    let _env = crate::test_process_env::TestProcessEnvGuard::new([
+        ("OPENASR_HOME", Some(dir.path().into())),
+        ("OPENASR_MODELS_DIR", Some(root.clone().into_os_string())),
+    ]);
+    let pack = crate::content_store::admit_file(&path, &root, |_| Ok(())).unwrap();
+    let source = crate::validate_ggml_runtime_source_path(&pack.object_path).unwrap();
+    assert!(is_sealed_store_source(&source));
     let proof = GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
-    let cache = PreparedRuntimeCache::<DolphinRuntimeWeights>::default();
+    let cache = SealedModelCache::<DolphinRuntimeWeights>::default();
     let get = || {
+        let ticket = cache.ticket(&source, ()).unwrap();
         cache
             .get_or_try_insert_with(
-                &source,
+                &ticket,
+                || false,
                 PreparedRuntimeQuoteContext {
                     metadata: &proof.metadata,
                     tensor_index: &proof.tensor_index,
@@ -290,7 +262,7 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
                     backend: GgmlCpuGraphBackend::Cpu,
                 },
                 || load(&proof),
-                || "poisoned".into(),
+                |e| e.to_string(),
                 |e| e.to_string(),
             )
             .unwrap()
@@ -301,7 +273,7 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
     assert!(a.tensor("decoder.embed.0.weight").is_none());
     assert!(a.committed_requested_bytes() >= a.retained_system_memory_bytes().unwrap() + 2048);
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
-    cache.evict_content_id(source.content_id());
+    drop(cache.evict(source.content_id()));
     drop(a);
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
     let head = DolphinCtcHeadRuntime::new(&**b, 8, 3, GgmlCpuGraphBackend::Cpu).unwrap();
@@ -313,7 +285,9 @@ fn mapped_sessions_share_one_charge_and_pin_the_proof_through_eviction() {
 #[cfg(all(test, unix))]
 #[test]
 fn replacing_a_path_with_the_sealed_object_does_not_authorize_the_old_mapping() {
+    use crate::models::native_execution_services::session::matches_sealed_generation;
     use std::fs;
+
     let dir = tempfile::tempdir().unwrap();
     let direct = dir.path().join("direct.oasr");
     fs::write(&direct, b"GGUFsame bytes").unwrap();
@@ -334,8 +308,8 @@ fn replacing_a_path_with_the_sealed_object_does_not_authorize_the_old_mapping() 
         held.current_strong_file_identity(),
         Some(held.strong_file_identity())
     );
-    assert!(matches_sealed_generation(&root, &current).is_some());
-    assert!(matches_sealed_generation(&root, &held).is_none());
+    assert!(matches_sealed_generation(&root, &current, id));
+    assert!(!matches_sealed_generation(&root, &held, id));
 }
 
 #[cfg(test)]
@@ -351,9 +325,7 @@ fn only_sealed_qualified_multilingual_small_packs_use_views() {
         for pack in model["quants"].as_array().unwrap() {
             let hash = pack["sha256"].as_str().unwrap();
             let id = format!("sha256:{hash}");
-            assert!(!qualified(&id, None));
-            assert!(!qualified(&id, Some(hash)));
-            if qualified(&id, Some(&id)) {
+            if qualified_content_id(&id) {
                 assert_eq!(model["id"], "dolphin-small");
                 accepted.push(pack["quant"].as_str().unwrap());
             }

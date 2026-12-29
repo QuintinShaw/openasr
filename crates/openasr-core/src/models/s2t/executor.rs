@@ -23,9 +23,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlLoadedTensor, GgufMetadata, GgufRuntimeSourcePreflight,
     GgufTensorMetadata,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPoolLimits, PinnedRuntimeActorError,
-};
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStateContract, GgmlAsrDecoderStatePlanningError,
     GgmlAsrDecoderStatePlanningInput, GgmlAsrDecoderStateStreamContract, GgmlAsrExecutionError,
@@ -36,7 +33,8 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, StreamingPartialTuning,
     build_seq2seq_streaming_session,
 };
-use crate::models::native_execution_services::session::pool::{SessionCheckout, SessionPool};
+use crate::models::native_execution_services::session::{SessionCheckout, SessionPool};
+use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_contract::required_u64_scalar;
@@ -120,7 +118,7 @@ enum S2tExecutorError {
     #[error(transparent)]
     Decoder(#[from] S2tDecoderError),
     #[error(transparent)]
-    Actor(#[from] PinnedRuntimeActorError),
+    Actor(#[from] SessionError),
     #[error(transparent)]
     Canceled(Seq2SeqGreedyDecodeError),
 }
@@ -536,7 +534,7 @@ impl Default for S2tGgmlExecutor {
             cpu_sessions: Arc::new(CpuSessions::default()),
             runtime_pool: Arc::new(RuntimePool::new(
                 "openasr-s2t-runtime-owner",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                SessionPoolLimits::new(
                     4,
                     crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                     2,

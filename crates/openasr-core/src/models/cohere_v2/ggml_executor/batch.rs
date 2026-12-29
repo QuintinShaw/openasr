@@ -6,10 +6,10 @@ use super::{
     graph_error, prepare_decoder,
 };
 use crate::api::backend::TranscriptionControl;
-use crate::models::admitted_pinned_runtime_actor_pool::call_checked_out_actor_mut_fallible_async;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
 };
+use crate::models::native_execution_services::session::call_session_fallible_async;
 use crate::models::native_execution_services::{
     ExecutionLaneKey, NativeExecutionContext, install_native_execution_context,
 };
@@ -186,10 +186,8 @@ impl PendingSlices {
         drop(pending);
 
         let checkout = pool.checkout(preflight, lane)?;
-        let task = call_checked_out_actor_mut_fallible_async(checkout, move |owner| {
-            batch.run(owner, first)
-        })
-        .map_err(fail)?;
+        let task = call_session_fallible_async(checkout, move |owner| batch.run(owner, first))
+            .map_err(fail)?;
         local.with_owner(|decoder| decode(decoder), || task.join().map_err(fail)?)
     }
 }

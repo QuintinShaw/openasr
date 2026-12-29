@@ -36,10 +36,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlNativeGqaCapability, RequestBackendPreference,
     ResolvedFamilyRuntimeInput, request_backend_override,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -54,6 +50,9 @@ use crate::models::ggml_asr_executor::{
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
+};
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
@@ -110,9 +109,9 @@ type FireRedLlmDecoderCacheKey = (
 );
 
 type FireRedLlmDecoderRuntimePool =
-    AdmittedPinnedRuntimeActorCheckoutPool<FireRedLlmDecoderCacheKey, FireRedLlmDecoderRuntime>;
+    SessionPool<FireRedLlmDecoderCacheKey, FireRedLlmDecoderRuntime>;
 type FireRedLlmDecoderRuntimeActor =
-    PinnedRuntimeActorCheckout<FireRedLlmDecoderCacheKey, FireRedLlmDecoderRuntime>;
+    SessionCheckout<FireRedLlmDecoderCacheKey, FireRedLlmDecoderRuntime>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FireRedLlmUnifiedRuntimeCacheKey {
@@ -170,12 +169,10 @@ fn firered_llm_unified_runtime_system_memory_shape(
     Ok((peak, retained))
 }
 
-type FireRedLlmUnifiedRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FireRedLlmUnifiedRuntimeCacheKey,
-    FireRedLlmUnifiedRuntimeState,
->;
+type FireRedLlmUnifiedRuntimePool =
+    SessionPool<FireRedLlmUnifiedRuntimeCacheKey, FireRedLlmUnifiedRuntimeState>;
 type FireRedLlmUnifiedRuntimeActor =
-    PinnedRuntimeActorCheckout<FireRedLlmUnifiedRuntimeCacheKey, FireRedLlmUnifiedRuntimeState>;
+    SessionCheckout<FireRedLlmUnifiedRuntimeCacheKey, FireRedLlmUnifiedRuntimeState>;
 
 impl FireRedLlmUnifiedRuntimeState {
     fn build(
@@ -520,23 +517,23 @@ impl Default for FireRedLlmGgmlExecutor {
     fn default() -> Self {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let split_limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let split_limits = SessionPoolLimits::new(
             FIRERED_LLM_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             FIRERED_LLM_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
-        let unified_limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let unified_limits = SessionPoolLimits::new(
             FIRERED_LLM_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             FIRERED_LLM_UNIFIED_GPU_MAX_INSTANCES_PER_KEY,
         );
         Self {
             cpu: Arc::new(cpu::Cache::new(split_limits)),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            decoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-firered-llm-decoder-owner",
                 split_limits,
             )),
-            unified_gpu_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            unified_gpu_runtimes: Arc::new(SessionPool::new(
                 "openasr-firered-llm-unified-gpu-owner",
                 unified_limits,
             )),
@@ -602,10 +599,7 @@ fn run_firered_llm_decode_with_runtime(
 }
 
 impl FireRedLlmGgmlExecutor {
-    fn map_actor_error(
-        stage: &'static str,
-        error: PinnedRuntimeActorError,
-    ) -> FireRedLlmExecutorError {
+    fn map_actor_error(stage: &'static str, error: SessionError) -> FireRedLlmExecutorError {
         FireRedLlmExecutorError::DecoderFailed {
             reason: format!("{stage} runtime ownership failed: {error}"),
         }
@@ -816,15 +810,21 @@ impl FireRedLlmGgmlExecutor {
                     reason: error.to_string(),
                 }
             })?;
-        let demand = allow_unified_runtime
-            .then(|| cpu::demand(request))
-            .flatten();
-        let model = demand
-            .as_ref()
-            .map(|_| self.cpu.model(preflight))
-            .transpose()?;
+        let cpu = if allow_unified_runtime {
+            self.cpu.demand(request)?
+        } else {
+            None
+        };
+        let (demand, model) = if let Some((demand, ticket)) = cpu {
+            let model = self
+                .cpu
+                .model(preflight, &ticket, &request.execution_context.control)?;
+            (Some(demand), Some((model, ticket)))
+        } else {
+            (None, None)
+        };
         let tokenizer = match &model {
-            Some(model) => Arc::clone(&model.tokenizer),
+            Some((model, _)) => Arc::clone(&model.tokenizer),
             None => cpu::tokenizer(preflight)?,
         };
 
@@ -879,12 +879,12 @@ impl FireRedLlmGgmlExecutor {
             .map_err(|source| FireRedLlmExecutorError::DecoderStateCapacity { source })
         };
         let capacity = model.as_ref().map(|_| planned_capacity()).transpose()?;
-        let unified = if let (Some(model), Some(capacity)) = (&model, capacity) {
+        let unified = if let (Some((model, ticket)), Some(capacity)) = (&model, capacity) {
             Some(self.cpu.checkout(
                 &request.execution_context.control,
                 request.resolved_runtime,
                 capacity,
-                model,
+                (model, ticket),
                 encoder_metadata,
                 decoder_metadata,
             )?)

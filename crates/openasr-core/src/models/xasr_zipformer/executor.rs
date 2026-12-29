@@ -15,8 +15,9 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
 };
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
+use crate::models::native_execution_services::session::is_sealed_store_source;
 
-use super::cpu_session::{CpuSessions, is_sealed};
+use super::cpu_session::CpuSessions;
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XASR_SAMPLE_RATE_HZ};
 use super::runtime::{
     XasrRuntimeActorPool, XasrZipformerPreparedRuntime, checkout_prepared_runtime,
@@ -229,11 +230,13 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
             .ok_or_else(|| {
                 fail("xasr request is missing its candidate-resolved execution lane".to_string())
             })?;
-        let snapshot = self.cpu_sessions.snapshot(preflight.runtime_source());
-        let sealed = is_sealed(preflight.runtime_source());
+        let (sealed, ticket) = self
+            .cpu_sessions
+            .qualify(preflight.runtime_source())
+            .map_err(fail)?;
         let output = if let Some(output) = self
             .cpu_sessions
-            .transcribe(request, execution_lane, sealed, snapshot)
+            .transcribe(request, execution_lane, sealed, &ticket)
             .map_err(fail)?
         {
             output
@@ -306,7 +309,7 @@ impl GgmlAsrStreamingExecutor for XasrZipformerGgmlExecutor {
 
         let preflight = request.runtime_source_preflight();
         let runtime = checkout_prepared_runtime(
-            self.legacy_pool(is_sealed(preflight.runtime_source())),
+            self.legacy_pool(is_sealed_store_source(preflight.runtime_source())),
             preflight,
             request.resolved_runtime.backend(),
             &request.execution_lane,

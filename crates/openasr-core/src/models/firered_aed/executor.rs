@@ -40,10 +40,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlDecodeReuseMode, GgufRuntimeSourcePreflight,
     RequestBackendPreference, ResolvedFamilyRuntimeInput, request_backend_override,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::device_greedy_token::{
     DeviceGreedyStepOutputMode, device_greedy_step_output_mode_for_resolved_runtime,
 };
@@ -55,6 +51,9 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, StreamingPartialTuning,
     build_seq2seq_streaming_session,
+};
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
@@ -136,24 +135,18 @@ impl FireRedAedRuntimeOwnerCacheKey {
     }
 }
 
-type FireRedAedEncoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FireRedAedEncoderRuntimeCacheKey,
-    FireRedEncoderGraphRuntime,
->;
-type FireRedAedDecoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FireRedAedDecoderRuntimeCacheKey,
-    FireRedDecoderGraphRuntime,
->;
-type FireRedAedRuntimeOwnerPool = AdmittedPinnedRuntimeActorCheckoutPool<
-    FireRedAedRuntimeOwnerCacheKey,
-    FireRedAedRuntimeOwnerState,
->;
+type FireRedAedEncoderRuntimePool =
+    SessionPool<FireRedAedEncoderRuntimeCacheKey, FireRedEncoderGraphRuntime>;
+type FireRedAedDecoderRuntimePool =
+    SessionPool<FireRedAedDecoderRuntimeCacheKey, FireRedDecoderGraphRuntime>;
+type FireRedAedRuntimeOwnerPool =
+    SessionPool<FireRedAedRuntimeOwnerCacheKey, FireRedAedRuntimeOwnerState>;
 type FireRedAedEncoderRuntime =
-    PinnedRuntimeActorCheckout<FireRedAedEncoderRuntimeCacheKey, FireRedEncoderGraphRuntime>;
+    SessionCheckout<FireRedAedEncoderRuntimeCacheKey, FireRedEncoderGraphRuntime>;
 type FireRedAedDecoderRuntime =
-    PinnedRuntimeActorCheckout<FireRedAedDecoderRuntimeCacheKey, FireRedDecoderGraphRuntime>;
+    SessionCheckout<FireRedAedDecoderRuntimeCacheKey, FireRedDecoderGraphRuntime>;
 type FireRedAedRuntimeOwner =
-    PinnedRuntimeActorCheckout<FireRedAedRuntimeOwnerCacheKey, FireRedAedRuntimeOwnerState>;
+    SessionCheckout<FireRedAedRuntimeOwnerCacheKey, FireRedAedRuntimeOwnerState>;
 
 enum UnifiedRuntime {
     Cpu(cpu::Lease),
@@ -165,7 +158,7 @@ impl UnifiedRuntime {
         &self,
         stage: Stage,
         op: impl FnOnce(&mut FireRedAedRuntimeOwnerState) -> Result<O, E> + Send + 'static,
-    ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
+    ) -> Result<Result<O, E>, SessionError> {
         match self {
             Self::Cpu(session) => session.run(stage, move |state| op(&mut state.graphs)),
             Self::Gpu(actor) => actor.call_mut_fallible(op),
@@ -297,22 +290,22 @@ impl Default for FireRedAedGgmlExecutor {
     fn default() -> Self {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let limits = SessionPoolLimits::new(
             FIRERED_AED_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             FIRERED_AED_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
         Self {
             cpu: Arc::new(cpu::CpuCache::new(limits)),
-            encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            encoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-firered-aed-encoder-owner",
                 limits,
             )),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            decoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-firered-aed-decoder-owner",
                 limits,
             )),
-            unified_gpu_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            unified_gpu_runtimes: Arc::new(SessionPool::new(
                 "openasr-firered-aed-unified-gpu-owner",
                 limits,
             )),
@@ -510,10 +503,7 @@ fn unified_runtime_owner_enabled(
 }
 
 impl FireRedAedGgmlExecutor {
-    fn map_actor_error(
-        stage: &'static str,
-        error: PinnedRuntimeActorError,
-    ) -> FireRedAedExecutorError {
+    fn map_actor_error(stage: &'static str, error: SessionError) -> FireRedAedExecutorError {
         FireRedAedExecutorError::RuntimeOwnershipFailed {
             stage,
             reason: error.to_string(),
@@ -841,7 +831,14 @@ impl FireRedAedGgmlExecutor {
                     reason: error.to_string(),
                 }
             })?;
-        let demand = offline.then(|| cpu::demand(request)).flatten();
+        let ticket = if offline {
+            self.cpu.ticket(request)?
+        } else {
+            None
+        };
+        let demand = ticket.as_ref().map(|_| {
+            crate::models::native_execution_services::session::CpuSessionDemand::preparing()
+        });
         let tokens = preflight
             .metadata
             .get_string_array(TOKENIZER_TOKENS_KEY)
@@ -925,9 +922,10 @@ impl FireRedAedGgmlExecutor {
         let backend = resolved_runtime.backend();
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
-        let unified = if demand.is_some() {
+        let unified = if let Some(ticket) = ticket.as_ref() {
             Some(UnifiedRuntime::Cpu(self.cpu.checkout(
                 request,
+                ticket,
                 metadata,
                 decoder_state,
             )?))
@@ -1218,13 +1216,13 @@ mod tests {
         }
     }
 
-    type TestRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<String, TestPinnedRuntime>;
-    type TestRuntimeCheckout = PinnedRuntimeActorCheckout<String, TestPinnedRuntime>;
+    type TestRuntimePool = SessionPool<String, TestPinnedRuntime>;
+    type TestRuntimeCheckout = SessionCheckout<String, TestPinnedRuntime>;
 
     fn test_runtime_pool() -> TestRuntimePool {
-        AdmittedPinnedRuntimeActorCheckoutPool::new(
+        SessionPool::new(
             "firered-aed-runtime-owner-test",
-            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+            SessionPoolLimits::new(
                 FIRERED_AED_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
                 1_024,
                 FIRERED_AED_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,

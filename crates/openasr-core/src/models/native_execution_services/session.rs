@@ -17,7 +17,7 @@ use super::super::graph_runtime_config::{
     request_inference_threads_override,
 };
 use crate::ggml_runtime::{GgmlCpuGraphConfig, GgufRuntimeSourcePreflight};
-use crate::models::admitted_pinned_runtime_actor_pool::PinnedRuntimeActorError;
+use std::fmt;
 
 /// A path digest alone cannot authorize caching a replaced mapping.
 pub(crate) fn is_sealed_store_source(source: &crate::GgmlRuntimeSource) -> bool {
@@ -93,10 +93,86 @@ impl<W> std::ops::Deref for LoadedModel<W> {
 }
 
 pub(crate) use cache::*;
-// The pilot uses pool::SessionPool. Keep the original type identity for
-// callers which still mix CPU and direct checkouts until their migration.
-pub(crate) use crate::models::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPool as SessionPool;
-use crate::models::admitted_pinned_runtime_actor_pool::PinnedRuntimeActorCheckout as SessionCheckout;
+pub(crate) use pool::*;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionError {
+    CachePoisoned,
+    PoolFailure { reason: String },
+    WorkerSpawnFailed { reason: String },
+    BuildPanicked { message: String },
+    OperationPanicked { message: String },
+    ReentrantCall,
+    WorkerTerminated,
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CachePoisoned => write!(f, "pinned runtime actor cache lock poisoned"),
+            Self::PoolFailure { reason } => {
+                write!(f, "pinned runtime actor checkout pool failed: {reason}")
+            }
+            Self::WorkerSpawnFailed { reason } => {
+                write!(f, "pinned runtime actor worker spawn failed: {reason}")
+            }
+            Self::BuildPanicked { message } => {
+                write!(f, "pinned runtime actor build panicked: {message}")
+            }
+            Self::OperationPanicked { message } => {
+                write!(f, "pinned runtime actor operation panicked: {message}")
+            }
+            Self::ReentrantCall => write!(
+                f,
+                "pinned runtime actor cannot synchronously call itself from its owner thread"
+            ),
+            Self::WorkerTerminated => write!(f, "pinned runtime actor worker terminated"),
+        }
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SharedSessionPoolLimits {
+    pub(crate) max_entries: usize,
+    pub(crate) max_committed_requested_bytes: u64,
+}
+
+impl SharedSessionPoolLimits {
+    pub(crate) const fn new(max_entries: usize, max_committed_requested_bytes: u64) -> Self {
+        Self {
+            max_entries,
+            max_committed_requested_bytes,
+        }
+    }
+}
+
+/// Limits for families that need more than one mutable runtime for the same
+/// content/lane key. `max_instances_per_key` bounds active plus idle actors;
+/// callers beyond that bound wait for an exclusive checkout rather than
+/// serializing all inference calls through one actor or starting an unbounded
+/// build storm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionPoolLimits {
+    pub(crate) max_idle_entries: usize,
+    pub(crate) max_idle_committed_requested_bytes: u64,
+    pub(crate) max_instances_per_key: usize,
+}
+
+impl SessionPoolLimits {
+    pub(crate) const fn new(
+        max_idle_entries: usize,
+        max_idle_committed_requested_bytes: u64,
+        max_instances_per_key: usize,
+    ) -> Self {
+        Self {
+            max_idle_entries,
+            max_idle_committed_requested_bytes,
+            max_instances_per_key,
+        }
+    }
+}
 
 #[derive(Default)]
 struct Usage {
@@ -174,7 +250,7 @@ impl ProcessCpuThreadBudget {
         max_sessions: usize,
         requested: usize,
         canceled: impl Fn() -> bool,
-    ) -> Result<CpuSessionPermit<'a>, PinnedRuntimeActorError> {
+    ) -> Result<CpuSessionPermit<'a>, SessionError> {
         let mut usage = self
             .usage
             .lock()
@@ -199,7 +275,7 @@ impl ProcessCpuThreadBudget {
             if canceled() {
                 usage.queue.retain(|queued| queued.id != id);
                 self.wake.notify_all();
-                return Err(PinnedRuntimeActorError::PoolFailure {
+                return Err(SessionError::PoolFailure {
                     reason: "transcription canceled waiting for CPU session".into(),
                 });
             }
@@ -320,7 +396,7 @@ impl CpuSessionPermit<'static> {
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
         control: &crate::TranscriptionControl,
-    ) -> Result<Self, PinnedRuntimeActorError> {
+    ) -> Result<Self, SessionError> {
         let budget = ProcessCpuThreadBudget::process();
         let requested = request_inference_threads_override().unwrap_or_else(|| {
             if super::super::graph_runtime_config::linux_x86_openmp()
@@ -395,9 +471,9 @@ fn allocate_session<R, E>(
     quote: SystemMemoryAllocationQuote,
     build: impl FnOnce() -> Result<R, E>,
     measure: fn(&R) -> Result<u64, String>,
-    map: fn(PinnedRuntimeActorError) -> E,
+    map: fn(SessionError) -> E,
 ) -> Result<SystemMemoryOwner<R>, E> {
-    let failure = |reason| map(PinnedRuntimeActorError::PoolFailure { reason });
+    let failure = |reason| map(SessionError::PoolFailure { reason });
     SystemMemoryOwner::try_allocate_transaction(quote, || {
         let state = build()?;
         let actual = measure(&state).map_err(failure)?;
@@ -409,88 +485,76 @@ fn allocate_session<R, E>(
     })
 }
 
-macro_rules! session_api {
-    () => {
-        pub(crate) struct Session<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
-            // Return (or synchronously retire) the checkout before reopening the slot.
-            actor: SessionCheckout<K, R>,
-            cpu: Option<(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2])>,
-        }
-
-        impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
-            pub(crate) fn checkout_session<E: Send + 'static>(
-                &self,
-                key: K,
-                request: SessionRequest<'_>,
-                quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
-                build: impl FnOnce() -> Result<R, E> + Send + 'static,
-                measure: fn(&R) -> Result<u64, String>,
-                map: fn(PinnedRuntimeActorError) -> E,
-            ) -> Result<Session<K, R>, E> {
-                let SessionRequest {
-                    content_id,
-                    control,
-                    cpu,
-                    max_sessions,
-                } = request;
-                let cpu = cpu
-                    .map(|[encoder, decoder]| {
-                        CpuSessionPermit::acquire(
-                            content_id,
-                            max_sessions,
-                            encoder,
-                            decoder,
-                            control,
-                        )
-                        .map(|permit| (permit, [encoder, decoder]))
-                        .map_err(map)
-                    })
-                    .transpose()?;
-                let actor = self.checkout_or_try_build_with(
-                    key,
-                    || {
-                        // Only a cold owner needs a construction quote. The pool
-                        // limits retained state; the broker also admits build scratch.
-                        let quote = quote()?;
-                        Ok((quote.retained_bytes, quote))
-                    },
-                    move |quote| {
-                        $crate::models::native_execution_services::session::allocate_session(
-                            quote, build, measure, map,
-                        )
-                    },
-                    map,
-                )?;
-                Ok(Session { actor, cpu })
-            }
-        }
-
-        impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
-            pub(crate) fn run<O: Send + 'static, E: Send + 'static>(
-                &self,
-                stage: Stage,
-                op: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
-            ) -> Result<Result<O, E>, PinnedRuntimeActorError> {
-                let _threads = self
-                    .cpu
-                    .as_ref()
-                    .map(|(permit, configs)| permit.stage(stage, configs));
-                let result = self.actor.call_mut_fallible(op);
-                if !matches!(result, Ok(Ok(_))) {
-                    self.actor.join_if_terminated();
-                }
-                result
-            }
-        }
-    };
+pub(crate) struct Session<K: Clone + Eq + Hash + Send + 'static, R: 'static> {
+    // Return (or synchronously retire) the checkout before reopening the slot.
+    checkout: SessionCheckout<K, R>,
+    cpu: Option<(CpuSessionPermit<'static>, [GgmlCpuGraphConfig; 2])>,
 }
-session_api!();
+
+impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
+    pub(crate) fn checkout_session<E: Send + 'static>(
+        &self,
+        key: K,
+        request: SessionRequest<'_>,
+        quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
+        build: impl FnOnce() -> Result<R, E> + Send + 'static,
+        measure: fn(&R) -> Result<u64, String>,
+        map: fn(SessionError) -> E,
+    ) -> Result<Session<K, R>, E> {
+        let SessionRequest {
+            content_id,
+            control,
+            cpu,
+            max_sessions,
+        } = request;
+        let cpu = cpu
+            .map(|[encoder, decoder]| {
+                CpuSessionPermit::acquire(content_id, max_sessions, encoder, decoder, control)
+                    .map(|permit| (permit, [encoder, decoder]))
+                    .map_err(map)
+            })
+            .transpose()?;
+        // A direct executor caller can supply a control without an enclosing
+        // backend job scope. Keep the pool wait and cold build cancelable too.
+        let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
+            .is_none()
+            .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()));
+        let checkout = self.checkout_or_try_build_with(
+            key,
+            || {
+                // Only a cold owner needs a construction quote. The pool
+                // limits retained state; the broker also admits build scratch.
+                let quote = quote()?;
+                Ok((quote.retained_bytes, quote))
+            },
+            move |quote| allocate_session(quote, build, measure, map),
+            map,
+        )?;
+        Ok(Session { checkout, cpu })
+    }
+}
+
+impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
+    pub(crate) fn run<O: Send + 'static, E: Send + 'static>(
+        &self,
+        stage: Stage,
+        op: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
+    ) -> Result<Result<O, E>, SessionError> {
+        let _threads = self
+            .cpu
+            .as_ref()
+            .map(|(permit, configs)| permit.stage(stage, configs));
+        let result = self.checkout.call_mut_fallible(op);
+        if !matches!(result, Ok(Ok(_))) {
+            self.checkout.join_if_terminated();
+        }
+        result
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::pool::SessionPool;
     use super::*;
-    use crate::models::admitted_pinned_runtime_actor_pool::AdmittedPinnedRuntimeActorCheckoutPoolLimits;
     use crate::models::native_execution_services::{
         install_native_execution_services, test_native_execution_services,
     };
@@ -772,10 +836,7 @@ mod tests {
             let services = test_native_execution_services();
             let _root = install_native_execution_services(&services);
             let journal = super::super::ExecutionCacheJournalScope::begin();
-            let pool = SessionPool::new(
-                "journal-session-test",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(2, 1024, 1),
-            );
+            let pool = SessionPool::new("journal-session-test", SessionPoolLimits::new(2, 1024, 1));
             let session = pool
                 .checkout_session(
                     32usize,
@@ -825,10 +886,7 @@ mod tests {
     fn one_owner_runs_both_stages_and_rebuilds_only_the_poisoned_session() {
         let services = test_native_execution_services();
         let _root = install_native_execution_services(&services);
-        let pool = SessionPool::new(
-            "session-test",
-            AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(2, 1024, 1),
-        );
+        let pool = SessionPool::new("session-test", SessionPoolLimits::new(2, 1024, 1));
         let control = crate::TranscriptionControl::new();
         let config = GgmlCpuGraphConfig::conservative_default();
         let model = Arc::new(AtomicUsize::new(0));
@@ -883,12 +941,7 @@ mod tests {
     }
 }
 
-pub(crate) mod pool {
-    use super::{
-        CpuSessionPermit, GgmlCpuGraphConfig, PinnedRuntimeActorError, SessionRequest, Stage,
-        SystemMemoryAllocationQuote,
-    };
-    session_api!();
+mod pool {
     use std::collections::{HashMap, VecDeque};
     use std::hash::{DefaultHasher, Hash, Hasher};
     use std::panic::{self, AssertUnwindSafe};
@@ -897,13 +950,12 @@ pub(crate) mod pool {
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
+    use super::{
+        SessionError as Error, SessionPoolLimits as Limits, SharedSessionPoolLimits as SharedLimits,
+    };
     use crate::ggml_runtime::{InheritedJobCancelGuard, thread_job_cancel_flag};
     use crate::models::admitted_host_object_cache::{
         AdmittedHostObjectCacheLimits, SingleFlightWeightedCache, SingleFlightWeightedLookup,
-    };
-    use crate::models::admitted_pinned_runtime_actor_pool::{
-        AdmittedPinnedRuntimeActorCheckoutPoolLimits as Limits,
-        AdmittedPinnedRuntimeActorPoolLimits as SharedLimits, PinnedRuntimeActorError as Error,
     };
     use crate::models::native_execution_services::{
         ExecutionCacheAttemptId, NativeExecutionContextGuard, current_execution_cache_attempt_id,
@@ -1547,7 +1599,7 @@ pub(crate) mod pool {
         }
     }
 
-    pub(crate) fn call_checked_out_actor_mut_async<K, R, O>(
+    pub(crate) fn call_session_async<K, R, O>(
         checkout: SessionCheckout<K, R>,
         operation: impl FnOnce(&mut R) -> O + Send + 'static,
     ) -> Result<SessionCall<K, R, O>, Error>
@@ -1560,7 +1612,7 @@ pub(crate) mod pool {
         Ok(SessionCall { reply, checkout })
     }
 
-    pub(crate) fn call_checked_out_actor_mut_fallible_async<K, R, O, E>(
+    pub(crate) fn call_session_fallible_async<K, R, O, E>(
         checkout: SessionCheckout<K, R>,
         operation: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
     ) -> Result<SessionCall<K, R, Result<O, E>>, Error>
@@ -1771,7 +1823,7 @@ pub(crate) mod pool {
                         .contains("private-owner-key")
                 );
                 let (release, wait) = mpsc::channel();
-                let task = call_checked_out_actor_mut_fallible_async(worker, move |runtime| {
+                let task = call_session_fallible_async(worker, move |runtime| {
                     assert_eq!(runtime.0.as_ref(), &thread::current().id());
                     wait.recv().unwrap();
                     if thread_job_cancel_requested() {
@@ -1962,7 +2014,7 @@ pub(crate) mod pool {
                     )
                     .unwrap();
                 let _threads = install_request_inference_threads_override(Some(3));
-                call_checked_out_actor_mut_async(first, move |grant| {
+                call_session_async(first, move |grant| {
                     wait.recv_timeout(Duration::from_secs(5)).unwrap();
                     (
                         **grant,
@@ -1987,6 +2039,46 @@ pub(crate) mod pool {
             );
             drop((second, warm));
             assert_eq!(pool.usage_for_test(), (2, 64));
+        }
+
+        #[test]
+        fn shared_rollback_detaches_only_the_worker_used_by_this_attempt() {
+            use crate::models::native_execution_services::ExecutionCacheJournalScope;
+            let services = test_native_execution_services();
+            let _root = install_native_execution_services(&services);
+            let pool = SharedSessionPool::new("shared", SharedLimits::new(1, 32));
+            let get = || {
+                pool.get_or_try_insert_with(
+                    "key",
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            thread::current().id(),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+                .unwrap()
+            };
+            let first = get();
+            let id = first.call_mut(|id| *id).unwrap();
+            let journal = ExecutionCacheJournalScope::begin();
+            assert_eq!(get().call_mut(|id| *id).unwrap(), id);
+            journal.finish(false);
+            let second = get();
+            assert_ne!(second.call_mut(|id| *id).unwrap(), id);
+            let journal = ExecutionCacheJournalScope::begin();
+            second.call_mut(|_| ()).unwrap();
+            pool.evict_where(|key| *key == "key");
+            std::thread::scope(|scope| {
+                let replacement = scope
+                    .spawn(|| get().call_mut(|id| *id).unwrap())
+                    .join()
+                    .unwrap();
+                journal.finish(false);
+                assert_eq!(get().call_mut(|id| *id).unwrap(), replacement);
+            });
         }
 
         #[test]

@@ -52,10 +52,6 @@ use crate::ggml_runtime::{
     GgmlNativeGqaCapability, RequestBackendPreference, ResolvedFamilyRuntimeInput,
     env_toggle_with_raw, env_var_truthy, request_backend_override,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, build_builtin_seq2seq_decode_policy_config,
     resolve_builtin_decode_policy,
@@ -67,7 +63,8 @@ use crate::models::lora_adapter::{
     ResolvedLoraAdapterCache, ResolvedLoraAdapterHandle, resolved_lora_adapter,
 };
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, Session, SessionPool, SessionRequest, Stage,
+    CpuSessionDemand, Session, SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
+    SessionRequest, Stage,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
@@ -225,22 +222,16 @@ impl Qwen3AsrDecoderRuntimeActorState {
     }
 }
 
-type Qwen3AsrAudioEncoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    Qwen3AsrAudioEncoderRuntimeCacheKey,
-    Qwen3AsrAudioEncoderRuntimeActorState,
->;
-type Qwen3AsrDecoderRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    Qwen3AsrDecoderRuntimeCacheKey,
-    Qwen3AsrDecoderRuntimeActorState,
->;
+type Qwen3AsrAudioEncoderRuntimePool =
+    SessionPool<Qwen3AsrAudioEncoderRuntimeCacheKey, Qwen3AsrAudioEncoderRuntimeActorState>;
+type Qwen3AsrDecoderRuntimePool =
+    SessionPool<Qwen3AsrDecoderRuntimeCacheKey, Qwen3AsrDecoderRuntimeActorState>;
 type Qwen3AsrRuntimeOwnerPool =
     SessionPool<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>;
-type Qwen3AsrAudioEncoderRuntimeActor = PinnedRuntimeActorCheckout<
-    Qwen3AsrAudioEncoderRuntimeCacheKey,
-    Qwen3AsrAudioEncoderRuntimeActorState,
->;
+type Qwen3AsrAudioEncoderRuntimeActor =
+    SessionCheckout<Qwen3AsrAudioEncoderRuntimeCacheKey, Qwen3AsrAudioEncoderRuntimeActorState>;
 type Qwen3AsrDecoderRuntimeActor =
-    PinnedRuntimeActorCheckout<Qwen3AsrDecoderRuntimeCacheKey, Qwen3AsrDecoderRuntimeActorState>;
+    SessionCheckout<Qwen3AsrDecoderRuntimeCacheKey, Qwen3AsrDecoderRuntimeActorState>;
 type Qwen3AsrRuntimeOwnerActor = Session<Qwen3AsrRuntimeOwnerCacheKey, Qwen3AsrRuntimeOwnerState>;
 
 enum Qwen3AsrDecoderActorCheckout {
@@ -249,10 +240,7 @@ enum Qwen3AsrDecoderActorCheckout {
 }
 
 impl Qwen3AsrDecoderActorCheckout {
-    fn call_mut_fallible<O, E, F>(
-        &self,
-        operation: F,
-    ) -> Result<Result<O, E>, PinnedRuntimeActorError>
+    fn call_mut_fallible<O, E, F>(&self, operation: F) -> Result<Result<O, E>, SessionError>
     where
         O: Send + 'static,
         E: Send + 'static,
@@ -571,21 +559,18 @@ impl Default for Qwen3AsrGgmlExecutor {
     fn default() -> Self {
         let max_committed_requested_bytes =
             crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let limits = SessionPoolLimits::new(
             QWEN3_RUNTIME_ACTOR_MAX_IDLE_ENTRIES,
             max_committed_requested_bytes,
             QWEN3_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
         Self {
             runtime_cache_by_path: BuiltinPreparedRuntimeCache::default(),
-            audio_encoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
+            audio_encoder_runtimes: Arc::new(SessionPool::new(
                 "openasr-qwen3-audio-encoder-owner",
                 limits,
             )),
-            decoder_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-qwen3-decoder-owner",
-                limits,
-            )),
+            decoder_runtimes: Arc::new(SessionPool::new("openasr-qwen3-decoder-owner", limits)),
             sessions: Arc::new(SessionPool::new("openasr-qwen3-session", limits)),
             serve_batch_engines: Qwen3AsrServeBatchEngineRegistry::default(),
             lora_adapters: ResolvedLoraAdapterCache::default(),
@@ -594,10 +579,7 @@ impl Default for Qwen3AsrGgmlExecutor {
 }
 
 impl Qwen3AsrGgmlExecutor {
-    fn map_actor_error(
-        stage: &'static str,
-        error: PinnedRuntimeActorError,
-    ) -> Qwen3AsrGgmlExecutorError {
+    fn map_actor_error(stage: &'static str, error: SessionError) -> Qwen3AsrGgmlExecutorError {
         Qwen3AsrGgmlExecutorError::RuntimeOwnershipFailed {
             stage,
             reason: error.to_string(),

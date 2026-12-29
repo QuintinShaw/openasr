@@ -1,22 +1,17 @@
 use super::super::graph_config::{firered_decoder_graph_config, firered_encoder_graph_config};
 use super::*;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
+use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
-};
-use crate::models::native_execution_services::{
-    current_memory_reservation_cohort_id, current_native_execution_memory_broker,
-    selection_evidence_requested,
+    LoadedModel, SealedModelCache, SealedModelCacheError, SealedModelTicket, Session, SessionPool,
+    SessionRequest, acquire_sealed_pack_weight_residency,
 };
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
-    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
-use crate::models::system_memory_owner::{SystemMemoryOwnerError, reserve_host_activation};
+use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 // The model holds the verified mapping and its broker charge independently of
 // disposable graphs. Tokenization and CMVN remain request-local.
@@ -54,28 +49,8 @@ impl SystemMemoryMaterialization for Model {
 }
 
 fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Model, String> {
-    let capacity = |reason| {
-        SystemMemoryOwnerError::capacity_failure("firered_aed_residency", reason).to_string()
-    };
-    let broker = current_native_execution_memory_broker()
-        .ok_or_else(|| capacity("no injected memory broker"))?;
-    let snapshot = DeviceMemorySnapshot {
-        free_bytes: crate::host::host_available_memory_bytes()
-            .ok_or_else(|| capacity("host available memory unavailable"))?,
-        total_bytes: crate::host::host_total_memory_bytes()
-            .ok_or_else(|| capacity("host total memory unavailable"))?,
-        confidence: MemoryObservationConfidence::DeviceSnapshot,
-    };
-    let mapping = preflight.runtime_source.backing_mmap();
-    let cohort = current_memory_reservation_cohort_id();
-    let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-        broker.acquire_open_pack_weight_residency(
-            MemoryDomainKey::SystemMemory,
-            Arc::clone(&mapping),
-            snapshot,
-            cohort,
-        )
-    })?;
+    let weights =
+        acquire_sealed_pack_weight_residency(&preflight.runtime_source, "firered_aed_residency")?;
     Ok(LoadedModel {
         preflight: preflight.clone(),
         weights,
@@ -90,52 +65,61 @@ fn qualified(content_id: &str) -> bool {
     )
 }
 
-pub(super) fn demand(request: &GgmlAsrExecutionViewRequest) -> Option<CpuSessionDemand> {
-    let runtime = request.resolved_runtime;
-    let backend = runtime.backend();
-    (backend == GgmlCpuGraphBackend::Cpu
-        && !request.request_options.serve_batch.enabled()
-        && request.request_options.adapter_path.is_none()
-        && !selection_evidence_requested()
-        && qualified(
-            request
-                .runtime_source_preflight()
-                .runtime_source
-                .content_id(),
-        )
-        && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
-            backend,
-            firered_encoder_graph_config(backend),
-            firered_decoder_graph_config(backend),
-            runtime.reuse_mode(),
-        ))
-    .then(CpuSessionDemand::preparing)
+fn cache_error(error: SealedModelCacheError) -> FireRedAedExecutorError {
+    FireRedAedGgmlExecutor::map_runtime_ownership_error("cpu-model", error.to_string())
 }
 
 pub(super) struct CpuCache {
     sessions: SessionPool<Key, CpuState>,
-    models: PreparedRuntimeCache<Model>,
+    models: SealedModelCache<Model>,
 }
 
 impl CpuCache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
             sessions: SessionPool::new("openasr-firered-aed-cpu", limits),
-            models: PreparedRuntimeCache::default(),
+            models: SealedModelCache::default(),
         }
     }
     pub(super) fn clear(&self) {
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
     pub(super) fn evict(&self, id: &str) {
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|(key, _)| key.content.pack_content_id == id);
-        self.models.evict_content_id(id);
+    }
+    pub(super) fn ticket(
+        &self,
+        request: &GgmlAsrExecutionViewRequest,
+    ) -> Result<Option<SealedModelTicket>, FireRedAedExecutorError> {
+        let runtime = request.resolved_runtime;
+        let backend = runtime.backend();
+        if backend != GgmlCpuGraphBackend::Cpu
+            || request.request_options.serve_batch.enabled()
+            || request.request_options.adapter_path.is_some()
+            || selection_evidence_requested()
+        {
+            return Ok(None);
+        }
+        let source = &request.runtime_source_preflight().runtime_source;
+        let ticket = self.models.ticket(source, ()).map_err(cache_error)?;
+        // Direct packs qualify by the same two catalog digests as store packs.
+        let eligible = qualified(source.content_id())
+            && crate::models::graph_runtime_config::prefer_shared_cpu_owner(
+                backend,
+                firered_encoder_graph_config(backend),
+                firered_decoder_graph_config(backend),
+                runtime.reuse_mode(),
+            );
+        ticket.check().map_err(cache_error)?;
+        Ok(eligible.then_some(ticket))
     }
     pub(super) fn checkout(
         &self,
         request: &GgmlAsrExecutionViewRequest,
+        ticket: &SealedModelTicket,
         metadata: FireRedAedExecutionMetadata,
         decoder_state: Seq2SeqDecoderState,
     ) -> Result<Lease, FireRedAedExecutorError> {
@@ -146,7 +130,8 @@ impl CpuCache {
         let model = self
             .models
             .get_or_try_insert_with(
-                source,
+                ticket,
+                || request.execution_context.control.is_canceled(),
                 PreparedRuntimeQuoteContext {
                     model_architecture: request.selected_family.model_architecture,
                     metadata: &preflight.metadata,
@@ -154,7 +139,7 @@ impl CpuCache {
                     backend,
                 },
                 || load(preflight),
-                || "firered-aed model cache poisoned".to_string(),
+                |error| error.to_string(),
                 |error| error.to_string(),
             )
             .map_err(|reason| {
@@ -163,7 +148,7 @@ impl CpuCache {
         let content_id = source.content_id();
         let mode = device_greedy_step_output_mode_for_resolved_runtime(runtime);
         // Capacity and output policy partition mutable state, not admission.
-        self.sessions.checkout_session(
+        let session = self.sessions.checkout_session(
             (
                 FireRedAedRuntimeOwnerCacheKey::new(preflight, decoder_state, runtime),
                 source.strong_file_identity(),
@@ -178,6 +163,7 @@ impl CpuCache {
                 max_sessions: FIRERED_AED_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
             },
             || {
+                ticket.check().map_err(cache_error)?;
                 FireRedAedRuntimeOwnerState::system_memory_quote(
                     metadata,
                     decoder_state,
@@ -205,7 +191,9 @@ impl CpuCache {
             },
             |state| state.graphs.retained_system_memory_bytes(),
             |error| FireRedAedGgmlExecutor::map_actor_error("cpu-session", error),
-        )
+        )?;
+        ticket.check().map_err(cache_error)?;
+        Ok(session)
     }
 }
 

@@ -1,7 +1,8 @@
 use super::*;
 use crate::models::native_execution_services::{
-    ActivationReservationContext, install_activation_reservation_context,
-    install_native_execution_services, test_native_execution_services,
+    ActivationReservationContext, current_native_execution_memory_broker,
+    install_activation_reservation_context, install_native_execution_services,
+    test_native_execution_services,
 };
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
 
@@ -22,9 +23,8 @@ fn only_qualified_catalog_packs_use_cpu_sessions() {
                     | (Some("whisper-tiny"), Some("q8_0"))
             );
             let id = format!("sha256:{hash}");
-            assert!(!qualified(&id, None));
-            assert!(!qualified(&id, Some(hash)));
-            assert_eq!(qualified(&id, Some(&id)), expected);
+            assert!(!supported(hash));
+            assert_eq!(supported(&id), expected);
             count += usize::from(expected);
         }
     }
@@ -65,8 +65,13 @@ fn replacing_a_path_with_identical_sealed_bytes_rejects_the_old_mapping() {
         held.current_strong_file_identity(),
         Some(held.strong_file_identity())
     );
-    assert!(matches_sealed_generation(&root, &current).is_some());
-    assert!(matches_sealed_generation(&root, &held).is_none());
+    use crate::models::native_execution_services::session::matches_sealed_generation;
+    assert!(matches_sealed_generation(
+        &root,
+        &current,
+        current.content_id()
+    ));
+    assert!(!matches_sealed_generation(&root, &held, held.content_id()));
 }
 
 #[test]
@@ -81,13 +86,10 @@ fn cpu_sessions_share_one_admitted_proof_and_retire_failed_graphs() {
     let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer("whisper-fixture")
         .with_whisper_minimal_tokenizer();
     write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-    let cache = Cache::new(AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-        8,
-        u64::MAX,
-        2,
-    ));
+    let cache = Cache::new(SessionPoolLimits::new(8, u64::MAX, 2));
     let prepare = || {
         let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
+        let ticket = cache.models.ticket(&source, ()).unwrap();
         let p = GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
         let context = PreparedRuntimeQuoteContext {
             model_architecture: crate::WHISPER_GGML_ARCHITECTURE_ID,
@@ -105,10 +107,11 @@ fn cpu_sessions_share_one_admitted_proof_and_retire_failed_graphs() {
         let model = cache
             .models
             .get_or_try_insert_with(
-                &source,
+                &ticket,
+                || false,
                 context,
                 || load(&p),
-                whisper_runtime_cache_slot_unavailable,
+                ownership,
                 ownership,
             )
             .unwrap();
@@ -118,22 +121,25 @@ fn cpu_sessions_share_one_admitted_proof_and_retire_failed_graphs() {
             model.committed_requested_bytes(),
             total.retained_bytes.max(measured)
         );
-        model
+        (ticket, model)
     };
-    let model = prepare();
-    assert!(Arc::ptr_eq(&model, &prepare()));
+    let (ticket, model) = prepare();
+    assert!(Arc::ptr_eq(&model, &prepare().1));
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
     let checkout = |output, reuse| {
+        let (ticket, model) = prepare();
+        let decoder_state = whisper_decoder_state_for_execution(&model.prepared.execution);
         Pending {
             cache: &cache,
-            model: prepare(),
+            ticket,
+            model,
             output,
             _demand: CpuSessionDemand::preparing(),
         }
         .checkout(
             &crate::TranscriptionControl::new(),
             Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
-            whisper_decoder_state_for_execution(&model.prepared.execution),
+            decoder_state,
             GgmlCpuGraphConfig::conservative_default(),
             WhisperLoadedF16WeightMode::ArenaCopy,
             reuse,
@@ -177,6 +183,7 @@ fn cpu_sessions_share_one_admitted_proof_and_retire_failed_graphs() {
     assert_ne!(first, owner(&full()));
     assert_eq!(broker.pack_weight_residency_live_count(), 1);
     cache.evict(model.binding.preflight.runtime_source.content_id());
+    assert!(ticket.check().is_err());
     drop(model);
     assert_eq!(broker.pack_weight_residency_live_count(), 0);
 }

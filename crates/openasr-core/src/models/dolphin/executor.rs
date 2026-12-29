@@ -32,16 +32,15 @@ use crate::ggml_runtime::{
 use crate::models::admitted_host_object_cache::{
     AdmittedHostObjectCache, AdmittedHostObjectCacheLimits,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-};
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
+};
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
 };
 use crate::models::system_memory_owner::{
     AdmittedHostObject, SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
@@ -443,12 +442,10 @@ type DolphinRuntimeWeightsCache = AdmittedHostObjectCache<
     crate::models::runtime_cache_coordinator::PackContentKey,
     DolphinRuntimeWeights,
 >;
-type DolphinPreparedRuntimePool = AdmittedPinnedRuntimeActorCheckoutPool<
-    DolphinPreparedRuntimeCacheKey,
-    DolphinPreparedRuntimeActorState,
->;
+type DolphinPreparedRuntimePool =
+    SessionPool<DolphinPreparedRuntimeCacheKey, DolphinPreparedRuntimeActorState>;
 type DolphinPreparedRuntimeActor =
-    PinnedRuntimeActorCheckout<DolphinPreparedRuntimeCacheKey, DolphinPreparedRuntimeActorState>;
+    SessionCheckout<DolphinPreparedRuntimeCacheKey, DolphinPreparedRuntimeActorState>;
 
 fn current_exact_provider() -> Option<ExecutionProvider> {
     match request_backend_override() {
@@ -825,7 +822,7 @@ impl std::fmt::Debug for DolphinGgmlExecutor {
 impl Default for DolphinGgmlExecutor {
     fn default() -> Self {
         let host_budget = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-        let limits = AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        let limits = SessionPoolLimits::new(
             DOLPHIN_RUNTIME_MAX_IDLE_ENTRIES,
             host_budget,
             DOLPHIN_RUNTIME_MAX_INSTANCES_PER_KEY,
@@ -835,10 +832,7 @@ impl Default for DolphinGgmlExecutor {
             weights: Arc::new(AdmittedHostObjectCache::new(
                 AdmittedHostObjectCacheLimits::new(DOLPHIN_RUNTIME_MAX_IDLE_ENTRIES, host_budget),
             )),
-            prepared_runtimes: Arc::new(AdmittedPinnedRuntimeActorCheckoutPool::new(
-                "openasr-dolphin-runtime-owner",
-                limits,
-            )),
+            prepared_runtimes: Arc::new(SessionPool::new("openasr-dolphin-runtime-owner", limits)),
         }
     }
 }
@@ -931,7 +925,7 @@ impl DolphinGgmlExecutor {
                     Err(error.to_string())
                 }
             },
-            |error: PinnedRuntimeActorError| error.to_string(),
+            |error: SessionError| error.to_string(),
         )
     }
 
@@ -1037,13 +1031,15 @@ impl DolphinGgmlExecutor {
                 decode_work_progress.as_ref(),
             )
         };
-        let output = if let Some(configs) = offline.then(|| cpu::configs(request)).flatten() {
+        let session = if offline {
+            self.cpu.checkout(request).map_err(fail)?
+        } else {
+            None
+        };
+        let output = if let Some(session) = session {
             use crate::models::native_execution_services::session::Stage;
             // One synchronous job covers frontend, encoder and joint decode.
-            self.cpu
-                .checkout(request, configs)
-                .map_err(fail)?
-                .run(Stage::Encoder, run)
+            session.run(Stage::Encoder, run)
         } else {
             let reader = build_runtime_tensor_reader_from_preflight(preflight)
                 .map_err(|error| fail(format!("dolphin pack tensor reader failed: {error}")))?;

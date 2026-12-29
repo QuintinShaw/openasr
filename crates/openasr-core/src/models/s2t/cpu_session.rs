@@ -4,8 +4,8 @@ use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgmlDecodeReuseMode;
 use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
-    LoadedModel, SealedModelCache, SealedModelTicket, SessionRequest,
-    acquire_sealed_pack_weight_residency, pool::Session,
+    LoadedModel, SealedModelCache, SealedModelTicket, Session, SessionRequest,
+    acquire_sealed_pack_weight_residency,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
@@ -103,7 +103,7 @@ impl Default for CpuSessions {
             models: SealedModelCache::default(),
             sessions: SessionPool::new(
                 "openasr-s2t-cpu-session",
-                AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+                SessionPoolLimits::new(
                     4,
                     crate::host::host_available_memory_bytes().unwrap_or(u64::MAX),
                     CPU_SESSIONS,

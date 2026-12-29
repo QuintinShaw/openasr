@@ -1,19 +1,12 @@
 use super::*;
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgmlDecodeOutputPlan;
+use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
+    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, Session, SessionPool,
+    SessionRequest, acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
-use crate::models::native_execution_services::{
-    current_memory_reservation_cohort_id, current_native_execution_memory_broker,
-    selection_evidence_requested,
-};
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationQuote, SystemMemoryOwnerError, reserve_host_activation,
-};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 #[cfg(test)]
 mod tests;
@@ -77,26 +70,9 @@ fn ownership(reason: impl ToString) -> Error {
 }
 
 fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Model, Error> {
-    let broker = current_native_execution_memory_broker()
-        .ok_or_else(|| ownership(capacity("no injected memory broker")))?;
-    let snapshot = DeviceMemorySnapshot {
-        free_bytes: crate::host::host_available_memory_bytes()
-            .ok_or_else(|| ownership(capacity("host available memory unavailable")))?,
-        total_bytes: crate::host::host_total_memory_bytes()
-            .ok_or_else(|| ownership(capacity("host total memory unavailable")))?,
-        confidence: MemoryObservationConfidence::DeviceSnapshot,
-    };
-    let mapping = preflight.runtime_source.backing_mmap();
-    let cohort = current_memory_reservation_cohort_id();
-    let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-        broker.acquire_open_pack_weight_residency(
-            MemoryDomainKey::SystemMemory,
-            Arc::clone(&mapping),
-            snapshot,
-            cohort,
-        )
-    })
-    .map_err(ownership)?;
+    let weights =
+        acquire_sealed_pack_weight_residency(&preflight.runtime_source, "whisper_cpu_model")
+            .map_err(ownership)?;
     let prepared = build_whisper_prepared_runtime(preflight)?;
     Ok(Model {
         prepared: Arc::new(SystemMemoryOwner::without_allocation(prepared)),
@@ -107,38 +83,17 @@ fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Model, Error> {
     })
 }
 
-fn qualified(id: &str, sealed: Option<&str>) -> bool {
-    sealed == Some(id)
-        && matches!(
-            id,
-            "sha256:bc3f2c4c1f3e887d8e2e7f614febcdbd2bfe4acd325b104afe2d6c206f3ce60f"
-                | "sha256:bf3e42a2e866182077deca694f3f3bc935b3f892a825ad2130b7a0c167014da7"
-                | "sha256:13346d7bd47d349ae9e35be5cc8595997be0c2d2a5bbe41b4e3ef1c60a98ca17"
-        )
-}
-
-// A replaced path can resolve to a sealed object while the held mapping
-// still refers to an external file. Check the store's own open handle.
-fn matches_sealed_generation(root: &std::path::Path, source: &GgmlRuntimeSource) -> Option<()> {
-    let path =
-        crate::content_store::object_path(root, source.content_id().strip_prefix("sha256:")?)
-            .ok()?;
-    let file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !metadata.permissions().readonly() {
-        return None;
-    }
-    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
-        .then_some(())
+fn supported(id: &str) -> bool {
+    matches!(
+        id,
+        "sha256:bc3f2c4c1f3e887d8e2e7f614febcdbd2bfe4acd325b104afe2d6c206f3ce60f"
+            | "sha256:bf3e42a2e866182077deca694f3f3bc935b3f892a825ad2130b7a0c167014da7"
+            | "sha256:13346d7bd47d349ae9e35be5cc8595997be0c2d2a5bbe41b4e3ef1c60a98ca17"
+    )
 }
 
 fn eligible_source(source: &GgmlRuntimeSource) -> bool {
-    qualified(
-        source.content_id(),
-        source.trusted_store_content_id().as_deref(),
-    ) && crate::content_store::default_models_root()
-        .and_then(|root| matches_sealed_generation(&root, source))
-        .is_some()
+    supported(source.content_id()) && is_sealed_store_source(source)
 }
 
 pub(super) struct State {
@@ -148,24 +103,24 @@ pub(super) struct State {
 
 pub(super) struct Cache {
     sessions: SessionPool<Key, State>,
-    models: PreparedRuntimeCache<Model>,
+    models: SealedModelCache<Model>,
 }
 
 impl Cache {
-    pub(super) fn new(limits: AdmittedPinnedRuntimeActorCheckoutPoolLimits) -> Self {
+    pub(super) fn new(limits: SessionPoolLimits) -> Self {
         Self {
             sessions: SessionPool::new("openasr-whisper-cpu", limits),
-            models: PreparedRuntimeCache::default(),
+            models: SealedModelCache::default(),
         }
     }
     pub(super) fn clear(&self) {
+        let _fence = self.models.clear();
         self.sessions.clear();
-        self.models.clear();
     }
     pub(super) fn evict(&self, id: &str) {
+        let _fence = self.models.evict(id);
         self.sessions
             .evict_where(|((key, ..), ..)| key.pack_content_id == id);
-        self.models.evict_content_id(id);
     }
     pub(super) fn prepare(
         &self,
@@ -180,7 +135,6 @@ impl Cache {
             || options.word_timestamps
             || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
             || selection_evidence_requested()
-            || !eligible_source(&p.runtime_source)
             || super::super::execution_policy::parallel_static_overridden()
             || !crate::models::graph_runtime_config::prefer_shared_cpu_owner(
                 backend,
@@ -191,9 +145,19 @@ impl Cache {
         {
             return Ok(None);
         }
+        let ticket = self
+            .models
+            .ticket(&p.runtime_source, ())
+            .map_err(ownership)?;
+        let eligible = eligible_source(&p.runtime_source);
+        ticket.check().map_err(ownership)?;
+        if !eligible {
+            return Ok(None);
+        }
         let demand = CpuSessionDemand::preparing();
         let model = self.models.get_or_try_insert_with(
-            &p.runtime_source,
+            &ticket,
+            || request.execution_context.control.is_canceled(),
             PreparedRuntimeQuoteContext {
                 model_architecture: request.selected_family.model_architecture,
                 metadata: &p.metadata,
@@ -201,11 +165,12 @@ impl Cache {
                 backend,
             },
             || load(p),
-            whisper_runtime_cache_slot_unavailable,
+            ownership,
             ownership,
         )?;
         Ok(Some(Pending {
             cache: self,
+            ticket,
             model,
             output: runtime.output_plan(),
             _demand: demand,
@@ -215,6 +180,7 @@ impl Cache {
 
 pub(super) struct Pending<'a> {
     cache: &'a Cache,
+    ticket: SealedModelTicket,
     pub(super) model: PreparedRuntimeHandle<Model>,
     output: GgmlDecodeOutputPlan,
     _demand: CpuSessionDemand,
@@ -243,7 +209,7 @@ impl Pending<'_> {
         // The runners admit their native buffers when built. Only the lazy
         // owner shell is allocated here; never recharge the shared model.
         let bytes = size_of::<State>() as u64;
-        self.cache.sessions.checkout_session(
+        let session = self.cache.sessions.checkout_session(
             (key, self.output, reuse),
             SessionRequest {
                 content_id: id,
@@ -252,6 +218,7 @@ impl Pending<'_> {
                 max_sessions: WHISPER_ENCODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
             },
             || {
+                self.ticket.check().map_err(ownership)?;
                 SystemMemoryAllocationQuote::new(format!("whisper-cpu-session:{id}"), bytes, bytes)
                     .map_err(ownership)
             },
@@ -266,6 +233,8 @@ impl Pending<'_> {
             },
             |_| Ok(size_of::<State>() as u64),
             |error| map_whisper_actor_error("cpu-session", error),
-        )
+        )?;
+        self.ticket.check().map_err(ownership)?;
+        Ok(session)
     }
 }

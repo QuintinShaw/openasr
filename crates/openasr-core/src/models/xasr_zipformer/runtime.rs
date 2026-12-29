@@ -7,9 +7,8 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight, GgufTensorDataReader,
     build_runtime_tensor_reader_from_preflight,
 };
-use crate::models::admitted_pinned_runtime_actor_pool::{
-    AdmittedPinnedRuntimeActorCheckoutPool, AdmittedPinnedRuntimeActorCheckoutPoolLimits,
-    PinnedRuntimeActorCheckout,
+use crate::models::native_execution_services::session::{
+    SessionCheckout, SessionPool, SessionPoolLimits,
 };
 use crate::models::native_execution_services::{ExecutionLaneKey, install_resolved_execution_lane};
 use crate::models::runtime_cache_coordinator::PackContentKey;
@@ -76,9 +75,9 @@ pub(super) type XasrRuntimeActorKey = (
     crate::StrongFileIdentity,
 );
 pub(super) type XasrRuntimeActorPool =
-    AdmittedPinnedRuntimeActorCheckoutPool<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
+    SessionPool<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
 pub(super) type XasrRuntimeActor =
-    PinnedRuntimeActorCheckout<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
+    SessionCheckout<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
 
 enum XasrPreparedDecodeBackend {
     Host(Arc<XasrHostDecodeBackend>),
@@ -292,9 +291,9 @@ pub(super) fn new_runtime_actor_pool() -> XasrRuntimeActorPool {
 pub(super) fn runtime_actor_pool(retain_idle: bool) -> XasrRuntimeActorPool {
     let max_committed_requested_bytes =
         crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
-    AdmittedPinnedRuntimeActorCheckoutPool::new(
+    SessionPool::new(
         "openasr-xasr-runtime-owner",
-        AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
+        SessionPoolLimits::new(
             if retain_idle {
                 XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES
             } else {

@@ -1,28 +1,22 @@
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use super::super::decode_session::decoder_graph_config;
 use super::{
     GraniteSpeechGgmlExecutorError, GraniteSpeechTokenizer, capacity_error, encoder_graph_config,
 };
-use crate::device::execution_memory::{
-    DeviceMemorySnapshot, MemoryDomainKey, MemoryObservationConfidence,
-};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufRuntimeSourcePreflight};
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::graph_runtime_config::prefer_shared_cpu_owner;
-use crate::models::native_execution_services::session::LoadedModel;
-use crate::models::native_execution_services::{
-    current_memory_reservation_cohort_id, current_native_execution_memory_broker,
-    selection_evidence_requested,
+use crate::models::native_execution_services::selection_evidence_requested;
+use crate::models::native_execution_services::session::{
+    LoadedModel, acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
 use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeError;
-use crate::models::system_memory_owner::{
-    SystemMemoryAllocationQuote, SystemMemoryOwnerError, reserve_host_activation,
-};
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 // The admitted proof, its mmap residency lease, and immutable BPE tables
 // outlive individual graph owners, without retaining any backend handles.
@@ -72,26 +66,9 @@ impl Model {
     pub(super) fn load(
         preflight: &GgufRuntimeSourcePreflight,
     ) -> Result<Self, GraniteSpeechGgmlExecutorError> {
-        let broker = current_native_execution_memory_broker()
-            .ok_or_else(|| capacity_error("no injected memory broker"))?;
-        let snapshot = DeviceMemorySnapshot {
-            free_bytes: crate::host::host_available_memory_bytes()
-                .ok_or_else(|| capacity_error("host available memory unavailable"))?,
-            total_bytes: crate::host::host_total_memory_bytes()
-                .ok_or_else(|| capacity_error("host total memory unavailable"))?,
-            confidence: MemoryObservationConfidence::DeviceSnapshot,
-        };
-        let mapping = preflight.runtime_source.backing_mmap();
-        let cohort = current_memory_reservation_cohort_id();
-        let (weights, _) = reserve_host_activation(snapshot, |snapshot| {
-            broker.acquire_open_pack_weight_residency(
-                MemoryDomainKey::SystemMemory,
-                Arc::clone(&mapping),
-                snapshot,
-                cohort,
-            )
-        })
-        .map_err(capacity_error)?;
+        let weights =
+            acquire_sealed_pack_weight_residency(&preflight.runtime_source, "granite-speech-model")
+                .map_err(capacity_error)?;
         let tokenizer =
             GraniteSpeechTokenizer::from_preflight(&preflight.metadata).map_err(|error| {
                 GraniteSpeechGgmlExecutorError::TokenizerFailed {
@@ -125,31 +102,8 @@ fn default_prompt_size(content_id: &str) -> Option<&'static OnceLock<usize>> {
 pub(in crate::models::granite_speech) fn qualified_source(
     source: &crate::GgmlRuntimeSource,
 ) -> Option<&'static OnceLock<usize>> {
-    let id = source.trusted_store_content_id()?;
-    let slot = default_prompt_size(&id)?;
-    if id != source.content_id() {
-        return None;
-    }
-    matches_sealed_generation(&crate::content_store::default_models_root()?, source)?;
-    Some(slot)
-}
-
-// The display path could now be a symlink to a different, sealed copy.
-// Compare the store's own object with the handle used by preflight.
-fn matches_sealed_generation(
-    root: &std::path::Path,
-    source: &crate::GgmlRuntimeSource,
-) -> Option<()> {
-    let path =
-        crate::content_store::object_path(root, source.content_id().strip_prefix("sha256:")?)
-            .ok()?;
-    let file = std::fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !metadata.permissions().readonly() {
-        return None;
-    }
-    (crate::StrongFileIdentity::of_file(&file, &metadata)? == source.strong_file_identity())
-        .then_some(())
+    let slot = default_prompt_size(source.content_id())?;
+    is_sealed_store_source(source).then_some(slot)
 }
 
 pub(super) fn eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
@@ -218,7 +172,7 @@ fn model_quote_charges_preflight_binding_and_materialized_tokenizer() {
     let quote = Model::system_memory_quote(context, id).unwrap();
     let binding =
         LoadedModel::<PackWeightResidencyHandle>::binding_bytes(&metadata, &index, id).unwrap();
-    let tokenizer = GraniteSpeechTokenizer::from_preflight(&Arc::new(metadata)).unwrap();
+    let tokenizer = GraniteSpeechTokenizer::from_preflight(&std::sync::Arc::new(metadata)).unwrap();
     assert_eq!(
         quote.retained_bytes,
         binding + tokenizer.retained_system_memory_bytes().unwrap()
@@ -254,8 +208,13 @@ fn replacing_the_display_path_does_not_seal_the_held_generation() {
         held.current_strong_file_identity(),
         Some(held.strong_file_identity())
     );
-    assert!(matches_sealed_generation(&root, &current).is_some());
-    assert!(matches_sealed_generation(&root, &held).is_none());
+    use crate::models::native_execution_services::session::matches_sealed_generation;
+    assert!(matches_sealed_generation(
+        &root,
+        &current,
+        current.content_id()
+    ));
+    assert!(!matches_sealed_generation(&root, &held, held.content_id()));
 }
 
 #[cfg(test)]
