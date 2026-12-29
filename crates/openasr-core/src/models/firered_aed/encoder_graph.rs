@@ -783,72 +783,22 @@ fn firered_conformer_block<'a>(
     // `F.glu(dim=1)` in the upstream (N,4d,T) layout splits the channel axis
     // into two (2d) halves, which is ne0 here too, so a direct ne0-range view
     // (no 3D dance) is the exact same split.
-    let mut conv = graph
+    let conv = graph
         .mul_mat(layer.conv_pw1_weight.as_graph_tensor(), conv_norm)
         .map_err(|source| map_err("ggml_mul_mat(conv_pw1)", source))?;
-    let glu_half_width = d_model * 2;
-    let glu_row_stride = (d_model * 4) * element;
-    let conv_main = graph
-        .view_2d(conv, glu_half_width, n_frames, glu_row_stride, 0)
-        .map_err(|source| map_err("ggml_view_2d(conv_main)", source))?;
-    let conv_gate = graph
-        .view_2d(
-            conv,
-            glu_half_width,
-            n_frames,
-            glu_row_stride,
-            glu_half_width * element,
-        )
-        .map_err(|source| map_err("ggml_view_2d(conv_gate)", source))?;
-    // No `ggml_cont` needed for either GLU half: `ggml_sigmoid` is elementwise and
-    // only requires `is_contiguous_rows` (satisfied here since nb0 on both views is
-    // still the element size), and `ggml_mul` accepts a strided src0 against a
-    // freshly-allocated (contiguous) dst.
-    conv = graph
-        .mul(
-            conv_main,
-            graph
-                .sigmoid(conv_gate)
-                .map_err(|source| map_err("ggml_sigmoid(conv_gate)", source))?,
-        )
-        .map_err(|source| map_err("ggml_mul(conv_glu)", source))?;
-    // Depthwise conv operates on the post-GLU width `d_model*2` (upstream:
-    // `depthwise_conv = nn.Conv1d(d_model*2, d_model*2, kernel, groups=d_model*2)`).
-    let conv_kernel = metadata.conv_kernel;
-    let dw_channels = d_model * 2;
-    let dw_weight = graph
-        .reshape_4d(
-            layer.conv_dw_weight.as_graph_tensor(),
-            conv_kernel,
-            1,
-            1,
-            dw_channels,
-        )
-        .map_err(|source| map_err("ggml_reshape_4d(conv_dw_weight)", source))?;
-    conv = graph
-        .transpose(conv)
-        .map_err(|source| map_err("ggml_transpose(conv_glu)", source))?;
-    conv = graph
-        .cont(conv)
-        .map_err(|source| map_err("ggml_cont(conv_glu_t)", source))?;
-    let conv_4d = graph
-        .reshape_4d(conv, n_frames, 1, dw_channels, 1)
-        .map_err(|source| map_err("ggml_reshape_4d(conv_in_4d)", source))?;
-    let mut conv = graph
-        .depthwise_conv_2d(dw_weight, conv_4d, 1, 1, (conv_kernel - 1) / 2, 0, 1, 1)
-        .map_err(|source| map_err("ggml_conv_2d_dw(conv_dw)", source))?;
-    conv = graph
-        .permute(conv, 1, 2, 0, 3)
-        .map_err(|source| map_err("ggml_permute(conv_dw_out)", source))?;
-    conv = graph
-        .cont(conv)
-        .map_err(|source| map_err("ggml_cont(conv_dw_out)", source))?;
-    conv = graph
-        .reshape_2d(conv, dw_channels, n_frames)
-        .map_err(|source| map_err("ggml_reshape_2d(conv_dw_out)", source))?;
-    // conv.batch_norm is actually LayerNorm over the `d_model*2` conv channels
-    // upstream (`nn.LayerNorm(d_model*2)` applied post-depthwise, pre-swish).
-    conv = apply_affine_layer_norm(
+    let channels = d_model * 2;
+    let glu = crate::nn::conv::channel_glu(graph, conv, channels, n_frames)
+        .map_err(|source| map_err("conv_glu", source))?;
+    let conv = crate::nn::conv::temporal_depthwise(
+        graph,
+        glu,
+        layer.conv_dw_weight.as_graph_tensor(),
+        channels,
+        n_frames,
+        metadata.conv_kernel,
+    )
+    .map_err(|source| map_err("conv_dw", source))?;
+    let mut conv = apply_affine_layer_norm(
         graph,
         conv,
         epsilon,
@@ -1225,70 +1175,22 @@ fn firered_conformer_block_with_taps<'a>(
         },
         map_err,
     )?;
-    let mut conv = graph
+    let conv = graph
         .mul_mat(layer.conv_pw1_weight.as_graph_tensor(), conv_norm)
         .map_err(|source| map_err("ggml_mul_mat(conv_pw1)", source))?;
-    let glu_half_width = d_model * 2;
-    let glu_row_stride = (d_model * 4) * element;
-    let conv_main = graph
-        .view_2d(conv, glu_half_width, n_frames, glu_row_stride, 0)
-        .map_err(|source| map_err("ggml_view_2d(conv_main)", source))?;
-    let conv_gate = graph
-        .view_2d(
-            conv,
-            glu_half_width,
-            n_frames,
-            glu_row_stride,
-            glu_half_width * element,
-        )
-        .map_err(|source| map_err("ggml_view_2d(conv_gate)", source))?;
-    let conv_main = graph
-        .cont(conv_main)
-        .map_err(|source| map_err("ggml_cont(conv_main)", source))?;
-    let conv_gate = graph
-        .cont(conv_gate)
-        .map_err(|source| map_err("ggml_cont(conv_gate)", source))?;
-    conv = graph
-        .mul(
-            conv_main,
-            graph
-                .sigmoid(conv_gate)
-                .map_err(|source| map_err("ggml_sigmoid(conv_gate)", source))?,
-        )
-        .map_err(|source| map_err("ggml_mul(conv_glu)", source))?;
-    let conv_kernel = metadata.conv_kernel;
-    let dw_channels = d_model * 2;
-    let dw_weight = graph
-        .reshape_4d(
-            layer.conv_dw_weight.as_graph_tensor(),
-            conv_kernel,
-            1,
-            1,
-            dw_channels,
-        )
-        .map_err(|source| map_err("ggml_reshape_4d(conv_dw_weight)", source))?;
-    conv = graph
-        .transpose(conv)
-        .map_err(|source| map_err("ggml_transpose(conv_glu)", source))?;
-    conv = graph
-        .cont(conv)
-        .map_err(|source| map_err("ggml_cont(conv_glu_t)", source))?;
-    let conv_4d = graph
-        .reshape_4d(conv, n_frames, 1, dw_channels, 1)
-        .map_err(|source| map_err("ggml_reshape_4d(conv_in_4d)", source))?;
-    let mut conv = graph
-        .depthwise_conv_2d(dw_weight, conv_4d, 1, 1, (conv_kernel - 1) / 2, 0, 1, 1)
-        .map_err(|source| map_err("ggml_conv_2d_dw(conv_dw)", source))?;
-    conv = graph
-        .permute(conv, 1, 2, 0, 3)
-        .map_err(|source| map_err("ggml_permute(conv_dw_out)", source))?;
-    conv = graph
-        .cont(conv)
-        .map_err(|source| map_err("ggml_cont(conv_dw_out)", source))?;
-    conv = graph
-        .reshape_2d(conv, dw_channels, n_frames)
-        .map_err(|source| map_err("ggml_reshape_2d(conv_dw_out)", source))?;
-    conv = apply_affine_layer_norm(
+    let channels = d_model * 2;
+    let glu = crate::nn::conv::channel_glu(graph, conv, channels, n_frames)
+        .map_err(|source| map_err("conv_glu", source))?;
+    let conv = crate::nn::conv::temporal_depthwise(
+        graph,
+        glu,
+        layer.conv_dw_weight.as_graph_tensor(),
+        channels,
+        n_frames,
+        metadata.conv_kernel,
+    )
+    .map_err(|source| map_err("conv_dw", source))?;
+    let mut conv = apply_affine_layer_norm(
         graph,
         conv,
         epsilon,

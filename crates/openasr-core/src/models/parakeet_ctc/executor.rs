@@ -272,7 +272,6 @@ fn parakeet_ctc_runtime_system_memory_quote(
         FastConformerMemoryTopology {
             n_layers: metadata.n_layers,
             hidden_size: metadata.hidden_size,
-            ffn_dim: metadata.ffn_dim,
             checkpoint_has_projection_biases: true,
             bound_tail_weight: "ctc.head.weight",
             retained_tail_bias: "ctc.head.bias",

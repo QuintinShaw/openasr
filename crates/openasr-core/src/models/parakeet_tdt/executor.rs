@@ -249,7 +249,6 @@ fn encoder_memory_plan(
         FastConformerMemoryTopology {
             n_layers: metadata.n_layers,
             hidden_size: metadata.hidden_size,
-            ffn_dim: metadata.ffn_dim,
             checkpoint_has_projection_biases: false,
             bound_tail_weight: "enc.proj.weight",
             retained_tail_bias: "enc.proj.bias",
@@ -629,7 +628,8 @@ impl ParakeetTdtGgmlExecutor {
                         trace: false,
                     },
                 )
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| error.to_string())?
+                .with_f16_glu();
                 Ok(CpuSession { graph, model })
             },
             |session| session.graph.retained_system_memory_bytes(),

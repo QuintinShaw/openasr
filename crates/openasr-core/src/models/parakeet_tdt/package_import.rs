@@ -4,8 +4,7 @@
 //! Mirrors `parakeet_ctc::package_import` for the FastConformer encoder (the
 //! SAME `enc.blk.{i}.*` / `enc.sub.*` conventions consumed by the shared
 //! `nn::encoder::conformer_block`), with the v3 checkpoint's data differences:
-//! no attention/conv/FFN biases (the loader synthesizes zeros; nothing is
-//! fabricated into the pack), 128 mel bins, `scale_input: false`. The new TDT
+//! no attention/conv/FFN biases, 128 mel bins, `scale_input: false`. The new TDT
 //! tensors are the encoder joint projection (`enc.proj.*`), the 2-layer LSTM
 //! prediction network (`dec.*`), the joint predictor projection
 //! (`joint.pred.*`) and the fused `[vocab+blank | durations]` joint head
@@ -215,8 +214,8 @@ fn mapped(target_name: String, storage: TensorStorage) -> Option<MappedTensor> {
 /// class. Returns `None` to drop a tensor (e.g. `num_batches_tracked`).
 /// The v3 checkpoint has NO biases for the encoder projections/convs
 /// (`attention_bias`/`convolution_bias`/FFN bias all absent), so unlike
-/// parakeet-ctc there are no `.bias` arms for those here; the runtime loader
-/// synthesizes zero biases for the shared conformer block.
+/// parakeet-ctc there are no `.bias` arms for those here; the shared
+/// conformer block accepts bias-free projections.
 fn remap_parakeet_tdt_tensor_name(source_name: &str) -> Option<MappedTensor> {
     // ----- TDT joint + prediction network -----
     match source_name {

@@ -124,19 +124,13 @@ impl ParakeetFrontend {
         let spectrogram = self.framer.power_spectrogram(&emphasized)?;
         let n_frames = spectrogram.n_frames;
 
-        // Output [n_frames][n_mels] then we emit mel-fastest [mel, frame].
-        let mut mel = vec![0.0f32; n_frames * self.n_mels];
-        for frame_idx in 0..n_frames {
-            let power =
-                &spectrogram.data[frame_idx * self.fft_bins..(frame_idx + 1) * self.fft_bins];
-            for m in 0..self.n_mels {
-                let row = &self.mel_filters[m * self.fft_bins..(m + 1) * self.fft_bins];
-                let mut acc = 0.0f32;
-                for bin in 0..self.fft_bins {
-                    acc += row[bin] * power[bin];
-                }
-                mel[frame_idx * self.n_mels + m] = (acc + LOG_GUARD).ln();
-            }
+        let mut mel = crate::models::audio_frontend::mel::project_power(
+            &spectrogram.data,
+            self.fft_bins,
+            &self.mel_filters,
+        );
+        for energy in &mut mel {
+            *energy = (*energy + LOG_GUARD).ln();
         }
 
         // per-feature (per mel bin) normalization over the time axis.

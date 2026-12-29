@@ -97,14 +97,7 @@ pub(crate) fn load_parakeet_ctc_encoder_weights(
         // bias_present = true: every attn/conv/FFN bias tensor is on disk.
         layers.push(fastconformer::load_fastconformer_layer::<
             ParakeetEncoderWeightsError,
-        >(
-            reader,
-            &guard,
-            layer,
-            metadata.hidden_size,
-            metadata.ffn_dim,
-            true,
-        )?);
+        >(reader, &guard, layer, metadata.hidden_size, true)?);
     }
 
     let mut ctc_head_weight: NamedTensor = fastconformer::load_named::<ParakeetEncoderWeightsError>(

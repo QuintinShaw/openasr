@@ -4,8 +4,8 @@
 //! honors `scale_input`/no-bias metadata the CTC checkpoint does not, but
 //! the graph shape and math are the same builder either way).
 //!
-//! This module owns the weight-loading (BatchNorm fold, zero-bias synthesis
-//! for bias-free checkpoints) and graph-building (arena alloc/upload/bind,
+//! This module owns the weight-loading (BatchNorm fold, optional projection
+//! biases) and graph-building (arena alloc/upload/bind,
 //! subsampling conv chain, conformer layer loop) skeleton and nothing else:
 //! it never picks a tail (CTC head vs. joint encoder projection) or owns a
 //! family error type. Each family keeps its own `encoder_weights.rs` /

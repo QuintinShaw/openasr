@@ -167,11 +167,10 @@ fn cohere_transcribe_features_from_samples(
     let fft_bins = framer.n_fft_bins();
     let power_spectrogram = &spectrogram.data[..frame_count * fft_bins];
 
-    let mut mel_values = project_power_spectrogram_to_time_major_mels(
+    let mut mel_values = crate::models::audio_frontend::mel::project_power(
         power_spectrogram,
-        frame_count,
         fft_bins,
-        plan,
+        &plan.mel_filters,
     );
     log_and_normalize_in_place(&mut mel_values, frame_count, plan.n_mels);
     Ok(CohereTranscribeMelFeatures {
@@ -190,42 +189,6 @@ fn apply_preemphasis(samples: &[f32]) -> Vec<f32> {
         emphasized.push(pair[1] - COHERE_PREEMPHASIS * pair[0]);
     }
     emphasized
-}
-
-fn project_power_spectrogram_to_time_major_mels(
-    power_spectrogram: &[f32],
-    frame_count: usize,
-    fft_bins: usize,
-    plan: &CohereTranscribeFrontendPlan,
-) -> Vec<f32> {
-    let mut mel_values = vec![0.0_f32; frame_count * plan.n_mels];
-    // Mel filters have compact support. Preserve the original accumulation
-    // order inside each band, including any zeros between nonzero weights.
-    let bands: Vec<_> = plan
-        .mel_filters
-        .chunks_exact(fft_bins)
-        .map(|row| {
-            let start = row.iter().position(|&w| w != 0.0).unwrap_or(row.len());
-            let end = row.iter().rposition(|&w| w != 0.0).map_or(start, |i| i + 1);
-            (row, start..end)
-        })
-        .collect();
-    for (power, output) in power_spectrogram
-        .chunks_exact(fft_bins)
-        .zip(mel_values.chunks_exact_mut(plan.n_mels))
-    {
-        let finite = power.iter().all(|v| v.is_finite());
-        for (out, (filter, band)) in output.iter_mut().zip(&bands) {
-            // Retain IEEE zero times infinity/NaN behavior for extreme inputs.
-            let span = if finite { band.clone() } else { 0..fft_bins };
-            *out = power[span.clone()]
-                .iter()
-                .zip(&filter[span])
-                .map(|(p, w)| p * w)
-                .fold(0.0, |sum, value| sum + value);
-        }
-    }
-    mel_values
 }
 
 fn log_and_normalize_in_place(values: &mut [f32], frame_count: usize, n_mels: usize) {
@@ -335,7 +298,8 @@ mod tests {
     fn frontend_projects_mel_filters_using_mel_major_payload_layout() {
         let plan = test_plan();
         let power = vec![1.0, 2.0, 3.0, 4.0, 5.0];
-        let mel_values = project_power_spectrogram_to_time_major_mels(&power, 1, 5, &plan);
+        let mel_values =
+            crate::models::audio_frontend::mel::project_power(&power, 5, &plan.mel_filters);
         assert_eq!(mel_values, vec![7.5, 0.5]);
     }
 }

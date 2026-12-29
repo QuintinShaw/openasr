@@ -2,7 +2,7 @@
 //! every encoder tensor the dw-striding subsampling prelude + conformer stack
 //! consumes, parameterized by the family geometry and the checkpoint's
 //! bias-presence. Both `parakeet_ctc` (biases on disk) and `parakeet_tdt`
-//! (bias-free checkpoint, zero-bias synthesis) build their runtime tensor
+//! (bias-free checkpoint) build their runtime tensor
 //! contract on this list plus their own tail, so the encoder half of the
 //! admission validator cannot drift from the shared loader/graph either way.
 //!
@@ -46,7 +46,7 @@ pub(crate) struct FastConformerContractGeometry {
     /// metadata's `subsampling_channels`).
     pub subsampling_channels: usize,
     /// `true` when the checkpoint ships every attention/conv/FFN bias tensor
-    /// (parakeet-ctc); `false` when the loader synthesizes zero biases and the
+    /// (parakeet-ctc); `false` when projections omit biases and the
     /// pack must NOT carry them (parakeet-tdt-0.6b-v3's bias-free conversion).
     pub bias_present: bool,
 }
@@ -171,9 +171,8 @@ pub(crate) fn fastconformer_subsampling_tensor_descriptors(
 }
 
 /// One conformer layer's runtime tensor bindings, shaped for `geometry`.
-/// Norms and biases always load; the projection/conv/FFN biases load only when
-/// `geometry.bias_present` (a bias-free checkpoint synthesizes zeros, so its
-/// pack must not carry those tensors and the contract does not require them).
+/// Norm parameters always load. Projection/conv/FFN biases load only when
+/// `geometry.bias_present`; the folded depthwise shift is computed either way.
 fn fastconformer_layer_tensor_descriptors(
     geometry: &FastConformerContractGeometry,
     layer: usize,
