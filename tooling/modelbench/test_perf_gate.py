@@ -126,7 +126,16 @@ elif mode == "concurrent":
             else:
                 phase = "concurrent_sibling" if do_cancel else "concurrent_normal"
                 txt = "CORRUPTED" if (cfg.get("corrupt_iso") and lane == 1) else f"lane-{lane}"
-                lane_ms = cfg.get("lane_normal_ms", {}).get(str(lane), cfg["conc_normal_ms"])
+                cycle_map = cfg.get("cycle_lane_ms", {}).get(str(cycle), {})
+                if str(lane) in cycle_map:
+                    lane_ms = cycle_map[str(lane)]
+                elif do_cancel:
+                    lane_ms = cfg.get("lane_sibling_ms", {}).get(
+                        str(lane),
+                        cfg.get("lane_normal_ms", {}).get(str(lane), cfg["conc_normal_ms"]),
+                    )
+                else:
+                    lane_ms = cfg.get("lane_normal_ms", {}).get(str(lane), cfg["conc_normal_ms"])
                 emit_run(run=cycle * 4 + lane, lane=lane, cycle=cycle, phase=phase,
                          engine_ms=lane_ms, budget=b, controlled=True,
                          canceled=False, hwm_kib=int(cfg["peak_mib"] * 1024),
@@ -298,7 +307,10 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(report["gate"]["verdict"], "FAIL")
         joined = "\n".join(report["gate"]["failures"])
         self.assertIn("cancel median 25.30ms", joined)
-        self.assertIn("lane 0 concurrent normal-request latency regressed +15.00%", joined)
+        self.assertIn("normal-wave makespan regressed +15.00%", joined)
+        self.assertIn("normal-wave aggregate median regressed +15.00%", joined)
+        self.assertIn("cancel-wave makespan regressed +15.00%", joined)
+        self.assertIn("cancel-wave aggregate sibling median regressed +15.00%", joined)
 
     def test_gate_rejects_env_thread_override_by_default(self):
         cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
@@ -533,7 +545,8 @@ class PerfGateTests(unittest.TestCase):
         joined = "\n".join(report["gate"]["failures"])
         self.assertIn("candidate transcript varied across repeats", joined)
         self.assertIn("cancel failure(s)", joined)
-        self.assertIn("lane 3 concurrent normal-request latency regressed +25.00%", joined)
+        self.assertIn("normal-wave makespan regressed +25.00%", joined)
+        self.assertIn("cancel-wave makespan regressed +25.00%", joined)
 
     def test_cpuset_thread_resolution_and_concurrent_cycles_validation(self):
         self.assertEqual(perf_gate.resolve_peer_threads(0, "0-7"), 8)
@@ -776,6 +789,9 @@ class PerfGateTests(unittest.TestCase):
                         "peak_mib": 2530.0,
                         "cancel_median_ms": 7.5,
                         "normal_median_ms": 2600.0,
+                        "normal_wave_makespan_median_ms": 1000.0,
+                        "cancel_wave_makespan_median_ms": 1000.0,
+                        "sibling_median_ms": 2600.0,
                         "normal_by_lane_median_ms": {"0": 1000.0, "3": 1000.0},
                         "sibling_by_lane_median_ms": {"3": 1000.0},
                     },
@@ -783,6 +799,9 @@ class PerfGateTests(unittest.TestCase):
                         "peak_mib": 2550.0,
                         "cancel_median_ms": 8.0,
                         "normal_median_ms": 2610.0,
+                        "normal_wave_makespan_median_ms": 1180.0,
+                        "cancel_wave_makespan_median_ms": 1180.0,
+                        "sibling_median_ms": 2610.0,
                         "normal_by_lane_median_ms": {"0": 1010.0, "3": 1180.0},
                         "sibling_by_lane_median_ms": {"3": 1180.0},
                     },
@@ -847,6 +866,8 @@ class PerfGateTests(unittest.TestCase):
                 "serial:unpinned|t=0|controlled",
                 "cancel:unpinned|t=0",
                 "concurrent:unpinned",
+                "concurrent:unpinned:normal_wave",
+                "concurrent:unpinned:cancel_wave",
                 "concurrent:unpinned:lane3:normal",
                 "concurrent:unpinned:lane3:sibling",
             },
@@ -1440,15 +1461,16 @@ class PerfGateTests(unittest.TestCase):
         )
         self.assertEqual(res_budget.returncode, perf_gate.EXIT_FAIL, res_budget.stdout + res_budget.stderr)
 
-        # 2b. Lane 2 +15% has NO A/A entry (only lane 3 had +20% jitter) + concurrent cancel 53ms > 50ms abs
+        # 2b. Lane 2 starving (+120% > +100% starvation guard) has NO A/A entry (only lane 3 had +20% jitter)
+        #     + normal/cancel wave makespan +120% has NO A/A entry + concurrent cancel 53ms > 50ms abs
         #     (delta +1ms <= 8ms A/A) + serial cancel 28->35ms crossing 30ms abs (delta +7ms <= 10ms A/A):
-        #     ALL THREE must stay hard FAIL!
+        #     ALL must stay hard FAIL!
         cand_breach = {
             **base_cfg,
             "tag": "cand",
             "cancel_ms": 35.0,
             "conc_cancel_ms": 53.0,
-            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1150.0, "3": 1000.0},
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 2200.0, "3": 1000.0},
         }
         res_abs = self.run_cli(
             [
@@ -1473,7 +1495,8 @@ class PerfGateTests(unittest.TestCase):
         joined = "\n".join(json.loads(res_abs.stdout)["gate"]["failures"])
         self.assertIn("cancel/unpinned|t=0: median 35.00ms", joined)
         self.assertIn("exceeds absolute ceiling", joined)
-        self.assertIn("lane 2 concurrent normal-request latency regressed +15.00%", joined)
+        self.assertIn("normal-wave makespan regressed +120.00%", joined)
+        self.assertIn("lane 2 normal-wave latency regressed +120.00%", joined)
 
         # 3. External --aa-report MUST reject mismatched concurrent_wavs, mismatched
         #    concurrent_budgets, or missing concurrent scenario metadata when concurrent runs.
@@ -1652,6 +1675,370 @@ class PerfGateTests(unittest.TestCase):
         q8_gate = perf_gate.evaluate_gate(report, perf_gate.GateBudgets(allow_q8_bounded=True))
         self.assertTrue(q8_gate["passed"])
         self.assertEqual(q8_gate["verdict"], "PASS")
+
+    def test_concurrent_wave_makespan_aggregate_and_independent_starvation_guard(self):
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 3000.0,
+            "warm_ms": 3000.0,
+            "peak_mib": 2000.0,
+            "cancel_ms": 10.0,
+            "conc_cancel_ms": 10.0,
+            "conc_normal_ms": 1000.0,
+            "lane_normal_ms": {"0": 4000.0, "1": 1000.0, "2": 1000.0, "3": 500.0},
+            "lane_sibling_ms": {"1": 1000.0, "2": 1000.0, "3": 500.0},
+            "text": "hello world",
+        }
+
+        # 1. Bounded-slot shift: makespan & aggregate improve in both normal and cancel waves,
+        #    while lane 3 waits mildly (+55% <= +100% starvation guard) -> PASS!
+        cand_shift_ok = {
+            **base_cfg,
+            "tag": "cand",
+            "lane_normal_ms": {"0": 3500.0, "1": 900.0, "2": 950.0, "3": 775.0},
+            "lane_sibling_ms": {"1": 850.0, "2": 900.0, "3": 775.0},
+        }
+        res_ok = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "whisper-base",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_shift_ok)},
+        )
+        self.assertEqual(res_ok.returncode, perf_gate.EXIT_PASS, res_ok.stdout + res_ok.stderr)
+        rep_ok = json.loads(res_ok.stdout)
+        self.assertEqual(rep_ok["gate"]["verdict"], "PASS")
+        comp_ok = rep_ok["gate"]["comparisons"]["concurrent"]["unpinned"]
+        self.assertAlmostEqual(comp_ok["normal_wave_makespan_delta_pct"], -12.5, places=1)
+        self.assertAlmostEqual(comp_ok["cancel_wave_makespan_delta_pct"], -10.0, places=1)
+        self.assertAlmostEqual(comp_ok["normal_by_lane_delta_pct"]["3"], 55.0, places=1)
+
+        # 2. Short-request starvation hidden inside a long wave:
+        #    lane 0 stays 4000ms (makespan 0%, aggregate median -2.5%),
+        #    but short lane 3 starves from 500ms -> 1500ms (+200% > +100%) -> FAIL!
+        cand_starved = {
+            **base_cfg,
+            "tag": "cand",
+            "lane_normal_ms": {"0": 4000.0, "1": 850.0, "2": 900.0, "3": 1500.0},
+            "lane_sibling_ms": {"1": 900.0, "2": 950.0, "3": 500.0},
+        }
+        res_starved = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "whisper-base",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_starved)},
+        )
+        self.assertEqual(res_starved.returncode, perf_gate.EXIT_FAIL, res_starved.stdout + res_starved.stderr)
+        joined_starved = "\n".join(json.loads(res_starved.stdout)["gate"]["failures"])
+        self.assertIn("lane 3 normal-wave latency regressed +200.00%", joined_starved)
+        self.assertIn("starvation guard <=+100.0%", joined_starved)
+
+        # 3. Normal waves improve, but cancel-wave makespan regresses +40% (like Moonshine Base FP16) ->
+        #    separate normal vs cancel wave evaluation MUST FAIL!
+        cand_bad_cancel_wave = {
+            **base_cfg,
+            "tag": "cand",
+            "lane_normal_ms": {"0": 3200.0, "1": 800.0, "2": 800.0, "3": 450.0},
+            "lane_sibling_ms": {"1": 1400.0, "2": 900.0, "3": 500.0},
+        }
+        res_cw = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "moonshine-base",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_bad_cancel_wave)},
+        )
+        self.assertEqual(res_cw.returncode, perf_gate.EXIT_FAIL, res_cw.stdout + res_cw.stderr)
+        joined_cw = "\n".join(json.loads(res_cw.stdout)["gate"]["failures"])
+        self.assertIn("cancel-wave makespan regressed +40.00%", joined_cw)
+
+        # 4. Rotating single-lane spike across waves: every lane's median is 900ms (-10%),
+        #    yet EVERY normal wave takes 1500ms (+50% makespan). True per-wave makespan MUST catch it!
+        base_rot = {
+            **base_cfg,
+            "lane_normal_ms": {"0": 1000.0, "1": 1000.0, "2": 1000.0, "3": 1000.0},
+            "lane_sibling_ms": {"1": 1000.0, "2": 1000.0, "3": 1000.0},
+        }
+        cand_rot = {
+            **base_rot,
+            "tag": "cand",
+            "cycle_lane_ms": {
+                "2": {"0": 1500.0, "1": 900.0, "2": 900.0, "3": 900.0},
+                "4": {"0": 900.0, "1": 1500.0, "2": 900.0, "3": 900.0},
+                "6": {"0": 900.0, "1": 900.0, "2": 1500.0, "3": 900.0},
+            },
+        }
+        res_rot = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "cohere-transcribe-03-2026",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-cycles",
+                "6",
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_rot), "FAKE_CAND_CFG": json.dumps(cand_rot)},
+        )
+        self.assertEqual(res_rot.returncode, perf_gate.EXIT_FAIL, res_rot.stdout + res_rot.stderr)
+        rep_rot = json.loads(res_rot.stdout)
+        self.assertEqual(rep_rot["concurrent"]["unpinned"]["candidate"]["normal_by_lane_median_ms"], {"0": 900.0, "1": 900.0, "2": 900.0, "3": 900.0})
+        self.assertEqual(rep_rot["concurrent"]["unpinned"]["candidate"]["normal_wave_makespan_median_ms"], 1500.0)
+        self.assertIn("normal-wave makespan regressed +50.00%", "\n".join(rep_rot["gate"]["failures"]))
+
+    def test_concurrent_wave_integrity_extreme_tail_decimal_boundary_and_protection_mode(self):
+        # 1. Exact decimal boundary: 8000 -> 8800ms (+10.0% exact, where float 100*(8800/8000-1) > 10.0)
+        #    and 300 -> 600ms (+100.0% exact) MUST PASS; +0.1ms above boundary MUST FAIL.
+        self.assertFalse(perf_gate._exceeds_rel_pct(8000.0, 8800.0, 10.0))
+        self.assertTrue(perf_gate._exceeds_rel_pct(8000.0, 8800.1, 10.0))
+        self.assertFalse(perf_gate._exceeds_rel_pct(300.0, 600.0, 100.0))
+        self.assertTrue(perf_gate._exceeds_rel_pct(300.0, 600.1, 100.0))
+
+        base_bin = self.make_wrapper("base", "FAKE_BASE_CFG")
+        cand_bin = self.make_wrapper("cand", "FAKE_CAND_CFG")
+        base_cfg = {
+            "tag": "base",
+            "cold_ms": 2000.0,
+            "warm_ms": 2000.0,
+            "peak_mib": 1500.0,
+            "cancel_ms": 10.0,
+            "conc_cancel_ms": 10.0,
+            "conc_normal_ms": 1000.0,
+            "lane_normal_ms": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 300.0},
+            "lane_sibling_ms": {"1": 2000.0, "2": 1000.0, "3": 300.0},
+            "text": "hello world",
+        }
+        cand_exact_boundary = {
+            **base_cfg,
+            "tag": "cand",
+            "lane_normal_ms": {"0": 8800.0, "1": 2200.0, "2": 1100.0, "3": 600.0},
+            "lane_sibling_ms": {"1": 2200.0, "2": 1100.0, "3": 600.0},
+        }
+        res_exact = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "whisper-base",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_exact_boundary)},
+        )
+        self.assertEqual(res_exact.returncode, perf_gate.EXIT_PASS, res_exact.stdout + res_exact.stderr)
+
+        # 2. Extreme single-request tail spike (300ms -> 7000ms once out of 3 normal waves):
+        #    wave makespan stays 8000ms (0%), aggregate median stays 0%, lane 3 median stays 300ms (0%),
+        #    yet extreme tail guard MUST catch 300ms -> 7000ms (+2233%, +6700ms)!
+        cand_tail_spike = {
+            **base_cfg,
+            "tag": "cand",
+            "cycle_lane_ms": {
+                "2": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 300.0},
+                "4": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 300.0},
+                "6": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 7000.0},
+            },
+        }
+        res_tail = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "whisper-base",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-cycles",
+                "6",
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_tail_spike)},
+        )
+        self.assertEqual(res_tail.returncode, perf_gate.EXIT_FAIL, res_tail.stdout + res_tail.stderr)
+        joined_tail = "\n".join(json.loads(res_tail.stdout)["gate"]["failures"])
+        self.assertIn("lane 3 normal-wave max tail regressed +2233.33%", joined_tail)
+
+        # Minor 300ms -> 850ms single jitter (+550ms < +1000ms floor) must NOT false-positive.
+        cand_minor_jitter = {
+            **base_cfg,
+            "tag": "cand",
+            "cycle_lane_ms": {
+                "2": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 300.0},
+                "4": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 300.0},
+                "6": {"0": 8000.0, "1": 2000.0, "2": 1000.0, "3": 850.0},
+            },
+        }
+        res_minor = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "whisper-base",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--concurrent-cycles",
+                "6",
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_minor_jitter)},
+        )
+        self.assertEqual(res_minor.returncode, perf_gate.EXIT_PASS, res_minor.stdout + res_minor.stderr)
+
+        # 3. --protection-mode preserves strict <= +10% per-lane protection on already-migrated models,
+        #    whereas normal migration mode allows +35% single-lane shift when makespan/median improve.
+        cand_lane_shift = {
+            **base_cfg,
+            "tag": "cand",
+            "lane_normal_ms": {"0": 7500.0, "1": 1800.0, "2": 900.0, "3": 405.0},
+            "lane_sibling_ms": {"1": 1800.0, "2": 900.0, "3": 405.0},
+        }
+        res_mig = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_lane_shift)},
+        )
+        self.assertEqual(res_mig.returncode, perf_gate.EXIT_PASS, res_mig.stdout + res_mig.stderr)
+
+        res_prot = self.run_cli(
+            [
+                "fast",
+                "--probe",
+                str(cand_bin),
+                "--baseline-probe",
+                str(base_bin),
+                "--model",
+                "qwen3-asr-0.6b",
+                "--pack",
+                str(self.pack),
+                "--wav",
+                str(self.wav),
+                "--protection-mode",
+                "--skip-cancel",
+                "--json",
+            ],
+            {"FAKE_BASE_CFG": json.dumps(base_cfg), "FAKE_CAND_CFG": json.dumps(cand_lane_shift)},
+        )
+        self.assertEqual(res_prot.returncode, perf_gate.EXIT_FAIL, res_prot.stdout + res_prot.stderr)
+        joined_prot = "\n".join(json.loads(res_prot.stdout)["gate"]["failures"])
+        self.assertIn("lane 3 normal-wave latency regressed +35.00%", joined_prot)
+        self.assertIn("protection budget <=+10.0%", joined_prot)
+
+        # 4. Per-(group, cycle) wave lane-set integrity: missing normal lane 0, missing sibling lane 1,
+        #    duplicate lane, missing cycle, or mixed phases in one cycle MUST hard-FAIL.
+        def make_valid_runs():
+            runs = [
+                {"phase": "serial_ref", "lane": i, "cycle": 0, "engine_ms": 100.0, "text": f"l{i}", "truncated": 0}
+                for i in range(4)
+            ]
+            runs.append({"phase": "concurrent_cancel", "lane": 0, "cycle": 1, "canceled": True, "cancel_latency_ms": 5.0})
+            for i in (1, 2, 3):
+                runs.append({"phase": "concurrent_sibling", "lane": i, "cycle": 1, "engine_ms": 100.0, "text": f"l{i}", "truncated": 0})
+            for i in range(4):
+                runs.append({"phase": "concurrent_normal", "lane": i, "cycle": 2, "engine_ms": 100.0, "text": f"l{i}", "truncated": 0})
+            runs.append({"phase": "recovery", "lane": 0, "cycle": 3, "engine_ms": 100.0, "text": "l0", "truncated": 0})
+            return runs
+
+        valid_sum = perf_gate.summarize_concurrent_records([{"runs": make_valid_runs(), "peak_mib": 100.0}])
+        self.assertEqual(valid_sum["wave_integrity_errors"], [])
+
+        malformed_cases = [
+            ("drop_normal_lane0", [r for r in make_valid_runs() if not (r["phase"] == "concurrent_normal" and r["lane"] == 0)]),
+            ("drop_sibling_lane1", [r for r in make_valid_runs() if not (r["phase"] == "concurrent_sibling" and r["lane"] == 1)]),
+            ("duplicate_lane", make_valid_runs() + [{"phase": "concurrent_normal", "lane": 2, "cycle": 2, "engine_ms": 100.0, "text": "l2", "truncated": 0}]),
+            ("missing_cycle", [({**r, "cycle": None} if (r["phase"] == "concurrent_normal" and r["lane"] == 0) else r) for r in make_valid_runs()]),
+            ("mixed_phase_cycle", [({**r, "cycle": 1} if (r["phase"] == "concurrent_normal" and r["lane"] == 3) else r) for r in make_valid_runs()]),
+        ]
+        for label, bad_runs in malformed_cases:
+            bad_sum = perf_gate.summarize_concurrent_records([{"runs": bad_runs, "peak_mib": 100.0}])
+            self.assertTrue(bad_sum["wave_integrity_errors"], f"{label} should record wave_integrity_errors")
+            rep = {
+                "mode": "compare",
+                "host_os": "linux",
+                "serial": {},
+                "cancel": {},
+                "concurrent": {"unpinned": {"baseline": valid_sum, "candidate": bad_sum}},
+            }
+            gate = perf_gate.evaluate_gate(rep, perf_gate.GateBudgets())
+            self.assertEqual(gate["verdict"], "FAIL", f"{label} must FAIL")
+            self.assertTrue(
+                any("wave integrity error" in f for f in gate["failures"]),
+                f"{label} expected wave integrity error in {gate['failures']}",
+            )
 
 
 if __name__ == "__main__":
