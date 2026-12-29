@@ -32,7 +32,7 @@ use crate::ggml_runtime::{
     GgmlStaticTensorArena,
 };
 use std::cell::{Cell, RefCell};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::thread::ThreadId;
 use std::time::Instant;
 
@@ -158,8 +158,8 @@ struct XasrEncoderEmbedOwnedOutput {
 }
 
 pub(crate) struct XasrZipformerEncoderGraph {
-    metadata: XasrZipformerExecutionMetadata,
-    weights: XasrEncoderWeights,
+    metadata: Arc<XasrZipformerExecutionMetadata>,
+    weights: Arc<XasrEncoderWeights>,
     backend: XasrEncoderGraphBackend,
     ggml_config: Option<GgmlCpuGraphConfig>,
     // Drop order is load-bearing: reusable sessions hold raw backend pointers
@@ -269,8 +269,8 @@ impl XasrZipformerEncoderGraph {
     ) -> Result<Self, XasrEncoderGraphError> {
         validate_metadata_and_weights(&metadata, &weights)?;
         Ok(Self {
-            metadata,
-            weights,
+            metadata: Arc::new(metadata),
+            weights: Arc::new(weights),
             backend: XasrEncoderGraphBackend::Reference,
             ggml_config: None,
             device_encoder_reuse: RefCell::new(None),
@@ -294,8 +294,8 @@ impl XasrZipformerEncoderGraph {
     ) -> Result<Self, XasrEncoderGraphError> {
         validate_metadata_and_weights(&metadata, &weights)?;
         Ok(Self {
-            metadata,
-            weights,
+            metadata: Arc::new(metadata),
+            weights: Arc::new(weights),
             backend: XasrEncoderGraphBackend::GgmlCpuStack0,
             ggml_config: Some(config),
             device_encoder_reuse: RefCell::new(None),
@@ -313,10 +313,12 @@ impl XasrZipformerEncoderGraph {
     }
 
     pub(crate) fn new_ggml_cpu_full_encoder(
-        metadata: XasrZipformerExecutionMetadata,
-        weights: XasrEncoderWeights,
+        metadata: impl Into<Arc<XasrZipformerExecutionMetadata>>,
+        weights: impl Into<Arc<XasrEncoderWeights>>,
         config: GgmlCpuGraphConfig,
     ) -> Result<Self, XasrEncoderGraphError> {
+        let metadata = metadata.into();
+        let weights = weights.into();
         validate_metadata_and_weights(&metadata, &weights)?;
         Ok(Self {
             metadata,
@@ -1691,6 +1693,7 @@ impl XasrZipformerEncoderGraph {
                 let mut runner_slot = self.ggml_runner.borrow_mut();
                 let mut arena_slot = self.weight_arena.borrow_mut();
                 if runner_slot.is_none() {
+                    map_ggml_stage("full_encoder_runner_init", check_cancel())?;
                     let runner = map_ggml_stage(
                         "full_encoder_runner_init",
                         GgmlCpuGraphRunner::new(config),
@@ -1856,10 +1859,18 @@ impl XasrZipformerEncoderGraph {
             ),
         );
         let compute_profile = xasr_encoder_profile_start();
-        let mut outputs = map_ggml_stage(
+        let mut outputs = match map_ggml_stage(
             "full_encoder_compute",
             graph.compute_outputs_f32(&output_specs),
-        )?;
+        ) {
+            Ok(outputs) => outputs,
+            Err(error) => {
+                // An aborted compute poisons the prepared graph, not the
+                // separate read-only weight arena. Rebuild only the graph.
+                *reuse_slot = None;
+                return Err(error);
+            }
+        };
         xasr_encoder_profile_log(
             "encoder_graph_compute",
             compute_profile,
@@ -2568,6 +2579,14 @@ fn xasr_encoder_profile_log(
             "openasr_xasr_profile stage={stage} elapsed_ms={:.3} {detail}",
             started_at.elapsed().as_secs_f64() * 1000.0
         );
+    }
+}
+
+fn check_cancel() -> Result<(), GgmlCpuGraphError> {
+    if crate::ggml_runtime::thread_job_cancel_requested() {
+        Err(GgmlCpuGraphError::Aborted)
+    } else {
+        Ok(())
     }
 }
 
@@ -3433,6 +3452,9 @@ fn build_xasr_weight_arena(
     runner: &GgmlCpuGraphRunner,
     weights: &XasrEncoderWeights,
 ) -> Result<XasrEncoderWeightArena, GgmlCpuGraphError> {
+    // Use the same per-job flag as GGML compute. The runner and arena
+    // stay local to the initializer until every upload has succeeded.
+    check_cancel()?;
     let layer_count = weights.stacks.iter().try_fold(0usize, |count, stack| {
         count
             .checked_add(stack.layers.len())
@@ -3452,6 +3474,7 @@ fn build_xasr_weight_arena(
     for stack in &weights.stacks {
         let mut layers = Vec::with_capacity(stack.layers.len());
         for layer in &stack.layers {
+            check_cancel()?;
             layers.push(allocate_layer_weight_arena_tensors(&arena, layer)?);
         }
         stacks.push(XasrStackWeightArena { layers });
@@ -3460,9 +3483,11 @@ fn build_xasr_weight_arena(
     let mut arena = arena;
     for (stack, stack_arena) in weights.stacks.iter().zip(&stacks) {
         for (layer, layer_tensors) in stack.layers.iter().zip(&stack_arena.layers) {
+            check_cancel()?;
             upload_layer_weight_arena_tensors(&mut arena, layer, layer_tensors)?;
         }
     }
+    check_cancel()?;
 
     Ok(XasrEncoderWeightArena {
         _arena: arena,

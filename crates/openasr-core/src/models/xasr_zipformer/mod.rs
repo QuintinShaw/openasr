@@ -19,7 +19,8 @@
 //! selection is architecture-specific; this module makes no performance claim.
 #![allow(dead_code)]
 
-pub(crate) mod decoder;
+pub(crate) mod cpu_session;
+mod decoder;
 pub(crate) mod device_head_graph;
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_ops;

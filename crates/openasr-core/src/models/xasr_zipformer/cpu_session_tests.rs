@@ -1,0 +1,380 @@
+use std::cell::{Cell, RefCell};
+use std::sync::mpsc;
+
+use super::*;
+use crate::api::backend::WorkProgressObserver;
+use crate::arch::{XASR_ZIPFORMER_GGML_ARCHITECTURE_ID, builtin_adapter_descriptor};
+use crate::device::execution_policy::ExecutionIntent;
+use crate::ggml_runtime::{
+    AutoGpuPolicy, GgufWriteTensor, GgufWriteTensorType, GgufWriteValue,
+    ResolvedFamilyRuntimeInput, write_gguf_file_v0,
+};
+use crate::models::ggml_asr_executor::{
+    GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrExecutionResult,
+    GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,
+};
+use crate::models::graph_runtime_config::install_request_inference_threads_override;
+use crate::models::native_execution_services::{
+    current_execution_lane_key, install_candidate_activation_pack,
+    install_native_execution_services, resolve_candidate_activation_lane,
+    run_execution_candidate_attempt, test_native_execution_services,
+};
+use crate::models::pack_verifier::{PackCandidate, PackVerifier, VerifiedPack};
+use crate::testing::TinyGgufFixtureSpec;
+
+use super::super::executor::XasrZipformerGgmlExecutor;
+use super::super::runtime_contract::{
+    parse_xasr_zipformer_execution_metadata, xasr_zipformer_loader_ready_runtime_tensors,
+};
+use crate::content_store::{admit_file, open_declared_lease};
+
+use super::super::frontend::XasrFbankFeatures;
+use crate::ggml_runtime::InheritedJobCancelGuard;
+
+// Request-thread rendezvous only. No global switches or timing assumptions.
+struct Pause(mpsc::Sender<()>, mpsc::Receiver<()>);
+
+impl Pause {
+    fn wait(self) {
+        self.0.send(()).unwrap();
+        self.1.recv_timeout(Duration::from_secs(20)).unwrap();
+    }
+}
+
+fn rendezvous() -> (Pause, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (send, reached) = mpsc::channel();
+    let (release, recv) = mpsc::channel();
+    (Pause(send, recv), reached, release)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Fault {
+    None,
+    Abort,
+    BadShape,
+}
+
+impl Fault {
+    pub(super) fn apply(
+        self,
+        mut features: XasrFbankFeatures,
+    ) -> (XasrFbankFeatures, Option<InheritedJobCancelGuard>) {
+        let abort = match self {
+            Self::None => None,
+            Self::Abort => Some(InheritedJobCancelGuard::arm(&Arc::new(
+                std::sync::atomic::AtomicBool::new(true),
+            ))),
+            Self::BadShape => {
+                features.data.clear();
+                None
+            }
+        };
+        (features, abort)
+    }
+}
+
+thread_local! {
+    static MISS: RefCell<Option<Pause>> = const { RefCell::new(None) };
+    static CHECKOUT: RefCell<Option<Pause>> = const { RefCell::new(None) };
+    static FAULT: Cell<Fault> = const { Cell::new(Fault::None) };
+}
+
+pub(super) fn after_miss() {
+    if let Some(pause) = MISS.take() {
+        pause.wait();
+    }
+}
+
+pub(super) fn before_checkout() -> Fault {
+    if let Some(pause) = CHECKOUT.take() {
+        pause.wait();
+    }
+    FAULT.replace(Fault::None)
+}
+
+#[cfg(test)]
+fn write_fixture(path: &Path) {
+    let fixture =
+        TinyGgufFixtureSpec::xasr_zipformer_oasr_v1_metadata_ready_for_runtime_fail_closed(
+            "xasr-session",
+        )
+        .with_metadata("xasr.feature_dim", "80")
+        .with_metadata("xasr.left_context_len", "32")
+        .with_string_array_metadata(
+            "tokenizer.ggml.tokens",
+            (0..32).map(|id| format!("piece{id}")),
+        );
+    let metadata = parse_xasr_zipformer_execution_metadata(&fixture.metadata).unwrap();
+    let values = fixture
+        .metadata
+        .into_iter()
+        .map(|(key, value)| (key, GgufWriteValue::String(value)))
+        .chain(
+            fixture
+                .metadata_string_arrays
+                .into_iter()
+                .map(|(key, value)| (key, GgufWriteValue::StringArray(value))),
+        )
+        .collect();
+    let tensors = xasr_zipformer_loader_ready_runtime_tensors(&metadata)
+        .into_iter()
+        .map(|(name, dims)| {
+            let count = dims.iter().product::<u64>();
+            // Keep the deep conv stem finite without making BiasNorm's
+            // denominator zero, and give the joiner a stable nonblank class.
+            let output_bias = name
+                == super::super::package_import::compact_xasr_name("joiner.output_linear.bias");
+            let data = (0..count)
+                .flat_map(|index| {
+                    let value: f32 = if output_bias && index == 1 {
+                        1.0
+                    } else {
+                        (((index % 17) as f32) - 8.5) * 0.001
+                    };
+                    value.to_le_bytes()
+                })
+                .collect();
+            GgufWriteTensor {
+                name,
+                dims,
+                tensor_type: GgufWriteTensorType::F32,
+                data,
+            }
+        })
+        .collect::<Vec<_>>();
+    write_gguf_file_v0(path, &values, &tensors).unwrap();
+}
+
+#[test]
+fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation() {
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("direct.oasr");
+    write_fixture(&loose);
+    let root = temp.path().join("store");
+    let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+    let open_sealed = || {
+        let lease = open_declared_lease(&root, &installed.digest, installed.size_bytes).unwrap();
+        PackVerifier.verify_admission_lease(&lease).unwrap()
+    };
+    crate::test_process_env::with_test_process_env(
+        [
+            (
+                "OPENASR_HOME",
+                Some(temp.path().join("home").into_os_string()),
+            ),
+            ("OPENASR_MODELS_DIR", Some(root.clone().into_os_string())),
+        ],
+        || {
+            let executor = XasrZipformerGgmlExecutor::default();
+            let services = test_native_execution_services();
+            let broker = services.memory_broker();
+            let run = |pack: VerifiedPack, context: crate::RequestExecutionContext| {
+                let _services = install_native_execution_services(&services);
+                let candidate =
+                    resolve_candidate_activation_lane(&services, &pack, ExecutionIntent::CpuOnly)
+                        .unwrap();
+                let _quote = install_candidate_activation_pack(pack.clone());
+                let outcome = run_execution_candidate_attempt(&services, &candidate, || {
+                    let _threads = install_request_inference_threads_override(Some(1));
+                    let preference = GgmlAsrBackendPreference::CpuOnly;
+                    let runtime = ResolvedFamilyRuntimeInput::resolve(
+                        preference.request_backend_override(),
+                        AutoGpuPolicy::AllBackends,
+                    );
+                    let lane = current_execution_lane_key(runtime.backend());
+                    executor.execute_view(&GgmlAsrExecutionViewRequest {
+                        execution_services: Arc::clone(&services),
+                        decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                        selected_family: builtin_adapter_descriptor(
+                            XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,
+                        ),
+                        verified_pack: pack,
+                        prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(vec![0.0; 3_200]),
+                        request_options: Default::default(),
+                        backend_preference: preference,
+                        resolved_runtime: runtime,
+                        execution_context: Arc::new(context.with_native_execution_lane(lane)),
+                    })
+                });
+                assert!(
+                    outcome.candidate_failure.is_none(),
+                    "{:?}",
+                    outcome.candidate_failure
+                );
+                outcome.result
+            };
+            let loose_run = || {
+                let pack = PackVerifier
+                    .verify_candidate(PackCandidate::new(loose.clone()))
+                    .unwrap();
+                let source = pack.preflight().runtime_source();
+                assert!(!is_sealed(source));
+                let weak = Arc::downgrade(&source.backing_mmap());
+                let output: GgmlAsrExecutionResult = run(
+                    pack,
+                    crate::RequestExecutionContext::uncancellable("direct"),
+                )
+                .unwrap();
+                assert!(
+                    weak.upgrade().is_none(),
+                    "direct request left a live file mapping"
+                );
+                assert_eq!(broker.pack_weight_residency_live_count(), 0);
+                output
+            };
+            let expected = loose_run();
+            assert_eq!(loose_run(), expected);
+            let sealed = open_sealed();
+            assert!(is_sealed(sealed.preflight().runtime_source()));
+            let id = sealed.preflight().runtime_source().content_id().to_owned();
+            let cache = executor.cpu_sessions();
+            let normal = || {
+                run(
+                    open_sealed(),
+                    crate::RequestExecutionContext::uncancellable("sealed"),
+                )
+            };
+            for pause_at_miss in [true, false] {
+                let (pause, reached, release) = rendezvous();
+                std::thread::scope(|scope| {
+                    let stale = scope.spawn(|| {
+                        if pause_at_miss {
+                            MISS.set(Some(pause));
+                        } else {
+                            CHECKOUT.set(Some(pause));
+                        }
+                        normal()
+                    });
+                    reached.recv_timeout(Duration::from_secs(20)).unwrap();
+                    if pause_at_miss {
+                        executor.evict_prepared_runtime_content_id(&id);
+                    } else {
+                        GgmlAsrViewExecutor::unload_idle_state(&executor);
+                    }
+                    release.send(()).unwrap();
+                    assert!(
+                        stale
+                            .join()
+                            .unwrap()
+                            .unwrap_err()
+                            .to_string()
+                            .contains("evicted")
+                    );
+                });
+                assert_eq!(cache.sessions.usage_for_test().0, 0);
+                assert_eq!(broker.pack_weight_residency_live_count(), 0);
+            }
+            // Both callers miss. Resume the second after the first has
+            // published the model but before its candidate has committed.
+            let (miss, missed, resume) = rendezvous();
+
+            let control = Arc::new(crate::TranscriptionControl::new());
+            let (reached_decode, reached) = mpsc::sync_channel(1);
+            let (release_decode, release) = mpsc::channel();
+            let release = Mutex::new(Some(release));
+            let context = crate::RequestExecutionContext::new(None, Arc::clone(&control))
+                .with_decode_work_progress_observer(WorkProgressObserver::new(move |_, _| {
+                    if let Some(release) = release.lock().unwrap().take() {
+                        reached_decode.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(20)).unwrap();
+                    }
+                }));
+            std::thread::scope(|scope| {
+                let (peer_started, peer) = mpsc::channel();
+                let (release_peer, peer_release) = mpsc::channel();
+                let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() > 2);
+                let run = &run;
+                let open_sealed = &open_sealed;
+                let survivor = scope.spawn(move || {
+                    MISS.set(Some(miss));
+                    let pack = open_sealed();
+                    let context = crate::RequestExecutionContext::uncancellable("peer");
+                    let context = if parallel {
+                        let gate = Mutex::new(Some(peer_release));
+                        context.with_decode_work_progress_observer(WorkProgressObserver::new(
+                            move |_, _| {
+                                if let Some(release) = gate.lock().unwrap().take() {
+                                    peer_started.send(()).unwrap();
+                                    release.recv_timeout(Duration::from_secs(20)).unwrap();
+                                }
+                            },
+                        ))
+                    } else {
+                        context
+                    };
+                    run(pack, context)
+                });
+                missed.recv_timeout(Duration::from_secs(20)).unwrap();
+                let canceled = scope.spawn(|| run(open_sealed(), context));
+                reached
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("synthetic inference reached decode");
+                resume.send(()).unwrap();
+                if parallel {
+                    peer.recv_timeout(Duration::from_secs(20))
+                        .expect("peer decoded before candidate commit");
+                }
+                control.request_cancel();
+                release_decode.send(()).unwrap();
+                assert!(
+                    canceled
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("canceled")
+                );
+                if parallel {
+                    release_peer.send(()).unwrap();
+                }
+                assert_eq!(survivor.join().unwrap().unwrap(), expected);
+            });
+            assert_eq!(
+                run(
+                    open_sealed(),
+                    crate::RequestExecutionContext::uncancellable("recovery")
+                )
+                .unwrap(),
+                expected
+            );
+            assert_eq!(broker.pack_weight_residency_live_count(), 1);
+            for (fault, reason) in [
+                (Fault::Abort, "canceled"),
+                (Fault::BadShape, "feature data"),
+            ] {
+                assert_eq!(cache.sessions.usage_for_test().0, 1);
+                FAULT.set(fault);
+                let error = normal().unwrap_err().to_string();
+                assert!(error.contains(reason), "{error}");
+                assert_eq!(cache.sessions.usage_for_test().0, 0);
+                assert_eq!(normal().unwrap(), expected);
+            }
+            GgmlAsrViewExecutor::unload_idle_state(&executor);
+            assert_eq!(broker.pack_weight_residency_live_count(), 0);
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_sealed_object_rejects_the_old_generation_even_with_identical_bytes() {
+    use std::fs;
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("direct.oasr");
+    write_fixture(&loose);
+    let root = temp.path().join("store");
+    let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+    let id = format!("sha256:{}", installed.digest);
+    let held = crate::validate_ggml_runtime_source_path(&installed.object_path).unwrap();
+    assert!(matches_sealed_generation(&root, &held, &id));
+    fs::rename(&installed.object_path, temp.path().join("old.oasr")).unwrap();
+    fs::copy(&loose, &installed.object_path).unwrap();
+    crate::content_store::seal_object(&installed.object_path).unwrap();
+    let current = crate::validate_ggml_runtime_source_path(&installed.object_path).unwrap();
+    assert_eq!(
+        held.freshly_hashed_content_id(),
+        current.freshly_hashed_content_id()
+    );
+    assert!(matches_sealed_generation(&root, &current, &id));
+    assert!(!matches_sealed_generation(&root, &held, &id));
+}

@@ -147,7 +147,9 @@ impl XasrIncrementalDecoder {
         // driving this decoder); each hop is a single short chunk, so the
         // decode loop itself never cancels mid-hop.
         self.call_decode(move |runtime, state, features| {
-            runtime.decode_available_chunks(state, features, final_flush, &|| false, None)
+            runtime
+                .decode_available_chunks(state, features, final_flush, &|| false, None)
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -156,7 +158,9 @@ impl XasrIncrementalDecoder {
         final_flush: bool,
     ) -> Result<HopDecodeOutcome, GgmlAsrExecutionError> {
         self.call_decode(move |runtime, state, features| {
-            runtime.decode_next_chunk(state, features, final_flush, &|| false)
+            runtime
+                .decode_next_chunk(state, features, final_flush, &|| false)
+                .map_err(|e| e.to_string())
         })
     }
 

@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::ggml_runtime::{
@@ -21,16 +21,17 @@ use crate::models::system_memory_owner::{
 use super::decoder::XasrDecoder;
 use super::device_head_graph::XasrDeviceHead;
 use super::encoder_graph::{
-    XasrEncoderChunkState, XasrEncoderFeatureInput, XasrZipformerEncoderGraph,
+    XasrEncoderChunkState, XasrEncoderFeatureInput, XasrEncoderGraphError,
+    XasrZipformerEncoderGraph,
 };
-use super::encoder_weights::load_xasr_encoder_weights;
+use super::encoder_weights::{XasrEncoderWeights, load_xasr_encoder_weights};
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XasrFbankFeatures, XasrFbankFrontend};
 use super::graph_config::{
     xasr_zipformer_encoder_graph_config, xasr_zipformer_speculative_blank_batch,
 };
 use super::greedy::{
-    DEFAULT_MAX_SYMBOLS_PER_FRAME, XasrGreedyDecodeResult, greedy_decode_frames_incremental,
-    greedy_decode_frames_incremental_with_backend,
+    DEFAULT_MAX_SYMBOLS_PER_FRAME, DecodeError, XasrGreedyDecodeResult,
+    greedy_decode_frames_incremental, greedy_decode_frames_incremental_with_backend,
 };
 use super::joiner::XasrJoiner;
 use super::runtime_contract::{
@@ -68,14 +69,19 @@ impl XasrHeadPlan {
 }
 
 /// Freeze both the pack content and the exact joiner before admission.
-pub(super) type XasrRuntimeActorKey = (PackContentKey, ExecutionLaneKey, XasrHeadPlan);
+pub(super) type XasrRuntimeActorKey = (
+    PackContentKey,
+    ExecutionLaneKey,
+    XasrHeadPlan,
+    crate::StrongFileIdentity,
+);
 pub(super) type XasrRuntimeActorPool =
     AdmittedPinnedRuntimeActorCheckoutPool<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
 pub(super) type XasrRuntimeActor =
     PinnedRuntimeActorCheckout<XasrRuntimeActorKey, XasrZipformerPreparedRuntime>;
 
 enum XasrPreparedDecodeBackend {
-    Host(Box<XasrHostDecodeBackend>),
+    Host(Arc<XasrHostDecodeBackend>),
     Device(Box<XasrDeviceHead>),
 }
 
@@ -84,9 +90,74 @@ struct XasrHostDecodeBackend {
     joiner: XasrJoiner,
 }
 
+// These model-lifetime values are immutable even while two CPU actors decode.
+pub(super) struct XasrCpuWeights {
+    metadata: Arc<XasrZipformerExecutionMetadata>,
+    tokenizer: Arc<XasrZipformerTokenizer>,
+    encoder: Arc<XasrEncoderWeights>,
+    head: Arc<XasrHostDecodeBackend>,
+    pub(super) retained_system_memory_bytes: u64,
+}
+
+impl XasrCpuWeights {
+    pub(super) fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Self, String> {
+        let reader = build_runtime_tensor_reader_from_preflight(preflight)
+            .map_err(|error| error.to_string())?;
+        let metadata = parse_xasr_zipformer_execution_metadata(preflight.metadata())
+            .map_err(|error| error.to_string())?;
+        let tokenizer =
+            XasrZipformerTokenizer::from_metadata(preflight.metadata(), metadata.blank_id)?;
+        let encoder =
+            load_xasr_encoder_weights(&reader, &metadata).map_err(|error| error.to_string())?;
+        let (head, head_bytes) = XasrHostDecodeBackend::load(&reader, &metadata)?;
+        let mut retained = crate::models::system_memory_owner::SystemMemoryCapacity::default();
+        retained.add(metadata.retained_system_memory_bytes()?, "xasr metadata")?;
+        retained.add(tokenizer.retained_system_memory_bytes()?, "xasr tokenizer")?;
+        retained.add(
+            encoder.retained_system_memory_bytes()?,
+            "xasr encoder weights",
+        )?;
+        retained.add(head_bytes, "xasr host head weights")?;
+        Ok(Self {
+            metadata: Arc::new(metadata),
+            tokenizer: Arc::new(tokenizer),
+            encoder: Arc::new(encoder),
+            head: Arc::new(head),
+            retained_system_memory_bytes: retained.finish(),
+        })
+    }
+}
+
+impl XasrHostDecodeBackend {
+    fn load(
+        reader: &GgufTensorDataReader,
+        metadata: &XasrZipformerExecutionMetadata,
+    ) -> Result<(Self, u64), String> {
+        let decoder_weights =
+            load_xasr_decoder_weights(reader, metadata).map_err(|e| e.to_string())?;
+        let joiner_weights =
+            load_xasr_joiner_weights(reader, metadata).map_err(|e| e.to_string())?;
+        let bytes = decoder_weights
+            .retained_system_memory_bytes()?
+            .checked_add(joiner_weights.retained_system_memory_bytes()?)
+            .ok_or_else(|| "xasr host head byte count overflowed".to_string())?;
+        Ok((
+            Self {
+                decoder: XasrDecoder::new(
+                    decoder_weights,
+                    metadata.decoder_context_size,
+                    metadata.blank_id,
+                ),
+                joiner: XasrJoiner::new(joiner_weights),
+            },
+            bytes,
+        ))
+    }
+}
+
 pub(super) struct XasrZipformerPreparedRuntime {
-    metadata: XasrZipformerExecutionMetadata,
-    tokenizer: XasrZipformerTokenizer,
+    metadata: Arc<XasrZipformerExecutionMetadata>,
+    tokenizer: Arc<XasrZipformerTokenizer>,
     encoder: XasrZipformerEncoderGraph,
     decode_backend: XasrPreparedDecodeBackend,
     retained_system_memory_bytes: u64,
@@ -213,13 +284,22 @@ impl XasrChunkedDecodeState {
     }
 }
 
+#[cfg(test)]
 pub(super) fn new_runtime_actor_pool() -> XasrRuntimeActorPool {
+    runtime_actor_pool(true)
+}
+
+pub(super) fn runtime_actor_pool(retain_idle: bool) -> XasrRuntimeActorPool {
     let max_committed_requested_bytes =
         crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
     AdmittedPinnedRuntimeActorCheckoutPool::new(
         "openasr-xasr-runtime-owner",
         AdmittedPinnedRuntimeActorCheckoutPoolLimits::new(
-            XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES,
+            if retain_idle {
+                XASR_RUNTIME_ACTOR_CACHE_MAX_IDLE_ENTRIES
+            } else {
+                0
+            },
             max_committed_requested_bytes,
             XASR_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         ),
@@ -252,6 +332,7 @@ fn plan_prepared_runtime_checkout(
             PackContentKey::for_runtime_source(&preflight.runtime_source),
             stage_lane,
             XasrHeadPlan::for_request(backend, speculative_blank_batch),
+            preflight.runtime_source().strong_file_identity(),
         ),
         graph_config,
     })
@@ -313,7 +394,7 @@ pub(super) fn checkout_prepared_runtime(
     result
 }
 
-fn xasr_runtime_system_memory_quote(
+pub(super) fn xasr_runtime_system_memory_quote(
     gguf_metadata: &GgufMetadata,
     tensor_index: &crate::GgufTensorIndex,
     pack_content_id: &str,
@@ -326,7 +407,6 @@ fn xasr_runtime_system_memory_quote(
     })?;
     let mut quote =
         PreparedRuntimeQuoteBuilder::new::<XasrZipformerPreparedRuntime>(pack_content_id);
-    // Runtime + encoder graph each retain one metadata clone.
     for values in [
         &metadata.num_encoder_layers,
         &metadata.encoder_dims,
@@ -338,20 +418,12 @@ fn xasr_runtime_system_memory_quote(
         &metadata.downsampling_factors,
     ] {
         quote.add_owned_elements::<usize>(
-            u64::try_from(values.len())
-                .map_err(|_| {
-                    SystemMemoryOwnerError::capacity_failure(
-                        "xasr_runtime_quote",
-                        "xasr metadata vector length does not fit u64",
-                    )
-                })?
-                .checked_mul(2)
-                .ok_or_else(|| {
-                    SystemMemoryOwnerError::capacity_failure(
-                        "xasr_runtime_quote",
-                        "xasr duplicated metadata vector length overflowed",
-                    )
-                })?,
+            u64::try_from(values.len()).map_err(|_| {
+                SystemMemoryOwnerError::capacity_failure(
+                    "xasr_runtime_quote",
+                    "xasr metadata vector length does not fit u64",
+                )
+            })?,
             "xasr metadata vectors",
         )?;
     }
@@ -509,6 +581,26 @@ impl XasrZipformerPreparedRuntime {
         )
     }
 
+    pub(super) fn from_cpu_weights(
+        weights: &XasrCpuWeights,
+        graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
+    ) -> Result<Self, String> {
+        let encoder = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(
+            Arc::clone(&weights.metadata),
+            Arc::clone(&weights.encoder),
+            graph_config,
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(Self {
+            metadata: Arc::clone(&weights.metadata),
+            tokenizer: Arc::clone(&weights.tokenizer),
+            encoder,
+            decode_backend: XasrPreparedDecodeBackend::Host(Arc::clone(&weights.head)),
+            // Shared model data and lazy native graph allocations have separate leases.
+            retained_system_memory_bytes: 0,
+        })
+    }
+
     fn from_reader_metadata_with_graph_config(
         reader: &GgufTensorDataReader,
         gguf_metadata: &GgufMetadata,
@@ -524,46 +616,24 @@ impl XasrZipformerPreparedRuntime {
             load_xasr_encoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
         xasr_profile_log("encoder_weights", weights_profile, format_args!(""));
         let mut retained = crate::models::system_memory_owner::SystemMemoryCapacity::default();
-        retained.add(
-            metadata
-                .retained_system_memory_bytes()?
-                .checked_mul(2)
-                .ok_or_else(|| "xasr duplicated metadata byte count overflowed".to_string())?,
-            "xasr runtime and encoder metadata",
-        )?;
+        retained.add(metadata.retained_system_memory_bytes()?, "xasr metadata")?;
         retained.add(tokenizer.retained_system_memory_bytes()?, "xasr tokenizer")?;
         retained.add(
             encoder_weights.retained_system_memory_bytes()?,
             "xasr encoder weights",
         )?;
+        let metadata = Arc::new(metadata);
         let encoder = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(
-            metadata.clone(),
+            Arc::clone(&metadata),
             encoder_weights,
             graph_config,
         )
         .map_err(|e| e.to_string())?;
         let decode_backend = match head {
             XasrHeadPlan::Host => {
-                let decoder_weights =
-                    load_xasr_decoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
-                let joiner_weights =
-                    load_xasr_joiner_weights(reader, &metadata).map_err(|e| e.to_string())?;
-                retained.add(
-                    decoder_weights.retained_system_memory_bytes()?,
-                    "xasr decoder weights",
-                )?;
-                retained.add(
-                    joiner_weights.retained_system_memory_bytes()?,
-                    "xasr joiner weights",
-                )?;
-                XasrPreparedDecodeBackend::Host(Box::new(XasrHostDecodeBackend {
-                    decoder: XasrDecoder::new(
-                        decoder_weights,
-                        metadata.decoder_context_size,
-                        metadata.blank_id,
-                    ),
-                    joiner: XasrJoiner::new(joiner_weights),
-                }))
+                let (host, bytes) = XasrHostDecodeBackend::load(reader, &metadata)?;
+                retained.add(bytes, "xasr host head weights")?;
+                XasrPreparedDecodeBackend::Host(Arc::new(host))
             }
             XasrHeadPlan::Graph {
                 speculative_blank_batch,
@@ -583,7 +653,7 @@ impl XasrZipformerPreparedRuntime {
         Ok(Self {
             decode_backend,
             metadata,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             encoder,
             retained_system_memory_bytes,
         })
@@ -595,7 +665,12 @@ impl XasrZipformerPreparedRuntime {
         is_canceled: &dyn Fn() -> bool,
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<XasrGreedyDecodeResult, String> {
-        let total_profile = xasr_profile_start();
+        let features = Self::prepare_features(samples)?;
+        self.transcribe_features(&features, is_canceled, decode_work_progress)
+            .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn prepare_features(samples: &[f32]) -> Result<XasrFbankFeatures, String> {
         let fbank_profile = xasr_profile_start();
         let frontend = XasrFbankFrontend::new();
         // Batch decode is one shot, so the whole input is the final flush:
@@ -620,10 +695,20 @@ impl XasrZipformerPreparedRuntime {
             format_args!("samples={} frames={}", samples.len(), features.n_frames),
         );
 
+        Ok(features)
+    }
+
+    pub(super) fn transcribe_features(
+        &mut self,
+        features: &XasrFbankFeatures,
+        is_canceled: &dyn Fn() -> bool,
+        decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
+    ) -> Result<XasrGreedyDecodeResult, DecodeError> {
+        let total_profile = xasr_profile_start();
         let mut state = self.new_decode_state();
         self.decode_available_chunks(
             &mut state,
-            &features,
+            features,
             true,
             is_canceled,
             decode_work_progress,
@@ -685,7 +770,7 @@ impl XasrZipformerPreparedRuntime {
         final_flush: bool,
         is_canceled: &dyn Fn() -> bool,
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, DecodeError> {
         let mut new_tokens = 0usize;
         let mut greedy_elapsed = Duration::ZERO;
         let mut processed_chunks = 0usize;
@@ -737,7 +822,10 @@ impl XasrZipformerPreparedRuntime {
         features: &XasrFbankFeatures,
         final_flush: bool,
         is_canceled: &dyn Fn() -> bool,
-    ) -> Result<HopDecodeOutcome, String> {
+    ) -> Result<HopDecodeOutcome, DecodeError> {
+        if is_canceled() {
+            return Err(DecodeError::Canceled);
+        }
         let chunk_hop = self.metadata.decode_chunk_len;
         let chunk_input_frames = chunk_hop
             .checked_add(XASR_ZIPFORMER_STREAMING_WARMUP_FRAMES)
@@ -780,7 +868,13 @@ impl XasrZipformerPreparedRuntime {
         let chunk = self
             .encoder
             .encode_streaming_chunk_from_features(&input, state.encoder_state.as_ref())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| match e {
+                XasrEncoderGraphError::Ggml {
+                    source: crate::ggml_runtime::GgmlCpuGraphError::Aborted,
+                    ..
+                } => DecodeError::Canceled,
+                other => DecodeError::Failed(other.to_string()),
+            })?;
         xasr_profile_log(
             "encoder_chunk",
             chunk_profile,
