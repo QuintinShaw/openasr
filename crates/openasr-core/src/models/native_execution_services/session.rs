@@ -489,7 +489,7 @@ pub(crate) enum Stage {
     Decoder,
 }
 
-fn allocate_session<R, E>(
+pub(crate) fn allocate_session<R, E>(
     quote: SystemMemoryAllocationQuote,
     build: impl FnOnce() -> Result<R, E>,
     measure: fn(&R) -> Result<u64, String>,
@@ -1081,7 +1081,19 @@ mod pool {
 
     type Reply<O> = mpsc::Receiver<Result<O, Error>>;
 
+    impl<R> std::fmt::Debug for SessionWorker<R> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("SessionWorker")
+                .field(&self.worker.id)
+                .finish()
+        }
+    }
+
     impl<R: 'static> SessionWorker<R> {
+        pub(crate) fn same_owner(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.worker, &other.worker)
+        }
+
         fn start<E: Send + 'static>(
             name: &'static str,
             owner: Option<RuntimeOwnerDescriptor>,
@@ -1654,6 +1666,14 @@ mod pool {
     pub(crate) struct SharedSessionPool<K, R> {
         name: &'static str,
         cache: SingleFlightWeightedCache<K, Arc<Worker<R>>>,
+    }
+
+    impl<K, R> std::fmt::Debug for SharedSessionPool<K, R> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_tuple("SharedSessionPool")
+                .field(&self.name)
+                .finish()
+        }
     }
 
     impl<K: Clone + Eq + Hash + Send + Sync + 'static, R: 'static> SharedSessionPool<K, R> {

@@ -530,7 +530,7 @@ impl GgmlLaneDecodeEvidence {
     /// HIP and Vulkan local-dev qualification passed real-family token
     /// evidence.v1 with resident-KV graphs. Compact first-max stays unproven,
     /// so the planner keeps FullLogits while authorizing reusable graphs.
-    const fn discrete_gpu_reusable_full_logits() -> Self {
+    const fn gpu_reusable_full_logits() -> Self {
         Self {
             compact_selector: GgmlLaneCompactSelectorEvidence::unknown(),
             reuse: GgmlLaneReuseEvidence::validated(),
@@ -574,7 +574,11 @@ impl GgmlLaneDecodeEvidence {
     }
 }
 
-const GGML_DECODE_LANE_EVIDENCE_REVISION: u64 = 2;
+// Scope the new graph contract to Metal. Receipts for other lanes still
+// describe the same policy and remain comparable to their existing evidence.
+const fn decode_lane_evidence_revision(metal: bool) -> u64 {
+    if metal { 3 } else { 2 }
+}
 
 /// Conditional planner policy for an admitted provider lane, not proof that a
 /// device exists or that a particular request executed on it. Qualification
@@ -582,12 +586,15 @@ const GGML_DECODE_LANE_EVIDENCE_REVISION: u64 = 2;
 pub(crate) fn provider_decode_reuse_policy(
     provider: ExecutionProvider,
 ) -> (GgmlDecodeReuseMode, u64) {
-    let evidence = if discrete_gpu_reuse_is_proven(provider) {
-        GgmlLaneDecodeEvidence::discrete_gpu_reusable_full_logits()
+    let evidence = if gpu_reuse_is_proven(provider) {
+        GgmlLaneDecodeEvidence::gpu_reusable_full_logits()
     } else {
         GgmlLaneDecodeEvidence::unknown()
     };
-    (evidence.reuse.mode(), GGML_DECODE_LANE_EVIDENCE_REVISION)
+    (
+        evidence.reuse.mode(),
+        decode_lane_evidence_revision(provider == ExecutionProvider::Metal),
+    )
 }
 
 fn lane_decode_evidence_for_preference(
@@ -639,14 +646,14 @@ fn lane_decode_evidence_for_backend_capabilities(
     if capabilities.supports_native_argmax_first_op() && native_first_max_compact_is_proven(backend)
     {
         GgmlLaneDecodeEvidence::cpu_native_first_max_token()
-    } else if discrete_gpu_reuse_is_proven(provider) {
-        GgmlLaneDecodeEvidence::discrete_gpu_reusable_full_logits()
+    } else if gpu_reuse_is_proven(provider) {
+        GgmlLaneDecodeEvidence::gpu_reusable_full_logits()
     } else {
         GgmlLaneDecodeEvidence::unknown()
     }
 }
 
-const fn discrete_gpu_reuse_is_proven(provider: ExecutionProvider) -> bool {
+const fn gpu_reuse_is_proven(provider: ExecutionProvider) -> bool {
     // HIP gfx1200 local-dev qualification passed real-family token evidence.v1
     // with capture-on. Vulkan on the same GPU is capture-unsupported, but
     // keeping the ggml graph (ReusableGraph) is still far cheaper than
@@ -654,9 +661,13 @@ const fn discrete_gpu_reuse_is_proven(provider: ExecutionProvider) -> bool {
     // first-max stays unproven. CUDA on sm_86 produced the same JFK/longform
     // CUDA0 transcripts as the Vulkan reusable lane; leaving it FreshGraph
     // was a 2-8x RTF regression versus the 0.1.36 reusable CUDA sidecar.
+    // Metal also reuses the graph, without requiring capture or compact output.
     matches!(
         provider,
-        ExecutionProvider::Hip | ExecutionProvider::Vulkan | ExecutionProvider::Cuda
+        ExecutionProvider::Hip
+            | ExecutionProvider::Vulkan
+            | ExecutionProvider::Cuda
+            | ExecutionProvider::Metal
     )
 }
 
@@ -1303,7 +1314,7 @@ impl ResolvedFamilyRuntimeInput {
         // Compact native first-max requires both a live `supports_op`
         // declaration for GGML_OP_ARGMAX_FIRST and proven evidence
         // dimensions. Metal stays FullLogits because it does not support the
-        // op. CUDA, HIP, and Vulkan reuse is proven on local-dev qualification,
+        // op. Metal, CUDA, HIP, and Vulkan have independent reuse evidence,
         // so those lanes get ReusableGraph under FullLogits. Vulkan remains
         // capture-unsupported (no native executable cache) but still reuses
         // the ggml graph. Generic first/last-max
@@ -1317,7 +1328,7 @@ impl ResolvedFamilyRuntimeInput {
             native_gqa: resolve_native_gqa_capability(preference.as_ref(), backend),
             output_contract,
             decode_evidence: evidence,
-            evidence_revision: GGML_DECODE_LANE_EVIDENCE_REVISION,
+            evidence_revision: decode_lane_evidence_revision(backend == GgmlCpuGraphBackend::Metal),
             output_plan: plan_decode_output(output_contract, evidence, logits_consumers),
             reuse_mode: evidence.reuse.mode(),
         }
@@ -2613,19 +2624,6 @@ struct GgmlCpuStepBufferPool {
 }
 
 impl GgmlCpuStepBufferPool {
-    // The previous graph has already been reset. Release its allocation and
-    // admission lease before either growth or native multi-buffer fallback.
-    fn prepare_metal_step(&mut self, chunks: &[ContextBufferChunk]) -> Option<ContextBufferChunk> {
-        let [chunk] = chunks else {
-            *self = Self::new();
-            return None;
-        };
-        if chunk.requested_bytes > self.capacity_bytes {
-            *self = Self::new();
-        }
-        Some(*chunk)
-    }
-
     const fn new() -> Self {
         Self {
             buffer: None,
@@ -3665,17 +3663,6 @@ impl GgmlCpuGraphRunner {
     }
 
     pub(crate) fn start_graph(&mut self) -> GgmlCpuGraphBuilder<'_> {
-        self.start_transient_graph(false)
-    }
-
-    /// Only the backing allocation survives a step. Graph, inputs (including
-    /// the full host KV prefix), and selection evidence are rebuilt each time.
-    /// The caller must release the pool when the decode session ends.
-    pub(crate) fn start_fresh_decode_step(&mut self) -> GgmlCpuGraphBuilder<'_> {
-        self.start_transient_graph(true)
-    }
-
-    fn start_transient_graph(&mut self, decode_step: bool) -> GgmlCpuGraphBuilder<'_> {
         if let Some(scheduler) = self.scheduler.as_ref() {
             // `ggml_reset` discards the old graph metadata. Detach any
             // scheduler-owned tensor bindings first, while that graph and the
@@ -3703,11 +3690,9 @@ impl GgmlCpuGraphRunner {
                     memory_owner,
                     graph: None,
                 });
-        // Scheduler-owned buffers must never be rebound here. Direct Metal
-        // opts in for token steps only, not for large encoders or prefill.
+        // Scheduler-owned buffers must never be rebound here.
         let step_buffer_pool = (scheduler.is_none()
-            && (self.backend_kind == GgmlCpuGraphBackend::Cpu
-                || (decode_step && self.backend_kind == GgmlCpuGraphBackend::Metal)))
+            && self.backend_kind == GgmlCpuGraphBackend::Cpu)
             .then_some(&mut self.cpu_step_buffer_pool);
         let lifecycle = super::current_graph_lifecycle_collector()
             .map(|collector| GgmlGraphLifecycleState::created(&self.execution_identity, collector));
@@ -9536,22 +9521,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             return Ok(());
         }
         if let Some(pool) = self.step_buffer_pool.as_deref_mut() {
-            if self.backend_kind == GgmlCpuGraphBackend::Metal {
-                let buft = NonNull::new(unsafe {
-                    ffi::ggml_backend_get_default_buffer_type(self.backend.as_ptr())
-                })
-                .ok_or_else(|| backend_buffer_allocation_failure("metal-step-buffer"))?;
-                let chunks = measure_context_buffer_chunks(self.context, buft)?;
-                if let Some(chunk) = pool.prepare_metal_step(&chunks) {
-                    return bind_metal_step_scratch(self.context, self.backend, buft, pool, chunk);
-                }
-                // A single tallocr cannot represent a split native allocation.
-                self.buffer = Some(GgmlBackendBufferGuard::allocate(
-                    self.context,
-                    self.backend,
-                )?);
-                return Ok(());
-            }
             return bind_ctx_tensors_grow_to_fit(self.context, self.backend, pool);
         }
         let buffer = GgmlBackendBufferGuard::allocate(self.context, self.backend)?;
@@ -11919,7 +11888,7 @@ fn bind_ctx_tensors_grow_to_fit(
         // across a session whose required size grows step over step, instead
         // of the O(steps) alloc+free churn this pool replaces.
         let new_capacity = required.max(pool.capacity_bytes.saturating_mul(2));
-        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, new_capacity, None)?;
+        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, new_capacity)?;
         // ggml may round `new_capacity` up internally (allocator alignment);
         // track what it actually committed so a later step's capacity check
         // never reuses a buffer smaller than ggml believes it allocated.
@@ -11932,34 +11901,6 @@ fn bind_ctx_tensors_grow_to_fit(
         .as_ref()
         .expect("capacity_bytes > 0 implies buffer is populated");
     bind_unallocated_context_tensors(context, buffer.raw(), "cpu-step-buffer-pool")
-}
-
-fn bind_metal_step_scratch(
-    context: NonNull<c_void>,
-    backend: NonNull<c_void>,
-    buft: NonNull<c_void>,
-    pool: &mut GgmlCpuStepBufferPool,
-    chunk: ContextBufferChunk,
-) -> Result<(), GgmlCpuGraphError> {
-    ensure_backend_device_present(backend)?;
-    if pool.buffer.is_none() {
-        let limit = unsafe { openasr_ggml_backend_buft_get_max_size(buft.as_ptr()) };
-        let size = chunk
-            .requested_bytes
-            .checked_next_multiple_of(1024 * 1024)
-            .filter(|&size| size <= limit)
-            .unwrap_or(chunk.requested_bytes);
-        let buffer = GgmlBackendBufferGuard::allocate_sized(buft, backend, size, Some(chunk))?;
-        pool.capacity_bytes = size;
-        pool.buffer = Some(buffer);
-    } else if let Some(buffer) = &pool.buffer {
-        buffer.record_receipt_reuse();
-    }
-    let buffer = pool
-        .buffer
-        .as_ref()
-        .ok_or_else(|| backend_buffer_allocation_failure("metal-step-buffer"))?;
-    bind_unallocated_context_tensors(context, buffer.raw(), "metal-step-buffer-pool")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13027,20 +12968,10 @@ impl GgmlBackendBufferGuard {
         buft: NonNull<c_void>,
         backend: NonNull<c_void>,
         size: usize,
-        metal_chunk: Option<ContextBufferChunk>,
     ) -> Result<Self, GgmlCpuGraphError> {
-        let operation = if metal_chunk.is_some() {
-            "metal-step-buffer"
-        } else {
-            "cpu-step-buffer"
-        };
+        let operation = "cpu-step-buffer";
         let native_allocate = || {
             let raw = unsafe { ffi::ggml_backend_buft_alloc_buffer(buft.as_ptr(), size) };
-            if !raw.is_null() && metal_chunk.is_some() {
-                unsafe {
-                    ffi::ggml_backend_buffer_set_usage(raw, ffi::GGML_BACKEND_BUFFER_USAGE_COMPUTE)
-                };
-            }
             NonNull::new(raw)
                 .map(|raw| GgmlRawBackendBufferGuard {
                     raw,
@@ -13054,11 +12985,7 @@ impl GgmlBackendBufferGuard {
             request_id: 1,
             backend: backend.as_ptr(),
             buft: buft.as_ptr(),
-            max_tensor_bytes: u64::try_from(metal_chunk.map_or(0, |chunk| chunk.max_tensor_bytes))
-                .map_err(|_| GgmlCpuGraphError::MemoryAdmission {
-                    operation,
-                    reason: "step tensor bytes exceed u64".to_owned(),
-                })?,
+            max_tensor_bytes: 0,
             requested_bytes: u64::try_from(size).map_err(|_| {
                 GgmlCpuGraphError::MemoryAdmission {
                     operation,
@@ -16516,9 +16443,8 @@ mod tests {
             ));
             assert_eq!(resolved.output_plan(), GgmlDecodeOutputPlan::FullLogits);
             // Fake Exact ids such as "Hip0" do not match a live ROCm/Vulkan
-            // device, so this fixture still sees Unknown reuse. Live HIP and
-            // Vulkan Exact routes are covered by
-            // live_hip_or_vulkan_accelerated_authorizes_reusable_full_logits.
+            // device, so this fixture still sees Unknown reuse. Live routes are
+            // covered by live_qualified_gpu_authorizes_reusable_full_logits.
             assert_eq!(resolved.reuse_mode(), GgmlDecodeReuseMode::FreshGraph);
             assert!(!resolved.decode_evidence.reuse.is_validated());
             assert_eq!(
@@ -16565,7 +16491,14 @@ mod tests {
                     evidence.reuse.mode(),
                     "{provider:?} argmax={native_argmax}"
                 );
-                assert_eq!(revision, super::GGML_DECODE_LANE_EVIDENCE_REVISION);
+                assert_eq!(
+                    revision,
+                    if backend == GgmlCpuGraphBackend::Metal {
+                        3
+                    } else {
+                        2
+                    }
+                );
                 if matches!(
                     provider,
                     ExecutionProvider::Unknown | ExecutionProvider::Accelerator
@@ -16577,7 +16510,7 @@ mod tests {
     }
 
     #[test]
-    fn live_hip_vulkan_or_cuda_accelerated_authorizes_reusable_full_logits() {
+    fn live_qualified_gpu_authorizes_reusable_full_logits() {
         use super::{
             GgmlDecodeOutputContract, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
             RequestBackendPreference, ResolvedFamilyRuntimeInput,
@@ -16592,14 +16525,13 @@ mod tests {
             .filter(|device| {
                 matches!(
                     ExecutionProvider::from_backend_name(&device.name),
-                    ExecutionProvider::Hip | ExecutionProvider::Vulkan | ExecutionProvider::Cuda
+                    ExecutionProvider::Hip
+                        | ExecutionProvider::Vulkan
+                        | ExecutionProvider::Cuda
+                        | ExecutionProvider::Metal
                 )
             })
             .collect::<Vec<_>>();
-        if live.is_empty() {
-            return;
-        }
-
         for device in live {
             let provider = ExecutionProvider::from_backend_name(&device.name);
             let resolved = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
@@ -17430,25 +17362,7 @@ mod tests {
         }
 
         #[test]
-        fn metal_scratch_releases_old_lease_before_requesting_more_memory() {
-            // Exercise the transition even on CI hosts without Metal. No new
-            // allocation follows prepare, as on a rejected growth request.
-            let mut runner = cpu_no_scheduler_runner();
-            runner.compute_add_f32(&[1.0], &[2.0]).unwrap();
-            drop(runner.start_graph());
-            let pool = &mut runner.cpu_step_buffer_pool;
-            assert!(pool.buffer.is_some());
-            let larger = super::super::ContextBufferChunk {
-                requested_bytes: pool.capacity_bytes + 1,
-                max_tensor_bytes: 4,
-            };
-            assert_eq!(pool.prepare_metal_step(&[larger]), Some(larger));
-            assert!(pool.buffer.is_none());
-            assert_eq!(pool.capacity_bytes, 0);
-        }
-
-        #[test]
-        fn only_fresh_metal_decode_steps_share_scratch_until_a_split_allocation() {
+        fn metal_does_not_use_cpu_step_scratch() {
             // The pool is only wired up for the CPU, no-scheduler path; a
             // Metal/GPU-configured runner's `start_graph()` must leave
             // `cpu_step_buffer_pool` untouched even after computing, so this
@@ -17467,38 +17381,6 @@ mod tests {
             };
             let _ = runner.compute_add_f32(&[1.0, 2.0], &[1.0, 1.0]);
             assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
-            assert!(pool_buffer_ptr(&runner).is_none());
-
-            let mut previous = None;
-            for input in [1.0_f32, -7.0, 11.0] {
-                let mut graph = runner.start_fresh_decode_step();
-                let x = graph.new_tensor_1d_f32(1, "x").unwrap();
-                graph.set_input(x).unwrap();
-                let y = graph.add(x, x).unwrap();
-                graph.set_output(y).unwrap();
-                graph.set_f32_slice(x, &[input], "x").unwrap();
-                assert_eq!(graph.compute_output_f32(y, 1).unwrap(), vec![input * 2.0]);
-                drop(graph);
-                let ptr = pool_buffer_ptr(&runner).unwrap();
-                if let Some(old) = previous {
-                    assert_eq!(ptr, old);
-                }
-                previous = Some(ptr);
-            }
-            drop(runner.start_graph());
-            let chunk = super::super::ContextBufferChunk {
-                requested_bytes: 1024,
-                max_tensor_bytes: 512,
-            };
-            assert!(
-                runner
-                    .cpu_step_buffer_pool
-                    .prepare_metal_step(&[chunk, chunk])
-                    .is_none()
-            );
-            assert!(pool_buffer_ptr(&runner).is_none());
-            assert_eq!(runner.cpu_step_buffer_pool.capacity_bytes, 0);
-            runner.release_cpu_step_buffer_pool();
             assert!(pool_buffer_ptr(&runner).is_none());
         }
     }
