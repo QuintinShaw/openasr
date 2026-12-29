@@ -135,6 +135,30 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     ),
     (
         ResidentSurface::Models,
+        "models/native_execution_services/session.rs",
+        "SessionPool",
+        ResidentSiteStatus::Active,
+    ),
+    (
+        ResidentSurface::Models,
+        "models/native_execution_services/session.rs",
+        "SharedSessionPool",
+        ResidentSiteStatus::Active,
+    ),
+    (
+        ResidentSurface::Models,
+        "models/native_execution_services/session.rs",
+        "SessionCheckout",
+        ResidentSiteStatus::Active,
+    ),
+    (
+        ResidentSurface::Models,
+        "models/native_execution_services/session.rs",
+        "SealedModelCache",
+        ResidentSiteStatus::Active,
+    ),
+    (
+        ResidentSurface::Models,
         "models/prepared_runtime_cache.rs",
         "PreparedRuntimeCache",
         ResidentSiteStatus::Active,
@@ -214,7 +238,7 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     (
         ResidentSurface::Auxiliary,
         "diarize/nemotron/policy.rs",
-        "PinnedRuntimeActor",
+        "SessionWorker",
         ResidentSiteStatus::Active,
     ),
     (
@@ -226,7 +250,7 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     (
         ResidentSurface::Auxiliary,
         "diarize/vad/firered_stream/realtime_runtime.rs",
-        "PinnedRuntimeActorCheckout",
+        "SessionCheckout",
         ResidentSiteStatus::Active,
     ),
     (
@@ -411,6 +435,11 @@ fn resident_symbol_class(symbol: &str) -> Option<&'static str> {
         && !lower.contains("error")
     {
         Some("runtime-cache")
+    } else if matches!(
+        symbol,
+        "SessionPool" | "SharedSessionPool" | "SessionCheckout" | "SealedModelCache"
+    ) {
+        Some("resident-owner")
     } else if lower.ends_with("runtimepool")
         || lower.ends_with("runtimeownerpool")
         || lower.ends_with("actorpool")
@@ -450,7 +479,7 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
                     )
                     | (
                         "diarize/vad/firered_stream/realtime_runtime.rs",
-                        "PinnedRuntimeActorCheckout"
+                        "SessionCheckout"
                     )
             )
         })
@@ -1173,10 +1202,7 @@ fn k4_persistent_auxiliary_families_reference_their_declared_owner_shape() {
             "diarize/segment/policy_runtime.rs",
             "AuxiliaryRuntimeCacheKey",
         ),
-        (
-            "models/firered_punc/policy_runtime.rs",
-            "PinnedRuntimeActor",
-        ),
+        ("models/firered_punc/policy_runtime.rs", "SessionWorker"),
         ("models/qwen/forced_aligner_runtime.rs", "SystemMemoryOwner"),
     ] {
         let syntax = ProductionSyntax::collect(&root.join(relative));
@@ -1189,14 +1215,12 @@ fn k4_persistent_auxiliary_families_reference_their_declared_owner_shape() {
 
 const CANDIDATE_PROTOCOL_SYMBOLS: &[&str] = &[
     "ExecutionCacheJournalScope",
-    "CandidateActivationTransaction",
-    "PreparedTransaction",
-    "ExecutionCandidateAttemptJournalFactory",
-    "DefaultModelActivationJournalFactory",
+    "CandidateAdmission",
+    "attest_and_commit",
 ];
 
 const CANDIDATE_PROTOCOL_PRODUCTION_SITES: &[&str] = &[
-    "models/candidate_activation_transaction.rs",
+    "models/default_model_activation.rs",
     "models/native_execution_services.rs",
 ];
 
@@ -1244,9 +1268,9 @@ fn candidate_protocol_production_sites_match_inventory_both_directions() {
     );
     let nes = ProductionSyntax::collect(&root.join("models/native_execution_services.rs"));
     assert!(
-        nes.references_identifier("CandidateActivationTransaction")
-            || nes.references_identifier("ExecutionCandidateAttemptJournalFactory"),
-        "run_execution_candidate_attempt must enter CandidateActivationTransaction in production"
+        nes.references_identifier("CandidateAdmission")
+            && nes.references_identifier("ExecutionCacheJournalScope"),
+        "candidate attempts must own an admission and publication journal"
     );
 }
 
@@ -1259,11 +1283,7 @@ fn handwritten_candidate_retry_publication_bypass_fails_source_audit() {
             fn family_local_retry(plan: ExecutionPlan) {
                 for candidate in plan.candidates() {
                     let _scope = ExecutionCacheJournalScope::begin();
-                    let _ = CandidateActivationTransaction::prepare(
-                        candidate,
-                        facts,
-                        journal,
-                    );
+                    let _ = CandidateAdmission { journal, reservation };
                 }
             }
         "#,
@@ -1273,8 +1293,7 @@ fn handwritten_candidate_retry_publication_bypass_fails_source_audit() {
     assert!(
         discovered.iter().any(|(path, symbol)| {
             path == "family_local_retry.rs"
-                && (symbol == "ExecutionCacheJournalScope"
-                    || symbol == "CandidateActivationTransaction")
+                && (symbol == "ExecutionCacheJournalScope" || symbol == "CandidateAdmission")
         }),
         "source audit must fail closed on a new handwritten candidate retry/publication loop, got {discovered:?}"
     );
@@ -1289,7 +1308,7 @@ fn candidate_retry_publication_without_attempt_is_forbidden() {
     for file in files {
         let relative = source_relative(&root, &file);
         if relative == "models/resident_runtime_audit.rs"
-            || relative == "models/candidate_activation_transaction.rs"
+            || relative == "models/default_model_activation.rs"
             || relative == "models/native_execution_services.rs"
         {
             continue;
@@ -1298,8 +1317,8 @@ fn candidate_retry_publication_without_attempt_is_forbidden() {
         let inspects_plan = syntax.calls_or_invokes_method("candidates");
         let publishes = syntax.references_identifier("ExecutionCacheJournalScope")
             || syntax.calls_or_invokes_method("stage_execution_cache_commit")
-            || syntax.references_identifier("CandidateActivationTransaction")
-            || syntax.references_identifier("ExecutionCandidateAttemptJournalFactory");
+            || syntax.references_identifier("CandidateAdmission")
+            || syntax.calls_or_invokes_method("attest_and_commit");
         if inspects_plan
             && publishes
             && !syntax.calls_or_invokes_method("run_execution_candidate_attempt")
@@ -1351,41 +1370,9 @@ fn family_modules_do_not_own_candidate_retry_loops() {
             for symbol in CANDIDATE_PROTOCOL_SYMBOLS {
                 assert!(
                     !syntax.references_identifier(symbol),
-                    "family {family} must not construct CandidateActivationTransaction / cache journals directly ({symbol})"
+                    "family {family} must not construct CandidateAdmission / cache journals directly ({symbol})"
                 );
             }
-        }
-    }
-}
-
-#[test]
-fn production_candidate_reserve_does_not_use_noop_reservation() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    for relative in [
-        "models/native_execution_services.rs",
-        "models/candidate_activation_transaction.rs",
-    ] {
-        let source = std::fs::read_to_string(root.join(relative)).expect("read production source");
-        if relative.ends_with("native_execution_services.rs") {
-            let body = source
-                .split("pub(crate) fn run_execution_candidate_attempt")
-                .nth(1)
-                .expect("attempt")
-                .split("pub enum NativeExecutionServicesError")
-                .next()
-                .expect("attempt body");
-            let reserve = body.find(".reserve(").expect("attempt must reserve");
-            let noop = body.find("NoopActivationReservation");
-            assert!(
-                noop.is_none() || noop.unwrap() > body.find(".reserve(").unwrap() + 80,
-                "run_execution_candidate_attempt must not reserve with NoopActivationReservation"
-            );
-            assert!(
-                (body.contains("quote_and_reserve_current_candidate_activation")
-                    || body.contains("quote_and_reserve_candidate_activation"))
-                    && body[reserve..].contains("reservation"),
-                "attempt reserve must use the broker quote/reserve token"
-            );
         }
     }
 }
@@ -1528,51 +1515,32 @@ fn migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources() {
 }
 
 #[test]
-fn run_execution_candidate_attempt_walks_attestation_without_skipping() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models/native_execution_services.rs");
-    let source = std::fs::read_to_string(&path).expect("read NES source");
-    let Some((_, body)) = source.split_once("pub(crate) fn run_execution_candidate_attempt") else {
-        panic!("run_execution_candidate_attempt is missing");
-    };
-    let body = body
-        .split("pub enum NativeExecutionServicesError")
-        .next()
-        .expect("attempt body");
-    let prepare = body
-        .find(".prepare(")
-        .expect("attempt must prepare a CandidateActivationTransaction");
-    let reserve = body
-        .find(".reserve(")
-        .expect("attempt must reserve; quote is not a reservation");
-    let materialize = body
-        .find(".materialize(")
-        .expect("attempt must materialize");
-    let pending = body
-        .find(".begin_attestation(")
-        .expect("attempt must enter AttestationPending");
-    let attest = body.find(".attest()").expect("attempt must attest");
-    let commit = body
-        .find(".commit_attempt()")
-        .expect("attempt must commit only after attest");
-    assert!(
-        prepare < reserve
-            && reserve < materialize
-            && materialize < pending
-            && pending < attest
-            && attest < commit,
-        "attempt must walk prepare -> reserve -> materialize -> AttestationPending -> attest -> commit, got prepare@{prepare} reserve@{reserve} materialize@{materialize} pending@{pending} attest@{attest} commit@{commit}"
-    );
-    assert!(
-        body.contains("ActivationStage::AttestationPending"),
-        "attempt must retain AttestationPending"
-    );
-    assert!(
-        body.contains("ActivationStage::Attested"),
-        "attempt must not skip Attested"
-    );
-    assert!(
-        !body.contains("ActivationStage::Committed") || commit > attest,
-        "attempt must not treat Committed as reachable without attest"
-    );
+fn candidate_admission_precedes_execution_and_attestation_precedes_publication() {
+    let source =
+        std::fs::read_to_string(models_dir().join("native_execution_services.rs")).unwrap();
+    let body = source
+        .split_once("pub(crate) fn run_execution_candidate_attempt")
+        .unwrap()
+        .1
+        .split_once("pub enum NativeExecutionServicesError")
+        .unwrap()
+        .0;
+    let ordered = [
+        "ExecutionCacheJournalScope::begin()",
+        "quote_and_reserve_current_candidate_activation(",
+        "admission.reservation = Some(reservation)",
+        "let result = operation()",
+        "failure_sink.failure()",
+        "observed_placement_violation(",
+        "admission.reservation.is_some()",
+        "admission.journal.finish(committed)",
+        "drop(admission.reservation)",
+    ];
+    let mut remaining = body;
+    for step in ordered {
+        remaining = remaining
+            .split_once(step)
+            .unwrap_or_else(|| panic!("missing or out-of-order candidate admission step: {step}"))
+            .1;
+    }
 }

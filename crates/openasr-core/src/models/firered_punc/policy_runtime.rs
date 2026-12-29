@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use crate::device::execution_policy::ExecutionCandidate;
-use crate::models::admitted_pinned_runtime_actor_pool::PinnedRuntimeActor;
+use crate::models::native_execution_services::session::SessionWorker;
 use crate::models::policy_resolved_aux_runtime::{
     AuxiliaryPinnedRuntimeCacheKey, resolved_runtime_for_auxiliary_candidate,
 };
@@ -13,7 +13,7 @@ use crate::{NativeExecutionServices, punctuation::PunctuationError};
 use super::config::FIRERED_PUNC_ARCHITECTURE_VALUE;
 use super::runtime::{FireRedPuncRuntime, FireRedPuncRuntimeError};
 
-pub(crate) type FireRedPuncActor = PinnedRuntimeActor<FireRedPuncRuntime>;
+pub(crate) type FireRedPuncActor = SessionWorker<FireRedPuncRuntime>;
 const WARMUP_TEXT: &str = "你好";
 
 #[derive(Debug, Error)]

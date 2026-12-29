@@ -21,8 +21,8 @@ use crate::device::{
 };
 use crate::ggml_runtime::GgmlCpuGraphBackend;
 use crate::models::{
-    admitted_pinned_runtime_actor_pool::{PinnedRuntimeActorCheckout, PinnedRuntimeActorError},
     native_execution_services::NativeExecutionServices,
+    native_execution_services::session::{SessionCheckout, SessionError},
     policy_resolved_aux_runtime::{
         AuxiliaryPinnedRuntimeCacheKey, PolicyResolvedAuxRuntime, PolicyResolvedAuxRuntimeError,
         PolicyResolvedStatefulAuxRuntime, resolved_runtime_for_auxiliary_candidate,
@@ -44,7 +44,7 @@ const RUNTIME_RUST_RETAINED_BYTES: u64 = 1 << 20;
 const RUNTIME_CONSTRUCTION_TRANSIENT_BYTES: u64 = 1 << 20;
 
 type FireRedRealtimeVadActor =
-    PinnedRuntimeActorCheckout<AuxiliaryPinnedRuntimeCacheKey, FireRedRealtimeVadRuntime>;
+    SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, FireRedRealtimeVadRuntime>;
 
 enum FireRedRealtimeVadCandidate {
     Host(Box<Mutex<FireRedStreamingVad>>),
@@ -439,7 +439,7 @@ fn allocate_runtime_owner(
     }
 }
 
-fn map_actor_error(error: PinnedRuntimeActorError) -> FireRedStreamVadError {
+fn map_actor_error(error: SessionError) -> FireRedStreamVadError {
     FireRedStreamVadError::RealtimeRuntime {
         reason: error.to_string(),
     }

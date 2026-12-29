@@ -342,14 +342,9 @@ pub use model_store_gc::{
     ModelStoreEntry, ModelStoreGcReport, ModelStoreRefVerification, ModelStoreUsage,
     ModelStoreVerification, collect_model_store_garbage, model_store_usage, verify_model_store,
 };
-pub use models::candidate_activation_transaction::{
-    ActivationReservation, ActivationStage, AttestationError, AttestationEvidence,
-    AttestationFailure, AttestationOutcome, CandidateActivationTransaction, CommitError,
-    DefaultModelActivationCandidate, DefaultModelActivationEvidence, DefaultModelActivationFacts,
-    DefaultModelActivationIdentity, DefaultModelActivationJournalFactory,
-    DefaultModelActivationLane, DefaultModelActivationPlan, DefaultModelPreparedActivation,
-    PublicationFailure, PublicationJournalFactory, ResolvedExecutionFacts, StagedOwner,
-    TypedAttestation,
+pub use models::default_model_activation::{
+    DefaultModelActivationFacts, DefaultModelActivationIdentity, DefaultModelActivationLane,
+    DefaultModelActivationMode, DefaultModelActivationPlan,
 };
 pub(crate) use models::ggml_asr_executor::{
     GgmlAsrExecutionViewRequest, GgmlAsrPreparedAudioView, GgmlAsrViewExecutor,

@@ -538,11 +538,24 @@ resident cache is forbidden because it would join unrelated CLI, server,
 embedded, and test-host lifetimes. The process-wide broker remains global because
 all roots consume the same physical memory.
 
-### `CandidateActivationTransaction`
+Sealed store opens share one `Arc<Mmap>` per digest and strong file identity.
+The process registry holds only weak references: it cannot extend a mapping's
+lifetime or share a mutable session across service roots. Each activation pins
+its forecast or committed binding. The broker charges that exact mapping once,
+even across cohorts. A distinct mapping or device buffer pays its own charge.
 
-This deepens the existing candidate attempt/cache journal; it is not a second
-runner beside it. Offline, streaming, warm-up, auxiliary preparation, and
-default-model activation must use the same candidate transaction protocol:
+A `SealedModelCache` publishes immutable host state when its build completes.
+Cancelable peers need not wait for inference. Eviction invalidates outstanding
+tickets before detaching the model and paired sessions. `SessionPool` retains
+bounded exclusive checkouts; `SharedSessionPool` serializes commands where the
+auxiliary policy requires a single owner. Native objects stay on their owner
+thread through teardown.
+
+### Candidate admission and publication
+
+`run_execution_candidate_attempt` owns the reservation and cache journal.
+Offline, streaming, warm-up, auxiliary preparation, and default-model
+activation follow the same ordering:
 
 1. **Prepare** constructs an immutable plan from the verified, already-open pack.
    It performs no native allocation.
@@ -554,8 +567,9 @@ default-model activation must use the same candidate transaction protocol:
    phase-aware peak; otherwise only components and checkout instances already
    declared by the prepared topology may use JIT owner admission, with existing
    live leases remaining authoritative.
-4. **Materialize staged owners** creates canonical owners without publishing
-   them to a shared registry.
+4. **Materialize staged owners** builds mutable owners without publishing
+   them to a shared registry. Immutable host models are independent of this
+   candidate and can already be reused.
 5. **Attest and reconcile** runs the minimum legal warm graph or first required
    compute, verifies provider/placement, and reconciles provisional growth.
 6. **Commit** publishes owners and cache entries only after every required check
@@ -645,15 +659,15 @@ separate owner paths. Each warmup, partial, and final starts fresh logical
 decode state, even when reusing native bindings and graph storage. Lane
 eligibility and memory admission are unchanged.
 
-### `ModelActivationTransaction`
+### Default model activation
 
-Server activation wraps the core candidate transaction:
+Server activation guards staged residency until durable commit:
 
 1. acquire an activation barrier and reject or drain activity according to the
    existing session policy;
 2. resolve and verify the installed pack to `VerifiedPack`;
-3. stage a fully admitted, materialized, attested, and reconciled runtime through
-   `CandidateActivationTransaction`;
+3. reserve the resolved plan, stage the runtime, and attest the exact execution
+   identity before publication;
 4. prepare one versioned durable `ActiveModelSelectionV2` record;
 5. atomically persist that record;
 6. perform an in-memory publication designed to be non-fallible after durable

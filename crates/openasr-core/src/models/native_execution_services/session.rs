@@ -2392,7 +2392,7 @@ mod cache {
                         // of the enclosing candidate's mutable session journal.
                         Ok(owner)
                     },
-                    &unavailable,
+                    unavailable,
                 )?,
             };
             ticket.check().map_err(map_cache_error)?;
@@ -2760,8 +2760,7 @@ mod cache {
             std::fs::write(&path, b"GGUFfixture bytes").unwrap();
             let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
             let error = acquire_sealed_pack_weight_residency(&source, "fixture_residency")
-                .err()
-                .expect("no scope has installed a broker");
+                .expect_err("no scope has installed a broker");
             assert!(error.contains("no injected memory broker"));
 
             let services = test_native_execution_services();

@@ -41,9 +41,7 @@ use super::admitted_exclusive_object_pool::{
     AdmittedExclusiveObjectCheckout, AdmittedExclusiveObjectPool,
     AdmittedExclusiveObjectPoolLimits, AdmittedExclusivePoolOwner,
 };
-use super::admitted_host_object_cache::{
-    AdmittedHostObjectCacheLimits, SingleFlightWeightedCache, SingleFlightWeightedLookup,
-};
+use super::admitted_host_object_cache::{SingleFlightWeightedCache, SingleFlightWeightedLookup};
 use super::native_execution_services::{
     ExecutionCacheAttemptId, current_execution_cache_attempt_id, current_execution_lane,
     current_native_execution_context, current_runtime_receipts, install_native_execution_context,
@@ -91,11 +89,13 @@ impl fmt::Display for PinnedRuntimeActorError {
 impl std::error::Error for PinnedRuntimeActorError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct AdmittedPinnedRuntimeActorPoolLimits {
     pub(crate) max_entries: usize,
     pub(crate) max_committed_requested_bytes: u64,
 }
 
+#[cfg(test)]
 impl AdmittedPinnedRuntimeActorPoolLimits {
     pub(crate) const fn new(max_entries: usize, max_committed_requested_bytes: u64) -> Self {
         Self {
@@ -336,6 +336,7 @@ impl<R: 'static> PinnedRuntimeActor<R> {
     /// A failed job marks the actor dead before sending its reply. A cache
     /// journal can retain the command handle past checkout return, so a
     /// session must not rely on last-handle drop to finish native destruction.
+    #[cfg(test)]
     pub(crate) fn join_if_terminated(&self) {
         if !self.is_alive() {
             self.inner.join_worker();
@@ -417,6 +418,7 @@ impl<R: 'static> PinnedRuntimeActor<R> {
     /// intentionally retains address-stable private high-water that must not
     /// cross an invocation boundary. The operation result is preserved while
     /// the dead actor is excluded from subsequent cache reuse.
+    #[cfg(test)]
     pub(crate) fn call_mut_then_terminate<O, F>(
         &self,
         operation: F,
@@ -628,6 +630,7 @@ fn actor_receipt_descriptor<K: Hash>(worker_name: &str, key: &K) -> Option<Runti
 
 /// Pending operation that retains the exclusive checkout until completion, so
 /// the pool cannot hand the same actor to another caller while work is queued.
+#[cfg(test)]
 pub(crate) struct CheckedOutPinnedRuntimeActorCall<K, R: 'static, O>
 where
     K: Clone + Eq + Hash + Send + 'static,
@@ -636,6 +639,7 @@ where
     checkout: PinnedRuntimeActorCheckout<K, R>,
 }
 
+#[cfg(test)]
 impl<K, R, O> CheckedOutPinnedRuntimeActorCall<K, R, O>
 where
     K: Clone + Eq + Hash + Send + 'static,
@@ -649,6 +653,7 @@ where
     }
 }
 
+#[cfg(test)]
 pub(crate) fn call_checked_out_actor_mut_async<K, R, O, F>(
     checkout: PinnedRuntimeActorCheckout<K, R>,
     operation: F,
@@ -669,6 +674,7 @@ where
 /// operation is still queued from the candidate-owning caller thread, which
 /// preserves the exact native execution context while allowing several
 /// independent actors to run concurrently.
+#[cfg(test)]
 pub(crate) fn call_checked_out_actor_mut_fallible_async<K, R, O, E, F>(
     checkout: PinnedRuntimeActorCheckout<K, R>,
     operation: F,
@@ -789,6 +795,7 @@ where
         Ok(checkout)
     }
 
+    #[cfg(test)]
     pub(crate) fn has_idle(&self, key: &K) -> bool {
         self.pool.has_idle(key)
     }
@@ -844,15 +851,18 @@ where
     K: Clone + Eq + Hash + Send + Sync + 'static,
     R: 'static,
 {
+    #[cfg(test)]
     pub(crate) fn new(
         worker_name: &'static str,
         limits: AdmittedPinnedRuntimeActorPoolLimits,
     ) -> Self {
         Self {
-            cache: SingleFlightWeightedCache::new(AdmittedHostObjectCacheLimits::new(
-                limits.max_entries,
-                limits.max_committed_requested_bytes,
-            )),
+            cache: SingleFlightWeightedCache::new(
+                super::admitted_host_object_cache::AdmittedHostObjectCacheLimits::new(
+                    limits.max_entries,
+                    limits.max_committed_requested_bytes,
+                ),
+            ),
             worker_name,
         }
     }
@@ -959,10 +969,12 @@ where
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn clear(&self) {
         self.cache.clear();
     }
 
+    #[cfg(test)]
     pub(crate) fn evict_where(&self, predicate: impl FnMut(&K) -> bool) {
         self.cache.evict_where(predicate);
     }
@@ -1141,7 +1153,9 @@ mod tests {
             actor.call_mut::<(), _>(|_| panic!("poison")),
             Err(PinnedRuntimeActorError::OperationPanicked { .. })
         ));
+        actor.join_if_terminated();
         drop(actor);
+        assert!(!pool.has_idle(&"same"));
         assert_eq!(pool.usage_for_test(), (0, 0));
 
         let rebuilt = checkout_actor(&pool, "same", Arc::clone(&builds), Arc::clone(&drops))
@@ -1534,6 +1548,7 @@ mod tests {
                 |error| error.to_string(),
             )
             .unwrap();
+        pool.evict_where(|key| *key == "other");
         pool.clear();
         assert_eq!(first.call_mut(|runtime| runtime.value.get()).unwrap(), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 0);

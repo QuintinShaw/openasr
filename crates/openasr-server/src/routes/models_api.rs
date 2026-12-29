@@ -209,13 +209,7 @@ pub(crate) fn apply_pending_idle_switch_if_idle(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DefaultModelActivationMode {
-    PersistSelection,
-    ReconcileDurableSelection { expected_generation: u64 },
-    ReactivateDurableSelection,
-    AttestLaunchPack,
-}
+pub(crate) use openasr_core::DefaultModelActivationMode;
 
 pub(crate) fn activate_default_model_blocking(
     runtime: &ServerRuntime,
@@ -344,17 +338,6 @@ impl From<String> for NativeActivationAttemptError {
     }
 }
 
-impl std::fmt::Display for NativeActivationAttemptError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Fatal(error) => error.fmt(formatter),
-            Self::ObservedFallback(_) => {
-                formatter.write_str("activation probe selected a different policy lane")
-            }
-        }
-    }
-}
-
 struct NativeActivationContext<'a> {
     runtime: &'a ServerRuntime,
     home: &'a Path,
@@ -372,15 +355,9 @@ impl NativeActivationContext<'_> {
         pin_lane: bool,
     ) -> Result<openasr_core::DefaultModelActivationIdentity, NativeActivationAttemptError> {
         let runtime = self.runtime;
-        let home = self.home;
-        let pack = self.pack;
-        let preference = self.preference.clone();
-        let target = self.target.clone();
-        let mode = self.mode;
-        let verified_pack = self.verified_pack;
         let services = runtime.native_execution.execution_services();
-        let facts = resolved_activation.facts().clone();
-        let identity = facts.identity().clone();
+        let facts = resolved_activation.facts();
+        let identity = facts.identity();
         openasr_core::stage_timing::log_detail_event(
             "default_activation",
             format_args!(
@@ -389,58 +366,6 @@ impl NativeActivationContext<'_> {
                 facts.exact_lane().candidate().placement,
             ),
         );
-        let journal = match mode {
-            DefaultModelActivationMode::ReconcileDurableSelection {
-                expected_generation,
-            } => openasr_core::DefaultModelActivationJournalFactory::reconcile_durable_selection(
-                home.to_path_buf(),
-                pack.clone(),
-                preference,
-                expected_generation,
-            ),
-            DefaultModelActivationMode::PersistSelection => {
-                openasr_core::DefaultModelActivationJournalFactory::persist_selection(
-                    home.to_path_buf(),
-                    pack.clone(),
-                    preference,
-                )
-            }
-            DefaultModelActivationMode::ReactivateDurableSelection => {
-                openasr_core::DefaultModelActivationJournalFactory::reactivate_durable_selection(
-                    home.to_path_buf(),
-                    pack.clone(),
-                    preference,
-                )
-            }
-            DefaultModelActivationMode::AttestLaunchPack => {
-                openasr_core::DefaultModelActivationJournalFactory::attest_launch_pack(
-                    home.to_path_buf(),
-                    pack.clone(),
-                    preference,
-                )
-            }
-        };
-        let journal = match runtime.model_pack_path.selection_write_fault() {
-            Some(fault)
-                if matches!(
-                    mode,
-                    DefaultModelActivationMode::PersistSelection
-                        | DefaultModelActivationMode::ReconcileDurableSelection { .. }
-                ) =>
-            {
-                journal.with_selection_write_fault_for_test(fault)
-            }
-            _ => journal,
-        };
-        let prepared = journal.prepare(
-            openasr_core::DefaultModelActivationCandidate {
-                pull: pack.pull.clone(),
-                path: pack.path.clone(),
-                pack_content_id: verified_pack.content_id().to_string(),
-            },
-            facts,
-        );
-        debug_assert_eq!(prepared.stage(), openasr_core::ActivationStage::Prepared);
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::QuoteObservation)?;
@@ -453,71 +378,19 @@ impl NativeActivationContext<'_> {
         let reservation = quote.reserve(services.as_ref()).map_err(|reason| {
             ApiError::BadRequest(format!("default model activation reserve failed: {reason}"))
         })?;
-        let reservation_context = reservation.context();
-        let reserved = prepared.reserve(reservation);
-        debug_assert_eq!(reserved.stage(), openasr_core::ActivationStage::Reserved);
-
-        if let Err(error) = runtime
+        runtime
             .model_pack_path
-            .inject_activation_failure(ModelActivationFailpoint::NativeMaterialization)
-        {
-            let _ = reserved.rollback_activation();
-            return Err(error.into());
-        }
-
-        let staged = NativeActivationStagedOwner::stage(
-            runtime,
-            identity.path().to_path_buf(),
-            identity.pack_content_id().to_string(),
+            .inject_activation_failure(ModelActivationFailpoint::NativeMaterialization)?;
+        let guard = NativeActivationGuard::stage(runtime, identity, reservation);
+        let result = facts.attest_and_commit(
+            self.home,
+            self.pack,
+            self.preference.clone(),
+            self.mode,
+            runtime.model_pack_path.selection_write_fault(),
+            |facts| self.attest(facts, pin_lane, guard.reservation.context()),
         );
-        let materialized = reserved.materialize(std::iter::once(staged));
-        debug_assert_eq!(
-            materialized.stage(),
-            openasr_core::ActivationStage::Materialized
-        );
-
-        let pending = materialized.begin_attestation(NativeActivationAttestation {
-            identity: identity.clone(),
-            verified_pack: verified_pack.clone(),
-            runtime: runtime.clone(),
-            home: home.to_path_buf(),
-            reservation_context,
-            execution_target: target,
-            pinned_lane: pin_lane.then(|| resolved_activation.facts().exact_lane().clone()),
-        });
-        debug_assert_eq!(
-            pending.stage(),
-            openasr_core::ActivationStage::AttestationPending
-        );
-
-        let attested = match pending.attest() {
-            openasr_core::AttestationOutcome::Attested(attested) => attested,
-            openasr_core::AttestationOutcome::Rejected {
-                transaction,
-                source,
-            } => {
-                transaction.rollback_activation().map_err(|reason| {
-                    ApiError::BadRequest(format!("activation rollback failed: {reason}"))
-                })?;
-                return Err(map_attestation_error(source));
-            }
-            openasr_core::AttestationOutcome::MustQuarantine {
-                transaction,
-                source,
-            } => {
-                transaction.quarantine_activation().map_err(|reason| {
-                    ApiError::BadRequest(format!("activation quarantine failed: {reason}"))
-                })?;
-                return Err(NativeActivationAttemptError::Fatal(ApiError::BadRequest(
-                    map_attestation_error(source).to_string(),
-                )));
-            }
-        };
-        debug_assert_eq!(attested.stage(), openasr_core::ActivationStage::Attested);
-
-        attested.commit_activation().map_err(|source| {
-            ApiError::BadRequest(format!("default model was not committed: {source}"))
-        })?;
+        guard.finish(result)?;
 
         runtime
             .model_pack_path
@@ -526,75 +399,135 @@ impl NativeActivationContext<'_> {
         // Durable V2 is the commit frontier. Live publication is the non-fallible
         // follow-up: it must not run before persist, and a failed persist must
         // leave the previous live path in place.
-        let published_identity = identity.clone();
-        runtime.publish_attested_native_model(identity);
-        Ok(published_identity)
+        runtime.publish_attested_native_model(identity.clone());
+        Ok(identity.clone())
     }
-}
 
-struct NativeActivationStagedOwner {
-    runtime: ServerRuntime,
-    candidate_path: PathBuf,
-    candidate_content_id: String,
-    previous_path: Option<PathBuf>,
-}
-
-impl NativeActivationStagedOwner {
-    fn stage(
-        runtime: &ServerRuntime,
-        candidate_path: PathBuf,
-        candidate_content_id: String,
-    ) -> Self {
-        Self {
-            runtime: runtime.clone(),
-            candidate_path,
-            candidate_content_id,
-            previous_path: runtime.model_pack_path.current(),
+    fn attest<'a>(
+        &self,
+        facts: &'a openasr_core::DefaultModelActivationFacts,
+        pin_lane: bool,
+        reservation_context: openasr_core::ActivationReservationContext,
+    ) -> Result<&'a openasr_core::DefaultModelActivationIdentity, NativeActivationAttemptError>
+    {
+        let identity = facts.identity();
+        let plan = facts.plan();
+        let lane = facts.exact_lane();
+        if self.verified_pack.content_id() != identity.pack_content_id()
+            || self.verified_pack.path() != identity.path()
+            || self.verified_pack.preflight().runtime_source().byte_len() != self.pack.size_bytes
+            || plan.execution_intent()
+                != &openasr_core::device::execution_policy::ExecutionIntent::from(
+                    self.target.clone(),
+                )
+        {
+            return Err("activation facts drifted before native attestation"
+                .to_string()
+                .into());
         }
-    }
-
-    fn discard_candidate(&mut self) -> Result<(), String> {
         if self.runtime.backend != BackendKind::Native {
-            return Ok(());
-        }
-        crate::idle_activity::forget_native_model_residency(
-            &crate::idle_activity::NativeRuntimeResidencyKey::attested(
-                self.candidate_content_id.clone(),
-            ),
-        );
-        if self.previous_path.as_deref() == Some(self.candidate_path.as_path()) {
-            return Ok(());
+            return Ok(identity);
         }
         self.runtime
-            .native_execution
-            .execution_services()
-            .evict_prepared_runtime_content_id(&self.candidate_content_id);
-        Ok(())
+            .model_pack_path
+            .inject_activation_failure(ModelActivationFailpoint::FirstComputeAttestation)?;
+        // Warm up in the replacement generation so the worker TLS and resident
+        // marker stay valid after publication.
+        crate::idle_activity::advance_native_runtime_generation();
+        let probe = crate::realtime::probe_native_activation_blocking(
+            self.runtime.clone(),
+            Some(crate::realtime::NativeWarmupTarget::attested(
+                self.verified_pack.clone(),
+                self.target.clone(),
+                pin_lane.then(|| lane.clone()),
+            )),
+            Some(self.home.to_path_buf()),
+            Some(reservation_context),
+        )?;
+        if let Some(snapshot) = probe {
+            validate_native_activation_probe(snapshot, plan, lane)?;
+        }
+        self.runtime
+            .model_pack_path
+            .inject_activation_failure(ModelActivationFailpoint::Reconciliation)?;
+        let services = self.runtime.native_execution.execution_services();
+        let reconciliation = services
+            .runtime_receipts()
+            .reconcile_live_leases_quiescent(services.memory_broker());
+        if !matches!(
+            reconciliation,
+            openasr_core::runtime_receipts::LeaseReceiptShadow::Matched
+        ) {
+            return Err(format!(
+                "default model activation owner reconciliation failed: {reconciliation:?}"
+            )
+            .into());
+        }
+        Ok(identity)
     }
 }
 
-impl openasr_core::StagedOwner for NativeActivationStagedOwner {
-    type Error = String;
+struct NativeActivationGuard<'a> {
+    runtime: &'a ServerRuntime,
+    identity: &'a openasr_core::DefaultModelActivationIdentity,
+    previous_path: Option<PathBuf>,
+    reservation: openasr_core::BrokerActivationReservation,
+    armed: bool,
+}
 
-    fn teardown(&mut self) -> Result<(), Self::Error> {
-        self.discard_candidate()
+impl<'a> NativeActivationGuard<'a> {
+    fn stage(
+        runtime: &'a ServerRuntime,
+        identity: &'a openasr_core::DefaultModelActivationIdentity,
+        reservation: openasr_core::BrokerActivationReservation,
+    ) -> Self {
+        Self {
+            runtime,
+            identity,
+            previous_path: runtime.model_pack_path.current(),
+            reservation,
+            armed: true,
+        }
     }
 
-    fn quarantine(&mut self) -> Result<(), Self::Error> {
-        self.discard_candidate()
+    // Roll back a known rejection before releasing the reservation. On success
+    // the durable selection already owns the candidate; never undo that commit.
+    fn finish(
+        mut self,
+        result: Result<(), NativeActivationAttemptError>,
+    ) -> Result<(), NativeActivationAttemptError> {
+        self.armed = false;
+        if result.is_err() {
+            self.discard_candidate();
+        }
+        result
+    }
+
+    fn discard_candidate(&self) {
+        if self.runtime.backend != BackendKind::Native {
+            return;
+        }
+        let content_id = self.identity.pack_content_id();
+        crate::idle_activity::forget_native_model_residency(
+            &crate::idle_activity::NativeRuntimeResidencyKey::attested(content_id.to_string()),
+        );
+        if self.previous_path.as_deref() != Some(self.identity.path()) {
+            self.runtime
+                .native_execution
+                .execution_services()
+                .evict_prepared_runtime_content_id(content_id);
+        }
     }
 }
 
-struct NativeActivationAttestation {
-    identity: openasr_core::DefaultModelActivationIdentity,
-    verified_pack: openasr_core::VerifiedPack,
-    runtime: ServerRuntime,
-    home: PathBuf,
-    reservation_context: openasr_core::ActivationReservationContext,
-    // The same immutable input used to resolve the candidate. Re-reading the
-    // preferences during warmup can execute a different plan than we reserved.
-    execution_target: openasr_core::ExecutionTarget,
-    pinned_lane: Option<openasr_core::DefaultModelActivationLane>,
+impl Drop for NativeActivationGuard<'_> {
+    fn drop(&mut self) {
+        // Unexpected abandonment (including unwind) cannot prove a clean rollback.
+        if self.armed {
+            self.discard_candidate();
+            self.reservation.quarantine();
+        }
+    }
 }
 
 fn validate_native_activation_probe(
@@ -624,116 +557,6 @@ fn validate_native_activation_probe(
             )))
         }
         Err(error) => Err(error.to_string().into()),
-    }
-}
-
-impl
-    openasr_core::TypedAttestation<
-        openasr_core::DefaultModelActivationPlan,
-        openasr_core::DefaultModelActivationLane,
-    > for NativeActivationAttestation
-{
-    type Identity = openasr_core::DefaultModelActivationIdentity;
-    type Evidence = openasr_core::DefaultModelActivationEvidence;
-    type Error = NativeActivationAttemptError;
-
-    fn identity(&self) -> &Self::Identity {
-        &self.identity
-    }
-
-    fn attest(
-        &self,
-        facts: &openasr_core::ResolvedExecutionFacts<
-            openasr_core::DefaultModelActivationPlan,
-            openasr_core::DefaultModelActivationLane,
-            Self::Identity,
-        >,
-    ) -> Result<Self::Evidence, openasr_core::AttestationFailure<Self::Error>> {
-        let plan = facts.plan();
-        let lane = facts.exact_lane();
-        if !plan.matches_identity(&self.identity)
-            || self.verified_pack.content_id() != self.identity.pack_content_id()
-            || self.verified_pack.path() != self.identity.path()
-            || lane.candidate() != self.identity.candidate()
-            || plan.execution_intent()
-                != &openasr_core::device::execution_policy::ExecutionIntent::from(
-                    self.execution_target.clone(),
-                )
-        {
-            return Err(openasr_core::AttestationFailure::Rejected(
-                "activation facts drifted before native attestation"
-                    .to_string()
-                    .into(),
-            ));
-        }
-        if self.runtime.backend != BackendKind::Native {
-            return Ok(openasr_core::DefaultModelActivationEvidence::new(
-                self.identity.clone(),
-            ));
-        }
-        self.runtime
-            .model_pack_path
-            .inject_activation_failure(ModelActivationFailpoint::FirstComputeAttestation)
-            .map_err(|error| openasr_core::AttestationFailure::Rejected(error.into()))?;
-        // The candidate warmup must run *in* the replacement generation.
-        // Advancing after warmup would instantly stale both its worker TLS and
-        // its exact resident marker, causing a duplicate first-request warmup
-        // and a false `/health.model_resident=false` after a valid commit.
-        crate::idle_activity::advance_native_runtime_generation();
-        let probe = crate::realtime::probe_native_activation_blocking(
-            self.runtime.clone(),
-            Some(crate::realtime::NativeWarmupTarget::attested(
-                self.verified_pack.clone(),
-                self.execution_target.clone(),
-                self.pinned_lane.clone(),
-            )),
-            Some(self.home.clone()),
-            Some(self.reservation_context),
-        )
-        .map_err(|error| openasr_core::AttestationFailure::Rejected(error.into()))?;
-        if let Some(snapshot) = probe {
-            validate_native_activation_probe(snapshot, plan, lane)
-                .map_err(openasr_core::AttestationFailure::Rejected)?;
-        }
-        self.runtime
-            .model_pack_path
-            .inject_activation_failure(ModelActivationFailpoint::Reconciliation)
-            .map_err(|error| openasr_core::AttestationFailure::Rejected(error.into()))?;
-        let services = self.runtime.native_execution.execution_services();
-        let reconciliation = services
-            .runtime_receipts()
-            .reconcile_live_leases_quiescent(services.memory_broker());
-        if !matches!(
-            reconciliation,
-            openasr_core::runtime_receipts::LeaseReceiptShadow::Matched
-        ) {
-            return Err(openasr_core::AttestationFailure::Rejected(
-                format!("default model activation owner reconciliation failed: {reconciliation:?}")
-                    .into(),
-            ));
-        }
-        Ok(openasr_core::DefaultModelActivationEvidence::new(
-            self.identity.clone(),
-        ))
-    }
-}
-
-fn map_attestation_error(
-    source: openasr_core::AttestationError<NativeActivationAttemptError>,
-) -> NativeActivationAttemptError {
-    match source {
-        openasr_core::AttestationError::Contract(
-            openasr_core::AttestationFailure::Rejected(reason)
-            | openasr_core::AttestationFailure::MustQuarantine(reason),
-        ) => reason,
-        openasr_core::AttestationError::ContractIdentityMismatch => {
-            ApiError::BadRequest("activation attestation contract identity mismatch".to_string())
-                .into()
-        }
-        openasr_core::AttestationError::EvidenceIdentityMismatch => {
-            ApiError::BadRequest("activation attestation evidence identity mismatch".to_string())
-                .into()
-        }
     }
 }
 

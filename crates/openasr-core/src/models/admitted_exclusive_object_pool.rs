@@ -238,6 +238,7 @@ where
 
     /// Snapshot for offline sizing only. A concurrent checkout or clear may
     /// intervene, so materialization must still pass normal admission.
+    #[cfg(test)]
     pub(crate) fn has_idle(&self, key: &K) -> bool {
         self.inner.state.lock().is_ok_and(|state| {
             state

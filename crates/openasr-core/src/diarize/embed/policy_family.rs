@@ -14,12 +14,11 @@ use crate::{
     device::execution_route::ExecutionProvider,
     ggml_runtime::GgmlCpuGraphBackend,
     models::{
-        admitted_pinned_runtime_actor_pool::{
-            CheckedOutPinnedRuntimeActorCall, PinnedRuntimeActorCheckout, PinnedRuntimeActorError,
-            call_checked_out_actor_mut_fallible_async,
-        },
         aux_pack_registry::{REDIMNET2_GGML_ARCHITECTURE_ID, WESPEAKER_RESNET_ARCHITECTURE_ID},
         native_execution_services::current_execution_candidate_failure,
+        native_execution_services::session::{
+            SessionCall, SessionCheckout, SessionError, call_session_fallible_async,
+        },
         policy_resolved_aux_runtime::{
             AuxiliaryPinnedRuntimeCacheKey, AuxiliaryRuntimeCacheKey, PolicyResolvedAuxRuntime,
             resolve_auxiliary_execution_plan, resolved_runtime_for_auxiliary_candidate,
@@ -121,10 +120,7 @@ pub(super) trait SpeakerPolicyFamily: Sized + Send + Sync + 'static {
         placement: crate::device::execution_policy::ExecutionPlacement,
         threads: usize,
         warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<
-        PinnedRuntimeActorCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>,
-        EmbedError,
-    >;
+    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>, EmbedError>;
 
     fn actor_key(
         content_id: impl Into<String>,
@@ -269,10 +265,8 @@ impl SpeakerPolicyFamily for RedimNetPolicy {
         placement: crate::device::execution_policy::ExecutionPlacement,
         threads: usize,
         warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<
-        PinnedRuntimeActorCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>,
-        EmbedError,
-    > {
+    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>, EmbedError>
+    {
         let weights = embedder.shared_weights();
         services
             .redimnet_runtime_actors()
@@ -368,10 +362,8 @@ impl SpeakerPolicyFamily for WeSpeakerPolicy {
         placement: crate::device::execution_policy::ExecutionPlacement,
         threads: usize,
         warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<
-        PinnedRuntimeActorCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>,
-        EmbedError,
-    > {
+    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>, EmbedError>
+    {
         let weights = embedder.shared_weights();
         let config = embedder.config();
         services
@@ -453,10 +445,8 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
         &self,
         threads: usize,
         warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<
-        PinnedRuntimeActorCheckout<AuxiliaryPinnedRuntimeCacheKey, F::ResidentRuntime>,
-        EmbedError,
-    > {
+    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, F::ResidentRuntime>, EmbedError>
+    {
         F::checkout_actor(
             &self.services,
             self.actor_key(),
@@ -536,7 +526,7 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
         let mut results: Vec<Option<Result<SpeakerEmbedding, EmbedError>>> =
             std::iter::repeat_with(|| None).take(clips.len()).collect();
         let mut jobs = Vec::<
-            CheckedOutPinnedRuntimeActorCall<
+            SessionCall<
                 AuxiliaryPinnedRuntimeCacheKey,
                 F::ResidentRuntime,
                 Result<Vec<(usize, Result<SpeakerEmbedding, EmbedError>)>, EmbedError>,
@@ -567,7 +557,7 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
                 }
             };
             let cancel = inherited_cancel.clone();
-            match call_checked_out_actor_mut_fallible_async(actor, move |runtime| {
+            match call_session_fallible_async(actor, move |runtime| {
                 let mut output = Vec::with_capacity(inputs.len());
                 for (index, features, frames) in inputs {
                     let _cancel = cancel
@@ -814,7 +804,7 @@ fn build_admitted<F: SpeakerPolicyFamily>(
     .map_err(|error| EmbedError::Unavailable(error.to_string()))
 }
 
-fn map_actor_error(error: PinnedRuntimeActorError) -> EmbedError {
+fn map_actor_error(error: SessionError) -> EmbedError {
     EmbedError::TerminalBackend(error.to_string())
 }
 
