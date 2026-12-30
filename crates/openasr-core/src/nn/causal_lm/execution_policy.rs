@@ -1,218 +1,103 @@
-//! Characterizes the Qwen execution routes before the session cutover.
-//! Device proof, request consumers, and scheduler configuration are resolved
-//! upstream; this table neither grants a capability nor opens a backend.
+//! Single-sequence Qwen graph shapes. Backend and capability evidence come
+//! from the admitted decoder; this policy does not authorize reuse or GQA.
 
-use super::Qwen3AsrHostKvMode;
-use super::audio_decoder::cpu_split_weights;
-use super::prefill::{
-    even_prefill_chunk_len, qwen_llm_prefill_uses_flash_attention_for_backend,
-    qwen_llm_safe_gpu_prefill_query_tokens_for_backend,
-};
-use crate::ggml_runtime::{
-    GgmlBackendCapabilities, GgmlCpuGraphBackend as Backend, GgmlDecodeOutputPlan as Output,
-    GgmlDecodeReuseMode as Reuse, GgmlNativeGqaCapability as Gqa,
-};
-use crate::nn::decoder::{LlmKvCacheSpec, resolve_production_llm_kv_cache_policy};
+use std::ops::Range;
+
+use super::prefill::even_prefill_chunk_len;
+use super::{CpuPrefill, Qwen3AsrLlmWholeDecoderGraphExecutor};
+use crate::ggml_runtime::GgmlCpuGraphBackend as Backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Owner {
-    Split,
-    Unified,
-    Batch { max_width: usize, unified_gpu: bool },
+pub(crate) enum QwenSerialPrefill {
+    Resident,
+    Whole,
+    Chunked { limit: usize, even: bool },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Prefill {
-    Resident { limit: usize },
-    HostBulk,
-    HostChunks { limit: usize },
-    BatchHostSeed { limit: usize },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Qkv {
-    FusedArena,
-    SplitArena,
-    BindPackOrStage,
-}
-
-// These inputs include named legacy exceptions, NOT architecture requirements.
-// In particular a serial/offline CPU promotion happens before owner selection.
-#[derive(Clone, Copy)]
-struct LlmExecutionFacts<'a> {
-    backend: Backend,
-    capabilities: GgmlBackendCapabilities,
-    reuse: Reuse,
-    gqa: Gqa,
-    output: Output,
-    decoder_scheduler: bool,
-    encoder_scheduler: bool,
-    full_device: bool,
-    exact_discrete_route: bool,
-    native_logits_runtime: bool,
-    has_fused_head: bool,
-    canonical_embedding: bool,
-    qwen_small_cpu: bool,
-    linux_x86_64: bool,
-    rumble: bool,
-    batch_limit: usize,
-    // Result of the existing live memory cap, if a sample was available.
-    memory_width_cap: Option<usize>,
-    bypass_batch: bool,
-    token_hint_allowed: bool,
-    head_dim: usize,
-    pack_tensor_types: &'a [i32],
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct LlmExecutionPolicy {
-    owner: Owner,
-    native_gqa: bool,
-    decoder_scheduler: bool,
-    reuse: Reuse,
-    storage: Qwen3AsrHostKvMode,
-    kv: LlmKvCacheSpec,
-    prefill: Prefill,
-    prefill_width_multiple: usize,
-    split_loaded: bool,
-    device_prompt: bool,
-    token_step_output: Output,
-}
-
-impl LlmExecutionPolicy {
-    fn resolve(f: LlmExecutionFacts<'_>) -> Self {
-        let reusable = f.reuse == Reuse::ReusableGraph;
-        let resident =
-            reusable && matches!(f.output, Output::FullLogits | Output::NativeFirstMaxToken);
-        let native_gqa = f.gqa.is_validated();
-        let unified_gpu = f.backend.is_gpu_class()
-            && reusable
-            && f.native_logits_runtime
-            && f.full_device
-            && (f.backend == Backend::Metal || f.exact_discrete_route)
-            && !f.encoder_scheduler
-            && !f.decoder_scheduler;
-        // Qwen's batch admission does not test scheduler config. Preserve that
-        // distinction from the direct-only unified GPU owner.
-        let batch = f.batch_limit >= 2 && !f.bypass_batch && reusable && native_gqa;
-        let owner = if batch {
-            Owner::Batch {
-                max_width: f.batch_limit.min(8).min(f.memory_width_cap.unwrap_or(8)),
-                unified_gpu,
-            }
-        } else if unified_gpu || f.qwen_small_cpu {
-            Owner::Unified
-        } else {
-            Owner::Split
-        };
-        let split_cpu = f.linux_x86_64
-            && f.qwen_small_cpu
-            && cpu_split_weights(reusable, f.pack_tensor_types.iter().copied());
-        let split_loaded =
-            native_gqa && (unified_gpu || split_cpu || (f.rumble && f.backend != Backend::Gpu));
-        let host_chunks = || {
-            if f.backend == Backend::Gpu {
-                // Short and long prompt limits are both 8 on known discrete lanes.
-                qwen_llm_safe_gpu_prefill_query_tokens_for_backend(f.capabilities, 33)
-            } else {
-                8
-            }
-        };
-        let prefill = if batch {
-            Prefill::BatchHostSeed {
-                limit: host_chunks(),
-            }
-        } else if resident {
-            Prefill::Resident {
-                limit: match f.backend {
-                    Backend::Metal => 128,
-                    Backend::Cpu => 32,
-                    Backend::Gpu => 256,
-                },
-            }
-        } else if !native_gqa {
-            Prefill::HostBulk
-        } else {
-            Prefill::HostChunks {
-                limit: if f.rumble && f.backend != Backend::Gpu {
-                    128
-                } else if split_cpu && split_loaded {
+impl QwenSerialPrefill {
+    fn resolve(
+        reusable: bool,
+        backend: Backend,
+        host_width: Option<usize>,
+        split_cpu: bool,
+        rumble: bool,
+        even: bool,
+    ) -> Self {
+        match (reusable, host_width) {
+            (true, _) => Self::Resident,
+            (false, None) => Self::Whole,
+            (false, Some(width)) => Self::Chunked {
+                limit: if rumble {
+                    if backend == Backend::Gpu { width } else { 128 }
+                } else if split_cpu {
                     32
                 } else {
-                    host_chunks()
+                    width
                 },
-            }
-        };
-        Self {
-            owner,
-            native_gqa,
-            decoder_scheduler: f.decoder_scheduler,
-            reuse: f.reuse,
-            storage: if resident && !batch {
-                Qwen3AsrHostKvMode::ResidentOnly
-            } else {
-                Qwen3AsrHostKvMode::Materialized
-            },
-            // The legacy constructor authorizes Q8 by backend/geometry, with
-            // native GQA and flash guaranteed on admitted CPU/Metal routes.
-            kv: resolve_production_llm_kv_cache_policy(
-                f.backend,
-                f.head_dim,
-                f.backend != Backend::Gpu,
-                true,
-            )
-            .to_spec(),
-            prefill,
-            prefill_width_multiple: f.capabilities.multi_query_prefill_width_multiple(),
-            split_loaded,
-            device_prompt: f.canonical_embedding
-                && if batch {
-                    f.backend.is_gpu_class()
-                } else {
-                    resident
-                },
-            token_step_output: if f.backend.is_gpu_class()
-                && !batch
-                && resident
-                && f.token_hint_allowed
-                && f.output == Output::NativeFirstMaxToken
-                && f.canonical_embedding
-                && f.has_fused_head
-                && f.capabilities.supports_native_argmax_first_op()
-            {
-                Output::NativeFirstMaxToken
-            } else {
-                Output::FullLogits
+                even,
             },
         }
     }
 
-    fn qkv(&self, can_fuse_layer: bool) -> Qkv {
-        match (self.split_loaded, can_fuse_layer) {
-            (true, _) => Qkv::BindPackOrStage,
-            (false, true) => Qkv::FusedArena,
-            (false, false) => Qkv::SplitArena,
-        }
+    pub(crate) fn for_decoder(
+        decoder: &Qwen3AsrLlmWholeDecoderGraphExecutor,
+        tokens: usize,
+        split_cpu: bool,
+        rumble: bool,
+    ) -> Self {
+        Self::resolve(
+            decoder.supports_graph_reuse(),
+            decoder.runner.backend_kind(),
+            decoder.safe_host_cache_prefill_chunk_size_for(tokens),
+            split_cpu,
+            rumble,
+            decoder.prefill_chunks_require_even_width(),
+        )
     }
 
-    fn flash_prefill(backend: Backend, queries: usize, span: usize) -> bool {
-        qwen_llm_prefill_uses_flash_attention_for_backend(backend, queries, span)
-    }
-
-    fn next_prefill_chunk(&self, total: usize, remaining: usize) -> usize {
-        let limit = match self.prefill {
-            Prefill::HostBulk => return remaining,
-            Prefill::Resident { limit } => return remaining.min(limit),
-            // Legacy short host serial prefill takes the one-shot branch.
-            Prefill::HostChunks { limit } if total <= limit => return remaining,
-            Prefill::HostChunks { limit } | Prefill::BatchHostSeed { limit } => limit,
+    pub(crate) fn growing_chunks(self, total: usize) -> impl Iterator<Item = Range<usize>> {
+        let (limit, even) = match self {
+            Self::Whole => (total, false),
+            Self::Chunked { limit, even } => (limit, even && total > limit),
+            Self::Resident => unreachable!("resident prompt uses a fixed decode span"),
         };
-        if self.prefill_width_multiple > 1 {
+        prefill_chunks(total, limit, even)
+    }
+}
+
+pub(super) fn resident_prefill_width(
+    backend: Backend,
+    serial_cpu: bool,
+    cpu_prefill: CpuPrefill,
+    tokens: usize,
+) -> usize {
+    match (backend, serial_cpu, cpu_prefill) {
+        (Backend::Metal, _, _) => 128,
+        (Backend::Cpu, true, CpuPrefill::Chunked) => 32,
+        (Backend::Cpu, true, CpuPrefill::SinglePrompt) => tokens.max(1),
+        _ => 256,
+    }
+}
+
+pub(super) fn prefill_chunks(
+    total: usize,
+    limit: usize,
+    even: bool,
+) -> impl Iterator<Item = Range<usize>> {
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        let remaining = total - start;
+        if remaining == 0 {
+            return None;
+        }
+        let width = if even {
             even_prefill_chunk_len(remaining, limit)
         } else {
-            remaining.min(limit)
-        }
-    }
+            remaining.min(limit.max(1))
+        };
+        let end = start + width;
+        Some(std::mem::replace(&mut start, end)..end)
+    })
 }
 
 #[cfg(test)]

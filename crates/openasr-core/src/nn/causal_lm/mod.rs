@@ -3,8 +3,8 @@ pub(crate) mod audio_decoder;
 mod compile;
 mod config;
 mod contract;
-#[cfg(test)]
 mod execution_policy;
+pub(crate) use execution_policy::QwenSerialPrefill;
 mod kv;
 mod kv_seed;
 mod logits;

@@ -12,8 +12,6 @@ use crate::nn::decoder::{
     compose_llm_decoder_layer_stack,
 };
 
-const QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS: usize = 256;
-
 const QWEN3_LLM_PREFILL_ALLOCATION_PROFILE_ENV: &str = "OPENASR_QWEN_PREFILL_ALLOCATION_PROFILE";
 
 const QWEN3_LLM_CPU_SAFE_PREFILL_QUERY_TOKENS: usize = 8;
@@ -56,16 +54,6 @@ enum QwenResidentPrefillInput<'a> {
 }
 
 impl Qwen3AsrLlmWholeDecoderGraphExecutor {
-    /// The Rumble audio prefix is long even for a short utterance. Bound
-    /// host-KV work between cancellation checks and keep discrete GPU mask
-    /// constraints under the shared backend policy.
-    pub(crate) fn rumble_prefill_width(&self, width: usize) -> usize {
-        match self.runner.backend_kind() {
-            GgmlCpuGraphBackend::Metal | GgmlCpuGraphBackend::Cpu => 128,
-            GgmlCpuGraphBackend::Gpu => width,
-        }
-    }
-
     /// Native-GQA multi-query prefill chunk width. Root cause of the historical
     /// GPU multi-query prefill divergence: the graph is correct on CPU at every
     /// span (byte-perfect to 256x8), but the ggml CUDA/HIP flash-attn MMA/TILE
@@ -530,17 +518,12 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     }
 
     pub(super) fn resident_prefill_width(&self, tokens: usize) -> usize {
-        if self.runner.backend_kind() == GgmlCpuGraphBackend::Metal {
-            // Bound the work between cancellation checks even for a long audio prefix.
-            return 128;
-        }
-        if !self.serial_cpu_resident_kv() {
-            return QWEN3_LLM_RESIDENT_PREFILL_MAX_QUERY_TOKENS;
-        }
-        match self.cpu_prefill {
-            CpuPrefill::Chunked => 32,
-            CpuPrefill::SinglePrompt => tokens.max(1),
-        }
+        super::execution_policy::resident_prefill_width(
+            self.runner.backend_kind(),
+            self.serial_cpu_resident_kv(),
+            self.cpu_prefill,
+            tokens,
+        )
     }
 
     pub(crate) fn run_prefill_into_reused_batched(
@@ -577,13 +560,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         control: &crate::api::backend::TranscriptionControl,
     ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
         let width = self.resident_prefill_width(token_count);
-        for position_offset in (0..token_count).step_by(width) {
+        for rows in super::execution_policy::prefill_chunks(token_count, width, false) {
             // Poll at each chunk boundary, before slicing either prompt kind.
             if control.is_canceled() {
                 return Err(GgmlCpuGraphError::Canceled);
             }
-            let chunk_tokens = (token_count - position_offset).min(width);
-            let chunk_end = position_offset + chunk_tokens;
+            let chunk_tokens = rows.len();
+            let position_offset = rows.start;
+            let chunk_end = rows.end;
             let chunk_hidden;
             let chunk_audio_positions;
             let chunk = match &input {
