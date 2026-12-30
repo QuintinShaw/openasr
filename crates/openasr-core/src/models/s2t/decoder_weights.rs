@@ -1,92 +1,38 @@
 //! Decoder weights bound to the admitted GGUF mapping, without tensor uploads.
 
-use std::sync::Arc;
-
-use memmap2::Mmap;
-use thiserror::Error;
-
 use crate::ggml_runtime::{
-    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedTensor, GgmlLoadedWeightContext,
-    GgufRuntimeSourcePreflight, GgufTensorDataReader,
+    GgmlCpuGraphRunner, GgmlLoadedTensor, GgmlLoadedWeightContext, GgufRuntimeSourcePreflight,
+    GgufTensorDataReader,
 };
-use crate::nn::decoder::Seq2SeqLayerWeights;
+use crate::models::aed_decoder_support::weights::{
+    DecoderLayerWeights, DecoderMapping, DecoderWeightsError, TOKEN_EMBEDDING, tensor,
+};
 
 use super::runtime_contract::{S2tExecutionMetadata, s2t_runtime_tensors, s2t_tensor_type_allowed};
 
-const TOKEN_EMBEDDING: &str = "dec.tok_emb.weight";
 const POSITIONS: &str = "dec.pos_enc.pe";
 
-#[derive(Debug, Error)]
-pub(crate) enum S2tDecoderWeightsError {
-    #[error("s2t decoder is missing tensor '{name}'")]
-    MissingTensor { name: String },
-    #[error("s2t decoder tensor '{name}' has shape {actual:?}, expected {expected:?}")]
-    Shape {
-        name: String,
-        actual: Vec<u64>,
-        expected: Vec<u64>,
-    },
-    #[error("s2t decoder tensor '{name}' has unsupported dtype {actual}")]
-    Dtype { name: String, actual: String },
-    #[error("s2t decoder tensor reader does not share the admitted preflight mapping")]
-    SourceMismatch,
-    #[error("s2t decoder weight binding failed: {0}")]
-    Binding(#[from] GgmlCpuGraphError),
-}
-
-pub(crate) struct S2tDecoderWeights {
-    mapping: Arc<Mmap>,
-}
+pub(crate) struct S2tDecoderWeights(DecoderMapping);
 
 pub(crate) fn load_s2t_decoder_weights(
     reader: &GgufTensorDataReader,
     metadata: &S2tExecutionMetadata,
-) -> Result<S2tDecoderWeights, S2tDecoderWeightsError> {
-    for (name, expected) in s2t_runtime_tensors(metadata)
-        .into_iter()
-        .filter(|(name, _)| name.starts_with("dec."))
-    {
-        let tensor = reader
-            .tensor_index()
-            .get(&name)
-            .ok_or_else(|| S2tDecoderWeightsError::MissingTensor { name: name.clone() })?;
-        if tensor.dims != expected {
-            return Err(S2tDecoderWeightsError::Shape {
-                name,
-                actual: tensor.dims.clone(),
-                expected,
-            });
-        }
-        if !s2t_tensor_type_allowed(&name, &expected, tensor.ggml_type) {
-            return Err(S2tDecoderWeightsError::Dtype {
-                name,
-                actual: tensor.type_name.clone(),
-            });
-        }
-    }
-    Ok(S2tDecoderWeights {
-        mapping: reader.backing_mmap(),
-    })
+) -> Result<S2tDecoderWeights, DecoderWeightsError> {
+    DecoderMapping::validate(
+        reader,
+        s2t_runtime_tensors(metadata),
+        s2t_tensor_type_allowed,
+    )
+    .map(S2tDecoderWeights)
 }
 
 pub(super) struct S2tDecoderWeightHandles {
     /// Shared operand for both get_rows and the bias-free vocabulary projection.
     pub token_embedding: GgmlLoadedTensor,
     pub positions: GgmlLoadedTensor,
-    pub layers: Vec<S2tDecoderLayerWeights>,
+    pub layers: Vec<DecoderLayerWeights>,
     pub out_norm_weight: GgmlLoadedTensor,
     pub out_norm_bias: GgmlLoadedTensor,
-}
-
-fn tensor(
-    loaded: &GgmlLoadedWeightContext,
-    name: &str,
-) -> Result<GgmlLoadedTensor, S2tDecoderWeightsError> {
-    loaded
-        .tensor(name)
-        .ok_or_else(|| S2tDecoderWeightsError::MissingTensor {
-            name: name.to_string(),
-        })
 }
 
 impl S2tDecoderWeights {
@@ -95,15 +41,10 @@ impl S2tDecoderWeights {
         runner: &GgmlCpuGraphRunner,
         preflight: &GgufRuntimeSourcePreflight,
         metadata: S2tExecutionMetadata,
-    ) -> Result<(GgmlLoadedWeightContext, S2tDecoderWeightHandles), S2tDecoderWeightsError> {
-        if !Arc::ptr_eq(&self.mapping, &preflight.runtime_source.backing_mmap()) {
-            return Err(S2tDecoderWeightsError::SourceMismatch);
-        }
-        let loaded = runner.load_gguf_weight_context_from_preflight(preflight)?;
-        let mut layers = Vec::with_capacity(metadata.decoder_n_layers);
-        for index in 0..metadata.decoder_n_layers {
-            layers.push(S2tDecoderLayerWeights::load(&loaded, index)?);
-        }
+    ) -> Result<(GgmlLoadedWeightContext, S2tDecoderWeightHandles), DecoderWeightsError> {
+        let (loaded, layers) = self
+            .0
+            .bind_layers(runner, preflight, metadata.decoder_n_layers)?;
         let handles = S2tDecoderWeightHandles {
             token_embedding: tensor(&loaded, TOKEN_EMBEDDING)?,
             positions: tensor(&loaded, POSITIONS)?,
@@ -112,102 +53,6 @@ impl S2tDecoderWeights {
             out_norm_bias: tensor(&loaded, "dec.out_norm.bias")?,
         };
         Ok((loaded, handles))
-    }
-}
-
-struct Affine {
-    weight: GgmlLoadedTensor,
-    bias: GgmlLoadedTensor,
-}
-
-impl Affine {
-    fn load(loaded: &GgmlLoadedWeightContext, name: &str) -> Result<Self, S2tDecoderWeightsError> {
-        Ok(Self {
-            weight: tensor(loaded, &format!("{name}.weight"))?,
-            bias: tensor(loaded, &format!("{name}.bias"))?,
-        })
-    }
-}
-
-struct AttentionWeights {
-    norm: Affine,
-    q: Affine,
-    k: Affine,
-    v: Affine,
-    out: Affine,
-}
-
-impl AttentionWeights {
-    fn load(loaded: &GgmlLoadedWeightContext, name: &str) -> Result<Self, S2tDecoderWeightsError> {
-        let affine = |part| Affine::load(loaded, &format!("{name}.{part}"));
-        Ok(Self {
-            norm: affine("norm")?,
-            q: affine("q")?,
-            k: affine("k")?,
-            v: affine("v")?,
-            out: affine("out")?,
-        })
-    }
-}
-
-pub(super) struct S2tDecoderLayerWeights {
-    self_attn: AttentionWeights,
-    cross_attn: AttentionWeights,
-    ffn_norm: Affine,
-    ffn_up: Affine,
-    ffn_down: Affine,
-}
-
-impl S2tDecoderLayerWeights {
-    fn load(
-        loaded: &GgmlLoadedWeightContext,
-        index: usize,
-    ) -> Result<Self, S2tDecoderWeightsError> {
-        let p = format!("dec.blk.{index}");
-        Ok(Self {
-            self_attn: AttentionWeights::load(loaded, &format!("{p}.self_attn"))?,
-            cross_attn: AttentionWeights::load(loaded, &format!("{p}.cross_attn"))?,
-            ffn_norm: Affine::load(loaded, &format!("{p}.ffn.norm"))?,
-            ffn_up: Affine::load(loaded, &format!("{p}.ffn.up"))?,
-            ffn_down: Affine::load(loaded, &format!("{p}.ffn.down"))?,
-        })
-    }
-
-    pub(super) fn cross_kv_projections(&self) -> [(GgmlLoadedTensor, GgmlLoadedTensor); 2] {
-        [
-            (self.cross_attn.k.weight, self.cross_attn.k.bias),
-            (self.cross_attn.v.weight, self.cross_attn.v.bias),
-        ]
-    }
-
-    // The decoder runtime keeps the backing loaded context alive for the graph.
-    pub(super) fn graph_weights<'graph>(&self) -> Seq2SeqLayerWeights<'graph> {
-        let s = &self.self_attn;
-        let c = &self.cross_attn;
-        Seq2SeqLayerWeights {
-            self_attn_norm_weight: s.norm.weight.as_graph_tensor(),
-            self_attn_norm_bias: s.norm.bias.as_graph_tensor(),
-            self_attn_q_weight: s.q.weight.as_graph_tensor(),
-            self_attn_q_bias: s.q.bias.as_graph_tensor(),
-            self_attn_k_weight: s.k.weight.as_graph_tensor(),
-            self_attn_k_bias: s.k.bias.as_graph_tensor(),
-            self_attn_v_weight: s.v.weight.as_graph_tensor(),
-            self_attn_v_bias: s.v.bias.as_graph_tensor(),
-            self_attn_o_weight: s.out.weight.as_graph_tensor(),
-            self_attn_o_bias: s.out.bias.as_graph_tensor(),
-            cross_attn_norm_weight: c.norm.weight.as_graph_tensor(),
-            cross_attn_norm_bias: c.norm.bias.as_graph_tensor(),
-            cross_attn_q_weight: c.q.weight.as_graph_tensor(),
-            cross_attn_q_bias: c.q.bias.as_graph_tensor(),
-            cross_attn_o_weight: c.out.weight.as_graph_tensor(),
-            cross_attn_o_bias: c.out.bias.as_graph_tensor(),
-            ffn_norm_weight: self.ffn_norm.weight.as_graph_tensor(),
-            ffn_norm_bias: self.ffn_norm.bias.as_graph_tensor(),
-            ffn_up_weight: self.ffn_up.weight.as_graph_tensor(),
-            ffn_up_bias: self.ffn_up.bias.as_graph_tensor(),
-            ffn_down_weight: self.ffn_down.weight.as_graph_tensor(),
-            ffn_down_bias: self.ffn_down.bias.as_graph_tensor(),
-        }
     }
 }
 
@@ -242,7 +87,7 @@ pub(super) mod tests {
         );
         let reader = build_runtime_tensor_reader_from_preflight(&preflight).unwrap();
         assert!(
-            matches!(load_s2t_decoder_weights(&reader, &metadata), Err(S2tDecoderWeightsError::MissingTensor { name }) if name == TOKEN_EMBEDDING)
+            matches!(load_s2t_decoder_weights(&reader, &metadata), Err(DecoderWeightsError::MissingTensor { name }) if name == TOKEN_EMBEDDING)
         );
     }
 
@@ -254,7 +99,7 @@ pub(super) mod tests {
         );
         let reader = build_runtime_tensor_reader_from_preflight(&preflight).unwrap();
         assert!(
-            matches!(load_s2t_decoder_weights(&reader, &metadata), Err(S2tDecoderWeightsError::Dtype { name, .. }) if name == POSITIONS)
+            matches!(load_s2t_decoder_weights(&reader, &metadata), Err(DecoderWeightsError::Dtype { name, .. }) if name == POSITIONS)
         );
     }
 
@@ -273,7 +118,7 @@ pub(super) mod tests {
             let reader = build_runtime_tensor_reader_from_preflight(&preflight).unwrap();
             assert!(matches!(
                 load_s2t_decoder_weights(&reader, &metadata),
-                Err(S2tDecoderWeightsError::Dtype { name: found, actual })
+                Err(DecoderWeightsError::Dtype { name: found, actual })
                     if found == name && actual == actual_type
             ));
         }
@@ -295,7 +140,7 @@ pub(super) mod tests {
         let weights = load_s2t_decoder_weights(&reader, &metadata).unwrap();
         assert!(matches!(
             weights.bind(&runner, &other, metadata),
-            Err(S2tDecoderWeightsError::SourceMismatch)
+            Err(DecoderWeightsError::SourceMismatch)
         ));
         let (_loaded, handles) = load_s2t_decoder_weights(&reader, &metadata)
             .unwrap()

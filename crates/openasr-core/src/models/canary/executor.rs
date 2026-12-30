@@ -16,20 +16,17 @@ use super::runtime_contract::{
 use super::tokenizer::CanaryTokenizer;
 use crate::NativeAsrSession;
 use crate::api::backend::Transcription;
-use crate::arch::block_stack::{OpenAsrBlockKind, OpenAsrOrchestrationShape};
-use crate::arch::shape_orchestrator::{
-    LayerCountResolver, OpenAsrStageRole, StageBuildPlan, validate_stage_against_descriptor,
-};
+use crate::arch::block_stack::OpenAsrBlockKind;
 use crate::arch::{
     CANARY_EXECUTOR_COMPONENT_ID, CANARY_GGML_ADAPTER_ID, CANARY_GGML_ARCHITECTURE_ID,
-    OpenAsrArchitectureRegistry, OpenAsrBlockStackStrategy,
 };
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStatePlan, DecoderStateTopology, InvocationEnvelope,
-    InvocationShapeInput, PositionBoundProof, StateBytes, StateDemand, StateKind, TopologyError,
+    InvocationShapeInput, StateDemand, StateKind, TopologyError,
     causal_prefix_positions_with_context_cap,
 };
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight};
+use crate::models::aed_decoder_support::{self, KvLayout};
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStateContract, GgmlAsrDecoderStatePlanningError,
     GgmlAsrDecoderStatePlanningInput, GgmlAsrDecoderStateStreamContract, GgmlAsrExecutionError,
@@ -44,7 +41,6 @@ use crate::models::native_execution_services::session::{SessionError, SessionPoo
 use crate::models::native_execution_services::session::{SessionPool, Stage};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
-use crate::models::runtime_contract::required_u64_scalar;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_decoder_state::{
     Seq2SeqDecoderState, Seq2SeqDecoderStateError, Seq2SeqResidentCapacity, Seq2SeqStateIds,
@@ -159,22 +155,12 @@ fn frame_counts(
     Ok((features, encoded))
 }
 
-fn kv_bytes(
-    metadata: CanaryExecutionMetadata,
-    positions: usize,
-    bytes_per_value: usize,
-) -> Result<StateBytes, TopologyError> {
-    let resident = metadata
-        .decoder_n_layers
-        .checked_mul(2)
-        .and_then(|count| count.checked_mul(metadata.d_model))
-        .and_then(|count| count.checked_mul(positions))
-        .and_then(|count| count.checked_mul(bytes_per_value))
-        .and_then(|count| u64::try_from(count).ok())
-        .ok_or(TopologyError::ArithmeticOverflow {
-            operation: "canary resident KV bytes",
-        })?;
-    Ok(StateBytes { host: 0, resident })
+fn kv_layout(metadata: CanaryExecutionMetadata) -> KvLayout {
+    KvLayout {
+        layers: metadata.decoder_n_layers,
+        width: metadata.d_model,
+        operation: "canary resident KV bytes",
+    }
 }
 
 struct CanaryDecoderTopology(CanaryExecutionMetadata);
@@ -206,24 +192,13 @@ impl DecoderStateTopology for CanaryDecoderTopology {
             metadata.max_generated_tokens,
             self_cap,
         )?;
-        Ok(vec![
-            StateDemand::new(
-                STATE_IDS.self_attention,
-                StateKind::SelfAttentionKv,
-                self_positions,
-                self_cap,
-                kv_bytes(metadata, self_positions, size_of::<u16>())?,
-                PositionBoundProof::Exact,
-            )?,
-            StateDemand::new(
-                STATE_IDS.cross_attention,
-                StateKind::CrossAttentionKv,
-                cross_positions,
-                metadata.max_source_positions,
-                kv_bytes(metadata, cross_positions, size_of::<f32>())?,
-                PositionBoundProof::Exact,
-            )?,
-        ])
+        kv_layout(metadata).demands(
+            STATE_IDS,
+            self_positions,
+            self_cap,
+            cross_positions,
+            metadata.max_source_positions,
+        )
     }
 }
 
@@ -248,58 +223,19 @@ fn plan_decoder_state(
     })
 }
 
-struct CanaryLayerCountResolver<'a>(&'a GgufMetadata);
-
-impl LayerCountResolver for CanaryLayerCountResolver<'_> {
-    fn resolve_layer_count(&self, hparam_key: &'static str) -> Option<usize> {
-        usize::try_from(required_u64_scalar(self.0, hparam_key).ok()?).ok()
-    }
-}
-
 fn validate_block_stacks(
     metadata: CanaryExecutionMetadata,
     gguf: &GgufMetadata,
 ) -> Result<(), CanaryExecutorError> {
-    let descriptor = OpenAsrArchitectureRegistry::with_builtins()
-        .find_by_model_architecture(CANARY_GGML_ARCHITECTURE_ID)
-        .and_then(
-            |descriptor| match descriptor.topology_contract.block_stack {
-                OpenAsrBlockStackStrategy::Shared(stack) => Some(stack),
-                OpenAsrBlockStackStrategy::ArchitectureGraph { .. } => None,
-            },
-        );
-    let resolver = CanaryLayerCountResolver(gguf);
-    for (role, kind, scope, layers) in [
-        (
-            OpenAsrStageRole::Encoder,
-            OpenAsrBlockKind::ConformerBlock,
-            "enc.blk",
-            metadata.encoder_n_layers,
-        ),
-        (
-            OpenAsrStageRole::Decoder,
-            OpenAsrBlockKind::Seq2SeqDecoderLayer,
-            "dec.blk",
-            metadata.decoder_n_layers,
-        ),
-    ] {
-        validate_stage_against_descriptor(
-            CANARY_GGML_ARCHITECTURE_ID,
-            descriptor.as_ref(),
-            role,
-            OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
-            StageBuildPlan {
-                block_kind: kind,
-                tensor_name_scope: scope,
-                family_layer_count: layers,
-            },
-            &resolver,
-        )
-        .map_err(|error| {
-            CanaryExecutorError::Prepare(format!("block stack descriptor mismatch: {error:?}"))
-        })?;
-    }
-    Ok(())
+    aed_decoder_support::validate_block_stacks(
+        CANARY_GGML_ARCHITECTURE_ID,
+        gguf,
+        None,
+        OpenAsrBlockKind::ConformerBlock,
+        metadata.encoder_n_layers,
+        metadata.decoder_n_layers,
+    )
+    .map_err(CanaryExecutorError::Prepare)
 }
 
 struct CanaryGraphs {
