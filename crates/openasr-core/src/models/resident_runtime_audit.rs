@@ -159,31 +159,31 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     ),
     (
         ResidentSurface::GgmlRuntime,
-        "ggml_runtime/cpu_graph.rs",
+        "ggml_runtime/cpu_graph/weights.rs",
         "GgmlLoadedWeightContext",
         ResidentSiteStatus::Active,
     ),
     (
         ResidentSurface::GgmlRuntime,
-        "ggml_runtime/cpu_graph.rs",
+        "ggml_runtime/cpu_graph/weights.rs",
         "LoadedWeightOwnerCache",
         ResidentSiteStatus::Active,
     ),
     (
         ResidentSurface::GgmlRuntime,
-        "ggml_runtime/cpu_graph.rs",
+        "ggml_runtime/cpu_graph/weights.rs",
         "LOADED_WEIGHT_OWNER_SLOTS",
         ResidentSiteStatus::Active,
     ),
     (
         ResidentSurface::GgmlRuntime,
-        "ggml_runtime/cpu_graph.rs",
+        "ggml_runtime/cpu_graph/backend.rs",
         "THREAD_BACKEND_CACHE_BY_KIND",
         ResidentSiteStatus::Active,
     ),
     (
         ResidentSurface::GgmlRuntime,
-        "ggml_runtime/cpu_graph.rs",
+        "ggml_runtime/cpu_graph/runner.rs",
         "GgmlCpuStepBufferPool",
         ResidentSiteStatus::Active,
     ),
@@ -268,7 +268,7 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("diarize/vad/firered_stream/mod.rs", "try_allocate"),
     ("diarize/vad/firered_stream/streaming.rs", "try_allocate"),
     ("ggml_runtime/backend_memory_admission.rs", "attach_receipt"),
-    ("ggml_runtime/cpu_graph.rs", "try_reserve_invocation"),
+    ("ggml_runtime/cpu_graph/memory.rs", "try_reserve_invocation"),
     ("device/execution_memory.rs", "attach_receipt"),
     ("device/pack_weight_residency.rs", "attach_receipt"),
     ("models/native_execution_services.rs", "attach_receipt"),
@@ -978,10 +978,17 @@ fn no_resident_owner_compatibility_seams_remain() {
 
 #[test]
 fn thread_affine_backend_cache_is_scoped_and_receipted() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph.rs");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph/backend.rs");
     let source = std::fs::read_to_string(path).expect("read cpu graph source");
     assert!(source.contains("struct CachedBackendKey"));
     assert!(source.contains("current_native_execution_scope_id"));
+    let admission = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/ggml_runtime/backend_memory_admission.rs");
+    assert!(
+        ProductionSyntax::collect(&admission)
+            .calls_or_invokes_method("current_native_execution_scope_id")
+    );
     assert!(
         !source
             .contains("scope_id: crate::models::native_execution_services::NativeExecutionScopeId"),
@@ -997,12 +1004,18 @@ fn thread_affine_backend_cache_is_scoped_and_receipted() {
 
 #[test]
 fn production_loaded_weight_publication_does_not_use_tls_owner_table() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph.rs");
-    let syntax = ProductionSyntax::collect(&path);
-    assert!(
-        !syntax.references_identifier("LOADED_WEIGHT_CONTEXT_BY_KEY"),
-        "production loaded-weight publication must not use LOADED_WEIGHT_CONTEXT_BY_KEY"
-    );
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph");
+    let mut files = vec![root.with_extension("rs")];
+    collect_rs_files(&root, &mut files);
+    for path in files {
+        let syntax = ProductionSyntax::collect(&path);
+        assert!(
+            !syntax.references_identifier("LOADED_WEIGHT_CONTEXT_BY_KEY"),
+            "production loaded-weight publication must not use LOADED_WEIGHT_CONTEXT_BY_KEY in {}",
+            path.display()
+        );
+    }
+    let syntax = ProductionSyntax::collect(&root.join("weights.rs"));
     assert!(
         syntax.references_identifier("LoadedWeightOwnerCache"),
         "production loaded-weight publication must enter the NES-owned owner cache"
