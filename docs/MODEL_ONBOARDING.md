@@ -49,7 +49,9 @@ block kind, tensor scope, and layer count fail closed.
 A new model inherits these without writing them. The exact symbol names are
 implementation details; the lifecycle and descriptor contracts are normative:
 
-- Top-level dispatch by `model_architecture` (`models/ggml_composed_executor.rs`).
+- Registry-driven dispatch to the family executor (`models/builtin_execution_dispatch.rs`).
+  The native graph-lowering route binds the execution capability and model
+  architecture directly to that executor.
 - Pack admission through `PackEnvelope` -> `PackVerifier` -> `VerifiedPack` ->
   `AdmittedPack`; public converters return the writer's proof beside a diagnostic
   output path, execute requests carry the proof, and the direct-path ingress
@@ -62,9 +64,11 @@ implementation details; the lifecycle and descriptor contracts are normative:
 - Layer-stack assembly over the shared `nn/` blocks plus the `compose_*` walkers
   and `validate_stage_against_descriptor`, which fails closed unless the stack
   matches the descriptor's shape / kind / scope / count (`arch/`).
-- Registries for the audio frontend, tokenizer, prepared-runtime cache, runtime
-  tensor contract, and other reusable typed runtime components, keyed by the
-  component ids on your descriptor.
+- Shared, typed runtime components where multiple families use them. The
+  descriptor names the frontend and tensor contract; the family binds its
+  own tensors and constructs its frontend directly. Qwen's prepared-runtime
+  strategy selects its host-memory quote and cached build independently of
+  its graph-lowering execution route.
 - Typed execution policies for phrase bias, LoRA binding, word timestamps, and
   prepared-runtime strategy. Reusing an existing component changes only the
   inventory row; it does not require a central family-id match. Add a new
@@ -177,9 +181,9 @@ or install a second cancellation callback. Reusable math belongs in `nn/`, ggml,
 or a shared backend-neutral layer; the family consumes typed backend kinds and
 capabilities. A typed backend-kind branch may express a real mathematical or
 correctness policy, but raw provider spelling and platform discovery stay shared.
-If a family can use an existing prepared-runtime or weight component, select it
-in the execution facet; do not add a family-id branch. Only a genuinely new
-reusable component may extend its typed component registry.
+If a family can use an existing prepared-runtime component, select it in the
+execution facet; do not add a family-id branch. Family-specific weight binding
+belongs in the family module.
 
 Composer-shape families must call `validate_stage_against_descriptor` once per
 stage at construction so a data/code drift fails closed; a family that declares a
@@ -349,8 +353,8 @@ the backend buffer and the matmul runs the int8 vec-dot path.
   Existing lower-level paths can use `new_tensor_from_weight_payload` or
   `new_matmul_weight_2d_typed` + `set_matmul_weight_bytes`. Pass the native
   tensor straight into `graph.mul_mat`.
-- **Reference family: `qwen`** (`models/qwen/llm_transformer.rs`,
-  `models/qwen/logits_head.rs`) — every hot projection and the output head bind
+- **Reference family: `qwen`** (`nn/causal_lm/compile.rs`,
+  `nn/causal_lm/logits.rs`) — every hot projection and the output head bind
   native; `dolphin` and `cohere` follow the same pattern.
 
 **Check reuse separately from type.** Compare the actual `mul_mat` operand

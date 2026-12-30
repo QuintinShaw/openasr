@@ -688,16 +688,21 @@ fn map_metadata_contract_error(error: MetadataContractError) -> Qwen3AsrRuntimeC
     }
 }
 
+pub(super) fn validate_qwen3_runtime_preflight(
+    preflight: &crate::GgufRuntimeSourcePreflight,
+) -> Result<(Qwen3AsrExecutionMetadata, QwenDecoderContract), Qwen3AsrRuntimeContractError> {
+    let metadata = parse_qwen3_execution_metadata(preflight.metadata())?;
+    let decoder_contract =
+        validate_qwen3_runtime_tensors_with_index(preflight.tensor_index(), metadata)?;
+    Ok((metadata, decoder_contract))
+}
+
 pub(crate) fn validate_runtime_pack_contract(
     preflight: &crate::GgufRuntimeSourcePreflight,
 ) -> Result<(), String> {
-    crate::models::runtime_tensor_contract_registry::validate_builtin_runtime_tensor_contract_for_architecture(
-        crate::arch::QWEN3_ASR_GGML_ARCHITECTURE_ID,
-        preflight.metadata(),
-        preflight.tensor_index(),
-    )
-    .map(|_| ())
-    .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
+    validate_qwen3_runtime_preflight(preflight)
+        .map(|_| ())
+        .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
 }
 
 #[cfg(test)]
@@ -884,17 +889,25 @@ mod tests {
 
     #[test]
     fn runtime_ready_fixture_admits_contract_exact_dims() {
-        use crate::read_gguf_tensor_index;
+        use crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index;
         use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
         use tempfile::NamedTempFile;
 
         let file = NamedTempFile::new().expect("temp file");
         let spec = TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-rank2-ok");
         write_tiny_gguf_runtime_source(file.path(), &spec).expect("write fixture");
-        let index = read_gguf_tensor_index(file.path()).expect("read tensor index");
-        let metadata = parse_qwen3_execution_metadata(&spec.metadata).expect("metadata");
-        let contract = validate_qwen3_runtime_tensors_with_index(&index, metadata)
+        let preflight =
+            load_runtime_source_metadata_and_tensor_index(file.path()).expect("preflight");
+        validate_runtime_pack_contract(&preflight).expect("pack admission contract");
+        let (metadata, contract) = validate_qwen3_runtime_preflight(&preflight)
             .expect("descriptor-projected fixture must satisfy ExactDims tail");
+        let audio_name = audio_layer_tensor_names(0).attn_norm_weight;
+        assert!(
+            qwen3_runtime_tensor_descriptors(metadata, &contract)
+                .expect("qwen descriptors")
+                .iter()
+                .any(|descriptor| descriptor.tensor_name == audio_name)
+        );
         let q_name = llm_layer_tensor_names(0).attn_q_weight;
         let q_descriptor = contract
             .runtime_tensor_descriptors()
@@ -906,5 +919,42 @@ mod tests {
             q_descriptor.requirement,
             TensorBindingDescriptorRequirement::ExactDims(_)
         ));
+    }
+
+    #[test]
+    fn qwen_runtime_pack_contract_rejects_wrong_architecture_and_missing_audio_tensor() {
+        use crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index;
+        use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let spec = TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-contract-negative");
+        let missing_name = audio_layer_tensor_names(0).attn_norm_weight;
+        let wrong_arch = "not-qwen";
+        let wrong_path = temp.path().join("wrong-arch.gguf");
+        write_tiny_gguf_runtime_source(
+            &wrong_path,
+            &spec
+                .clone()
+                .with_metadata(GENERAL_ARCHITECTURE_KEY, wrong_arch),
+        )
+        .expect("write wrong-architecture fixture");
+        let wrong_preflight =
+            load_runtime_source_metadata_and_tensor_index(&wrong_path).expect("preflight");
+        assert!(matches!(
+            validate_qwen3_runtime_preflight(&wrong_preflight),
+            Err(Qwen3AsrRuntimeContractError::UnexpectedArchitecture { found, .. }) if found == wrong_arch
+        ));
+        assert!(validate_runtime_pack_contract(&wrong_preflight).is_err());
+
+        let missing_path = temp.path().join("missing-audio-tensor.gguf");
+        write_tiny_gguf_runtime_source(&missing_path, &spec.without_tensor(&missing_name))
+            .expect("write missing-tensor fixture");
+        let missing_preflight =
+            load_runtime_source_metadata_and_tensor_index(&missing_path).expect("preflight");
+        assert!(matches!(
+            validate_qwen3_runtime_preflight(&missing_preflight),
+            Err(Qwen3AsrRuntimeContractError::MissingRequiredTensor { name }) if name == missing_name
+        ));
+        assert!(validate_runtime_pack_contract(&missing_preflight).is_err());
     }
 }

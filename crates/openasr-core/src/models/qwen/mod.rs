@@ -30,9 +30,6 @@ mod tensor_names;
 mod token_embedding;
 mod tokenizer;
 
-pub(crate) use audio_encoder::{
-    Qwen3AsrAudioEncoderWeights, load_qwen3_audio_encoder_weights_from_reader,
-};
 pub(crate) use forced_aligner_align_text::word_list_for_language;
 pub(crate) use forced_aligner_import::forced_aligner_tensor_role;
 pub use forced_aligner_import::{
@@ -46,7 +43,6 @@ pub(crate) use forced_aligner_runtime::{
     validate_forced_aligner_quantization_contract, validate_forced_aligner_runtime_pack_contract,
     verify_forced_aligner_pack,
 };
-pub(crate) use frontend::{Qwen3AsrMelFrontendPlan, load_qwen3_mel_frontend_plan_from_reader};
 pub(crate) use ggml_executor::{Qwen3AsrGgmlExecutor, qwen_serial_decoder_runtime};
 pub(crate) use package_import::TENSOR_QUANTIZATION_CONTRACT;
 pub use package_import::{

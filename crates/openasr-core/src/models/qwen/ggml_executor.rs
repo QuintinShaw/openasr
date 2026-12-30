@@ -3219,6 +3219,64 @@ mod tests {
     }
 
     #[test]
+    fn qwen_prepared_runtime_materializes_frontend_with_optional_tokenizer() {
+        use super::super::prepared_runtime::build_qwen_prepared_runtime;
+        use crate::models::prepared_runtime_cache::{
+            HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext,
+        };
+        let temp = tempfile::tempdir().expect("tempdir");
+        for with_tokenizer in [false, true] {
+            let path = temp.path().join(format!("qwen-{with_tokenizer}.gguf"));
+            let mut spec = qwen_tensor_ready_fixture_spec();
+            if with_tokenizer {
+                spec = spec
+                    .with_metadata("tokenizer.ggml.model", "gpt2")
+                    .with_string_array_metadata(
+                        "tokenizer.ggml.tokens",
+                        (0..32).map(|id| format!("token{id}")),
+                    )
+                    .with_string_array_metadata("tokenizer.ggml.merges", ["h e"]);
+            }
+            write_tiny_gguf_runtime_source(&path, &spec).expect("write qwen fixture");
+            let preflight =
+                crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path)
+                    .expect("qwen preflight");
+            let backend = GgmlCpuGraphBackend::Cpu;
+            let runtime =
+                build_qwen_prepared_runtime(&preflight, backend).expect("prepared runtime");
+            assert_eq!(runtime.tokenizer.is_some(), with_tokenizer);
+            if let Some(tokenizer) = &runtime.tokenizer {
+                assert_eq!(tokenizer.audio_prompt_token_triplet(), (2, 3, 4));
+            }
+            assert_eq!(runtime.mel_frontend_plan.n_mels, 8);
+            assert_eq!(runtime.mel_frontend_plan.n_fft, 400);
+            assert_eq!(runtime.decoder_plan.layer_count(), 2);
+
+            let context = PreparedRuntimeQuoteContext {
+                model_architecture: QWEN3_ASR_GGML_ARCHITECTURE_ID,
+                metadata: preflight.metadata(),
+                tensor_index: preflight.tensor_index(),
+                backend,
+            };
+            let content_id = preflight.runtime_source().content_id();
+            let quote = BuiltinPreparedRuntime::system_memory_quote(context, content_id)
+                .expect("shared prepared-runtime quote");
+            assert_eq!(
+                quote,
+                Qwen3AsrPreparedRuntime::system_memory_quote(context, content_id)
+                    .expect("qwen quote")
+            );
+            let retained = runtime
+                .retained_system_memory_bytes()
+                .expect("actual retained bytes");
+            assert!(
+                retained > 0 && retained <= quote.retained_bytes,
+                "{retained} vs {quote:?}"
+            );
+        }
+    }
+
+    #[test]
     fn qwen_executor_reuses_runtime_assets_across_repeated_runs() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime_path = temp.path().join("qwen3-asr-0.6b-q4_k.gguf");
@@ -3265,6 +3323,63 @@ mod tests {
                     }
                 }
             }
+        });
+    }
+
+    #[test]
+    fn builtin_qwen_offline_dispatch_reuses_and_evicts_prepared_runtime() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime_path = temp.path().join("qwen3-asr-0.6b-q4_k.gguf");
+        let fixture_spec = qwen_tensor_ready_fixture_spec();
+        write_tiny_gguf_runtime_source(&runtime_path, &fixture_spec).expect("write gguf fixture");
+
+        let mut request = qwen_request(runtime_path);
+        plan_qwen_request_decoder_state(&mut request);
+        let services = &request.execution_services;
+        let dispatch = services.offline_dispatch();
+        let preflight = request.runtime_source_preflight();
+        let input = crate::models::ggml_asr_executor::GgmlAsrDecoderStatePlanningInput::for_offline_view_request(
+            preflight,
+            &request.prepared_audio,
+            &request.request_options,
+            request.resolved_runtime.backend(),
+        )
+        .expect("offline planning input");
+        let assert_planning = |warm: bool| {
+            let builds = &super::super::capacity::PLANNING_TOKENIZER_BUILDS;
+            let before = builds.get();
+            assert_eq!(
+                dispatch
+                    .plan_offline_decoder_state(&request.selected_family, &input)
+                    .unwrap(),
+                request.decoder_state,
+            );
+            assert_eq!(builds.get() - before, usize::from(!warm));
+        };
+        let execute = || match dispatch.execute_view(&request) {
+            Ok(_) => {}
+            Err(GgmlAsrExecutionError::ExecutorFailed { reason, .. })
+                if reason.contains("reached max_generated_tokens") => {}
+            Err(error) => {
+                panic!("qwen cached runtime path should reach decode boundary, got {error:?}")
+            }
+        };
+
+        with_forced_cpu_backend_for_test(|| {
+            assert_planning(false);
+            execute();
+            assert_planning(true);
+            services.evict_prepared_runtime_content_id("unrelated-content");
+            assert_planning(true);
+            execute();
+            services.evict_prepared_runtime_content_id(preflight.runtime_source().content_id());
+            assert_planning(false);
+            execute();
+            assert_planning(true);
+            // Only unload this dispatch, so the streaming map cannot mask a
+            // missing unload call to the shared Qwen executor.
+            dispatch.unload_all();
+            assert_planning(false);
         });
     }
 

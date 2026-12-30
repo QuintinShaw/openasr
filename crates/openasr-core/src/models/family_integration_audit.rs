@@ -99,12 +99,8 @@ pub(crate) fn validate_runtime_family_wiring(
             });
         }
 
-        // A new family's minimal accession surface is descriptor + tensor
-        // contract (see this module's doc comment and
-        // `models::runtime_tensor_contract_registry`); nothing here checks
-        // decode policy resolves without one, so fail closed on an empty id
-        // instead of letting a half-declared family silently run without a
-        // validated tensor contract.
+        // The inventory names the family tensor contract and carries its
+        // validator. Reject an empty ID even when the decode policy resolves.
         if descriptor
             .pack_contract
             .runtime_tensor_contract_id
