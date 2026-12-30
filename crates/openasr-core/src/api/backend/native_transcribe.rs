@@ -5087,6 +5087,21 @@ fn capture_request_execution_facts(
     Ok(execution_lane)
 }
 
+// Only the serial Qwen graph has a qualified reusable scalar output. A batch
+// needs complete rows even when it happens to drain a single slot.
+fn reusable_compact_for_request(
+    adapter_id: &str,
+    candidate: &ExecutionCandidate,
+    options: &GgmlAsrExecutionOptions,
+) -> bool {
+    adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
+        && candidate.placement == ExecutionPlacement::FullDevice
+        && candidate.device.route.provider == ExecutionProvider::Cuda
+        && !options.serve_batch.enabled()
+        && options.phrase_bias.is_none()
+        && !crate::models::native_execution_services::selection_evidence_requested()
+}
+
 /// Builds the request's resolved runtime from the exact candidate route passed
 /// by the policy loop. Recomputing it per attempt is required because a retry
 /// can change both provider and placement.
@@ -5104,11 +5119,22 @@ fn run_dispatch_once(
     execution_context: &Arc<crate::RequestExecutionContext>,
 ) -> Result<GgmlAsrExecutionResult, BackendError> {
     let runtime_preflight = verified_pack.preflight();
-    let resolved_runtime = resolved_runtime_for_family_preference(
+    let reusable_compact =
+        reusable_compact_for_request(selected_family.adapter_id, candidate, &request_options);
+    let mut consumers =
+        decode_logits_consumers_for_options(selected_family.adapter_id, &request_options);
+    if reusable_compact && request_options.word_timestamps_forced_for_diarization {
+        // Stripped word anchors use token positions, never probabilities.
+        consumers = consumers.with_timestamps(false);
+    }
+    let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve_decode(
         resolved_preference,
         auto_gpu_policy,
-        selected_family,
-        decode_logits_consumers_for_options(selected_family.adapter_id, &request_options),
+        crate::models::device_greedy_token::decode_output_contract_for_adapter(
+            selected_family.adapter_id,
+        ),
+        consumers,
+        reusable_compact,
     );
     // Resolve the model-specific CPU evidence before recording the plan, so
     // receipts, checkout identity and KV ownership describe the same graph.
@@ -5335,22 +5361,6 @@ fn execution_policy_error_to_backend(error: ExecutionPolicyError) -> BackendErro
             reason: format!("could not resolve an execution candidate: {other}"),
         },
     }
-}
-
-fn resolved_runtime_for_family_preference(
-    preference: Option<RequestBackendPreference>,
-    auto_gpu_policy: crate::ggml_runtime::AutoGpuPolicy,
-    selected_family: &GgmlFamilyAdapterDescriptor,
-    logits_consumers: crate::ggml_runtime::GgmlDecodeLogitsConsumers,
-) -> crate::ggml_runtime::ResolvedFamilyRuntimeInput {
-    crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve_with_output_contract_and_consumers(
-        preference,
-        auto_gpu_policy,
-        crate::models::device_greedy_token::decode_output_contract_for_adapter(
-            selected_family.adapter_id,
-        ),
-        logits_consumers,
-    )
 }
 
 fn resolved_runtime_for_candidate(
@@ -10204,6 +10214,47 @@ mod tests {
             },
             placement,
         }
+    }
+
+    #[test]
+    fn reusable_compact_is_isolated_to_serial_qwen_cuda_without_trace() {
+        use crate::models::native_execution_services::install_execution_receipt_collector;
+        let mut options = GgmlAsrExecutionOptions::default();
+        let qwen = crate::QWEN3_ASR_GGML_ADAPTER_ID;
+        let mut cuda = policy_test_candidate(
+            ExecutionProvider::Cuda,
+            "CUDA0",
+            ExecutionPlacement::FullDevice,
+        );
+        for descriptor in crate::arch::OpenAsrArchitectureRegistry::with_builtins().descriptors() {
+            let id = descriptor.identity.adapter_id;
+            assert_eq!(
+                reusable_compact_for_request(id, &cuda, &options),
+                id == qwen,
+                "{id}"
+            );
+        }
+        assert!(reusable_compact_for_request(qwen, &cuda, &options));
+        for provider in [
+            ExecutionProvider::Cpu,
+            ExecutionProvider::Metal,
+            ExecutionProvider::Hip,
+            ExecutionProvider::Vulkan,
+        ] {
+            let other =
+                policy_test_candidate(provider, provider.as_str(), ExecutionPlacement::FullDevice);
+            assert!(!reusable_compact_for_request(qwen, &other, &options));
+        }
+        cuda.placement = ExecutionPlacement::Hybrid;
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
+        cuda.placement = ExecutionPlacement::FullDevice;
+        options.serve_batch.max_native_sessions = 2;
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
+        options.serve_batch.max_native_sessions = 1;
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        receipt.enable_full_logits_trace();
+        let _scope = install_execution_receipt_collector(Some(receipt));
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
     }
 
     fn typed_fallback_test_plan() -> ExecutionPlan {

@@ -114,17 +114,15 @@ type Qwen3AsrDecoderRuntimeCacheKey = (
     crate::ggml_runtime::GgmlDecodeReuseMode,
 );
 
-/// Immutable identity of one ordinary Qwen model owner. Request-sized KV is
-/// deliberately absent: it is created inside one actor call and dropped before
-/// checkout return, while the pack, physical lane, adapter, and output plan
-/// stay resident.
+/// Immutable weight identity. The exclusive decoder command selects its own
+/// output graph: switching between serial and batch must not upload the pack
+/// to another owner just because one request needs complete logits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Qwen3AsrRuntimeOwnerCacheKey {
     content: PackContentKey,
     lane: ExecutionLaneKey,
     native_gqa: GgmlNativeGqaCapability,
     qkv_execution_mode: QwenQkvExecutionMode,
-    output_plan: GgmlDecodeOutputPlan,
     reuse_mode: GgmlDecodeReuseMode,
 }
 
@@ -751,7 +749,6 @@ impl Qwen3AsrGgmlExecutor {
             lane: current_execution_lane_key(decoder_backend),
             native_gqa,
             qkv_execution_mode,
-            output_plan: resolved_runtime.output_plan(),
             reuse_mode: resolved_runtime.reuse_mode(),
         };
         let content_id = preflight.runtime_source.content_id();
@@ -1210,8 +1207,10 @@ impl Qwen3AsrGgmlExecutor {
             request.request_options.phrase_bias.is_some(),
         );
         let greedy_decode_started_at = qwen_decode_profile_start();
+        let runtime = request.resolved_runtime;
         let decode_result = decoder_actor
             .call_mut_fallible(move |state| {
+                state.whole_decoder.select_request_output(runtime);
                 let token_source_for_actor: &dyn crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyTokenSource = tokenizer_for_actor
                     .as_ref()
                     .map(|tokenizer| tokenizer as _)
@@ -2913,7 +2912,6 @@ mod tests {
             lane: lane.clone(),
             native_gqa: GgmlNativeGqaCapability::Validated,
             qkv_execution_mode: QwenQkvExecutionMode::FusedArena,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
             reuse_mode: GgmlDecodeReuseMode::FreshGraph,
         };
         let split = Qwen3AsrRuntimeOwnerCacheKey {
@@ -2921,33 +2919,9 @@ mod tests {
             lane,
             native_gqa: GgmlNativeGqaCapability::Validated,
             qkv_execution_mode: QwenQkvExecutionMode::SplitLoaded,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
             reuse_mode: GgmlDecodeReuseMode::FreshGraph,
         };
         assert_ne!(fused, split);
-    }
-
-    #[test]
-    fn output_plan_partitions_unified_runtime_cache_identity() {
-        let content = PackContentKey::new("sha256:qwen-output-plan-fixture");
-        let lane = current_execution_lane_key(GgmlCpuGraphBackend::Cpu);
-        let full_logits = Qwen3AsrRuntimeOwnerCacheKey {
-            content: content.clone(),
-            lane: lane.clone(),
-            native_gqa: GgmlNativeGqaCapability::Validated,
-            qkv_execution_mode: QwenQkvExecutionMode::FusedArena,
-            output_plan: GgmlDecodeOutputPlan::FullLogits,
-            reuse_mode: GgmlDecodeReuseMode::FreshGraph,
-        };
-        let compact = Qwen3AsrRuntimeOwnerCacheKey {
-            content,
-            lane,
-            native_gqa: GgmlNativeGqaCapability::Validated,
-            qkv_execution_mode: QwenQkvExecutionMode::FusedArena,
-            output_plan: GgmlDecodeOutputPlan::NativeFirstMaxToken,
-            reuse_mode: GgmlDecodeReuseMode::FreshGraph,
-        };
-        assert_ne!(full_logits, compact);
     }
 
     #[test]
@@ -3406,6 +3380,193 @@ mod tests {
                 assert!(reason.contains("request option 'prompt'"), "{reason}");
             }
             other => panic!("unexpected error {other:?}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires one CUDA GPU and OPENASR_QWEN_CUDA_OWNER_PACK (Qwen3-ASR 1.7B FP16)"]
+    fn qwen_cuda_streaming_and_serve_batch_keep_one_weight_copy_under_8_6_gib() {
+        use crate::device::execution_memory::{DeviceMemoryBrokerSet, DeviceMemoryPolicy};
+        use crate::device::execution_policy::DefaultExecutionPolicyResolver;
+        use crate::runtime_receipts::{
+            RuntimeReceiptEvent, RuntimeReceiptMetric, RuntimeResourceDescriptor,
+            RuntimeResourceState, SafeMemoryDomainKind,
+        };
+        use crate::{
+            ExecutionProvider, ExecutionTarget, NativeAsrHardwareTarget, NativeBackend,
+            NativeExecutionReceiptCollector, NativeExecutionServices, RequestExecutionContext,
+            StreamingConfig, StreamingSession, TranscriptionBackend, TranscriptionRequest,
+        };
+
+        const CAP: u64 = 86 * (1 << 30) / 10;
+        const MODEL: &str = "qwen3-asr-1.7b";
+        let pack = PathBuf::from(std::env::var_os("OPENASR_QWEN_CUDA_OWNER_PACK").unwrap());
+        assert_eq!(
+            crate::read_gguf_metadata(&pack)
+                .unwrap()
+                .get_string("openasr.model.id"),
+            Some(MODEL)
+        );
+        let index = crate::read_gguf_tensor_index(&pack).unwrap();
+        assert!(index.tensors().iter().all(|tensor| matches!(
+            tensor.ggml_type,
+            crate::ggml_runtime::GGML_TYPE_F16 | crate::ggml_runtime::GGML_TYPE_F32
+        )));
+        let payload: u64 = index.tensors().iter().map(|tensor| tensor.size_bytes).sum();
+        assert!(
+            payload < CAP && 2 * payload > CAP,
+            "FP16 payload: {payload}"
+        );
+
+        let devices = crate::ggml_available_devices();
+        let cuda: Vec<_> = crate::physical_gpu_identities_from_ggml(&devices)
+            .into_iter()
+            .filter(|device| device.provider == ExecutionProvider::Cuda)
+            .collect();
+        let [cuda] = cuda.as_slice() else {
+            panic!("expose exactly one CUDA GPU");
+        };
+        // Enforce a ceiling on the real broker's CUDA admission, not a mock
+        // free-memory snapshot. Round down because this policy uses basis points.
+        let total = cuda.memory.unwrap().total_bytes as u64;
+        let basis_points = (u128::from(CAP) * 10_000 / u128::from(total)).min(10_000) as u16;
+        let broker = Arc::new(DeviceMemoryBrokerSet::new(DeviceMemoryPolicy {
+            maximum_owned_basis_points: basis_points,
+            ..DeviceMemoryPolicy::default()
+        }));
+        let services = Arc::new(
+            NativeExecutionServices::new_with_broker(
+                Arc::new(DefaultExecutionPolicyResolver),
+                broker,
+            )
+            .unwrap(),
+        );
+        let receipts = services.runtime_receipts();
+        let buffer = receipts
+            .owner_descriptor("native-memory-owner", None, Some("context-buffer"), None)
+            .unwrap();
+        let queue = receipts
+            .owner_descriptor("serve-batch.qwen.serialized-actor", None, None, None)
+            .unwrap();
+        let pack_sized = |descriptor: &RuntimeResourceDescriptor, metric| {
+            matches!(metric, RuntimeReceiptMetric::Known(bytes) if bytes >= payload)
+                && descriptor.native.as_ref().is_some_and(|native| {
+                    native.provider == Some(ExecutionProvider::Cuda)
+                        && native.domain_kind == Some(SafeMemoryDomainKind::DedicatedDevice)
+                })
+        };
+        let wav = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
+        let samples =
+            Arc::new(crate::load_native_wav_16khz_mono_f32_v0(&wav, "qwen", "owner").unwrap());
+        let mut stream = StreamingSession::new(
+            Arc::clone(&services),
+            &pack,
+            StreamingConfig {
+                vad: None,
+                partial_results: false,
+                hardware_target: NativeAsrHardwareTarget::NvidiaCuda,
+                inference_threads: Some(4),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for chunk in samples.chunks(3200) {
+            stream.feed(chunk).unwrap();
+        }
+        let reference = stream.finish().unwrap();
+        assert!(!reference.text.trim().is_empty() && reference.truncated_decodes.is_empty());
+
+        let backend = NativeBackend::new(Arc::clone(&services));
+        let request = TranscriptionRequest::new(wav, MODEL)
+            .with_model_pack_path(Some(pack))
+            .with_execution_target(Some(ExecutionTarget::Device(cuda.public_id.clone())))
+            .with_inference_threads(Some(4))
+            .with_punctuation(false)
+            .with_prepared_samples(Some(samples));
+        let mut first_copy = None;
+        // Stage zero checks the already-finished stream; the serial/batch/serial
+        // requests below force compact -> full logits -> compact on the same owner.
+        for stage in 0..4 {
+            if stage != 0 {
+                let batch = (stage == 2).then_some(2);
+                let receipt = NativeExecutionReceiptCollector::new();
+                let context = RequestExecutionContext::uncancellable("Qwen CUDA owner regression")
+                    .with_native_execution_receipt(receipt.clone());
+                let result = backend
+                    .transcribe(
+                        request
+                            .clone()
+                            .with_execution_context(Arc::new(context))
+                            .with_serve_batch_max_native_sessions(batch),
+                    )
+                    .unwrap();
+                assert_eq!(result.text, reference.text);
+                assert!(result.truncated_decodes.is_empty());
+                let facts = receipt.snapshot().facts.unwrap();
+                assert_eq!(facts.actual_provider, Some(ExecutionProvider::Cuda));
+                assert_eq!(
+                    facts.actual_stable_device_id.as_deref(),
+                    Some(cuda.ggml_name.as_str())
+                );
+                assert_eq!(facts.scheduler_enabled, Some(false));
+                assert_eq!(facts.placement, ExecutionPlacement::FullDevice);
+                let expected = if batch.is_some() {
+                    GgmlDecodeOutputPlan::FullLogits
+                } else {
+                    GgmlDecodeOutputPlan::NativeFirstMaxToken
+                };
+                assert_eq!(facts.resolved_runtime.output_plan(), expected);
+            }
+            let snapshot = receipts.snapshot();
+            assert!(
+                snapshot.completeness.complete,
+                "{:?}",
+                snapshot.completeness
+            );
+            let mut weight = snapshot.live_owners.iter().filter_map(|owner| {
+                (owner.descriptor.component == buffer.component
+                    && owner.descriptor.source == buffer.source)
+                    .then_some(owner)?
+                    .resources
+                    .values()
+                    .find(|resource| {
+                        resource.state == RuntimeResourceState::Committed
+                            && pack_sized(&resource.descriptor, resource.descriptor.retained)
+                    })
+                    .map(|resource| (owner.id, resource.id))
+            });
+            let copy = weight.next().expect("one live, admitted CUDA pack buffer");
+            assert_eq!(weight.next(), None, "duplicated CUDA pack buffer");
+            assert_eq!(
+                *first_copy.get_or_insert(copy),
+                copy,
+                "replaced CUDA pack buffer"
+            );
+            assert_eq!(
+                snapshot
+                    .live_owners
+                    .iter()
+                    .filter(|owner| owner.descriptor.component == queue.component)
+                    .count(),
+                usize::from(stage >= 2)
+            );
+            assert_eq!(
+                snapshot
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event,
+                        RuntimeReceiptEvent::ResourceAcquired { descriptor, .. }
+                            if pack_sized(descriptor, descriptor.peak)
+                    ))
+                    .count(),
+                usize::from(stage == 0),
+                "a pack-sized CUDA reservation was repeated"
+            );
+            let committed = services.memory_broker().committed_dedicated_bytes();
+            assert!(
+                (payload..=CAP).contains(&committed),
+                "committed CUDA bytes: {committed}"
+            );
         }
     }
 

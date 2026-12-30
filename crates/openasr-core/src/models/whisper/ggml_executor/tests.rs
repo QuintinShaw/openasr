@@ -115,6 +115,28 @@ fn unified_offline_path_checkouts_combined_owner_instead_of_encoder_only_actor()
 }
 
 #[test]
+fn short_cuda_sessions_are_retained_only_on_the_combined_owner() {
+    let gpu = GgmlCpuGraphBackend::Gpu;
+    for (streaming, batched, enabled) in [
+        (true, false, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        let combined = whisper_should_checkout_unified_owner(streaming, batched, enabled);
+        assert!(!whisper_retain_sessions(true, gpu, false, combined));
+        assert!(whisper_retain_sessions(true, gpu, true, combined));
+    }
+    assert!(whisper_retain_sessions(true, gpu, false, true));
+    assert!(!whisper_retain_sessions(false, gpu, false, true));
+    assert!(whisper_retain_sessions(
+        true,
+        GgmlCpuGraphBackend::Metal,
+        false,
+        false
+    ));
+}
+
+#[test]
 fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
     let direct_gpu = GgmlCpuGraphConfig {
         backend: GgmlCpuGraphBackend::Gpu,

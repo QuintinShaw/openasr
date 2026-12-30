@@ -118,7 +118,7 @@ fn checkout_parakeet_tdt_prepared_runtime(
         resolved_backend,
     );
     let backend = config.backend;
-    let head = TdtHeadPlan::for_request(config)?;
+    let head = TdtHeadPlan::for_request(config, preflight.runtime_source.content_id())?;
     let key = (
         PackContentKey::for_runtime_source(&preflight.runtime_source),
         current_execution_lane_key(backend),
@@ -445,7 +445,7 @@ fn qualified_cpu_pack(content_id: &str) -> bool {
     matches!(
         content_id,
         "sha256:fde514b45dbeabd17b24bd3cdcba8b65b4bbc1be4b04efe085cb43d7eebe32a9"
-            | "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454"
+            | super::graph_config::V3_Q8_0
     )
 }
 
@@ -819,6 +819,10 @@ mod tests {
         for (quant, expected) in [("fp16", true), ("q8_0", true), ("q4_k", false)] {
             let entry = quants.iter().find(|q| q["quant"] == quant).unwrap();
             let sha = entry["sha256"].as_str().unwrap();
+            assert_eq!(
+                format!("sha256:{sha}") == super::super::graph_config::V3_Q8_0,
+                quant == "q8_0"
+            );
             assert_eq!(
                 qualified_cpu_pack(&format!("sha256:{sha}")),
                 expected,

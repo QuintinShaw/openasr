@@ -1,16 +1,15 @@
 //! Device-resident Parakeet-TDT prediction network and joint head.
 //!
 //! The FastConformer encoder, predictor LSTM, and joint head share one runner
-//! and one mmap-backed loaded-weight context. Direct Metal keeps the recurrent
+//! and one mmap-backed loaded-weight context. Direct Metal and CUDA keep recurrent
 //! state on device and submits one graph per selection: predictor + joint after
 //! SOS or an emission, joint alone after a blank.
 
 use std::mem::size_of;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
-    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlLoadedWeightContext, GgmlPersistentGraphSession,
-    GgmlStaticTensor, GgmlStaticTensorArena,
+    GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
+    GgmlLoadedWeightContext, GgmlPersistentGraphSession, GgmlStaticTensor, GgmlStaticTensorArena,
 };
 
 use super::greedy::{ParakeetTdtDecodeBackend, TdtLogits};
@@ -386,6 +385,8 @@ impl ParakeetTdtDeviceDecoder {
             .checked_mul(40)
             .and_then(|nodes| nodes.checked_add(32))
             .ok_or(GgmlCpuGraphError::InvalidGraphSize)?;
+        // Of the admitted resident lanes only Vulkan uses separate submissions.
+        let combine = !runner.backend_capabilities().is_vulkan();
         let mut session = runner.start_persistent_graph_session_with_node_capacity(graph_size)?;
         let graph = session.builder();
         graph.reserve_side_effect_roots(
@@ -431,7 +432,7 @@ impl ParakeetTdtDeviceDecoder {
         graph.add_side_effect_root(write_pred_proj)?;
         // Use the fresh projection here. The copy above also preserves it for
         // any subsequent blanks, which must not advance the LSTM again.
-        let combined_joint = if graph.backend_kind() == GgmlCpuGraphBackend::Metal {
+        let combined_joint = if combine {
             Some(CombinedJoint {
                 bindings: Self::joint_bindings(graph, loaded, Some(pred_proj), metadata, trace)?,
                 pending_token: None,

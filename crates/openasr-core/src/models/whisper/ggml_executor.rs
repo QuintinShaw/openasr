@@ -214,6 +214,17 @@ fn whisper_should_checkout_unified_owner(
     !skip_serve_batch && !will_use_serve_batch && unified_enabled
 }
 
+// The CUDA pack binding is thread-local. Retaining short split sessions
+// would pin separate encoder and decoder copies alongside the unified owner.
+fn whisper_retain_sessions(
+    reuse_requested: bool,
+    backend: GgmlCpuGraphBackend,
+    longform: bool,
+    unified_owner: bool,
+) -> bool {
+    reuse_requested && (backend != GgmlCpuGraphBackend::Gpu || longform || unified_owner)
+}
+
 #[derive(Debug, Error)]
 pub enum WhisperGgmlExecutorError {
     #[error("whisper ggml executor requires adapter '{expected}', got '{found}'")]
@@ -4336,12 +4347,17 @@ impl WhisperGgmlExecutor {
             reason: error.to_string(),
         })?;
         let preflight = request.runtime_source_preflight();
-        // Short Metal clips use the same bounded, capacity-keyed actors as
-        // windows. Keep request-scoped teardown on constrained placements.
+        // Short clips on qualified direct lanes use the same bounded sessions
+        // as long-form windows. Constrained placements retain request teardown.
+        let backend = request.resolved_runtime.backend();
         let reuse_runtime_state = request.request_options.longform_mode_enabled()
-            || (request.resolved_runtime.backend() == GgmlCpuGraphBackend::Metal
-                && current_execution_placement() == Some(ExecutionPlacement::FullDevice)
-                && reusable_decode_graph_supported(request.resolved_runtime.reuse_mode()));
+            || (current_execution_placement() == Some(ExecutionPlacement::FullDevice)
+                && reusable_decode_graph_supported(request.resolved_runtime.reuse_mode())
+                && (backend == GgmlCpuGraphBackend::Metal
+                    || (backend == GgmlCpuGraphBackend::Gpu
+                        && crate::ggml_runtime::proven_discrete_gpu_provider(
+                            request_backend_override().as_ref(),
+                        ) == Some(ExecutionProvider::Cuda))));
         let failed = |error: WhisperGgmlExecutorError| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: GgmlAsrViewExecutor::executor_id(self),
             adapter_id: request.selected_family.adapter_id,
@@ -4792,7 +4808,7 @@ fn execute_whisper_with_prepared_runtime(
     mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
     prelude_runner: &dyn WhisperEncoderPreludeRunner,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
-    allow_persistent_session_reuse: bool,
+    reuse_requested: bool,
     skip_serve_batch: bool,
     execution_context: &std::sync::Arc<crate::RequestExecutionContext>,
     resolved_backend: GgmlCpuGraphBackend,
@@ -4873,7 +4889,7 @@ fn execute_whisper_with_prepared_runtime(
         resolved_backend,
         decoder_placement_policy,
         runtime,
-        allow_persistent_session_reuse,
+        reuse_requested,
     );
     // A serve-batch worker loads its own pack alongside the encoder and
     // allocates a separate decoder arena. For large CUDA requests, keep
@@ -4940,6 +4956,12 @@ fn execute_whisper_with_prepared_runtime(
     } else {
         None
     };
+    let allow_persistent_session_reuse = whisper_retain_sessions(
+        reuse_requested,
+        resolved_backend,
+        request_options.longform_mode_enabled(),
+        unified_actor.is_some(),
+    );
     let encoder_actor = if unified_actor.is_some() {
         None
     } else {
