@@ -2272,8 +2272,7 @@ mod tests {
     ///
     /// Rationale for tolerating (2) rather than requiring (1)'s strictness
     /// there too: this repo's own firered-aed encoder parity investigation
-    /// (`firered_aed::encoder_graph::parity_tests`, see its `dump_...`
-    /// harness doc comment) already concluded that cross-backend/cross-
+    /// already concluded that cross-backend/cross-
     /// implementation fp32 bit-identical output is not a goal this runtime
     /// has ever held anywhere -- ggml's vs another implementation's non-
     /// bit-identical fp32 reduction order routinely produces small absolute

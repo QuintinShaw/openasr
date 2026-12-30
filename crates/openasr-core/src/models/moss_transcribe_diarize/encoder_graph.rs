@@ -720,8 +720,7 @@ impl MossEncoderRuntime {
 /// identical graph but taps every layer's final output (post-`transformer_layer`,
 /// pre-final-norm) plus the subsample stem's output and the post-final-norm
 /// `encoder_out`, so a caller can run this once per backend and diff layer by
-/// layer to find the first one that decorrelates. Mirrors firered-aed's
-/// `encode_with_layer_taps` (`models/firered_aed/encoder_graph.rs`).
+/// layer to find the first one that decorrelates.
 #[cfg(test)]
 pub(crate) fn encode_with_layer_taps(
     runner: &mut GgmlCpuGraphRunner,
@@ -868,9 +867,7 @@ pub(crate) fn encode_with_layer_taps(
     let mut all_outputs = vec![subsample_out];
     all_outputs.extend(layer_outputs.iter().copied());
     all_outputs.push(encoder_out);
-    // Every tap must be marked `ggml_set_output` -- see firered-aed's
-    // `encode_with_layer_taps` module doc for why (gallocr buffer-reuse
-    // otherwise silently recycles a tap's buffer for a later tensor).
+    // Mark each tap as an output so gallocr cannot reuse its buffer for a later tensor.
     for &tensor in &all_outputs {
         graph
             .set_output(tensor)
@@ -1228,9 +1225,7 @@ mod parity_tests {
     //! through an env var rather than a fixed path. These weight-bearing tests
     //! remain outside weight-free CI.
     //!
-    //! Methodology mirrors firered-aed's CPU-vs-PyTorch bisection
-    //! (`models/firered_aed/encoder_graph.rs`'s `parity_tests` module doc):
-    //! run the identical graph through [`encode_with_layer_taps`] once per
+    //! Run the identical graph through [`encode_with_layer_taps`] once per
     //! backend on the same input, then compare every tap with a
     //! mean-per-frame cosine similarity (mirrors
     //! `xasr_zipformer::encoder_graph`'s `xasr_mean_frame_cosine_similarity` --

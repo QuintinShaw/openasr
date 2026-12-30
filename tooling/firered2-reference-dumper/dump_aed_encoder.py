@@ -3,8 +3,8 @@
 Runs the official FireRedASR2S python reference on a real fixture wav and
 prints/dumps the encoder's output, backing the numeric parity pin in
 crates/openasr-core/src/models/firered_aed/encoder_graph.rs
-(`encoder_matches_reference_pytorch_output_on_jfk_wav`) and the layer-tap
-bisection harness (`dump_encoder_layer_taps_for_v2_bisection`).
+(`encoder_matches_reference_pytorch_output_on_jfk_wav`). Use --dump-layers-dir
+to inspect intermediate activations.
 
 This is separate from dump_reference.py (firered2-llm's dumper): FireRedASR2-AED
 ships its own model.pth.tar with "args" + "model_state_dict" bundled together
