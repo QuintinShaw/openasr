@@ -31,6 +31,13 @@ Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [arch
 
 `SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. See [Granite Speech's CPU session](../crates/openasr-core/src/models/granite_speech/cpu_session.rs) for an example.
 
+### Session invariants
+
+- A cooperatively canceled request leaves the runtime usable for the next request. Reusable sessions reset request-scoped compute state rather than rebuilding shared weights. This is not a guarantee that every mutable checkout survives cancellation: Cohere's CPU candidate rollback retires that checkout and reuses the prepared model on retry.
+- Sealed cold loads take a generation ticket before checking the identity of the held file against the sealed store. Eviction revokes the ticket and fences stale in-flight publication; an old builder cannot make its generation resident again. A cache hit is not a substitute for checking the requesting alias.
+- Weight accounting deduplicates only handles proven to share the same mapping. Equal content IDs alone do not let two independent mappings or device allocations share a charge.
+- Backend plugin schema 4 retains `ggml_revision` in the descriptor for older readers. ABI compatibility uses the compiled `ggml_host_surface_sha256`; the revision is provenance, not the compatibility key.
+
 ## 3. Graph execution
 
 The frontend converts audio into features. Families compose [shared neural blocks](../crates/openasr-core/src/nn/) for attention, convolution, normalization and feed-forward layers. The ggml runtime schedules the graph on the selected device. Shared decode drivers turn its outputs into tokens and handle cancellation. A failed stage returns a typed error, never a fabricated transcript or an implicit remote retry.
