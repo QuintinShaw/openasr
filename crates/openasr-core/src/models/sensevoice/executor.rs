@@ -61,10 +61,11 @@ use crate::{NativeAsrSession, SENSEVOICE_GGML_ADAPTER_ID};
 
 use super::encoder_graph::{SenseVoiceEncoderError, SenseVoiceEncoderGraph};
 use super::encoder_weights::{load_sensevoice_encoder_weights, plan_sensevoice_system_memory};
-use super::frontend::{SenseVoiceFbankFrontend, apply_cmvn, apply_lfr};
-use super::graph_config::sensevoice_encoder_graph_config;
+use super::frontend::apply_cmvn;
 use super::language::build_sensevoice_prompt;
 use super::runtime_contract::{SenseVoiceExecutionMetadata, parse_sensevoice_execution_metadata};
+use super::sanm_support::frontend::{SanmFbankFrontend, apply_lfr};
+use super::sanm_support::sanm_graph_config;
 use super::tokenizer::SenseVoiceTokenizer;
 use super::{SenseVoiceTagShadow, strip_sensevoice_tag_prefix};
 
@@ -153,14 +154,13 @@ fn materialize_sensevoice_prepared_runtime(
     metadata: SenseVoiceExecutionMetadata,
     backend: GgmlCpuGraphBackend,
     output_plan: GgmlDecodeOutputPlan,
-    reuse_mode: crate::ggml_runtime::GgmlDecodeReuseMode,
 ) -> Result<SenseVoicePreparedRuntime, String> {
     let tokenizer = SenseVoiceTokenizer::from_metadata(gguf_metadata)?;
     let weights = load_sensevoice_encoder_weights(reader, &metadata).map_err(|e| e.to_string())?;
     validate_sensevoice_block_stack(metadata, weights.enc_layers.len())?;
     let cmvn_neg_mean = weights.cmvn_neg_mean.values.clone();
     let cmvn_inv_stddev = weights.cmvn_inv_stddev.values.clone();
-    let graph = SenseVoiceEncoderGraph::new(&weights, metadata, preflight, backend, reuse_mode)
+    let graph = SenseVoiceEncoderGraph::new(&weights, metadata, preflight, backend)
         .map_err(|e| e.to_string())?;
     Ok(SenseVoicePreparedRuntime {
         metadata,
@@ -216,7 +216,7 @@ impl SenseVoicePreparedRuntime {
         // request-level toggle for this (no back-compat surface to preserve),
         // so it is a fixed default rather than a plumbed parameter.
         let prompt = build_sensevoice_prompt(language, true).map_err(|e| e.to_string())?;
-        let fbank = SenseVoiceFbankFrontend::new()
+        let fbank = SanmFbankFrontend::new()
             .compute(samples)
             .map_err(|e| e.to_string())?;
         let mut lfr = apply_lfr(&fbank.data, fbank.n_mels).map_err(|e| e.to_string())?;
@@ -427,7 +427,7 @@ fn checkout_sensevoice_prepared_runtime(
     preflight: &crate::GgufRuntimeSourcePreflight,
     resolved_runtime: ResolvedFamilyRuntimeInput,
 ) -> Result<SenseVoiceRuntimeActor, String> {
-    let backend = sensevoice_encoder_graph_config(resolved_runtime.backend()).backend;
+    let backend = sanm_graph_config(resolved_runtime.backend()).backend;
     let output_contract = resolved_runtime.output_contract();
     let output_plan = resolved_runtime.output_plan();
     let reuse_mode = resolved_runtime.reuse_mode();
@@ -456,18 +456,10 @@ fn checkout_sensevoice_prepared_runtime(
             .map_err(|error| error.to_string())?;
             Ok((
                 quote.retained_bytes,
-                (
-                    preflight,
-                    reader,
-                    metadata,
-                    quote,
-                    backend,
-                    output_plan,
-                    reuse_mode,
-                ),
+                (preflight, reader, metadata, quote, backend, output_plan),
             ))
         },
-        |(preflight, reader, metadata, quote, backend, output_plan, reuse_mode)| {
+        |(preflight, reader, metadata, quote, backend, output_plan)| {
             let measured_peak = quote.peak_bytes;
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
                 let runtime = materialize_sensevoice_prepared_runtime(
@@ -477,7 +469,6 @@ fn checkout_sensevoice_prepared_runtime(
                     metadata,
                     backend,
                     output_plan,
-                    reuse_mode,
                 )?;
                 let retained = runtime.retained_system_memory_bytes()?;
                 Ok(SystemMemoryAllocationOutcome::new(

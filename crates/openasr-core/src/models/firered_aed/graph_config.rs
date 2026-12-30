@@ -26,59 +26,15 @@
 //! enforced in `executor.rs`).
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphThreadingWorkload};
+use crate::models::graph_runtime_config::has_explicit_thread_override;
 #[cfg(test)]
-use crate::models::graph_runtime_config::configure_model_runtime_graph_config;
 use crate::models::graph_runtime_config::{
-    ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
-    has_explicit_thread_override,
+    ModelMetalRuntimeOverrides, configure_model_runtime_graph_config,
 };
 
-const FIRERED_ENCODER_GRAPH_SIZE: usize = 32_768;
+pub(crate) use super::firered_encoder_support::graph_config::firered_encoder_graph_config;
+use super::firered_encoder_support::graph_config::firered_runtime_graph_config_with_scheduler_default;
 const FIRERED_DECODER_GRAPH_SIZE: usize = 8192;
-
-/// Shared base for both stages: everything except the Metal scheduler
-/// default, which the encoder and decoder set independently (see
-/// [`firered_encoder_graph_config`] / [`firered_decoder_graph_config`]) --
-/// the same encoder/decoder split moonshine's `graph_config` uses for the
-/// same reason (decode-graph reuse).
-fn firered_runtime_graph_config_with_scheduler_default(
-    backend: GgmlCpuGraphBackend,
-    default_use_scheduler_when_unset: Option<bool>,
-) -> GgmlCpuGraphConfig {
-    configure_model_runtime_graph_config_from_env(
-        GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
-        ModelMetalRuntimeOverrides {
-            default_use_scheduler_when_unset,
-            default_n_threads_when_unset: Some(1),
-        },
-    )
-}
-
-pub(crate) fn firered_encoder_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
-    // `no_alloc` metadata context sized from the actual node count (see
-    // `GgmlCpuGraphConfig::metadata_context_bytes`); previously a flat
-    // hardcoded 512 MiB per cached encoder runtime (formerly held in the
-    // thread-local cache that `executor.rs` replaced with admitted actors).
-    //
-    // Preserve the scheduler as the family-local default for CPU/Auto graph
-    // construction. An active FullDevice candidate overrides it at the shared
-    // placement/runner boundary because ggml's scheduler requires a CPU
-    // fallback participant.
-    let mut config = firered_runtime_graph_config_with_scheduler_default(backend, Some(true));
-    config.graph_size = config.graph_size.max(FIRERED_ENCODER_GRAPH_SIZE);
-    config.context_bytes = config
-        .context_bytes
-        .max(GgmlCpuGraphConfig::metadata_context_bytes(
-            config.graph_size,
-        ));
-    if !has_explicit_thread_override() {
-        config.n_threads = GgmlCpuGraphConfig::resolve_runtime_thread_count_for(
-            config.backend,
-            GgmlCpuGraphThreadingWorkload::EncoderPrelude,
-        );
-    }
-    config
-}
 
 /// Decode-graph reuse is authorized only by the immutable planner
 /// `reuse_mode`. Scheduler-off on GPU-class backends remains a mechanical
@@ -196,10 +152,7 @@ mod tests {
 
     #[test]
     fn encoder_graph_size_floor_is_preserved() {
-        assert!(
-            firered_encoder_graph_config(GgmlCpuGraphBackend::Cpu).graph_size
-                >= FIRERED_ENCODER_GRAPH_SIZE
-        );
+        assert!(firered_encoder_graph_config(GgmlCpuGraphBackend::Cpu).graph_size >= 32_768);
     }
 
     #[test]

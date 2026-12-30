@@ -38,8 +38,10 @@ mod decode_budget;
 pub(crate) mod decoder_graph;
 pub(crate) mod decoder_weights;
 pub(crate) mod encoder_graph;
-pub(crate) mod encoder_weights;
 pub(crate) mod executor;
+// Mount the shared source here until it can be registered in `crate::nn`.
+#[path = "../../nn/firered_encoder_support.rs"]
+mod firered_encoder_support;
 pub(crate) mod frontend;
 pub(crate) mod graph_config;
 pub mod package_import;

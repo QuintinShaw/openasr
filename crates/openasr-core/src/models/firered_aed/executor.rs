@@ -69,10 +69,10 @@ use crate::models::system_memory_owner::{
 use super::decoder_graph::{
     FireRedDecoderGraphRuntime, run_firered_aed_decoder_greedy_with_runtime,
 };
-use super::encoder_graph::{
+use super::firered_encoder_support::frontend::{FireRedFbankFrontend, apply_cmvn};
+use super::firered_encoder_support::graph::{
     FireRedEncoderGraphRuntime, FireRedEncoderOutput, predicted_encoder_time_frames,
 };
-use super::frontend::{FireRedFbankFrontend, apply_cmvn};
 use super::runtime_contract::{FireRedAedExecutionMetadata, parse_firered_aed_execution_metadata};
 use super::tokenizer::FireRedTokenizer;
 
@@ -86,9 +86,9 @@ const FIRERED_AED_STREAMING_TUNING: StreamingPartialTuning =
         // The frontend can emit a frame at 25 ms, but the encoder needs seven
         // original frames for one unmasked position after both convolutions.
         .with_minimum_encodable_samples(
-            super::frontend::FRAME_LENGTH_SAMPLES
-                + (super::encoder_graph::MIN_ENCODER_INPUT_FRAMES - 1)
-                    * super::frontend::FRAME_SHIFT_SAMPLES,
+            super::firered_encoder_support::frontend::FRAME_LENGTH_SAMPLES
+                + (super::firered_encoder_support::graph::MIN_ENCODER_INPUT_FRAMES - 1)
+                    * super::firered_encoder_support::frontend::FRAME_SHIFT_SAMPLES,
         );
 const CMVN_NEG_MEAN_TENSOR: &str = "frontend.cmvn.neg_mean";
 const CMVN_INV_STDDEV_TENSOR: &str = "frontend.cmvn.inv_stddev";
@@ -1106,15 +1106,21 @@ mod tests {
         let frontend = FireRedFbankFrontend::new();
         let features = frontend.compute(&vec![0.0; minimum]).unwrap();
         assert_eq!(
-            super::super::encoder_graph::valid_encoder_time_frames(features.n_frames).unwrap(),
+            super::super::firered_encoder_support::graph::valid_encoder_time_frames(
+                features.n_frames
+            )
+            .unwrap(),
             1
         );
         let below = frontend.compute(&vec![0.0; minimum - 1]).unwrap();
-        assert!(super::super::encoder_graph::valid_encoder_time_frames(below.n_frames).is_err());
+        assert!(
+            super::super::firered_encoder_support::graph::valid_encoder_time_frames(below.n_frames)
+                .is_err()
+        );
         assert!(
             super::super::capacity::firered_aed_encoder_frame_count_for_samples(
                 minimum,
-                super::super::frontend::SAMPLE_RATE_HZ
+                super::super::firered_encoder_support::frontend::SAMPLE_RATE_HZ
             )
             .unwrap()
                 > 0
@@ -1144,8 +1150,10 @@ mod tests {
                     let features = FireRedFbankFrontend::new()
                         .compute(&audio.samples_f32)
                         .unwrap();
-                    super::super::encoder_graph::valid_encoder_time_frames(features.n_frames)
-                        .expect("the streaming policy must keep invalid tails out of the encoder");
+                    super::super::firered_encoder_support::graph::valid_encoder_time_frames(
+                        features.n_frames,
+                    )
+                    .expect("the streaming policy must keep invalid tails out of the encoder");
                     Err(GgmlAsrExecutionError::ExecutorFailed {
                         executor_id: FIRERED_AED_STREAMING_EXECUTOR_ID,
                         adapter_id: FIRERED_AED_GGML_ADAPTER_ID,
@@ -1635,10 +1643,9 @@ mod tests {
 
     /// Proof that the Metal reusable single-token decode graph is
     /// output-preserving: drive a full greedy decode twice against the same
-    /// encoder output -- one runtime on the default path (which must take the
-    /// persistent reuse graph for every incremental step) and one runtime
-    /// forced onto the rebuild-per-step path -- and require the logits of
-    /// every step to match BIT FOR BIT, not just the argmax token. Skips
+    /// encoder output -- one runtime authorized for reuse (which must take the
+    /// persistent graph for every incremental step) and one on the fresh-graph
+    /// plan -- and require bit-identical logits, not just matching argmax tokens. Skips
     /// (with a message) when the dev pack is absent or Metal is unavailable;
     /// on Metal it also asserts the reuse graph actually engaged, so this
     /// cannot silently pass by both sides falling back to the same path.
@@ -1730,7 +1737,7 @@ mod tests {
         let mut fresh_logits_by_step = Vec::new();
         for _ in 0..max_steps {
             let fresh_logits = fresh_runtime
-                .compute_step_logits_forcing_fresh_graph(&prefix)
+                .compute_step_logits(&prefix)
                 .expect("fresh-path step logits");
             let next = fresh_logits
                 .iter()
@@ -1746,7 +1753,7 @@ mod tests {
         }
         assert!(
             !fresh_runtime.has_active_reuse_graph(),
-            "the forced-fresh runtime must never have built a reuse graph"
+            "the fresh-graph runtime must never have built a reuse graph"
         );
         drop(fresh_runtime);
         let generated = prefix.len() - 1;
@@ -1789,7 +1796,7 @@ mod tests {
         }
         assert!(
             reused_runtime.has_active_reuse_graph(),
-            "the default-path Metal runtime must have engaged the persistent reuse graph"
+            "the reuse-authorized Metal runtime must have engaged the persistent graph"
         );
         // Transcript-level goldenness of the whole Metal decode path
         // (scheduler-off + reuse graph): the greedy token sequence both paths

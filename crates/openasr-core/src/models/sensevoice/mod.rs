@@ -29,17 +29,15 @@ pub(crate) mod graph_config;
 pub(crate) mod language;
 pub mod package_import;
 pub(crate) mod runtime_contract;
+// Mount the shared source here until it can be registered in `crate::nn`.
+#[path = "../../nn/sanm_support.rs"]
+mod sanm_support;
 pub(crate) mod tokenizer;
 pub use package_import::{
     SenseVoiceImportRequest, SenseVoiceImportResult, SenseVoiceQuantizationMode,
     convert_local_sensevoice_source_to_runtime_pack,
 };
 
-#[allow(unused_imports)]
-pub(crate) use frontend::{
-    SenseVoiceFbankFeatures, SenseVoiceFbankFrontend, SenseVoiceFrontendError,
-    SenseVoiceLfrFeatures, apply_cmvn, apply_lfr,
-};
 #[allow(unused_imports)]
 pub(crate) use language::{
     SenseVoicePrompt, SenseVoicePromptError, SenseVoiceTagShadow, build_sensevoice_prompt,

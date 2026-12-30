@@ -3,20 +3,9 @@ use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, RequestBackendPreference, request_backend_override,
 };
-use crate::models::graph_runtime_config::{
-    ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
-};
 use crate::models::native_execution_services::current_execution_placement;
 
-pub(crate) fn sensevoice_encoder_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
-    configure_model_runtime_graph_config_from_env(
-        GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
-        ModelMetalRuntimeOverrides {
-            default_use_scheduler_when_unset: None,
-            default_n_threads_when_unset: None,
-        },
-    )
-}
+pub(crate) use super::sanm_support::sanm_graph_config as sensevoice_encoder_graph_config;
 
 pub(crate) fn sensevoice_sanm_flash_attention_enabled(
     config: &GgmlCpuGraphConfig,

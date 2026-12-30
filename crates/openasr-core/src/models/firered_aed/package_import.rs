@@ -55,7 +55,9 @@ use crate::models::pack_quant::{
     PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
 };
 
-use super::frontend::{FFT_SIZE, FRAME_LENGTH_MS, FRAME_SHIFT_MS, MEL_LOW_HZ, SAMPLE_RATE_HZ};
+use super::firered_encoder_support::frontend::{
+    FFT_SIZE, FRAME_LENGTH_MS, FRAME_SHIFT_MS, MEL_LOW_HZ, SAMPLE_RATE_HZ,
+};
 
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
 const SOURCE_DICT_TXT: &str = "dict.txt";

@@ -1,6 +1,6 @@
 //! Loaded-GGUF-tensor handles for the firered-aed Transformer decoder.
 //!
-//! Mirrors [`super::encoder_weights`]: every decoder tensor is referenced
+//! As with the shared FireRed encoder, every decoder tensor is referenced
 //! directly from the `.oasr` GGUF's mmap'd, already-resident buffer via
 //! [`crate::ggml_runtime::GgmlLoadedWeightContext::tensor`] (keep-quantized,
 //! no separate arena upload for weights).

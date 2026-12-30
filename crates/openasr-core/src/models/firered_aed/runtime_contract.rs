@@ -20,20 +20,18 @@ use crate::models::tensor_binding::{
     validate_tensor_binding_descriptors,
 };
 
-use super::frontend::{FFT_SIZE, FRAME_LENGTH_MS, FRAME_SHIFT_MS, SAMPLE_RATE_HZ};
+use super::firered_encoder_support::FireRedEncoderMetadata;
+use super::firered_encoder_support::frontend::{
+    FFT_SIZE, FRAME_LENGTH_MS, FRAME_SHIFT_MS, SAMPLE_RATE_HZ,
+};
 use super::tokenizer::FireRedTokenizer;
 
-pub(crate) const FIRERED_ENCODER_N_LAYERS_KEY: &str = "firered.encoder.n_layers";
-pub(crate) const FIRERED_ENCODER_D_MODEL_KEY: &str = "firered.encoder.d_model";
-pub(crate) const FIRERED_ENCODER_N_HEADS_KEY: &str = "firered.encoder.n_heads";
-pub(crate) const FIRERED_ENCODER_HEAD_DIM_KEY: &str = "firered.encoder.head_dim";
-pub(crate) const FIRERED_ENCODER_FFN_DIM_KEY: &str = "firered.encoder.ffn_dim";
-pub(crate) const FIRERED_ENCODER_CONV_KERNEL_KEY: &str = "firered.encoder.conv_kernel";
-pub(crate) const FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY: &str =
-    "firered.encoder.subsample_channels";
-pub(crate) const FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY: &str = "firered.encoder.subsample_out_dim";
-pub(crate) const FIRERED_ENCODER_FEATURE_DIM_KEY: &str = "firered.encoder.feature_dim";
-pub(crate) const FIRERED_ENCODER_PE_LEN_KEY: &str = "firered.encoder.pe_len";
+pub(crate) use super::firered_encoder_support::{
+    FIRERED_ENCODER_CONV_KERNEL_KEY, FIRERED_ENCODER_D_MODEL_KEY, FIRERED_ENCODER_FEATURE_DIM_KEY,
+    FIRERED_ENCODER_FFN_DIM_KEY, FIRERED_ENCODER_HEAD_DIM_KEY, FIRERED_ENCODER_N_HEADS_KEY,
+    FIRERED_ENCODER_N_LAYERS_KEY, FIRERED_ENCODER_PE_LEN_KEY,
+    FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY, FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY,
+};
 pub(crate) const FIRERED_DECODER_N_LAYERS_KEY: &str = "firered.decoder.n_layers";
 pub(crate) const FIRERED_DECODER_FFN_DIM_KEY: &str = "firered.decoder.ffn_dim";
 pub(crate) const FIRERED_DECODER_PE_LEN_KEY: &str = "firered.decoder.pe_len";
@@ -78,6 +76,23 @@ impl FireRedAedExecutionMetadata {
     /// Maximum encoder frame count the baked rel-pos table supports.
     pub(crate) fn encoder_max_frames(&self) -> usize {
         self.encoder_pe_len.div_ceil(2)
+    }
+}
+
+impl From<FireRedAedExecutionMetadata> for FireRedEncoderMetadata {
+    fn from(metadata: FireRedAedExecutionMetadata) -> Self {
+        Self {
+            encoder_n_layers: metadata.encoder_n_layers,
+            d_model: metadata.d_model,
+            n_heads: metadata.n_heads,
+            head_dim: metadata.head_dim,
+            encoder_ffn_dim: metadata.encoder_ffn_dim,
+            conv_kernel: metadata.conv_kernel,
+            subsample_channels: metadata.subsample_channels,
+            subsample_out_dim: metadata.subsample_out_dim,
+            feature_dim: metadata.feature_dim,
+            encoder_pe_len: metadata.encoder_pe_len,
+        }
     }
 }
 
@@ -284,14 +299,14 @@ fn descriptor(
 }
 
 /// One Conformer encoder block's runtime tensor bindings (the 34 tensors
-/// `encoder_weights::load` reads and `encoder_graph` consumes). All shapes are
+/// the shared FireRed runtime loads and consumes). All shapes are
 /// fully determined by the parsed metadata; matmul weights are pinned in the
 /// ggml `[in, out]` storage orientation the keep-quantized native binding
 /// consumes without repack (the importer reverses the torch `[out, in]`
 /// layout), so a transposed pack fails closed here instead of computing
 /// garbage.
 fn encoder_block_tensor_descriptors(
-    metadata: &FireRedAedExecutionMetadata,
+    metadata: &FireRedEncoderMetadata,
     layer: usize,
 ) -> Vec<TensorBindingDescriptor> {
     let d_model = metadata.d_model;
@@ -514,8 +529,8 @@ fn decoder_block_tensor_descriptors(
 }
 
 /// The runtime tensor contract for one firered-aed pack: every tensor the
-/// executor materializes (`encoder_weights` + `decoder_weights` + the frontend
-/// CMVN vectors), with the exact shapes the Conformer/Transformer graphs
+/// executor materializes (encoder and decoder weights plus frontend CMVN
+/// vectors), with the exact shapes the Conformer/Transformer graphs
 /// consume, plus the two pack-contract provenance tables the importer always
 /// bakes (`enc.pos_enc.pe`, `firered.mel_filters`). Derived from the parsed
 /// metadata, so a checkpoint with different layer counts validates its own
@@ -524,12 +539,13 @@ fn decoder_block_tensor_descriptors(
 pub(crate) fn firered_aed_runtime_tensor_binding_descriptors(
     metadata: &FireRedAedExecutionMetadata,
 ) -> Vec<TensorBindingDescriptor> {
-    let d_model = metadata.d_model;
+    let encoder = FireRedEncoderMetadata::from(*metadata);
+    let d_model = encoder.d_model;
     let mut descriptors = Vec::new();
-    for layer in 0..metadata.encoder_n_layers {
-        descriptors.extend(encoder_block_tensor_descriptors(metadata, layer));
+    for layer in 0..encoder.encoder_n_layers {
+        descriptors.extend(encoder_block_tensor_descriptors(&encoder, layer));
     }
-    let channels = metadata.subsample_channels;
+    let channels = encoder.subsample_channels;
     descriptors.extend([
         descriptor(
             "enc.subsample.conv1.weight".to_string(),
@@ -554,7 +570,7 @@ pub(crate) fn firered_aed_runtime_tensor_binding_descriptors(
         descriptor(
             "enc.subsample.out.weight".to_string(),
             TensorBindingDescriptorRequirement::ExactDims(vec![
-                metadata.subsample_out_dim,
+                encoder.subsample_out_dim,
                 d_model,
             ]),
             "subsampling out projection must be subsample_out_dim x d_model in [in, out] storage",
@@ -565,12 +581,12 @@ pub(crate) fn firered_aed_runtime_tensor_binding_descriptors(
             "subsampling out bias must span d_model",
         ),
         // Provenance table: the runtime synthesizes the rel-pos rows on demand
-        // (`nn::encoder::build_relative_positional_encoding`), but every pack
+        // with `nn::encoder` graph primitives, but every pack
         // this family's importer writes bakes the upstream table -- a missing
         // or mis-shaped one marks a truncated/mis-converted artifact.
         descriptor(
             "enc.pos_enc.pe".to_string(),
-            TensorBindingDescriptorRequirement::ExactDims(vec![d_model, metadata.encoder_pe_len]),
+            TensorBindingDescriptorRequirement::ExactDims(vec![d_model, encoder.encoder_pe_len]),
             "encoder rel-pos provenance table must be d_model x pe_len (canonical rank-2 after trailing-axis trim)",
         ),
     ]);

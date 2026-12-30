@@ -65,7 +65,7 @@ fn config(request: &GgmlAsrExecutionViewRequest) -> Option<GgmlCpuGraphConfig> {
     {
         return None;
     }
-    let encoder = sensevoice_encoder_graph_config(backend);
+    let encoder = sanm_graph_config(backend);
     crate::models::native_execution_services::session::SessionRequest::cpu_stages(
         backend,
         encoder,
@@ -173,7 +173,6 @@ impl Cache {
                     metadata,
                     backend,
                     runtime.output_plan(),
-                    runtime.reuse_mode(),
                 )?;
                 Ok(State {
                     runtime,

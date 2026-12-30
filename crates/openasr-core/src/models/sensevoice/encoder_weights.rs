@@ -17,6 +17,7 @@ use crate::models::runtime_memory::{ConstructionMemoryPlan, element_bytes, tenso
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
 use super::runtime_contract::SenseVoiceExecutionMetadata;
+use super::sanm_support::weights::{SanmLayerWeights, sanm_layer_tensor_names};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SenseVoiceEncoderWeightsError {
@@ -50,25 +51,7 @@ impl NamedTensor {
     }
 }
 
-/// One SAN-M block's weights (`enc.blk.{i}.*` or `tp.blk.{i}.*`).
-#[derive(Debug, Clone)]
-pub(crate) struct SenseVoiceLayerWeights {
-    pub attn_norm_weight: NamedTensor,
-    pub attn_norm_bias: NamedTensor,
-    /// Fused `[in, 3*d_model]` QKV projection (bound zero-copy).
-    pub attn_qkv_weight: NamedTensor,
-    pub attn_qkv_bias: NamedTensor,
-    pub attn_out_weight: NamedTensor,
-    pub attn_out_bias: NamedTensor,
-    /// FSMN depthwise conv kernel `[kernel, 1, d_model]` (f16 arena upload).
-    pub attn_fsmn_weight: NamedTensor,
-    pub ffn_norm_weight: NamedTensor,
-    pub ffn_norm_bias: NamedTensor,
-    pub ffn_up_weight: NamedTensor,
-    pub ffn_up_bias: NamedTensor,
-    pub ffn_down_weight: NamedTensor,
-    pub ffn_down_bias: NamedTensor,
-}
+pub(crate) type SenseVoiceLayerWeights = SanmLayerWeights<NamedTensor>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SenseVoiceEncoderWeights {
@@ -122,23 +105,7 @@ pub(crate) fn plan_sensevoice_system_memory(
     lifetime.retain(enc_descriptors, "encoder layer descriptor storage")?;
 
     let layer_batch = |scope: &str, layer: usize| {
-        let prefix = format!("{scope}.{layer}");
-        [
-            ("attn.norm.weight", true),
-            ("attn.norm.bias", true),
-            ("attn.qkv.weight", false),
-            ("attn.qkv.bias", true),
-            ("attn.out.weight", false),
-            ("attn.out.bias", true),
-            ("attn.fsmn.weight", true),
-            ("ffn.norm.weight", true),
-            ("ffn.norm.bias", true),
-            ("ffn.up.weight", false),
-            ("ffn.up.bias", true),
-            ("ffn.down.weight", false),
-            ("ffn.down.bias", true),
-        ]
-        .map(|(suffix, keep)| (format!("{prefix}.{suffix}"), keep))
+        sanm_layer_tensor_names(scope, layer).map(|(name, storage)| (name, !storage.is_mapped()))
     };
     for layer in 0..metadata.n_layers {
         lifetime.materialize_f32_batch(
@@ -224,31 +191,10 @@ fn load_layer(
     scope: &str,
     layer: usize,
 ) -> Result<SenseVoiceLayerWeights, SenseVoiceEncoderWeightsError> {
-    let n = |suffix: &str| format!("{scope}.{layer}.{suffix}");
-    let mut weights = SenseVoiceLayerWeights {
-        attn_norm_weight: load_named(reader, &n("attn.norm.weight"))?,
-        attn_norm_bias: load_named(reader, &n("attn.norm.bias"))?,
-        attn_qkv_weight: load_named(reader, &n("attn.qkv.weight"))?,
-        attn_qkv_bias: load_named(reader, &n("attn.qkv.bias"))?,
-        attn_out_weight: load_named(reader, &n("attn.out.weight"))?,
-        attn_out_bias: load_named(reader, &n("attn.out.bias"))?,
-        attn_fsmn_weight: load_named(reader, &n("attn.fsmn.weight"))?,
-        ffn_norm_weight: load_named(reader, &n("ffn.norm.weight"))?,
-        ffn_norm_bias: load_named(reader, &n("ffn.norm.bias"))?,
-        ffn_up_weight: load_named(reader, &n("ffn.up.weight"))?,
-        ffn_up_bias: load_named(reader, &n("ffn.up.bias"))?,
-        ffn_down_weight: load_named(reader, &n("ffn.down.weight"))?,
-        ffn_down_bias: load_named(reader, &n("ffn.down.bias"))?,
-    };
-    // Bound zero-copy by the graph: drop the dominant f32 host payloads.
-    for w in [
-        &mut weights.attn_qkv_weight,
-        &mut weights.attn_out_weight,
-        &mut weights.ffn_up_weight,
-        &mut weights.ffn_down_weight,
-    ] {
-        w.drop_bound_payload();
-    }
+    // Preserve the existing batched reads and construction-memory accounting:
+    // load all payloads before dropping the four linears the graph mmap-binds.
+    let mut weights = SanmLayerWeights::load(scope, layer, |name, _| load_named(reader, name))?;
+    weights.for_each_mapped_mut(NamedTensor::drop_bound_payload);
     Ok(weights)
 }
 
