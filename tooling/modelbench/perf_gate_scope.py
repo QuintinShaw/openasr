@@ -10,6 +10,7 @@ shared by both the primary implementing agent and independent final review.
 from __future__ import annotations
 
 from collections import deque
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -21,6 +22,7 @@ SCHEMA_VERSION = "openasr.modelbench.verification_contract.v1"
 # Representative modelbench IDs for known internal `models/<family>` directories.
 # Unknown/unmapped families fall back to their directory name rather than being dropped.
 FAMILY_TO_MODEL_ID: dict[str, str] = {
+    "canary": "canary",
     "qwen": "qwen3-asr-0.6b",
     "funasr_nano": "funasr-nano",
     "parakeet_tdt": "parakeet-tdt-0.6b-v3",
@@ -49,51 +51,9 @@ FAMILY_TO_MODEL_ID: dict[str, str] = {
 SHARED_MODEL_INFRA_DIRS: set[str] = {
     "native_execution_services",
     "audio_frontend",
+    "request_execution_receipt",
     "fastconformer",
 }
-
-# Offline fallback dependency edges used only when no repo checkout is provided.
-FALLBACK_NN_INTERNAL_DEPS: dict[str, set[str]] = {
-    "decoder": {"attn", "ffn", "half", "norm"},
-    "encoder": {"attn", "ffn", "norm"},
-    "wav2vec2": {"attn", "norm"},
-}
-
-FALLBACK_NN_TO_FAMILIES: dict[str, set[str]] = {
-    "attn": {"dolphin", "firered_aed", "firered_punc", "whisper"},
-    "conv": {"cohere", "fastconformer", "firered_aed", "mimo_asr", "moss_transcribe_diarize", "qwen", "whisper"},
-    "decoder": {
-        "cohere",
-        "cohere_v2",
-        "firered_aed",
-        "firered_llm",
-        "funasr_nano",
-        "granite_speech",
-        "mimo_asr",
-        "moonshine",
-        "moss_transcribe_diarize",
-        "qwen",
-        "s2t",
-        "whisper",
-    },
-    "encoder": {"cohere", "fastconformer", "firered_aed", "funasr_nano", "moss_transcribe_diarize", "qwen", "s2t", "sensevoice"},
-    "ffn": {"cohere", "dolphin", "firered_aed", "firered_punc", "funasr_nano", "granite_speech", "moss_transcribe_diarize", "qwen", "s2t"},
-    "half": {"cohere", "dolphin", "fastconformer", "funasr_nano", "granite_speech", "moonshine", "qwen", "s2t", "sensevoice", "wav2vec2_ctc", "whisper"},
-    "norm": {"cohere", "cohere_v2", "dolphin", "firered_aed", "firered_punc", "funasr_nano", "granite_speech", "mimo_asr", "moss_transcribe_diarize", "s2t", "sensevoice", "wav2vec2_ctc", "whisper"},
-    "wav2vec2": {"wav2vec2_ctc"},
-}
-
-FALLBACK_FAMILY_REVERSE_DEPS: dict[str, set[str]] = {
-    "fastconformer": {"parakeet_ctc", "parakeet_tdt"},
-    "cohere": {"cohere_v2"},
-    "firered_aed": {"firered_llm"},
-    "parakeet_ctc": {"parakeet_tdt"},
-    "qwen": {"firered_llm", "firered_punc", "funasr_nano", "mimo_asr", "moss_transcribe_diarize"},
-    "sensevoice": {"funasr_nano"},
-    "whisper": {"moss_transcribe_diarize"},
-}
-
-FALLBACK_ACTIVE_SESSION_FAMILIES: set[str] = {"qwen", "funasr_nano", "parakeet_tdt"}
 
 
 def _normalize_rel_path(raw: str) -> str:
@@ -103,24 +63,59 @@ def _normalize_rel_path(raw: str) -> str:
     return norm
 
 
-def _strip_rust_line_comments(text: str) -> str:
-    """Remove `//` comments so doc-comment mentions do not create fake code edges."""
-    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+def _module(path: Path) -> str:
+    parts = path.with_suffix("").parts
+    return "::".join(parts[:-1] if parts[-1] == "mod" else parts)
 
 
-def _extract_module_refs(code: str, prefix_regex: str) -> set[str]:
-    """Extract both single (`prefix::foo`) and grouped (`prefix::{foo, bar::baz}`) refs."""
-    refs: set[str] = set()
-    for m in re.finditer(rf"(?:{prefix_regex})::([a-z0-9_]+)", code):
-        refs.add(m.group(1))
-    for m in re.finditer(rf"(?:{prefix_regex})::\{{([^}}]+)\}}", code):
-        for item in m.group(1).split(","):
-            token = item.strip()
-            if not token:
-                continue
-            head = token.split("::", 1)[0].split(" as ", 1)[0].strip()
-            if re.fullmatch(r"[a-z0-9_]+", head) and head != "self":
-                refs.add(head)
+def _use_paths(tree: str):
+    """Flatten only Rust use trees, including nested groups and renamed re-exports."""
+    stack = []
+    prefix = item = ""
+    for token in re.split(r"([{},])", tree + ","):
+        if token == "{":
+            stack.append(prefix)
+            prefix += item
+        elif token in (",", "}"):
+            if item:
+                name, _, alias = item.partition(" as ")
+                yield (prefix + name).removesuffix("::self"), alias
+            if token == "}":
+                prefix = stack.pop()
+        else:
+            item = token.strip()
+
+
+def _imports(code: str):
+    for tree in re.findall(r"\buse\s+([^;]+);", code):
+        for name, alias in _use_paths(" ".join(tree.split())):
+            yield alias or name.split("::")[-1], name
+
+
+def _references(code: str, module: str) -> set[str]:
+    code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', code, flags=re.S)
+    code = re.sub(r"\s*::\s*", "::", code)
+    imports = list(_imports(code))
+    aliases = dict(imports)
+    paths = {name for _, name in imports}
+    paths.update(re.findall(r"\b\w+(?:::\w+)+", re.sub(r"\buse\s+[^;]+;", "", code)))
+    refs = set()
+    for path in paths:
+        head, sep, rest = path.removeprefix("self::").partition("::")
+        if head not in {"crate", "self", "super"}:
+            path = aliases.get(head, head) + sep + rest
+        if path.startswith("crate::"):
+            refs.add(path[7:])
+        elif path.startswith(("super::", "self::")):
+            parts = module.split("::")
+            while path.startswith("super::"):
+                parts = parts[:-1]
+                path = path[7:]
+            refs.add("::".join([*parts, path.removeprefix("self::")]))
+        elif path.startswith(("models::", "nn::", "runtime::", "pack::")):
+            refs.add(path)
+        else:
+            refs.add(f"{module}::{path}")
     return refs
 
 
@@ -157,67 +152,62 @@ def scan_repo_dependency_graph(repo: Path) -> dict[str, Any]:
     if not (nn_root.is_dir() and models_root.is_dir()):
         return {
             "source": "fallback",
-            "nn_reverse_deps": _invert_map(FALLBACK_NN_INTERNAL_DEPS),
-            "nn_to_families": {k: set(v) for k, v in FALLBACK_NN_TO_FAMILIES.items()},
-            "nn_has_non_family_caller": set(),
-            "family_reverse_deps": {k: set(v) for k, v in FALLBACK_FAMILY_REVERSE_DEPS.items()},
-            "active_session_families": set(FALLBACK_ACTIVE_SESSION_FAMILIES),
-            "known_model_dirs": set(FAMILY_TO_MODEL_ID) | SHARED_MODEL_INFRA_DIRS,
+            "reverse": {},
+            "shared": set(),
+            "active_session_families": set(FAMILY_TO_MODEL_ID),
+            "known_model_dirs": set(FAMILY_TO_MODEL_ID),
         }
 
-    nn_internal_forward: dict[str, set[str]] = {}
-    for p in sorted(nn_root.glob("*.rs")):
-        mod = p.stem
-        code = _strip_rust_line_comments(p.read_text(encoding="utf-8", errors="replace"))
-        refs = _extract_module_refs(code, r"super|crate::nn") - {mod}
-        nn_internal_forward[mod] = refs
-
-    model_dirs = {p.name for p in models_root.iterdir() if p.is_dir()}
-    nn_to_families: dict[str, set[str]] = {}
-    nn_has_non_family_caller: set[str] = set()
-    family_reverse_deps: dict[str, set[str]] = {}
-    active_session_families: set[str] = set()
-
-    for p in core_src.rglob("*.rs"):
-        rel = p.relative_to(core_src)
-        if rel.parts[0] == "nn":
-            continue
-        code = _strip_rust_line_comments(p.read_text(encoding="utf-8", errors="replace"))
-        nn_refs = _extract_module_refs(code, r"crate::nn")
-
-        if rel.parts[0] == "models" and len(rel.parts) >= 3:
-            src_dir = rel.parts[1]
-            for mod in nn_refs:
-                nn_to_families.setdefault(mod, set()).add(src_dir)
-            if src_dir not in SHARED_MODEL_INFRA_DIRS and "native_execution_services::session" in code:
-                active_session_families.add(src_dir)
-            imported_models = _extract_module_refs(code, r"crate::models|models|super")
-            for target_dir in imported_models & model_dirs:
-                if target_dir == src_dir or target_dir in ("native_execution_services", "audio_frontend"):
-                    continue
-                family_reverse_deps.setdefault(target_dir, set()).add(src_dir)
-        else:
-            # Top-level models/*.rs or non-models modules (e.g. diarize/) using crate::nn::*
-            for mod in nn_refs:
-                nn_has_non_family_caller.add(mod)
-
+    inventory = repo / "tooling/model-family-inventory.v1.json"
+    if inventory.exists():
+        rows = json.loads(inventory.read_text(encoding="utf-8"))["families"]
+        families = {row["module_slug"] for row in rows}
+        # Auxiliary packs have no ASR architecture descriptor.
+        families.update({"firered_punc", "pyannote"})
+    else:
+        families = {p.name for p in models_root.iterdir() if p.is_dir()} - SHARED_MODEL_INFRA_DIRS
+    model_dirs = families | {"fastconformer"}
+    files = {p: _module(p.relative_to(core_src)) for p in core_src.rglob("*.rs")}
+    shared = {m for m in files.values() if m.split("::")[0] in {"nn", "runtime", "pack"}}
+    reverse: dict[str, set[str]] = {}
+    # Resolve exports from the models facade without treating dispatch as a family.
+    facade = {}
+    for path in (core_src / "models.rs", models_root / "mod.rs"):
+        if path.exists():
+            for alias, name in _imports(path.read_text(encoding="utf-8")):
+                local = name.removeprefix("crate::models::").removeprefix("self::")
+                facade[alias] = local.split("::")[0]
+    active = set()
+    for p, module in files.items():
+        parts = module.split("::")
+        owner = parts[1] if len(parts) > 1 and parts[0] == "models" else None
+        caller = module if module in shared else "*"
+        if owner in model_dirs:
+            caller = owner
+        for ref in _references(p.read_text(encoding="utf-8"), module):
+            if ref.startswith("models::"):
+                target = ref.split("::")[1]
+                target = facade.get(target, target)
+                if owner in families and ref.startswith("models::native_execution_services::session"):
+                    active.add(owner)
+                if target in model_dirs and caller != "*" and target != caller:
+                    reverse.setdefault(target, set()).add(caller)
+                continue
+            # Resolve a symbol to its deepest source module. A re-export thus links
+            # the defining file to the facade, then to callers of that facade.
+            if not ref.startswith(("nn::", "runtime::", "pack::")):
+                continue
+            while ref not in shared and "::" in ref:
+                ref = ref.rsplit("::", 1)[0]
+            if ref in shared and ref != caller:
+                reverse.setdefault(ref, set()).add(caller)
     return {
         "source": "repo_scan",
-        "nn_reverse_deps": _invert_map(nn_internal_forward),
-        "nn_to_families": nn_to_families,
-        "nn_has_non_family_caller": nn_has_non_family_caller,
-        "family_reverse_deps": family_reverse_deps,
-        "active_session_families": active_session_families or set(FALLBACK_ACTIVE_SESSION_FAMILIES),
-        "known_model_dirs": model_dirs,
+        "reverse": reverse,
+        "shared": shared,
+        "active_session_families": active or families,
+        "known_model_dirs": families,
     }
-
-
-def _invert_map(forward: dict[str, set[str]]) -> dict[str, set[str]]:
-    rev: dict[str, set[str]] = {}
-    for src, targets in forward.items():
-        for dst in targets:
-            rev.setdefault(dst, set()).add(src)
-    return rev
 
 
 def _transitive_closure(seeds: set[str], rev_graph: dict[str, set[str]]) -> set[str]:
@@ -261,10 +251,7 @@ def build_verification_contract(
 ) -> dict[str, Any]:
     """Classify changed files and emit the shared Primary Agent + Reviewer contract."""
     graph = scan_repo_dependency_graph(repo) if repo is not None else scan_repo_dependency_graph(Path("/nonexistent"))
-    nn_rev: dict[str, set[str]] = graph["nn_reverse_deps"]
-    nn_to_fams: dict[str, set[str]] = graph["nn_to_families"]
-    nn_non_family: set[str] = graph["nn_has_non_family_caller"]
-    fam_rev: dict[str, set[str]] = graph["family_reverse_deps"]
+    reverse: dict[str, set[str]] = graph["reverse"]
     active_session_fams: set[str] = graph["active_session_families"]
     known_model_dirs: set[str] = graph["known_model_dirs"]
 
@@ -280,23 +267,17 @@ def build_verification_contract(
             classifications[path] = "docs_or_tooling_only"
             continue
 
-        # Shared nn/ compute module (fail-closed if unknown/unreferenced or used outside models/).
-        nn_match = re.match(r"^crates/openasr-core/src/nn/([a-z0-9_]+)\.rs$", path)
-        if nn_match:
-            nn_mod = nn_match.group(1)
-            classifications[path] = f"shared_nn:{nn_mod}"
+        shared = re.match(r"^crates/openasr-core/src/((?:nn|runtime|pack)/.+\.rs)$", path)
+        if shared:
+            module = _module(Path(shared[1]))
+            root, _, name = module.partition("::")
+            classifications[path] = f"shared_{root}:{name or 'mod'}"
             triggering_files.append(path)
-            if nn_mod == "mod":
+            callers = _transitive_closure({module}, reverse)
+            expanded = callers & known_model_dirs
+            if not name or module not in graph["shared"] or "*" in callers or not expanded:
                 global_shared_triggered = True
-            else:
-                impacted_nn = _transitive_closure({nn_mod}, nn_rev)
-                direct_fams: set[str] = set()
-                for mod in impacted_nn:
-                    direct_fams.update(nn_to_fams.get(mod, ()))
-                expanded = _transitive_closure(direct_fams, fam_rev) - SHARED_MODEL_INFRA_DIRS
-                if (impacted_nn & nn_non_family) or not expanded:
-                    global_shared_triggered = True
-                affected_cross_families.update(expanded)
+            affected_cross_families.update(expanded)
             continue
 
         # Model directory under crates/openasr-core/src/models/<dir>/...
@@ -306,15 +287,22 @@ def build_verification_contract(
             if mod_dir == "fastconformer":
                 classifications[path] = "shared_model_helper:fastconformer"
                 triggering_files.append(path)
-                expanded = _transitive_closure({"fastconformer"}, fam_rev) - SHARED_MODEL_INFRA_DIRS
+                expanded = _transitive_closure({mod_dir}, reverse) & known_model_dirs
+                if not expanded:
+                    global_shared_triggered = True
                 affected_cross_families.update(expanded)
-            elif mod_dir in ("native_execution_services", "audio_frontend"):
+            elif mod_dir in SHARED_MODEL_INFRA_DIRS:
                 classifications[path] = f"shared_runtime:{mod_dir}"
                 triggering_files.append(path)
                 global_shared_triggered = True
             elif mod_dir in known_model_dirs:
                 target_families.add(mod_dir)
-                rev_deps = _transitive_closure({mod_dir}, fam_rev) - {mod_dir} - SHARED_MODEL_INFRA_DIRS
+                if graph["source"] == "fallback":
+                    global_shared_triggered = True
+                    triggering_files.append(path)
+                    classifications[path] = f"unverified_model_family:{mod_dir}"
+                    continue
+                rev_deps = (_transitive_closure({mod_dir}, reverse) & known_model_dirs) - {mod_dir}
                 if rev_deps:
                     classifications[path] = f"model_family_with_dependents:{mod_dir}"
                     triggering_files.append(path)
@@ -364,7 +352,7 @@ def build_verification_contract(
             classifications[path] = "non_core_asset"
 
     if global_shared_triggered:
-        affected_cross_families.update(active_session_fams)
+        affected_cross_families.update(known_model_dirs)
 
     explicit_targets = set(explicit_target_models or [])
     for fam, mid in FAMILY_TO_MODEL_ID.items():
