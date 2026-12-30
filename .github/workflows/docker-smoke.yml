@@ -27,12 +27,21 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      - name: Resolve vendored ggml revision
+        id: ggml
+        run: |
+          rev="$(git rev-parse HEAD:crates/openasr-core/third_party/openasr-ggml)"
+          test -n "${rev}"
+          echo "revision=${rev}" >> "${GITHUB_OUTPUT}"
+
       - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
           load: true
           tags: openasr:ci
+          build-args: |
+            OPENASR_GGML_REVISION_OVERRIDE=${{ steps.ggml.outputs.revision }}
           # BuildKit still hashes COPY inputs. Export only final image layers,
           # not the builder's Cargo target tree, into the ref-scoped cache.
           cache-from: type=gha,scope=docker-smoke
