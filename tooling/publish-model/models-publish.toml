@@ -355,7 +355,7 @@ required_source_files = ["config.json", "model.safetensors", "tokenizer.json"]
 
 # Parakeet TDT HF (transformers-format) -> .oasr converter. The importer takes
 # config.json + tokenizer.json + model.safetensors; license fields live in
-# models-core.toml (needs_license_flags = false, like parakeet-ctc/xasr).
+# models-core.toml (needs_license_flags = false, like parakeet-tdt/xasr).
 ["parakeet-tdt-0.6b-v3"]
 import_subcommand = "import parakeet-tdt"
 upstream_repo = "nvidia/parakeet-tdt-0.6b-v3"

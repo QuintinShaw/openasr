@@ -7,9 +7,9 @@
 
 use crate::GgufTensorIndex;
 use crate::ggml_runtime::GgufMetadata;
+use crate::models::fastconformer::parakeet_contract::validate_tensors;
 use crate::models::fastconformer::{
     FastConformerContractGeometry, fastconformer_encoder_tensor_descriptors,
-    parakeet::Parakeet,
     parakeet_contract::{EncoderKeys, TensorContractError},
 };
 use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
@@ -306,7 +306,7 @@ pub(crate) fn validate_parakeet_tdt_runtime_tensors_with_index(
     metadata: &ParakeetTdtExecutionMetadata,
 ) -> Result<(), TensorContractError> {
     let descriptors = parakeet_tdt_runtime_tensor_binding_descriptors(metadata);
-    Parakeet::Tdt.validate_tensors(index, &descriptors)
+    validate_tensors(index, &descriptors)
 }
 
 /// Projects the single tensor contract into a runtime-ready fixture tensor set

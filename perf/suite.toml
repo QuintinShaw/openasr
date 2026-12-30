@@ -188,54 +188,10 @@ gating = false
 cpp_binary = "tmp/repos/whisper.cpp-clean/build/bin/whisper-cli"
 cpp_model = "tmp/models/whisper/ggml/ggml-large-v3-turbo-q8_0.bin"
 
-# parakeet-ctc (NVIDIA FastConformer-CTC, goal-1 family). The first q8 pack (via
-# the new `model-pack import parakeet-ctc --quantization q8-0`) shrinks the
-# fp16 pack 1.3GB -> 840MB (-35%) at WER 0.00% (depthwise convs stay f16). q8+fp16
-# form the RTF-ordering group q8 <= fp16. Non-gating; the ordering assertion is
-# their gate.
-# parakeet q4_k (the SOTA SIZE point): 1.3GB -> 588MB (-55% vs fp16, -30% vs q8) at
-# WER 0.00% on metal+cpu (depthwise convs stay f16; 2D .weight ne0%256 -> q4_k).
-# NOTE: q4_k is a SIZE win, NOT a speed win for this small (0.6b) compute-bound
-# conformer — measured ~34% SLOWER RTF than q8 (the k-quant 4-bit unpack is heavier
-# than q8's, same size<->speed tradeoff as qwen q3_k). So q4_k is deliberately NOT
-# in the RTF-ordering group (it would violate "more compression not slower"); it is
-# measured + reported, gated on WER only.
-[[entries]]
-id = "parakeet-ctc-0.6b-q4k"
-family = "parakeet-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/parakeet-ctc-0.6b/openasr/parakeet-ctc-0.6b-q4_k.oasr"
-audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-[[entries]]
-id = "parakeet-ctc-0.6b-q8"
-family = "parakeet-ctc"
-quant = "q8_0"
-pack_path = "tmp/models/parakeet-ctc-0.6b/openasr/parakeet-ctc-0.6b-q8_0.oasr"
-audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-ordering_group = "parakeet-ctc-0.6b"
-
-[[entries]]
-id = "parakeet-ctc-0.6b-fp16"
-family = "parakeet-ctc"
-quant = "fp16"
-pack_path = "tmp/models/parakeet-ctc-0.6b/openasr/parakeet-ctc-0.6b-fp16.oasr"
-audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-ordering_group = "parakeet-ctc-0.6b"
-
 # parakeet-tdt-0.6b-v3 (NVIDIA FastConformer + Token-and-Duration Transducer,
 # 25 European languages). Measured at publish (M1 CPU, 11s JFK clip): RTF
 # q4_k 0.109 < q8_0 0.129 < fp16 0.140 and peak RSS q4 920MB < q8 1119MB <
-# fp16 1595MB — unlike parakeet-ctc's q4_k, the TDT q4_k is BOTH the size and
+# fp16 1595MB — the TDT q4_k is both the size and
 # the speed win here, so all three quants share one RTF-ordering group.
 # Optional + non-gating (host-local packs); the ordering assertion is the gate.
 [[entries]]
@@ -373,22 +329,6 @@ id = "distil-medium-en-q4k"
 family = "whisper"
 quant = "q4_k"
 pack_path = "tmp/models/onboard-batch/distil-medium.en.q4_k.oasr"
-audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-# parakeet-ctc-1.1b (#15 — FastConformer-XL, ~42 conformer layers vs 0.6b's 24).
-# Near-data-only: reuses the parakeet importer + conformer encoder unchanged; the
-# ONLY code change was sizing the encoder cgraph to the data-driven layer count
-# (the default 4096-node cap overflowed -> GGML n_nodes assert). Capacity-only, so
-# the 0.6b output is byte-identical (re-verified WER 0.00% both backends). 1.1b
-# WER 0.00% metal+cpu. Validates the conformer family scales to larger NeMo dims.
-[[entries]]
-id = "parakeet-ctc-1.1b-q4k"
-family = "parakeet-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/onboard-batch/parakeet-ctc-1.1b.q4_k.oasr"
 audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
 reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
 optional = true

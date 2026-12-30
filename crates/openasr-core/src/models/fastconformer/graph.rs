@@ -1,15 +1,4 @@
-//! Shared FastConformer encoder graph: arena alloc/upload/bind plumbing, the
-//! dw-striding subsampling prelude, and the conformer layer loop, carried
-//! over byte-for-byte from `parakeet_ctc::encoder_graph` /
-//! `parakeet_tdt::encoder_graph` (which built the identical graph shape).
-//!
-//! What is intentionally NOT here: the tail (CTC head vs. joint encoder
-//! projection matmul + output), the family's mel/output struct names, and
-//! the family's own error type. [`FastConformerEncoderCore::build`] takes
-//! the tail as a pair of declare/upload closures so the "declare every arena
-//! tensor, THEN upload every value" ordering the arena requires (the first
-//! `set_*_slice` call freezes further `new_tensor_*` allocation) stays
-//! intact across the family-specific tail tensors too.
+//! FastConformer encoder graph construction and execution.
 
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
@@ -617,7 +606,7 @@ impl FastConformerEncoderCore {
 
 /// Scalar knobs the shared subsampling + conformer stack needs, mapped from
 /// each family's own execution-metadata struct. `scale_input` is the one
-/// checkpoint-dependent knob: parakeet-ctc's HF conversion always scales
+/// checkpoint-dependent option determined by pack metadata.
 /// (`true`); parakeet-tdt-0.6b-v3's does not (metadata-driven).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FastConformerStackConfig {

@@ -297,10 +297,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "try_allocate_transaction",
     ),
     (
-        "models/parakeet_ctc/executor.rs",
-        "try_allocate_transaction",
-    ),
-    (
         "models/parakeet_tdt/executor.rs",
         "try_allocate_transaction",
     ),
@@ -544,7 +540,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "models/nemotron_streaming/executor.rs",
             "NemotronStreamingRuntimePool",
         ),
-        ("models/parakeet_ctc/executor.rs", "ParakeetCtcRuntimePool"),
         ("models/parakeet_tdt/executor.rs", "ParakeetTdtRuntimePool"),
         (
             "models/qwen/ggml_executor.rs",

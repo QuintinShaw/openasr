@@ -1,6 +1,6 @@
 //! Shared SentencePiece-style detokenizer.
 //!
-//! Every SPM/metaspace family (cohere, moonshine, parakeet-ctc, parakeet-tdt,
+//! Every SPM/metaspace family (cohere, moonshine, parakeet-tdt,
 //! sensevoice, firered-aed, dolphin) hand-rolled its own version of the same
 //! four mechanics: turning the `▁` (U+2581) word-start marker into whitespace,
 //! fusing `<0xXX>` byte-fallback pieces into UTF-8, dropping bracketed
@@ -28,7 +28,7 @@ pub(crate) const WORD_START_MARKER: char = '\u{2581}';
 pub(crate) enum WordMarkerJoin {
     /// Replace every `▁` in a piece with a literal space, wherever it occurs
     /// in the piece (the marker never appears anywhere else in these
-    /// families' vocabs). Used by cohere, moonshine, parakeet-ctc,
+    /// families' vocabs). Used by cohere, moonshine,
     /// parakeet-tdt, sensevoice, firered-aed.
     ReplaceEverywhere,
     /// Only a LEADING `▁` opens a new word: it is stripped and replaced by a
@@ -49,7 +49,7 @@ pub(crate) enum SpecialTokenPolicy {
     /// `<sil>`, `<|endoftext|>`. Used by cohere, moonshine, firered-aed,
     /// dolphin.
     DropBracketed,
-    /// Keep every piece verbatim. Used by parakeet-ctc/parakeet-tdt (their
+    /// Keep every piece verbatim. Used by parakeet-tdt (their
     /// emitted ids never contain bracketed pieces to begin with) and
     /// sensevoice (whose leading `<|lang|><|emotion|><|event|><|itn|>` tag
     /// pieces the executor deliberately parses back out of the raw text).
@@ -65,7 +65,7 @@ pub(crate) enum ByteFallbackPolicy {
     /// rather than emitted lossy or garbled. Used by cohere, moonshine.
     Enabled,
     /// No byte-fallback pieces are ever produced by this family's vocab; skip
-    /// the check entirely. Used by parakeet-ctc/tdt, sensevoice, firered-aed,
+    /// the check entirely. Used by parakeet-tdt, sensevoice, firered-aed,
     /// dolphin.
     Disabled,
 }
@@ -78,7 +78,7 @@ pub(crate) enum TrimPolicy {
     /// (there is nothing before it to separate); this removes exactly that,
     /// and nothing else. Used by cohere, moonshine.
     LeadingSpaceOnly,
-    /// `str::trim()` both ends. Used by parakeet-ctc/tdt, sensevoice,
+    /// `str::trim()` both ends. Used by parakeet-tdt, sensevoice,
     /// firered-aed.
     Full,
     /// No trimming: the join algorithm never produces edge whitespace to
@@ -109,7 +109,7 @@ impl SpmDecoderConfig {
         trim: TrimPolicy::LeadingSpaceOnly,
     };
 
-    /// parakeet-ctc, parakeet-tdt, sensevoice: plain unigram SentencePiece,
+    /// parakeet-tdt, sensevoice: plain unigram SentencePiece,
     /// no byte-fallback.
     pub(crate) const PLAIN_UNIGRAM: Self = Self {
         word_marker_join: WordMarkerJoin::ReplaceEverywhere,

@@ -371,22 +371,6 @@ pub(crate) const CANARY_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDes
         ctc_blank_token_id: None,
     };
 
-pub(crate) const PARAKEET_CTC_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
-    BuiltinDecodePolicyComponentDescriptor {
-        decode_policy_id: crate::PARAKEET_CTC_DECODE_POLICY_ID,
-        execution_kind: BuiltinDecodePolicyExecutionKind::CtcGreedyV0,
-        // seq2seq fields are unused for CtcGreedyV0; set to no-op values.
-        seq2seq_text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind::Identity,
-        seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind::None,
-        seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind::None,
-        seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::None,
-        longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Text,
-        longform_profile: BuiltinDecodePolicyLongformProfile::Default,
-        // parakeet-ctc-0.6b: vocab_size 1025, pad_token_id 1024 = the CTC blank
-        // (cross-checked against the pack metadata at decode time).
-        ctc_blank_token_id: Some(1024),
-    };
-
 pub(crate) const SENSEVOICE_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponentDescriptor =
     BuiltinDecodePolicyComponentDescriptor {
         decode_policy_id: crate::SENSEVOICE_DECODE_POLICY_ID,
@@ -1586,14 +1570,14 @@ mod tests {
 
     /// 1025-wide one-hot logit row peaking at `id` (parakeet vocab incl. blank=1024).
     fn ctc_frame(id: usize) -> Vec<f32> {
-        let mut row = vec![0.0f32; 1025];
+        let mut row = vec![0.0f32; 8];
         row[id] = 10.0;
         row
     }
 
     #[test]
     fn seq2seq_dispatch_reports_registry_failures_before_decoding() {
-        let ctc = crate::PARAKEET_CTC_DECODE_POLICY_ID;
+        let ctc = crate::SENSEVOICE_DECODE_POLICY_ID;
         for (policy, reason) in [
             (
                 "unknown",
@@ -1635,15 +1619,15 @@ mod tests {
 
     #[test]
     fn ctc_decode_policy_collapses_and_drops_blank() {
-        let rows = [ctc_frame(5), ctc_frame(5), ctc_frame(1024), ctc_frame(7)];
+        let rows = [ctc_frame(5), ctc_frame(5), ctc_frame(0), ctc_frame(7)];
         let refs: Vec<&[f32]> = rows.iter().map(Vec::as_slice).collect();
         let detok = |ids: &[u32]| -> Result<String, String> {
             Ok(ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","))
         };
         let result = run_builtin_ctc_decode_policy(
-            crate::PARAKEET_CTC_DECODE_POLICY_ID,
+            crate::SENSEVOICE_DECODE_POLICY_ID,
             &refs,
-            1025,
+            8,
             None,
             &(),
             &detok,
@@ -1659,9 +1643,9 @@ mod tests {
     fn ctc_dispatch_keeps_detokenizer_failure_context() {
         let row = ctc_frame(5);
         let error = run_builtin_ctc_decode_policy(
-            crate::PARAKEET_CTC_DECODE_POLICY_ID,
+            crate::SENSEVOICE_DECODE_POLICY_ID,
             &[row.as_slice()],
-            1025,
+            8,
             None,
             &(),
             &|_| Err("invalid piece".to_owned()),
@@ -1680,7 +1664,7 @@ mod tests {
         let error = run_builtin_ctc_decode_policy(
             crate::QWEN3_ASR_DECODE_POLICY_ID,
             &refs,
-            1025,
+            8,
             None,
             &(),
             &detok,
@@ -1832,15 +1816,5 @@ mod tests {
             std::env::remove_var("OPENASR_SEQ2SEQ_TRACE_PROVIDER");
             std::env::remove_var("OPENASR_SEQ2SEQ_TRACE_DEVICE");
         }
-    }
-    #[test]
-    fn parakeet_decode_policy_is_ctc_greedy_with_blank() {
-        let parakeet = resolve_builtin_decode_policy(crate::PARAKEET_CTC_DECODE_POLICY_ID)
-            .expect("parakeet ctc decode policy");
-        assert_eq!(
-            parakeet.execution_kind,
-            BuiltinDecodePolicyExecutionKind::CtcGreedyV0
-        );
-        assert_eq!(parakeet.ctc_blank_token_id, Some(1024));
     }
 }

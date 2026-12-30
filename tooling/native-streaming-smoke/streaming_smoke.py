@@ -128,23 +128,6 @@ FAMILIES: tuple[Family, ...] = (
         ),
     ),
     Family(
-        name="parakeet",
-        inventory_profile_id="parakeet",
-        source="tmp/models/parakeet-ctc-0.6b",
-        output_name="parakeet-ctc-0.6b-q4_k.streaming.oasr",
-        import_args=(
-            "model-pack",
-            "import",
-            "parakeet-ctc",
-            "{source}",
-            "{output}",
-            "--package-id",
-            "parakeet-ctc-0.6b",
-            "--quantization",
-            "q4-k",
-        ),
-    ),
-    Family(
         name="xasr",
         inventory_profile_id="xasr-zipformer",
         source="tmp/models/xasr-zh-en",

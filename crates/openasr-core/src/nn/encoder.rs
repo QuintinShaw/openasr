@@ -1234,7 +1234,7 @@ mod tests {
     /// first-row (relative position T-1=274) / middle-row (relative position
     /// 0) / last-row (relative position -(T-1)=-274) first-8 values so a
     /// future regression in this shared helper doesn't silently reopen that
-    /// question for firered-aed (parakeet-ctc/cohere also depend on this
+    /// question for firered-aed (Cohere also depend on this
     /// function, but only firered-aed's residual investigation needed this
     /// exact pin).
     #[test]

@@ -36,7 +36,7 @@ impl NamedTensor {
     }
 }
 
-/// Per-layer FastConformer weights: the same field set both parakeet-ctc and
+/// Per-layer FastConformer weights.
 /// parakeet-tdt load, mirroring `nn::encoder::ConformerBlockWeights`. Norms,
 /// biases, and the BN-folded depthwise conv stay plain arena tensors in the
 /// graph; the 2-D linears (`ff*.{up,down}`, `attn.{q,k,v,out,pos}`,

@@ -3096,7 +3096,7 @@ mod tests {
         adapter_id: &'static str,
     }
 
-    fn streaming_runtime_fixture_cases() -> [StreamingRuntimeFixtureCase; 5] {
+    fn streaming_runtime_fixture_cases() -> [StreamingRuntimeFixtureCase; 4] {
         [
             StreamingRuntimeFixtureCase {
                 slug: "cohere",
@@ -3105,10 +3105,6 @@ mod tests {
             StreamingRuntimeFixtureCase {
                 slug: "moonshine",
                 adapter_id: crate::MOONSHINE_GGML_ADAPTER_ID,
-            },
-            StreamingRuntimeFixtureCase {
-                slug: "parakeet-ctc",
-                adapter_id: crate::PARAKEET_CTC_GGML_ADAPTER_ID,
             },
             StreamingRuntimeFixtureCase {
                 slug: "qwen",
@@ -3479,7 +3475,7 @@ mod tests {
 
     #[test]
     fn native_runtime_phrase_bias_capability_matrix_is_per_family() {
-        let cases: [(&str, &str, bool); 6] = [
+        let cases: [(&str, &str, bool); 5] = [
             ("whisper", crate::WHISPER_GGML_ARCHITECTURE_ID, true),
             (
                 "cohere",
@@ -3488,11 +3484,6 @@ mod tests {
             ),
             ("qwen", crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, true),
             ("moonshine", crate::MOONSHINE_GGML_ARCHITECTURE_ID, true),
-            (
-                "parakeet-ctc",
-                crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                true,
-            ),
             (
                 "xasr-zipformer",
                 crate::XASR_ZIPFORMER_GGML_ARCHITECTURE_ID,

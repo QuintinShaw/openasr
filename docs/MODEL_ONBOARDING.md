@@ -23,7 +23,7 @@ Families are onboarded across several orchestration shapes:
   (dedicated executor), FireRedASR-AED (Conformer encoder + Transformer
   decoder, no CTC branch, dedicated executor).
 - `LlmDecoder` — Qwen3-ASR (data-driven composer).
-- `Ctc` (non-autoregressive encoder + CTC head) — SenseVoice and Parakeet-CTC
+- `Ctc` (non-autoregressive encoder + CTC head) — SenseVoice
   (`+data2vec`), dedicated executors; SenseVoice (SAN-M/DFSMN encoder with a
   20-block tp stage and a 4-token prompt splice), dedicated executor.
 - Joint CTC + attention (E-Branchformer encoder + CTC head + Transformer
@@ -130,7 +130,7 @@ There is no unlabeled absence or `Default` escape. Startup validation and the
 family conformance audit fail closed on dangling ids, duplicate keys,
 shape/block mismatches, missing policies, or a missing dedicated reason.
 
-The migration reference order is FunASR-Nano (pack contract), Parakeet-CTC
+The migration reference order is FunASR-Nano (pack contract), SenseVoice
 (shared CTC path), Qwen3-ASR (autoregressive/KV path), and Parakeet-TDT
 (dedicated-topology boundary). Follow that order when choosing examples for a
 new contributor guide or migration.

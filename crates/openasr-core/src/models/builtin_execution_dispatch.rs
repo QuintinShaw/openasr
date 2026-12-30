@@ -655,12 +655,6 @@ mod tests {
             ),
             (
                 crate::arch::builtin_adapter_descriptor(
-                    crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                ),
-                "parakeet-ctc-ggml-snapshot-streaming-executor-v1",
-            ),
-            (
-                crate::arch::builtin_adapter_descriptor(
                     crate::arch::SENSEVOICE_GGML_ARCHITECTURE_ID,
                 ),
                 "sensevoice-ggml-snapshot-streaming-executor-v1",

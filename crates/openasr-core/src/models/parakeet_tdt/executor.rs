@@ -3,13 +3,13 @@
 //! offline CPU sessions, accelerated routes and explicit selection traces use
 //! persistent predictor/joint graphs. Other CPU requests keep the scalar head.
 
+use crate::models::fastconformer::parakeet::encoder_memory_topology;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::api::backend::WordTimestamp;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata};
-use crate::models::fastconformer::parakeet::Parakeet;
 use crate::models::fastconformer::parakeet_frontend::ParakeetFrontend;
 use crate::models::fastconformer::parakeet_tokenizer::ParakeetTokenizer;
 use crate::models::ggml_asr_executor::{
@@ -149,8 +149,7 @@ fn checkout_parakeet_tdt_prepared_runtime(
         },
         |(preflight, reader, metadata, quote, plan, config, head)| {
             match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let tokenizer =
-                    ParakeetTokenizer::from_metadata(&preflight.metadata, Parakeet::Tdt)?;
+                let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
                 let tokenizer_bytes = tokenizer.retained_system_memory_bytes()?;
 
                 let encoder_weights = load_parakeet_tdt_encoder_weights(&reader, &metadata)
@@ -244,7 +243,7 @@ fn encoder_memory_plan(
 ) -> Result<FastConformerSystemMemoryPlan, SystemMemoryOwnerError> {
     plan_fastconformer_system_memory(
         tensor_index,
-        Parakeet::Tdt.topology(metadata.n_layers, metadata.hidden_size),
+        encoder_memory_topology(metadata.n_layers, metadata.hidden_size),
     )
 }
 
@@ -519,8 +518,7 @@ impl ParakeetTdtGgmlExecutor {
                     acquire_sealed_pack_weight_residency(source, "parakeet_tdt_weight_residency")?;
                 let metadata = parse_parakeet_tdt_execution_metadata(&preflight.metadata)
                     .map_err(|error| error.to_string())?;
-                let tokenizer =
-                    ParakeetTokenizer::from_metadata(&preflight.metadata, Parakeet::Tdt)?;
+                let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
                 Ok(LoadedModel {
                     preflight: preflight.clone(),
                     weights: CpuWeights {

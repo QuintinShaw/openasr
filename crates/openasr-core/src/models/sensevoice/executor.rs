@@ -1,17 +1,4 @@
-//! sensevoice transcription core: frontend (fbank + LFR + CMVN) -> prompt
-//! splice -> SAN-M encoder graph -> CTC greedy decode -> tag-prefix strip.
-//!
-//! Mirrors `parakeet_ctc::executor` (prepared-runtime cache keyed by
-//! pack content, execution lane, and the immutable output plan/reuse mode;
-//! shared CTC decode policy, snapshot/incremental streaming driver). SenseVoice
-//! specifically keeps the request language prompt fail-closed through
-//! `language::build_sensevoice_prompt`, and the decoded text's leading
-//! into structured fields -- emotion/event stay shadowed
-//! (`SenseVoiceTagShadow::Shadowed`); only the language read-back is surfaced.
-//!
-//! Word timestamps: none (dolphin precedent). SenseVoice's CTC frames sit on a
-//! 60 ms LFR grid behind 4 prompt frames; deriving per-word times from them
-//! would be fabricated precision, so `words` stays empty.
+//! SenseVoice prepared-runtime caching and CTC dispatch.
 
 #![allow(dead_code)]
 

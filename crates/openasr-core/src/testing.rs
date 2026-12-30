@@ -1339,70 +1339,6 @@ impl TinyGgufFixtureSpec {
         spec
     }
 
-    /// Contract-complete parakeet-ctc fixture: the fail-closed metadata plus the
-    /// full runtime tensor set (shared FastConformer encoder + CTC head), so the
-    /// pack passes the production `PackVerifier`. The tensor set comes from the
-    /// same enumeration the admission validator checks.
-    pub fn parakeet_ctc_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
-        let mut metadata = BTreeMap::new();
-        metadata.insert(OPENASR_MODEL_ID_KEY.to_string(), model_id.into());
-        metadata.insert(
-            OASR_METADATA_KEY_PACKAGE_VERSION.to_string(),
-            OASR_PACKAGE_VERSION_V1.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_FAMILY.to_string(),
-            "parakeet-ctc".to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_MODEL_ARCHITECTURE.to_string(),
-            crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_AUDIO_FRONTEND.to_string(),
-            crate::PARAKEET_CTC_AUDIO_FRONTEND_ID.to_string(),
-        );
-        metadata.insert(
-            OASR_METADATA_KEY_DECODE_POLICY.to_string(),
-            crate::PARAKEET_CTC_DECODE_POLICY_ID.to_string(),
-        );
-        metadata.insert(
-            "openasr.tokenizer.id".to_string(),
-            crate::PARAKEET_CTC_TOKENIZER_ID.to_string(),
-        );
-        for (key, value) in [
-            (
-                "general.architecture",
-                crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-            ),
-            ("parakeet.n_layers", "1"),
-            ("parakeet.hidden_size", "16"),
-            ("parakeet.n_heads", "2"),
-            ("parakeet.head_dim", "8"),
-            ("parakeet.ffn_dim", "32"),
-            ("parakeet.conv_kernel", "9"),
-            ("parakeet.n_mels", "80"),
-            ("parakeet.subsampling_factor", "8"),
-            ("parakeet.subsampling_channels", "24"),
-            ("parakeet.vocab_size", "12"),
-            ("ctc.blank_token_id", "11"),
-        ] {
-            metadata.insert(key.to_string(), value.to_string());
-        }
-        let mut spec = Self::new(metadata);
-        let parsed =
-            crate::models::parakeet_ctc::runtime_contract::parse_parakeet_ctc_execution_metadata(
-                &spec.metadata,
-            )
-            .expect("parakeet-ctc fixture metadata must parse");
-        for (name, dims) in
-            crate::models::parakeet_ctc::runtime_contract::parakeet_ctc_runtime_tensors(&parsed)
-        {
-            spec = spec.with_tensor_shape(name, dims);
-        }
-        spec
-    }
-
     /// Contract-complete parakeet-tdt fixture: the fail-closed metadata plus the
     /// full runtime tensor set (bias-free FastConformer encoder + joint encoder
     /// projection + LSTM predictor + fused joint head), so the pack passes the
@@ -3653,9 +3589,6 @@ impl crate::arch::SkeletonFixtureKind {
             }
             crate::arch::SkeletonFixtureKind::Qwen3Asr => {
                 TinyGgufFixtureSpec::qwen3_asr_oasr_v1_runtime_ready("qwen-fixture")
-            }
-            crate::arch::SkeletonFixtureKind::ParakeetCtc => {
-                TinyGgufFixtureSpec::parakeet_ctc_oasr_v1_runtime_ready("parakeet-ctc-fixture")
             }
             crate::arch::SkeletonFixtureKind::NemotronStreaming => {
                 TinyGgufFixtureSpec::nemotron_streaming_skeleton()

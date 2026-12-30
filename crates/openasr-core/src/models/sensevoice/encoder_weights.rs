@@ -1,14 +1,4 @@
-//! Load a sensevoice `.oasr` pack into host weights.
-//!
-//! Mirrors `parakeet_ctc::encoder_weights`: every tensor is read generically
-//! (dims from the GGUF index, values dequantized to f32); the 2-D linear
-//! projections (`attn.qkv/out`, `ffn.up/down`, `ctc.head.weight`) are bound
-//! zero-copy from the mmap'd pack by the encoder graph, so their f32 host
-//! payloads are dropped after shape validation (keep-quantized: the graph's
-//! `mul_mat` consumes the native q8_0/q4_k blocks straight from the pack).
-//! Norms, biases, and the FSMN depthwise kernels stay host-resident (arena
-//! uploads); the CMVN vectors and the 16x560 prompt-embedding table are
-//! consumed host-side by the frontend/prompt splice, never by the graph.
+//! SenseVoice tensor loading and encoder weight binding.
 
 #![allow(dead_code)]
 

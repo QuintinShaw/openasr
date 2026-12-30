@@ -1,5 +1,5 @@
 //! Re-decode streaming driver, shared by all six runtime families (qwen / cohere /
-//! moonshine / whisper, and Parakeet CTC). Each tick it
+//! moonshine / whisper, and CTC streaming). Each tick it
 //! re-decodes the current (undrained) segment with full context. qwen-class seq2seq
 //! models expose no real token timestamps, so it maps the decoded characters to
 //! proportional absolute times to find the settled prefix; a sentence that has

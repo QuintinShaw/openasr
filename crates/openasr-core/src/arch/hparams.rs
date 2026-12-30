@@ -125,21 +125,6 @@ required_hparams! {
     COHERE_V2_AUDIO_WIN_LENGTH_KEY = "cohere_v2.audio.win_length",
 }
 
-// ── parakeet-ctc (FastConformer-CTC) hparam schema (goal-1) ──────────────────
-pub(crate) static PARAKEET_CTC_HPARAM_SCHEMA: &[&str] = &[
-    "parakeet.n_layers",
-    "parakeet.hidden_size",
-    "parakeet.n_heads",
-    "parakeet.head_dim",
-    "parakeet.ffn_dim",
-    "parakeet.conv_kernel",
-    "parakeet.n_mels",
-    "parakeet.subsampling_factor",
-    "parakeet.subsampling_channels",
-    "parakeet.vocab_size",
-    "ctc.blank_token_id",
-];
-
 // ── parakeet-tdt (FastConformer + Token-and-Duration Transducer) ─────────────
 pub(crate) static PARAKEET_TDT_HPARAM_SCHEMA: &[&str] = &[
     "parakeet-tdt.n_layers",

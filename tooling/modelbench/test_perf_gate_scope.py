@@ -17,7 +17,7 @@ class ScopeTests(unittest.TestCase):
         self.write("nn/causal_lm/mod.rs", "pub(crate) use self::driver::run as decode;")
         self.write("models/qwen/runtime/decode.rs", "use crate::{nn::{causal_lm::decode}};")
         self.write("models/fastconformer/graph.rs", "pub struct Graph;")
-        for family in ("parakeet_ctc", "canary", "parakeet_tdt"):
+        for family in ("canary", "parakeet_tdt"):
             self.write(f"models/{family}/pack/load.rs", "use crate::models::fastconformer::Graph;")
         for family in ("mimo_asr", "funasr_nano", "moss_transcribe_diarize", "firered_llm"):
             self.write(f"models/{family}/mod.rs", "use super::{qwen::{Decoder as D}};")
@@ -39,7 +39,7 @@ class ScopeTests(unittest.TestCase):
     def test_helper_and_private_leaf(self):
         result = self.scope("models/fastconformer/graph.rs")
         self.assertEqual(result["cross_model_protection"]["models"], [
-            "canary", "parakeet-ctc-0.6b", "parakeet-tdt-0.6b-v3",
+            "canary", "parakeet-tdt-0.6b-v3",
         ])
         leaf = self.scope("models/canary/pack/load.rs")
         self.assertEqual(leaf["target_models"], ["canary"])
@@ -52,16 +52,16 @@ class ScopeTests(unittest.TestCase):
         for path in ("runtime/scheduler.rs", "nn/orphan.rs", "nn/missing/leaf.rs",
                      "nn/causal_lm/kv_seed.rs", "models/missing/mod.rs"):
             with self.subTest(path=path):
-                self.assertEqual(len(self.scope(path)["cross_model_protection"]["models"]), 8)
+                self.assertEqual(len(self.scope(path)["cross_model_protection"]["models"]), 7)
 
     def test_relative_alias_and_models_facade_reach_additional_consumers(self):
         self.write("models.rs", "pub(crate) use qwen::Decoder as SharedDecoder;")
         self.write("models/canary/runtime.rs", "use crate::nn as layers; use self::layers::causal_lm::decode;")
-        self.write("models/parakeet_ctc/runtime.rs", "use crate::models::SharedDecoder;")
+        self.write("models/parakeet_tdt/runtime.rs", "use crate::models::SharedDecoder;")
         result = self.scope("nn/causal_lm/kv_seed.rs")
         models = result["cross_model_protection"]["models"]
         self.assertIn("canary", models)
-        self.assertIn("parakeet-ctc-0.6b", models)
+        self.assertIn("parakeet-tdt-0.6b-v3", models)
         self.assertEqual(len(models), 7)
 
     def test_second_consumer_cannot_hide_behind_nested_alias(self):

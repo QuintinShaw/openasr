@@ -1,4 +1,4 @@
-//! Shared NeMo log-mel frontend for Parakeet CTC and TDT.
+//! NeMo log-mel frontend for Parakeet TDT.
 //!
 //! Pipeline (inference; dither off): preemphasis 0.97 → reflect center-pad
 //! n_fft/2 → framed Hann STFT (n_fft 512, win 400, hop 160) → power |.|² →
@@ -39,17 +39,15 @@ const NORM_EPS: f32 = 1.0e-5;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetFrontendError {
     #[allow(dead_code)]
-    #[error(
-        "parakeet-ctc frontend requires 16 kHz mono f32 audio (got {channels}ch {sample_rate}Hz)"
-    )]
+    #[error("Parakeet frontend requires 16 kHz mono f32 audio (got {channels}ch {sample_rate}Hz)")]
     UnsupportedAudio { channels: usize, sample_rate: u32 },
-    #[error("parakeet-ctc frontend: audio too short ({samples} samples) for one STFT frame")]
+    #[error("Parakeet frontend: audio too short ({samples} samples) for one STFT frame")]
     TooShort { samples: usize },
-    #[error("parakeet-ctc frontend: invalid STFT geometry n_fft={n_fft}, hop={hop}")]
+    #[error("Parakeet frontend: invalid STFT geometry n_fft={n_fft}, hop={hop}")]
     InvalidStftGeometry { n_fft: usize, hop: usize },
-    #[error("parakeet-ctc frontend: STFT length overflow for {samples} samples")]
+    #[error("Parakeet frontend: STFT length overflow for {samples} samples")]
     StftLengthOverflow { samples: usize },
-    #[error("parakeet-ctc frontend: STFT pad mode {pad_mode:?} has no whole-buffer shape")]
+    #[error("Parakeet frontend: STFT pad mode {pad_mode:?} has no whole-buffer shape")]
     UnsupportedStftPadMode { pad_mode: PadMode },
 }
 

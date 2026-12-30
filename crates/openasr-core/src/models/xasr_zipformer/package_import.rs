@@ -1,22 +1,4 @@
-//! Convert a local `GilgameshWind/X-ASR-zh-en` source (icefall Zipformer2
-//! transducer: `model.safetensors` + `config.json` + `tokens.txt`) into an
-//! OpenASR `.oasr` (GGUF-v0) runtime pack.
-//!
-//! Unlike `parakeet_ctc::package_import` (which *remaps* onto the shared
-//! `enc.blk.{i}.*` conformer convention), this importer is **name-preserving**:
-//! every upstream icefall `state_dict` tensor is written under its exact name
-//! (e.g. `encoder.encoders.3.encoder.layers.2.feed_forward1.in_proj.weight`).
-//! The only transform is the proven cohere/parakeet dim-reversal of rank>=2
-//! `.weight` tensors (HF `[out, in]` -> ggml `[in, out]` for `mul_mat`; conv
-//! kernels `[OC, IC, kh, kw]` -> `[kw, kh, IC, OC]`), decided BEFORE quantization.
-//! The registered `xasr_zipformer` executor consumes these names directly.
-//!
-//! The normal source route is checkpoint/HF safetensors -> canonical
-//! safetensors -> `.oasr`. X-ASR's deployed ONNX weights are a deliberate
-//! exception because the public `.pt` is not numerically equivalent to the
-//! 480 ms streaming deployment; `onnx_to_safetensors.py --xasr-remap`
-//! normalizes that ONNX-authoritative source back into the same canonical
-//! safetensors contract consumed here.
+//! Imports X-ASR Zipformer source tensors into an OpenASR pack.
 
 #![allow(dead_code)]
 

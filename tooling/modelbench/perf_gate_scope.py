@@ -26,7 +26,6 @@ FAMILY_TO_MODEL_ID: dict[str, str] = {
     "qwen": "qwen3-asr-0.6b",
     "funasr_nano": "funasr-nano",
     "parakeet_tdt": "parakeet-tdt-0.6b-v3",
-    "parakeet_ctc": "parakeet-ctc-0.6b",
     "cohere": "cohere-transcribe-03-2026",
     "cohere_v2": "cohere-transcribe-nano",
     "whisper": "whisper-base",
@@ -320,7 +319,7 @@ def build_verification_contract(
             if stem == "parakeet_runtime_memory":
                 classifications[path] = "shared_model_helper:parakeet_runtime_memory"
                 triggering_files.append(path)
-                affected_cross_families.update({"parakeet_tdt", "parakeet_ctc"})
+                affected_cross_families.update({"parakeet_tdt", "canary"})
             else:
                 classifications[path] = f"shared_runtime:models/{stem}"
                 triggering_files.append(path)

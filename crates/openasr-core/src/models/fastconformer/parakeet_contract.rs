@@ -1,6 +1,6 @@
 //! Shared limits and geometry checks. Preserve the order of positive checks,
 //! ceilings, subsampling, blank policy, head layout and descriptor admission.
-use super::parakeet::Parakeet;
+use super::parakeet::PARAKEET_TDT_FAMILY;
 use super::{FastConformerContractGeometry, fastconformer_encoder_descriptor_count};
 use crate::models::runtime_contract::{
     MetadataContractError, validate_bounded_usize, validate_positive_usize,
@@ -142,26 +142,23 @@ pub(crate) enum TensorContractError {
     },
 }
 
-impl Parakeet {
-    pub(crate) fn validate_tensors(
-        self,
-        index: &crate::GgufTensorIndex,
-        descriptors: &[TensorBindingDescriptor],
-    ) -> Result<(), TensorContractError> {
-        let family = self.name();
-        validate_tensor_binding_descriptors(
-            index,
-            descriptors,
-            |name| TensorContractError::MissingRequiredTensor {
-                family,
-                name: name.to_string(),
-            },
-            |name, shape, reason| TensorContractError::InvalidTensorShape {
-                family,
-                name: name.to_string(),
-                shape: render_shape(shape),
-                reason,
-            },
-        )
-    }
+pub(crate) fn validate_tensors(
+    index: &crate::GgufTensorIndex,
+    descriptors: &[TensorBindingDescriptor],
+) -> Result<(), TensorContractError> {
+    let family = PARAKEET_TDT_FAMILY;
+    validate_tensor_binding_descriptors(
+        index,
+        descriptors,
+        |name| TensorContractError::MissingRequiredTensor {
+            family,
+            name: name.to_string(),
+        },
+        |name, shape, reason| TensorContractError::InvalidTensorShape {
+            family,
+            name: name.to_string(),
+            shape: render_shape(shape),
+            reason,
+        },
+    )
 }

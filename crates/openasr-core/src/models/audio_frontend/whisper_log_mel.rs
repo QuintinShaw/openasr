@@ -86,7 +86,7 @@ fn build_whisper_mel_frontend_plan_v0(
             // whisper's own pre-refactor filterbank builder computed the
             // mel-domain edge ratio before scaling by the mel span; see
             // `MelPointOrder::RatioFirst`'s doc for why this must stay
-            // pinned rather than reuse `parakeet_ctc`'s edge-construction
+            // pinned rather than reuse the Parakeet frontend’s edge-construction
             // order.
             mel_point_order: MelPointOrder::RatioFirst,
         }),

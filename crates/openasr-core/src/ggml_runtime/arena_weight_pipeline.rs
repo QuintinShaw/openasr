@@ -1,6 +1,6 @@
 //! Generic ggml static-tensor-arena weight-residency plumbing.
 //!
-//! `models/{parakeet_ctc,parakeet_tdt,sensevoice}/encoder_graph.rs`
+//! `models/{parakeet_tdt,sensevoice}/encoder_graph.rs`
 //! each independently reimplemented the identical
 //! alloc(rank-dispatched)/upload(f32,f16)/bind-zero-copy skeleton for their
 //! per-layer weights, differing only in (a) their own local graph-build error

@@ -16,7 +16,7 @@ use crate::models::seq2seq_greedy_decode::token_softmax_probability;
 /// Static CTC decode parameters carried from the pack metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CtcGreedyDecodeConfig {
-    /// The CTC blank token id (read from pack metadata; parakeet-ctc-0.6b = 1024).
+    /// The CTC blank token id (read from pack metadata).
     /// MUST be read from metadata, never assumed to equal `vocab_size`.
     pub blank_token_id: u32,
     /// Width of each frame's logit row = vocabulary size including the blank.

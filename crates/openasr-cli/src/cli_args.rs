@@ -1256,20 +1256,6 @@ pub(crate) enum ImportCommand {
         #[arg(long,value_enum,default_value_t = ImportCohereV2Quantization::Fp16)]
         quantization: ImportCohereV2Quantization,
     },
-    /// Import one local Parakeet-CTC (NVIDIA FastConformer-CTC) HF-style source directory into one runtime pack file (`.oasr`).
-    #[command(name = "parakeet-ctc")]
-    ParakeetCtc {
-        /// Source directory containing config.json, tokenizer.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output (depthwise convs always stay f16).
-        #[arg(long, value_enum, default_value_t = ImportParakeetQuantization::Fp16)]
-        quantization: ImportParakeetQuantization,
-    },
     /// Import one local Parakeet-TDT (NVIDIA FastConformer Token-and-Duration Transducer) HF-style source directory into one runtime pack file (`.oasr`).
     #[command(name = "parakeet-tdt")]
     ParakeetTdt {

@@ -312,13 +312,13 @@ fn write_gated_catalog_fixture(path: &std::path::Path) {
     write_catalog_models_fixture(
         path,
         vec![catalog_model_fixture(
-            "parakeet-ctc-0.6b",
-            "Parakeet CTC 0.6B",
-            "parakeet-ctc",
-            vec!["parakeet"],
+            "restricted-model-fixture",
+            "Restricted model fixture",
+            "whisper",
+            vec!["restricted-legacy"],
             "0.6b",
             "NVIDIA model license",
-            "https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/parakeet-ctc-0_6b",
+            "https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemo/models/fixture-model",
             "gated",
             "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
             1,
@@ -1020,25 +1020,13 @@ fn model_pack_validate_rejects_unknown_magic() {
         .stderr(predicate::str::contains("unknown magic bytes"));
 }
 
-// --- New local-import subcommands (parakeet-ctc / moonshine) ---
+// --- New local-import subcommands (moonshine) ---
 //
 // These cover the CLI surface (parser wiring, required flags, quantization
 // default) and the `.oasr`-only output contract at the CLI boundary, without
 // needing a multi-GB HF source on disk: the suffix gate runs before any source
 // read, so a non-.oasr output fails fast. The importer's heavy round-trip is
 // covered by the (`#[ignore]`d) core round-trip tests + the bench suite.
-
-#[test]
-fn import_parakeet_ctc_local_help_lists_flags_and_quant_default() {
-    openasr()
-        .args(["model-pack", "import", "parakeet-ctc", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--package-id"))
-        .stdout(predicate::str::contains("--quantization"))
-        .stdout(predicate::str::contains("[default: fp16]"))
-        .stdout(predicate::str::contains("q4-k"));
-}
 
 #[test]
 fn import_moonshine_local_help_lists_flags_and_quant_default() {
@@ -1118,46 +1106,6 @@ fn import_cohere_local_rejects_non_oasr_output() {
             "2026-03",
             "--license-source",
             "https://example.com/license",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("must end with .oasr"));
-}
-
-#[test]
-fn import_parakeet_ctc_local_requires_package_id() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = temp.path().join("src");
-    let output = temp.path().join("out.oasr");
-
-    openasr()
-        .args([
-            "model-pack",
-            "import",
-            "parakeet-ctc",
-            &source.display().to_string(),
-            &output.display().to_string(),
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("--package-id"));
-}
-
-#[test]
-fn import_parakeet_ctc_local_rejects_non_oasr_output() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = temp.path().join("nonexistent-src");
-    let output = temp.path().join("model.gguf");
-
-    openasr()
-        .args([
-            "model-pack",
-            "import",
-            "parakeet-ctc",
-            &source.display().to_string(),
-            &output.display().to_string(),
-            "--package-id",
-            "parakeet-ctc-0.6b",
         ])
         .assert()
         .failure()
@@ -3579,7 +3527,7 @@ fn pull_gated_catalog_entry_requires_explicit_license_acceptance() {
     openasr_with_home(home.path())
         .args([
             "pull",
-            "parakeet-ctc-0.6b:q8",
+            "restricted-model-fixture:q8",
             "--catalog-url",
             &catalog_url,
         ])

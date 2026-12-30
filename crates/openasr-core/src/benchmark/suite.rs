@@ -628,14 +628,6 @@ mod tests {
         ] {
             assert_eq!(group(id), Some("whisper-small-en"));
         }
-
-        assert_eq!(group("parakeet-ctc-0.6b-q8"), Some("parakeet-ctc-0.6b"));
-        assert_eq!(group("parakeet-ctc-0.6b-fp16"), Some("parakeet-ctc-0.6b"));
-        assert_eq!(
-            group("parakeet-ctc-0.6b-q4k"),
-            None,
-            "parakeet q4_k is intentionally excluded because its size win is not an RTF win"
-        );
     }
 
     #[test]

@@ -1,11 +1,4 @@
-//! parakeet-tdt encoder graph: the shared FastConformer subsampling +
-//! conformer stack (`models::fastconformer`, also used by `parakeet_ctc`)
-//! with the TDT differences: `scale_input` honored from pack metadata (false
-//! for v3) and the joint ENCODER PROJECTION (`enc.proj`, d_model -> joint
-//! hidden) applied in-graph instead of a CTC head. Output is the per-frame
-//! projected encoder representation the shared TDT greedy control loop
-//! consumes. Qualified offline CPU sessions and accelerated routes run the
-//! predictor and joint in persistent graphs; other CPU paths use the host oracle.
+//! Parakeet TDT encoder graph built on the shared FastConformer stack.
 
 use super::device_decoder_graph::ParakeetTdtDeviceDecoder;
 use super::encoder_weights::ParakeetTdtEncoderWeights;
@@ -14,8 +7,7 @@ use super::runtime_contract::ParakeetTdtExecutionMetadata;
 use crate::ggml_runtime::{GgmlCpuGraphError, GgufRuntimeSourcePreflight};
 use crate::models::fastconformer;
 use crate::models::fastconformer::{
-    FastConformerGraphError, FastConformerStackConfig,
-    parakeet::{Parakeet, ParakeetEncoder},
+    FastConformerGraphError, FastConformerStackConfig, parakeet::ParakeetEncoder,
     parakeet_frontend::ParakeetMelFeatures,
 };
 
@@ -85,7 +77,6 @@ impl ParakeetTdtEncoderGraph {
             metadata.hidden_size,
             runtime_preflight,
             weights,
-            Parakeet::Tdt,
         )?;
         let core = &mut encoder.core;
         let device_decoder = if let TdtHeadPlan::Graph { resident, trace } = head {
@@ -135,7 +126,7 @@ impl ParakeetTdtEncoderGraph {
                 head_dim: metadata.head_dim,
                 conv_kernel: metadata.conv_kernel,
                 subsampling_channels: metadata.subsampling_channels,
-                // Metadata-driven: parakeet-ctc's HF checkpoint scales, v3's
+                // Metadata determines whether the checkpoint
                 // does NOT (the HF conversion folded NeMo's xscaling away).
                 scale_input: metadata.scale_input,
                 allow_f16_glu: self.allow_f16_glu,

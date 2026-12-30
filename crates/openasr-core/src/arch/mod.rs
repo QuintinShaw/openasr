@@ -30,10 +30,10 @@ use hparams::{
     COHERE_TRANSCRIBE_HPARAM_SCHEMA, COHERE_V2_HPARAM_SCHEMA, DOLPHIN_HPARAM_SCHEMA,
     FIRERED_AED_HPARAM_SCHEMA, FIRERED_LLM_HPARAM_SCHEMA, FUNASR_NANO_HPARAM_SCHEMA,
     GRANITE_SPEECH_HPARAM_SCHEMA, MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA,
-    MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_CTC_HPARAM_SCHEMA,
-    PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA,
-    QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY, S2T_HPARAM_SCHEMA, SENSEVOICE_HPARAM_SCHEMA,
-    WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
+    MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_TDT_HPARAM_SCHEMA,
+    QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA, QWEN3_AUDIO_LAYERS_KEY,
+    QWEN3_LLM_LAYERS_KEY, S2T_HPARAM_SCHEMA, SENSEVOICE_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA,
+    XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
 pub(crate) const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
@@ -114,18 +114,9 @@ pub const QWEN3_ASR_DECODE_POLICY_ID: &str = "qwen3-asr.greedy.seq2seq.v1";
 pub(crate) const QWEN3_ASR_RUNTIME_TENSOR_CONTRACT_ID: &str = "qwen3-asr.runtime-tensors.v1";
 pub(crate) const QWEN3_ASR_EXECUTOR_COMPONENT_ID: &str = "qwen3-asr.ggml-executor.v1";
 
-// parakeet-ctc (FastConformer-CTC, the goal-1 Ctc-shape onboarding).
-pub const PARAKEET_CTC_GGML_ARCHITECTURE_ID: &str = "parakeet-fastconformer-ctc";
-pub const PARAKEET_CTC_GGML_ADAPTER_ID: &str = "ggml-family-parakeet-ctc-runtime-v1";
-pub const PARAKEET_CTC_AUDIO_FRONTEND_ID: &str = "parakeet-ctc.logmel80.16khz.mono.v0";
-pub const PARAKEET_CTC_TOKENIZER_ID: &str = "parakeet-ctc.spm-bpe.v0";
-pub const PARAKEET_CTC_DECODE_POLICY_ID: &str = "parakeet-ctc.greedy.ctc.v0";
-pub(crate) const PARAKEET_CTC_RUNTIME_TENSOR_CONTRACT_ID: &str = "parakeet-ctc.runtime-tensors.v0";
-pub(crate) const PARAKEET_CTC_EXECUTOR_COMPONENT_ID: &str = "parakeet-ctc.ggml-executor.v0";
-
 // parakeet-tdt (FastConformer + Token-and-Duration Transducer, 25 European
 // languages). Component ids are defined ahead of the full descriptor entry
-// (the parakeet-ctc S2->S4 staging precedent): the importer writes them as
+// by design: the importer writes them as
 // pack metadata; the descriptor + executor wiring lands with the executor.
 pub const PARAKEET_TDT_GGML_ARCHITECTURE_ID: &str = "parakeet-fastconformer-tdt";
 pub const PARAKEET_TDT_GGML_ADAPTER_ID: &str = "ggml-family-parakeet-tdt-runtime-v1";
@@ -888,7 +879,6 @@ pub(crate) enum SkeletonFixtureKind {
     CohereTranscribe,
     Whisper,
     Qwen3Asr,
-    ParakeetCtc,
     ParakeetTdt,
     NemotronStreaming,
     XasrZipformer,
@@ -2068,71 +2058,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::TEXT_STATE_FOOTPRINT,
         identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &["parakeet-ctc", "parakeet"],
-            model_family: "parakeet-ctc",
-            model_architecture: PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-            adapter_id: PARAKEET_CTC_GGML_ADAPTER_ID,
-            catalog_family_id: "parakeet",
-            module_slug: "parakeet_ctc",
-            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            parakeet_ctc::convert_local_parakeet_ctc_source_to_runtime_pack,
-            audio_frontend_id: PARAKEET_CTC_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: PARAKEET_CTC_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: PARAKEET_CTC_TOKENIZER_ID,
-            hparam_schema: PARAKEET_CTC_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: PARAKEET_CTC_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::parakeet_ctc::executor::ParakeetCtcGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Always,
-            supports_translation_task: false,
-            supports_source_language_hint: false,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::Native,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Elastic,
-            // Character/BPE CTC: whether an imported checkpoint's vocab includes
-            // punctuation depends on that specific checkpoint's training corpus,
-            // not the architecture, so this cannot be stated as a fixed
-            // per-family fact. The generated inventory therefore exports an
-            // unclaimed value for catalog tooling.
-            emits_punctuation: None,
-        },
-        topology_contract: OpenAsrTopologyContract {
-            // Non-autoregressive CTC: encoder + CTC head only, no decoder stage.
-            decoder_state_topology: OpenAsrDecoderStateTopology::None,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                policy: decode_policy::PARAKEET_CTC_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Ctc,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::ConformerBlock,
-                    layer_count_hparam: "parakeet.n_layers",
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: None,
-            }),
-            // FastConformer encoder is full self-attention over the whole chunk:
-            // quadratic in chunk length (issue #68).
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::parakeet_ctc::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("parakeet", SkeletonFixtureKind::ParakeetCtc, None),
-    },
-    OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::TEXT_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &["parakeet-tdt"],
             model_family: "parakeet-tdt",
             model_architecture: PARAKEET_TDT_GGML_ARCHITECTURE_ID,
@@ -3262,7 +3187,7 @@ mod tests {
         ] {
             assert_eq!(support.get(family), Some(&false), "{family}");
         }
-        for family in ["whisper", "parakeet", "parakeet-tdt"] {
+        for family in ["whisper", "parakeet-tdt"] {
             assert_eq!(support.get(family), Some(&true), "{family}");
         }
         assert!(!support.contains_key("unknown-family"));
@@ -3505,7 +3430,6 @@ mod tests {
             (crate::models::cohere_v2::ADAPTER_ID, false, true),
             (WHISPER_GGML_ADAPTER_ID, true, true),
             (QWEN3_ASR_GGML_ADAPTER_ID, false, false),
-            (PARAKEET_CTC_GGML_ADAPTER_ID, false, false),
             (PARAKEET_TDT_GGML_ADAPTER_ID, false, false),
             (NEMOTRON_STREAMING_GGML_ADAPTER_ID, false, true),
             (XASR_ZIPFORMER_GGML_ADAPTER_ID, false, false),
@@ -3576,11 +3500,6 @@ mod tests {
                 QWEN3_ASR_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 Some(true),
-            ),
-            (
-                PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                None,
             ),
             (
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
@@ -3846,10 +3765,6 @@ mod tests {
             (WHISPER_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (QWEN3_ASR_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (
-                PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                AutoGpuPolicy::AllBackends,
-            ),
-            (
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
@@ -4031,12 +3946,6 @@ mod tests {
             ),
             (
                 QWEN3_ASR_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
-            ),
-            (
-                PARAKEET_CTC_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                 },
@@ -4392,8 +4301,8 @@ mod tests {
     #[test]
     fn validate_references_rejects_language_hint_mismatch_and_duplicate_module_slug() {
         let monolingual = OpenAsrArchitectureRegistry::with_builtins()
-            .find_by_model_architecture(PARAKEET_CTC_GGML_ARCHITECTURE_ID)
-            .expect("parakeet architecture");
+            .find_by_model_architecture(MOONSHINE_GGML_ARCHITECTURE_ID)
+            .expect("moonshine architecture");
         let monolingual_mismatch = OpenAsrArchitectureDescriptor {
             resident_footprint: runtime_footprint::TEST_RESIDENT_FOOTPRINT,
             identity: OpenAsrIdentityContract {
@@ -4406,7 +4315,7 @@ mod tests {
             OpenAsrArchitectureRegistry::validate_identity(monolingual_mismatch),
             Err(
                 OpenAsrArchitectureRegistryError::FixedMonolingualLanguageMismatch {
-                    model_architecture: PARAKEET_CTC_GGML_ARCHITECTURE_ID,
+                    model_architecture: MOONSHINE_GGML_ARCHITECTURE_ID,
                     language: "en"
                 }
             )
@@ -4722,26 +4631,24 @@ mod tests {
 
     #[test]
     fn ctc_shape_accepts_sanm_fsmn_encoder_block() {
-        // SenseVoice's SAN-M/FSMN encoder is a valid CTC encoder block kind
-        // (encoder-only, no decoder stage). Reuse parakeet's Ctc descriptor and
-        // swap in the FSMN encoder block: it must validate.
-        let parakeet = OpenAsrArchitectureRegistry::with_builtins()
-            .find_by_model_architecture(PARAKEET_CTC_GGML_ARCHITECTURE_ID)
-            .expect("parakeet architecture");
+        // The real encoder-only CTC descriptor accepts its SAN-M/FSMN stack.
+        let sensevoice = OpenAsrArchitectureRegistry::with_builtins()
+            .find_by_model_architecture(SENSEVOICE_GGML_ARCHITECTURE_ID)
+            .expect("moonshine architecture");
         let descriptor = OpenAsrArchitectureDescriptor {
             topology_contract: OpenAsrTopologyContract {
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,
                     encoder_stage: Some(OpenAsrStageDescriptor {
                         block_kind: OpenAsrBlockKind::SanMFsmnEncoderLayer,
-                        layer_count_hparam: "parakeet.n_layers",
+                        layer_count_hparam: "sensevoice.encoder.n_layers",
                         tensor_name_scope: "enc.blk",
                     }),
                     decoder_stage: None,
                 }),
-                ..parakeet.topology_contract
+                ..sensevoice.topology_contract
             },
-            ..parakeet
+            ..sensevoice
         };
 
         assert_eq!(
@@ -4756,24 +4663,24 @@ mod tests {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,
                     encoder_stage: Some(OpenAsrStageDescriptor {
                         block_kind: OpenAsrBlockKind::SanMFsmnEncoderLayer,
-                        layer_count_hparam: "parakeet.n_layers",
+                        layer_count_hparam: "sensevoice.encoder.n_layers",
                         tensor_name_scope: "enc.blk",
                     }),
                     decoder_stage: Some(OpenAsrStageDescriptor {
                         block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
-                        layer_count_hparam: "parakeet.n_layers",
+                        layer_count_hparam: "sensevoice.encoder.n_layers",
                         tensor_name_scope: "dec.blk",
                     }),
                 }),
-                ..parakeet.topology_contract
+                ..sensevoice.topology_contract
             },
-            ..parakeet
+            ..sensevoice
         };
         assert_eq!(
             OpenAsrArchitectureRegistry::validate_block_stack(with_decoder),
             Err(
                 OpenAsrArchitectureRegistryError::CtcShapeMustNotHaveDecoderStage {
-                    model_architecture: PARAKEET_CTC_GGML_ARCHITECTURE_ID,
+                    model_architecture: SENSEVOICE_GGML_ARCHITECTURE_ID,
                 }
             )
         );
@@ -4951,7 +4858,7 @@ mod tests {
             },
             topology_contract: OpenAsrTopologyContract {
                 decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                    policy: decode_policy::PARAKEET_CTC_DECODE_POLICY_COMPONENT,
+                    policy: decode_policy::SENSEVOICE_DECODE_POLICY_COMPONENT,
                 },
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,
@@ -5015,7 +4922,7 @@ mod tests {
             },
             topology_contract: OpenAsrTopologyContract {
                 decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                    policy: decode_policy::PARAKEET_CTC_DECODE_POLICY_COMPONENT,
+                    policy: decode_policy::SENSEVOICE_DECODE_POLICY_COMPONENT,
                 },
                 block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
                     orchestration_shape: OpenAsrOrchestrationShape::Ctc,

@@ -32,7 +32,7 @@ body:
     id: family
     attributes:
       label: Model family / architecture
-      placeholder: "Whisper, Qwen3-ASR, Cohere, Parakeet-CTC, Moonshine, or a new architecture"
+      placeholder: "Whisper, Qwen3-ASR, Cohere, Parakeet-TDT, Moonshine, or a new architecture"
     validations:
       required: true
   - type: textarea

@@ -13,7 +13,7 @@
 //! style, LFR stacking, CMVN affine, ...); this module intentionally stops
 //! at the shared numeric primitives so a config difference between families
 //! stays a config difference instead of a second copy of the math. See
-//! `parakeet_ctc/frontend.rs` for the first family built directly on these
+//! `fastconformer/parakeet_frontend.rs` for the first family built directly on these
 //! primitives; other families migrate in their own follow-up changes (each
 //! independently golden-verified) rather than all at once here.
 //!
@@ -38,7 +38,7 @@ pub(crate) enum PadMode {
     /// `torch.stft(center=True, pad_mode="reflect")`: reflect-pad `n_fft/2`
     /// samples on both ends (no edge repeat) before framing at `hop`
     /// stride, i.e. `n_frames = (padded_len - n_fft) / hop + 1`. Used by
-    /// `parakeet_ctc`/`parakeet_tdt`, `whisper`, and `dolphin`'s ESPnet-variant
+    /// `parakeet_tdt`, `whisper`, and `dolphin`'s ESPnet-variant
     /// frontend (`DolphinEspnetFrontend`).
     ReflectCenter,
     /// Zero-pad `n_fft/2` samples on both ends (no reflection) before framing
