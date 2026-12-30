@@ -661,7 +661,7 @@ class PerfGateTests(unittest.TestCase):
         self.assertEqual(adapter["target_models"], ["qwen3-asr-0.6b"])
         self.assertEqual(adapter["cross_model_protection"]["status"], "SKIPPED")
 
-        # 4. Canary also consumes Cohere's NeMo frontend.
+        # 4. Only the shared frontend and BPE have cross-family consumers.
         res4 = self.run_cli(
             [
                 "scope",
@@ -675,9 +675,28 @@ class PerfGateTests(unittest.TestCase):
         )
         self.assertEqual(res4.returncode, 0, res4.stdout + res4.stderr)
         c4 = json.loads(res4.stdout)
-        self.assertEqual(c4["cross_model_protection"]["status"], "REQUIRED")
-        self.assertEqual(c4["cross_model_protection"]["models"], ["canary", "cohere-transcribe-nano"])
+        self.assertEqual(c4["target_models"], ["cohere-transcribe-03-2026"])
+        self.assertEqual(c4["cross_model_protection"]["status"], "SKIPPED")
+        self.assertEqual(c4["cross_model_protection"]["models"], [])
         self.assertEqual(c4["cross_model_protection"]["unit_conformance_families"], [])
+
+        cohere_models = ["cohere-transcribe-03-2026", "cohere-transcribe-nano"]
+        for module in ("audio/nemo_filterbank.rs", "nn/cohere_bpe.rs"):
+            with self.subTest(module=module):
+                result = self.run_cli(
+                    ["scope", "--repo", str(repo_root), "--changed-file",
+                     f"crates/openasr-core/src/{module}", "--json"],
+                    {},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                protection = json.loads(result.stdout)["cross_model_protection"]
+                self.assertEqual(protection["status"], "REQUIRED")
+                if module.startswith("audio/"):
+                    # Shared audio currently triggers the conservative global gate.
+                    for model in ["canary", *cohere_models]:
+                        self.assertIn(model, protection["models"])
+                else:
+                    self.assertEqual(protection["models"], cohere_models)
 
         # 5. Unknown core source file -> fail-closed REQUIRED.
         res5 = self.run_cli(
