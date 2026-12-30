@@ -38,8 +38,7 @@ use crate::nn::encoder::{
     TransformerEncoderConfig, TransformerEncoderLayerWeights, transformer_layer,
 };
 use crate::nn::ffn::FeedForwardActivation;
-
-use crate::models::sensevoice::graph_config::sensevoice_encoder_graph_config;
+use crate::nn::sanm_support::sanm_graph_config;
 
 use super::runtime_contract::{FUNASR_NANO_ADAPTOR_LAYER_NORM_EPSILON, FunasrNanoAdapterMetadata};
 use super::tensor_names::{
@@ -194,7 +193,7 @@ impl FunasrNanoAdapterGraph {
         metadata: FunasrNanoAdapterMetadata,
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
     ) -> Result<Self, FunasrNanoAdapterError> {
-        let runner = GgmlCpuGraphRunner::new(sensevoice_encoder_graph_config(backend))
+        let runner = GgmlCpuGraphRunner::new(sanm_graph_config(backend))
             .map_err(|source| map_err("runner_init", source))?;
         let loaded = runner
             .load_gguf_weight_context_from_preflight(preflight)
@@ -430,8 +429,7 @@ mod trace_tests {
         let preflight = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path)
             .expect("preflight");
         let runner =
-            GgmlCpuGraphRunner::new(sensevoice_encoder_graph_config(GgmlCpuGraphBackend::Cpu))
-                .expect("runner");
+            GgmlCpuGraphRunner::new(sanm_graph_config(GgmlCpuGraphBackend::Cpu)).expect("runner");
         let loaded = runner
             .load_gguf_weight_context_from_preflight(&preflight)
             .expect("weight context");
@@ -516,8 +514,7 @@ mod trace_tests {
         let preflight = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path)
             .expect("preflight");
         let runner =
-            GgmlCpuGraphRunner::new(sensevoice_encoder_graph_config(GgmlCpuGraphBackend::Cpu))
-                .expect("runner");
+            GgmlCpuGraphRunner::new(sanm_graph_config(GgmlCpuGraphBackend::Cpu)).expect("runner");
         let loaded = runner
             .load_gguf_weight_context_from_preflight(&preflight)
             .expect("weight context loads the whole pack");

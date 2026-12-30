@@ -1,5 +1,5 @@
-//! funasr-nano dedicated executor: fbank+LFR frontend (`sensevoice` WavFrontend,
-//! NO CMVN -- Fun-ASR-Nano runs directly on fbank+LFR) -> the SAN-M
+//! funasr-nano dedicated executor: shared SAN-M fbank+LFR frontend
+//! (no CMVN -- Fun-ASR-Nano runs directly on fbank+LFR) -> the SAN-M
 //! [`encoder_graph`] (eps 1e-5, hidden-state output) -> the 2-layer transformer
 //! [`adapter_graph`] -> low-frame-rate audio-token truncation -> ChatML+audio
 //! splice ([`decode_prompt`] + `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`)
@@ -47,9 +47,6 @@ use crate::models::prepared_runtime_cache::PreparedRuntimeHandle;
 use crate::models::prepared_runtime_cache::PreparedRuntimeQuoteContext;
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::transaction_error;
-use crate::models::sensevoice::encoder_graph::build_sensevoice_encoder_input;
-use crate::models::sensevoice::frontend::{SenseVoiceFbankFrontend, apply_lfr};
-use crate::models::sensevoice::graph_config::sensevoice_encoder_graph_config;
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
@@ -58,6 +55,9 @@ use crate::nn::causal_lm::qwen_decoder_graph_config;
 use crate::nn::causal_lm::{
     Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
 };
+use crate::nn::sanm_support::frontend::{SanmFbankFrontend, apply_lfr};
+use crate::nn::sanm_support::input::{SanmEncoderInput, build_sanm_encoder_input};
+use crate::nn::sanm_support::sanm_graph_config;
 
 use super::adapter_graph::FunasrNanoAdapterGraph;
 use super::decode_prompt::{build_funasr_nano_decode_prompt, funasr_nano_audio_token_count};
@@ -308,7 +308,7 @@ fn allocate_funasr_nano_decoder_runtime(
 fn encode_funasr_nano_with_runtime(
     encoder: &mut FunasrNanoEncoderGraph,
     adapter: &mut FunasrNanoAdapterGraph,
-    encoder_input: &crate::models::sensevoice::encoder_graph::SenseVoiceEncoderInput,
+    encoder_input: &SanmEncoderInput,
     adapter_metadata: super::runtime_contract::FunasrNanoAdapterMetadata,
 ) -> Result<(Vec<f32>, usize), FunasrNanoExecutorError> {
     let encode_result = encoder.encode(
@@ -465,7 +465,7 @@ impl FunasrNanoGgmlExecutor {
         preflight: &crate::GgufRuntimeSourcePreflight,
         encoder_metadata: super::runtime_contract::FunasrNanoEncoderMetadata,
         adapter_metadata: super::runtime_contract::FunasrNanoAdapterMetadata,
-        encoder_input: crate::models::sensevoice::encoder_graph::SenseVoiceEncoderInput,
+        encoder_input: SanmEncoderInput,
         backend: GgmlCpuGraphBackend,
     ) -> Result<(Vec<f32>, usize), FunasrNanoExecutorError> {
         let actor = self.checkout_encoder_adapter_runtime(
@@ -623,7 +623,7 @@ impl FunasrNanoGgmlExecutor {
                 content_id: preflight.runtime_source.content_id(),
                 control,
                 cpu: Some([
-                    sensevoice_encoder_graph_config(backend),
+                    sanm_graph_config(backend),
                     qwen_decoder_graph_config(backend),
                 ]),
                 max_sessions: FUNASR_NANO_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
@@ -751,7 +751,7 @@ impl FunasrNanoGgmlExecutor {
         // Frontend: kaldi fbank + FunASR LFR stacking, NO CMVN (Fun-ASR-Nano's
         // config carries `cmvn_file: null`; the official runtime runs directly
         // on fbank+LFR).
-        let fbank = SenseVoiceFbankFrontend::new()
+        let fbank = SanmFbankFrontend::new()
             .compute(samples)
             .map_err(frontend_error)?;
         let lfr = apply_lfr(&fbank.data, fbank.n_mels).map_err(frontend_error)?;
@@ -763,7 +763,7 @@ impl FunasrNanoGgmlExecutor {
                 ),
             });
         }
-        let encoder_input = build_sensevoice_encoder_input(
+        let encoder_input = build_sanm_encoder_input(
             &[],
             &lfr.data,
             encoder_metadata.feature_dim,
@@ -1325,7 +1325,7 @@ mod tests {
             let ref_adp = read_f32(&dir.join(format!("adp_{tag}.bin")));
             let n_frames = lfr.len() / encoder_metadata.feature_dim;
 
-            let encoder_input = build_sensevoice_encoder_input(
+            let encoder_input = build_sanm_encoder_input(
                 &[],
                 &lfr,
                 encoder_metadata.feature_dim,
@@ -1438,7 +1438,7 @@ mod tests {
         // frame count, en again = cache hit at a previously seen frame count.
         for tag in ["en", "zh", "en"] {
             let lfr = read_f32(&dir.join(format!("lfr_{tag}.bin")));
-            let encoder_input = build_sensevoice_encoder_input(
+            let encoder_input = build_sanm_encoder_input(
                 &[],
                 &lfr,
                 encoder_metadata.feature_dim,

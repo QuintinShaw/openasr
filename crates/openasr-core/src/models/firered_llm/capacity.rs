@@ -6,9 +6,9 @@
 //! - KV geometry comes straight off the parsed pack (`firered_llm.llm.*` are
 //!   required metadata keys).
 //! - The audio-token count walks the exact runtime pipeline arithmetic:
-//!   snip-edges fbank framing (`firered_aed::frontend`'s constants), the
+//!   snip-edges fbank framing (shared FireRed frontend constants), the
 //!   `2x Conv2d(k3,s2)` stem
-//!   ([`crate::models::firered_aed::encoder_graph::predicted_encoder_time_frames`],
+//!   ([`predicted_encoder_time_frames`],
 //!   the same function the real encoder path calls), and the adapter's
 //!   pack-carried `downsample_rate` frame stacking.
 //! - The generation budget reuses the executor's own constant, so planning
@@ -19,15 +19,15 @@ use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
     StateDemand, TopologyError,
 };
-use crate::models::firered_aed::encoder_graph::predicted_encoder_time_frames;
-use crate::models::firered_aed::frontend::{
-    FRAME_LENGTH_SAMPLES, FRAME_SHIFT_SAMPLES, SAMPLE_RATE_HZ,
-};
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
     GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::nn::decoder::LlmKvCacheSpec;
+use crate::nn::firered_encoder_support::frontend::{
+    FRAME_LENGTH_SAMPLES, FRAME_SHIFT_SAMPLES, SAMPLE_RATE_HZ,
+};
+use crate::nn::firered_encoder_support::graph::predicted_encoder_time_frames;
 
 use super::executor::FIRERED_LLM_MAX_GENERATED_TOKENS;
 use super::runtime_contract::{FireRedLlmAdapterMetadata, FireRedLlmDecoderMetadata};

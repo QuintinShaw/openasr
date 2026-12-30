@@ -1,8 +1,4 @@
-//! Compatibility exports for FireRed LLM, plus AED-specific encoder oracles.
-
-pub(crate) use super::firered_encoder_support::graph::{
-    FireRedEncoderGraphRuntime, predicted_encoder_time_frames, start_firered_component_receipt,
-};
+//! AED-specific encoder oracles.
 
 #[cfg(test)]
 mod frame_count_tests {

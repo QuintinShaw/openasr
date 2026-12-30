@@ -86,6 +86,7 @@ pub(crate) type SanmFbankFeatures = crate::models::kaldi_fbank::KaldiFbankFeatur
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SanmLfrFeatures {
     pub data: Vec<f32>,
+    #[cfg(test)]
     pub n_frames: usize,
     pub feature_dim: usize,
 }
@@ -169,6 +170,7 @@ pub(crate) fn apply_lfr(
     }
     Ok(SanmLfrFeatures {
         data: out,
+        #[cfg(test)]
         n_frames: out_frames,
         feature_dim: out_dim,
     })

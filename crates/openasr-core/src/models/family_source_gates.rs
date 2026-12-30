@@ -407,23 +407,25 @@ fn rust_files_below(root: &Path, output: &mut Vec<PathBuf>) {
 // Follow module declarations rather than guessing which files are test fixtures by name.
 struct FamilyImports {
     directory: PathBuf,
+    path_attr_directory: PathBuf,
     depth: usize,
+    inside_models: bool,
     model_roots: BTreeSet<String>,
     paths: Vec<Vec<String>>,
     targets: BTreeSet<String>,
 }
 
 impl FamilyImports {
-    fn collect(directory: PathBuf, file: &syn::File) -> BTreeSet<String> {
-        let mut imports = Self {
+    fn new(directory: PathBuf, depth: usize, inside_models: bool) -> Self {
+        Self {
+            path_attr_directory: directory.clone(),
             directory,
-            depth: 1,
-            model_roots: BTreeSet::from(["models".into()]),
+            depth,
+            inside_models,
+            model_roots: BTreeSet::new(),
             paths: Vec::new(),
             targets: BTreeSet::new(),
-        };
-        imports.visit_file(file);
-        imports.finish()
+        }
     }
 
     fn finish(mut self) -> BTreeSet<String> {
@@ -440,11 +442,14 @@ impl FamilyImports {
             _ => path,
         };
         let parents = path.iter().take_while(|part| *part == "super").count();
-        let tail = if parents == self.depth {
+        let tail = if self.inside_models && parents > 0 && parents + 1 == self.depth {
             &path[parents..]
         } else if matches!(path, [root, models, ..] if root == "crate" && models == "models") {
             &path[2..]
-        } else if parents == self.depth + 1 && path.get(parents).is_some_and(|s| s == "models") {
+        } else if parents > 0
+            && parents == self.depth
+            && path.get(parents).is_some_and(|s| s == "models")
+        {
             &path[parents + 1..]
         } else if path
             .first()
@@ -476,7 +481,15 @@ impl FamilyImports {
             }
             UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {
                 let (name, alias) = match tree {
-                    UseTree::Name(item) => (item.ident.to_string(), None),
+                    UseTree::Name(item) => {
+                        let name = item.ident.to_string();
+                        let alias = if name == "self" {
+                            prefix.last().cloned()
+                        } else {
+                            Some(name.clone())
+                        };
+                        (name, alias)
+                    }
                     UseTree::Rename(item) => {
                         (item.ident.to_string(), Some(item.rename.to_string()))
                     }
@@ -506,10 +519,14 @@ macro_rules! production_only {
 impl<'ast> Visit<'ast> for FamilyImports {
     production_only!(
         visit_file: File, visit_item_fn: ItemFn, visit_item_impl: ItemImpl,
-        visit_impl_item_fn: ImplItemFn, visit_expr_block: ExprBlock, visit_local: Local,
-        visit_item_const: ItemConst, visit_item_static: ItemStatic, visit_item_type: ItemType,
+        visit_impl_item_fn: ImplItemFn, visit_impl_item_const: ImplItemConst,
+        visit_impl_item_type: ImplItemType, visit_trait_item_fn: TraitItemFn,
+        visit_trait_item_const: TraitItemConst, visit_trait_item_type: TraitItemType,
+        visit_expr_block: ExprBlock, visit_local: Local, visit_item_const: ItemConst,
+        visit_item_static: ItemStatic, visit_item_type: ItemType, visit_item_macro: ItemMacro,
         visit_item_struct: ItemStruct, visit_item_enum: ItemEnum, visit_item_trait: ItemTrait,
         visit_expr_call: ExprCall, visit_expr_method_call: ExprMethodCall, visit_expr_if: ExprIf,
+        visit_expr_path: ExprPath, visit_expr_struct: ExprStruct, visit_expr_macro: ExprMacro,
         visit_field: Field, visit_variant: Variant, visit_arm: Arm,
     );
 
@@ -518,33 +535,33 @@ impl<'ast> Visit<'ast> for FamilyImports {
             return;
         }
         let dir = self.directory.join(node.ident.to_string());
-        let mut child = Self {
-            directory: dir.clone(),
-            depth: self.depth + 1,
-            model_roots: BTreeSet::from(["models".into()]),
-            paths: Vec::new(),
-            targets: BTreeSet::new(),
-        };
+        let mut child = Self::new(dir.clone(), self.depth + 1, self.inside_models);
         if node.content.is_some() {
             visit::visit_item_mod(&mut child, node);
         } else {
-            let mut path = dir.with_extension("rs");
-            for attr in &node.attrs {
+            let override_path = node.attrs.iter().find_map(|attr| {
                 if attr.path().is_ident("path")
                     && let Meta::NameValue(value) = &attr.meta
                     && let Expr::Lit(lit) = &value.value
                     && let syn::Lit::Str(name) = &lit.lit
                 {
-                    path = self.directory.join(name.value());
-                    if !path.exists() {
-                        path = self.directory.parent().unwrap().join(name.value());
-                    }
-                    child.directory = path.parent().unwrap().to_owned();
+                    Some(self.path_attr_directory.join(name.value()))
+                } else {
+                    None
                 }
-            }
-            if !path.exists() {
-                path = dir.join("mod.rs");
-            }
+            });
+            let path = if let Some(path) = override_path {
+                child.directory = path.parent().unwrap().to_owned();
+                path
+            } else {
+                let sibling = dir.with_extension("rs");
+                if sibling.is_file() {
+                    sibling
+                } else {
+                    dir.join("mod.rs")
+                }
+            };
+            child.path_attr_directory = path.parent().unwrap().to_owned();
             child.visit_file(&parse_source(&path));
         }
         self.targets.extend(child.finish());
@@ -565,18 +582,12 @@ impl<'ast> Visit<'ast> for FamilyImports {
     }
 }
 
-// Exact directed edges: remove the exception in the same change as the last import.
-const PRIVATE_FAMILY_EDGES: &[(&str, &str)] = &[
-    ("firered_llm", "firered_aed"),
-    ("funasr_nano", "sensevoice"),
-    ("moss_transcribe_diarize", "whisper"),
-];
+const PRIVATE_FAMILY_EDGES: &[(&str, &str)] = &[];
 
-#[test]
-fn production_family_imports_do_not_gain_private_peers() {
-    let root = models_root();
-    let models = parse_source(&root.with_extension("rs"));
-    let families: BTreeSet<_> = models
+fn concrete_model_families(root: &Path, models: &syn::File) -> BTreeSet<String> {
+    // Family modules have dedicated roots. Legacy shared modules (including
+    // ones with submodules) must not be mistaken for concrete families.
+    models
         .items
         .iter()
         .filter_map(|item| {
@@ -589,17 +600,20 @@ fn production_family_imports_do_not_gain_private_peers() {
                 && !matches!(name.as_str(), "audio_frontend" | "fastconformer"))
             .then_some(name)
         })
-        .collect();
-    let decoder = root.parent().unwrap().join("nn/causal_lm");
-    let imports = FamilyImports::collect(decoder.clone(), &parse_source(&decoder.join("mod.rs")));
-    assert!(
-        !imports.contains("*") && imports.is_disjoint(&families),
-        "the shared causal decoder must not depend on a model family: {imports:?}"
-    );
+        .collect()
+}
+
+#[test]
+fn production_family_imports_do_not_gain_private_peers() {
+    let root = models_root();
+    let models = parse_source(&root.with_extension("rs"));
+    let families = concrete_model_families(&root, &models);
     let mut actual = BTreeSet::new();
     for family in &families {
         let dir = root.join(family);
-        let imports = FamilyImports::collect(dir.clone(), &parse_source(&dir.join("mod.rs")));
+        let mut imports = FamilyImports::new(dir.clone(), 2, true);
+        imports.visit_file(&parse_source(&dir.join("mod.rs")));
+        let imports = imports.finish();
         assert!(
             !imports.contains("*"),
             "{family} must not glob-import models"
@@ -613,7 +627,57 @@ fn production_family_imports_do_not_gain_private_peers() {
     assert_eq!(
         actual,
         PRIVATE_FAMILY_EDGES.iter().copied().collect(),
-        "move new dependencies to shared helpers; remove stale exceptions"
+        "move cross-family dependencies to shared helpers"
+    );
+}
+
+#[test]
+fn production_shared_foundations_do_not_import_model_families() {
+    let root = models_root();
+    let src = root.parent().unwrap();
+    let families = concrete_model_families(&root, &parse_source(&root.with_extension("rs")));
+    let lib = parse_source(&src.join("lib.rs"));
+    let mut violations = BTreeSet::new();
+
+    // Check the production module trees, including their .rs entry points.
+    // Registration/routing and auxiliary-model consumers are not foundations.
+    for name in [
+        "nn",
+        "ggml_runtime",
+        "device",
+        "audio",
+        "capacity",
+        "installed_model_store",
+        "content_store",
+        "capability_pack",
+        "model_store_gc",
+        "pull",
+    ] {
+        let module = lib
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(module) if module.ident == name && !is_test_only(&module.attrs) => {
+                    Some(module)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing production module {name} in lib.rs"));
+        let mut imports = FamilyImports::new(src.to_owned(), 0, false);
+        imports.visit_item_mod(module);
+        let imports = imports.finish();
+        if imports.contains("*") {
+            violations.insert(format!("{name} -> models::*"));
+        }
+        for family in imports.intersection(&families) {
+            violations.insert(format!("{name} -> models::{family}"));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "shared foundations must not depend on concrete model families:\n{}",
+        violations.into_iter().collect::<Vec<_>>().join("\n")
     );
 }
 
@@ -635,8 +699,9 @@ fn production_import_gate_detects_private_paths_but_not_test_fixtures() {
     "#,
     )
     .unwrap();
-    let imports = FamilyImports::collect(PathBuf::new(), &file);
-    assert!(imports.contains("qwen") && !PRIVATE_FAMILY_EDGES.contains(&("whisper", "qwen")));
+    let mut imports = FamilyImports::new(PathBuf::new(), 2, true);
+    imports.visit_file(&file);
+    let imports = imports.finish();
     assert_eq!(
         imports,
         [
@@ -649,6 +714,50 @@ fn production_import_gate_detects_private_paths_but_not_test_fixtures() {
         ]
         .map(String::from)
         .into()
+    );
+}
+
+#[test]
+fn foundation_import_gate_distinguishes_families_shared_modules_and_test_code() {
+    let file = syn::parse_quote! {
+        use crate::models;
+        use crate::{models::{self as peers, native_execution_services::ExecutionLaneKey}};
+        use super::models::{runtime_receipts::RuntimeReceiptCollector, firered_punc as punc};
+        #[cfg(test)] use crate::models::sensevoice as fixture;
+        #[cfg(test)] mod fixtures;
+        #[cfg(test)] mod tests { use crate::models::sensevoice; }
+        #[cfg(all(test, unix))]
+        fn fixture() { crate::models::sensevoice::run(); }
+        impl Fixtures {
+            #[cfg(test)]
+            const ENCODER: crate::models::sensevoice::Encoder = fixture();
+        }
+        #[cfg(any(test, unix))]
+        fn live() {
+            #[cfg(test)] { peers::sensevoice::run(); }
+            peers::qwen::run();
+            models::cohere::run();
+        }
+        mod whisper {}
+        mod nested {
+            use super::whisper; // A local sibling, not models::whisper.
+            use super::super::models::pyannote;
+        }
+        use crate::models::*;
+    };
+    let root = models_root();
+    let families = concrete_model_families(&root, &parse_source(&root.with_extension("rs")));
+    let mut imports = FamilyImports::new(PathBuf::new(), 1, false);
+    imports.visit_file(&file);
+    let imports = imports.finish();
+    assert!(imports.contains("*") && !imports.contains("sensevoice"));
+    assert!(imports.contains("native_execution_services") && imports.contains("runtime_receipts"));
+    assert_eq!(
+        imports
+            .intersection(&families)
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["cohere", "firered_punc", "pyannote", "qwen"]
     );
 }
 

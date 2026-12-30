@@ -28,21 +28,23 @@
 //! `ConservativeSeq2SeqV1` longform profile carried by the family decode
 //! policy component; the Conformer encoder and attention decoder are an
 //! `ArchitectureGraph` (the three-independent-LayerNorm / bias-free topology
-//! is not a composer block kind, see [`encoder_graph`]); and the runtime
-//! pack contract ([`runtime_contract`]) is depth-complete -- metadata,
+//! in the [shared encoder](crate::nn::firered_encoder_support::graph) is not a
+//! composer block kind); and the runtime pack contract ([`runtime_contract`])
+//! is depth-complete -- metadata,
 //! frontend-audio, tensor binding, and tokenizer admission all fail closed at
 //! pack verification.
+
+use crate::nn::firered_encoder_support;
 
 pub(crate) mod capacity;
 mod decode_budget;
 pub(crate) mod decoder_graph;
 pub(crate) mod decoder_weights;
-pub(crate) mod encoder_graph;
+#[cfg(test)]
+mod encoder_graph;
 pub(crate) mod executor;
-// Mount the shared source here until it can be registered in `crate::nn`.
-#[path = "../../nn/firered_encoder_support.rs"]
-mod firered_encoder_support;
-pub(crate) mod frontend;
+#[cfg(test)]
+mod frontend;
 pub(crate) mod graph_config;
 pub mod package_import;
 pub(crate) mod runtime_contract;

@@ -21,6 +21,8 @@
 // also unit-tested here so tag shaping stays covered independently of fixtures.
 #![allow(dead_code)]
 
+use crate::nn::sanm_support;
+
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_weights;
 pub(crate) mod executor;
@@ -29,9 +31,6 @@ pub(crate) mod graph_config;
 pub(crate) mod language;
 pub mod package_import;
 pub(crate) mod runtime_contract;
-// Mount the shared source here until it can be registered in `crate::nn`.
-#[path = "../../nn/sanm_support.rs"]
-mod sanm_support;
 pub(crate) mod tokenizer;
 pub use package_import::{
     SenseVoiceImportRequest, SenseVoiceImportResult, SenseVoiceQuantizationMode,

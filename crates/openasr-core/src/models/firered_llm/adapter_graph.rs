@@ -27,7 +27,7 @@
 //! tensors are already stored `[input_width, output_width]` (ggml's
 //! `mul_mat` lhs convention), so they're used directly via
 //! `GgmlLoadedTensor::as_graph_tensor`, matching every other projection in
-//! this crate (e.g. `firered_aed::encoder_graph`'s conformer projections).
+//! this crate (e.g. the shared FireRed encoder's Conformer projections).
 //!
 //! Runs on its own small [`GgmlCpuGraphRunner`] + [`GgmlLoadedWeightContext`],
 //! loaded from the same [`crate::GgufRuntimeSourcePreflight`] the encoder
@@ -43,9 +43,9 @@ use crate::ggml_runtime::{
     GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedTensor, GgmlLoadedWeightBindingIdentity,
     GgmlLoadedWeightContext,
 };
-use crate::models::firered_aed::encoder_graph::start_firered_component_receipt;
-use crate::models::firered_aed::graph_config::firered_encoder_graph_config;
 use crate::models::runtime_receipts::RuntimeOwnerGuard;
+use crate::nn::firered_encoder_support::graph::start_firered_component_receipt;
+use crate::nn::firered_encoder_support::graph_config::firered_encoder_graph_config;
 
 use super::tensor_names::{
     ADAPTER_LINEAR1_BIAS, ADAPTER_LINEAR1_WEIGHT, ADAPTER_LINEAR2_BIAS, ADAPTER_LINEAR2_WEIGHT,
@@ -294,11 +294,11 @@ mod tests {
     use super::*;
     use crate::ggml_runtime::GgufTensorDataReader;
     use crate::ggml_runtime::read_gguf_metadata;
-    use crate::models::firered_aed::encoder_graph::FireRedEncoderGraphRuntime;
-    use crate::models::firered_aed::frontend::{FireRedFbankFrontend, apply_cmvn};
     use crate::models::firered_llm::runtime_contract::{
         parse_firered_llm_adapter_metadata, parse_firered_llm_encoder_metadata,
     };
+    use crate::nn::firered_encoder_support::frontend::{FireRedFbankFrontend, apply_cmvn};
+    use crate::nn::firered_encoder_support::graph::FireRedEncoderGraphRuntime;
 
     fn dev_pack_path() -> Option<std::path::PathBuf> {
         match crate::testing::external_test_fixture_path(

@@ -2,7 +2,7 @@
 //!
 //! Stage 2/3 landed CPU-only by design (correctness-first, GPU staged as an
 //! explicit follow-up once decoder/executor parity was established -- see the
-//! prior module docs on [`super::encoder_graph`] and [`super::decoder_graph`]
+//! prior encoder and [`super::decoder_graph`] module docs
 //! for the CPU-only-era history). That parity is now verified end to end
 //! (CPU vs Metal transcripts match byte-for-byte on real packs), so this
 //! mirrors the cohere/moonshine template -- dynamic backend resolution via
@@ -32,7 +32,6 @@ use crate::models::graph_runtime_config::{
     ModelMetalRuntimeOverrides, configure_model_runtime_graph_config,
 };
 
-pub(crate) use super::firered_encoder_support::graph_config::firered_encoder_graph_config;
 use super::firered_encoder_support::graph_config::firered_runtime_graph_config_with_scheduler_default;
 const FIRERED_DECODER_GRAPH_SIZE: usize = 8192;
 
@@ -95,6 +94,7 @@ fn firered_runtime_graph_config_with_explicit_overrides(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nn::firered_encoder_support::graph_config::firered_encoder_graph_config;
 
     fn metal_base(use_scheduler: bool) -> GgmlCpuGraphConfig {
         GgmlCpuGraphConfig {

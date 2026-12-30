@@ -1,5 +1,4 @@
 use super::*;
-use crate::models::firered_aed::graph_config::firered_encoder_graph_config;
 use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
     CpuSessionDemand, Session, SessionPool, SessionRequest,
@@ -17,6 +16,7 @@ use crate::models::runtime_memory::{
 };
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 use crate::nn::causal_lm::qwen_decoder_graph_config;
+use crate::nn::firered_encoder_support::graph_config::firered_encoder_graph_config;
 
 // Keep the BPE table under the same admission as the immutable source proof.
 // The broker accounts mapped tensor pages separately from these owned bytes.
@@ -197,7 +197,7 @@ impl Cache {
         runtime: ResolvedFamilyRuntimeInput,
         capacity: Qwen3AsrKvCacheCapacity,
         model: (&PreparedRuntimeHandle<Model>, &SealedModelTicket),
-        encoder: FireRedAedExecutionMetadata,
+        encoder: FireRedEncoderMetadata,
         decoder: FireRedLlmDecoderMetadata,
     ) -> Result<Owner, FireRedLlmExecutorError> {
         let (model, ticket) = model;

@@ -1,10 +1,6 @@
 //! SenseVoice CMVN and frontend oracles.
 
 use super::sanm_support::frontend::SanmFrontendError;
-pub(crate) use super::sanm_support::frontend::{
-    SAMPLE_RATE_HZ, SanmFbankFrontend as SenseVoiceFbankFrontend, apply_lfr,
-    sanm_lfr_frame_count_for_samples as sensevoice_lfr_frame_count_for_samples,
-};
 
 /// Apply the pack's `am.mvn` CMVN `(x + neg_mean) * inv_stddev` in place, per LFR
 /// feature dim. `features` is row-major `[frames, feature_dim]`; `neg_mean` and
