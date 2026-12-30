@@ -2034,24 +2034,38 @@ fn install_default_cohere_pack(home: &Path) {
 }
 
 fn raw_http_request(addr: &str, request: &[u8]) -> String {
+    try_raw_http_request(addr, request)
+        .expect("read daemon response")
+        .0
+}
+
+fn try_raw_http_request(addr: &str, request: &[u8]) -> Result<(String, usize), String> {
     use std::io::{Read, Write};
-    let stream = std::net::TcpStream::connect(addr).expect("connect to daemon");
+    let stream = std::net::TcpStream::connect(addr)
+        .map_err(|error| format!("connect (received 0 bytes): {error}"))?;
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    (&stream).write_all(request).unwrap();
+        .map_err(|error| format!("set read timeout (received 0 bytes): {error}"))?;
+    (&stream)
+        .write_all(request)
+        .map_err(|error| format!("write request (received 0 bytes): {error}"))?;
     let mut response = Vec::new();
-    (&stream).read_to_end(&mut response).expect("read response");
-    String::from_utf8_lossy(&response).into_owned()
+    (&stream)
+        .read_to_end(&mut response)
+        .map_err(|error| format!("read response (received {} bytes): {error}", response.len()))?;
+    Ok((
+        String::from_utf8_lossy(&response).into_owned(),
+        response.len(),
+    ))
 }
 
 fn wait_for_reactivated_health(addr: &str) -> Result<String, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        let response = raw_http_request(
+        let (response, received_bytes) = try_raw_http_request(
             addr,
             format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
-        );
+        )?;
         if response.starts_with("HTTP/1.1 200")
             && response.contains("\"model_installed\":true")
             && response.contains("\"model_resident\":true")
@@ -2059,7 +2073,9 @@ fn wait_for_reactivated_health(addr: &str) -> Result<String, String> {
             return Ok(response);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(response);
+            return Err(format!(
+                "received {received_bytes} bytes in last health response: {response}"
+            ));
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -2125,7 +2141,8 @@ fn committed_v2_reactivates_across_real_daemon_process_restarts() {
     let orphan = temp.path().join(".openasr-a-b-c.tmp");
     std::fs::write(&orphan, b"incomplete selection").unwrap();
 
-    for restart in 0..2 {
+    for startup in 1..=2 {
+        eprintln!("starting daemon {startup}/2 (received 0 health response bytes)");
         let (mut child, addr) = spawn_serve_and_wait_until_listening(temp.path());
         let health = match wait_for_reactivated_health(&addr) {
             Ok(health) => health,
@@ -2138,13 +2155,13 @@ fn committed_v2_reactivates_across_real_daemon_process_restarts() {
                     let _ = handle.read_to_string(&mut stderr);
                 }
                 panic!(
-                    "durable V2 selection was not re-attested after restart {restart}; last health: {last_health}; stderr: {stderr}"
+                    "durable V2 selection was not re-attested on startup {startup}/2; last health: {last_health}; stderr: {stderr}"
                 );
             }
         };
         assert!(
             health.contains("\"model_resident\":true"),
-            "restart {restart} published the selection without retaining its attested runtime: {health}"
+            "startup {startup}/2 published the selection without retaining its attested runtime: {health}"
         );
         assert_eq!(
             openasr_core::default_selection::read_active_model_selection_v2(temp.path()).unwrap(),
