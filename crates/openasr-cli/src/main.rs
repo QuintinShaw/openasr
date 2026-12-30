@@ -183,8 +183,9 @@ async fn main() {
 /// Only these need the store converted first. Keeping the list explicit avoids
 /// paying a directory scan (and, on a first upgrade, a full verification pass)
 /// in commands like `config` or the manifest-signing helpers that never look at
-/// installed models.
-fn command_reads_the_model_store(command: &Command) -> bool {
+/// installed models. `serve` prepares its store via `ServerStartup` before
+/// resolving its launch pack, just once for the CLI and server combined.
+fn command_needs_cli_store_migration(command: &Command) -> bool {
     matches!(
         command,
         Command::List { .. }
@@ -199,7 +200,6 @@ fn command_reads_the_model_store(command: &Command) -> bool {
             | Command::BenchSuite { .. }
             | Command::BenchReceipt { .. }
             | Command::Live { .. }
-            | Command::Serve { .. }
     )
 }
 
@@ -239,7 +239,7 @@ fn migrate_model_store_once() {
     }
     for failure in &report.failures {
         eprintln!(
-            "warning: '{}' could not be converted and is not listed: {}",
+            "warning: model store migration deferred for '{}': {}",
             failure.path.display(),
             failure.reason
         );
@@ -413,7 +413,7 @@ async fn run() -> Result<()> {
     if matches!(command, Command::Serve { .. }) {
         panic_hook::install();
     }
-    if command_reads_the_model_store(&command) {
+    if command_needs_cli_store_migration(&command) {
         migrate_model_store_once();
     }
     match command {

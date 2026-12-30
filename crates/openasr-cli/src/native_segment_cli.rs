@@ -947,7 +947,8 @@ pub(super) async fn serve(
     security: ServeSecurityOptions,
     parent_shutdown: Option<parent_watchdog::ParentShutdown>,
 ) -> Result<()> {
-    let home = openasr_home()?;
+    let startup = openasr_server::ServerStartup::prepare()?;
+    let home = startup.home().to_path_buf();
     // Read the config document once: `config` and `idle_unload` (used below
     // for `idle_unload_after`) both live on it, so reading it a second time
     // further down would be a redundant fs::read + serde_json parse on every
@@ -1051,7 +1052,7 @@ pub(super) async fn serve(
     // loaded above as `config_document` -- no second read needed.
     launch_options.idle_unload_after = config_document.preferences.idle_unload.idle_threshold();
     tokio::select! {
-        result = openasr_server::serve_with_launch_options(
+        result = startup.serve(
             addr,
             openasr_server::ServerRuntime {
                 backend,

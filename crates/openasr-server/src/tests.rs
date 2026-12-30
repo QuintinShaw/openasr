@@ -462,6 +462,40 @@ fn catalog_local_override_takes_precedence_over_catalog_url() {
     load_catalog_for_source(source, &home).expect("local override must win and verify");
 }
 
+#[test]
+fn startup_migration_precedes_server_default_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    assert!(env::var_os("OPENASR_MODELS_DIR").is_none());
+    let models = home.join("models");
+    fs::write(
+        home.join("config.json"),
+        r#"{"default_model":"whisper-tiny:q8"}"#,
+    )
+    .unwrap();
+    let mut pack = write_valid_installed_pack_for_test(home, "whisper-tiny", "q8_0", "q8");
+    let legacy = models.join("whisper-tiny/q8_0");
+    fs::create_dir_all(&legacy).unwrap();
+    fs::rename(&pack.path, legacy.join(&pack.filename)).unwrap();
+    pack.path = legacy.join(&pack.filename);
+    fs::remove_file(models.join("refs/whisper-tiny/q8_0.json")).unwrap();
+    fs::write(
+        legacy.join("installed.json"),
+        serde_json::to_vec(&pack).unwrap(),
+    )
+    .unwrap();
+    assert!(openasr_core::list_installed_packs(home).unwrap().is_empty());
+    assert!(pack.path.exists());
+
+    let startup = ServerStartup::prepare_at(home.to_path_buf());
+    let installed = openasr_core::default_selection::resolve_with_catalog(startup.home(), None)
+        .unwrap()
+        .into_installed_pack()
+        .unwrap();
+    assert_eq!(installed.sha256, pack.sha256);
+    assert!(!pack.path.exists());
+}
+
 fn write_valid_installed_pack_for_test(
     home: &Path,
     model_id: &str,

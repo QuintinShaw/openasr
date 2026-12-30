@@ -1876,6 +1876,37 @@ fn serve_model_pack_loose_file_does_not_listen() {
 }
 
 #[test]
+fn startup_migration_runs_before_serve_resolves_its_pack() {
+    let temp = tempfile::tempdir().unwrap();
+    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
+    let home = temp.path();
+    install_default_moonshine_pack(home);
+    let mut pack = openasr_core::list_installed_packs(home).unwrap().remove(0);
+    let dir = home.join("models/moonshine-tiny/q8_0");
+    std::fs::create_dir_all(&dir).unwrap();
+    let object = pack.path.clone();
+    pack.path = dir.join(&pack.filename);
+    std::fs::rename(&object, &pack.path).unwrap();
+    std::fs::remove_file(home.join("models/refs/moonshine-tiny/q8_0.json")).unwrap();
+    std::fs::write(
+        dir.join("installed.json"),
+        serde_json::to_vec(&pack).unwrap(),
+    )
+    .unwrap();
+
+    // The explicit path is absent until migration. Resolving it before the
+    // startup pass would fail before the server ever binds.
+    let (mut child, _) = spawn_serve_with_extra_args_and_wait_until_listening(
+        home,
+        &["--model-pack", object.to_str().unwrap()],
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(object.is_file());
+    assert!(!pack.path.exists());
+}
+
+#[test]
 fn serve_model_pack_migrates_legacy_default_and_listens() {
     let temp = tempfile::tempdir().unwrap();
     install_default_fixture_pack(
