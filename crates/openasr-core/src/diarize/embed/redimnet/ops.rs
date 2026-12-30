@@ -3,8 +3,7 @@
 //! Every op here is a thin composition of the existing `GgmlCpuGraphBuilder`
 //! primitives (no new ggml infrastructure) plus the shared `nn::attn`/`nn::norm`/
 //! `nn::ffn` helpers already used by other families. Two tensor conventions are
-//! used throughout the backbone (see `docs/design/redimnet2-b6-embedder.md`
-//! risk #1):
+//! used throughout the backbone:
 //!
 //!   * **2D** (`stem`/`ConvBlock2d`/down-conv): ggml `ne = [T, F, C, N]`, forced
 //!     by `conv_2d`'s own `[W, H, Cin, N]` convention (torch `(N,C,F,T)` reversed,

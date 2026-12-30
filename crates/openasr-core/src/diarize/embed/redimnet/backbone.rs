@@ -3,9 +3,7 @@
 //!
 //! Mirrors `models::dolphin::encoder_graph`'s pattern (arena weight upload,
 //! `start_graph`/`set_input`/`compute_output(s)_f32`), fed from the f32 `.oasr`
-//! pack through the proof-carrying preflight path. See
-//! `docs/design/redimnet2-b6-embedder.md` and `HANDOFF.md` for the staged
-//! bring-up plan and golden anchors this module's tests pin against.
+//! pack through the proof-carrying preflight path.
 
 use std::sync::Arc;
 

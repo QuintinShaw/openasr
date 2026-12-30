@@ -721,7 +721,7 @@ jobs:
           set -euo pipefail
           archive="openasr-${OPENASR_VERSION}-${{ matrix.asset }}"
           dist_dir="dist/${archive}"
-          mkdir -p "$dist_dir/docs"
+          mkdir -p "$dist_dir"
           cp "${RELEASE_DIR}/${{ matrix.binary_name }}" "$dist_dir/"
           if [ "${{ matrix.features }}" = "cuda" ]; then
             # Toolkit lib64 can itself be a symlink. Copy only the three
@@ -752,7 +752,6 @@ jobs:
           fi
           cp README.md LICENSE "$dist_dir/"
           cp -R model-registry "$dist_dir/model-registry"
-          cp docs/FAQ.md docs/KNOWN_LIMITATIONS.md "$dist_dir/docs/"
           tar -czf "dist/${archive}.${{ matrix.archive_ext }}" -C dist "${archive}"
 
       - name: Stage archive contents
@@ -766,7 +765,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $archive = "openasr-$env:OPENASR_VERSION-${{ matrix.asset }}"
           $distDir = "dist\$archive"
-          New-Item -ItemType Directory -Force -Path "$distDir\docs" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$distDir" | Out-Null
           $distribution = "${{ matrix.distribution }}"
           $provider = "${{ matrix.provider }}"
           if ($distribution -eq "plugin") {
@@ -857,7 +856,6 @@ jobs:
           if ($distribution -ne "plugin") {
             Copy-Item README.md,LICENSE "$distDir\"
             Copy-Item model-registry "$distDir\model-registry" -Recurse
-            Copy-Item docs\FAQ.md,docs\KNOWN_LIMITATIONS.md "$distDir\docs\"
           }
           Add-Content $env:GITHUB_ENV "DIST_DIR=$distDir"
           Add-Content $env:GITHUB_ENV "ARCHIVE_NAME=$archive"
@@ -1296,7 +1294,7 @@ jobs:
     # Not part of the `build` matrix above: it is a macOS/iOS SDK artifact
     # (three arch slices assembled via `xcodebuild -create-xcframework`), not
     # a CLI binary, so it gets its own job with its own toolchain/packaging
-    # shape. See scripts/build-xcframework.sh and docs/SDK_IOS_MACOS.md for
+    # shape. See scripts/build-xcframework.sh for
     # the build itself -- this job only adds release packaging (zip + sha256)
     # around it. Mirrors (and supersedes for tagged releases) the
     # workflow_dispatch-only `xcframework` job in ci.yml, which stays for

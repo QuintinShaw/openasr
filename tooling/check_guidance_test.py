@@ -2,7 +2,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from check_guidance import CONTRACT, GUIDES, check
+if __package__:
+    from .check_guidance import CONTRACT, GUIDES, check
+else:
+    from check_guidance import CONTRACT, GUIDES, check
 
 
 class GuidanceTests(unittest.TestCase):
@@ -44,6 +47,14 @@ class GuidanceTests(unittest.TestCase):
         self.guide.unlink()
         with self.assertRaises(FileNotFoundError):
             check(self.root)
+
+    def test_nested_guide_checks_cross_file_anchors(self):
+        guide = self.root / "tooling/example/README.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("[policy](../../AGENTS.md#policy)")
+        self.assertTrue(any("broken anchor" in e for e in check(self.root)))
+        (self.root / "AGENTS.md").write_text("## Policy")
+        self.assertEqual(check(self.root), [])
 
     def test_broken_internal_link_and_anchor(self):
         (self.root / "README.md").write_text("# Top\n\n## Step 1 — Setup\n\nSee [ok](#step-1--setup)\n")

@@ -9,7 +9,7 @@ the ggml side (`crates/openasr-core/src/models/moss_transcribe_diarize/
 encoder_graph.rs`, `adaptor_graph.rs`, `llm_decoder.rs`) can be diffed against
 ground truth stage by stage, the same role `dump_reference.py`'s `fbank`/
 `encoder`/`adapter`/`llm` stages play for firered2-llm (see
-`../firered2-reference-dumper/README.md`). Unlike that dumper this is a
+`../firered2-reference-dumper/dump_reference.py`). Unlike that dumper this is a
 single fixed pipeline run rather than a `--stage`-selectable one: this
 family's whole checkpoint (~1.6B params) is small enough that dumping every
 stage costs nothing extra, so there is no `--stage`-driven memory trade-off

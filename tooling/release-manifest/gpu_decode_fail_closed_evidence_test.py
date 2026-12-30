@@ -7,7 +7,9 @@ records.
 from __future__ import annotations
 
 import importlib.util
+import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -15,10 +17,10 @@ PATH = Path(__file__).with_name("gpu_correctness_gate.py")
 SPEC = importlib.util.spec_from_file_location("gpu_correctness_gate", PATH)
 assert SPEC and SPEC.loader
 GATE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(GATE)
+with patch.object(sys, "path", [str(PATH.parent), *sys.path]):
+    SPEC.loader.exec_module(GATE)
 
-REPO = Path(__file__).resolve().parents[2]
-EVIDENCE = REPO / "docs/design/gpu-decode-correctness-evidence"
+EVIDENCE = PATH.parent / "fixtures/gpu-decode-correctness-evidence"
 HARDWARE = EVIDENCE / "hardware-unavailable.txt"
 DESKTOP = EVIDENCE / "desktop-plugin-switch.fail.txt"
 

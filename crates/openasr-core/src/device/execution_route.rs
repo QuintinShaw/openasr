@@ -94,8 +94,8 @@ impl fmt::Display for ExecutionProvider {
 /// never does.
 ///
 /// Normalization is intentionally weak today: trim + ASCII lower-case only.
-/// A full PCI BDF grammar validator is a known follow-up (see
-/// `docs/KNOWN_LIMITATIONS.md`); callers must not treat this type as proof of
+/// A full PCI BDF grammar validator is a known follow-up;
+/// callers must not treat this type as proof of
 /// a well-formed BDF string.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PhysicalResourceKey(String);

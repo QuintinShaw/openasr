@@ -42,8 +42,7 @@ pub const MAX_ZERO_DURATION_WORD_RATIO: f32 = 0.50;
 /// tokens. The score is the mean chosen-bin log-probability — a sharpness
 /// measure of the timestamp posterior, closer to max-softmax confidence
 /// (Hendrycks & Gimpel, ICLR 2017) than to a CTC forced-path (there is no
-/// token emission to score). Calibrated 2026-09-07 on repository fixtures;
-/// see `docs/forced-align-confidence.md`.
+/// token emission to score). Calibrated 2026-09-07 on repository fixtures.
 ///
 /// Observed range (CPU, shipped q4_k pack): worst matching mean = -0.360
 /// (jfk.wav + correct English); closest mismatch = -1.498 (JFK first half +

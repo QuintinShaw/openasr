@@ -79,8 +79,10 @@ official.
 
 Third parties who ship apps that embed OpenASR open-core or the xcframework
 must use **their own** product name, UI, branding, signing identity, store
-listing, and user-support channels. See [BRANDING.md](BRANDING.md) and
-[XCFRAMEWORK-DISTRIBUTION.md](XCFRAMEWORK-DISTRIBUTION.md).
+listing, and user-support channels.
+Use your own name, artwork, interface and store listing.
+Sign with your own certificates and package identifiers.
+Secondary attribution such as "Powered by OpenASR" must not imply endorsement.
 
 ## Fair use and nominative use
 

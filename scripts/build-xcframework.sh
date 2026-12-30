@@ -7,7 +7,7 @@
 #
 # Building a device or simulator slice requires a full Xcode install (the
 # iphoneos/iphonesimulator SDKs; Command Line Tools alone do not ship them --
-# see docs/SDK_IOS_MACOS.md and the ios-compile CI job's comment in
+# see the ios-compile CI job's comment in
 # .github/workflows/ci.yml). This script probes for those SDKs and builds
 # whichever slices the host can actually produce; missing slices are skipped
 # with a clear warning rather than failing the whole build, so CPU-only local

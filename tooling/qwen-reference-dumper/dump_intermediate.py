@@ -11,9 +11,9 @@ as `.npy` files -- so the ggml side
 (`crates/openasr-core/src/models/qwen/frontend.rs`, `audio_encoder.rs`,
 `llm_prefill.rs`) can be diffed against ground truth stage by stage, the same
 role `dump_reference.py`'s `fbank` / `encoder` / `adapter` / `llm` stages play
-for firered2-llm (see `../firered2-reference-dumper/README.md`) and
+for firered2-llm (see `../firered2-reference-dumper/dump_reference.py`) and
 `dump_intermediate.py` plays for moss-transcribe-diarize (see
-`../moss-reference-dumper/README.md`). Like the moss dumper this is a single
+`../moss-reference-dumper/dump_intermediate.py`). Like the moss dumper this is a single
 fixed pipeline run rather than a `--stage`-selectable one: this family's whole
 checkpoint (~0.6B params) is small enough that dumping every stage costs
 nothing extra, so there is no `--stage`-driven memory trade-off to make (see

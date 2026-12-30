@@ -48,24 +48,10 @@ def _heading_anchors(text: str) -> set[str]:
 
 
 def _iter_doc_files(root: Path) -> list[Path]:
-    candidates: list[Path] = []
-    for name in (
-        "AGENTS.md",
-        "ARCHITECTURE.md",
-        "CONTRIBUTING.md",
-        "README.md",
-        "README.zh-CN.md",
-        "RELEASING.md",
-        "SECURITY.md",
-    ):
-        p = root / name
-        if p.is_file():
-            candidates.append(p)
-    for rel_dir in ("docs", "docs/format", "docs/design", "skills/openasr", "skills/openasr/references"):
-        d = root / rel_dir
-        if d.is_dir():
-            candidates.extend(sorted(p for p in d.iterdir() if p.is_file() and p.suffix == ".md"))
-    return sorted(set(candidates))
+    candidates = list(root.glob("*.md"))
+    for directory in (".github", "docs", "skills", "tooling", "scripts", "fixtures", "cloudflare"):
+        candidates.extend((root / directory).rglob("*.md"))
+    return sorted(path for path in candidates if path.is_file())
 
 
 def check_links(root: Path) -> list[str]:

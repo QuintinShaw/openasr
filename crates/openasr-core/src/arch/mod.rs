@@ -2052,7 +2052,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
                 // language tokens in its vocab) and does not expose the language it
                 // auto-detects. Until that text conditioning is wired and verified
                 // against a real pack, an explicit hint is rejected (not faked) and
-                // the detected language is reported as null. See docs/KNOWN_LIMITATIONS.md.
+                // the detected language is reported as null.
                 reject_reason: "Qwen3-ASR auto-detects the source language and does not accept an explicit selection; use a multilingual Whisper pack to force or report a language.",
             },
             dialect_capability: OpenAsrDialectCapability::RecognizesCatalogDeclared,

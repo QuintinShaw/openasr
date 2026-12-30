@@ -635,7 +635,7 @@ pub(crate) fn matching_installed_pack(
 // the default.json pointer is a fallback only, and a configured-but-uninstalled
 // default never silently substitutes a different installed pack). This module
 // stays a thin delegate so the server, the CLI, and (eventually) the desktop
-// shell all read the same resolver -- see docs/default-model-resolution.md.
+// shell all read the same resolver.
 
 pub(crate) fn resolve_default_pack(
     home: &Path,

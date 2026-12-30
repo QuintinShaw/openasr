@@ -9,7 +9,7 @@ invariants (fail-closed `native` default, explicit `--backend mock` test stub,
 `.oasr`-only pack format, no silent downloads, open-core trust boundary) that a
 PR must not regress.
 
-Keep contributions aligned with active behavior and the [roadmap](docs/ROADMAP.md):
+Keep contributions aligned with active behavior and the [architecture](ARCHITECTURE.md):
 
 - the default executable backend is `native` (local ggml, fail-closed); `mock` is a deterministic opt-in stub (`--backend mock`) used in tests;
 - `native` runs local `.oasr` packs and is fail-closed by staged boundaries;
@@ -166,14 +166,12 @@ repository history:
 - Use **ASCII punctuation** in titles (`-` not `—`, `->` not `→`, `...` not `…`).
 - Keep one feature or fix per PR; open a follow-up rather than bundling unrelated work.
 
-## AI usage
+## Contributor responsibility
 
-OpenASR is built with heavy AI assistance, and that is welcome — but the bar is
-**human ownership, not human keystrokes**: whoever submits a change must understand
-it fully, be able to explain any line without AI help, and own its maintenance.
-**Disclose** meaningful AI involvement in the PR (the template has a field), and
-write PR descriptions, issue reports, and reviewer responses yourself — not with AI.
-The full policy and the rules for AI coding agents live in [AGENTS.md](AGENTS.md).
+You may use AI tools for code, documentation, issues, pull requests and review
+replies. Review what you submit, verify technical claims and test results, and
+be ready to explain and maintain your changes. Keep private data, credentials
+and internal session links out of submissions.
 
 ## Contribution license
 
@@ -190,5 +188,4 @@ Before opening a PR:
 - `cargo fmt --check` passes;
 - `cargo clippy --all-targets -- -D warnings` passes;
 - relevant tests pass;
-- no forbidden artifacts were committed;
-- meaningful AI use is disclosed (see [AGENTS.md](AGENTS.md)).
+- no forbidden artifacts were committed.

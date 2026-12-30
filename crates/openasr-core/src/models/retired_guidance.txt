@@ -1,7 +1,5 @@
 AGENTS.md
 docs/MODEL_ONBOARDING.md
-docs/design/model-onboarding-contract.md
-docs/design/model-family-lifecycle.md
 docs/format/OASR_PACKAGE_CONTRACT_V1.md
 
 OpenAsrFamilyIntegrationDescriptor
