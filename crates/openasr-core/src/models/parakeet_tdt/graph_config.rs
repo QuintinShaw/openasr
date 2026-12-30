@@ -76,10 +76,8 @@ fn parakeet_tdt_resident_predictor_state_with_inputs(
     if config.backend == GgmlCpuGraphBackend::Metal && !config.use_scheduler {
         return true;
     }
-    // CUDA's small host transfers are cheaper than the extra recurrent-state
-    // CPY nodes on RTX 3060 (five-run q8 median regressed by 0.69%). Vulkan's
-    // corresponding median improved by 3.72%, so keep the shared mechanism but
-    // qualify only the provider with a measured Pareto win.
+    // CUDA previously regressed with separate recurrent-state copies. Like
+    // Metal it now consumes the fresh projection in the same submission.
     let validated_discrete_gpu = matches!(
         (config.backend, config.use_scheduler, preference, placement),
         (
@@ -87,7 +85,7 @@ fn parakeet_tdt_resident_predictor_state_with_inputs(
             false,
             Some(crate::ggml_runtime::RequestBackendPreference::Exact(route)),
             Some(crate::device::execution_policy::ExecutionPlacement::FullDevice),
-        ) if route.provider == crate::device::execution_route::ExecutionProvider::Vulkan
+        ) if matches!(route.provider, crate::device::execution_route::ExecutionProvider::Vulkan | crate::device::execution_route::ExecutionProvider::Cuda)
     );
     validated_discrete_gpu && crate::ggml_runtime::env_toggle_with_raw(None, raw, true)
 }
@@ -169,7 +167,7 @@ mod tests {
     }
 
     #[test]
-    fn discrete_resident_predictor_state_is_exact_vulkan_direct_only() {
+    fn discrete_resident_predictor_state_requires_direct_cuda_or_vulkan() {
         let mut direct_gpu =
             GgmlCpuGraphConfig::runtime_default_for_resolved_backend(GgmlCpuGraphBackend::Gpu);
         direct_gpu.use_scheduler = false;
@@ -187,16 +185,19 @@ mod tests {
             Some("0"),
         ));
 
-        for provider in [ExecutionProvider::Cuda, ExecutionProvider::Hip] {
-            let preference = exact_preference(provider);
-            assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
-                direct_gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                None,
-            ));
-        }
+        assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
+            direct_gpu,
+            Some(&exact_preference(ExecutionProvider::Hip)),
+            Some(ExecutionPlacement::FullDevice),
+            None,
+        ));
         let cuda = exact_preference(ExecutionProvider::Cuda);
+        assert!(parakeet_tdt_resident_predictor_state_with_inputs(
+            direct_gpu,
+            Some(&cuda),
+            Some(ExecutionPlacement::FullDevice),
+            None,
+        ));
         let mut scheduled = direct_gpu;
         scheduled.use_scheduler = true;
         assert!(!parakeet_tdt_resident_predictor_state_with_inputs(
