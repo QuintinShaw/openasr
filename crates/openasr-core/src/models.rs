@@ -1,4 +1,5 @@
 pub(crate) mod admitted_host_object_cache;
+mod aed_decoder_support;
 pub(crate) mod audio_frontend;
 pub(crate) mod aux_pack_registry;
 pub(crate) mod builtin_execution_dispatch;

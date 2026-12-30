@@ -10,6 +10,10 @@ use crate::ggml_runtime::{
     GgmlLoadedWeightContext, GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena,
     GgufRuntimeSourcePreflight,
 };
+use crate::models::aed_decoder_support::{
+    reserve_graph_nodes, validated_capacity,
+    weights::{DecoderLayerWeights, DecoderWeightsError},
+};
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -27,9 +31,7 @@ use crate::nn::decoder::{
 use crate::nn::ffn::FeedForwardActivation;
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 
-use super::decoder_weights::{
-    S2tDecoderLayerWeights, S2tDecoderWeightHandles, S2tDecoderWeights, S2tDecoderWeightsError,
-};
+use super::decoder_weights::{S2tDecoderWeightHandles, S2tDecoderWeights};
 use super::graph_config::s2t_decoder_graph_config;
 use super::runtime_contract::S2tExecutionMetadata;
 
@@ -37,8 +39,8 @@ const LAYER_NORM_EPSILON: f32 = 1.0e-5;
 
 #[derive(Debug, Error)]
 pub(crate) enum S2tDecoderError {
-    #[error(transparent)]
-    Weights(#[from] S2tDecoderWeightsError),
+    #[error("s2t decoder {0}")]
+    Weights(#[from] DecoderWeightsError),
     #[error("invalid s2t decoder state: {0}")]
     State(#[from] crate::models::seq2seq_decoder_state::Seq2SeqDecoderStateError),
     #[error("invalid s2t decoder input: {0}")]
@@ -146,16 +148,8 @@ impl S2tDecoderGraphRuntime {
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, S2tDecoderError> {
         let mut config = s2t_decoder_graph_config(backend);
-        // Budget graph metadata for every declared layer, including views and
-        // KV write roots; ggml's forward expansion assumes this capacity fits.
-        let graph_nodes = metadata
-            .decoder_n_layers
-            .checked_mul(128)
-            .and_then(|nodes| nodes.checked_add(64))
+        reserve_graph_nodes(&mut config, metadata.decoder_n_layers)
             .ok_or(S2tDecoderError::ShapeOverflow)?;
-        if graph_nodes > config.graph_size {
-            config.set_graph_node_capacity(graph_nodes);
-        }
         let runner =
             GgmlCpuGraphRunner::new(config).map_err(|source| graph_error("runner_init", source))?;
         let (loaded, weights) = weights.bind(&runner, runtime_preflight, metadata)?;
@@ -179,16 +173,11 @@ impl S2tDecoderGraphRuntime {
         &mut self,
         state: Seq2SeqDecoderState,
     ) -> Result<(), S2tDecoderError> {
-        state.validate()?;
-        state.self_attention.validate_runtime_ceiling(
-            StateKind::SelfAttentionKv,
+        let capacity = validated_capacity(
+            state,
             self.metadata.max_target_positions,
-        )?;
-        state.cross_attention.validate_runtime_ceiling(
-            StateKind::CrossAttentionKv,
             self.metadata.max_source_positions,
         )?;
-        let capacity = state.resident_capacity();
         match &self.arena {
             Some(arena) if arena.capacity != capacity => Err(S2tDecoderError::Input(
                 "resident decoder capacities changed",
@@ -213,7 +202,7 @@ impl S2tDecoderGraphRuntime {
 
     pub(super) fn quoted_handle_bytes(n_layers: usize) -> Result<u64, String> {
         n_layers
-            .checked_mul(size_of::<S2tDecoderLayerWeights>() + 4 * size_of::<GgmlStaticTensor>())
+            .checked_mul(size_of::<DecoderLayerWeights>() + 4 * size_of::<GgmlStaticTensor>())
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| "s2t decoder layer handle bytes overflowed".to_string())
     }
