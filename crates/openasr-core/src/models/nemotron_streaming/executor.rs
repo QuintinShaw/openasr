@@ -234,7 +234,8 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
                 text, duration, words, None,
             ))
         };
-        let transcription = if let Some(session) = self.cpu.checkout(request).map_err(fail)? {
+        let cpu_session = cpu::checkout(&self.cpu, request).map_err(fail)?;
+        let transcription = if let Some(session) = cpu_session {
             session.run(
                 crate::models::native_execution_services::session::Stage::Encoder,
                 move |state| transcribe(&mut state.runtime),

@@ -558,7 +558,7 @@ impl ParakeetCtcGgmlExecutor {
             reason,
         };
         let output = if offline && request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu {
-            if let Some(session) = self.cpu.checkout(request).map_err(fail)? {
+            if let Some(session) = cpu::checkout(&self.cpu, request).map_err(fail)? {
                 let samples = request.prepared_audio.samples_f32.to_vec();
                 let bias = request.request_options.phrase_bias.clone();
                 let timestamps = request.request_options.word_timestamps;

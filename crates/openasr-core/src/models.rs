@@ -75,6 +75,7 @@ pub mod runtime_receipts;
 pub(crate) mod runtime_selection_metadata;
 pub(crate) mod s2t;
 pub(crate) mod safetensors_json;
+mod sealed_cpu_session;
 pub(crate) mod sensevoice;
 pub(crate) mod sentencepiece_word_timestamps;
 pub(crate) mod seq2seq_decoder_state;
