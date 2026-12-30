@@ -135,13 +135,6 @@ const EXPECTED_ROUTE_MATRIX: &[RouteExpect] = &[
     },
     RouteExpect {
         method: "GET",
-        path: "/v1/debug/runtime-receipts",
-        none: 401,
-        device: 403,
-        operator: 200,
-    },
-    RouteExpect {
-        method: "GET",
         path: "/v1/devices",
         none: 401,
         device: 200,

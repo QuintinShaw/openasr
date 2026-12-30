@@ -165,7 +165,6 @@ fn app_with_runtime_and_distribution_and_launch_options_and_idle_controller(
     let start_identity = ServerStartIdentity::new();
     Router::new()
         .route("/health", get(health))
-        .route("/v1/debug/runtime-receipts", get(runtime_receipts))
         .route("/v1/models", get(models))
         .route("/v1/catalog", get(catalog))
         .route("/v1/config", get(get_config).put(put_config))

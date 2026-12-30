@@ -3299,7 +3299,7 @@ async fn runtime_receipts_require_operator_auth_and_bound_query() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/v1/debug/runtime-receipts")
+                .uri("/v1/runtime/receipts")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -3359,7 +3359,7 @@ async fn runtime_receipts_require_operator_auth_and_bound_query() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/v1/debug/runtime-receipts")
+                .uri("/v1/runtime/receipts")
                 .header(header::AUTHORIZATION, format!("Bearer {device_token}"))
                 .body(Body::empty())
                 .unwrap(),
@@ -3368,24 +3368,11 @@ async fn runtime_receipts_require_operator_auth_and_bound_query() {
         .unwrap();
     assert_eq!(device.status(), StatusCode::FORBIDDEN);
 
-    let device_runtime = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/v1/runtime/receipts")
-                .header(header::AUTHORIZATION, format!("Bearer {device_token}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(device_runtime.status(), StatusCode::FORBIDDEN);
-
     let authorized = app
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/v1/debug/runtime-receipts?event_limit=999999")
+                .uri("/v1/runtime/receipts?event_limit=999999")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
                 .unwrap(),
@@ -3423,7 +3410,7 @@ async fn runtime_receipts_require_operator_auth_and_bound_query() {
     let invalid_domain = app
         .oneshot(
             Request::builder()
-                .uri("/v1/debug/runtime-receipts?domain=physical-device")
+                .uri("/v1/runtime/receipts?domain=physical-device")
                 .header(header::AUTHORIZATION, "Bearer admin-secret")
                 .body(Body::empty())
                 .unwrap(),
