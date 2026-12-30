@@ -104,7 +104,14 @@ fn wave(
                 let start = measure.then(Instant::now);
                 let result = match backend.transcribe(req) {
                     Ok(t) => json!({"result": transcript(t)}),
-                    Err(e) => json!({"error": e.to_string(), "canceled": matches!(e, BackendError::TranscriptionCanceled)}),
+                    Err(e) => json!({
+                        "error": e.to_string(),
+                        "canceled": matches!(e, BackendError::TranscriptionCanceled),
+                        "unsupported_option": match e {
+                            BackendError::RequestOptionUnsupportedByModel { option, .. } => Some(option),
+                            _ => None,
+                        },
+                    }),
                 };
                 let wall = elapsed(start);
                 let evidence = trace.then(|| {
@@ -177,11 +184,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     match scenario.as_str() {
         "file" | "stream" | "align" | "rumble" | "cancel" => (),
         "words" => req = req.with_word_timestamps(true),
-        "options" => {
-            req = req
-                .with_language(Some("en".into()))
-                .with_prompt(Some("Presidential address.".into()))
-        }
+        "reject-language" => req = req.with_language(Some("en".into())),
+        "prompt" => req = req.with_prompt(Some("Presidential address.".into())),
         "hotwords" => {
             req = req.with_phrase_bias(Some(PhraseBiasConfig::from_phrases([(
                 "fellow Americans",

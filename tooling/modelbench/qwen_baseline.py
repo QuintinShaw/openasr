@@ -38,7 +38,8 @@ def cells(mode):
         if mode == "evidence":
             for scenario, clip, width in [
                 ("file", "short", 1), ("words", "short", 1), ("hotwords", "short", 1),
-                ("options", "short", 1), ("sliced", "long", 1), ("stream", "short", 1),
+                ("reject-language", "short", 1), ("prompt", "short", 1),
+                ("sliced", "long", 1), ("stream", "short", 1),
                 ("cancel", "short", 1), ("file", "short", 2), ("file", "short", 4),
                 ("words", "short", 2), ("cancel", "short", 2),
             ]:
@@ -112,9 +113,15 @@ def run_cell(case, binary, packs, output, mode, processes):
             recovered = row["recovery_wave"]["requests"]
             if not canceled[0]["outcome"].get("canceled") or any("result" not in r["outcome"] for r in canceled[1:] + recovered):
                 gaps.add("typed pre-admission cancellation or recovery missing")
-    if mode == "evidence" and requests and any(not r["evidence"]["token_steps"] or r["evidence"]["invalid_trace"] for r in requests):
-        gaps.add("no complete per-request token trace on this route")
-    if any("error" in r["outcome"] for r in requests) or any("error" in r for r in runs):
+    if scenario == "reject-language":
+        if not requests or any(r["outcome"].get("unsupported_option") != "language" for r in requests):
+            gaps.add("probe/request failed")
+    else:
+        if mode == "evidence" and requests and any(not r["evidence"]["token_steps"] or r["evidence"]["invalid_trace"] for r in requests):
+            gaps.add("no complete per-request token trace on this route")
+        if any("error" in r["outcome"] for r in requests):
+            gaps.add("probe/request failed")
+    if any("error" in r for r in runs):
         gaps.add("probe/request failed")
     if scenario == "words" and any(not any(w.get("confidence") is not None
             for s in r["outcome"].get("result", {}).get("segments", []) for w in s.get("words", [])) for r in requests):
