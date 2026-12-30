@@ -23,6 +23,7 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningInput, GgmlAsrDecoderStateStreamContract, GgmlAsrExecutionError,
     GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest, GgmlAsrStreamingExecutor,
     GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor, OfflineBatching, OfflineWeightKey,
+    decoder_planning as planning,
 };
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, StreamingPartialTuning,
@@ -33,14 +34,15 @@ use crate::models::native_execution_services::session::{SessionError, SessionPoo
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::tokenizer_btree_quote_bytes;
+use crate::models::runtime_memory::transaction_error;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_decoder_state::{
     Seq2SeqDecoderState, Seq2SeqDecoderStateError, Seq2SeqResidentCapacity, Seq2SeqStateIds,
 };
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
+    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryCapacity,
+    SystemMemoryOwner,
 };
 
 use super::decoder_graph::{S2tDecoderError, S2tDecoderGraphRuntime};
@@ -71,10 +73,8 @@ const STATE_IDS: Seq2SeqStateIds = Seq2SeqStateIds {
     self_attention: "s2t.decoder.self_kv",
     cross_attention: "s2t.decoder.cross_kv",
 };
-const STATE_STREAMS: &[GgmlAsrDecoderStateStreamContract] = &[
-    GgmlAsrDecoderStateStreamContract::new(STATE_IDS.self_attention, StateKind::SelfAttentionKv),
-    GgmlAsrDecoderStateStreamContract::new(STATE_IDS.cross_attention, StateKind::CrossAttentionKv),
-];
+const STATE_STREAMS: &[GgmlAsrDecoderStateStreamContract] =
+    &GgmlAsrDecoderStateStreamContract::seq2seq(STATE_IDS);
 
 type RuntimeKey = (
     PackContentKey,
@@ -125,18 +125,6 @@ impl S2tExecutorError {
             Ok(())
         }
     }
-
-    fn into_execution_error(
-        self,
-        executor_id: &'static str,
-        adapter_id: &'static str,
-    ) -> GgmlAsrExecutionError {
-        GgmlAsrExecutionError::ExecutorFailed {
-            executor_id,
-            adapter_id,
-            reason: self.to_string(),
-        }
-    }
 }
 
 /// Mirror the frontend's snip-edges frame count, then the two same-padded
@@ -146,12 +134,7 @@ fn frame_counts(
     samples: usize,
     sample_rate_hz: u32,
 ) -> Result<(usize, usize), TopologyError> {
-    if sample_rate_hz != metadata.sample_rate_hz {
-        return Err(TopologyError::UnsupportedSampleRate {
-            expected_hz: metadata.sample_rate_hz,
-            actual_hz: sample_rate_hz,
-        });
-    }
+    planning::check_rate(sample_rate_hz, metadata.sample_rate_hz)?;
     let sample_count = |ms| {
         usize::try_from(u64::from(sample_rate_hz) * u64::from(ms) / 1_000)
             .ok()
@@ -197,10 +180,7 @@ impl DecoderStateTopology for S2tDecoderTopology {
         &self,
         scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let invocation = match scope {
-            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
-            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
-        };
+        let invocation = planning::invocation(scope);
         if invocation.sequences().get() != 1 {
             return Err(TopologyError::Unavailable {
                 reason: "s2t decoder state is single-sequence".to_string(),
@@ -240,21 +220,9 @@ impl DecoderStateTopology for S2tDecoderTopology {
 fn plan_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
-    let metadata = parse_s2t_execution_metadata(input.preflight.metadata()).map_err(|error| {
-        GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family: FAMILY,
-            reason: error.to_string(),
-        }
-    })?;
-    DecoderStatePlan::build(
-        &S2tDecoderTopology(metadata),
-        input.invocation,
-        input.envelope,
-    )
-    .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology {
-        family: FAMILY,
-        source,
-    })
+    let metadata = parse_s2t_execution_metadata(input.preflight.metadata())
+        .map_err(planning::metadata_error(FAMILY))?;
+    input.build_plan(FAMILY, &S2tDecoderTopology(metadata))
 }
 
 fn validate_block_stacks(
@@ -508,7 +476,7 @@ impl S2tGgmlExecutor {
                     allocation,
                     construction_headroom_bytes,
                 } = quote;
-                match SystemMemoryOwner::try_allocate_transaction(allocation, || {
+                SystemMemoryOwner::try_allocate_transaction(allocation, || {
                     let tokenizer = S2tTokenizer::from_metadata(preflight.metadata())
                         .map_err(|error| S2tExecutorError::Prepare(error.to_string()))?;
                     let graphs = S2tGraphs::load(&preflight, metadata, state, backend)?;
@@ -536,13 +504,8 @@ impl S2tGgmlExecutor {
                         peak,
                         retained,
                     ))
-                }) {
-                    Ok(owner) => Ok(owner),
-                    Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-                    Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                        Err(S2tExecutorError::Prepare(error.to_string()))
-                    }
-                }
+                })
+                .map_err(transaction_error(S2tExecutorError::Prepare))
             },
             S2tExecutorError::Actor,
         )
@@ -667,12 +630,8 @@ impl S2tGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request, false).map_err(|error| {
-            error.into_execution_error(
-                S2T_STREAMING_EXECUTOR_ID,
-                request.selected_family.adapter_id,
-            )
-        })
+        self.execute_inner(request, false)
+            .map_err(request.executor_error(S2T_STREAMING_EXECUTOR_ID))
     }
 }
 
@@ -706,12 +665,8 @@ impl GgmlAsrViewExecutor for S2tGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request, true).map_err(|error| {
-            error.into_execution_error(
-                S2T_EXECUTOR_COMPONENT_ID,
-                request.selected_family.adapter_id,
-            )
-        })
+        self.execute_inner(request, true)
+            .map_err(request.executor_error(S2T_EXECUTOR_COMPONENT_ID))
     }
 
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {

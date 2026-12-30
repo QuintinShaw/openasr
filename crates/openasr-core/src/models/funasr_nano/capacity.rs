@@ -17,11 +17,11 @@
 use crate::capacity::KvGeometry;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
-    PositionBoundProof, StateDemand, StateKind, TopologyError,
-    causal_prefix_positions_with_context_cap,
+    StateDemand, TopologyError,
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+    GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::models::sensevoice::frontend::{SAMPLE_RATE_HZ, sensevoice_lfr_frame_count_for_samples};
 use crate::nn::decoder::LlmKvCacheSpec;
@@ -31,58 +31,27 @@ use super::executor::FUNASR_NANO_MAX_GENERATED_TOKENS;
 use super::runtime_contract::FunasrNanoDecoderMetadata;
 
 pub(crate) const FUNASR_NANO_SELF_KV_STATE_ID: &str = "funasr-nano.decoder.self_kv";
-pub(crate) const FUNASR_NANO_DECODER_STATE_STREAMS:
-    &[crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract] = &[
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        FUNASR_NANO_SELF_KV_STATE_ID,
-        StateKind::SelfAttentionKv,
-    ),
-];
+pub(crate) const FUNASR_NANO_DECODER_STATE_STREAMS: &[Stream] =
+    &[Stream::self_kv(FUNASR_NANO_SELF_KV_STATE_ID)];
 
 pub(crate) fn plan_funasr_nano_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "funasr-nano";
     let metadata = input.preflight.metadata.as_ref();
-    let decoder =
-        super::runtime_contract::parse_funasr_nano_decoder_metadata(metadata).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let tokenizer =
-        super::tokenizer::FunasrNanoTokenizer::from_gguf_metadata(metadata).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let prompt =
-        super::decode_prompt::build_funasr_nano_decode_prompt(&tokenizer, 1).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let fixed_prompt_tokens = prompt.token_ids.len().checked_sub(1).ok_or_else(|| {
-        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: "dummy audio span was absent from the tokenized prompt".to_string(),
-        }
-    })?;
-    let geometry = funasr_nano_kv_geometry(&decoder);
-    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
-        input.backend,
-        geometry.head_dim,
-    )
-    .to_spec();
-    crate::capacity::topology::DecoderStatePlan::build(
+    let decoder = super::runtime_contract::parse_funasr_nano_decoder_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let tokenizer = super::tokenizer::FunasrNanoTokenizer::from_gguf_metadata(metadata)
+        .map_err(planning::prompt_error(family))?;
+    let prompt = super::decode_prompt::build_funasr_nano_decode_prompt(&tokenizer, 1)
+        .map_err(planning::prompt_error(family))?;
+    let fixed_prompt_tokens =
+        planning::fixed_prompt_tokens(family, prompt.token_ids.len(), "audio")?;
+    let spec = input.qwen_kv_spec(funasr_nano_kv_geometry(&decoder));
+    input.build_plan(
+        family,
         &FunasrNanoDecoderStateTopology::new(decoder, fixed_prompt_tokens, spec),
-        input.invocation,
-        input.envelope,
     )
-    .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
 }
 
 const FUNASR_NANO_MAX_INPUT_SAMPLES: usize = SAMPLE_RATE_HZ as usize * 40;
@@ -134,44 +103,24 @@ impl DecoderStateTopology for FunasrNanoDecoderStateTopology {
         &self,
         scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let invocation = match scope {
-            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
-            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
-        };
-        if invocation.sample_rate_hz().get() != SAMPLE_RATE_HZ {
-            return Err(TopologyError::UnsupportedSampleRate {
-                expected_hz: SAMPLE_RATE_HZ,
-                actual_hz: invocation.sample_rate_hz().get(),
-            });
-        }
-        if invocation.samples() > FUNASR_NANO_MAX_INPUT_SAMPLES {
-            return Err(TopologyError::InvocationSampleLimitExceeded {
-                required_samples: invocation.samples(),
-                max_samples: FUNASR_NANO_MAX_INPUT_SAMPLES,
-            });
-        }
+        let invocation = planning::invocation(scope);
+        planning::check_rate(invocation.sample_rate_hz().get(), SAMPLE_RATE_HZ)?;
+        planning::check_samples(invocation.samples(), FUNASR_NANO_MAX_INPUT_SAMPLES)?;
         let audio_tokens = funasr_nano_audio_token_count_for_samples(invocation.samples())?;
         let prompt_positions = self.fixed_prompt_tokens.checked_add(audio_tokens).ok_or(
             TopologyError::ArithmeticOverflow {
                 operation: "funasr-nano prompt positions",
             },
         )?;
-        let positions = causal_prefix_positions_with_context_cap(
+        planning::causal_self_kv(
             FUNASR_NANO_SELF_KV_STATE_ID,
             prompt_positions,
             FUNASR_NANO_MAX_GENERATED_TOKENS,
             self.decoder.max_positions,
-        )?;
-        Ok(vec![StateDemand::from_llm_kv_geometry(
-            FUNASR_NANO_SELF_KV_STATE_ID,
-            StateKind::SelfAttentionKv,
-            positions,
-            self.decoder.max_positions,
             funasr_nano_kv_geometry(&self.decoder),
             self.kv_spec,
-            invocation.sequences().get() as usize,
-            PositionBoundProof::Exact,
-        )?])
+            invocation,
+        )
     }
 }
 

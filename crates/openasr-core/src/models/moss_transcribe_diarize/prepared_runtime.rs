@@ -17,9 +17,8 @@ use crate::models::prepared_runtime_cache::{
 };
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 use crate::nn::causal_lm::{
-    Qwen3AsrLlmLogitsHead, QwenDecoderContract, QwenDecoderTail, QwenDecoderTailLoadError,
-    QwenWholeDecoderPlan, add_qwen_decoder_prepared_runtime_quote,
-    load_qwen_decoder_tail_from_contract,
+    Qwen3AsrLlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError, QwenWholeDecoderPlan,
+    add_qwen_decoder_prepared_runtime_quote, load_qwen_decoder_tail_from_contract,
 };
 
 use super::encoder_graph::{
@@ -55,30 +54,17 @@ impl MossTdPreparedRuntime {
         }
     }
 
-    fn add_decoder_host_quote(
-        quote: &mut PreparedRuntimeQuoteBuilder,
-        context: PreparedRuntimeQuoteContext<'_>,
-        contract: &QwenDecoderContract,
-    ) -> Result<(), SystemMemoryOwnerError> {
-        add_qwen_decoder_prepared_runtime_quote(quote, context, contract)
-    }
-
     pub(crate) fn system_memory_quote(
         context: PreparedRuntimeQuoteContext<'_>,
         pack_content_id: &str,
     ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
-        let encoder = parse_encoder_metadata(context.metadata).map_err(|error| {
+        fn quote_error(error: impl ToString) -> SystemMemoryOwnerError {
             SystemMemoryOwnerError::capacity_failure("prepared_runtime_quote", error.to_string())
-        })?;
-        let decoder = parse_decoder_metadata(context.metadata).map_err(|error| {
-            SystemMemoryOwnerError::capacity_failure("prepared_runtime_quote", error.to_string())
-        })?;
-        let decoder_contract = moss_td_qwen_decoder_contract(&decoder).map_err(|error| {
-            SystemMemoryOwnerError::capacity_failure("prepared_runtime_quote", error.to_string())
-        })?;
-        parse_adaptor_metadata(context.metadata).map_err(|error| {
-            SystemMemoryOwnerError::capacity_failure("prepared_runtime_quote", error.to_string())
-        })?;
+        }
+        let encoder = parse_encoder_metadata(context.metadata).map_err(quote_error)?;
+        let decoder = parse_decoder_metadata(context.metadata).map_err(quote_error)?;
+        let decoder_contract = moss_td_qwen_decoder_contract(&decoder).map_err(quote_error)?;
+        parse_adaptor_metadata(context.metadata).map_err(quote_error)?;
 
         let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(pack_content_id);
         quote.add_structural_bytes(
@@ -90,7 +76,7 @@ impl MossTdPreparedRuntime {
             context.tensor_index,
             Self::encoder_config(encoder),
         )?;
-        Self::add_decoder_host_quote(&mut quote, context, &decoder_contract)?;
+        add_qwen_decoder_prepared_runtime_quote(&mut quote, context, &decoder_contract)?;
         quote.finish()
     }
 
@@ -157,21 +143,19 @@ pub(crate) fn build_moss_td_prepared_runtime(
     preflight: &crate::GgufRuntimeSourcePreflight,
     backend: crate::ggml_runtime::GgmlCpuGraphBackend,
 ) -> Result<MossTdPreparedRuntime, MossTdPreparedRuntimeError> {
-    let encoder_metadata = parse_encoder_metadata(&preflight.metadata).map_err(|error| {
+    fn contract_error(error: impl ToString) -> MossTdPreparedRuntimeError {
         MossTdPreparedRuntimeError::Contract {
             reason: error.to_string(),
         }
-    })?;
-    let adaptor_metadata = parse_adaptor_metadata(&preflight.metadata).map_err(|error| {
-        MossTdPreparedRuntimeError::Contract {
+    }
+    fn decoder_plan_error(error: impl ToString) -> MossTdPreparedRuntimeError {
+        MossTdPreparedRuntimeError::DecoderPlan {
             reason: error.to_string(),
         }
-    })?;
-    let decoder_metadata = parse_decoder_metadata(&preflight.metadata).map_err(|error| {
-        MossTdPreparedRuntimeError::Contract {
-            reason: error.to_string(),
-        }
-    })?;
+    }
+    let encoder_metadata = parse_encoder_metadata(&preflight.metadata).map_err(contract_error)?;
+    let adaptor_metadata = parse_adaptor_metadata(&preflight.metadata).map_err(contract_error)?;
+    let decoder_metadata = parse_decoder_metadata(&preflight.metadata).map_err(contract_error)?;
     let tokenizer = MossTdTokenizer::from_gguf_metadata(&preflight.metadata).map_err(|error| {
         MossTdPreparedRuntimeError::Tokenizer {
             reason: error.to_string(),
@@ -189,17 +173,9 @@ pub(crate) fn build_moss_td_prepared_runtime(
     .map_err(|error| MossTdPreparedRuntimeError::Encoder {
         reason: error.to_string(),
     })?;
-    let contract = moss_td_qwen_decoder_contract(&decoder_metadata).map_err(|error| {
-        MossTdPreparedRuntimeError::DecoderPlan {
-            reason: error.to_string(),
-        }
-    })?;
+    let contract = moss_td_qwen_decoder_contract(&decoder_metadata).map_err(decoder_plan_error)?;
     let decoder_plan =
-        QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(|error| {
-            MossTdPreparedRuntimeError::DecoderPlan {
-                reason: error.to_string(),
-            }
-        })?;
+        QwenWholeDecoderPlan::for_qwen_family(&reader, &contract).map_err(decoder_plan_error)?;
     let QwenDecoderTail {
         logits_head,
         token_embedding,

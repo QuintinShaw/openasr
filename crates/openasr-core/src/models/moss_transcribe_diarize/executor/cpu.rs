@@ -1,16 +1,17 @@
 use super::*;
-use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, Session, SessionPool,
-    SessionRequest, acquire_sealed_pack_weight_residency, is_sealed_store_source,
+    CpuSessionDemand, SealedModelCache, SealedModelTicket, Session, SessionPool, SessionRequest,
+    acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, SystemMemoryMaterialization,
 };
+use crate::models::runtime_memory::{
+    SealedPackBinding, bind_resident_pack, cpu_quote_context, retained_binding_bytes,
+};
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
-type Binding = LoadedModel<PackWeightResidencyHandle>;
 type Error = MossTdExecutorError;
 type Key = (
     MossTdUnifiedRuntimeCacheKey,
@@ -21,7 +22,7 @@ pub(super) type Lease = Session<Key, State>;
 type Prepared = PreparedRuntimeHandle<MossTdPreparedRuntime>;
 
 struct Model {
-    binding: Binding,
+    binding: SealedPackBinding,
     default_prompt_tokens: usize,
     prepared: Prepared,
     adaptor: Arc<MossAdaptorWeights>,
@@ -37,8 +38,8 @@ impl HostNeutralPreparedRuntime for Model {
         context: PreparedRuntimeQuoteContext<'_>,
         id: &str,
     ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
-        let proof =
-            Binding::binding_bytes(context.metadata, context.tensor_index, id).map_err(capacity)?;
+        let proof = SealedPackBinding::binding_bytes(context.metadata, context.tensor_index, id)
+            .map_err(capacity)?;
         let adaptor = MossAdaptorWeights::system_memory_quote(context.tensor_index, id)?;
         let prepared = MossTdPreparedRuntime::system_memory_quote(context, id)?;
         let total = |a: u64, b: u64| {
@@ -57,10 +58,9 @@ impl HostNeutralPreparedRuntime for Model {
 
 impl SystemMemoryMaterialization for Model {
     fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let p = &self.binding.preflight;
         let mut bytes = SystemMemoryCapacity::default();
         bytes.add(
-            Binding::binding_bytes(&p.metadata, &p.tensor_index, p.runtime_source.content_id())?,
+            retained_binding_bytes(&self.binding.preflight)?,
             "MOSS proof",
         )?;
         bytes.add(
@@ -96,10 +96,7 @@ fn load(p: &crate::GgufRuntimeSourcePreflight) -> Result<Model, Error> {
             .map_err(ownership)?;
     Ok(Model {
         default_prompt_tokens,
-        binding: LoadedModel {
-            preflight: p.clone(),
-            weights,
-        },
+        binding: bind_resident_pack(p, weights),
         // The outer model transaction charges all three immutable components.
         prepared: Arc::new(SystemMemoryOwner::without_allocation(prepared)),
         adaptor,
@@ -209,12 +206,7 @@ impl Cache {
         let model = self.models.get_or_try_insert_with(
             &ticket,
             || control.is_canceled(),
-            PreparedRuntimeQuoteContext {
-                model_architecture: request.selected_family.model_architecture,
-                metadata: &p.metadata,
-                tensor_index: &p.tensor_index,
-                backend,
-            },
+            cpu_quote_context(request.selected_family.model_architecture, p),
             || {
                 recheck(&ticket, &p.runtime_source)?;
                 let model = load(p)?;

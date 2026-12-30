@@ -2,7 +2,7 @@
 
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
-    PositionBoundProof, StateBytes, StateDemand, StateKind, TopologyError,
+    PositionBoundProof, StateDemand, StateKind, TopologyError,
 };
 
 use super::encoder_graph::moonshine_encoder_frame_count_for_samples;
@@ -10,6 +10,7 @@ use super::runtime_contract::MoonshineExecutionMetadata;
 use crate::ggml_runtime::GgmlCpuGraphBackend;
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+    GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqStateIds;
 
@@ -19,17 +20,8 @@ pub(crate) const MOONSHINE_DECODER_STATE_IDS: Seq2SeqStateIds = Seq2SeqStateIds 
     self_attention: SELF_KV_STATE_ID,
     cross_attention: CROSS_KV_STATE_ID,
 };
-pub(crate) const MOONSHINE_DECODER_STATE_STREAMS:
-    &[crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract] = &[
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        SELF_KV_STATE_ID,
-        StateKind::SelfAttentionKv,
-    ),
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        CROSS_KV_STATE_ID,
-        StateKind::CrossAttentionKv,
-    ),
-];
+pub(crate) const MOONSHINE_DECODER_STATE_STREAMS: &[Stream] =
+    &Stream::seq2seq(MOONSHINE_DECODER_STATE_IDS);
 
 pub(crate) fn plan_moonshine_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
@@ -38,37 +30,11 @@ pub(crate) fn plan_moonshine_decoder_state(
     let metadata = super::runtime_contract::parse_moonshine_execution_metadata(
         input.preflight.metadata.as_ref(),
     )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family,
-            reason: error.to_string(),
-        },
-    )?;
+    .map_err(planning::metadata_error(family))?;
     let topology =
         MoonshineDecoderStateTopology::for_envelope(metadata, input.envelope, input.backend)
             .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
-    crate::capacity::topology::DecoderStatePlan::build(&topology, input.invocation, input.envelope)
-        .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
-}
-
-fn resident_kv_bytes(
-    metadata: MoonshineExecutionMetadata,
-    positions: usize,
-    sequences: usize,
-    bytes_per_value: usize,
-) -> Result<StateBytes, TopologyError> {
-    let resident = metadata
-        .decoder_layers
-        .checked_mul(2)
-        .and_then(|value| value.checked_mul(metadata.d_model))
-        .and_then(|value| value.checked_mul(positions))
-        .and_then(|value| value.checked_mul(sequences))
-        .and_then(|value| value.checked_mul(bytes_per_value))
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or(TopologyError::ArithmeticOverflow {
-            operation: "moonshine resident KV bytes",
-        })?;
-    Ok(StateBytes { host: 0, resident })
+    input.build_plan(family, &topology)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -88,12 +54,7 @@ impl MoonshineDecoderStateTopology {
         envelope: InvocationEnvelope,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, TopologyError> {
-        if envelope.sample_rate_hz().get() != metadata.sample_rate_hz {
-            return Err(TopologyError::UnsupportedSampleRate {
-                expected_hz: metadata.sample_rate_hz,
-                actual_hz: envelope.sample_rate_hz().get(),
-            });
-        }
+        planning::check_rate(envelope.sample_rate_hz().get(), metadata.sample_rate_hz)?;
         let cross_position_cap = moonshine_encoder_frame_count_for_samples(envelope.max_samples())
             .map_err(|error| TopologyError::Unavailable {
                 reason: format!("moonshine encoder shape is invalid: {error}"),
@@ -116,16 +77,11 @@ impl DecoderStateTopology for MoonshineDecoderStateTopology {
         &self,
         scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let invocation = match scope {
-            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
-            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
-        };
-        if invocation.sample_rate_hz().get() != self.metadata.sample_rate_hz {
-            return Err(TopologyError::UnsupportedSampleRate {
-                expected_hz: self.metadata.sample_rate_hz,
-                actual_hz: invocation.sample_rate_hz().get(),
-            });
-        }
+        let invocation = planning::invocation(scope);
+        planning::check_rate(
+            invocation.sample_rate_hz().get(),
+            self.metadata.sample_rate_hz,
+        )?;
         let cross_frames = moonshine_encoder_frame_count_for_samples(invocation.samples())
             .map_err(|error| TopologyError::Unavailable {
                 reason: format!("moonshine encoder shape is invalid: {error}"),
@@ -135,6 +91,11 @@ impl DecoderStateTopology for MoonshineDecoderStateTopology {
                 reason: "moonshine audio is too short to produce one encoder frame".to_string(),
             });
         }
+        let kv_bytes = planning::resident_kv_bytes(
+            self.metadata.decoder_layers,
+            self.metadata.d_model,
+            "moonshine resident KV bytes",
+        );
         let sequences = invocation.sequences().get() as usize;
         // Moonshine uses a one-token BOS prompt and permits C - 1 generated
         // tokens semantically. The current greedy schedule writes the prompt
@@ -157,8 +118,7 @@ impl DecoderStateTopology for MoonshineDecoderStateTopology {
                 StateKind::SelfAttentionKv,
                 self_kv_positions,
                 self.metadata.decoder_max_context,
-                resident_kv_bytes(
-                    self.metadata,
+                kv_bytes(
                     self_kv_positions,
                     sequences,
                     if self.backend == GgmlCpuGraphBackend::Cpu {
@@ -174,12 +134,7 @@ impl DecoderStateTopology for MoonshineDecoderStateTopology {
                 StateKind::CrossAttentionKv,
                 cross_frames,
                 self.cross_position_cap,
-                resident_kv_bytes(
-                    self.metadata,
-                    cross_frames,
-                    sequences,
-                    std::mem::size_of::<f32>(),
-                )?,
+                kv_bytes(cross_frames, sequences, std::mem::size_of::<f32>())?,
                 PositionBoundProof::Exact,
             )?,
         ])

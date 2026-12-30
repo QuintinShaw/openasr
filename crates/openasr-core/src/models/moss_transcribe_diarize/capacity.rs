@@ -9,11 +9,11 @@
 use crate::capacity::KvGeometry;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
-    PositionBoundProof, StateDemand, StateKind, TopologyError,
-    causal_prefix_positions_with_context_cap,
+    StateDemand, TopologyError,
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+    GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::nn::decoder::LlmKvCacheSpec;
 
@@ -26,13 +26,8 @@ use super::runtime_contract::MossTdEncoderMetadata;
 use super::runtime_contract::{MossTdDecoderMetadata, moss_td_kv_cache_positions};
 
 pub(crate) const MOSS_TD_SELF_KV_STATE_ID: &str = "moss-td.decoder.self_kv";
-pub(crate) const MOSS_TD_DECODER_STATE_STREAMS:
-    &[crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract] = &[
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        MOSS_TD_SELF_KV_STATE_ID,
-        StateKind::SelfAttentionKv,
-    ),
-];
+pub(crate) const MOSS_TD_DECODER_STATE_STREAMS: &[Stream] =
+    &[Stream::self_kv(MOSS_TD_SELF_KV_STATE_ID)];
 
 pub(crate) fn plan_moss_td_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
@@ -46,54 +41,27 @@ pub(super) fn plan_with_prompt_count(
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "moss-transcribe-diarize";
     let metadata = input.preflight.metadata.as_ref();
-    let encoder = super::runtime_contract::parse_encoder_metadata(metadata).map_err(|error| {
-        GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family,
-            reason: error.to_string(),
-        }
-    })?;
-    let decoder = super::runtime_contract::parse_decoder_metadata(metadata).map_err(|error| {
-        GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family,
-            reason: error.to_string(),
-        }
-    })?;
-    let adaptor = super::runtime_contract::parse_adaptor_metadata(metadata).map_err(|error| {
-        GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family,
-            reason: error.to_string(),
-        }
-    })?;
+    let encoder = super::runtime_contract::parse_encoder_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let decoder = super::runtime_contract::parse_decoder_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let adaptor = super::runtime_contract::parse_adaptor_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
     // Phrase bias changes the prompt even when the model generation is identical.
     let fixed_prompt_tokens = if let Some(count) =
         cached_default.filter(|_| input.request_options.phrase_bias.is_none())
     {
         count
     } else {
-        let tokenizer =
-            super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata).map_err(|error| {
-                GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                    family,
-                    reason: error.to_string(),
-                }
-            })?;
+        let tokenizer = super::tokenizer::MossTdTokenizer::from_gguf_metadata(metadata)
+            .map_err(planning::prompt_error(family))?;
         super::decode_prompt::moss_td_fixed_prompt_token_count(
             &tokenizer,
             input.request_options.phrase_bias.as_ref(),
         )
-        .map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?
+        .map_err(planning::prompt_error(family))?
     };
-    let geometry = moss_td_kv_geometry(&decoder);
-    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
-        input.backend,
-        geometry.head_dim,
-    )
-    .to_spec();
+    let spec = input.qwen_kv_spec(moss_td_kv_geometry(&decoder));
     let topology = MossTdDecoderStateTopology::new(
         encoder,
         decoder,
@@ -102,8 +70,7 @@ pub(super) fn plan_with_prompt_count(
         spec,
     )
     .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })?;
-    crate::capacity::topology::DecoderStatePlan::build(&topology, input.invocation, input.envelope)
-        .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
+    input.build_plan(family, &topology)
 }
 
 /// Shipped-pack regression for the fixed ChatML wrapper around the audio span:
@@ -216,8 +183,14 @@ impl MossTdDecoderStateTopology {
         }
         Ok(tokens)
     }
+}
 
-    fn positions(&self, invocation: InvocationShapeInput) -> Result<usize, TopologyError> {
+impl DecoderStateTopology for MossTdDecoderStateTopology {
+    fn demands(
+        &self,
+        scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
+    ) -> Result<Vec<StateDemand>, TopologyError> {
+        let invocation = planning::invocation(scope);
         if invocation.sample_rate_hz().get() as usize != SAMPLE_RATE_HZ {
             return Err(TopologyError::UnsupportedSampleRate {
                 expected_hz: SAMPLE_RATE_HZ as u32,
@@ -229,12 +202,7 @@ impl MossTdDecoderStateTopology {
             .ok_or(TopologyError::ArithmeticOverflow {
                 operation: "moss product invocation sample ceiling",
             })?;
-        if invocation.samples() > max_samples {
-            return Err(TopologyError::InvocationSampleLimitExceeded {
-                required_samples: invocation.samples(),
-                max_samples,
-            });
-        }
+        planning::check_samples(invocation.samples(), max_samples)?;
         let audio_tokens = self.audio_token_count(invocation.samples())?;
         let marker_tokens = Self::marker_tokens(audio_tokens)?;
         let prompt_tokens = self
@@ -254,35 +222,15 @@ impl MossTdDecoderStateTopology {
         .map_err(|error| TopologyError::Unavailable {
             reason: format!("moss generation budget is unavailable: {error}"),
         })?;
-        causal_prefix_positions_with_context_cap(
+        planning::causal_self_kv(
             MOSS_TD_SELF_KV_STATE_ID,
             prompt_tokens,
             generated,
             context_cap,
-        )
-    }
-}
-
-impl DecoderStateTopology for MossTdDecoderStateTopology {
-    fn demands(
-        &self,
-        scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
-    ) -> Result<Vec<StateDemand>, TopologyError> {
-        let invocation = match scope {
-            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
-            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
-        };
-        let positions = self.positions(invocation)?;
-        Ok(vec![StateDemand::from_llm_kv_geometry(
-            MOSS_TD_SELF_KV_STATE_ID,
-            StateKind::SelfAttentionKv,
-            positions,
-            moss_td_kv_cache_positions(self.decoder.max_positions),
             moss_td_kv_geometry(&self.decoder),
             self.kv_spec,
-            invocation.sequences().get() as usize,
-            PositionBoundProof::Exact,
-        )?])
+            invocation,
+        )
     }
 }
 

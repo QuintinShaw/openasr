@@ -42,9 +42,10 @@ use crate::models::incremental_streaming_driver::{
 use crate::models::native_execution_services::session::{
     SessionCheckout, SessionError, SessionPool, SessionPoolLimits,
 };
+use crate::models::runtime_memory::{pool_quote, transaction_error};
 use crate::models::system_memory_owner::{
     AdmittedHostObject, SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+    SystemMemoryOwner,
 };
 
 use super::decoder_graph::{DolphinDecoderConfig, DolphinDecoderRescoreRuntime};
@@ -850,32 +851,23 @@ impl DolphinGgmlExecutor {
         self.weights.get_or_try_insert_with(
             key,
             || {
-                let (peak_bytes, retained_bytes) =
-                    DolphinRuntimeWeights::quoted_system_memory_bytes(
-                        reader.tensor_index(),
-                        false,
-                    )?;
-                let quote = SystemMemoryAllocationQuote::new(
-                    format!("dolphin-runtime-weights:{content_id}"),
-                    peak_bytes,
-                    retained_bytes,
-                )
-                .map_err(|error| error.to_string())?;
-                Ok((retained_bytes, quote))
+                let bytes = DolphinRuntimeWeights::quoted_system_memory_bytes(
+                    reader.tensor_index(),
+                    false,
+                )?;
+                pool_quote(format!("dolphin-runtime-weights:{content_id}"), bytes)
             },
-            |quote| match SystemMemoryOwner::try_allocate_transaction(quote, || {
-                let weights = load_dolphin_runtime_weights_from_pack(reader)
-                    .map_err(|error| format!("dolphin runtime weight load failed: {error}"))?;
-                let retained = weights.retained_system_memory_bytes()?;
-                Ok(SystemMemoryAllocationOutcome::new(
-                    weights, retained, retained,
-                ))
-            }) {
-                Ok(owner) => Ok(Arc::new(owner)),
-                Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-                Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                    Err(error.to_string())
-                }
+            |quote| {
+                SystemMemoryOwner::try_allocate_transaction(quote, || {
+                    let weights = load_dolphin_runtime_weights_from_pack(reader)
+                        .map_err(|error| format!("dolphin runtime weight load failed: {error}"))?;
+                    let retained = weights.retained_system_memory_bytes()?;
+                    Ok(SystemMemoryAllocationOutcome::new(
+                        weights, retained, retained,
+                    ))
+                })
+                .map_err(transaction_error(std::convert::identity))
+                .map(Arc::new)
             },
             || "dolphin runtime weight cache lock is poisoned".to_string(),
         )
@@ -904,9 +896,8 @@ impl DolphinGgmlExecutor {
                     DolphinPreparedRuntime::quote(&quote_weights, &quote_metadata, &content_id)?;
                 Ok((quote.retained_bytes, (quote, weights, metadata)))
             },
-            move |(quote, weights, metadata)| match SystemMemoryOwner::try_allocate_transaction(
-                quote,
-                || {
+            move |(quote, weights, metadata)| {
+                SystemMemoryOwner::try_allocate_transaction(quote, || {
                     let runtime = build_dolphin_prepared_runtime(&weights, &metadata, backend)?;
                     let retained = runtime.retained_system_memory_bytes()?;
                     Ok(SystemMemoryAllocationOutcome::new(
@@ -917,13 +908,8 @@ impl DolphinGgmlExecutor {
                         retained,
                         retained,
                     ))
-                },
-            ) {
-                Ok(owner) => Ok(owner),
-                Err(SystemMemoryAllocationTransactionError::Allocation(error)) => Err(error),
-                Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                    Err(error.to_string())
-                }
+                })
+                .map_err(transaction_error(std::convert::identity))
             },
             |error: SessionError| error.to_string(),
         )
