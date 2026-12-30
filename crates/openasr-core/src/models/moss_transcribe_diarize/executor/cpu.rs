@@ -177,7 +177,6 @@ impl Cache {
         if backend != GgmlCpuGraphBackend::Cpu
             || options.serve_batch.enabled()
             || selection_evidence_requested()
-            || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
         {
             return Ok(None);
         }

@@ -245,7 +245,6 @@ impl CpuSessions {
         let shared = sealed
             && backend == GgmlCpuGraphBackend::Cpu
             && !request.request_options.serve_batch.enabled()
-            && request.request_options.adapter_path.is_none()
             && !selection_evidence_requested();
         let cpu = (shared && offline).then(|| {
             [

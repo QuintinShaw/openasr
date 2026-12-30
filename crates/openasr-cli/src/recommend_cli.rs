@@ -112,7 +112,6 @@ pub(crate) fn file_plan(
             .as_deref()
             .is_some_and(|lang| !lang.eq_ignore_ascii_case("auto"))
         || options.benchmark
-        || options.adapter.is_some()
         || options.diarize
         || options.word_timestamps_mode.is_some()
         || options.task == Some(TranscriptionTask::Translate)

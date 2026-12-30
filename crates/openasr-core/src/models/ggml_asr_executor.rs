@@ -2,7 +2,6 @@ use std::{
     collections::BTreeMap,
     num::NonZeroU32,
     ops::Deref,
-    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -13,7 +12,6 @@ use crate::ggml_runtime::{
     GgufRuntimeSourcePreflight, RequestBackendPreference, install_request_backend_override,
     request_backend_override,
 };
-use crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy;
 use crate::models::native_execution_services::ExecutionLaneKey;
 use crate::{
     GgmlExecutionCapability, GgmlFamilyAdapterDescriptor, GgmlRuntimeSource, LongFormOptions,
@@ -66,21 +64,13 @@ pub struct RuntimeBuildIdentity {
     /// Resolved execution route (family + backend lane) that owns the reusable
     /// graph shape.
     pub route: String,
-    /// Adapter/options fingerprint that changes the lowered graph without
-    /// changing pack bytes (for example an active `.oadp` adapter path).
-    pub options_fingerprint: String,
 }
 
 impl RuntimeBuildIdentity {
-    pub fn new(
-        pack_content_id: impl Into<String>,
-        route: impl Into<String>,
-        options_fingerprint: impl Into<String>,
-    ) -> Self {
+    pub fn new(pack_content_id: impl Into<String>, route: impl Into<String>) -> Self {
         Self {
             pack_content_id: pack_content_id.into(),
             route: route.into(),
-            options_fingerprint: options_fingerprint.into(),
         }
     }
 
@@ -92,21 +82,17 @@ impl RuntimeBuildIdentity {
     pub fn resolve_for_request(
         request_identity: Option<&RuntimeBuildIdentity>,
         route: impl Into<String>,
-        options_fingerprint: impl Into<String>,
         content_id: impl Into<String>,
     ) -> Self {
         let route = route.into();
-        let options_fingerprint = options_fingerprint.into();
         match request_identity {
             Some(identity) => Self {
                 pack_content_id: identity.pack_content_id.clone(),
                 route,
-                options_fingerprint,
             },
             None => Self {
                 pack_content_id: content_id.into(),
                 route,
-                options_fingerprint,
             },
         }
     }
@@ -130,14 +116,9 @@ pub(crate) fn serve_batch_build_identity_for_request(
     backend: crate::ggml_runtime::GgmlCpuGraphBackend,
     runtime_source: &GgmlRuntimeSource,
 ) -> RuntimeBuildIdentity {
-    let options_fingerprint = match options.adapter_path.as_ref() {
-        Some(path) => format!("adapter={}", path.display()),
-        None => "adapter=none".to_string(),
-    };
     RuntimeBuildIdentity::resolve_for_request(
         options.runtime_build_identity.as_ref(),
         format!("{family}:{backend:?}"),
-        options_fingerprint,
         runtime_source.content_id(),
     )
 }
@@ -823,10 +804,6 @@ pub struct GgmlAsrExecutionOptions {
     /// the pack-content resolver supplies one; executors must not substitute a
     /// path-only identity.
     pub runtime_build_identity: Option<RuntimeBuildIdentity>,
-    /// OADP Phase 0: request-level `.oadp` adapter pack path (CLI `--adapter`
-    /// plumbs it here). `None` falls back to the server-side `OPENASR_ADAPTER`
-    /// process environment variable.
-    pub adapter_path: Option<PathBuf>,
 }
 
 impl GgmlAsrExecutionOptions {
@@ -882,7 +859,6 @@ impl GgmlAsrExecutionOptions {
             auto_prefer_cpu_decoder_for_multichunk_metal: false,
             serve_batch: crate::models::serve_batch_env::ServeBatchPolicy::serial(),
             runtime_build_identity: None,
-            adapter_path: None,
         }
     }
 }
@@ -1235,26 +1211,6 @@ pub enum GgmlAsrExecutionError {
         adapter_id: &'static str,
         reason: String,
     },
-    /// OADP Phase 0: an adapter is active (request `--adapter` or the
-    /// server-side `OPENASR_ADAPTER` env var) but the selected family has no
-    /// dynamic adapter support. Fail-closed: an adapter the user asked for is
-    /// never silently ignored.
-    #[error(
-        "an adapter pack is active ('{adapter_path}') but model family '{model_family}' does not \
-         implement an adapter-binding strategy; fail-closed"
-    )]
-    AdapterUnsupportedForFamily {
-        model_family: &'static str,
-        adapter_path: String,
-    },
-    #[error(
-        "adapter binding contract mismatch for family '{model_family}': descriptor declares '{declared}', executor provides '{provided}'"
-    )]
-    AdapterBindingContractMismatch {
-        model_family: &'static str,
-        declared: &'static str,
-        provided: &'static str,
-    },
     /// Typed Exact/preferred device failure from graph backend init. Kept as a
     /// first-class variant so `dispatch_error_to_backend` can surface
     /// `BackendError::ExecutionDevice*` without string recovery.
@@ -1303,9 +1259,6 @@ impl GgmlAsrExecutionError {
 #[allow(private_interfaces)]
 pub trait GgmlAsrExecutor: Send + Sync {
     fn executor_id(&self) -> &'static str;
-    fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
-        GgmlAdapterBindingStrategy::Unsupported
-    }
     fn supports_phrase_bias(&self) -> bool;
     /// Mandatory family-owned persistent-state declaration. There is no
     /// default: onboarding an executor cannot compile until it explicitly
@@ -1409,16 +1362,6 @@ pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
     ) -> OfflineBatching {
         OfflineBatching::Pooled
     }
-    fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
-        GgmlAdapterBindingStrategy::Unsupported
-    }
-    /// Resolve adapter binding after architecture selection.
-    fn adapter_binding_strategy_for(
-        &self,
-        _selected_family: &GgmlFamilyAdapterDescriptor,
-    ) -> Result<GgmlAdapterBindingStrategy, GgmlAsrExecutionError> {
-        Ok(self.adapter_binding_strategy())
-    }
     #[cfg_attr(not(test), allow(dead_code))]
     fn supports_phrase_bias(&self) -> bool;
     fn decoder_state_contract(
@@ -1469,16 +1412,6 @@ impl GgmlAsrExecutorSlot {
         match self {
             Self::OwnedCompatibility(executor) => executor.executor_id(),
             Self::SharedView(executor) => executor.executor_id(),
-        }
-    }
-
-    fn adapter_binding_strategy(
-        &self,
-        selected_family: &GgmlFamilyAdapterDescriptor,
-    ) -> Result<GgmlAdapterBindingStrategy, GgmlAsrExecutionError> {
-        match self {
-            Self::OwnedCompatibility(executor) => Ok(executor.adapter_binding_strategy()),
-            Self::SharedView(executor) => executor.adapter_binding_strategy_for(selected_family),
         }
     }
 
@@ -1548,9 +1481,6 @@ impl GgmlAsrExecutorSlot {
 
 pub trait GgmlAsrStreamingExecutor: Send + Sync {
     fn executor_id(&self) -> &'static str;
-    fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
-        GgmlAdapterBindingStrategy::Unsupported
-    }
     fn start_streaming_session(
         &self,
         request: &GgmlAsrStreamingSessionRequest,
@@ -1721,11 +1651,6 @@ impl GgmlAsrExecutionDispatch {
         );
 
         if let Some(executor) = self.executor_for(&request.selected_family) {
-            ensure_adapter_binding_for_executor(
-                &request.selected_family,
-                executor.adapter_binding_strategy(&request.selected_family)?,
-                request.request_options.adapter_path.as_deref(),
-            )?;
             ensure_dispatch_not_canceled(
                 &request.execution_context,
                 executor.executor_id(),
@@ -1780,11 +1705,6 @@ impl GgmlAsrExecutionDispatch {
         );
 
         if let Some(executor) = self.executor_for(&request.selected_family) {
-            ensure_adapter_binding_for_executor(
-                &request.selected_family,
-                executor.adapter_binding_strategy(&request.selected_family)?,
-                request.request_options.adapter_path.as_deref(),
-            )?;
             ensure_dispatch_not_canceled(
                 &request.execution_context,
                 executor.executor_id(),
@@ -1916,22 +1836,12 @@ impl GgmlAsrExecutionDispatch {
             .streaming_executors_by_adapter_id
             .get(request.selected_family.adapter_id)
         {
-            ensure_adapter_binding_for_executor(
-                &request.selected_family,
-                executor.adapter_binding_strategy(),
-                request.request_options.adapter_path.as_deref(),
-            )?;
             return executor.start_streaming_session(request);
         }
 
         if let Some(executor) = self.streaming_executors_by_capability.get(capability_label(
             request.selected_family.execution_capability,
         )) {
-            ensure_adapter_binding_for_executor(
-                &request.selected_family,
-                executor.adapter_binding_strategy(),
-                request.request_options.adapter_path.as_deref(),
-            )?;
             return executor.start_streaming_session(request);
         }
 
@@ -2063,35 +1973,6 @@ fn ensure_dispatch_not_canceled(
         ));
     }
     Ok(())
-}
-
-/// OADP Phase 0 fail-closed gate: when an adapter is active (request-level
-/// adapter path, falling back to the server-side `OPENASR_ADAPTER` env var),
-/// only families with an implemented LoRA binding contract may execute; the
-/// adapter is then validated against the base pack inside that executor.
-/// Every other family hard-errors instead of silently ignoring the adapter.
-fn ensure_adapter_binding_for_executor(
-    selected_family: &GgmlFamilyAdapterDescriptor,
-    executor_binding: GgmlAdapterBindingStrategy,
-    request_adapter_path: Option<&std::path::Path>,
-) -> Result<(), GgmlAsrExecutionError> {
-    if selected_family.adapter_binding != executor_binding {
-        return Err(GgmlAsrExecutionError::AdapterBindingContractMismatch {
-            model_family: selected_family.model_family,
-            declared: selected_family.adapter_binding.label(),
-            provided: executor_binding.label(),
-        });
-    }
-    let Some(adapter_path) = crate::adapter_pack::active_adapter_path(request_adapter_path) else {
-        return Ok(());
-    };
-    if executor_binding.is_supported() {
-        return Ok(());
-    }
-    Err(GgmlAsrExecutionError::AdapterUnsupportedForFamily {
-        model_family: selected_family.model_family,
-        adapter_path: adapter_path.display().to_string(),
-    })
 }
 
 const fn capability_label(capability: GgmlExecutionCapability) -> &'static str {
@@ -2366,39 +2247,31 @@ mod tests {
     #[test]
     fn runtime_build_identity_separates_same_route_content_replacements() {
         let route = "whisper:metal:base";
-        let options = "adapter=none";
-        let first = RuntimeBuildIdentity::new("verified-content-a", route, options);
-        let replacement = RuntimeBuildIdentity::new("verified-content-b", route, options);
+        let first = RuntimeBuildIdentity::new("verified-content-a", route);
+        let replacement = RuntimeBuildIdentity::new("verified-content-b", route);
         assert_ne!(
             first, replacement,
             "same path/route must not reuse replacement content"
         );
-        assert_ne!(
-            first,
-            RuntimeBuildIdentity::new("verified-content-a", route, "adapter=/tmp/a.oadp"),
-            "adapter/options fingerprint must rebuild the engine"
-        );
-        // Same content id/route/options must always compare equal -- there is
+        // Same content id and route must always compare equal -- there is
         // no generation/epoch field left to make an otherwise-identical
         // identity spuriously distinct (that was the audited bug).
         assert_eq!(
             first,
-            RuntimeBuildIdentity::new("verified-content-a", route, options)
+            RuntimeBuildIdentity::new("verified-content-a", route)
         );
     }
 
     #[test]
     fn runtime_build_identity_resolve_prefers_explicit_request_content_id() {
-        let verified = RuntimeBuildIdentity::new("verified-content-a", "old", "old");
+        let verified = RuntimeBuildIdentity::new("verified-content-a", "old");
         let resolved = RuntimeBuildIdentity::resolve_for_request(
             Some(&verified),
             "whisper:gpu",
-            "adapter=none",
             "sha256:should-not-win",
         );
         assert_eq!(resolved.pack_content_id, "verified-content-a");
         assert_eq!(resolved.route, "whisper:gpu");
-        assert_eq!(resolved.options_fingerprint, "adapter=none");
     }
 
     #[test]
@@ -2544,25 +2417,6 @@ mod tests {
                 model_family: "qwen3-asr",
                 model_architecture: crate::arch::QWEN3_ASR_GGML_ARCHITECTURE_ID,
             }
-        ));
-    }
-
-    #[test]
-    fn supported_adapter_binding_cannot_be_self_certified_by_the_descriptor() {
-        let qwen = builtin_adapter_descriptor(crate::arch::QWEN3_ASR_GGML_ARCHITECTURE_ID);
-        let error = ensure_adapter_binding_for_executor(
-            &qwen,
-            GgmlAdapterBindingStrategy::Unsupported,
-            None,
-        )
-        .expect_err("a supported descriptor requires a matching concrete executor binding");
-        assert!(matches!(
-            error,
-            GgmlAsrExecutionError::AdapterBindingContractMismatch {
-                declared,
-                provided: "unsupported",
-                ..
-            } if declared == GgmlAdapterBindingStrategy::Qwen3AsrLoraV1.label()
         ));
     }
 
@@ -2991,155 +2845,11 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_allows_qwen_lora_and_rejects_unsupported_families() {
-        struct StubExecutor {
-            adapter_binding: GgmlAdapterBindingStrategy,
-        }
-        impl GgmlAsrExecutor for StubExecutor {
-            fn executor_id(&self) -> &'static str {
-                "adapter-gate-stub"
-            }
-
-            fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
-                self.adapter_binding
-            }
-
-            fn supports_phrase_bias(&self) -> bool {
-                true
-            }
-
-            fn decoder_state_contract(
-                &self,
-                _selected_family: &GgmlFamilyAdapterDescriptor,
-            ) -> Result<GgmlAsrDecoderStateContract, GgmlAsrExecutionError> {
-                Ok(GgmlAsrDecoderStateContract::NoPersistentState)
-            }
-
-            fn execute(
-                &self,
-                _request: &GgmlAsrExecutionRequest,
-            ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-                Ok(GgmlAsrExecutionResult {
-                    transcription: Transcription {
-                        truncated_decodes: Vec::new(),
-                        unnamed_speakers: Vec::new(),
-                        text: "qwen-lora".to_string(),
-                        segments: Vec::new(),
-                        longform: None,
-                        language: None,
-                        ..Default::default()
-                    },
-                    carry_context: None,
-                    decode_truncation: None,
-                })
-            }
-        }
-
-        // Qwen has a native LoRA binding contract, so it must reach the
-        // registered executor instead of dying in the family gate.
-        let mut request = request_for_architecture(
-            crate::arch::QWEN3_ASR_GGML_ARCHITECTURE_ID,
-            GgmlAsrBackendPreference::CpuOnly,
-        );
-        request.request_options.adapter_path = Some(PathBuf::from("/tmp/fixture.oadp"));
-        let dispatch = GgmlAsrExecutionDispatch::default()
-            .with_view_executor_for_architecture_capability(
-                request.selected_family.model_architecture,
-                request.selected_family.execution_capability,
-                Arc::new(crate::models::qwen::Qwen3AsrGgmlExecutor::default()),
-            )
-            .with_native_graph_lowering_v1(Arc::new(StubExecutor {
-                adapter_binding: GgmlAdapterBindingStrategy::Qwen3AsrLoraV1,
-            }));
-
-        let result = dispatch
-            .execute(&request)
-            .expect("Qwen adapter request must reach its executor");
-        assert_eq!(result.transcription.text, "qwen-lora");
-
-        let mut unsupported_whisper_request = whisper_request(GgmlAsrBackendPreference::CpuOnly);
-        unsupported_whisper_request.request_options.adapter_path =
-            Some(PathBuf::from("/tmp/fixture.oadp"));
-        let unsupported_dispatch = GgmlAsrExecutionDispatch::default().with_executor_for_adapter(
-            WHISPER_GGML_ADAPTER_ID,
-            Arc::new(StubExecutor {
-                adapter_binding: GgmlAdapterBindingStrategy::Unsupported,
-            }),
-        );
-        let error = unsupported_dispatch
-            .execute(&unsupported_whisper_request)
-            .expect_err("unsupported family must fail closed before execution");
-        assert!(matches!(
-            error,
-            GgmlAsrExecutionError::AdapterUnsupportedForFamily {
-                model_family: "whisper",
-                ..
-            }
-        ));
-
-        // The same adapter on the moonshine family passes the descriptor gate:
-        // with no moonshine executor registered it must reach executor lookup
-        // and fail with ExecutorUnavailable, NOT AdapterUnsupportedForFamily.
-        let mut moonshine_request = request_for_architecture(
-            crate::arch::MOONSHINE_GGML_ARCHITECTURE_ID,
-            GgmlAsrBackendPreference::CpuOnly,
-        );
-        moonshine_request.request_options.adapter_path = Some(PathBuf::from("/tmp/fixture.oadp"));
-        let error = GgmlAsrExecutionDispatch::default()
-            .execute(&moonshine_request)
-            .expect_err("no moonshine executor registered");
-        assert!(matches!(
-            error,
-            GgmlAsrExecutionError::ExecutorUnavailable { .. }
-        ));
-    }
-
-    #[test]
-    fn streaming_dispatch_fails_closed_when_adapter_is_active_for_non_lora_family() {
-        struct StubStreamingExecutor;
-        impl GgmlAsrStreamingExecutor for StubStreamingExecutor {
-            fn executor_id(&self) -> &'static str {
-                "non-lora-streaming-stub"
-            }
-
-            fn start_streaming_session(
-                &self,
-                _request: &GgmlAsrStreamingSessionRequest,
-            ) -> Result<Box<dyn crate::NativeAsrSession>, GgmlAsrExecutionError> {
-                unreachable!("the adapter gate must reject before session construction")
-            }
-        }
-
-        let mut request = whisper_streaming_request(GgmlAsrBackendPreference::Auto);
-        request.request_options.adapter_path = Some(PathBuf::from("/tmp/fixture.oadp"));
-        let dispatch = GgmlAsrExecutionDispatch::default().with_streaming_executor_for_adapter(
-            WHISPER_GGML_ADAPTER_ID,
-            Arc::new(StubStreamingExecutor),
-        );
-
-        let error = match dispatch.start_streaming_session(&request) {
-            Ok(_) => panic!("adapter on a non-LoRA family must fail closed"),
-            Err(error) => error,
-        };
-        assert!(matches!(
-            error,
-            GgmlAsrExecutionError::AdapterUnsupportedForFamily {
-                model_family: "whisper",
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn dispatch_falls_back_to_capability_executor() {
         struct StubExecutor;
         impl GgmlAsrExecutor for StubExecutor {
             fn executor_id(&self) -> &'static str {
                 "native-graph-lowering-stub"
-            }
-
-            fn adapter_binding_strategy(&self) -> GgmlAdapterBindingStrategy {
-                GgmlAdapterBindingStrategy::Qwen3AsrLoraV1
             }
 
             fn supports_phrase_bias(&self) -> bool {

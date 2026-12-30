@@ -291,7 +291,6 @@ fn cohere_cpu_session_pack(
 fn cohere_unified_runtime_enabled(
     allow_unified_runtime: bool,
     resolved_runtime: ResolvedFamilyRuntimeInput,
-    adapter_active: bool,
     serve_batch_active: bool,
 ) -> bool {
     // The request boundary owns the immutable output/reuse decision. Cohere's
@@ -300,7 +299,6 @@ fn cohere_unified_runtime_enabled(
     // same selected GPU without reintroducing provider, scheduler, or
     // placement-derived authorization.
     allow_unified_runtime
-        && !adapter_active
         && !serve_batch_active
         && resolved_runtime.backend() == GgmlCpuGraphBackend::Gpu
         && resolved_runtime.output_plan() != GgmlDecodeOutputPlan::NativeFirstMaxToken
@@ -439,7 +437,6 @@ impl CohereTranscribeGgmlExecutor {
         let cpu_demand = (allow_unified_runtime
             && backend == GgmlCpuGraphBackend::Cpu
             && !request.request_options.serve_batch.enabled()
-            && request.request_options.adapter_path.is_none()
             && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::FreshGraph
             && cohere_cpu_session_pack(
                 preflight.metadata().get_string("openasr.model.id"),
@@ -616,7 +613,6 @@ impl CohereTranscribeGgmlExecutor {
         } else if cohere_unified_runtime_enabled(
             allow_unified_runtime,
             resolved_runtime,
-            request.request_options.adapter_path.is_some(),
             serve_batch_active,
         ) {
             Some(self.checkout_unified_gpu_runtime(
@@ -1725,24 +1721,8 @@ mod tests {
         );
 
         for consumers in [
-            decode_logits_consumers_for_request(
-                COHERE_TRANSCRIBE_GGML_ADAPTER_ID,
-                true,
-                false,
-                false,
-            ),
-            decode_logits_consumers_for_request(
-                COHERE_TRANSCRIBE_GGML_ADAPTER_ID,
-                false,
-                true,
-                false,
-            ),
-            decode_logits_consumers_for_request(
-                COHERE_TRANSCRIBE_GGML_ADAPTER_ID,
-                false,
-                false,
-                true,
-            ),
+            decode_logits_consumers_for_request(COHERE_TRANSCRIBE_GGML_ADAPTER_ID, true, false),
+            decode_logits_consumers_for_request(COHERE_TRANSCRIBE_GGML_ADAPTER_ID, false, true),
             GgmlDecodeLogitsConsumers::none().with_debug_logits(true),
             GgmlDecodeLogitsConsumers::none().with_suppression(true),
         ] {
@@ -2035,12 +2015,6 @@ mod tests {
                 with_cohere_cpu_candidate(&request, || executor.execute_streaming(&request))
                     .expect("legacy decode");
             assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
-            request.request_options.adapter_path = Some("unsupported.oadp".into());
-            let adapter = with_cohere_cpu_candidate(&request, || executor.execute_view(&request))
-                .expect("unchanged adapter fallback at the model boundary");
-            assert_eq!(executor.cpu_sessions.usage_for_test().0, 0);
-            assert_eq!(adapter.transcription, legacy.transcription);
-            request.request_options.adapter_path = None;
             request.request_options.serve_batch = ServeBatchPolicy {
                 max_native_sessions: 2,
             };

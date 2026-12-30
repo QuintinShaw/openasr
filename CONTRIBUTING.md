@@ -160,7 +160,7 @@ repository history:
 
 - `<type>`: one of `feat`, `fix`, `refactor`, `perf`, `test`, `docs`, `ci`, `chore`.
 - `<scope>`: the affected module — e.g. `core`, `qwen`, `server`, `pull`, `catalog`,
-  `ggml`, `oadp`, `windows`. Omit only for truly cross-cutting changes.
+  `ggml`, `windows`. Omit only for truly cross-cutting changes.
 - Reference the PR or issue number, e.g. `fix(qwen): default native-GQA off on the
   discrete-GPU lane (#220)`.
 - Use **ASCII punctuation** in titles (`-` not `—`, `->` not `→`, `...` not `…`).

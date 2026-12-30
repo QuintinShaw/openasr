@@ -3615,7 +3615,6 @@ impl IntoResponse for ApiError {
                     | openasr_core::BackendError::DiarizeSpeakersRequiresDiarization
                     | openasr_core::BackendError::SpeakerEmbeddingsRequireDiarization
                     | openasr_core::BackendError::PhraseBiasNotSupported { .. }
-                    | openasr_core::BackendError::AdapterNotSupported { .. }
                     | openasr_core::BackendError::PhraseBiasUnsupportedByModel { .. }
                     | openasr_core::BackendError::RequestOptionUnsupportedByModel { .. }
                     | openasr_core::BackendError::NativeUnsupportedInputFormat { .. }

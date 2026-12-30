@@ -514,7 +514,6 @@ async fn run() -> Result<()> {
             no_punctuate,
             word_timestamps,
             model_pack,
-            adapter,
             output,
             continue_on_error,
             jobs,
@@ -540,7 +539,6 @@ async fn run() -> Result<()> {
                     punctuate: !no_punctuate,
                     word_timestamps_mode: word_timestamps,
                     model_pack: model_pack.as_deref(),
-                    adapter: adapter.as_deref(),
                     output: output.as_deref(),
                     continue_on_error,
                     jobs,
@@ -1519,7 +1517,6 @@ fn transcribe(
     if options.benchmark
         && (separate
             || options.word_timestamps_mode.is_some()
-            || options.adapter.is_some()
             || options.rumble != openasr_core::RumbleOptions::default()
             || options.language.is_some()
             || options.task.is_some()
@@ -1527,7 +1524,7 @@ fn transcribe(
     {
         return Err(consent::CliExit::new(
             consent::ExitCode::InputError,
-            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --adapter, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
+            "--benchmark measures plain transcription timing; remove --diarize, --anonymous-diarize, --word-timestamps, --hotword, --digits, --filler, --verbatim, --language, and --task.".to_string(),
         )
         .into());
     }
@@ -1538,7 +1535,6 @@ fn transcribe(
     let automatic = if backend == BackendKind::Native
         && options.model.is_none()
         && options.model_pack.is_none()
-        && options.adapter.is_none()
         && options.task != Some(openasr_core::TranscriptionTask::Translate)
         && options.phrase_bias.hotwords.is_empty()
         && openasr_core::default_selection::current_default_model(&home)?.is_none()
@@ -1600,14 +1596,10 @@ fn transcribe(
     }
     let phrase_bias = phrase_bias_options_from_cli(&options.phrase_bias)?;
     let batch_output = if per_file_output {
-        if options.word_timestamps_mode.is_some()
-            || options.adapter.is_some()
-            || phrase_bias.is_some()
-        {
+        if options.word_timestamps_mode.is_some() || phrase_bias.is_some() {
             return Err(consent::CliExit::new(
                 consent::ExitCode::InputError,
-                "--word-timestamps, --adapter, and --hotword apply to a single input only."
-                    .to_string(),
+                "--word-timestamps and --hotword apply to a single input only.".to_string(),
             )
             .into());
         }
@@ -1763,11 +1755,6 @@ fn transcribe(
         )
         .with_source_container(prepared.original().extension.clone())
         .with_model_pack_path(prepared_run.model_source.model_pack_path)
-        // OADP Phase 0: the adapter rides the request options into the native
-        // executor (the OPENASR_ADAPTER env var stays a server-side surface;
-        // mutating the process env here would race the tokio workers). The
-        // mock backend rejects adapters instead of silently ignoring them.
-        .with_adapter_path(options.adapter.map(Path::to_path_buf))
         .with_rumble(options.rumble)
         .with_language(options.language.clone())
         .with_task(options.task)

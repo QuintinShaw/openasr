@@ -112,8 +112,6 @@ pub(super) fn eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
         && !request.request_options.serve_batch.enabled()
         && !selection_evidence_requested()
         && qualified_source(&request.runtime_source_preflight().runtime_source).is_some()
-        && crate::adapter_pack::active_adapter_path(request.request_options.adapter_path.as_deref())
-            .is_none()
         && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
             backend,
             encoder_graph_config(backend),

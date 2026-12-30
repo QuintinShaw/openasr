@@ -508,9 +508,6 @@ pub(super) fn run_native_transcription_impl(
     } else {
         selected_family.word_timestamp_source
     };
-    // OADP Phase 0: the request-level adapter path rides the execution options
-    // down to the family executor (env stays the server-side fallback).
-    request_options.adapter_path = request.adapter_path.clone();
     // Only the in-decoder path consumes this flag; the external
     // VAD + speaker-embedder pass runs separately. `SpeakerPlan` already made
     // the two mutually exclusive, and this is where that decision reaches the

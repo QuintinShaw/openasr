@@ -1012,11 +1012,7 @@ mod tests {
         );
         let direct = WhisperServeBatchEngineKey {
             file: crate::StrongFileIdentity::test_fixture(1),
-            build_identity: crate::RuntimeBuildIdentity::new(
-                "test-pack",
-                "whisper:test",
-                "adapter=none",
-            ),
+            build_identity: crate::RuntimeBuildIdentity::new("test-pack", "whisper:test"),
             lane: lane.clone(),
             resident_self_positions: 448,
             resident_cross_positions: 1500,
@@ -1064,11 +1060,7 @@ mod tests {
         );
         let engine_key = |_plan: GgmlDecodeOutputPlan| WhisperServeBatchEngineKey {
             file: crate::StrongFileIdentity::test_fixture(1),
-            build_identity: crate::RuntimeBuildIdentity::new(
-                "test-pack",
-                "whisper:test",
-                "adapter=none",
-            ),
+            build_identity: crate::RuntimeBuildIdentity::new("test-pack", "whisper:test"),
             lane: lane.clone(),
             resident_self_positions: 448,
             resident_cross_positions: 1500,
@@ -1312,7 +1304,6 @@ mod tests {
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
                 "whisper:test",
-                "adapter=none",
                 runtime_source.content_id(),
             ),
             runtime_preflight,

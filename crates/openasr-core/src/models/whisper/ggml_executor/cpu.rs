@@ -133,7 +133,6 @@ impl Cache {
         if backend != GgmlCpuGraphBackend::Cpu
             || options.serve_batch.enabled()
             || options.word_timestamps
-            || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
             || selection_evidence_requested()
             || super::super::execution_policy::parallel_static_overridden()
             || crate::models::native_execution_services::session::SessionRequest::cpu_stages(

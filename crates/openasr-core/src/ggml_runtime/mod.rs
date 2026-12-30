@@ -132,10 +132,6 @@ pub use gguf_metadata::{
     GgufMetadata, GgufMetadataReadError, GgufMetadataValue, read_gguf_metadata,
     read_gguf_metadata_from_runtime_source,
 };
-pub(crate) use gguf_metadata::{
-    bounded_gguf_parser_payload_wire_multiplier, bounded_gguf_parser_structural_bytes,
-    read_gguf_metadata_from_runtime_source_with_limits,
-};
 pub use gguf_tensor_data::{
     GgufHostTensorPayload, GgufOwnedWeightTensorPayload, GgufTensorDataReadError,
     GgufTensorDataReader, GgufWeightTensorElementType, GgufWeightTensorPayload,
@@ -145,7 +141,6 @@ pub(crate) use gguf_tensor_data::{
 };
 #[cfg(test)]
 pub(crate) use gguf_tensor_index::GgufTensorIndexSnapshot;
-pub(crate) use gguf_tensor_index::read_gguf_tensor_index_from_runtime_source_with_limits;
 pub use gguf_tensor_index::{
     GgufTensorAccessRecord, GgufTensorIndex, GgufTensorIndexReadError, GgufTensorMetadata,
     read_gguf_tensor_index, read_gguf_tensor_index_from_runtime_source,

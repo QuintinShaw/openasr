@@ -30,7 +30,6 @@ pub(super) fn classify_backend_error_for_failure_log(error: &BackendError) -> Fa
         | BackendError::DiarizeSpeakersRequiresDiarization
         | BackendError::SpeakerEmbeddingsRequireDiarization
         | BackendError::PhraseBiasNotSupported { .. }
-        | BackendError::AdapterNotSupported { .. }
         | BackendError::PhraseBiasUnsupportedByModel { .. }
         | BackendError::RequestOptionUnsupportedByModel { .. }
         | BackendError::WordTimestampAlignmentRequiresWordTimestamps

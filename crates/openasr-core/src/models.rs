@@ -37,7 +37,6 @@ pub(crate) mod incremental_streaming_driver;
 pub(crate) mod kaldi_fbank;
 pub(crate) mod language;
 pub(crate) mod local_source_import;
-pub(crate) mod lora_adapter;
 pub(crate) mod mapped_token_embedding;
 pub(crate) mod mimo_asr;
 pub mod moonshine;

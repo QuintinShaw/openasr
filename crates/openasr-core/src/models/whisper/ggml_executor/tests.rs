@@ -1914,7 +1914,6 @@ fn build_whisper_carry_prompt_token_ids_keeps_last_longform_tail() {
         auto_prefer_cpu_decoder_for_multichunk_metal: false,
         serve_batch: crate::models::serve_batch_env::ServeBatchPolicy::serial(),
         runtime_build_identity: None,
-        adapter_path: None,
     };
 
     let carry_prompt_token_ids =

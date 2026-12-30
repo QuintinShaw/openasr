@@ -82,7 +82,6 @@ pub(super) fn eligible(request: &GgmlAsrExecutionViewRequest<'_>, sealed: bool) 
     sealed
         && request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu
         && !request.request_options.serve_batch.enabled()
-        && request.request_options.adapter_path.is_none()
         && !selection_evidence_requested()
         && request.verified_pack.model_architecture() == S2T_GGML_ARCHITECTURE_ID
 }

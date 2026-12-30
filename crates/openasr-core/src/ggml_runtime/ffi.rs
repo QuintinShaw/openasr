@@ -1220,12 +1220,6 @@ unsafe extern "C" {
         limits: GgufParseLimits,
         error: *mut c_int,
     ) -> GgufContextRaw;
-    pub(crate) fn gguf_bounded_parser_structural_bytes(
-        n_kv: u64,
-        n_tensors: u64,
-        result: *mut usize,
-    ) -> bool;
-    pub(crate) fn gguf_bounded_parser_payload_wire_multiplier() -> usize;
     pub(crate) fn gguf_free(ctx: GgufContextRaw);
     pub(crate) fn gguf_get_n_kv(ctx: *const c_void) -> i64;
     pub(crate) fn gguf_get_key(ctx: *const c_void, key_id: i64) -> *const c_char;

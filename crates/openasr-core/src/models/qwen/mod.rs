@@ -21,7 +21,6 @@ mod ggml_executor;
 mod graph_config;
 mod greedy_decode;
 mod llm_prefill;
-pub(crate) mod lora;
 mod package_import;
 mod prepared_runtime;
 pub(crate) mod rumble;

@@ -35,7 +35,6 @@ use crate::{Segment, Transcription};
 use super::encoder_graph::MoonshineEncoderOutput;
 #[cfg(test)]
 use super::graph_config::moonshine_decoder_graph_config;
-use super::lora::{LoraSlot, MoonshineLoraAdapter, new_lora_slot_tensors};
 use super::runtime_contract::MoonshineExecutionMetadata;
 use super::tokenizer::MoonshineTokenizer;
 use super::weights::{MoonshineDecoderLayerWeights, MoonshineDecoderWeights, MoonshineWeight};
@@ -58,8 +57,6 @@ const MOONSHINE_DECODER_REUSE_GRAPH_NODES: usize = 4_096;
 enum RuntimeWeightSource<'a> {
     Verified(&'a GgufRuntimeSourcePreflight),
     Reused(GgmlLoadedWeightContext, &'a GgufRuntimeSourcePreflight),
-    #[cfg(test)]
-    Synthetic,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -235,20 +232,6 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
 /// [`PhraseBiasTokenEncoder`] supertrait it already implements.
 impl BuiltinSeq2SeqDecodePolicyTokenSource for MoonshineTokenizer {}
 
-#[derive(Default, Clone, Copy)]
-struct MoonshineDecoderLayerLora {
-    attn_q: Option<LoraSlot>,
-    attn_k: Option<LoraSlot>,
-    attn_v: Option<LoraSlot>,
-    attn_o: Option<LoraSlot>,
-    cross_q: Option<LoraSlot>,
-    cross_k: Option<LoraSlot>,
-    cross_v: Option<LoraSlot>,
-    cross_o: Option<LoraSlot>,
-    ffn_up: Option<LoraSlot>,
-    ffn_down: Option<LoraSlot>,
-}
-
 struct MoonshineDecoderLayerRuntime {
     attn_norm: GgmlStaticTensor,
     attn_q: GgmlLoadedTensor,
@@ -265,31 +248,7 @@ struct MoonshineDecoderLayerRuntime {
     ffn_up_bias: GgmlStaticTensor,
     ffn_down: GgmlLoadedTensor,
     ffn_down_bias: GgmlStaticTensor,
-    lora: MoonshineDecoderLayerLora,
 }
-
-/// Allocate (but do not yet upload) arena tensors for one optional LoRA
-/// target; payload uploads are deferred until all arena tensors exist.
-fn new_lora_slot<'adapter>(
-    arena: &GgmlStaticTensorArena,
-    adapter: Option<&'adapter MoonshineLoraAdapter>,
-    base_tensor_name: &str,
-    pending_uploads: &mut Vec<(GgmlStaticTensor, &'adapter [f32], &'static str)>,
-) -> Result<Option<LoraSlot>, MoonshineDecoderGraphError> {
-    let Some(target) = adapter.and_then(|adapter| adapter.target(base_tensor_name)) else {
-        return Ok(None);
-    };
-    let slot = new_lora_slot_tensors(arena, target, "dec_lora_a", "dec_lora_b")
-        .map_err(build_err("dec_lora_alloc"))?;
-    pending_uploads.push((slot.a, target.a_values.as_slice(), "dec_lora_a"));
-    pending_uploads.push((
-        slot.b_scaled,
-        target.b_scaled_values.as_slice(),
-        "dec_lora_b",
-    ));
-    Ok(Some(slot))
-}
-
 struct MoonshineCrossLayerRuntime {
     key: GgmlStaticTensor,
     value: GgmlStaticTensor,
@@ -324,7 +283,7 @@ pub(crate) struct MoonshineDecoderGraphRuntime {
     serial_cpu_kv: bool,
     // Owns the mmap'd pack backing every zero-copy GgmlLoadedTensor handle.
     #[allow(dead_code)]
-    loaded_weights: Option<GgmlLoadedWeightContext>,
+    loaded_weights: GgmlLoadedWeightContext,
     runner: GgmlCpuGraphRunner,
     arena: GgmlStaticTensorArena,
     embedding: TiedEmbedding,
@@ -494,12 +453,10 @@ impl MoonshineDecoderGraphRuntime {
     pub(crate) fn new(
         input: MoonshineDecoderRuntimeInput<'_>,
         runtime_preflight: &GgufRuntimeSourcePreflight,
-        adapter: Option<&MoonshineLoraAdapter>,
     ) -> Result<Self, MoonshineDecoderGraphError> {
         Self::new_with_greedy_step_output_mode(
             input,
             runtime_preflight,
-            adapter,
             DeviceGreedyStepOutputMode::FullLogits,
         )
     }
@@ -507,7 +464,6 @@ impl MoonshineDecoderGraphRuntime {
     pub(crate) fn new_with_greedy_step_output_mode(
         input: MoonshineDecoderRuntimeInput<'_>,
         runtime_preflight: &GgufRuntimeSourcePreflight,
-        adapter: Option<&MoonshineLoraAdapter>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<Self, MoonshineDecoderGraphError> {
         Self::new_with_n_seq_and_runtime_config(
@@ -519,7 +475,6 @@ impl MoonshineDecoderGraphRuntime {
             input.reuse_mode,
             runtime_preflight,
             1,
-            adapter,
             greedy_step_output_mode,
         )
     }
@@ -527,7 +482,6 @@ impl MoonshineDecoderGraphRuntime {
     pub(crate) fn new_with_shared_pack_weights(
         input: MoonshineDecoderRuntimeInput<'_>,
         runtime_preflight: &GgufRuntimeSourcePreflight,
-        adapter: Option<&MoonshineLoraAdapter>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
         shared_weights: GgmlLoadedWeightContext,
     ) -> Result<Self, MoonshineDecoderGraphError> {
@@ -540,28 +494,7 @@ impl MoonshineDecoderGraphRuntime {
             input.reuse_mode,
             RuntimeWeightSource::Reused(shared_weights, runtime_preflight),
             1,
-            adapter,
             greedy_step_output_mode,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn new_synthetic(
-        input: MoonshineDecoderRuntimeInput<'_>,
-        adapter: Option<&MoonshineLoraAdapter>,
-    ) -> Result<Self, MoonshineDecoderGraphError> {
-        Self::new_with_n_seq_impl(
-            input.decoder_weights,
-            input.metadata,
-            input.decoder_state,
-            input.backend,
-            input.graph_config,
-            input.reuse_mode,
-            RuntimeWeightSource::Synthetic,
-            1,
-            adapter,
-            DeviceGreedyStepOutputMode::FullLogits,
         )
     }
 
@@ -574,7 +507,6 @@ impl MoonshineDecoderGraphRuntime {
         backend: GgmlCpuGraphBackend,
         runtime_preflight: &GgufRuntimeSourcePreflight,
         n_seq: usize,
-        adapter: Option<&MoonshineLoraAdapter>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<Self, MoonshineDecoderGraphError> {
         Self::new_with_n_seq_and_runtime_config(
@@ -586,7 +518,6 @@ impl MoonshineDecoderGraphRuntime {
             GgmlDecodeReuseMode::ReusableGraph,
             runtime_preflight,
             n_seq,
-            adapter,
             greedy_step_output_mode,
         )
     }
@@ -601,7 +532,6 @@ impl MoonshineDecoderGraphRuntime {
         reuse_mode: GgmlDecodeReuseMode,
         runtime_preflight: &GgufRuntimeSourcePreflight,
         n_seq: usize,
-        adapter: Option<&MoonshineLoraAdapter>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<Self, MoonshineDecoderGraphError> {
         Self::new_with_n_seq_impl(
@@ -613,32 +543,7 @@ impl MoonshineDecoderGraphRuntime {
             reuse_mode,
             RuntimeWeightSource::Verified(runtime_preflight),
             n_seq,
-            adapter,
             greedy_step_output_mode,
-        )
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn new_with_n_seq_synthetic(
-        decoder_weights: &MoonshineDecoderWeights,
-        metadata: MoonshineExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        backend: GgmlCpuGraphBackend,
-        n_seq: usize,
-        adapter: Option<&MoonshineLoraAdapter>,
-    ) -> Result<Self, MoonshineDecoderGraphError> {
-        Self::new_with_n_seq_impl(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            backend,
-            moonshine_decoder_graph_config(backend, None),
-            GgmlDecodeReuseMode::ReusableGraph,
-            RuntimeWeightSource::Synthetic,
-            n_seq,
-            adapter,
-            DeviceGreedyStepOutputMode::FullLogits,
         )
     }
 
@@ -652,7 +557,6 @@ impl MoonshineDecoderGraphRuntime {
         reuse_mode: GgmlDecodeReuseMode,
         runtime_source: RuntimeWeightSource<'_>,
         n_seq: usize,
-        adapter: Option<&MoonshineLoraAdapter>,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
     ) -> Result<Self, MoonshineDecoderGraphError> {
         decoder_state
@@ -697,55 +601,23 @@ impl MoonshineDecoderGraphRuntime {
         // binding is mandatory. Only CPU consumes a mapped embedding directly.
         let (loaded_weights, preflight) = match runtime_source {
             RuntimeWeightSource::Verified(preflight) => (
-                Some(
-                    runner
-                        .load_gguf_weight_context_from_preflight(preflight)
-                        .map_err(build_err("load_gguf_weight_context"))?,
-                ),
-                Some(preflight),
+                runner
+                    .load_gguf_weight_context_from_preflight(preflight)
+                    .map_err(build_err("load_gguf_weight_context"))?,
+                preflight,
             ),
-            RuntimeWeightSource::Reused(shared, preflight) => (Some(shared), Some(preflight)),
-            #[cfg(test)]
-            RuntimeWeightSource::Synthetic => (None, None),
+            RuntimeWeightSource::Reused(shared, preflight) => (shared, preflight),
         };
         let bind_linear = |weight: &MoonshineWeight| {
             weight
-                .bind_linear(loaded_weights.as_ref())
+                .bind_linear(Some(&loaded_weights))
                 .map_err(|reason| MoonshineDecoderGraphError::GraphExecutionFailed { reason })
         };
-        let lora_target_count = adapter
-            .map(|adapter| {
-                decoder_weights
-                    .layers
-                    .iter()
-                    .flat_map(|layer| {
-                        [
-                            layer.attn_q.name.as_str(),
-                            layer.attn_k.name.as_str(),
-                            layer.attn_v.name.as_str(),
-                            layer.attn_o.name.as_str(),
-                            layer.cross_q.name.as_str(),
-                            layer.cross_k.name.as_str(),
-                            layer.cross_v.name.as_str(),
-                            layer.cross_o.name.as_str(),
-                            layer.ffn_up.name.as_str(),
-                            layer.ffn_down.name.as_str(),
-                        ]
-                    })
-                    .filter(|name| adapter.target(name).is_some())
-                    .count()
-            })
-            .unwrap_or(0);
         let arena_tensor_count = decoder_weights
             .layers
             .len()
             .checked_mul(7)
             .and_then(|count| count.checked_add(2))
-            .and_then(|count| {
-                lora_target_count
-                    .checked_mul(2)
-                    .and_then(|lora| count.checked_add(lora))
-            })
             .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
         let mut arena = runner
             .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(
@@ -754,28 +626,23 @@ impl MoonshineDecoderGraphRuntime {
             .map_err(build_err("static_tensor_arena"))?;
 
         let weight = &decoder_weights.embedding;
-        let pack_embedding =
-            preflight.filter(|source| super::weights::pack_f32_embedding(&source.tensor_index));
-        let session_q8 = weight.values.is_empty()
-            && preflight
-                .is_some_and(|source| super::weights::pack_q8_embedding(&source.tensor_index));
-        let embedding = if (pack_embedding.is_some() || session_q8)
+        let pack_embedding = super::weights::pack_f32_embedding(&preflight.tensor_index);
+        let session_q8 =
+            weight.values.is_empty() && super::weights::pack_q8_embedding(&preflight.tensor_index);
+        let embedding = if (pack_embedding || session_q8)
             && backend == GgmlCpuGraphBackend::Cpu
             && runner.backend_kind() == GgmlCpuGraphBackend::Cpu
         {
             let tensor = loaded_weights
-                .as_ref()
-                .and_then(|ctx| {
-                    ctx.tensor_with_layout(
-                        &weight.name,
-                        if session_q8 {
-                            crate::ggml_runtime::GGML_TYPE_Q8_0
-                        } else {
-                            crate::ggml_runtime::GGML_TYPE_F32
-                        },
-                        &[metadata.d_model as u64, metadata.vocab_size as u64],
-                    )
-                })
+                .tensor_with_layout(
+                    &weight.name,
+                    if session_q8 {
+                        crate::ggml_runtime::GGML_TYPE_Q8_0
+                    } else {
+                        crate::ggml_runtime::GGML_TYPE_F32
+                    },
+                    &[metadata.d_model as u64, metadata.vocab_size as u64],
+                )
                 .ok_or_else(|| MoonshineDecoderGraphError::GraphExecutionFailed {
                     reason: "missing or incompatible tied embedding".to_string(),
                 })?;
@@ -791,70 +658,7 @@ impl MoonshineDecoderGraphRuntime {
             && runner.backend_kind() == GgmlCpuGraphBackend::Cpu
             && n_seq == 1;
         let mut cross_layers = Vec::with_capacity(decoder_weights.layers.len());
-        let mut pending_lora_uploads = Vec::new();
         for layer in &decoder_weights.layers {
-            let lora = MoonshineDecoderLayerLora {
-                attn_q: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.attn_q.name,
-                    &mut pending_lora_uploads,
-                )?,
-                attn_k: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.attn_k.name,
-                    &mut pending_lora_uploads,
-                )?,
-                attn_v: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.attn_v.name,
-                    &mut pending_lora_uploads,
-                )?,
-                attn_o: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.attn_o.name,
-                    &mut pending_lora_uploads,
-                )?,
-                cross_q: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.cross_q.name,
-                    &mut pending_lora_uploads,
-                )?,
-                cross_k: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.cross_k.name,
-                    &mut pending_lora_uploads,
-                )?,
-                cross_v: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.cross_v.name,
-                    &mut pending_lora_uploads,
-                )?,
-                cross_o: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.cross_o.name,
-                    &mut pending_lora_uploads,
-                )?,
-                ffn_up: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.ffn_up.name,
-                    &mut pending_lora_uploads,
-                )?,
-                ffn_down: new_lora_slot(
-                    &arena,
-                    adapter,
-                    &layer.ffn_down.name,
-                    &mut pending_lora_uploads,
-                )?,
-            };
             layers.push(MoonshineDecoderLayerRuntime {
                 attn_norm: new_vector(&arena, layer.attn_norm.len(), "dec_attn_norm")?,
                 attn_q: bind_linear(&layer.attn_q)?,
@@ -871,7 +675,6 @@ impl MoonshineDecoderGraphRuntime {
                 ffn_up_bias: new_vector(&arena, layer.ffn_up_bias.len(), "dec_ffn_up_b")?,
                 ffn_down: bind_linear(&layer.ffn_down)?,
                 ffn_down_bias: new_vector(&arena, layer.ffn_down_bias.len(), "dec_ffn_down_b")?,
-                lora,
             });
             cross_layers.push(MoonshineCrossLayerRuntime {
                 key: new_cross_cache(
@@ -894,12 +697,12 @@ impl MoonshineDecoderGraphRuntime {
         }
 
         if let TiedEmbedding::Arena(tensor) = embedding {
-            if let Some(source) = pack_embedding {
+            if pack_embedding {
                 // Prepared weights are shared across backends. Keep the device arena
                 // but upload directly from the same verified mapping, not a host Vec.
                 let reader =
                     crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight(
-                        source,
+                        preflight,
                     )
                     .map_err(|error| {
                         MoonshineDecoderGraphError::GraphExecutionFailed {
@@ -927,11 +730,6 @@ impl MoonshineDecoderGraphRuntime {
         )?;
         for (runtime, layer) in layers.iter().zip(&decoder_weights.layers) {
             upload_layer(&mut arena, runtime, layer)?;
-        }
-        for (tensor, values, name) in pending_lora_uploads {
-            arena
-                .set_f32_slice(tensor, values, name)
-                .map_err(build_err(name))?;
         }
 
         Ok(Self {
@@ -1058,26 +856,18 @@ impl MoonshineDecoderGraphRuntime {
         // Project encoder rows through each layer's cross_k / cross_v on the host (no RoPE).
         // The encoder runs once and the cross-KV is reused across all decode steps.
         for layer_idx in 0..self.cross_layers.len() {
-            self.populate_cross_attention_cache_slot_layer(slot_index, layer_idx, encoder_output)
-                .map(|_| ())?;
+            self.populate_cross_attention_cache_slot_layer(slot_index, layer_idx, encoder_output)?;
         }
         Ok(())
     }
 
-    /// One layer of the cross-KV precompute. Returns the computed cross-V
-    /// projection rows (`[frame][d_model]` f32) — production callers discard
-    /// them; the LoRA oracle tests compare them against host math.
     fn populate_cross_attention_cache_slot_layer(
         &mut self,
         slot_index: usize,
         layer_idx: usize,
         encoder_output: &MoonshineEncoderOutput,
-    ) -> Result<Vec<f32>, MoonshineDecoderGraphError> {
+    ) -> Result<(), MoonshineDecoderGraphError> {
         let d_model = self.metadata.d_model;
-        let expected = encoder_output
-            .frame_count
-            .checked_mul(d_model)
-            .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
         let frame_count = encoder_output.frame_count;
         let cross = &self.cross_layers[layer_idx];
         {
@@ -1088,28 +878,9 @@ impl MoonshineDecoderGraphRuntime {
             graph
                 .set_input(enc)
                 .map_err(build_err("ggml_set_input(enc_rows)"))?;
-            // Reload the per-layer cross projections via stored layer runtimes.
-            // CRITICAL: this per-utterance precompute must route through the
-            // same LoRA side-path as the decode graphs — otherwise a decode
-            // with cross_k/cross_v targeted would mix base cross-KV caches
-            // with adapter projections elsewhere.
             let layer = &self.layers[layer_idx];
-            let key = matmul(
-                &graph,
-                &self.arena,
-                layer.cross_k,
-                layer.lora.cross_k,
-                enc,
-                "ggml_mul_mat(cross_k)",
-            )?;
-            let value = matmul(
-                &graph,
-                &self.arena,
-                layer.cross_v,
-                layer.lora.cross_v,
-                enc,
-                "ggml_mul_mat(cross_v)",
-            )?;
+            let key = matmul(&graph, layer.cross_k, enc, "ggml_mul_mat(cross_k)")?;
+            let value = matmul(&graph, layer.cross_v, enc, "ggml_mul_mat(cross_v)")?;
             let key_target = cross_cache_slot_target(
                 &graph,
                 self.arena.graph_tensor(cross.key),
@@ -1138,7 +909,7 @@ impl MoonshineDecoderGraphRuntime {
                 .map_err(build_err("side_effect(cross_k)"))?;
             let write_value = if cross.value_transposed {
                 // Write [channel, frame] directly at channel * frames + frame.
-                // Transpose the destination view, not the projection or its readback.
+                // Transpose the destination view, not the projection.
                 let packed = graph
                     .reshape_2d(value_target, frame_count, d_model)
                     .map_err(build_err("reshape(cross_v_target)"))?;
@@ -1154,28 +925,14 @@ impl MoonshineDecoderGraphRuntime {
                 .add_kv_write_root(write_value)
                 .map_err(build_err("side_effect(cross_v)"))?;
             graph
-                .set_output(value)
-                .map_err(build_err("ggml_set_output(cross)"))?;
-            graph
                 .set_f32_slice(enc, &encoder_output.rows, "moonshine_enc_rows")
                 .map_err(build_err("ggml_set_f32_slice(enc_rows)"))?;
-            graph.compute_output_f32(value, expected).map_err(|error| {
+            graph.compute_side_effects().map_err(|error| {
                 MoonshineDecoderGraphError::GraphExecutionFailed {
                     reason: error.to_string(),
                 }
             })
         }
-    }
-
-    /// LoRA oracle hook: cross-V projection rows for one layer of slot 0,
-    /// computed by the same graph the production precompute runs.
-    #[cfg(test)]
-    pub(super) fn cross_value_projection_rows_for_test(
-        &mut self,
-        layer_idx: usize,
-        encoder_output: &MoonshineEncoderOutput,
-    ) -> Result<Vec<f32>, MoonshineDecoderGraphError> {
-        self.populate_cross_attention_cache_slot_layer(0, layer_idx, encoder_output)
     }
 
     pub(super) fn compute_incremental_step_logits(
@@ -1851,25 +1608,19 @@ fn run_resident_decoder_layer<'a>(
     )?;
     let q = matmul(
         graph,
-        arena,
         layer.attn_q,
-        layer.lora.attn_q,
         normed,
         pass.label("dec_q", "prefill_dec_q"),
     )?;
     let k = matmul(
         graph,
-        arena,
         layer.attn_k,
-        layer.lora.attn_k,
         normed,
         pass.label("dec_k", "prefill_dec_k"),
     )?;
     let v = matmul(
         graph,
-        arena,
         layer.attn_v,
-        layer.lora.attn_v,
         normed,
         pass.label("dec_v", "prefill_dec_v"),
     )?;
@@ -1977,9 +1728,7 @@ fn run_resident_decoder_layer<'a>(
     };
     let attn = matmul(
         graph,
-        arena,
         layer.attn_o,
-        layer.lora.attn_o,
         context,
         pass.label("dec_self_o", "prefill_dec_self_o"),
     )?;
@@ -2032,30 +1781,9 @@ fn run_decoder_layer<'a>(
         arena.graph_tensor(layer.attn_norm),
         "dec_attn_norm",
     )?;
-    let q = matmul(
-        graph,
-        arena,
-        layer.attn_q,
-        layer.lora.attn_q,
-        normed,
-        "dec_q",
-    )?;
-    let k = matmul(
-        graph,
-        arena,
-        layer.attn_k,
-        layer.lora.attn_k,
-        normed,
-        "dec_k",
-    )?;
-    let v = matmul(
-        graph,
-        arena,
-        layer.attn_v,
-        layer.lora.attn_v,
-        normed,
-        "dec_v",
-    )?;
+    let q = matmul(graph, layer.attn_q, normed, "dec_q")?;
+    let k = matmul(graph, layer.attn_k, normed, "dec_k")?;
+    let v = matmul(graph, layer.attn_v, normed, "dec_v")?;
 
     let q = rope_heads(
         graph,
@@ -2100,14 +1828,7 @@ fn run_decoder_layer<'a>(
         1,
         "dec_self",
     )?;
-    let attn = matmul(
-        graph,
-        arena,
-        layer.attn_o,
-        layer.lora.attn_o,
-        context,
-        "dec_self_o",
-    )?;
+    let attn = matmul(graph, layer.attn_o, context, "dec_self_o")?;
     let state = graph
         .add(attn_input, attn)
         .map_err(build_err("dec_self_residual"))?;
@@ -2158,14 +1879,7 @@ fn run_cross_attention_and_ffn<'a>(
         arena.graph_tensor(layer.cross_norm),
         "dec_cross_norm",
     )?;
-    let q = matmul(
-        graph,
-        arena,
-        layer.cross_q,
-        layer.lora.cross_q,
-        normed,
-        "dec_cross_q",
-    )?;
+    let q = matmul(graph, layer.cross_q, normed, "dec_cross_q")?;
     let q = reshape_for_attn_with_n_seq(
         graph,
         q,
@@ -2214,14 +1928,7 @@ fn run_cross_attention_and_ffn<'a>(
         n_seq,
         "dec_cross",
     )?;
-    let attn = matmul(
-        graph,
-        arena,
-        layer.cross_o,
-        layer.lora.cross_o,
-        context,
-        "dec_cross_o",
-    )?;
+    let attn = matmul(graph, layer.cross_o, context, "dec_cross_o")?;
     let state = graph
         .add(cross_input, attn)
         .map_err(build_err("dec_cross_residual"))?;
@@ -2236,14 +1943,7 @@ fn run_cross_attention_and_ffn<'a>(
         arena.graph_tensor(layer.ffn_norm),
         "dec_ffn_norm",
     )?;
-    let mut fc1 = matmul(
-        graph,
-        arena,
-        layer.ffn_up,
-        layer.lora.ffn_up,
-        normed,
-        "dec_ffn_up",
-    )?;
+    let mut fc1 = matmul(graph, layer.ffn_up, normed, "dec_ffn_up")?;
     fc1 = graph
         .add(fc1, arena.graph_tensor(layer.ffn_up_bias))
         .map_err(build_err("dec_ffn_up_bias"))?;
@@ -2289,14 +1989,7 @@ fn run_cross_attention_and_ffn<'a>(
     let fused = graph
         .mul(activated, hidden)
         .map_err(build_err("ggml_mul(ffn_swiglu)"))?;
-    let mut down = matmul(
-        graph,
-        arena,
-        layer.ffn_down,
-        layer.lora.ffn_down,
-        fused,
-        "dec_ffn_down",
-    )?;
+    let mut down = matmul(graph, layer.ffn_down, fused, "dec_ffn_down")?;
     down = graph
         .add(down, arena.graph_tensor(layer.ffn_down_bias))
         .map_err(build_err("dec_ffn_down_bias"))?;
@@ -2721,30 +2414,15 @@ fn view_batched_last_token<'a>(
         .map_err(build_err("ggml_view_2d(batched_last_token)"))
 }
 
-/// `y = W@x`, optionally with the dynamic LoRA side branch
-/// `y = W@x + B_scaled@(A@x)` when this linear is an adapter target.
 fn matmul<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
-    arena: &GgmlStaticTensorArena,
     weight: GgmlLoadedTensor,
-    lora: Option<LoraSlot>,
     input: GgmlCpuTensor<'a>,
     step: &'static str,
 ) -> Result<GgmlCpuTensor<'a>, MoonshineDecoderGraphError> {
-    let build_failed = |source| MoonshineDecoderGraphError::GraphBuildFailed { step, source };
-    let base = graph
+    graph
         .mul_mat(weight.as_graph_tensor(), input)
-        .map_err(build_failed)?;
-    let Some(lora) = lora else {
-        return Ok(base);
-    };
-    let ax = graph
-        .mul_mat(arena.graph_tensor(lora.a), input)
-        .map_err(build_failed)?;
-    let delta = graph
-        .mul_mat(arena.graph_tensor(lora.b_scaled), ax)
-        .map_err(build_failed)?;
-    graph.add(base, delta).map_err(build_failed)
+        .map_err(build_err(step))
 }
 
 fn apply_weighted_norm<'a>(
@@ -3057,7 +2735,6 @@ mod tests {
                     reuse_mode,
                 },
                 &preflight,
-                None,
             )
             .expect("CPU runtime")
         };
@@ -3203,7 +2880,6 @@ mod tests {
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
             &preflight,
-            None,
         )
         .expect("serial runtime 0");
         serial_runtime_0
@@ -3226,7 +2902,6 @@ mod tests {
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
             &preflight,
-            None,
         )
         .expect("serial runtime 1");
         serial_runtime_1
@@ -3243,7 +2918,6 @@ mod tests {
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
             &preflight,
             2,
-            None,
             DeviceGreedyStepOutputMode::FullLogits,
         )
         .expect("batched runtime");
@@ -3279,7 +2953,6 @@ mod tests {
                 crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
                 &preflight,
                 2,
-                None,
                 DeviceGreedyStepOutputMode::FullLogits,
             )
             .unwrap();
@@ -3338,7 +3011,6 @@ mod tests {
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
             &preflight,
-            None,
         )
         .expect("serial runtime 0");
         serial_runtime_0
@@ -3366,7 +3038,6 @@ mod tests {
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
             &preflight,
-            None,
         )
         .expect("serial runtime 1");
         serial_runtime_1
@@ -3388,7 +3059,6 @@ mod tests {
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
             &preflight,
             2,
-            None,
             DeviceGreedyStepOutputMode::FullLogits,
         )
         .expect("batched runtime");

@@ -2062,7 +2062,6 @@ fn resolve_default_model_activation_for_candidate(
         descriptor.identity.adapter_id,
         false,
         false,
-        false,
     );
     let resolved_runtime = super::device_greedy_token::resolved_runtime_for_family_candidate(
         &candidate,

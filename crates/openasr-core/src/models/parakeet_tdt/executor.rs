@@ -714,7 +714,6 @@ impl ParakeetTdtGgmlExecutor {
         let ticket = if offline
             && request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu
             && !request.request_options.serve_batch.enabled()
-            && request.request_options.adapter_path.is_none()
             && !crate::models::native_execution_services::selection_evidence_requested()
             && crate::ggml_runtime::GgmlCpuGraphConfig::resolve_runtime_scheduler_usage()
         {

@@ -181,9 +181,6 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
     type Error = MoonshineServeBatchError;
 
     fn build_serial(job: &Self::Job) -> Result<Self, Self::Error> {
-        // Serve-batch is never used with a dynamic adapter (the executor
-        // forces the direct decode path when OPENASR_ADAPTER is active), so
-        // worker runtimes are always adapter-free.
         MoonshineDecoderGraphRuntime::new(
             MoonshineDecoderRuntimeInput {
                 decoder_weights: &job.prepared_runtime.decoder_weights,
@@ -194,7 +191,6 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
                 reuse_mode: job.reuse_mode,
             },
             &job.runtime_preflight,
-            None,
         )
         .map_err(decode_error::<MoonshineFamily>)
     }
@@ -209,7 +205,6 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
             job.reuse_mode,
             &job.runtime_preflight,
             n_seq,
-            None,
             crate::models::device_greedy_token::DeviceGreedyStepOutputMode::FullLogits,
         )
         .map_err(decode_error::<MoonshineFamily>)
@@ -842,7 +837,6 @@ mod tests {
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
                 "moonshine:test",
-                "adapter=none",
                 runtime_source.content_id(),
             ),
             runtime_preflight,
@@ -1043,7 +1037,6 @@ mod tests {
                 build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                     None,
                     "moonshine:test",
-                    "adapter=none",
                     runtime_source.content_id(),
                 ),
                 runtime_preflight,

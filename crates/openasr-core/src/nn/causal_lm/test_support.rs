@@ -1,7 +1,7 @@
 //! Reference host materialization and assertions for comparing prepared plans against the legacy oracle.
 use super::compile::{
-    allocate_fused_logits_head_tensors, allocate_layer_lora_slots, projection_values_for_ggml,
-    qwen_llm_weight_arena_context_bytes, upload_fused_logits_head_weights, upload_layer_lora_slots,
+    allocate_fused_logits_head_tensors, projection_values_for_ggml,
+    qwen_llm_weight_arena_context_bytes, upload_fused_logits_head_weights,
 };
 use super::config::{
     qwen_llm_native_gqa_default_for_backend, qwen_llm_native_gqa_enabled,
@@ -23,10 +23,9 @@ use super::{
     Qwen3AsrLayerKvCacheState, Qwen3AsrLlmDecodeDims, Qwen3AsrLlmLayerWeightHandles,
     Qwen3AsrLlmTransformerError, Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput,
     QwenDecoderContract, QwenDecoderContractGeometry, QwenFamilyLlmLayerTensorNames,
-    QwenLayerLoraSlots, QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode,
-    QwenQkvWeightHandles, QwenWholeDecoderPlan,
-    compile_qwen_whole_decoder_graph_from_prepared_plan, even_prefill_chunk_len,
-    quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
+    QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
+    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
+    even_prefill_chunk_len, quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
     qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
     qwen_llm_graph_context_bytes, qwen_llm_stack_config, qwen_llm_uses_resident_kv_graph,
     resolve_qwen_family_production_kv_cache_policy,
@@ -38,7 +37,6 @@ use crate::ggml_runtime::{
     GgmlStaticTensorArena, GgufTensorDataReadError, GgufTensorDataReader,
     ResolvedFamilyRuntimeInput,
 };
-use crate::models::lora_adapter::ResolvedLoraAdapter;
 use crate::models::tensor_binding::render_shape;
 use crate::nn::decoder::{
     LlmKvCacheSpec, LlmReusableDecodeGraph, allocate_zeroed_llm_resident_kv_arena,
@@ -80,9 +78,6 @@ pub(crate) struct Qwen3AsrLlmLayerAttentionProjectionGeneric {
     /// Explicit head width, since it can no longer always be inferred from
     /// `q_norm_weight.len()` (Qwen2-shaped projections have none).
     head_dim: usize,
-    attn_q_name: String,
-    attn_k_name: String,
-    attn_v_name: String,
     attn_output_name: String,
     /// Native (zero-copy-bindable) pack names for gate/up/down, needed at
     /// `Qwen3AsrLlmWholeDecoderGraphExecutor` construction time to re-bind
@@ -357,7 +352,6 @@ fn allocate_decode_layer_tensors(
     ffn_gate_tensor_name: &str,
     ffn_up_tensor_name: &str,
     ffn_down_tensor_name: &str,
-    force_split_qkv: bool,
 ) -> Result<
     (
         Qwen3AsrLlmLayerWeightHandles,
@@ -453,7 +447,7 @@ fn allocate_decode_layer_tensors(
         .then(|| arena.new_tensor_2d_f32(v_weight.output_width, 1, "qwen_llm_decode_v_bias"))
         .transpose()?;
     let ffn_norm = arena.new_tensor_2d_f32(d_model, 1, "qwen_llm_decode_ffn_norm_weight")?;
-    let fused_qkv_weight = if allow_fused_qkv && !force_split_qkv {
+    let fused_qkv_weight = if allow_fused_qkv {
         FusedQkvProjectionWeight::new(q_weight, k_weight, v_weight)?
     } else {
         None
@@ -529,8 +523,6 @@ fn allocate_decode_layer_tensors(
             gate_weight: gate_weight_tensor,
             up_weight: up_weight_tensor,
             down_weight: down_weight_tensor,
-            // LoRA slots are populated by the caller after this returns.
-            lora: QwenLayerLoraSlots::default(),
         },
         Qwen3AsrLlmDecodeDims {
             d_model,
@@ -700,27 +692,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         )
     }
 
-    pub(crate) fn new_with_rms_norm_epsilon_and_fused_logits_head(
-        projections: &[Qwen3AsrLlmLayerAttentionProjection],
-        runtime_source: Option<&GgmlRuntimeSource>,
-        rms_norm_epsilon: f32,
-        fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<Self, GgmlCpuGraphError> {
-        Self::new_with_adapter(
-            projections,
-            runtime_source,
-            rms_norm_epsilon,
-            fused_logits_head,
-            None,
-            backend,
-        )
-    }
-
-    /// Construct with an optional LoRA adapter.  The adapter's arena tensors
-    /// are allocated in the SAME arena as the layer weights (so the entire
-    /// graph lives in one backend buffer) and uploaded in the same pass.
-    ///
     /// `backend` is this family's already-resolved backend (see
     /// `GgmlAsrExecutionViewRequest::resolved_runtime`'s doc comment) -- the
     /// caller's explicit value, never re-derived here. `runtime_source` is
@@ -729,12 +700,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     /// shares that one open mapping instead of a second `File::open` of the
     /// pack, so identity and weight bytes cannot come from different file
     /// generations.
-    pub(crate) fn new_with_adapter(
+    pub(crate) fn new_with_rms_norm_epsilon_and_fused_logits_head(
         projections: &[Qwen3AsrLlmLayerAttentionProjection],
         runtime_source: Option<&GgmlRuntimeSource>,
         rms_norm_epsilon: f32,
         fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
-        adapter: Option<&ResolvedLoraAdapter>,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, GgmlCpuGraphError> {
         if projections.is_empty() {
@@ -773,24 +743,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         // the arena's backend buffer, after which no new tensors may be created.
         for projection in projections.iter() {
             let Qwen3AsrLlmLayerAttentionProjection::Generic(inner) = projection;
-            // Allocate LoRA slots first so QKV storage can be selected once,
-            // before any base tensor is declared. Per-projection Q/K/V LoRA
-            // requires split weights; otherwise fused and split storage are
-            // mutually exclusive.
-            let layer_lora = allocate_layer_lora_slots(
-                &arena,
-                adapter,
-                &inner.attn_q_name,
-                &inner.attn_k_name,
-                &inner.attn_v_name,
-                &inner.attn_output_name,
-                &inner.ffn_gate_name,
-                &inner.ffn_up_name,
-                &inner.ffn_down_name,
-            )?;
-            let force_split_qkv = layer_lora.attn_q.is_some()
-                || layer_lora.attn_k.is_some()
-                || layer_lora.attn_v.is_some();
             // Zero-copy re-bind names MUST come from the loaded projection's own
             // recorded pack names (`inner.attn_output_name`/`ffn_*_name`), not a
             // family-fixed scheme like `llm_layer_tensor_names` -- the latter only
@@ -798,7 +750,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             // fails to bind a differently-prefixed family's pack (e.g. firered-llm's
             // `llm.blk.N.*`) with "host payload was dropped", since these tensors'
             // host bytes are dropped after load and only re-derivable by name.
-            let (mut handles, layer_dims, fused_qkv) = allocate_decode_layer_tensors(
+            let (handles, layer_dims, fused_qkv) = allocate_decode_layer_tensors(
                 &mut arena,
                 loaded.as_ref(),
                 &inner.attn_norm_weight,
@@ -820,9 +772,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 &inner.ffn_gate_name,
                 &inner.ffn_up_name,
                 &inner.ffn_down_name,
-                force_split_qkv,
             )?;
-            handles.lora = layer_lora;
             match dims {
                 None => {
                     dims = Some(layer_dims);
@@ -872,18 +822,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 &inner.ffn_gate_weight,
                 &inner.ffn_up_weight,
                 &inner.ffn_down_weight,
-            )?;
-            upload_layer_lora_slots(
-                &mut arena,
-                adapter,
-                &layers[layer_index].lora,
-                &inner.attn_q_name,
-                &inner.attn_k_name,
-                &inner.attn_v_name,
-                &inner.attn_output_name,
-                &inner.ffn_gate_name,
-                &inner.ffn_up_name,
-                &inner.ffn_down_name,
             )?;
         }
         let mut executor = Self {
@@ -1161,9 +1099,6 @@ pub(crate) fn load_qwen_family_llm_layer_attention_projection_generic(
 
     Ok(Qwen3AsrLlmLayerAttentionProjectionGeneric {
         head_dim,
-        attn_q_name: names.attn_q_name,
-        attn_k_name: names.attn_k_name,
-        attn_v_name: names.attn_v_name,
         attn_output_name: names.attn_output_name,
         ffn_gate_name: names.ffn_gate_name,
         ffn_up_name: names.ffn_up_name,
@@ -1616,14 +1551,10 @@ pub(crate) fn check_cancel_and_recovery(source: &GgmlRuntimeSource, plan: QwenWh
 pub(crate) fn check_materialization_peak(source: &GgmlRuntimeSource, plan: QwenWholeDecoderPlan) {
     assert_eq!(plan.retained_weight_payload_bytes(), 0);
     assert!(matches!(
-        plan.layers[0].qkv_storage_mode(false),
+        plan.layers[0].qkv_storage_mode(),
         QkvStorageMode::Fused {
             ggml_type: crate::ggml_runtime::GGML_TYPE_F32
         }
-    ));
-    assert!(matches!(
-        plan.layers[0].qkv_storage_mode(true),
-        QkvStorageMode::Split
     ));
 
     let preflight =
@@ -1685,28 +1616,24 @@ pub(crate) fn check_split_qkv_parity(
         Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
         crate::ggml_runtime::AutoGpuPolicy::AllBackends,
     );
-    let mut fused =
-        Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_lora_for_qwen(
-            &plan,
-            &preflight,
-            None,
-            None,
-            None,
-            resolved_runtime,
-            QwenQkvExecutionMode::FusedArena,
-        )
-        .expect("fused decoder");
-    let mut split =
-        Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_lora_for_qwen(
-            &plan,
-            &preflight,
-            None,
-            None,
-            None,
-            resolved_runtime,
-            QwenQkvExecutionMode::SplitLoaded,
-        )
-        .expect("split-loaded decoder");
+    let mut fused = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
+        &plan,
+        &preflight,
+        None,
+        None,
+        resolved_runtime,
+        QwenQkvExecutionMode::FusedArena,
+    )
+    .expect("fused decoder");
+    let mut split = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
+        &plan,
+        &preflight,
+        None,
+        None,
+        resolved_runtime,
+        QwenQkvExecutionMode::SplitLoaded,
+    )
+    .expect("split-loaded decoder");
 
     assert!(
         fused
@@ -1782,7 +1709,7 @@ pub(crate) fn check_prepared_compile(
 
 pub(crate) fn check_split_qkv_storage(plan: QwenWholeDecoderPlan) {
     assert!(matches!(
-        plan.layers[0].qkv_storage_mode(false),
+        plan.layers[0].qkv_storage_mode(),
         QkvStorageMode::Split
     ));
 }

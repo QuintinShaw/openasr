@@ -76,7 +76,6 @@ pub(crate) fn serial_seq2seq_runtime(
         || model != Some("moonshine-tiny")
         || !default_cpu_owners_enabled()
         || options.serve_batch.enabled()
-        || crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some()
     {
         return runtime;
     }
@@ -243,9 +242,6 @@ mod tests {
         assert_eq!(resolve(cpu, MOON, "moonshine-base", &opts, &[Q8, F32]), cpu);
         opts.serve_batch.max_native_sessions = 2;
         assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &opts, &[F32]), cpu);
-        opts.serve_batch.max_native_sessions = 1;
-        opts.adapter_path = Some("adapter.oasr".into());
-        assert_eq!(resolve(cpu, MOON, "moonshine-tiny", &opts, &[Q8, F32]), cpu);
     }
 
     #[test]

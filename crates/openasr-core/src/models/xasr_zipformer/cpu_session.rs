@@ -167,7 +167,6 @@ impl CpuSessions {
         if !sealed
             || backend != GgmlCpuGraphBackend::Cpu
             || options.serve_batch.enabled()
-            || options.adapter_path.is_some()
             || options.phrase_bias.is_some()
             || selection_evidence_requested()
             || request.verified_pack.model_architecture()

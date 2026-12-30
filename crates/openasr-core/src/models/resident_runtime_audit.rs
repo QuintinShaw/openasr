@@ -287,7 +287,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/granite_speech/executor.rs",
         "try_allocate_transaction",
     ),
-    ("models/lora_adapter.rs", "try_allocate_transaction"),
     ("models/mimo_asr/executor.rs", "try_allocate_transaction"),
     (
         "models/moss_transcribe_diarize/executor.rs",

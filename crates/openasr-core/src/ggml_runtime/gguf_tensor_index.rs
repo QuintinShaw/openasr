@@ -358,33 +358,8 @@ pub fn read_gguf_tensor_index(
 pub fn read_gguf_tensor_index_from_runtime_source(
     runtime_source: &GgmlRuntimeSource,
 ) -> Result<GgufTensorIndex, GgufTensorIndexReadError> {
-    read_gguf_tensor_index_from_runtime_source_internal(
-        runtime_source,
-        super::runtime_gguf_parse_limits(),
-    )
-}
-
-pub(crate) fn read_gguf_tensor_index_from_runtime_source_with_limits(
-    runtime_source: &GgmlRuntimeSource,
-    max_tensors: u64,
-    max_kv: u64,
-) -> Result<GgufTensorIndex, GgufTensorIndexReadError> {
-    read_gguf_tensor_index_from_runtime_source_internal(
-        runtime_source,
-        ffi::GgufParseLimits {
-            max_tensors,
-            max_kv,
-            ..super::runtime_gguf_parse_limits()
-        },
-    )
-}
-
-fn read_gguf_tensor_index_from_runtime_source_internal(
-    runtime_source: &GgmlRuntimeSource,
-    limits: ffi::GgufParseLimits,
-) -> Result<GgufTensorIndex, GgufTensorIndexReadError> {
     let path = runtime_source.path();
-    let context = parse_bounded_gguf_context(runtime_source, limits).map_err(|failure| {
+    let context = parse_bounded_gguf_context(runtime_source, super::runtime_gguf_parse_limits()).map_err(|failure| {
         if failure == GgufBoundedParseFailure::Allocation {
             crate::models::native_execution_services::record_current_execution_candidate_failure(
                 crate::device::execution_policy::ExecutionCandidateFailure::capacity(

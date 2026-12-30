@@ -144,7 +144,6 @@ impl CpuSessions {
         let source = p.runtime_source();
         if backend != GgmlCpuGraphBackend::Cpu
             || options.serve_batch.enabled()
-            || options.adapter_path.is_some()
             || selection_evidence_requested()
             || request.verified_pack.model_architecture()
                 != crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID

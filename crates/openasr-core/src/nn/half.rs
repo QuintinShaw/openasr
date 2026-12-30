@@ -3,7 +3,7 @@
 //! # Single source of truth -- read this before adding another copy
 //!
 //! A 2026-07 audit found **12 independent reimplementations** of the f32 ->
-//! f16 direction scattered across `nn/decoder.rs`, `adapter_pack.rs`, and
+//! f16 direction scattered across `nn/decoder.rs` and
 //! half a dozen `models/*/package_import.rs` / `encoder_graph.rs` /
 //! `decoder_graph.rs` files, encoding at least four different rounding
 //! behaviors. One of them (`models/wav2vec2_ctc/encoder_graph.rs`) did not

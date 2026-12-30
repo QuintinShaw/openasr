@@ -3800,6 +3800,15 @@ fn live_diarize_compatibility_flag_is_removed() {
 }
 
 #[test]
+fn transcribe_rejects_the_removed_adapter_option_during_argument_parsing() {
+    openasr()
+        .args(["transcribe", "input.wav", "--adapter", "adapter.oadp"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("unexpected argument '--adapter'"));
+}
+
+#[test]
 fn transcribe_rejects_unknown_saved_default_model_value() {
     let home = temp_home();
     std::fs::write(

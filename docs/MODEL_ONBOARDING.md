@@ -116,9 +116,6 @@ The execution facet also requires explicit typed capability choices:
 
 - `phrase_bias`: `Unsupported`, `Always`, `PromptOnly`, or `RequiresTensor { tensor_name }`;
   the last case is valid only when pack preflight proves that tensor exists.
-- `adapter_binding`: `Unsupported` or the concrete executable binding strategy
-  implemented by the family executor. Dispatch cross-checks both sides; a bool
-  cannot self-certify support.
 - `word_timestamps`: `DecodeInvariant` or `DecodeSensitive`.
 - `prepared_runtime`: `FamilyOwned` or an existing shared reusable component.
 

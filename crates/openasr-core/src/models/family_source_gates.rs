@@ -918,7 +918,6 @@ fn removed_family_architecture_apis_cannot_return() {
         "OpenAsrGraphReuse",
         "AcousticEncoderPrefixesV1",
         "QuantComponent",
-        "supports_lora_adapter",
         "with_whisper_non_streaming_cpu",
         "WhisperDecoderLoopRunner",
         "WhisperTokenizerProvider",
@@ -1240,7 +1239,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
             &[
                 "PackContentKey",
                 "ExecutionLaneKey",
-                "String",
                 "GgmlNativeGqaCapability",
                 "QwenQkvExecutionMode",
                 "GgmlDecodeOutputPlan",

@@ -29,12 +29,11 @@ mod windows_cmake_cache;
 // Module visibility is scoped to the actual external API surface. Modules that
 // external crates (openasr-cli, openasr-server, desktop src-tauri) reach into by
 // path stay `pub`; most others are `pub(crate)` and expose only the individual
-// items re-exported below. A few modules (adapter_pack, device, ggml_runtime)
+// items re-exported below. A few modules (device, ggml_runtime)
 // still expose additional items only through their module path and remain
 // `pub` rather than dropping that reachable-but-currently-unexercised API.
 // `testing` is gated so its fixtures do not ship in the default public surface
 // (workspace consumers enable the `testing` feature).
-pub mod adapter_pack;
 pub mod api;
 pub mod apikeys;
 mod arch;

@@ -101,7 +101,6 @@ type VerifiedFile = (
 fn offline_file_request(request: &TranscriptionRequest) -> bool {
     request.source == crate::RequestSource::CliTranscribe
         && request.serve_batch_max_native_sessions.is_none()
-        && request.adapter_path.is_none()
         && request.phrase_bias.is_none()
         && request.prompt.is_none()
 }
@@ -1819,7 +1818,6 @@ fn decode_logits_consumers_for_options(
             .as_ref()
             .is_some_and(|bias| !bias.is_empty()),
         options.word_timestamps,
-        crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_some(),
     )
 }
 
@@ -1898,7 +1896,6 @@ fn native_offline_request_to_transcription_request(
         rumble,
         timeline_precision,
         needs_subtitle_export,
-        adapter_path,
         longform,
         display_file_name,
         source,
@@ -1916,7 +1913,6 @@ fn native_offline_request_to_transcription_request(
         input_path,
         model_id: model_pack.id.clone(),
         model_pack_path: Some(model_pack.root.clone()),
-        adapter_path,
         language,
         task,
         prompt,
@@ -2794,7 +2790,6 @@ mod tests {
                 original.voice_id_segmenter =
                     crate::config::VoiceIdSegmenterPreference::Segmentation3_0;
                 original.voice_id_embedder = crate::config::VoiceIdEmbedderPreference::WeSpeaker;
-                original.adapter_path = Some(PathBuf::from("/tmp/domain.oadp"));
                 let rebuilt = native_offline_request_to_transcription_request(
                     &pack,
                     ExecutionTarget::Cpu,

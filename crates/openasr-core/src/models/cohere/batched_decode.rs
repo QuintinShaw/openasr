@@ -893,7 +893,6 @@ mod tests {
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
                 "cohere:test",
-                "adapter=none",
                 crate::validate_ggml_runtime_source_path(runtime_path)
                     .expect("valid runtime source path")
                     .content_id(),

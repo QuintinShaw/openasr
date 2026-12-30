@@ -162,10 +162,6 @@ class ModelFamilyInventoryTest(unittest.TestCase):
 
         for family in inventory.values():
             execution = family["execution"]
-            self.assertIn(
-                execution["adapter_binding"],
-                {"unsupported", "qwen3-asr-lora-v1", "moonshine-lora-v1"},
-            )
             self.assertEqual(
                 execution["supports_phrase_bias"],
                 execution["phrase_bias_strategy"] != "unsupported",
@@ -191,15 +187,6 @@ class ModelFamilyInventoryTest(unittest.TestCase):
         payload = self._committed_payload()
         payload["families"][0]["execution"]["prepared_runtime"] = "shared-future-component-v17"
         load_model_family_inventory(self._write_payload(payload))
-
-    def test_rejects_unknown_adapter_binding(self) -> None:
-        payload = self._committed_payload()
-        payload["families"][0]["execution"]["adapter_binding"] = "future-lora-v1"
-        with self.assertRaisesRegex(
-            ValueError,
-            r"families\[0\]\.execution\.adapter_binding.*unsupported binding",
-        ):
-            load_model_family_inventory(self._write_payload(payload))
 
     def test_rejects_phrase_bias_strategy_mismatch(self) -> None:
         payload = self._committed_payload()

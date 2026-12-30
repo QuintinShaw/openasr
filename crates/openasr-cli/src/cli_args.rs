@@ -112,9 +112,6 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) punctuate: bool,
     pub(crate) word_timestamps_mode: Option<WordTimestampsMode>,
     pub(crate) model_pack: Option<&'a Path>,
-    /// OADP Phase 0 `.oadp` adapter pack; plumbed through the transcription
-    /// request (never the process environment  -  workers are already running).
-    pub(crate) adapter: Option<&'a Path>,
     pub(crate) output: Option<&'a Path>,
     pub(crate) continue_on_error: bool,
     pub(crate) jobs: Option<u8>,
@@ -566,11 +563,6 @@ pub(crate) enum Command {
         /// Local `.oasr` runtime pack file for native backend transcription.
         #[arg(hide_short_help = true, long)]
         model_pack: Option<PathBuf>,
-        /// Local `.oadp` adapter pack (unsigned, base-bound). Fails closed when
-        /// it does not match the executing base pack exactly or the selected
-        /// family has no concrete adapter binding strategy.
-        #[arg(hide_short_help = true, long)]
-        adapter: Option<PathBuf>,
         /// Write to a file for one input and one format (default: stdout).
         /// With multiple formats, this is a directory (default: beside the input).
         /// Multiple inputs or a directory input require an output directory.

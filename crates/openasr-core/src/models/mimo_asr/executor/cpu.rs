@@ -90,7 +90,6 @@ fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig;
     let backend = runtime.backend();
     if backend != GgmlCpuGraphBackend::Cpu
         || request.request_options.serve_batch.enabled()
-        || request.request_options.adapter_path.is_some()
         || request.request_options.phrase_bias.is_some()
         || selection_evidence_requested()
     {

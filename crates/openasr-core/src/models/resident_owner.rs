@@ -15,26 +15,6 @@ use crate::ggml_runtime::{
 };
 use crate::models::native_execution_services::{ExecutionLaneKey, NativeExecutionScopeId};
 
-/// Stable identity of an adapter or LoRA binding. Construction is private so a
-/// future verified adapter seam, rather than a caller's string, owns its value.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct AdapterLoraFingerprint(String);
-
-impl AdapterLoraFingerprint {
-    fn new_verified(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test() -> Self {
-        Self::new_verified("adapter:test")
-    }
-}
-
 /// The single backend-adapter output accepted by resident owners. Its fields
 /// are private so a caller cannot split the proof from the observed outcome.
 #[derive(Debug)]
@@ -98,7 +78,6 @@ pub(crate) struct ResidentKey {
     component: &'static str,
     variant: &'static str,
     placement_variant: crate::arch::runtime_footprint::ResidentPlacementVariant,
-    adapter_lora_fingerprint: AdapterLoraFingerprint,
     partition: ResidentPartition,
     lane: Option<ExecutionLaneKey>,
     decoder_capacity: ResidentDecoderCapacity,
@@ -110,7 +89,6 @@ pub(crate) struct ResidentKey {
 impl ResidentKey {
     fn from_materialized(
         materialized: MaterializedResidentComponent<'_>,
-        adapter_lora_fingerprint: AdapterLoraFingerprint,
         scope: NativeExecutionScopeId,
     ) -> Result<Self, ResidentKeyError> {
         let component = materialized.component;
@@ -144,7 +122,6 @@ impl ResidentKey {
             component: component.spec().component(),
             variant: component.spec().variant(),
             placement_variant: component.resolved_variant(),
-            adapter_lora_fingerprint,
             partition,
             lane,
             decoder_capacity: component.session().decoder_capacity(),
@@ -180,7 +157,6 @@ impl ResidentKey {
             component: "execution-state",
             variant: "v1",
             placement_variant: crate::arch::runtime_footprint::ResidentPlacementVariant::Unified,
-            adapter_lora_fingerprint: AdapterLoraFingerprint::new_verified("adapter:v1"),
             partition,
             lane,
             decoder_capacity: ResidentDecoderCapacity::TokenPositions {
@@ -213,14 +189,13 @@ pub(crate) enum ResidentBinding {
 impl ResidentBinding {
     pub(crate) fn from_materialized(
         materialized: MaterializedResidentComponent<'_>,
-        adapter_lora_fingerprint: AdapterLoraFingerprint,
         scope: NativeExecutionScopeId,
     ) -> Result<Self, ResidentKeyError> {
         let is_device = matches!(
             &materialized.outcome,
             MaterializedResidentOutcome::DeviceCopied(_)
         );
-        let key = ResidentKey::from_materialized(materialized, adapter_lora_fingerprint, scope)?;
+        let key = ResidentKey::from_materialized(materialized, scope)?;
         if is_device {
             Ok(Self::DeviceCopiedBinding { key })
         } else {
@@ -277,9 +252,6 @@ mod tests {
         assert_ne!(base, changed);
         let mut changed = base.clone();
         changed.session = ResidentSessionEnvelope::test_cohere();
-        assert_ne!(base, changed);
-        let mut changed = base.clone();
-        changed.adapter_lora_fingerprint = AdapterLoraFingerprint::new_verified("adapter:v2");
         assert_ne!(base, changed);
         let mut changed = base.clone();
         changed.partition = ResidentPartition::HostNeutral;

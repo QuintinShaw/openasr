@@ -107,7 +107,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -254,7 +253,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "shared-cohere-transcribe-v1",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -408,7 +406,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -556,7 +553,6 @@
         "phrase_bias_required_tensor": "context_module.context_extractor.word_embedding.weight",
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -695,7 +691,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -836,7 +831,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -976,7 +970,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1129,7 +1122,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1293,7 +1285,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1423,7 +1414,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "moonshine-lora-v1",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1571,7 +1561,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1731,7 +1720,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -1858,7 +1846,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2015,7 +2002,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2178,7 +2164,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "qwen3-asr-lora-v1",
         "prepared_runtime": "shared-qwen3-asr-v1",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2322,7 +2307,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2451,7 +2435,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2576,7 +2559,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {
@@ -2798,7 +2780,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": true,
         "supports_source_language_hint": true,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-sensitive",
         "invocation_span": {
@@ -2930,7 +2911,6 @@
         "phrase_bias_required_tensor": null,
         "supports_translation_task": false,
         "supports_source_language_hint": false,
-        "adapter_binding": "unsupported",
         "prepared_runtime": "family-owned",
         "word_timestamp_strategy": "decode-invariant",
         "invocation_span": {

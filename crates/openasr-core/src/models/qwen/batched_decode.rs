@@ -2399,7 +2399,6 @@ mod tests {
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
                 "qwen:test-shutdown",
-                "adapter=none",
                 "qwen-shutdown-receipt-test",
             ),
             lane: crate::models::native_execution_services::current_execution_lane_key(
@@ -2440,7 +2439,6 @@ mod tests {
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
                 "qwen:test",
-                "adapter=none",
                 "qwen-receipt-test",
             ),
             lane: crate::models::native_execution_services::current_execution_lane_key(
@@ -2939,7 +2937,6 @@ mod tests {
             build_identity: crate::RuntimeBuildIdentity::resolve_for_request(
                 None,
                 "qwen:test",
-                "adapter=none",
                 runtime_source.content_id(),
             ),
             runtime_source_preflight: fixture.runtime_source_preflight.clone(),

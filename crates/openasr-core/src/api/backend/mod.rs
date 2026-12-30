@@ -441,12 +441,6 @@ pub struct TranscriptionRequest {
     pub input_path: std::path::PathBuf,
     pub model_id: String,
     pub model_pack_path: Option<std::path::PathBuf>,
-    /// OADP Phase 0: optional `.oadp` adapter pack to activate for this
-    /// request (CLI `--adapter`). The native executor validates it fail-closed
-    /// against the executing base pack; families without a concrete adapter
-    /// binding strategy hard-error.
-    /// `None` leaves the server-side `OPENASR_ADAPTER` env surface in charge.
-    pub adapter_path: Option<std::path::PathBuf>,
     pub language: Option<String>,
     pub task: Option<TranscriptionTask>,
     pub prompt: Option<String>,
@@ -567,7 +561,6 @@ impl TranscriptionRequest {
             input_path: input_path.into(),
             model_id: model_id.into(),
             model_pack_path: None,
-            adapter_path: None,
             language: None,
             task: None,
             prompt: None,
@@ -734,11 +727,6 @@ impl TranscriptionRequest {
 
     pub fn with_model_pack_path(mut self, model_pack_path: Option<std::path::PathBuf>) -> Self {
         self.model_pack_path = model_pack_path;
-        self
-    }
-
-    pub fn with_adapter_path(mut self, adapter_path: Option<std::path::PathBuf>) -> Self {
-        self.adapter_path = adapter_path;
         self
     }
 
@@ -1433,10 +1421,6 @@ pub enum BackendError {
         "Phrase bias / hotword boosting is not supported by the {backend} backend yet.\nThe request was rejected instead of silently ignoring phrase_bias."
     )]
     PhraseBiasNotSupported { backend: &'static str },
-    #[error(
-        "Adapter packs (--adapter / .oadp) are not supported by the {backend} backend.\nThe request was rejected instead of silently ignoring the adapter."
-    )]
-    AdapterNotSupported { backend: &'static str },
     #[error(
         "Phrase bias / hotword boosting is not supported by the '{model_family}' native model family ({adapter}).\nThe request was rejected instead of silently ignoring phrase_bias."
     )]

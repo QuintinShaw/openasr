@@ -99,7 +99,6 @@ impl CpuCache {
         let backend = runtime.backend();
         if backend != GgmlCpuGraphBackend::Cpu
             || request.request_options.serve_batch.enabled()
-            || request.request_options.adapter_path.is_some()
             || selection_evidence_requested()
         {
             return Ok(None);

@@ -1069,9 +1069,7 @@ mod tests {
         use crate::models::native_execution_services::{
             NativeExecutionServices, current_execution_lane_key,
         };
-        use crate::models::resident_owner::{
-            AdapterLoraFingerprint, MaterializedResidentComponent, ResidentBinding,
-        };
+        use crate::models::resident_owner::{MaterializedResidentComponent, ResidentBinding};
         use crate::{DeviceAddressability, ExecutionProvider, ResolvedExecutionRoute};
         use std::collections::BTreeMap;
 
@@ -1258,7 +1256,6 @@ mod tests {
         .expect("host import outcome");
         let host_binding = ResidentBinding::from_materialized(
             host,
-            AdapterLoraFingerprint::test(),
             NativeExecutionServices::for_local_process()
                 .expect("execution services")
                 .scope_id(),
@@ -1277,7 +1274,6 @@ mod tests {
         .expect("device-copy outcome");
         let copied_binding = ResidentBinding::from_materialized(
             copied,
-            AdapterLoraFingerprint::test(),
             NativeExecutionServices::for_local_process()
                 .expect("execution services")
                 .scope_id(),

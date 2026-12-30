@@ -27,9 +27,6 @@ use super::graph_config::{
     MoonshineGraphConfigIdentity, moonshine_decoder_graph_config_with_placement,
     moonshine_encoder_graph_config, moonshine_graph_config_identity,
 };
-use super::lora::{
-    MoonshineLoraError, moonshine_adapter_cache_fingerprint, resolve_moonshine_lora_adapter,
-};
 use super::prepared_runtime::{MoonshinePreparedRuntime, MoonshinePreparedRuntimeError, prepare};
 use crate::MOONSHINE_GGML_ADAPTER_ID;
 use crate::NativeAsrSession;
@@ -48,9 +45,6 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::lora_adapter::{
-    ResolvedLoraAdapterCache, ResolvedLoraAdapterHandle, resolved_lora_adapter,
-};
 use crate::models::native_execution_services::ExecutionLaneKey;
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
@@ -67,18 +61,9 @@ const MOONSHINE_RUNTIME_ACTOR_MAX_IDLE_ENTRIES: usize = 4;
 const MOONSHINE_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
 const MOONSHINE_CPU_SESSION_SLOTS: usize = 2;
 
-/// (pack content id, execution lane, decoder capacity, adapter fingerprint,
-/// immutable output contract, output plan, and reuse mode). The content id
-/// ([`PackContentKey::for_runtime_source`]) keeps an in-place pack
-/// replacement at the same path from reusing a runtime built from the old
-/// bytes. The adapter fingerprint MUST stay in this key -- prepared encoder
-/// graphs embed the adapter tensors, so reuse keyed only on the base pack
-/// would be a correctness bug. The output topology fields keep an owner
-/// built for one request proof from being reused for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct MoonshineDecodeFeatureKey {
     output_mode: DeviceGreedyStepOutputMode,
-    adapter_active: bool,
     phrase_bias_active: bool,
     word_timestamps: bool,
     streaming: bool,
@@ -87,7 +72,7 @@ struct MoonshineDecodeFeatureKey {
 
 impl MoonshineDecodeFeatureKey {
     fn permits_shared_cpu_owner(self) -> bool {
-        !self.streaming && !self.serve_batch && !self.adapter_active
+        !self.streaming && !self.serve_batch
     }
 }
 
@@ -95,7 +80,6 @@ type MoonshineEncoderRuntimeCacheKey = (
     PackContentKey,
     ExecutionLaneKey,
     MoonshineGraphConfigIdentity,
-    String,
 );
 type MoonshineDecoderRuntimeCacheKey = (
     PackContentKey,
@@ -104,7 +88,6 @@ type MoonshineDecoderRuntimeCacheKey = (
     ExecutionLaneKey,
     MoonshineGraphConfigIdentity,
     crate::models::seq2seq_decoder_state::Seq2SeqResidentCapacity,
-    String,
     GgmlDecodeOutputContract,
     GgmlDecodeOutputPlan,
     GgmlDecodeReuseMode,
@@ -129,7 +112,6 @@ struct MoonshineUnifiedRuntimeCacheKey {
     encoder_config: MoonshineGraphConfigIdentity,
     decoder_config: MoonshineGraphConfigIdentity,
     resident_capacity: Seq2SeqResidentCapacity,
-    adapter_fingerprint: String,
     output_contract: GgmlDecodeOutputContract,
     output_plan: GgmlDecodeOutputPlan,
     reuse_mode: GgmlDecodeReuseMode,
@@ -205,11 +187,9 @@ fn moonshine_unified_runtime_enabled(
     decoder_config: GgmlCpuGraphConfig,
     backend_preference: Option<&RequestBackendPreference>,
     placement: Option<ExecutionPlacement>,
-    adapter_active: bool,
     serve_batch: bool,
 ) -> bool {
-    !adapter_active
-        && !serve_batch
+    !serve_batch
         && encoder_config.backend == GgmlCpuGraphBackend::Gpu
         && decoder_config.backend == GgmlCpuGraphBackend::Gpu
         && !encoder_config.use_scheduler
@@ -241,11 +221,6 @@ enum MoonshineGgmlExecutorError {
         expected: &'static str,
         found: String,
     },
-    #[error("moonshine adapter pack rejected (fail-closed): {source}")]
-    AdapterRejected {
-        #[source]
-        source: MoonshineLoraError,
-    },
     #[error("moonshine ggml executor runtime preparation failed: {reason}")]
     PreparedRuntimeFailed { reason: String },
     #[error("moonshine ggml executor frontend failed: {reason}")]
@@ -272,7 +247,6 @@ pub(crate) struct MoonshineGgmlExecutor {
     decoder_runtimes: Arc<MoonshineDecoderRuntimePool>,
     unified_runtimes: Arc<MoonshineUnifiedRuntimePool>,
     cpu_sessions: Arc<MoonshineUnifiedRuntimePool>,
-    lora_adapters: ResolvedLoraAdapterCache,
 }
 
 impl std::fmt::Debug for MoonshineGgmlExecutor {
@@ -306,7 +280,6 @@ impl Default for MoonshineGgmlExecutor {
                 ),
             )),
             unified_runtimes: Arc::new(SessionPool::new("openasr-moonshine-unified-owner", limits)),
-            lora_adapters: ResolvedLoraAdapterCache::default(),
         }
     }
 }
@@ -363,15 +336,6 @@ impl MoonshineGgmlExecutor {
             })?;
 
         let preflight = request.runtime_source_preflight();
-        // OADP Phase 0: resolve the active adapter (request-level path, env
-        // fallback — if any) against THIS base pack. Any mismatch fails the
-        // whole transcription — adapters are never silently ignored.
-        let adapter = resolve_moonshine_lora_adapter(
-            &self.lora_adapters,
-            request.request_options.adapter_path.as_deref(),
-            preflight,
-        )
-        .map_err(|source| MoonshineGgmlExecutorError::AdapterRejected { source })?;
         let resolved_runtime = request.resolved_runtime;
         // The request boundary owns the immutable backend/output/reuse decision.
         // Every owner below consumes this value instead of reconstructing a
@@ -420,7 +384,6 @@ impl MoonshineGgmlExecutor {
             moonshine_greedy_step_output_mode(resolved_runtime, skip_serve_batch);
         let can_use_serve_batch = can_use_moonshine_serve_batch(
             skip_serve_batch,
-            adapter.is_some(),
             decoder_config.backend,
             decoder_config.use_scheduler,
             resolved_runtime,
@@ -432,7 +395,6 @@ impl MoonshineGgmlExecutor {
         let serve_batch_active = serve_batch_config.is_some() && can_use_serve_batch;
         let feature_key = MoonshineDecodeFeatureKey {
             output_mode: greedy_step_output_mode,
-            adapter_active: adapter.is_some(),
             phrase_bias_active: request.request_options.phrase_bias.is_some(),
             word_timestamps: request.request_options.word_timestamps,
             streaming: skip_serve_batch,
@@ -485,14 +447,12 @@ impl MoonshineGgmlExecutor {
             decoder_config,
             Some(&request_lane.request_backend_preference()),
             Some(request_lane.placement()),
-            adapter.is_some(),
             serve_batch_active,
         ) && resolved_runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph;
         let unified_runtime = if let Some(source) = shared_cpu.or(shared_gpu.then_some(preflight)) {
             Some(self.checkout_unified_runtime(
                 source,
                 prepared_runtime.clone(),
-                adapter.clone(),
                 decoder_state,
                 resolved_runtime,
                 encoder_config,
@@ -512,8 +472,6 @@ impl MoonshineGgmlExecutor {
                 preflight,
                 prepared_runtime.direct()?,
                 features,
-                adapter.clone(),
-                backend,
                 encoder_config,
                 encoder_execution_lane.clone(),
             )?,
@@ -601,7 +559,6 @@ impl MoonshineGgmlExecutor {
                     decoder_config,
                     request.request_options.word_timestamps,
                     audio_duration,
-                    adapter.clone(),
                     decoder_state,
                     decoder_execution_lane.clone(),
                     greedy_step_output_mode,
@@ -699,7 +656,6 @@ impl MoonshineGgmlExecutor {
         }
         self.unified_runtimes
             .evict_where(|key| key.content.pack_content_id == pack_content_id);
-        self.lora_adapters.evict_base_content_id(pack_content_id);
         self.runtime_cache_by_path.evict_content_id(pack_content_id);
         // Engine keys contain the old build identity, but the shared registry
         // cannot safely inspect a family-private content id. Drop all idle
@@ -718,8 +674,6 @@ impl MoonshineGgmlExecutor {
         &self,
         preflight: &GgufRuntimeSourcePreflight,
         prepared: PreparedRuntimeHandle<MoonshinePreparedRuntime>,
-        adapter: Option<ResolvedLoraAdapterHandle>,
-        backend: GgmlCpuGraphBackend,
         graph_config: GgmlCpuGraphConfig,
         lane: ExecutionLaneKey,
     ) -> Result<MoonshineEncoderRuntimeActor, MoonshineGgmlExecutorError> {
@@ -727,19 +681,16 @@ impl MoonshineGgmlExecutor {
             PackContentKey::for_runtime_source(&preflight.runtime_source),
             lane,
             moonshine_graph_config_identity(graph_config),
-            moonshine_adapter_cache_fingerprint(adapter.as_ref().map(resolved_lora_adapter)),
         );
         let preflight = preflight.clone();
         self.encoder_runtimes.checkout_or_try_build_with(
             key,
-            move || Ok((0, (preflight, prepared, adapter))),
-            move |(preflight, prepared, adapter)| {
+            move || Ok((0, (preflight, prepared))),
+            move |(preflight, prepared)| {
                 let runtime = MoonshineEncoderGraphRuntime::new_with_graph_config(
                     &prepared.encoder_weights,
                     prepared.metadata,
                     &preflight,
-                    adapter.as_ref().map(resolved_lora_adapter),
-                    backend,
                     graph_config,
                 )
                 .map_err(|error| MoonshineGgmlExecutorError::EncoderFailed {
@@ -760,7 +711,6 @@ impl MoonshineGgmlExecutor {
         &self,
         preflight: &GgufRuntimeSourcePreflight,
         prepared: PreparedRuntimeHandle<MoonshinePreparedRuntime>,
-        adapter: Option<ResolvedLoraAdapterHandle>,
         decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
         resolved_runtime: ResolvedFamilyRuntimeInput,
         decoder_config: GgmlCpuGraphConfig,
@@ -778,7 +728,6 @@ impl MoonshineGgmlExecutor {
             lane,
             moonshine_graph_config_identity(decoder_config),
             decoder_state.resident_capacity(),
-            moonshine_adapter_cache_fingerprint(adapter.as_ref().map(resolved_lora_adapter)),
             output_contract,
             output_plan,
             reuse_mode,
@@ -787,8 +736,8 @@ impl MoonshineGgmlExecutor {
         let preflight = preflight.clone();
         self.decoder_runtimes.checkout_or_try_build_with(
             key,
-            move || Ok((0, (preflight, prepared, adapter))),
-            move |(preflight, prepared, adapter)| {
+            move || Ok((0, (preflight, prepared))),
+            move |(preflight, prepared)| {
                 #[cfg(test)]
                 record_decoder_owner_graph_config(decoder_config);
                 let runtime = MoonshineDecoderGraphRuntime::new_with_greedy_step_output_mode(
@@ -801,7 +750,6 @@ impl MoonshineGgmlExecutor {
                         reuse_mode,
                     },
                     &preflight,
-                    adapter.as_ref().map(resolved_lora_adapter),
                     greedy_step_output_mode,
                 )
                 .map_err(|error| MoonshineGgmlExecutorError::DecoderFailed {
@@ -823,19 +771,10 @@ impl MoonshineGgmlExecutor {
         preflight: &GgufRuntimeSourcePreflight,
         prepared: PreparedRuntimeHandle<MoonshinePreparedRuntime>,
         features: super::frontend::MoonshineWaveformFeatures,
-        adapter: Option<ResolvedLoraAdapterHandle>,
-        backend: GgmlCpuGraphBackend,
         graph_config: GgmlCpuGraphConfig,
         lane: ExecutionLaneKey,
     ) -> Result<MoonshineEncoderOutput, MoonshineGgmlExecutorError> {
-        let runtime = self.checkout_encoder_runtime(
-            preflight,
-            prepared,
-            adapter,
-            backend,
-            graph_config,
-            lane,
-        )?;
+        let runtime = self.checkout_encoder_runtime(preflight, prepared, graph_config, lane)?;
         runtime
             .call_mut(move |state| {
                 let encode_result = state.runtime.encode(&features);
@@ -863,7 +802,6 @@ impl MoonshineGgmlExecutor {
         decoder_config: GgmlCpuGraphConfig,
         word_timestamps: bool,
         audio_duration_seconds: f32,
-        adapter: Option<ResolvedLoraAdapterHandle>,
         decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
         lane: ExecutionLaneKey,
         greedy_step_output_mode: DeviceGreedyStepOutputMode,
@@ -877,7 +815,6 @@ impl MoonshineGgmlExecutor {
         let runtime = self.checkout_decoder_runtime(
             preflight,
             prepared,
-            adapter,
             decoder_state,
             resolved_runtime,
             decoder_config,
@@ -916,7 +853,6 @@ impl MoonshineGgmlExecutor {
         &self,
         preflight: &GgufRuntimeSourcePreflight,
         prepared: Prepared,
-        adapter: Option<ResolvedLoraAdapterHandle>,
         decoder_state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
         resolved_runtime: ResolvedFamilyRuntimeInput,
         encoder_config: GgmlCpuGraphConfig,
@@ -934,9 +870,6 @@ impl MoonshineGgmlExecutor {
             encoder_config: moonshine_graph_config_identity(encoder_config),
             decoder_config: moonshine_graph_config_identity(decoder_config),
             resident_capacity: decoder_state.resident_capacity(),
-            adapter_fingerprint: moonshine_adapter_cache_fingerprint(
-                adapter.as_ref().map(resolved_lora_adapter),
-            ),
             output_contract: resolved_runtime.output_contract(),
             output_plan: resolved_runtime.output_plan(),
             reuse_mode: resolved_runtime.reuse_mode(),
@@ -950,8 +883,6 @@ impl MoonshineGgmlExecutor {
                 &prepared.encoder_weights,
                 prepared.metadata,
                 &preflight,
-                adapter.as_ref().map(resolved_lora_adapter),
-                backend,
                 encoder_config,
             )
             .map_err(|error| MoonshineGgmlExecutorError::EncoderFailed {
@@ -965,22 +896,12 @@ impl MoonshineGgmlExecutor {
                 graph_config: decoder_config,
                 reuse_mode: resolved_runtime.reuse_mode(),
             };
-            let decoder = if let Some(shared_weights) = encoder.cloned_loaded_weights() {
-                MoonshineDecoderGraphRuntime::new_with_shared_pack_weights(
-                    decoder_input,
-                    &preflight,
-                    adapter.as_ref().map(resolved_lora_adapter),
-                    greedy_step_output_mode,
-                    shared_weights,
-                )
-            } else {
-                MoonshineDecoderGraphRuntime::new_with_greedy_step_output_mode(
-                    decoder_input,
-                    &preflight,
-                    adapter.as_ref().map(resolved_lora_adapter),
-                    greedy_step_output_mode,
-                )
-            }
+            let decoder = MoonshineDecoderGraphRuntime::new_with_shared_pack_weights(
+                decoder_input,
+                &preflight,
+                greedy_step_output_mode,
+                encoder.cloned_loaded_weights(),
+            )
             .map_err(|error| MoonshineGgmlExecutorError::DecoderFailed {
                 reason: error.to_string(),
             })?;
@@ -1088,19 +1009,13 @@ impl MoonshineGgmlExecutor {
     }
 }
 
-/// Decide whether the moonshine decode may go through the shared serve-batch
-/// worker. Dynamic adapters force the direct decode path: the serve-batch
-/// worker pools runtimes per pack and would need adapter-aware job routing;
-/// Phase 0 keeps that surface untouched (adapter active => always bypass).
 fn can_use_moonshine_serve_batch(
     skip_serve_batch: bool,
-    adapter_active: bool,
     decoder_backend: GgmlCpuGraphBackend,
     decoder_uses_scheduler: bool,
     resolved_runtime: ResolvedFamilyRuntimeInput,
 ) -> bool {
     !skip_serve_batch
-        && !adapter_active
         && matches!(
             decoder_backend,
             GgmlCpuGraphBackend::Gpu | GgmlCpuGraphBackend::Metal
@@ -1138,12 +1053,6 @@ impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
         _weights: Option<&OfflineWeightKey>,
     ) -> OfflineBatching {
         OfflineBatching::CapacityKeyed
-    }
-
-    fn adapter_binding_strategy(
-        &self,
-    ) -> crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy {
-        crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy::MoonshineLoraV1
     }
 
     fn evict_prepared_runtime_content_id(&self, pack_content_id: &str) {
@@ -1189,7 +1098,6 @@ impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
             let _fence = self.cpu_models.clear();
             self.cpu_sessions.clear();
         }
-        self.lora_adapters.clear();
         self.runtime_cache_by_path.clear();
     }
 }
@@ -1224,12 +1132,6 @@ fn moonshine_execute_error_to_ggml(
 }
 
 impl GgmlAsrStreamingExecutor for MoonshineGgmlExecutor {
-    fn adapter_binding_strategy(
-        &self,
-    ) -> crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy {
-        crate::models::ggml_family_adapter::GgmlAdapterBindingStrategy::MoonshineLoraV1
-    }
-
     fn executor_id(&self) -> &'static str {
         MOONSHINE_STREAMING_EXECUTOR_ID
     }
@@ -1452,7 +1354,6 @@ mod tests {
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
                 false,
-                false,
             ));
             assert!(
                 moonshine_unified_runtime_enabled(
@@ -1460,7 +1361,6 @@ mod tests {
                     gpu,
                     Some(&preference),
                     Some(ExecutionPlacement::Hybrid),
-                    false,
                     false,
                 ),
                 "Hybrid request with both neural graphs on GPU must share one owner"
@@ -1471,7 +1371,6 @@ mod tests {
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
                 false,
-                false,
             ));
             assert!(!moonshine_unified_runtime_enabled(
                 gpu,
@@ -1479,22 +1378,12 @@ mod tests {
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
                 false,
-                false,
             ));
             assert!(!moonshine_unified_runtime_enabled(
                 gpu,
                 gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                true,
-                false,
-            ));
-            assert!(!moonshine_unified_runtime_enabled(
-                gpu,
-                gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                false,
                 true,
             ));
         }
@@ -1510,7 +1399,6 @@ mod tests {
                 gpu,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
-                false,
                 false,
             ));
         }
@@ -1596,7 +1484,6 @@ mod tests {
         let lane = ExecutionLaneKey::unscoped_for_backend(GgmlCpuGraphBackend::Cpu);
         let feature_key = MoonshineDecodeFeatureKey {
             output_mode: DeviceGreedyStepOutputMode::FullLogits,
-            adapter_active: false,
             phrase_bias_active: false,
             word_timestamps: false,
             streaming: true,
@@ -1616,7 +1503,6 @@ mod tests {
                 MoonshineGgmlExecutor::default().checkout_decoder_runtime(
                     &preflight,
                     prepared,
-                    None,
                     decoder_state,
                     fresh_runtime(),
                     captured_config,
@@ -1655,7 +1541,6 @@ mod tests {
     fn feature_bits_isolate_owner_cache_topology() {
         let base = MoonshineDecodeFeatureKey {
             output_mode: DeviceGreedyStepOutputMode::FullLogits,
-            adapter_active: false,
             phrase_bias_active: false,
             word_timestamps: false,
             streaming: false,
@@ -1670,13 +1555,6 @@ mod tests {
         assert!(base.permits_shared_cpu_owner());
         assert!(!streaming.permits_shared_cpu_owner());
         assert!(!batch.permits_shared_cpu_owner());
-        assert!(
-            !MoonshineDecodeFeatureKey {
-                adapter_active: true,
-                ..base
-            }
-            .permits_shared_cpu_owner()
-        );
         assert_ne!(base, phrase);
         assert_ne!(base, streaming);
         assert_ne!(base, batch);
@@ -1688,21 +1566,6 @@ mod tests {
         // upgrading the topology.
         assert!(!can_use_moonshine_serve_batch(
             false,
-            false,
-            GgmlCpuGraphBackend::Gpu,
-            false,
-            fresh_runtime(),
-        ));
-    }
-
-    #[test]
-    fn active_adapter_forces_serve_batch_bypass() {
-        // OADP Phase 0 contract: an active dynamic adapter ALWAYS bypasses the
-        // shared serve-batch worker (its pooled runtimes are adapter-free),
-        // even when every other condition would allow serve-batch.
-        assert!(!can_use_moonshine_serve_batch(
-            false,
-            true,
             GgmlCpuGraphBackend::Gpu,
             false,
             fresh_runtime(),
@@ -1715,20 +1578,17 @@ mod tests {
         // each independently force the direct path.
         assert!(!can_use_moonshine_serve_batch(
             true,
-            false,
             GgmlCpuGraphBackend::Gpu,
             false,
             fresh_runtime(),
         ));
         assert!(!can_use_moonshine_serve_batch(
             false,
-            false,
             GgmlCpuGraphBackend::Cpu,
             false,
             fresh_runtime(),
         ));
         assert!(!can_use_moonshine_serve_batch(
-            false,
             false,
             GgmlCpuGraphBackend::Gpu,
             true,
@@ -1768,9 +1628,8 @@ mod tests {
         use crate::models::device_greedy_token::decode_logits_consumers_for_request;
 
         for consumers in [
-            decode_logits_consumers_for_request(MOONSHINE_GGML_ADAPTER_ID, true, false, false),
-            decode_logits_consumers_for_request(MOONSHINE_GGML_ADAPTER_ID, false, true, false),
-            decode_logits_consumers_for_request(MOONSHINE_GGML_ADAPTER_ID, false, false, true),
+            decode_logits_consumers_for_request(MOONSHINE_GGML_ADAPTER_ID, true, false),
+            decode_logits_consumers_for_request(MOONSHINE_GGML_ADAPTER_ID, false, true),
             GgmlDecodeLogitsConsumers::none().with_debug_logits(true),
         ] {
             let resolved = ResolvedFamilyRuntimeInput::resolve_with_output_contract_and_consumers(

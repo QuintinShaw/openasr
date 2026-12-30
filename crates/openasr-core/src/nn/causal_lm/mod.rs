@@ -19,7 +19,6 @@ use crate::ggml_runtime::{
     GgmlDecodeOutputPlan, GgmlFlashAttentionPrecision, GgmlLoadedTensor, GgmlRopeExtParams,
     GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena, ResolvedFamilyRuntimeInput,
 };
-use crate::models::lora_adapter::LoraSlot;
 use crate::nn::decoder::{
     LlmDecoderStackConfig, LlmKvCachePolicy, LlmKvCacheSpec, LlmLayerWeights, LlmQkvWeights,
     LlmReusableDecodeGraph,
@@ -131,8 +130,8 @@ pub(crate) enum Qwen3AsrLlmTransformerError {
 }
 
 /// The resident arena contains exactly one QKV representation per layer.
-/// Per-projection LoRA requires split leaves; otherwise compatible native
-/// rows are concatenated directly into one fused tensor during upload.
+/// Compatible native rows can be concatenated into one fused tensor during
+/// upload; other layouts keep split weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QkvStorageMode {
     Fused { ggml_type: i32 },
@@ -203,8 +202,6 @@ struct Qwen3AsrLlmLayerWeightHandles {
     gate_weight: LlmWeightHandle,
     up_weight: LlmWeightHandle,
     down_weight: LlmWeightHandle,
-    /// Optional LoRA side-path slots (all `None` when no adapter is active).
-    lora: QwenLayerLoraSlots,
 }
 
 struct Qwen3AsrLlmFusedLogitsHeadHandles {
@@ -264,21 +261,6 @@ fn qwen_llm_layer_weights<'a>(
     layer: &Qwen3AsrLlmLayerWeightHandles,
     arena: &GgmlStaticTensorArena,
 ) -> LlmLayerWeights<'a> {
-    qwen_llm_layer_weights_with_lora(layer, arena)
-}
-
-fn qwen_llm_layer_weights_with_lora<'a>(
-    layer: &Qwen3AsrLlmLayerWeightHandles,
-    arena: &GgmlStaticTensorArena,
-) -> LlmLayerWeights<'a> {
-    use crate::nn::decoder::LlmLoraSlot;
-    // Helper: convert an arena-resident QwenLoraSlot to a graph-level LlmLoraSlot.
-    let to_graph = |s: LoraSlot| -> LlmLoraSlot<'a> {
-        LlmLoraSlot {
-            a: arena.graph_tensor(s.a),
-            b_scaled: arena.graph_tensor(s.b_scaled),
-        }
-    };
     LlmLayerWeights {
         attn_norm_weight: arena.graph_tensor(layer.attn_norm_weight),
         qkv: match layer.qkv {
@@ -303,13 +285,6 @@ fn qwen_llm_layer_weights_with_lora<'a>(
         ffn_gate_weight: layer.gate_weight.as_graph_tensor(arena),
         ffn_up_weight: layer.up_weight.as_graph_tensor(arena),
         ffn_down_weight: layer.down_weight.as_graph_tensor(arena),
-        q_lora: layer.lora.attn_q.map(to_graph),
-        k_lora: layer.lora.attn_k.map(to_graph),
-        v_lora: layer.lora.attn_v.map(to_graph),
-        output_lora: layer.lora.attn_output.map(to_graph),
-        ffn_gate_lora: layer.lora.ffn_gate.map(to_graph),
-        ffn_up_lora: layer.lora.ffn_up.map(to_graph),
-        ffn_down_lora: layer.lora.ffn_down.map(to_graph),
     }
 }
 
@@ -539,16 +514,4 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             })
             .unwrap_or(false)
     }
-}
-
-/// Optional LoRA slots for one LLM decoder layer. All `None` = no adapter.
-#[derive(Default, Clone, Copy)]
-struct QwenLayerLoraSlots {
-    attn_q: Option<LoraSlot>,
-    attn_k: Option<LoraSlot>,
-    attn_v: Option<LoraSlot>,
-    attn_output: Option<LoraSlot>,
-    ffn_gate: Option<LoraSlot>,
-    ffn_up: Option<LoraSlot>,
-    ffn_down: Option<LoraSlot>,
 }

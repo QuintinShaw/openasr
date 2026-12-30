@@ -99,7 +99,6 @@ fn session_eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
         && !options.serve_batch.enabled()
         && options.prompt.is_none()
         && options.prompt_token_ids.is_none()
-        && crate::adapter_pack::active_adapter_path(options.adapter_path.as_deref()).is_none()
         && !selection_evidence_requested()
         && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
             backend,

@@ -21,11 +21,9 @@ const UNPREFLIGHTED_READER_METHODS: &[&str] =
 const DIRECT_METADATA_FUNCTIONS: &[&str] = &[
     "read_gguf_metadata",
     "read_gguf_metadata_from_runtime_source",
-    "read_gguf_metadata_from_runtime_source_with_limits",
     "read_gguf_metadata_from_context",
     "read_gguf_tensor_index",
     "read_gguf_tensor_index_from_runtime_source",
-    "read_gguf_tensor_index_from_runtime_source_with_limits",
     "read_gguf_tensor_index_from_context",
     "load_gguf_metadata_and_tensor_index_with_c_parser_sandbox",
 ];

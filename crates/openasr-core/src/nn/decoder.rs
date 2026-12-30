@@ -1195,19 +1195,6 @@ pub(crate) struct LlmLayerConfig {
     pub flash_attention_precision: GgmlFlashAttentionPrecision,
 }
 
-/// A LoRA side-path for one 2-D linear in the LLM decoder stack.
-/// `y = W@x + b_scaled@(a@x)` where `b_scaled` is B pre-multiplied by
-/// `alpha/rank` at load time (same convention as Moonshine's `LoraSlot`).
-/// Both tensors are arena-resident `GgmlCpuTensor`s, already uploaded by the
-/// caller before graph construction begins.
-#[derive(Clone, Copy)]
-pub(crate) struct LlmLoraSlot<'a> {
-    /// `[input_dim, rank]` f32, ne0-major.
-    pub a: GgmlCpuTensor<'a>,
-    /// `[rank, output_dim]` f32, ne0-major, pre-scaled by `alpha/rank`.
-    pub b_scaled: GgmlCpuTensor<'a>,
-}
-
 /// Mutually-exclusive resident storage for one layer's Q/K/V projections.
 /// Keeping this as an enum is load-bearing: a normal fused decoder must not
 /// retain three dead split tensors beside the fused tensor merely to represent
@@ -1230,12 +1217,6 @@ pub(crate) enum LlmQkvWeights<'a> {
 /// (optional bias) → (optional q/k-norm) → out-proj → ffn-norm → gate/up/down.
 /// The fused-vs-split decision is resolved before native tensors are declared;
 /// the representation cannot own both shapes at once.
-///
-/// LoRA slots are optional and default to `None`. When ANY of `q_lora`,
-/// `k_lora`, `v_lora` is `Some`, the QKV projection uses the SPLIT path
-/// regardless of `qkv_weight`, so each projection can be individually adapted.
-/// Consumers that leave all slots `None` produce a byte-identical graph to the
-/// pre-LoRA code path.
 ///
 /// `q_norm_weight`/`k_norm_weight` are `Option` because not every decoder-only
 /// LLM family applies QK-norm (Qwen3 does; Qwen2 does not) -- `None` skips the
@@ -1263,14 +1244,6 @@ pub(crate) struct LlmLayerWeights<'a> {
     pub ffn_gate_weight: GgmlCpuTensor<'a>,
     pub ffn_up_weight: GgmlCpuTensor<'a>,
     pub ffn_down_weight: GgmlCpuTensor<'a>,
-    // LoRA side-paths — all None by default (additive, no-op).
-    pub q_lora: Option<LlmLoraSlot<'a>>,
-    pub k_lora: Option<LlmLoraSlot<'a>>,
-    pub v_lora: Option<LlmLoraSlot<'a>>,
-    pub output_lora: Option<LlmLoraSlot<'a>>,
-    pub ffn_gate_lora: Option<LlmLoraSlot<'a>>,
-    pub ffn_up_lora: Option<LlmLoraSlot<'a>>,
-    pub ffn_down_lora: Option<LlmLoraSlot<'a>>,
 }
 
 /// KV-cache graph tensors (allocated + `set_input`'d by the caller) plus the i32
@@ -1711,86 +1684,14 @@ const RMS_NORM_STEPS: RmsNormSteps = RmsNormSteps {
     scale: "mul",
 };
 
-/// LoRA-aware matmul: `W@x + b_scaled@(a@x)` when `lora` is `Some`, else plain
-/// `W@x`. Used for the output and FFN projections in `llm_layer`. For the QKV
-/// projections the split-path below handles LoRA inline.
-fn llm_lora_matmul<'a, E, F>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    weight: GgmlCpuTensor<'a>,
-    lora: Option<LlmLoraSlot<'a>>,
-    input: GgmlCpuTensor<'a>,
-    step: &'static str,
-    map_err: F,
-) -> Result<GgmlCpuTensor<'a>, E>
-where
-    F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
-{
-    llm_lora_matmul_impl(graph, weight, lora, input, step, false, map_err)
-}
-
-fn llm_lora_matmul_preserving_f32_rhs_range<'a, E, F>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    weight: GgmlCpuTensor<'a>,
-    lora: Option<LlmLoraSlot<'a>>,
-    input: GgmlCpuTensor<'a>,
-    step: &'static str,
-    map_err: F,
-) -> Result<GgmlCpuTensor<'a>, E>
-where
-    F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
-{
-    llm_lora_matmul_impl(graph, weight, lora, input, step, true, map_err)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn llm_lora_matmul_impl<'a, E, F>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    weight: GgmlCpuTensor<'a>,
-    lora: Option<LlmLoraSlot<'a>>,
-    input: GgmlCpuTensor<'a>,
-    step: &'static str,
-    preserve_f32_rhs_range: bool,
-    map_err: F,
-) -> Result<GgmlCpuTensor<'a>, E>
-where
-    F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
-{
-    let base = if preserve_f32_rhs_range {
-        graph.mul_mat_preserving_f32_range(weight, input)
-    } else {
-        graph.mul_mat(weight, input)
-    }
-    .map_err(|source| map_err(step, source))?;
-    let Some(lora) = lora else {
-        return Ok(base);
-    };
-    let lora_step = "llm_lora_inner";
-    let ax = graph
-        .mul_mat(lora.a, input)
-        .map_err(|source| map_err(lora_step, source))?;
-    let delta = graph
-        .mul_mat(lora.b_scaled, ax)
-        .map_err(|source| map_err(lora_step, source))?;
-    graph
-        .add(base, delta)
-        .map_err(|source| map_err(lora_step, source))
-}
-
 /// Project Q/K/V from the normalized hidden state. Fused path: one `mul_mat` on a
 /// concatenated `[q|k|v]` weight, then three `view_2d` slices at f32 byte offsets.
 /// Split path: three separate `mul_mat`. Byte strides assume f32 (matching the
 /// qwen layout the fused weight is built against).
-///
-/// If any per-projection QKV LoRA is present, construction must select
-/// [`LlmQkvWeights::Split`] so each adapter can be applied independently.
-#[allow(clippy::too_many_arguments)]
 fn build_projected_qkv<'a, E, F>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     normed: GgmlCpuTensor<'a>,
     qkv: LlmQkvWeights<'a>,
-    q_lora: Option<LlmLoraSlot<'a>>,
-    k_lora: Option<LlmLoraSlot<'a>>,
-    v_lora: Option<LlmLoraSlot<'a>>,
     q_width: usize,
     k_width: usize,
     v_width: usize,
@@ -1801,15 +1702,6 @@ where
     F: Fn(&'static str, GgmlCpuGraphError) -> E + Copy,
 {
     let element = std::mem::size_of::<f32>();
-    let any_qkv_lora = q_lora.is_some() || k_lora.is_some() || v_lora.is_some();
-    if any_qkv_lora && !matches!(qkv, LlmQkvWeights::Split { .. }) {
-        return Err(map_err(
-            "llm_qkv_storage",
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "per-projection QKV LoRA requires split resident weights",
-            },
-        ));
-    }
     if let LlmQkvWeights::FusedQvSplitK { qv, k } = qkv {
         let qv_width = q_width.checked_add(v_width).ok_or_else(|| {
             map_err(
@@ -1928,9 +1820,15 @@ where
     else {
         unreachable!("fused QKV returned above")
     };
-    let q = llm_lora_matmul(graph, q_weight, q_lora, normed, "llm_q_proj", map_err)?;
-    let k = llm_lora_matmul(graph, k_weight, k_lora, normed, "llm_k_proj", map_err)?;
-    let v = llm_lora_matmul(graph, v_weight, v_lora, normed, "llm_v_proj", map_err)?;
+    let q = graph
+        .mul_mat(q_weight, normed)
+        .map_err(|source| map_err("llm_q_proj", source))?;
+    let k = graph
+        .mul_mat(k_weight, normed)
+        .map_err(|source| map_err("llm_k_proj", source))?;
+    let v = graph
+        .mul_mat(v_weight, normed)
+        .map_err(|source| map_err("llm_v_proj", source))?;
     Ok((q, k, v))
 }
 
@@ -2038,9 +1936,6 @@ where
         graph,
         normed,
         weights.qkv,
-        weights.q_lora,
-        weights.k_lora,
-        weights.v_lora,
         config.q_width,
         config.k_width,
         config.v_width,
@@ -2215,14 +2110,9 @@ where
     let attended = graph
         .reshape_2d(attended, config.q_width, output_tokens)
         .map_err(|source| map_err("llm_attn_reshape2d", source))?;
-    let attn_hidden = llm_lora_matmul(
-        graph,
-        weights.output_weight,
-        weights.output_lora,
-        attended,
-        "llm_out_proj",
-        map_err,
-    )?;
+    let attn_hidden = graph
+        .mul_mat(weights.output_weight, attended)
+        .map_err(|source| map_err("llm_out_proj", source))?;
     let post_attn = graph
         .add(hidden, attn_hidden)
         .map_err(|source| map_err("llm_attn_residual", source))?;
@@ -2245,34 +2135,19 @@ where
             residual: "add",
         },
         |graph, x| {
-            llm_lora_matmul(
-                graph,
-                weights.ffn_gate_weight,
-                weights.ffn_gate_lora,
-                x,
-                "llm_ffn_gate",
-                map_err,
-            )
+            graph
+                .mul_mat(weights.ffn_gate_weight, x)
+                .map_err(|source| map_err("llm_ffn_gate", source))
         },
         |graph, x| {
-            llm_lora_matmul(
-                graph,
-                weights.ffn_up_weight,
-                weights.ffn_up_lora,
-                x,
-                "llm_ffn_up",
-                map_err,
-            )
+            graph
+                .mul_mat(weights.ffn_up_weight, x)
+                .map_err(|source| map_err("llm_ffn_up", source))
         },
         |graph, x| {
-            llm_lora_matmul_preserving_f32_rhs_range(
-                graph,
-                weights.ffn_down_weight,
-                weights.ffn_down_lora,
-                x,
-                "llm_ffn_down",
-                map_err,
-            )
+            graph
+                .mul_mat_preserving_f32_range(weights.ffn_down_weight, x)
+                .map_err(|source| map_err("llm_ffn_down", source))
         },
         map_err,
     )?;
@@ -3373,13 +3248,6 @@ mod tests {
                 ffn_gate_weight: ffn,
                 ffn_up_weight: ffn,
                 ffn_down_weight: ffn,
-                q_lora: None,
-                k_lora: None,
-                v_lora: None,
-                output_lora: None,
-                ffn_gate_lora: None,
-                ffn_up_lora: None,
-                ffn_down_lora: None,
             },
             |_step, source| source,
         )
@@ -3544,13 +3412,6 @@ mod tests {
                 ffn_gate_weight: ffn,
                 ffn_up_weight: ffn,
                 ffn_down_weight: ffn,
-                q_lora: None,
-                k_lora: None,
-                v_lora: None,
-                output_lora: None,
-                ffn_gate_lora: None,
-                ffn_up_lora: None,
-                ffn_down_lora: None,
             },
             |_step, source| source,
         )
@@ -4008,13 +3869,6 @@ mod tests {
                 ffn_gate_weight: ffn,
                 ffn_up_weight: ffn,
                 ffn_down_weight: ffn,
-                q_lora: None,
-                k_lora: None,
-                v_lora: None,
-                output_lora: None,
-                ffn_gate_lora: None,
-                ffn_up_lora: None,
-                ffn_down_lora: None,
             },
             |_step, source| source,
         )

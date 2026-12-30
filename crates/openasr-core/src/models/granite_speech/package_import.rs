@@ -150,7 +150,7 @@ fn ggml_dims_for_pack(shape: &[u64]) -> Vec<u64> {
 
 /// Tensor name prefixes this converter carries into the `.oasr` pack. Every
 /// other top-level key in the checkpoint (there are none known today, but a
-/// future LoRA adapter or auxiliary head should not silently sneak in) is
+/// future auxiliary head should not silently sneak in) is
 /// dropped, not passed through blind.
 const CARRIED_PREFIXES: [&str; 3] = ["encoder.", "projector.", "language_model."];
 
