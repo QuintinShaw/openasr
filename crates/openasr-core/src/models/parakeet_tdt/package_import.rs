@@ -10,30 +10,31 @@
 //! (`joint.pred.*`) and the fused `[vocab+blank | durations]` joint head
 //! (`joint.out.*`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
 use crate::VerifiedPack;
 use crate::arch::PARAKEET_TDT_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
-use crate::models::fastconformer::load_vocab_tokens;
+use crate::ggml_runtime::GgufWriteValue;
+use crate::models::fastconformer::{
+    load_vocab_tokens,
+    parakeet::Parakeet,
+    parakeet_import::{MappedTensor, TensorStorage, build_runtime_tensors, map_encoder, mapped},
+};
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, encode_mapped_tensor, read_source_json_file,
-    validate_error, validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, read_source_json_file, validate_error,
+    validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use super::runtime_contract::{
-    PARAKEET_TDT_BLANK_TOKEN_ID_KEY, PARAKEET_TDT_CONV_KERNEL_KEY, PARAKEET_TDT_DURATIONS_KEY,
-    PARAKEET_TDT_FFN_DIM_KEY, PARAKEET_TDT_HEAD_DIM_KEY, PARAKEET_TDT_HIDDEN_SIZE_KEY,
+    KEYS, PARAKEET_TDT_BLANK_TOKEN_ID_KEY, PARAKEET_TDT_DURATIONS_KEY,
     PARAKEET_TDT_JOINT_HIDDEN_KEY, PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY,
-    PARAKEET_TDT_N_DURATIONS_KEY, PARAKEET_TDT_N_HEADS_KEY, PARAKEET_TDT_N_LAYERS_KEY,
-    PARAKEET_TDT_N_MELS_KEY, PARAKEET_TDT_PRED_HIDDEN_KEY, PARAKEET_TDT_PRED_LAYERS_KEY,
-    PARAKEET_TDT_SCALE_INPUT_KEY, PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY,
-    PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY, PARAKEET_TDT_VOCAB_SIZE_KEY,
+    PARAKEET_TDT_N_DURATIONS_KEY, PARAKEET_TDT_PRED_HIDDEN_KEY, PARAKEET_TDT_PRED_LAYERS_KEY,
+    PARAKEET_TDT_SCALE_INPUT_KEY,
 };
 const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
@@ -117,7 +118,13 @@ pub fn convert_local_parakeet_tdt_source_to_runtime_pack(
         )));
     }
 
-    let tensors = build_parakeet_tdt_runtime_tensors(&safetensors, request.quantization)?;
+    let tensors = build_runtime_tensors(
+        Parakeet::Tdt,
+        TENSOR_QUANTIZATION_CONTRACT,
+        remap_parakeet_tdt_tensor_name,
+        &safetensors,
+        request.quantization,
+    )?;
     let metadata = parakeet_tdt_runtime_gguf_metadata(&config, request, &vocab_tokens);
 
     let verified = OasrPackWriter::write(
@@ -139,74 +146,6 @@ pub fn convert_local_parakeet_tdt_source_to_runtime_pack(
         verified_pack: verified,
         tensor_count,
         blank_token_id: config.blank_token_id,
-    })
-}
-
-fn build_parakeet_tdt_runtime_tensors(
-    safetensors: &SafetensorsFile,
-    quantization: ParakeetTdtQuantizationMode,
-) -> Result<Vec<GgufWriteTensor>, LocalSourceImportError> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for tensor in &safetensors.header().tensors {
-        let Some(mapped) = remap_parakeet_tdt_tensor_name(tensor.name.as_str()) else {
-            continue;
-        };
-        if !seen.insert(mapped.target_name.clone()) {
-            return Err(validate_error(format!(
-                "parakeet-tdt import mapped duplicate destination tensor '{}'",
-                mapped.target_name
-            )));
-        }
-        let target_dims = normalize_weight_dims(&mapped.target_name, tensor.shape.as_slice());
-        let data = safetensors.tensor_data(tensor)?;
-        let tensor_type = quantized_tensor_type_for_tensor(
-            &mapped.target_name,
-            &target_dims,
-            mapped.storage,
-            quantization,
-        );
-        out.push(encode_mapped_tensor(
-            "parakeet-tdt",
-            tensor,
-            data,
-            mapped.target_name,
-            target_dims,
-            tensor_type,
-            mapped.storage == TensorStorage::F32,
-        )?);
-    }
-    Ok(out)
-}
-
-/// `enc.blk.{i}.{suffix}` — the conformer encoder-layer convention shared with
-/// parakeet-ctc/cohere (consumed by `nn::encoder::conformer_block`).
-fn enc_blk(layer: usize, suffix: &str) -> String {
-    format!("enc.blk.{layer}.{suffix}")
-}
-
-/// Storage class for a mapped tensor when it is not quantized: `F32` for
-/// norms/biases/conv/BN/subsampling (numerically sensitive or ggml-required
-/// f32), `F16Quantizable` for the encoder 2-D linears (quantized when a quant
-/// mode is selected), `F16` for the predictor/joint weights. CPU dequantizes
-/// those small recurrent tensors once for the scalar oracle; accelerated
-/// routes bind the same f16 tensors directly into their persistent graphs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TensorStorage {
-    F32,
-    F16,
-    F16Quantizable,
-}
-
-struct MappedTensor {
-    target_name: String,
-    storage: TensorStorage,
-}
-
-fn mapped(target_name: String, storage: TensorStorage) -> Option<MappedTensor> {
-    Some(MappedTensor {
-        target_name,
-        storage,
     })
 }
 
@@ -250,78 +189,7 @@ fn remap_parakeet_tdt_tensor_name(source_name: &str) -> Option<MappedTensor> {
         };
         return mapped(format!("dec.lstm.{layer}.{target}"), storage);
     }
-    // ----- FastConformer encoder (same conventions as parakeet-ctc) -----
-    if let Some(rest) = source_name.strip_prefix("encoder.subsampling.") {
-        return mapped(format!("enc.sub.{rest}"), TensorStorage::F32);
-    }
-    let rest = source_name.strip_prefix("encoder.layers.")?;
-    let (layer, tail) = rest.split_once('.')?;
-    let layer: usize = layer.parse().ok()?;
-    let (suffix, storage) = match tail {
-        "norm_feed_forward1.weight" => ("ff1.norm.weight", TensorStorage::F32),
-        "norm_feed_forward1.bias" => ("ff1.norm.bias", TensorStorage::F32),
-        "feed_forward1.linear1.weight" => ("ff1.up.weight", TensorStorage::F16Quantizable),
-        "feed_forward1.linear2.weight" => ("ff1.down.weight", TensorStorage::F16Quantizable),
-        "norm_self_att.weight" => ("attn.norm.weight", TensorStorage::F32),
-        "norm_self_att.bias" => ("attn.norm.bias", TensorStorage::F32),
-        "self_attn.q_proj.weight" => ("attn.q.weight", TensorStorage::F16Quantizable),
-        "self_attn.k_proj.weight" => ("attn.k.weight", TensorStorage::F16Quantizable),
-        "self_attn.v_proj.weight" => ("attn.v.weight", TensorStorage::F16Quantizable),
-        "self_attn.o_proj.weight" => ("attn.out.weight", TensorStorage::F16Quantizable),
-        "self_attn.relative_k_proj.weight" => ("attn.pos.weight", TensorStorage::F16Quantizable),
-        "self_attn.bias_u" => ("attn.pos_bias_u", TensorStorage::F32),
-        "self_attn.bias_v" => ("attn.pos_bias_v", TensorStorage::F32),
-        "norm_conv.weight" => ("conv.norm.weight", TensorStorage::F32),
-        "norm_conv.bias" => ("conv.norm.bias", TensorStorage::F32),
-        "conv.pointwise_conv1.weight" => ("conv.pw1.weight", TensorStorage::F32),
-        "conv.depthwise_conv.weight" => ("conv.dw.weight", TensorStorage::F32),
-        "conv.norm.weight" => ("conv.bn.weight", TensorStorage::F32),
-        "conv.norm.bias" => ("conv.bn.bias", TensorStorage::F32),
-        "conv.norm.running_mean" => ("conv.bn.mean", TensorStorage::F32),
-        "conv.norm.running_var" => ("conv.bn.var", TensorStorage::F32),
-        "conv.pointwise_conv2.weight" => ("conv.pw2.weight", TensorStorage::F32),
-        "norm_feed_forward2.weight" => ("ff2.norm.weight", TensorStorage::F32),
-        "norm_feed_forward2.bias" => ("ff2.norm.bias", TensorStorage::F32),
-        "feed_forward2.linear1.weight" => ("ff2.up.weight", TensorStorage::F16Quantizable),
-        "feed_forward2.linear2.weight" => ("ff2.down.weight", TensorStorage::F16Quantizable),
-        "norm_out.weight" => ("out.norm.weight", TensorStorage::F32),
-        "norm_out.bias" => ("out.norm.bias", TensorStorage::F32),
-        _ => return None,
-    };
-    mapped(enc_blk(layer, suffix), storage)
-}
-
-/// Reverse the dims of rank>=2 `.weight` tensors (HF `[out, in]` -> ggml
-/// `[in, out]` for `mul_mat`; conv kernels `[OC, IC, kh, kw]` -> `[kw, kh, IC,
-/// OC]`), plus the Transformer-XL `pos_bias_u/v` — exactly the parakeet-ctc /
-/// cohere rule so every tensor feeding the shared conformer block keeps the
-/// proven layout. The reversal is layout-free for the host-consumed
-/// decoder/joint tensors (the flat buffer is unchanged; only the dim order
-/// flips), so the rule is applied uniformly.
-fn normalize_weight_dims(target_name: &str, source_shape: &[u64]) -> Vec<u64> {
-    let reverse = target_name.ends_with(".weight")
-        || target_name.contains("pos_bias")
-        || target_name.contains("w_ih")
-        || target_name.contains("w_hh");
-    if reverse && source_shape.len() >= 2 {
-        let mut dims = source_shape.to_vec();
-        dims.reverse();
-        dims
-    } else {
-        source_shape.to_vec()
-    }
-}
-
-fn quantized_tensor_type_for_tensor(
-    name: &str,
-    dims: &[u64],
-    storage: TensorStorage,
-    quantization: ParakeetTdtQuantizationMode,
-) -> Option<GgufWriteTensorType> {
-    if storage != TensorStorage::F16Quantizable {
-        return None;
-    }
-    TENSOR_QUANTIZATION_CONTRACT.target_write_type(name, dims, quantization)
+    map_encoder(source_name, Parakeet::Tdt)
 }
 
 /// Runtime tensor name prefix for the parakeet-tdt conformer encoder
@@ -355,23 +223,20 @@ fn parakeet_tdt_runtime_gguf_metadata(
     let mut put_u32 = |key: &str, value: u32| {
         metadata.insert(key.to_string(), GgufWriteValue::U32(value));
     };
-    put_u32(PARAKEET_TDT_N_LAYERS_KEY, enc.num_hidden_layers as u32);
-    put_u32(PARAKEET_TDT_HIDDEN_SIZE_KEY, enc.hidden_size as u32);
-    put_u32(PARAKEET_TDT_N_HEADS_KEY, enc.num_attention_heads as u32);
-    put_u32(PARAKEET_TDT_HEAD_DIM_KEY, head_dim as u32);
-    put_u32(PARAKEET_TDT_FFN_DIM_KEY, enc.intermediate_size as u32);
-    put_u32(PARAKEET_TDT_CONV_KERNEL_KEY, enc.conv_kernel_size as u32);
-    put_u32(PARAKEET_TDT_N_MELS_KEY, enc.num_mel_bins as u32);
+    put_u32(KEYS.n_layers, enc.num_hidden_layers as u32);
+    put_u32(KEYS.hidden_size, enc.hidden_size as u32);
+    put_u32(KEYS.n_heads, enc.num_attention_heads as u32);
+    put_u32(KEYS.head_dim, head_dim as u32);
+    put_u32(KEYS.ffn_dim, enc.intermediate_size as u32);
+    put_u32(KEYS.conv_kernel, enc.conv_kernel_size as u32);
+    put_u32(KEYS.n_mels, enc.num_mel_bins as u32);
+    put_u32(KEYS.subsampling_factor, enc.subsampling_factor as u32);
     put_u32(
-        PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY,
-        enc.subsampling_factor as u32,
-    );
-    put_u32(
-        PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY,
+        KEYS.subsampling_channels,
         enc.subsampling_conv_channels as u32,
     );
     put_u32(PARAKEET_TDT_SCALE_INPUT_KEY, u32::from(enc.scale_input));
-    put_u32(PARAKEET_TDT_VOCAB_SIZE_KEY, config.vocab_size as u32);
+    put_u32(KEYS.vocab_size, config.vocab_size as u32);
     put_u32(PARAKEET_TDT_BLANK_TOKEN_ID_KEY, config.blank_token_id);
     put_u32(
         PARAKEET_TDT_PRED_HIDDEN_KEY,
@@ -406,6 +271,10 @@ fn parakeet_tdt_runtime_gguf_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ggml_runtime::GgufWriteTensorType;
+    use crate::models::fastconformer::parakeet_import::{
+        normalize_weight_dims, quantized_tensor_type_for_tensor,
+    };
     use std::path::Path;
 
     fn fixture_config() -> ParakeetTdtConfigJson {
@@ -466,6 +335,7 @@ mod tests {
         // request clamps to q8_0 so the acoustic encoder never goes sub-Q8.
         assert_eq!(
             quantized_tensor_type_for_tensor(
+                TENSOR_QUANTIZATION_CONTRACT,
                 &up.target_name,
                 &[1024, 4096],
                 up.storage,
@@ -477,6 +347,7 @@ mod tests {
         assert_eq!(head.storage, TensorStorage::F16);
         assert_eq!(
             quantized_tensor_type_for_tensor(
+                TENSOR_QUANTIZATION_CONTRACT,
                 &head.target_name,
                 &[640, 8198],
                 head.storage,
@@ -489,14 +360,17 @@ mod tests {
     #[test]
     fn reverses_projection_and_lstm_dims() {
         assert_eq!(
-            normalize_weight_dims("enc.proj.weight", &[640, 1024]),
+            normalize_weight_dims(Parakeet::Tdt, "enc.proj.weight", &[640, 1024]),
             vec![1024, 640]
         );
         assert_eq!(
-            normalize_weight_dims("dec.lstm.0.w_ih", &[2560, 640]),
+            normalize_weight_dims(Parakeet::Tdt, "dec.lstm.0.w_ih", &[2560, 640]),
             vec![640, 2560]
         );
-        assert_eq!(normalize_weight_dims("joint.out.bias", &[8198]), vec![8198]);
+        assert_eq!(
+            normalize_weight_dims(Parakeet::Tdt, "joint.out.bias", &[8198]),
+            vec![8198]
+        );
     }
 
     #[test]

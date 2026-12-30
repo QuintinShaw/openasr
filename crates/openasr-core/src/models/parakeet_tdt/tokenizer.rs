@@ -3,90 +3,43 @@
 //! frame spans (the model's own alignment output — not a uniform
 //! approximation).
 
-use crate::models::token_table::TokenTable;
-
-use crate::api::backend::WordTimestamp;
-use crate::ggml_runtime::GgufMetadata;
-use crate::models::phrase_bias_decode::{
-    PhraseBiasTokenEncoder, encode_sentencepiece_phrase_bias_tokens,
-};
-use crate::models::sentencepiece_word_timestamps::{
-    TimedSentencePieceToken, assemble_sentencepiece_word_timestamps, frame_to_seconds,
-};
-use crate::models::spm_decoder::{SpmDecoderConfig, decode_spm_pieces};
-
 use super::greedy::ParakeetTdtEmittedToken;
+use crate::api::backend::WordTimestamp;
+use crate::models::fastconformer::parakeet_tokenizer::ParakeetTokenizer;
 
-pub(crate) struct ParakeetTdtTokenizer(TokenTable);
-
-impl ParakeetTdtTokenizer {
-    pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        self.0
-            .retained_system_memory_bytes()
-            .map_err(|reason| format!("parakeet-tdt tokenizer {reason}"))
-    }
-
-    pub(crate) fn from_metadata(metadata: &GgufMetadata) -> Result<Self, String> {
-        TokenTable::from_metadata(metadata)
-            .map(Self)
-            .map_err(|reason| format!("parakeet-tdt {reason}"))
-    }
-
-    /// SentencePiece detokenize: concatenate pieces, turn the `▁` word marker
-    /// into a space, trim. (TDT emissions are already blank-free.)
-    pub(crate) fn decode(&self, ids: &[u32]) -> Result<String, String> {
-        let mut pieces = Vec::with_capacity(ids.len());
-        for &id in ids {
-            let token = self.0.token(id)?;
-            pieces.push(token);
-        }
-        Ok(decode_spm_pieces(pieces, SpmDecoderConfig::PLAIN_UNIGRAM))
-    }
-
-    /// Assemble word timestamps from the emitted tokens' TDT frame spans.
-    /// `frame_count` is the encoder frame count the spans index into.
-    pub(crate) fn word_timestamps_from_emitted(
+impl ParakeetTokenizer {
+    pub(super) fn word_timestamps_from_emitted(
         &self,
         emitted: &[ParakeetTdtEmittedToken],
         duration_seconds: f32,
         frame_count: usize,
     ) -> Result<Vec<WordTimestamp>, String> {
-        if emitted.is_empty() || frame_count == 0 || !duration_seconds.is_finite() {
-            return Ok(Vec::new());
-        }
-        let mut timed = Vec::with_capacity(emitted.len());
-        for token in emitted {
-            let piece = self.0.token(token.token_id)?;
-            let start_seconds = frame_to_seconds(token.start_frame, frame_count, duration_seconds);
-            let end_seconds =
-                frame_to_seconds(token.end_frame, frame_count, duration_seconds).max(start_seconds);
-            timed.push(TimedSentencePieceToken {
-                token: piece,
-                start_seconds,
-                end_seconds,
-                probability: Some(token.probability),
-            });
-        }
-        Ok(assemble_sentencepiece_word_timestamps(timed))
-    }
-}
-
-impl PhraseBiasTokenEncoder for ParakeetTdtTokenizer {
-    fn encode_phrase_bias_tokens(&self, phrase: &str) -> Result<Option<Vec<u32>>, String> {
-        encode_sentencepiece_phrase_bias_tokens(phrase, self.0.token_ids(), "parakeet-tdt")
+        self.word_timestamps(
+            emitted.iter().map(|span| {
+                (
+                    span.token_id,
+                    span.start_frame,
+                    span.end_frame,
+                    span.probability,
+                )
+            }),
+            duration_seconds,
+            frame_count,
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::fastconformer::parakeet::Parakeet;
 
-    fn tokenizer() -> ParakeetTdtTokenizer {
+    fn tokenizer() -> ParakeetTokenizer {
         let tokens = ["▁hello", "▁wor", "ld", "<blank>"]
             .iter()
             .map(|token| token.to_string())
             .collect::<Vec<_>>();
-        ParakeetTdtTokenizer(TokenTable::from_tokens(tokens).unwrap())
+        ParakeetTokenizer::from_tokens(tokens, Parakeet::Tdt)
     }
 
     #[test]

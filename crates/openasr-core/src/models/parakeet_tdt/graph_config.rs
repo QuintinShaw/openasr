@@ -1,9 +1,5 @@
 use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig};
-use crate::models::graph_runtime_config::{
-    ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
-};
-
 pub(super) const V3_Q8_0: &str =
     "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454";
 
@@ -13,13 +9,7 @@ const OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE: &str =
 pub(crate) fn parakeet_tdt_encoder_graph_config(
     backend: GgmlCpuGraphBackend,
 ) -> GgmlCpuGraphConfig {
-    let mut config = configure_model_runtime_graph_config_from_env(
-        GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
-        ModelMetalRuntimeOverrides {
-            default_use_scheduler_when_unset: None,
-            default_n_threads_when_unset: None,
-        },
-    );
+    let mut config = crate::models::fastconformer::parakeet::encoder_graph_config(backend);
     // A trace binds each compute to a single prepared graph. Alternating
     // predictor and joint on one scheduler would reprepare them per symbol.
     if config.backend == GgmlCpuGraphBackend::Cpu

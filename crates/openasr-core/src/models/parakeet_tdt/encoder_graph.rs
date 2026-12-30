@@ -7,19 +7,17 @@
 //! consumes. Qualified offline CPU sessions and accelerated routes run the
 //! predictor and joint in persistent graphs; other CPU paths use the host oracle.
 
-use super::graph_config::TdtHeadPlan;
-use crate::ggml_runtime::{
-    GgmlCpuGraphError, GgmlStaticTensor, GgufRuntimeSourcePreflight, WeightSlot,
-};
-use crate::models::fastconformer::{
-    self, FastConformerEncoderCore, FastConformerGraphError, FastConformerStackConfig,
-};
-
 use super::device_decoder_graph::ParakeetTdtDeviceDecoder;
 use super::encoder_weights::ParakeetTdtEncoderWeights;
+use super::graph_config::TdtHeadPlan;
 use super::runtime_contract::ParakeetTdtExecutionMetadata;
-
-const PARAKEET_TDT_TAIL_STATIC_TENSORS: usize = 1;
+use crate::ggml_runtime::{GgmlCpuGraphError, GgufRuntimeSourcePreflight};
+use crate::models::fastconformer;
+use crate::models::fastconformer::{
+    FastConformerGraphError, FastConformerStackConfig,
+    parakeet::{Parakeet, ParakeetEncoder},
+    parakeet_frontend::ParakeetMelFeatures,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetTdtEncoderError {
@@ -43,15 +41,6 @@ impl FastConformerGraphError for ParakeetTdtEncoderError {
     }
 }
 
-/// 128-bin log-mel features for one utterance: `data` is row-major
-/// `[n_mels, n_frames]` (n_mels fastest).
-#[derive(Debug, Clone)]
-pub(crate) struct ParakeetTdtMelFeatures {
-    pub data: Vec<f32>,
-    pub n_frames: usize,
-    pub n_mels: usize,
-}
-
 /// Encoder output: per-frame joint-projected encoder features.
 /// `features[frame * joint_hidden + j]` (frame-major).
 #[derive(Debug, Clone)]
@@ -66,15 +55,14 @@ pub(crate) struct ParakeetTdtEncoderGraph {
     // Must drop before `core`: both persistent sessions reference the core's
     // runner/backend and mmap-backed loaded tensors.
     device_decoder: Option<ParakeetTdtDeviceDecoder>,
-    core: FastConformerEncoderCore,
-    enc_proj_weight: WeightSlot,
-    enc_proj_bias: GgmlStaticTensor,
+    encoder: ParakeetEncoder,
     allow_f16_glu: bool,
 }
 
 impl ParakeetTdtEncoderGraph {
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let core = crate::models::parakeet_runtime_memory::graph_retained_bytes(&self.core)?;
+        let core =
+            crate::models::parakeet_runtime_memory::graph_retained_bytes(&self.encoder.core)?;
         let decoder = self
             .device_decoder
             .as_ref()
@@ -92,24 +80,14 @@ impl ParakeetTdtEncoderGraph {
         config: crate::ggml_runtime::GgmlCpuGraphConfig,
         head: TdtHeadPlan,
     ) -> Result<Self, ParakeetTdtEncoderError> {
-        let (mut core, (enc_proj_weight, enc_proj_bias)) = FastConformerEncoderCore::build(
+        let mut encoder = ParakeetEncoder::build::<ParakeetTdtEncoderError>(
             config,
-            PARAKEET_TDT_TAIL_STATIC_TENSORS,
             metadata.hidden_size,
             runtime_preflight,
-            &weights.subsampling,
-            &weights.layers,
-            |arena, loaded| {
-                let weight = fastconformer::bind_loaded(loaded, &weights.enc_proj_weight.name)?;
-                let bias =
-                    fastconformer::alloc_static(arena, &weights.enc_proj_bias, "enc_proj_b")?;
-                Ok((weight, bias))
-            },
-            |arena, &(_, bias)| {
-                fastconformer::upload_static(arena, bias, &weights.enc_proj_bias, "enc_proj_b")
-            },
+            weights,
+            Parakeet::Tdt,
         )?;
-
+        let core = &mut encoder.core;
         let device_decoder = if let TdtHeadPlan::Graph { resident, trace } = head {
             let loaded =
                 core.loaded_weights
@@ -129,9 +107,7 @@ impl ParakeetTdtEncoderGraph {
         Ok(Self {
             metadata,
             device_decoder,
-            core,
-            enc_proj_weight,
-            enc_proj_bias,
+            encoder,
             allow_f16_glu: false,
         })
     }
@@ -148,19 +124,13 @@ impl ParakeetTdtEncoderGraph {
 
     pub(crate) fn encode(
         &mut self,
-        mel: &ParakeetTdtMelFeatures,
+        mel: &ParakeetMelFeatures,
     ) -> Result<ParakeetTdtEncoderOutput, ParakeetTdtEncoderError> {
         let metadata = self.metadata;
-        let d_model = metadata.hidden_size;
-        let mut graph = self.core.runner.start_graph();
-        let stack = fastconformer::build_conformer_stack::<ParakeetTdtEncoderError>(
-            &mut graph,
-            &self.core.arena,
-            self.core.relative_position_inverse_timescales,
-            &self.core.sub,
-            &self.core.layers,
+        let (frame_count, features) = self.encoder.encode(
+            mel,
             FastConformerStackConfig {
-                hidden_size: d_model,
+                hidden_size: metadata.hidden_size,
                 n_heads: metadata.n_heads,
                 head_dim: metadata.head_dim,
                 conv_kernel: metadata.conv_kernel,
@@ -171,57 +141,11 @@ impl ParakeetTdtEncoderGraph {
                 allow_f16_glu: self.allow_f16_glu,
             },
             metadata.n_mels,
-            mel.n_mels,
-            mel.n_frames,
-            "parakeet_tdt_mel",
-            "parakeet_tdt_rel_pos",
+            metadata.joint_hidden,
+            |reason| ParakeetTdtEncoderError::GraphExecutionFailed { reason },
         )?;
-
-        // ----- joint encoder projection: d_model -> joint_hidden -----
-        // (In place of parakeet-ctc's CTC head; the last conformer block
-        // already applied its out_norm, and there is no separate encoder-level
-        // final norm in the checkpoint.)
-        let proj = graph
-            .reshape_2d(
-                self.enc_proj_weight.graph(&self.core.arena),
-                d_model,
-                metadata.joint_hidden,
-            )
-            .map_err(fastconformer::graph::build_err("enc_proj_reshape"))?;
-        let mut features = graph
-            .mul_mat(proj, stack.state)
-            .map_err(fastconformer::graph::build_err("enc_proj_matmul"))?;
-        features = graph
-            .add(features, self.core.arena.graph_tensor(self.enc_proj_bias))
-            .map_err(fastconformer::graph::build_err("enc_proj_bias"))?;
-        graph
-            .set_output(features)
-            .map_err(fastconformer::graph::build_err("set_output_features"))?;
-
-        graph
-            .prepare_outputs_for_upload(&[features])
-            .map_err(fastconformer::graph::build_err("prepare_outputs"))?;
-        fastconformer::upload_graph_f32(&mut graph, stack.mel_t, &mel.data, "upload_mel")?;
-        fastconformer::upload_graph_f32(
-            &mut graph,
-            stack.positions_t,
-            &stack.positions,
-            "upload_positions",
-        )?;
-
-        let want = metadata
-            .joint_hidden
-            .checked_mul(stack.subsampled_frames)
-            .ok_or_else(|| ParakeetTdtEncoderError::Shape {
-                reason: "features overflow".into(),
-            })?;
-        let features = graph.compute_output_f32(features, want).map_err(|error| {
-            ParakeetTdtEncoderError::GraphExecutionFailed {
-                reason: error.to_string(),
-            }
-        })?;
         Ok(ParakeetTdtEncoderOutput {
-            frame_count: stack.subsampled_frames,
+            frame_count,
             joint_hidden: metadata.joint_hidden,
             features,
         })
@@ -269,7 +193,7 @@ mod tests {
         )
         .expect("graph");
         let n_frames = 128usize;
-        let mel = ParakeetTdtMelFeatures {
+        let mel = ParakeetMelFeatures {
             data: (0..metadata.n_mels * n_frames)
                 .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
                 .collect(),
@@ -315,7 +239,7 @@ mod tests {
         .expect("graph");
         let n_frames = 128usize;
         let wrong_n_mels = metadata.n_mels.saturating_add(1).max(1);
-        let mel = ParakeetTdtMelFeatures {
+        let mel = ParakeetMelFeatures {
             data: vec![0.0; wrong_n_mels * n_frames],
             n_frames,
             n_mels: wrong_n_mels,

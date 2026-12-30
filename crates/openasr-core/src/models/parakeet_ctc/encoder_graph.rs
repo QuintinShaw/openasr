@@ -14,18 +14,15 @@
 
 #![allow(dead_code)]
 
-use crate::ggml_runtime::{
-    GgmlCpuGraphError, GgmlStaticTensor, GgufRuntimeSourcePreflight, WeightSlot,
-};
-use crate::models::fastconformer::{
-    self, FastConformerEncoderCore, FastConformerGraphError, FastConformerStackConfig,
-};
-use crate::models::parakeet_ctc::graph_config::parakeet_ctc_encoder_graph_config;
-
 use super::encoder_weights::ParakeetEncoderWeights;
+use super::graph_config::parakeet_ctc_encoder_graph_config;
 use super::runtime_contract::ParakeetCtcExecutionMetadata;
-
-const PARAKEET_CTC_TAIL_STATIC_TENSORS: usize = 1;
+use crate::ggml_runtime::{GgmlCpuGraphError, GgufRuntimeSourcePreflight};
+use crate::models::fastconformer::{
+    FastConformerGraphError, FastConformerStackConfig,
+    parakeet::{Parakeet, ParakeetEncoder},
+    parakeet_frontend::ParakeetMelFeatures,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetEncoderError {
@@ -49,15 +46,6 @@ impl FastConformerGraphError for ParakeetEncoderError {
     }
 }
 
-/// 80-bin log-mel features for one (single-chunk) utterance: `data` is row-major
-/// `[n_mels, n_frames]` (n_mels fastest), matching the encoder's mel input tensor.
-#[derive(Debug, Clone)]
-pub(crate) struct ParakeetMelFeatures {
-    pub data: Vec<f32>,
-    pub n_frames: usize,
-    pub n_mels: usize,
-}
-
 /// Encoder output: per-frame CTC logits. `logits[frame * vocab_size + v]` is the
 /// logit for token `v` at output frame `frame` (ggml frame-major buffer).
 #[derive(Debug, Clone)]
@@ -69,14 +57,12 @@ pub(crate) struct ParakeetCtcEncoderOutput {
 
 pub(crate) struct ParakeetCtcEncoderGraph {
     metadata: ParakeetCtcExecutionMetadata,
-    core: FastConformerEncoderCore,
-    ctc_head_weight: WeightSlot,
-    ctc_head_bias: GgmlStaticTensor,
+    encoder: ParakeetEncoder,
 }
 
 impl ParakeetCtcEncoderGraph {
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        crate::models::parakeet_runtime_memory::graph_retained_bytes(&self.core)
+        crate::models::parakeet_runtime_memory::graph_retained_bytes(&self.encoder.core)
     }
 
     pub(crate) fn new(
@@ -86,36 +72,14 @@ impl ParakeetCtcEncoderGraph {
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
     ) -> Result<Self, ParakeetEncoderError> {
         let config = parakeet_ctc_encoder_graph_config(backend);
-        // CTC head: `ctc.head.weight` is f16 `[1, d_model, vocab]` on disk (the
-        // packer's reversed-dims convention) -- bound zero-copy + reshaped to
-        // `[d_model, vocab]` for the head matmul in `encode`. Its bias stays
-        // arena (1-D f32). Declared/uploaded through `build`'s tail closures so
-        // it participates in the shared "declare everything, then upload
-        // everything" arena pass alongside the subsampling + conformer layers.
-        let (core, (ctc_head_weight, ctc_head_bias)) = FastConformerEncoderCore::build(
+        let encoder = ParakeetEncoder::build::<ParakeetEncoderError>(
             config,
-            PARAKEET_CTC_TAIL_STATIC_TENSORS,
             metadata.hidden_size,
             runtime_preflight,
-            &weights.subsampling,
-            &weights.layers,
-            |arena, loaded| {
-                let weight = fastconformer::bind_loaded(loaded, &weights.ctc_head_weight.name)?;
-                let bias =
-                    fastconformer::alloc_static(arena, &weights.ctc_head_bias, "ctc_head_b")?;
-                Ok((weight, bias))
-            },
-            |arena, &(_, bias)| {
-                fastconformer::upload_static(arena, bias, &weights.ctc_head_bias, "ctc_head_b")
-            },
+            weights,
+            Parakeet::Ctc,
         )?;
-
-        Ok(Self {
-            metadata,
-            core,
-            ctc_head_weight,
-            ctc_head_bias,
-        })
+        Ok(Self { metadata, encoder })
     }
 
     pub(crate) fn encode(
@@ -123,16 +87,10 @@ impl ParakeetCtcEncoderGraph {
         mel: &ParakeetMelFeatures,
     ) -> Result<ParakeetCtcEncoderOutput, ParakeetEncoderError> {
         let metadata = self.metadata;
-        let d_model = metadata.hidden_size;
-        let mut graph = self.core.runner.start_graph();
-        let stack = fastconformer::build_conformer_stack::<ParakeetEncoderError>(
-            &mut graph,
-            &self.core.arena,
-            self.core.relative_position_inverse_timescales,
-            &self.core.sub,
-            &self.core.layers,
+        let (frame_count, logits) = self.encoder.encode(
+            mel,
             FastConformerStackConfig {
-                hidden_size: d_model,
+                hidden_size: metadata.hidden_size,
                 n_heads: metadata.n_heads,
                 head_dim: metadata.head_dim,
                 conv_kernel: metadata.conv_kernel,
@@ -141,61 +99,11 @@ impl ParakeetCtcEncoderGraph {
                 allow_f16_glu: false,
             },
             metadata.n_mels,
-            mel.n_mels,
-            mel.n_frames,
-            "parakeet_mel",
-            "parakeet_rel_pos",
+            metadata.vocab_size,
+            |reason| ParakeetEncoderError::GraphExecutionFailed { reason },
         )?;
-
-        // ----- CTC head -----
-        // No extra final norm: conformer_block already applies its per-layer
-        // out_norm as its last step, and parakeet has no separate encoder-level
-        // final-norm tensor -- the CTC head consumes the last block's output.
-        let head = graph
-            .reshape_2d(
-                self.ctc_head_weight.graph(&self.core.arena),
-                d_model,
-                metadata.vocab_size,
-            )
-            .map_err(fastconformer::graph::build_err("ctc_head_reshape"))?;
-        let mut logits = graph
-            .mul_mat(head, stack.state)
-            .map_err(fastconformer::graph::build_err("ctc_head_matmul"))?;
-        logits = graph
-            .add(logits, self.core.arena.graph_tensor(self.ctc_head_bias))
-            .map_err(fastconformer::graph::build_err("ctc_head_bias"))?;
-        graph
-            .set_output(logits)
-            .map_err(fastconformer::graph::build_err("set_output_logits"))?;
-
-        // Peak-RSS lever: allocate the compute graph via the scheduler's gallocr
-        // (liveness-based buffer REUSE) before uploading inputs, instead of the
-        // per-tensor alloc_ctx_tensors that the uploads would otherwise force
-        // (RSS = sum over conformer layers). Collapses peak RSS to the working set.
-        graph
-            .prepare_outputs_for_upload(&[logits])
-            .map_err(fastconformer::graph::build_err("prepare_outputs"))?;
-        fastconformer::upload_graph_f32(&mut graph, stack.mel_t, &mel.data, "upload_mel")?;
-        fastconformer::upload_graph_f32(
-            &mut graph,
-            stack.positions_t,
-            &stack.positions,
-            "upload_positions",
-        )?;
-
-        let want = metadata
-            .vocab_size
-            .checked_mul(stack.subsampled_frames)
-            .ok_or_else(|| ParakeetEncoderError::Shape {
-                reason: "logits overflow".into(),
-            })?;
-        let logits = graph.compute_output_f32(logits, want).map_err(|error| {
-            ParakeetEncoderError::GraphExecutionFailed {
-                reason: error.to_string(),
-            }
-        })?;
         Ok(ParakeetCtcEncoderOutput {
-            frame_count: stack.subsampled_frames,
+            frame_count,
             vocab_size: metadata.vocab_size,
             logits,
         })

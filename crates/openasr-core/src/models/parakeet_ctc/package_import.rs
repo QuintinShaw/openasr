@@ -12,18 +12,23 @@
 // until S4 wires a `model-pack import-parakeet-ctc` CLI command + the executor.
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use super::runtime_contract::KEYS;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
 use crate::VerifiedPack;
 use crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{GgufWriteTensor, GgufWriteValue};
-use crate::models::fastconformer::load_vocab_tokens;
+use crate::ggml_runtime::GgufWriteValue;
+use crate::models::fastconformer::{
+    load_vocab_tokens,
+    parakeet::Parakeet,
+    parakeet_import::{MappedTensor, TensorStorage, build_runtime_tensors, map_encoder, mapped},
+};
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, encode_mapped_tensor, read_source_json_file,
-    validate_error, validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, read_source_json_file, validate_error,
+    validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
@@ -79,7 +84,13 @@ pub fn convert_local_parakeet_ctc_source_to_runtime_pack(
     let safetensors = SafetensorsFile::open(&model_path)?;
 
     let blank_token_id = config.pad_token_id;
-    let tensors = build_parakeet_runtime_tensors(&safetensors, request.quantization)?;
+    let tensors = build_runtime_tensors(
+        Parakeet::Ctc,
+        TENSOR_QUANTIZATION_CONTRACT,
+        remap_parakeet_tensor_name,
+        &safetensors,
+        request.quantization,
+    )?;
     let metadata = parakeet_runtime_gguf_metadata(&config, request, &vocab_tokens);
 
     let verified = OasrPackWriter::write(
@@ -103,149 +114,12 @@ pub fn convert_local_parakeet_ctc_source_to_runtime_pack(
     })
 }
 
-fn build_parakeet_runtime_tensors(
-    safetensors: &SafetensorsFile,
-    quantization: ParakeetCtcQuantizationMode,
-) -> Result<Vec<GgufWriteTensor>, LocalSourceImportError> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for tensor in &safetensors.header().tensors {
-        let Some((target_name, force_f32)) = remap_parakeet_tensor_name(tensor.name.as_str())
-        else {
-            continue;
-        };
-        if !seen.insert(target_name.clone()) {
-            return Err(validate_error(format!(
-                "parakeet-ctc import mapped duplicate destination tensor '{target_name}'"
-            )));
-        }
-        let target_dims = normalize_parakeet_weight_dims(&target_name, tensor.shape.as_slice());
-        let data = safetensors.tensor_data(tensor)?;
-        let tensor_type = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
-            &target_name,
-            &target_dims,
-            force_f32,
-            quantization,
-        );
-        out.push(encode_mapped_tensor(
-            "parakeet-ctc",
-            tensor,
-            data,
-            target_name,
-            target_dims,
-            tensor_type,
-            force_f32,
-        )?);
+fn remap_parakeet_tensor_name(source_name: &str) -> Option<MappedTensor> {
+    match source_name {
+        "ctc_head.weight" => mapped("ctc.head.weight".to_string(), TensorStorage::F16Quantizable),
+        "ctc_head.bias" => mapped("ctc.head.bias".to_string(), TensorStorage::F32),
+        _ => map_encoder(source_name, Parakeet::Ctc),
     }
-    Ok(out)
-}
-
-/// `enc.blk.{i}.{suffix}` — the conformer encoder-layer convention shared with
-/// the cohere packs (consumed by `nn::encoder::conformer_block`).
-fn enc_blk(layer: usize, suffix: &str) -> String {
-    format!("enc.blk.{layer}.{suffix}")
-}
-
-/// Map a parakeet HF tensor name to its `.oasr` target name + whether it must be
-/// stored f32 (norms/biases/conv/subsampling/head; the linear projections may be
-/// quantized). Returns `None` to drop a tensor (e.g. `num_batches_tracked`).
-fn remap_parakeet_tensor_name(source_name: &str) -> Option<(String, bool)> {
-    if source_name == "ctc_head.weight" {
-        return Some(("ctc.head.weight".to_string(), false));
-    }
-    if source_name == "ctc_head.bias" {
-        return Some(("ctc.head.bias".to_string(), true));
-    }
-    if let Some(rest) = source_name.strip_prefix("encoder.subsampling.") {
-        // dw-striding subsampling: conv2d/linear weights stored source-dims, f32,
-        // and consumed by the per-family prelude (S3), not the shared block.
-        return Some((format!("enc.sub.{rest}"), true));
-    }
-    let rest = source_name.strip_prefix("encoder.layers.")?;
-    let (layer, tail) = rest.split_once('.')?;
-    let layer: usize = layer.parse().ok()?;
-    let suffix = match tail {
-        "norm_feed_forward1.weight" => "ff1.norm.weight",
-        "norm_feed_forward1.bias" => "ff1.norm.bias",
-        "feed_forward1.linear1.weight" => "ff1.up.weight",
-        "feed_forward1.linear1.bias" => "ff1.up.bias",
-        "feed_forward1.linear2.weight" => "ff1.down.weight",
-        "feed_forward1.linear2.bias" => "ff1.down.bias",
-        "norm_self_att.weight" => "attn.norm.weight",
-        "norm_self_att.bias" => "attn.norm.bias",
-        "self_attn.q_proj.weight" => "attn.q.weight",
-        "self_attn.q_proj.bias" => "attn.q.bias",
-        "self_attn.k_proj.weight" => "attn.k.weight",
-        "self_attn.k_proj.bias" => "attn.k.bias",
-        "self_attn.v_proj.weight" => "attn.v.weight",
-        "self_attn.v_proj.bias" => "attn.v.bias",
-        "self_attn.o_proj.weight" => "attn.out.weight",
-        "self_attn.o_proj.bias" => "attn.out.bias",
-        "self_attn.relative_k_proj.weight" => "attn.pos.weight",
-        "self_attn.bias_u" => "attn.pos_bias_u",
-        "self_attn.bias_v" => "attn.pos_bias_v",
-        "norm_conv.weight" => "conv.norm.weight",
-        "norm_conv.bias" => "conv.norm.bias",
-        "conv.pointwise_conv1.weight" => "conv.pw1.weight",
-        "conv.pointwise_conv1.bias" => "conv.pw1.bias",
-        "conv.depthwise_conv.weight" => "conv.dw.weight",
-        "conv.depthwise_conv.bias" => "conv.dw.bias",
-        "conv.norm.weight" => "conv.bn.weight",
-        "conv.norm.bias" => "conv.bn.bias",
-        "conv.norm.running_mean" => "conv.bn.mean",
-        "conv.norm.running_var" => "conv.bn.var",
-        "conv.pointwise_conv2.weight" => "conv.pw2.weight",
-        "conv.pointwise_conv2.bias" => "conv.pw2.bias",
-        "norm_feed_forward2.weight" => "ff2.norm.weight",
-        "norm_feed_forward2.bias" => "ff2.norm.bias",
-        "feed_forward2.linear1.weight" => "ff2.up.weight",
-        "feed_forward2.linear1.bias" => "ff2.up.bias",
-        "feed_forward2.linear2.weight" => "ff2.down.weight",
-        "feed_forward2.linear2.bias" => "ff2.down.bias",
-        "norm_out.weight" => "out.norm.weight",
-        "norm_out.bias" => "out.norm.bias",
-        "conv.norm.num_batches_tracked" => return None,
-        _ => return None,
-    };
-    let target = enc_blk(layer, suffix);
-    let force_f32 = parakeet_tensor_is_f32(&target);
-    Some((target, force_f32))
-}
-
-/// f32-required tensors: norms, biases, the depthwise + BatchNorm conv tensors,
-/// the subsampling prelude, and the CTC head. Only the 2-D linear projections
-/// (`enc.blk.*.{ff,attn}.*.weight`, `attn.pos.weight`) may be quantized.
-fn parakeet_tensor_is_f32(target_name: &str) -> bool {
-    target_name.ends_with(".bias")
-        || target_name.contains(".norm.")
-        || target_name.contains(".bn.")
-        || target_name.contains("conv.dw")
-        || target_name.contains("conv.pw")
-        || target_name.starts_with("enc.sub.")
-        || target_name.starts_with("ctc.head")
-}
-
-/// Reverse the dims of 2-D+ projection weights (HF `[out, in]` → ggml `[in, out]`
-/// for `mul_mat`), matching cohere. `pos_bias_u/v` ([heads, head_dim]) and conv
-/// kernels are NOT projections and keep their source dims.
-fn normalize_parakeet_weight_dims(target_name: &str, source_shape: &[u64]) -> Vec<u64> {
-    if should_reverse_parakeet_tensor_dims(target_name) && source_shape.len() >= 2 {
-        let mut dims = source_shape.to_vec();
-        dims.reverse();
-        dims
-    } else {
-        source_shape.to_vec()
-    }
-}
-
-fn should_reverse_parakeet_tensor_dims(target_name: &str) -> bool {
-    // EXACTLY cohere's rule (so every tensor feeding the shared conformer_block /
-    // ggml conv matches its proven layout): reverse every rank>=2 `.weight` —
-    // HF `[out, in]` linears -> ggml `[in, out]` for mul_mat, and HF conv kernels
-    // `[OC, IC, kh, kw]` -> ggml `[kw, kh, IC, OC]` for conv_2d/conv_2d_dw — plus
-    // the Transformer-XL `pos_bias_u/v` ([heads, head_dim] -> [head_dim, heads]).
-    // 1-D biases/norms (len < 2) are untouched by `normalize_parakeet_weight_dims`.
-    target_name.ends_with(".weight") || target_name.contains("pos_bias")
 }
 
 /// Runtime tensor name prefix for the parakeet-ctc conformer encoder
@@ -279,20 +153,23 @@ fn parakeet_runtime_gguf_metadata(
     let mut put_u32 = |key: &str, value: u32| {
         metadata.insert(key.to_string(), GgufWriteValue::U32(value));
     };
-    put_u32("parakeet.n_layers", enc.num_hidden_layers as u32);
-    put_u32("parakeet.hidden_size", enc.hidden_size as u32);
-    put_u32("parakeet.n_heads", enc.num_attention_heads as u32);
-    put_u32("parakeet.head_dim", head_dim as u32);
-    put_u32("parakeet.ffn_dim", enc.intermediate_size as u32);
-    put_u32("parakeet.conv_kernel", enc.conv_kernel_size as u32);
-    put_u32("parakeet.n_mels", enc.num_mel_bins as u32);
-    put_u32("parakeet.subsampling_factor", enc.subsampling_factor as u32);
+    put_u32(KEYS.n_layers, enc.num_hidden_layers as u32);
+    put_u32(KEYS.hidden_size, enc.hidden_size as u32);
+    put_u32(KEYS.n_heads, enc.num_attention_heads as u32);
+    put_u32(KEYS.head_dim, head_dim as u32);
+    put_u32(KEYS.ffn_dim, enc.intermediate_size as u32);
+    put_u32(KEYS.conv_kernel, enc.conv_kernel_size as u32);
+    put_u32(KEYS.n_mels, enc.num_mel_bins as u32);
+    put_u32(KEYS.subsampling_factor, enc.subsampling_factor as u32);
     put_u32(
-        "parakeet.subsampling_channels",
+        KEYS.subsampling_channels,
         enc.subsampling_conv_channels as u32,
     );
-    put_u32("parakeet.vocab_size", config.vocab_size as u32);
-    put_u32("ctc.blank_token_id", config.pad_token_id);
+    put_u32(KEYS.vocab_size, config.vocab_size as u32);
+    put_u32(
+        super::runtime_contract::PARAKEET_CTC_BLANK_TOKEN_ID_KEY,
+        config.pad_token_id,
+    );
 
     metadata.insert(
         TOKENIZER_GGML_TOKENS_KEY.to_string(),
@@ -305,6 +182,8 @@ fn parakeet_runtime_gguf_metadata(
 mod tests {
     use super::*;
     use crate::ggml_runtime::read_gguf_tensor_index;
+    use crate::models::fastconformer::parakeet_import::enc_blk;
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     fn fixture_request() -> ParakeetCtcImportRequest {
@@ -434,7 +313,7 @@ mod tests {
                 );
             }
         }
-        // Projection dims reversed to ggml [in, out].
+        // Parakeet dims reversed to ggml [in, out].
         // Linear projections reversed HF [out,in] -> ggml [in,out].
         assert_eq!(dims_of(&enc_blk(0, "ff1.up.weight")), vec![1024, 4096]);
         assert_eq!(dims_of(&enc_blk(0, "ff1.down.weight")), vec![4096, 1024]);

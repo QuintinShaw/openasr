@@ -12,14 +12,13 @@
 // Consumed by the encoder graph + executor wired in S3c/S4; tested meanwhile.
 #![allow(dead_code)]
 
-use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
-use crate::models::fastconformer::{self, FastConformerLayerWeights, FastConformerWeightsError};
-// Re-exported so other parakeet-ctc modules can keep referring to it as
-// `encoder_weights::NamedTensor`, unchanged by the type's move into the
-// shared `fastconformer` module.
-pub(crate) use crate::models::fastconformer::NamedTensor;
-
 use super::runtime_contract::ParakeetCtcExecutionMetadata;
+use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
+use crate::models::fastconformer::FastConformerWeightsError;
+#[cfg(test)]
+use crate::models::fastconformer::NamedTensor;
+use crate::models::fastconformer::parakeet::Parakeet;
+pub(crate) use crate::models::fastconformer::parakeet::ParakeetEncoderWeights;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetEncoderWeightsError {
@@ -48,30 +47,6 @@ impl FastConformerWeightsError for ParakeetEncoderWeightsError {
     }
 }
 
-/// The parakeet-ctc checkpoint ships every conformer bias tensor (no
-/// bias-free NeMo/HF conversion, unlike parakeet-tdt-0.6b-v3).
-pub(crate) type ParakeetEncoderLayerWeights = FastConformerLayerWeights;
-
-#[derive(Debug, Clone)]
-pub(crate) struct ParakeetEncoderWeights {
-    /// dw-striding subsampling conv2d/linear tensors, keyed by their `enc.sub.*`
-    /// suffix (e.g. `layers.0.weight`, `linear.weight`).
-    pub subsampling: Vec<NamedTensor>,
-    pub layers: Vec<ParakeetEncoderLayerWeights>,
-    pub ctc_head_weight: NamedTensor,
-    pub ctc_head_bias: NamedTensor,
-}
-
-impl ParakeetEncoderWeights {
-    pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        crate::models::parakeet_runtime_memory::fastconformer_weights_retained_bytes(
-            &self.subsampling,
-            &self.layers,
-            &[&self.ctc_head_weight, &self.ctc_head_bias],
-        )
-    }
-}
-
 /// The read guard for one pack's full parakeet-ctc tensor contract (shared
 /// FastConformer encoder plus the CTC head): every tensor the loader reads
 /// must be enumerated here.
@@ -88,48 +63,31 @@ pub(crate) fn load_parakeet_ctc_encoder_weights(
     metadata: &ParakeetCtcExecutionMetadata,
 ) -> Result<ParakeetEncoderWeights, ParakeetEncoderWeightsError> {
     let guard = parakeet_ctc_read_guard(metadata);
-    let subsampling = fastconformer::load_fastconformer_subsampling::<ParakeetEncoderWeightsError>(
-        reader, &guard,
-    )?;
-
-    let mut layers = Vec::with_capacity(metadata.n_layers);
-    for layer in 0..metadata.n_layers {
-        // bias_present = true: every attn/conv/FFN bias tensor is on disk.
-        layers.push(fastconformer::load_fastconformer_layer::<
-            ParakeetEncoderWeightsError,
-        >(reader, &guard, layer, metadata.hidden_size, true)?);
-    }
-
-    let mut ctc_head_weight: NamedTensor = fastconformer::load_named::<ParakeetEncoderWeightsError>(
+    let mut weights = ParakeetEncoderWeights::load::<ParakeetEncoderWeightsError>(
         reader,
         &guard,
-        "ctc.head.weight",
+        metadata.n_layers,
+        metadata.hidden_size,
+        Parakeet::Ctc,
     )?;
-    let ctc_head_bias: NamedTensor =
-        fastconformer::load_named::<ParakeetEncoderWeightsError>(reader, &guard, "ctc.head.bias")?;
     let expected_head = metadata
         .vocab_size
         .checked_mul(metadata.hidden_size)
         .ok_or_else(|| ParakeetEncoderWeightsError::ExpectationOverflow {
             reason: "vocab_size * hidden_size overflows".to_string(),
         })?;
-    if ctc_head_weight.element_count() != expected_head {
+    if weights.weight.element_count() != expected_head {
         return Err(ParakeetEncoderWeightsError::ElementCount {
-            name: ctc_head_weight.name.clone(),
-            got: ctc_head_weight.element_count(),
+            name: weights.weight.name.clone(),
+            got: weights.weight.element_count(),
             expected: expected_head,
         });
     }
     // The CTC head is also bound zero-copy (f16 on disk); drop its f32 copy after
     // the element-count check (which reads `values`).
-    ctc_head_weight.drop_bound_payload();
+    weights.weight.drop_bound_payload();
 
-    Ok(ParakeetEncoderWeights {
-        subsampling,
-        layers,
-        ctc_head_weight,
-        ctc_head_bias,
-    })
+    Ok(weights)
 }
 
 #[cfg(test)]
@@ -179,11 +137,11 @@ mod tests {
         );
         // CTC head present + correctly sized (bound: dims kept, values dropped).
         assert_eq!(
-            dims_product(&weights.ctc_head_weight),
+            dims_product(&weights.weight),
             metadata.vocab_size * metadata.hidden_size
         );
-        assert!(weights.ctc_head_weight.values.is_empty());
-        assert_eq!(weights.ctc_head_bias.element_count(), metadata.vocab_size);
+        assert!(weights.weight.values.is_empty());
+        assert_eq!(weights.bias.element_count(), metadata.vocab_size);
         // Subsampling: 3 conv stages (layers 0/2/3/5/6) + linear, all present.
         assert!(
             weights

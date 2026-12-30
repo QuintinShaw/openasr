@@ -4,23 +4,16 @@
 //! honors `scale_input`/no-bias metadata the CTC checkpoint does not, but
 //! the graph shape and math are the same builder either way).
 //!
-//! This module owns the weight-loading (BatchNorm fold, optional projection
-//! biases) and graph-building (arena alloc/upload/bind,
-//! subsampling conv chain, conformer layer loop) skeleton and nothing else:
-//! it never picks a tail (CTC head vs. joint encoder projection) or owns a
-//! family error type. Each family keeps its own `encoder_weights.rs` /
-//! `encoder_graph.rs` with its own public types (`Parakeet*EncoderGraph`,
-//! `Parakeet*MelFeatures`, ...) and error enum; those enums implement
-//! [`FastConformerGraphError`] / [`FastConformerWeightsError`] (a handful of
-//! one-line constructors) so the shared builders stay generic over `E`,
-//! mirroring the `map_err` pattern `nn::encoder::conformer_block` already
-//! uses (see AGENTS.md: keep infrastructure model-agnostic).
-//!
-//! Numeric behavior is carried over byte-for-byte from the pre-refactor
-//! per-family copies -- nothing here changes the math, only where it lives.
+//! The generic stack is independent of the head. Parakeet shares a linear
+//! output projection; the families choose the tail, errors and decoder policy.
 
 pub(crate) mod contract;
 pub(crate) mod graph;
+pub(crate) mod parakeet;
+pub(crate) mod parakeet_contract;
+pub(crate) mod parakeet_frontend;
+pub(crate) mod parakeet_import;
+pub(crate) mod parakeet_tokenizer;
 pub(crate) mod tokenizer_json;
 pub(crate) mod weights;
 
