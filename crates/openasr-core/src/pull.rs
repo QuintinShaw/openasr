@@ -1441,6 +1441,46 @@ pub(crate) fn lock_installed_pack(
     Ok(lock)
 }
 
+/// A conflicting legacy pack survives migration. Retire its discovery record
+/// before unlinking the ref, or a later startup could undo the uninstall.
+/// The variant lock also excludes concurrent migration during rollback.
+fn retire_legacy_record(
+    root: &Path,
+    pack: &InstalledPack,
+) -> Result<Option<(PathBuf, PathBuf)>, PullError> {
+    let model = root.join(&pack.model_id);
+    let quant = model.join(&pack.quant);
+    reject_symlink(&model)?;
+    reject_symlink(&quant)?;
+    let record = quant.join("installed.json");
+    reject_symlink(&record)?;
+    let io = |source| PullError::Io {
+        path: record.clone(),
+        source,
+    };
+    if !record.try_exists().map_err(io)? {
+        return Ok(None);
+    }
+    let Ok(Some(legacy)) = read_legacy_record(&record) else {
+        return Err(PullError::UnsafeStoragePath { path: record });
+    };
+    if legacy.model_id != pack.model_id || legacy.quant != pack.quant {
+        return Err(PullError::UnsafeStoragePath { path: record });
+    }
+    // Use a fresh directory so even repeated installs cannot overwrite a
+    // previous backup. Never let a TempDir destructor delete the record.
+    let backup = tempfile::Builder::new()
+        .prefix(".uninstalled-")
+        .tempdir_in(&quant)
+        .map_err(io)?
+        .keep()
+        .join("installed.json");
+    fs::rename(&record, &backup).map_err(io)?;
+    atomic_file::sync_parent_dir_best_effort(&backup);
+    atomic_file::sync_parent_dir_best_effort(&record);
+    Ok(Some((record, backup)))
+}
+
 pub(crate) fn remove_locked<E: From<PullError>>(
     home: &Path,
     pack: InstalledPack,
@@ -1462,11 +1502,27 @@ pub(crate) fn remove_locked<E: From<PullError>>(
         source,
     };
     let original = fs::read(&ref_path).map_err(io_error)?;
-    fs::remove_file(&ref_path).map_err(io_error)?;
-    // Keep the object until the authoritative default has committed. The
-    // per-quant lock excludes updates while restoring a failed transaction.
-    if let Err(error) = commit_selection() {
-        atomic_file::write_file_atomically(&ref_path, &original).map_err(io_error)?;
+    let retired = retire_legacy_record(&root, &pack)?;
+    let remove = || -> Result<(), E> {
+        fs::remove_file(&ref_path).map_err(io_error)?;
+        // Keep the object until the authoritative default has committed.
+        if let Err(error) = commit_selection() {
+            atomic_file::write_file_atomically(&ref_path, &original).map_err(io_error)?;
+            return Err(error);
+        }
+        Ok(())
+    };
+    if let Err(error) = remove() {
+        if let Some((record, backup)) = retired {
+            fs::rename(&backup, &record).map_err(|source| PullError::Io {
+                path: backup.clone(),
+                source,
+            })?;
+            atomic_file::sync_parent_dir_best_effort(&record);
+            if let Some(dir) = backup.parent() {
+                let _ = fs::remove_dir(dir);
+            }
+        }
         return Err(error);
     }
     atomic_file::sync_parent_dir_best_effort(&ref_path);

@@ -6210,6 +6210,50 @@ fn startup_migration_is_the_same_operation() {
 }
 
 #[test]
+fn startup_migration_does_not_resurrect_an_uninstalled_conflicting_variant() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let models = home.join("models");
+    let id = "whisper-tiny";
+    write_legacy_install(home, &models, id, "q8_0", None);
+    migrate_model_store_at_startup(home).unwrap();
+    let installed = list_installed_packs(home).unwrap().pop().unwrap();
+    let (path, _) = write_legacy_install(home, &models, id, "q8_0", None);
+    let record = path.with_file_name("installed.json");
+    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer(id)
+        .with_whisper_minimal_tokenizer()
+        .with_metadata("general.description", "older revision");
+    write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+    let bytes = fs::read(&path).unwrap();
+    let mut legacy = read_legacy_record(&record).unwrap().unwrap();
+    legacy.size_bytes = bytes.len() as u64;
+    legacy.sha256 = sha256_hex(&bytes);
+    assert_ne!(legacy.sha256, installed.sha256);
+    fs::write(&record, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    crate::installed_model_store::validate_legacy_record(&legacy, path.parent().unwrap()).unwrap();
+    assert_eq!(
+        migrate_model_store_at_startup(home).unwrap().failures.len(),
+        1
+    );
+    {
+        let _lock = lock_installed_pack(home, &installed).unwrap();
+        let result = remove_locked(home, installed.clone(), None, || {
+            Err(PullError::UnsafeStoragePath {
+                path: record.clone(),
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(read_legacy_record(&record).unwrap(), Some(legacy));
+        assert_eq!(list_installed_packs(home).unwrap(), vec![installed.clone()]);
+    }
+    remove_model_pack(home, &installed.pull).unwrap().unwrap();
+    assert!(!record.exists());
+    assert!(migrate_model_store_at_startup(home).unwrap().is_empty());
+    assert!(list_installed_packs(home).unwrap().is_empty());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn removing_a_migrated_pack_frees_its_object() {
     let home = tempfile::tempdir().unwrap();
     let models = home.path().join("models");
