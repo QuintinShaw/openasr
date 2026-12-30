@@ -28,7 +28,7 @@ use thiserror::Error;
 use crate::NativeAsrError;
 use crate::NativeAsrSession;
 use crate::api::backend::Transcription;
-use crate::arch::{FIRERED_LLM_DECODE_POLICY_ID, firered_llm_unified_runtime_enabled};
+use crate::arch::FIRERED_LLM_DECODE_POLICY_ID;
 #[cfg(test)]
 use crate::device::execution_policy::ExecutionPlacement;
 use crate::device::execution_route::ExecutionProvider;
@@ -71,6 +71,7 @@ use crate::models::system_memory_owner::{
 
 use super::adapter_graph::FireRedLlmAdapterGraphRuntime;
 use super::decode_prompt::build_firered_llm_decode_prompt;
+use super::firered_llm_unified_runtime_enabled;
 use super::llm_transformer::FireRedLlmDecoderRuntime;
 use super::runtime_contract::{
     FIRERED_LLM_CMVN_INV_STDDEV_TENSOR, FIRERED_LLM_CMVN_NEG_MEAN_TENSOR,

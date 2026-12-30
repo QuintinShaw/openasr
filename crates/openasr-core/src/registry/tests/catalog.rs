@@ -478,7 +478,7 @@ fn catalog_kind_matrix_controls_market_listing() {
 
 // ---- forward-compatible catalog loading: unknown taxonomy values hide the
 // affected entry instead of rejecting the whole catalog; unknown language
-// codes are always tolerated verbatim. See docs/CATALOG_COMPATIBILITY.md.
+// codes are always tolerated verbatim. See RELEASING.md#catalog-compatibility.
 
 #[test]
 fn filter_hides_model_with_unrecognized_kind_but_keeps_the_rest() {
@@ -1795,7 +1795,7 @@ fn preview_local_catalog_file_never_writes_the_shared_cache() {
     // signature/epoch sidecars) -- that shared cache is what a REAL installed
     // OpenASR binary reads as its offline fallback, and the repo's full
     // catalog.json intentionally carries staged (unreleased) entries. See
-    // docs/CATALOG_COMPATIBILITY.md.
+    // RELEASING.md#catalog-compatibility.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../model-registry");
     let temp = tempfile::tempdir().unwrap();
     let catalog_path = temp.path().join("catalog.json");
@@ -2271,7 +2271,7 @@ fn signed_cache_miss_does_not_substitute_embedded_for_custom_source() {
 
 #[test]
 fn embedded_catalog_degrades_instead_of_bricking_on_epoch_rollback() {
-    // Scenario A (docs/CATALOG_COMPATIBILITY.md's "epoch floor at boot"): this
+    // Embedded fallback (RELEASING.md#catalog-compatibility): this
     // machine's recorded floor sits above the embedded snapshot's own epoch --
     // e.g. an older release reinstalled over a newer one, or (the actual
     // forensic root cause of the 2026-07-16 incident) a dev/test tool
@@ -2360,7 +2360,7 @@ fn bundled_local_catalog_degrades_instead_of_bricking_on_epoch_rollback() {
 
 // ---- 2026-07-16 incident regression matrix: the exact repo catalog.json +
 // signature from the epoch that traces to the cache-pollution incident (see
-// docs/CATALOG_COMPATIBILITY.md), plus the corrected root-cause scenario
+// RELEASING.md#catalog-compatibility), plus the corrected root-cause scenario
 // (a full, non-public catalog projection ending up in the shared cache).
 
 fn incident_fixture_path(name: &str) -> PathBuf {

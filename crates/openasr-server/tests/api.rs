@@ -3052,7 +3052,7 @@ async fn health_catalog_degraded_is_null_with_no_recorded_status() {
 async fn health_surfaces_catalog_degraded_reason_when_recorded() {
     // /health reads the SAME degraded-status marker the catalog loaders
     // write when they fall back to a cache/embedded tier (see
-    // docs/CATALOG_COMPATIBILITY.md) -- this pins the shell-facing surface
+    // RELEASING.md#catalog-compatibility) -- this pins the shell-facing surface
     // half of that contract without needing to reproduce a real fallback.
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");

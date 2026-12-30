@@ -27,6 +27,53 @@ bump, or CI's `--locked` builds fail:
 - `tooling/system-audio-check/Cargo.lock` (standalone CI-gate workspace,
   depends on `openasr-system-audio` by path)
 
+## Catalog compatibility
+
+Verify every source against its identity and strict signature envelope. Reject
+malformed JSON, unsupported catalog majors and missing required fields. Verify,
+parse, filter and validate before replacing a good cache. Production network
+and cache entries must be public; keep staged previews out of the shared cache.
+On failure, including invalid signed content, try the verified cache. Only the
+default source may then fall back to the signed embedded snapshot. Network
+and cache must meet `$OPENASR_HOME/catalog.epoch`.
+Only verified embedded and explicit local/bundled boot catalogs may fall below
+that floor: warn, report degradation and never lower the floor. Check
+`catalog.degraded.json`, `openasr doctor` and `GET /health` (`catalog_degraded`).
+
+Ignore additive business fields and preserve unknown language codes. Hide only
+entries with unknown model kind, license class, capability role, backend vendor,
+file role or activation state, or unsupported host ABI schemas. Summarize hidden ABI counts by schema. Unknown
+speaker/timestamp sources require external processing, not native support.
+Filtering follows deserialization: mixed signed catalogs for v0.2.4–v0.2.10
+must retain `ggml_revision` and `ggml_headers_sha256` on schema 4 entries.
+Preserve [historical lookups](tooling/release-manifest/README.md#historical-backend-lookups),
+including IDs, payloads and availability requirements.
+
+## Windows GPU plugins
+
+Windows x64 ships a neutral BACKEND_DL host with CPU rescue, not static GPU
+sidecars. Windows ARM64 remains CPU-only. Rebuild schema 3 modules for host ABI
+`schema_version = 4`. Match the host fingerprint and `ggml_host_surface_sha256`;
+revision and header digest are provenance only. For Git-free builds supply the
+original 40-digit lowercase commit via `OPENASR_GGML_REVISION_OVERRIDE`.
+Use a fresh `git -c core.autocrlf=false clone --recurse-submodules <url>` for
+both builds. The surface hashes raw bytes, including shared `ggml-cpu-impl.h`,
+GPU sources and build rules. Changing Git settings does not restore LF after
+checkout. Never repin `SCREENED_SURFACE` to work around CRLF differences.
+
+With MSVC v143, Ninja and Python 3.11+, set `CUDA_PATH` for CUDA 12.8.1 or
+`HIP_PATH` for HIP SDK 26.Q1, put the SDK's `bin` on `PATH`, then run
+`python tooling/release-manifest/windows_shared_plugin.py cuda --build C:\oa\cuda`
+(or `hip` with a fresh short output path). Recheck target selection after ggml
+updates. Shared binaries do not confer qualification across targets. Verify the
+signed catalog, rehash every plugin and vendor file, and probe the exported API
+on the exact provider, device and supported driver. Ordinary product use,
+including Auto, requires activation; local import alone is not activation.
+Isolated qualification and verified local trials have separate gates.
+
+For Whisper diagnostics on Metal, replace `OPENASR_WHISPER_GGML_ENABLE_ENCODER_PRELUDE_METAL`
+with `OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU` (enabled by default).
+
 ## Cutting a release
 
 1. On `main`, run:
@@ -138,7 +185,7 @@ for publication.
    `core-release` GitHub Environment (required reviewers) and executes
    `scripts/sync-windows-backend-cdn.sh vX.Y.Z --allow-ci`. The job verifies
    and copies each unique file declared by the 1 Vulkan, 6 CUDA, and 14 HIP
-   release entries. The [shared Windows builds](docs/GPU_PLUGIN_BUILD.md#shared-windows-x64-release-plugins)
+   release entries. The [shared Windows builds](#windows-gpu-plugins)
    produce one signed DLL per provider. Qualification stays target-specific.
    Both local and CI staging take the draft mutation lock. The job verifies
    the release workflow, hosted runner, tag commit and Sigstore subjects

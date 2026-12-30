@@ -34,3 +34,19 @@ pub use package_import::{
     FireRedLlmImportRequest, FireRedLlmImportResult, FireRedLlmQuantizationMode,
     convert_local_firered_llm_source_to_runtime_pack,
 };
+
+use crate::ggml_runtime::{
+    GgmlCpuGraphBackend, RequestBackendPreference, exact_discrete_gpu_unified_owner_is_proven,
+};
+
+pub(crate) fn firered_llm_unified_runtime_enabled(
+    allow_unified_runtime: bool,
+    backend: GgmlCpuGraphBackend,
+    backend_preference: Option<&RequestBackendPreference>,
+    placement: Option<crate::device::execution_policy::ExecutionPlacement>,
+) -> bool {
+    allow_unified_runtime
+        && backend == GgmlCpuGraphBackend::Gpu
+        && placement == Some(crate::device::execution_policy::ExecutionPlacement::FullDevice)
+        && exact_discrete_gpu_unified_owner_is_proven(backend_preference)
+}

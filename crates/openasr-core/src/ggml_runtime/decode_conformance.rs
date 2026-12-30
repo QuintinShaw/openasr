@@ -2576,7 +2576,7 @@ mod tests {
                 .map(|row| row.to_resolved_route())
             })
             .expect(
-                "HIP feature build must enumerate a live HIP GPU; on Windows use --features hip,legacy-windows-static-sidecar so the probe is compiled into the test binary",
+                "HIP feature build must enumerate a live HIP GPU; on Windows x64 verify the signed HIP plugin is activated for this host and device",
             )
     }
 

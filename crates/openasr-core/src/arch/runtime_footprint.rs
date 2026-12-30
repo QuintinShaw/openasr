@@ -634,7 +634,7 @@ impl ResidentFootprintFacet {
                 _ => crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
             };
             let unified = if architecture.as_str() == "firered-llm-conformer-adapter-qwen2" {
-                crate::arch::firered_llm_unified_runtime_enabled(
+                crate::models::firered_llm::firered_llm_unified_runtime_enabled(
                     inputs.allow_unified_runtime,
                     backend,
                     exact_backend_preference.as_ref(),

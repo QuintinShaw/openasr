@@ -70,7 +70,7 @@ abandoned_worker_count: number,
  * backend that never touches the catalog). Best-effort: a stale/missing
  * status file reads as `None`, never as an error -- see
  * `openasr_core::read_catalog_degraded_status` and
- * `docs/CATALOG_COMPATIBILITY.md`. Additive: absent in the pre-0.1.16
+ * `RELEASING.md#catalog-compatibility`. Additive: absent in the pre-0.1.16
  * contract.
  */
 catalog_degraded: string | null,
