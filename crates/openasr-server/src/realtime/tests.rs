@@ -815,13 +815,82 @@ impl NativeAsrSession for ConfigurableNativeSession {
     }
 }
 
-struct SlowPollNativeSession {
+// A worker advertises that it reached the blocking operation and cannot
+// complete until the test permits it. Dropping the control also unblocks it.
+struct WorkerGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+struct WorkerGateControl {
+    entered: tokio::sync::oneshot::Receiver<()>,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl WorkerGate {
+    fn new() -> (Self, WorkerGateControl) {
+        let (entered, wait_for_entry) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                entered,
+                release: wait_for_release,
+            },
+            WorkerGateControl {
+                entered: wait_for_entry,
+                release,
+            },
+        )
+    }
+
+    fn block(self) {
+        let _ = self.entered.send(());
+        let _ = self.release.blocking_recv();
+    }
+}
+
+impl WorkerGateControl {
+    async fn wait_for_entry(&mut self) {
+        tokio::time::timeout(Duration::from_secs(5), &mut self.entered)
+            .await
+            .expect("worker must enter the gated operation")
+            .expect("worker entered");
+    }
+
+    fn release(self) {
+        self.release.send(()).expect("worker must still be gated");
+    }
+}
+
+async fn await_worker_outcome(session: &mut WsSession, expected: NativeStreamingCommandKind) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let worker = session.native_streaming.as_mut().expect("attached worker");
+            let outcome = worker.outcomes.recv().await.expect("worker outcome");
+            let (kind, events) = session
+                .apply_native_streaming_outcome(outcome)
+                .await
+                .unwrap();
+            session
+                .forward_native_streaming_events(kind, events)
+                .await
+                .unwrap();
+            if kind == expected {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("worker did not complete {expected:?}"));
+}
+
+struct ControlledPollNativeSession {
     session_id: String,
-    poll_sleep: Duration,
+    poll_gate: Option<WorkerGate>,
     poll_calls: Option<Arc<AtomicUsize>>,
 }
 
-impl NativeAsrSession for SlowPollNativeSession {
+impl NativeAsrSession for ControlledPollNativeSession {
     fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -837,7 +906,9 @@ impl NativeAsrSession for SlowPollNativeSession {
         if let Some(poll_calls) = &self.poll_calls {
             poll_calls.fetch_add(1, Ordering::AcqRel);
         }
-        std::thread::sleep(self.poll_sleep);
+        if let Some(gate) = self.poll_gate.take() {
+            gate.block();
+        }
         Ok(Vec::new())
     }
 
@@ -852,7 +923,7 @@ impl NativeAsrSession for SlowPollNativeSession {
 
 struct BlockingPushPollNativeSession {
     session_id: String,
-    push_sleep: Duration,
+    push_gate: Option<WorkerGate>,
     poll_calls: Arc<AtomicUsize>,
 }
 
@@ -898,7 +969,9 @@ impl NativeAsrSession for BlockingPushPollNativeSession {
         &mut self,
         _frame: RealtimeAudioFrame,
     ) -> Result<Vec<RealtimeEventEnvelope>, openasr_core::NativeAsrError> {
-        std::thread::sleep(self.push_sleep);
+        if let Some(gate) = self.push_gate.take() {
+            gate.block();
+        }
         Ok(Vec::new())
     }
 
@@ -953,9 +1026,9 @@ impl NativeAsrSession for BlockingCancelableNativeSession {
     }
 }
 
-struct SlowWarmNativeSession {
+struct ControlledWarmNativeSession {
     inner: TestServerNativeSession,
-    warm_sleep: Duration,
+    warm_gate: Option<WorkerGate>,
     warm_calls: Arc<AtomicUsize>,
 }
 
@@ -994,14 +1067,16 @@ impl NativeAsrSession for WarmFailingNativeSession {
     }
 }
 
-impl NativeAsrSession for SlowWarmNativeSession {
+impl NativeAsrSession for ControlledWarmNativeSession {
     fn session_id(&self) -> &str {
         self.inner.session_id()
     }
 
     fn warm_up(&mut self) -> Result<(), openasr_core::NativeAsrError> {
         self.warm_calls.fetch_add(1, Ordering::AcqRel);
-        std::thread::sleep(self.warm_sleep);
+        if let Some(gate) = self.warm_gate.take() {
+            gate.block();
+        }
         Ok(())
     }
 
@@ -2666,12 +2741,13 @@ async fn native_streaming_session_receives_binary_frames_without_file_fallback_w
 async fn native_streaming_slow_poll_does_not_block_audio_ingest() {
     let (event_sender, _event_receiver) = mpsc::channel(8);
     let mut session = WsSession::new(ServerRuntime::default(), test_distribution(), event_sender);
+    let (gate, mut control) = WorkerGate::new();
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("slow-poll-ingest"),
-            Box::new(SlowPollNativeSession {
+            Box::new(ControlledPollNativeSession {
                 session_id: session.session_id.0.clone(),
-                poll_sleep: Duration::from_millis(200),
+                poll_gate: Some(gate),
                 poll_calls: None,
             }),
         )
@@ -2680,19 +2756,17 @@ async fn native_streaming_slow_poll_does_not_block_audio_ingest() {
 
     session.native_had_speech_since_last_poll = true;
     session.poll_native_streaming().await.unwrap();
+    control.wait_for_entry().await;
     assert!(session.native_poll_outstanding > 0);
 
-    tokio::time::timeout(
-        Duration::from_millis(30),
-        session.handle_binary(&vec![0; 640]),
-    )
-    .await
-    .expect("audio ingest must not wait for the slow Poll")
-    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), session.handle_binary(&vec![0; 640]))
+        .await
+        .expect("audio ingest must not wait for the slow Poll")
+        .unwrap();
     assert_eq!(session.next_frame_seq, 2);
 
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    session.drain_native_streaming_outcomes().await.unwrap();
+    control.release();
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Poll).await;
     session.finish("client_closed", true).await.unwrap();
 }
 
@@ -2701,12 +2775,13 @@ async fn native_streaming_warm_up_keeps_audio_admission_closed_until_ready() {
     let (event_sender, mut event_receiver) = mpsc::channel(8);
     let mut session = WsSession::new(ServerRuntime::default(), test_distribution(), event_sender);
     let warm_calls = Arc::new(AtomicUsize::new(0));
+    let (gate, mut control) = WorkerGate::new();
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("slow-warm-ingest"),
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(200),
+                warm_gate: Some(gate),
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -2714,22 +2789,21 @@ async fn native_streaming_warm_up_keeps_audio_admission_closed_until_ready() {
         .unwrap();
     session.required_stage_readiness = RequiredStageReadinessBarrier::for_session(false);
 
-    let started = Instant::now();
-    session
-        .send_native_streaming_command(NativeStreamingCommand::Warm)
-        .await
-        .unwrap();
-    assert!(
-        started.elapsed() < Duration::from_millis(30),
-        "Warm must be queued asynchronously, not awaited inline"
-    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        session.send_native_streaming_command(NativeStreamingCommand::Warm),
+    )
+    .await
+    .expect("Warm must be queued asynchronously, not awaited inline")
+    .unwrap();
+    control.wait_for_entry().await;
 
     assert!(session.handle_binary(&vec![0; 640]).await.is_err());
     assert!(session.carry.is_empty());
     assert_eq!(session.next_frame_seq, 1);
 
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    session.drain_native_streaming_outcomes().await.unwrap();
+    control.release();
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Warm).await;
     assert_eq!(
         warm_calls.load(Ordering::Acquire),
         1,
@@ -3017,9 +3091,9 @@ async fn native_streaming_warm_up_runs_immediately_and_once_per_worker() {
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("warm-once"),
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(1),
+                warm_gate: None,
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -3037,8 +3111,8 @@ async fn native_streaming_warm_up_runs_immediately_and_once_per_worker() {
         .send_native_streaming_command(NativeStreamingCommand::Warm)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    session.drain_native_streaming_outcomes().await.unwrap();
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Warm).await;
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Warm).await;
     assert_eq!(warm_calls.load(Ordering::Acquire), 1);
     session.finish("client_closed", true).await.unwrap();
 }
@@ -3054,26 +3128,26 @@ async fn boot_native_warmup_runs_in_background_without_blocking_a_concurrent_tas
     // control back immediately, and anything else the runtime schedules
     // concurrently must not be starved by the slow warm-up.
     let warm_calls = Arc::new(AtomicUsize::new(0));
-    let session = Box::new(SlowWarmNativeSession {
+    let (gate, mut control) = WorkerGate::new();
+    let session = Box::new(ControlledWarmNativeSession {
         inner: TestServerNativeSession::new("boot-warmup-nonblocking"),
-        warm_sleep: Duration::from_millis(300),
+        warm_gate: Some(gate),
         warm_calls: Arc::clone(&warm_calls),
     });
     let key = test_native_streaming_worker_key("boot-warmup-nonblocking");
 
-    let spawn_started = Instant::now();
     let warmup_handle = tokio::spawn(attach_and_run_boot_warmup(key, session, Default::default()));
-    assert!(
-        spawn_started.elapsed() < Duration::from_millis(100),
-        "spawning the boot warm-up must not itself block"
+    control.wait_for_entry().await;
+    let concurrent = tokio::spawn(async { 1 + 1 });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), concurrent)
+            .await
+            .unwrap()
+            .unwrap(),
+        2
     );
-
-    // A concurrent tokio task must be free to run to completion while the
-    // slow warm-up is still sleeping (on its own dedicated worker OS thread,
-    // not the tokio runtime) -- standing in for `/health` staying responsive.
-    tokio::time::timeout(Duration::from_millis(100), async { 1 + 1 })
-        .await
-        .expect("a concurrent tokio task must not be starved by the slow warm-up");
+    assert!(!warmup_handle.is_finished());
+    control.release();
 
     warmup_handle
         .await
@@ -3152,9 +3226,10 @@ fn boot_native_warmup_cannot_claim_a_stale_path_during_activation() {
 #[tokio::test]
 async fn boot_warmup_does_not_consume_the_user_session_slot() {
     let warm_calls = Arc::new(AtomicUsize::new(0));
-    let session = Box::new(SlowWarmNativeSession {
+    let (gate, mut control) = WorkerGate::new();
+    let session = Box::new(ControlledWarmNativeSession {
         inner: TestServerNativeSession::new("boot-warmup-no-permit"),
-        warm_sleep: Duration::from_millis(200),
+        warm_gate: Some(gate),
         warm_calls: Arc::clone(&warm_calls),
     });
     let key = test_native_streaming_worker_key("boot-warmup-no-permit");
@@ -3170,11 +3245,12 @@ async fn boot_warmup_does_not_consume_the_user_session_slot() {
         session,
         runtime.native_execution.clone(),
     ));
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    control.wait_for_entry().await;
     let permit = runtime
         .acquire_native_execution("native:boot-warmup-no-permit", None)
         .expect("boot warmup must not occupy the user session slot");
     drop(permit);
+    control.release();
     handle
         .await
         .expect("boot warmup task must not panic")
@@ -3248,18 +3324,19 @@ async fn health_answers_immediately_while_boot_warmup_is_artificially_slow() {
     // must still answer immediately -- warm-up must never sit anywhere on the
     // health path.
     let warm_calls = Arc::new(AtomicUsize::new(0));
-    let session = Box::new(SlowWarmNativeSession {
+    let (gate, mut control) = WorkerGate::new();
+    let session = Box::new(ControlledWarmNativeSession {
         inner: TestServerNativeSession::new("health-vs-slow-warmup"),
-        warm_sleep: Duration::from_millis(500),
+        warm_gate: Some(gate),
         warm_calls: Arc::clone(&warm_calls),
     });
     let key = test_native_streaming_worker_key("health-vs-slow-warmup");
-    let warmup_started = Instant::now();
     let warmup_handle = tokio::spawn(attach_and_run_boot_warmup(key, session, Default::default()));
 
+    control.wait_for_entry().await;
     let app = crate::app_with_runtime(ServerRuntime::default());
     let response = tokio::time::timeout(
-        Duration::from_millis(200),
+        Duration::from_secs(5),
         app.oneshot(
             axum::http::Request::builder()
                 .uri("/health")
@@ -3271,11 +3348,8 @@ async fn health_answers_immediately_while_boot_warmup_is_artificially_slow() {
     .expect("/health must answer while warm-up is still running, not after it")
     .expect("/health request must succeed");
     assert_eq!(response.status(), axum::http::StatusCode::OK);
-    assert!(
-        warmup_started.elapsed() < Duration::from_millis(500),
-        "/health answered only after the 500ms warm-up window had fully \
-         elapsed -- this test then proved nothing about ordering"
-    );
+    assert!(!warmup_handle.is_finished());
+    control.release();
 
     warmup_handle
         .await
@@ -3300,9 +3374,9 @@ async fn boot_native_warmup_leaves_the_worker_thread_warm_for_the_next_real_atta
     let warm_calls = Arc::new(AtomicUsize::new(0));
     let key = test_native_streaming_worker_key("boot-warmup-reuse");
 
-    let boot_session = Box::new(SlowWarmNativeSession {
+    let boot_session = Box::new(ControlledWarmNativeSession {
         inner: TestServerNativeSession::new("boot-warmup-reuse-boot"),
-        warm_sleep: Duration::from_millis(50),
+        warm_gate: None,
         warm_calls: Arc::clone(&warm_calls),
     });
     attach_and_run_boot_warmup(key.clone(), boot_session, Default::default())
@@ -3316,9 +3390,9 @@ async fn boot_native_warmup_leaves_the_worker_thread_warm_for_the_next_real_atta
     real_session
         .attach_native_streaming_session(
             key,
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(real_session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(50),
+                warm_gate: None,
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -3328,11 +3402,7 @@ async fn boot_native_warmup_leaves_the_worker_thread_warm_for_the_next_real_atta
         .send_native_streaming_command(NativeStreamingCommand::Warm)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    real_session
-        .drain_native_streaming_outcomes()
-        .await
-        .unwrap();
+    await_worker_outcome(&mut real_session, NativeStreamingCommandKind::Warm).await;
 
     assert_eq!(
         warm_calls.load(Ordering::Acquire),
@@ -3387,9 +3457,9 @@ async fn native_streaming_warm_up_stays_once_across_reattach_without_an_idle_unl
     first_session
         .attach_native_streaming_session(
             key.clone(),
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(first_session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(1),
+                warm_gate: None,
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -3399,11 +3469,7 @@ async fn native_streaming_warm_up_stays_once_across_reattach_without_an_idle_unl
         .send_native_streaming_command(NativeStreamingCommand::Warm)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    first_session
-        .drain_native_streaming_outcomes()
-        .await
-        .unwrap();
+    await_worker_outcome(&mut first_session, NativeStreamingCommandKind::Warm).await;
     assert_eq!(warm_calls.load(Ordering::Acquire), 1);
     first_session.finish("client_closed", true).await.unwrap();
 
@@ -3422,9 +3488,9 @@ async fn native_streaming_warm_up_stays_once_across_reattach_without_an_idle_unl
     second_session
         .attach_native_streaming_session(
             key,
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(second_session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(1),
+                warm_gate: None,
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -3434,11 +3500,7 @@ async fn native_streaming_warm_up_stays_once_across_reattach_without_an_idle_unl
         .send_native_streaming_command(NativeStreamingCommand::Warm)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    second_session
-        .drain_native_streaming_outcomes()
-        .await
-        .unwrap();
+    await_worker_outcome(&mut second_session, NativeStreamingCommandKind::Warm).await;
     assert_eq!(
         warm_calls.load(Ordering::Acquire),
         1,
@@ -3473,9 +3535,9 @@ async fn native_streaming_warm_up_rewarms_after_idle_unload_bumps_the_generation
     first_session
         .attach_native_streaming_session(
             key.clone(),
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(first_session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(1),
+                warm_gate: None,
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -3485,11 +3547,7 @@ async fn native_streaming_warm_up_rewarms_after_idle_unload_bumps_the_generation
         .send_native_streaming_command(NativeStreamingCommand::Warm)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    first_session
-        .drain_native_streaming_outcomes()
-        .await
-        .unwrap();
+    await_worker_outcome(&mut first_session, NativeStreamingCommandKind::Warm).await;
     assert_eq!(warm_calls.load(Ordering::Acquire), 1);
     first_session.finish("client_closed", true).await.unwrap();
 
@@ -3504,9 +3562,9 @@ async fn native_streaming_warm_up_rewarms_after_idle_unload_bumps_the_generation
     second_session
         .attach_native_streaming_session(
             key,
-            Box::new(SlowWarmNativeSession {
+            Box::new(ControlledWarmNativeSession {
                 inner: TestServerNativeSession::new(second_session.session_id.0.clone()),
-                warm_sleep: Duration::from_millis(1),
+                warm_gate: None,
                 warm_calls: Arc::clone(&warm_calls),
             }),
         )
@@ -3516,11 +3574,7 @@ async fn native_streaming_warm_up_rewarms_after_idle_unload_bumps_the_generation
         .send_native_streaming_command(NativeStreamingCommand::Warm)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    second_session
-        .drain_native_streaming_outcomes()
-        .await
-        .unwrap();
+    await_worker_outcome(&mut second_session, NativeStreamingCommandKind::Warm).await;
     assert_eq!(
         warm_calls.load(Ordering::Acquire),
         2,
@@ -3724,9 +3778,9 @@ async fn native_streaming_silence_does_not_queue_poll() {
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("silence-no-poll"),
-            Box::new(SlowPollNativeSession {
+            Box::new(ControlledPollNativeSession {
                 session_id: session.session_id.0.clone(),
-                poll_sleep: Duration::from_millis(200),
+                poll_gate: None,
                 poll_calls: None,
             }),
         )
@@ -3745,13 +3799,15 @@ async fn native_streaming_silence_does_not_queue_poll() {
 async fn native_streaming_poll_is_single_flight_and_preserves_latest_speech() {
     let (event_sender, _event_receiver) = mpsc::channel(8);
     let mut session = WsSession::new(ServerRuntime::default(), test_distribution(), event_sender);
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let (gate, mut control) = WorkerGate::new();
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("poll-single-flight"),
-            Box::new(SlowPollNativeSession {
+            Box::new(ControlledPollNativeSession {
                 session_id: session.session_id.0.clone(),
-                poll_sleep: Duration::from_millis(200),
-                poll_calls: None,
+                poll_gate: Some(gate),
+                poll_calls: Some(Arc::clone(&poll_calls)),
             }),
         )
         .await
@@ -3759,6 +3815,7 @@ async fn native_streaming_poll_is_single_flight_and_preserves_latest_speech() {
 
     session.native_had_speech_since_last_poll = true;
     session.poll_native_streaming().await.unwrap();
+    control.wait_for_entry().await;
     assert_eq!(session.native_poll_outstanding, 1);
     assert!(session.native_poll_outstanding > 0);
 
@@ -3773,11 +3830,12 @@ async fn native_streaming_poll_is_single_flight_and_preserves_latest_speech() {
         "latest speech should remain pending for the next tick"
     );
 
-    tokio::time::sleep(Duration::from_millis(220)).await;
-    session.drain_native_streaming_outcomes().await.unwrap();
+    control.release();
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Poll).await;
     assert_eq!(session.native_poll_outstanding, 0);
-    assert_eq!(session.native_poll_outstanding, 0);
+    assert!(session.native_had_speech_since_last_poll);
     session.finish("client_closed", true).await.unwrap();
+    assert_eq!(poll_calls.load(Ordering::Acquire), 1);
 }
 
 #[tokio::test]
@@ -3785,12 +3843,13 @@ async fn native_streaming_skips_queued_poll_when_finalize_is_pending() {
     let (event_sender, _event_receiver) = mpsc::channel(8);
     let mut session = WsSession::new(ServerRuntime::default(), test_distribution(), event_sender);
     let poll_calls = Arc::new(AtomicUsize::new(0));
+    let (gate, mut control) = WorkerGate::new();
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("skip-poll-before-finalize"),
             Box::new(BlockingPushPollNativeSession {
                 session_id: session.session_id.0.clone(),
-                push_sleep: Duration::from_millis(150),
+                push_gate: Some(gate),
                 poll_calls: Arc::clone(&poll_calls),
             }),
         )
@@ -3801,14 +3860,17 @@ async fn native_streaming_skips_queued_poll_when_finalize_is_pending() {
         .send_native_streaming_command(NativeStreamingCommand::PushAudio(frame(0, 0, 0)))
         .await
         .unwrap();
+    control.wait_for_entry().await;
     session.native_had_speech_since_last_poll = true;
     session.poll_native_streaming().await.unwrap();
     assert_eq!(session.native_poll_outstanding, 1);
 
     session
-        .native_streaming_command(NativeStreamingCommand::Finalize)
+        .send_native_streaming_command(NativeStreamingCommand::Finalize)
         .await
         .unwrap();
+    control.release();
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Finalize).await;
     assert_eq!(
         poll_calls.load(Ordering::Acquire),
         0,
@@ -3835,9 +3897,9 @@ async fn native_streaming_poll_uses_raw_speech_before_vad_start_debounce() {
     session
         .attach_native_streaming_session(
             test_native_streaming_worker_key("raw-speech-gate"),
-            Box::new(SlowPollNativeSession {
+            Box::new(ControlledPollNativeSession {
                 session_id: session.session_id.0.clone(),
-                poll_sleep: Duration::from_millis(50),
+                poll_gate: None,
                 poll_calls: None,
             }),
         )
@@ -3865,8 +3927,7 @@ async fn native_streaming_poll_uses_raw_speech_before_vad_start_debounce() {
     );
     assert!(!session.native_had_speech_since_last_poll);
 
-    tokio::time::sleep(Duration::from_millis(70)).await;
-    session.drain_native_streaming_outcomes().await.unwrap();
+    await_worker_outcome(&mut session, NativeStreamingCommandKind::Poll).await;
     session.finish("client_closed", true).await.unwrap();
 }
 
