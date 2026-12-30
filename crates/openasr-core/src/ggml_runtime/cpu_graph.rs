@@ -576,7 +576,7 @@ impl GgmlLaneDecodeEvidence {
 // Scope the new graph contract to Metal. Receipts for other lanes still
 // describe the same policy and remain comparable to their existing evidence.
 const fn decode_lane_evidence_revision(metal: bool) -> u64 {
-    if metal { 3 } else { 2 }
+    if metal { 4 } else { 2 }
 }
 
 /// Conditional planner policy for an admitted provider lane, not proof that a
@@ -599,6 +599,7 @@ pub(crate) fn provider_decode_reuse_policy(
 fn lane_decode_evidence_for_preference(
     preference: Option<&RequestBackendPreference>,
     backend: GgmlCpuGraphBackend,
+    reusable_compact: bool,
 ) -> GgmlLaneDecodeEvidence {
     let Some(device) = selected_backend_device(preference, backend) else {
         return GgmlLaneDecodeEvidence::unknown();
@@ -606,7 +607,7 @@ fn lane_decode_evidence_for_preference(
     let capabilities = GgmlBackendCapabilities::resolve(backend, &device.name)
         .with_native_argmax_first_op(device.supports_argmax_first());
     let provider = ExecutionProvider::from_backend_name(&device.name);
-    lane_decode_evidence_for_backend_capabilities(backend, capabilities, provider)
+    lane_decode_evidence_for_backend_capabilities(backend, capabilities, provider, reusable_compact)
 }
 
 fn selected_backend_device(
@@ -638,12 +639,13 @@ fn lane_decode_evidence_for_backend_capabilities(
     backend: GgmlCpuGraphBackend,
     capabilities: GgmlBackendCapabilities,
     provider: ExecutionProvider,
+    reusable_compact: bool,
 ) -> GgmlLaneDecodeEvidence {
     // `supports_op` is only the native operator declaration. Compact
     // authorization also requires the proven evidence dimensions. Unknown
     // stays FullLogits.
     if capabilities.supports_native_argmax_first_op()
-        && native_first_max_compact_is_proven(backend, provider)
+        && native_first_max_compact_is_proven(backend, provider, reusable_compact)
     {
         if backend == GgmlCpuGraphBackend::Cpu {
             GgmlLaneDecodeEvidence::cpu_native_first_max_token()
@@ -724,12 +726,17 @@ fn discrete_gpu_provider_from_exact_route(
 const fn native_first_max_compact_is_proven(
     backend: GgmlCpuGraphBackend,
     provider: ExecutionProvider,
+    reusable_compact: bool,
 ) -> bool {
     // HIP also compiles the CUDA source; operator presence alone is not proof.
-    matches!(
-        (backend, provider),
-        (GgmlCpuGraphBackend::Cpu, _) | (GgmlCpuGraphBackend::Gpu, ExecutionProvider::Cuda)
-    )
+    match (backend, provider) {
+        (GgmlCpuGraphBackend::Cpu, _) => true,
+        (GgmlCpuGraphBackend::Gpu, ExecutionProvider::Cuda)
+        | (GgmlCpuGraphBackend::Metal, ExecutionProvider::Metal) => {
+            reusable_compact && gpu_reuse_is_proven(provider)
+        }
+        _ => false,
+    }
 }
 
 fn graph_backend_matches_device(
@@ -1321,7 +1328,7 @@ impl ResolvedFamilyRuntimeInput {
     }
 
     /// Reusable compact selection is qualified per graph, not for every
-    /// family using a CUDA runner. Unqualified callers keep their host oracle.
+    /// family using a GPU runner. Unqualified callers keep their host oracle.
     pub(crate) fn resolve_decode(
         preference: Option<RequestBackendPreference>,
         policy: AutoGpuPolicy,
@@ -1331,21 +1338,10 @@ impl ResolvedFamilyRuntimeInput {
     ) -> Self {
         let backend =
             GgmlCpuGraphConfig::resolve_family_backend_for_preference(preference.clone(), policy);
-        // Compact native first-max requires both a live `supports_op`
-        // declaration for GGML_OP_ARGMAX_FIRST and proven evidence
-        // dimensions. Metal stays FullLogits because it does not support the
-        // op. Metal, CUDA, HIP, and Vulkan have independent reuse evidence,
-        // so those lanes get ReusableGraph under FullLogits. Vulkan remains
-        // capture-unsupported (no native executable cache) but still reuses
-        // the ggml graph. Generic first/last-max
-        // semantics never authorize the compact result. Phrase bias,
-        // timestamps, suppression, debug logits, and host-visible adapter
-        // consumers independently force the complete-output plan without
-        // changing placement.
-        let mut evidence = lane_decode_evidence_for_preference(preference.as_ref(), backend);
-        if backend == GgmlCpuGraphBackend::Gpu && !reusable_compact {
-            evidence.compact_selector = GgmlLaneCompactSelectorEvidence::unknown();
-        }
+        // Only the distinct ARGMAX_FIRST declaration can qualify a scalar
+        // result. Row consumers force complete output without changing KV reuse.
+        let evidence =
+            lane_decode_evidence_for_preference(preference.as_ref(), backend, reusable_compact);
         Self {
             backend,
             native_gqa: resolve_native_gqa_capability(preference.as_ref(), backend),
@@ -16337,7 +16333,8 @@ mod tests {
         ));
         assert!(native_first_max_compact_is_proven(
             GgmlCpuGraphBackend::Cpu,
-            crate::device::execution_route::ExecutionProvider::Cpu
+            crate::device::execution_route::ExecutionProvider::Cpu,
+            false,
         ));
 
         let cpu = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
@@ -16350,49 +16347,70 @@ mod tests {
     }
 
     #[test]
-    fn shipped_planner_metal_stays_full_logits_without_argmax_first() {
+    fn shipped_planner_metal_requires_live_argmax_first_and_serial_opt_in() {
         use super::{
-            GgmlDecodeOutputContract, GgmlDecodeOutputPlan, RequestBackendPreference,
-            ResolvedFamilyRuntimeInput, native_first_max_compact_is_proven,
+            GgmlDecodeLogitsConsumers, GgmlDecodeOutputContract, GgmlDecodeOutputPlan,
+            RequestBackendPreference, ResolvedFamilyRuntimeInput,
         };
         use crate::device::execution_route::{
             DeviceAddressability, ExecutionProvider, ResolvedExecutionRoute, RouteDeviceKind,
         };
         use crate::ggml_runtime::ggml_available_devices;
 
-        for device in ggml_available_devices() {
-            if ExecutionProvider::from_backend_name(&device.name) == ExecutionProvider::Metal {
-                assert!(
-                    !device.supports_argmax_first(),
-                    "Metal must not declare GGML_OP_ARGMAX_FIRST"
-                );
+        let resolve = |stable_id: String, allow, consumers| {
+            ResolvedFamilyRuntimeInput::resolve_decode(
+                Some(RequestBackendPreference::Exact(ResolvedExecutionRoute {
+                    provider: ExecutionProvider::Metal,
+                    stable_id,
+                    registry_ordinal: 0,
+                    kind: RouteDeviceKind::Accelerated,
+                    addressability: DeviceAddressability::NotExactlyAddressable {
+                        reason: "shipped Metal first-max fixture",
+                    },
+                })),
+                super::AutoGpuPolicy::AllBackends,
+                GgmlDecodeOutputContract::NativeFirstMaxTokenOrFullLogits,
+                consumers,
+                allow,
+            )
+        };
+        let none = GgmlDecodeLogitsConsumers::none();
+        let missing = resolve("missing-metal-device".into(), true, none);
+        assert_eq!(missing.output_plan(), GgmlDecodeOutputPlan::FullLogits);
+        assert_eq!(missing.reuse_mode(), super::GgmlDecodeReuseMode::FreshGraph);
+        for device in ggml_available_devices().into_iter().filter(|device| {
+            ExecutionProvider::from_backend_name(&device.name) == ExecutionProvider::Metal
+        }) {
+            let metal = resolve(device.name.clone(), true, none);
+            assert_eq!(metal.backend(), GgmlCpuGraphBackend::Metal);
+            assert_eq!(
+                metal.output_plan(),
+                GgmlDecodeOutputPlan::NativeFirstMaxToken
+            );
+            assert_eq!(
+                metal.reuse_mode(),
+                super::GgmlDecodeReuseMode::ReusableGraph
+            );
+            assert_eq!(
+                resolve(device.name.clone(), false, none).output_plan(),
+                GgmlDecodeOutputPlan::FullLogits
+            );
+            for consumers in [
+                none.with_timestamps(true),
+                none.with_phrase_bias(true),
+                none.with_debug_logits(true),
+                none.with_host_visible(true),
+                none.with_suppression(true),
+            ] {
+                let full = resolve(device.name.clone(), true, consumers);
+                assert_eq!(full.output_plan(), GgmlDecodeOutputPlan::FullLogits);
+                assert_eq!(full.reuse_mode(), metal.reuse_mode());
             }
         }
-        assert!(!native_first_max_compact_is_proven(
-            GgmlCpuGraphBackend::Metal,
-            ExecutionProvider::Metal
-        ));
-
-        let metal = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
-            Some(RequestBackendPreference::Exact(ResolvedExecutionRoute {
-                provider: ExecutionProvider::Metal,
-                stable_id: "Metal".to_string(),
-                registry_ordinal: 0,
-                kind: RouteDeviceKind::Accelerated,
-                addressability: DeviceAddressability::NotExactlyAddressable {
-                    reason: "shipped Metal first-max fixture",
-                },
-            })),
-            super::AutoGpuPolicy::AllBackends,
-            GgmlDecodeOutputContract::NativeFirstMaxTokenOrFullLogits,
-        );
-        assert_eq!(metal.backend(), GgmlCpuGraphBackend::Metal);
-        assert_eq!(metal.output_plan(), GgmlDecodeOutputPlan::FullLogits);
-        assert_eq!(metal.reuse_mode(), super::GgmlDecodeReuseMode::FreshGraph);
     }
 
     #[test]
-    fn reusable_first_max_requires_cuda_and_a_live_op_without_row_consumers() {
+    fn reusable_first_max_requires_qualified_cuda_or_metal_and_a_live_op_without_row_consumers() {
         use super::{
             GgmlBackendCapabilities, GgmlDecodeLogitsConsumers, GgmlDecodeOutputContract,
             GgmlDecodeOutputPlan, lane_decode_evidence_for_backend_capabilities,
@@ -16400,22 +16418,27 @@ mod tests {
         };
         use crate::device::execution_route::ExecutionProvider;
 
-        for (name, provider) in [
-            ("CUDA0", ExecutionProvider::Cuda),
-            ("Vulkan0", ExecutionProvider::Vulkan),
-            ("HIP0", ExecutionProvider::Hip),
+        for (name, backend, provider) in [
+            ("CUDA0", GgmlCpuGraphBackend::Gpu, ExecutionProvider::Cuda),
+            ("MTL0", GgmlCpuGraphBackend::Metal, ExecutionProvider::Metal),
+            (
+                "Vulkan0",
+                GgmlCpuGraphBackend::Gpu,
+                ExecutionProvider::Vulkan,
+            ),
+            ("HIP0", GgmlCpuGraphBackend::Gpu, ExecutionProvider::Hip),
         ] {
-            let capabilities =
-                GgmlBackendCapabilities::from_backend_for_test(GgmlCpuGraphBackend::Gpu, name)
-                    .with_native_argmax_first_op(true);
+            let capabilities = GgmlBackendCapabilities::from_backend_for_test(backend, name)
+                .with_native_argmax_first_op(true);
             assert!(
                 capabilities.supports_native_argmax_first_op(),
                 "{name} fixture must inject a fake supports_op declaration"
             );
             let evidence = lane_decode_evidence_for_backend_capabilities(
-                GgmlCpuGraphBackend::Gpu,
+                backend,
                 capabilities,
                 provider,
+                true,
             );
             assert_eq!(
                 plan_decode_output(
@@ -16423,7 +16446,7 @@ mod tests {
                     evidence,
                     GgmlDecodeLogitsConsumers::none(),
                 ),
-                if provider == ExecutionProvider::Cuda {
+                if matches!(provider, ExecutionProvider::Cuda | ExecutionProvider::Metal) {
                     GgmlDecodeOutputPlan::NativeFirstMaxToken
                 } else {
                     GgmlDecodeOutputPlan::FullLogits
@@ -16435,10 +16458,22 @@ mod tests {
             );
             let contract = GgmlDecodeOutputContract::NativeFirstMaxTokenOrFullLogits;
             let none = GgmlDecodeLogitsConsumers::none();
+            let default = lane_decode_evidence_for_backend_capabilities(
+                backend,
+                capabilities,
+                provider,
+                false,
+            );
+            assert_eq!(
+                plan_decode_output(contract, default, none),
+                GgmlDecodeOutputPlan::FullLogits
+            );
+            assert_eq!(default.reuse.mode(), evidence.reuse.mode());
             let missing = lane_decode_evidence_for_backend_capabilities(
-                GgmlCpuGraphBackend::Gpu,
+                backend,
                 capabilities.with_native_argmax_first_op(false),
                 provider,
+                true,
             );
             assert_eq!(
                 plan_decode_output(contract, missing, none),
@@ -16545,6 +16580,7 @@ mod tests {
                     backend,
                     capabilities,
                     provider,
+                    true,
                 );
                 let (exported, revision) = super::provider_decode_reuse_policy(provider);
                 assert_eq!(
@@ -16555,7 +16591,7 @@ mod tests {
                 assert_eq!(
                     revision,
                     if backend == GgmlCpuGraphBackend::Metal {
-                        3
+                        4
                     } else {
                         2
                     }
@@ -21827,6 +21863,49 @@ mod tests {
             graph.top1_argmax_first_max(logits).is_err(),
             "unsupported shape must fail closed"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_argmax_first_refresh_keeps_lowest_tied_index() {
+        if !crate::ggml_runtime::ggml_available_devices()
+            .iter()
+            .any(|device| {
+                use crate::device::execution_route::ExecutionProvider;
+                ExecutionProvider::from_backend_name(&device.name) == ExecutionProvider::Metal
+            })
+        {
+            return;
+        }
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig {
+            backend: GgmlCpuGraphBackend::Metal,
+            use_scheduler: false,
+            ..GgmlCpuGraphConfig::conservative_default()
+        })
+        .expect("direct Metal runner");
+        assert_eq!(runner.backend_kind(), GgmlCpuGraphBackend::Metal);
+        assert!(
+            runner
+                .backend_capabilities()
+                .supports_native_argmax_first_op()
+        );
+        let mut session = runner.start_persistent_graph_session(1024 * 1024).unwrap();
+        let graph = session.builder();
+        let logits = graph.new_tensor_2d_f32(4097, 1, "metal_logits").unwrap();
+        graph.set_input(logits).unwrap();
+        let token = graph.top1_argmax_first_max(logits).unwrap();
+        graph.set_output(token).unwrap();
+        graph.prepare_outputs_for_upload(&[token]).unwrap();
+        for (first, expected) in [(63, 63), (1025, 1025), (0, 0), (63, 63), (31, -1)] {
+            let mut row = vec![-2.0; 4097];
+            row[first] = -0.0;
+            row[4096] = 0.0;
+            if expected == -1 {
+                row[2048] = f32::NAN;
+            }
+            graph.set_f32_slice(logits, &row, "metal_logits").unwrap();
+            assert_eq!(graph.compute_output_i32(token, 1).unwrap(), vec![expected]);
+        }
     }
 
     #[test]
