@@ -19,7 +19,7 @@ GPU, so it shipped unnoticed.
 The runtime guard for this is a conservative default: native GQA is **off** on
 the discrete-GPU lane and **on** for CPU/Metal (see
 `qwen_llm_native_gqa_default_for_backend` in
-`crates/openasr-core/src/models/qwen/llm_transformer.rs`). This diagnostic helps
+`crates/openasr-core/src/nn/causal_lm/config.rs`). This diagnostic helps
 reproduce that failure class; it cannot prove a target safe to activate. Only
 the artifact-bound correctness
 producer and final gate may prove a concrete execution cell safe to activate.

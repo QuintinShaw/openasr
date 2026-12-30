@@ -31,7 +31,7 @@ use super::audio_encoder::{
     Qwen3AsrAudioEncoderError, Qwen3AsrAudioEncoderRuntime, Qwen3AsrAudioEncoderWeights,
     load_qwen3_audio_encoder_weights_from_reader, qwen3_audio_token_count_for_mel_frames,
 };
-use super::decode_prompt::Qwen3AsrDecodePrompt;
+use super::decoder::load_qwen3_llm_logits_head_from_reader_with_output_tensor;
 use super::forced_aligner_align_text::{
     Qwen3ForcedAlignerTextError, fix_timestamp, word_list_for_language,
 };
@@ -40,14 +40,6 @@ use super::frontend::{
     qwen3_mel_features_from_prepared_audio,
 };
 use super::llm_prefill::{Qwen3AsrLlmPrefillInputError, build_qwen3_llm_prefill_input};
-use super::llm_transformer::{Qwen3AsrLlmWholeDecoderGraphExecutor, QwenWholeDecoderPlan};
-use super::logits_head::{
-    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
-    load_qwen3_llm_logits_head_from_reader_with_output_tensor,
-};
-use super::prompt_embedding::{
-    Qwen3AsrPromptEmbeddingError, build_qwen3_prompt_embeddings_with_audio_splice,
-};
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tensor_names::OUTPUT_WEIGHT;
 use super::token_embedding::load_qwen3_token_embedding_table_from_reader;
@@ -57,6 +49,12 @@ use crate::models::native_execution_services::{ExecutionLaneKey, current_executi
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner, SystemMemoryOwnerError,
+};
+use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::{
+    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError, Qwen3AsrLlmWholeDecoderGraphExecutor,
+    Qwen3AsrPromptEmbeddingError, QwenWholeDecoderPlan,
+    build_qwen3_prompt_embeddings_with_audio_splice,
 };
 
 /// Same rope theta as the shared qwen3-asr LLM stack (`QWEN_ROPE_THETA` in
@@ -223,7 +221,7 @@ pub(crate) enum Qwen3ForcedAlignerRuntimeError {
     #[error("qwen3-forced-aligner GGUF tensor read failed: {0}")]
     TensorRead(#[from] GgufTensorDataReadError),
     #[error("qwen3-forced-aligner llm layer projection load failed: {0}")]
-    LlmTransformerFailed(#[from] super::llm_transformer::Qwen3AsrLlmTransformerError),
+    LlmTransformerFailed(#[from] crate::nn::causal_lm::Qwen3AsrLlmTransformerError),
     #[error("qwen3-forced-aligner prepared assets admission failed: {reason}")]
     PreparedAssetsAdmissionFailed { reason: String },
     #[error(
@@ -649,7 +647,11 @@ impl Qwen3ForcedAlignerPreparedAssets {
             quote.add_tensor_f32_or_raw_upper_bound(context.tensor_index, &tensor.name)?;
             quote.add_tensor_metadata(context.tensor_index, &tensor.name)?;
         }
-        super::add_qwen_decoder_prepared_runtime_quote(&mut quote, context, &decoder_contract)?;
+        crate::nn::causal_lm::add_qwen_decoder_prepared_runtime_quote(
+            &mut quote,
+            context,
+            &decoder_contract,
+        )?;
         quote.finish()
     }
 

@@ -4,14 +4,14 @@
 //! with `<speech>` (repeated once per adapter output frame) standing in for
 //! the audio embeddings the executor splices in afterward -- the exact same
 //! shape as qwen3-asr's `<|audio_start|>...<|audio_pad|>...<|audio_end|>`
-//! prompt, reusing `qwen::Qwen3AsrDecodePrompt` /
+//! prompt, reusing `crate::nn::causal_lm::Qwen3AsrDecodePrompt` /
 //! `build_qwen3_prompt_embeddings_with_audio_splice` directly (see this
 //! module's `decode_prompt` construction below): splice-a-run-of-pad-tokens
 //! has no Qwen2/Qwen3-specific shape.
 
 use thiserror::Error;
 
-use crate::models::qwen::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
 
 use super::tokenizer::FireRedLlmTokenizer;
 

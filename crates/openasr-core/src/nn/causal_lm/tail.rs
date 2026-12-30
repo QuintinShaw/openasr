@@ -14,8 +14,8 @@ use thiserror::Error;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader};
 use crate::models::tensor_binding::validate_tensor_binding_descriptors;
 
-use super::decoder_contract::QwenDecoderContract;
-use super::logits_head::{
+use super::contract::QwenDecoderContract;
+use super::logits::{
     Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
     load_llm_logits_head_from_reader_with_tensor_names,
 };
@@ -103,13 +103,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader};
-    use crate::models::qwen::{
-        QwenDecoderContractGeometry, QwenDecoderTailTensorNames, QwenDecoderVariant,
-        QwenFamilyDecoderProfile, QwenFamilyLlmLayerTensorNames,
-    };
     use crate::models::tensor_binding::{
         TensorBindingDescriptorRequirement, assert_trace_matches_descriptor_set,
         project_fixture_tensors,
+    };
+    use crate::nn::causal_lm::{
+        QwenDecoderContractGeometry, QwenDecoderTailTensorNames, QwenDecoderVariant,
+        QwenFamilyDecoderProfile, QwenFamilyLlmLayerTensorNames,
     };
     use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
 

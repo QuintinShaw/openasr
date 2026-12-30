@@ -13,17 +13,17 @@ use crate::models::tensor_binding::{
     require_tensor as require_tensor_binding, validate_tensor_binding_descriptors,
 };
 
-use super::QwenFamilyLlmLayerTensorNames;
-use super::decoder_contract::{
-    QwenDecoderContract, QwenDecoderContractGeometry, QwenDecoderTailTensorNames,
-    QwenDecoderVariant, QwenFamilyDecoderProfile,
-};
 use super::tensor_names::{
     AUDIO_CONV_OUT_BIAS, AUDIO_CONV_OUT_WEIGHT, AUDIO_CONV1_BIAS, AUDIO_CONV1_WEIGHT,
     AUDIO_CONV2_BIAS, AUDIO_CONV2_WEIGHT, AUDIO_CONV3_BIAS, AUDIO_CONV3_WEIGHT, AUDIO_LN_POST_BIAS,
     AUDIO_LN_POST_WEIGHT, AUDIO_MEL_FILTERS, AUDIO_MEL_WINDOW, AUDIO_PROJ1_BIAS,
     AUDIO_PROJ1_WEIGHT, AUDIO_PROJ2_BIAS, AUDIO_PROJ2_WEIGHT, OUTPUT_NORM_WEIGHT, OUTPUT_WEIGHT,
     TOKEN_EMBD_WEIGHT, audio_layer_tensor_names, llm_layer_tensor_names,
+};
+use crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames;
+use crate::nn::causal_lm::{
+    QwenDecoderContract, QwenDecoderContractGeometry, QwenDecoderTailTensorNames,
+    QwenDecoderVariant, QwenFamilyDecoderProfile,
 };
 
 pub(crate) const QWEN3_AUDIO_CONV_KERNEL: usize = 3;

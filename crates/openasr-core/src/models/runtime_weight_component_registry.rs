@@ -15,12 +15,12 @@ use crate::GgufTensorDataReader;
 use crate::arch::OpenAsrPreparedRuntimeStrategy;
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 
-use super::qwen::{
-    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrAudioEncoderWeights, Qwen3AsrLlmLogitsHead, QwenDecoderTail,
-    QwenDecoderTailLoadError, QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract,
-    load_qwen3_audio_encoder_weights_from_reader,
-};
+use super::qwen::{Qwen3AsrAudioEncoderWeights, load_qwen3_audio_encoder_weights_from_reader};
 use super::runtime_tensor_contract_registry::RuntimeTensorContractMetadata;
+use crate::nn::causal_lm::{
+    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError,
+    QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract,
+};
 
 // Per-family weight bundles differ in size (qwen carries audio-encoder + LLM
 // layer projections); this enum is materialized once and held behind an `Arc`,

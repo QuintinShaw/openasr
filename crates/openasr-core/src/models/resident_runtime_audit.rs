@@ -313,7 +313,9 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/qwen/forced_aligner_runtime.rs",
         "try_allocate_transaction",
     ),
-    ("models/qwen/kv_cache.rs", "try_allocate"),
+    ("nn/causal_lm/kv.rs", "try_allocate"),
+    // Test-only prefix forks also own a lease while the source remains live.
+    ("nn/causal_lm/kv/test_support.rs", "try_allocate"),
     ("models/sensevoice/executor.rs", "try_allocate_transaction"),
     ("models/s2t/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
@@ -351,8 +353,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Parses the inventory file into a set of `models/`-relative paths, ignoring
-/// blank lines and `#` comments.
+/// Parses inventory paths, ignoring blank lines and `#` comments.
 fn parse_inventory(inventory: &str) -> BTreeSet<String> {
     inventory
         .lines()
@@ -362,14 +363,22 @@ fn parse_inventory(inventory: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Path of `file` relative to the `models/` directory, using `/` separators.
-fn models_relative(models_dir: &Path, file: &Path) -> String {
-    file.strip_prefix(models_dir)
-        .expect("file under models dir")
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+/// Keep the loader and owner gates on the same sources when a decoder moves
+/// out of a family. Existing model inventory entries are relative to models/.
+fn model_and_decoder_sources() -> impl Iterator<Item = (String, PathBuf)> {
+    let models = models_dir();
+    let src = models.parent().unwrap().to_path_buf();
+    let mut files = Vec::new();
+    collect_rs_files(&models, &mut files);
+    collect_rs_files(&src.join("nn/causal_lm"), &mut files);
+    files.into_iter().map(move |file| {
+        let root = if file.starts_with(&models) {
+            &models
+        } else {
+            &src
+        };
+        (source_relative(root, &file), file)
+    })
 }
 
 fn source_relative(src_root: &Path, file: &Path) -> String {
@@ -629,19 +638,14 @@ fn discover_resident_construction_inventory(src_root: &Path) -> BTreeSet<(String
 /// dequant pitfall for a bulk weight) turns this red until reviewed and added.
 #[test]
 fn k1_host_f32_loader_sites_match_inventory() {
-    let models_dir = models_dir();
-    let mut rs_files = Vec::new();
-    collect_rs_files(&models_dir, &mut rs_files);
-
     let mut on_disk = BTreeSet::new();
-    for file in &rs_files {
-        let relative = models_relative(&models_dir, file);
+    for (relative, file) in model_and_decoder_sources() {
         // This audit module names the loader helpers in string constants; it is
         // not itself a loader site.
         if relative == "resident_runtime_audit.rs" {
             continue;
         }
-        let syntax = ProductionSyntax::collect(file);
+        let syntax = ProductionSyntax::collect(&file);
         if HOST_F32_LOADER_CALLS
             .iter()
             .any(|call| syntax.calls_or_invokes_method(call))
@@ -1134,9 +1138,6 @@ fn k3_registered_families_reference_physical_execution_lane_identity() {
 
 #[test]
 fn k4_family_modules_do_not_bypass_owner_bound_runtime_primitives() {
-    let models_dir = models_dir();
-    let mut rs_files = Vec::new();
-    collect_rs_files(&models_dir, &mut rs_files);
     let forbidden_symbols = [
         "checkout_thread_affine_admitted_object",
         "ThreadAffineAdmittedObjectCache",
@@ -1147,8 +1148,7 @@ fn k4_family_modules_do_not_bypass_owner_bound_runtime_primitives() {
         "DOLPHIN_WEIGHTS_POOL",
     ];
     let mut violations = Vec::new();
-    for file in rs_files {
-        let relative = models_relative(&models_dir, &file);
+    for (relative, file) in model_and_decoder_sources() {
         if matches!(
             relative.as_str(),
             "resident_runtime_audit.rs" | "admitted_thread_affine_object_cache.rs"

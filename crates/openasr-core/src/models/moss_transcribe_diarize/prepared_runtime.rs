@@ -15,12 +15,12 @@ use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext,
     SystemMemoryMaterialization,
 };
-use crate::models::qwen::{
+use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
+use crate::nn::causal_lm::{
     Qwen3AsrLlmLogitsHead, QwenDecoderContract, QwenDecoderTail, QwenDecoderTailLoadError,
     QwenWholeDecoderPlan, add_qwen_decoder_prepared_runtime_quote,
     load_qwen_decoder_tail_from_contract,
 };
-use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 use super::encoder_graph::{
     MossEncoderConfig, MossEncoderWeights, load_moss_encoder_weights_from_reader,

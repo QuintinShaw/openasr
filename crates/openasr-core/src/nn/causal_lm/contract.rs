@@ -26,8 +26,6 @@
 
 use crate::models::tensor_binding::{TensorBindingDescriptor, TensorBindingDescriptorRequirement};
 
-use super::QwenFamilyLlmLayerTensorNames;
-
 /// Pack-metadata geometry for one Qwen-shaped decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QwenDecoderContractGeometry {
@@ -306,7 +304,7 @@ impl QwenDecoderContract {
         self.profile.names_for_layer()
     }
 
-    pub(super) const fn tail(&self) -> QwenDecoderTailTensorNames<'static> {
+    pub(crate) const fn tail(&self) -> QwenDecoderTailTensorNames<'static> {
         self.profile.tail()
     }
 
@@ -649,6 +647,28 @@ fn runtime_tensor_descriptors(
     }
     descriptors.extend(tail_tensor_descriptors(geometry, tail)?);
     Ok(descriptors)
+}
+
+/// Tensor names for one decoder layer, resolved by the caller's family-specific
+/// naming scheme (qwen3-asr's `blk.N.*` vs firered-llm's `llm.blk.N.*`) --
+/// this loader stays name-agnostic. `q_norm_name`/`k_norm_name` are `Some`
+/// IFF the family applies QK-norm (Qwen3's shape); `*_bias_name` are `Some`
+/// IFF the family has attention bias (Qwen2's shape, the inverse of Qwen3).
+pub(crate) struct QwenFamilyLlmLayerTensorNames {
+    pub attn_norm_name: String,
+    pub attn_q_name: String,
+    pub attn_k_name: String,
+    pub attn_v_name: String,
+    pub attn_output_name: String,
+    pub q_norm_name: Option<String>,
+    pub k_norm_name: Option<String>,
+    pub q_bias_name: Option<String>,
+    pub k_bias_name: Option<String>,
+    pub v_bias_name: Option<String>,
+    pub ffn_norm_name: String,
+    pub ffn_gate_name: String,
+    pub ffn_up_name: String,
+    pub ffn_down_name: String,
 }
 
 #[cfg(test)]
@@ -1054,7 +1074,7 @@ mod tests {
     /// parallel split-args path.
     #[test]
     fn production_planner_consumes_only_bound_contract() {
-        use crate::models::qwen::QwenWholeDecoderPlan;
+        use crate::nn::causal_lm::QwenWholeDecoderPlan;
         use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
         use std::collections::BTreeMap;
 

@@ -629,14 +629,14 @@ class PerfGateTests(unittest.TestCase):
         self.assertIn("qwen3-asr-0.6b", c2["cross_model_protection"]["models"])
         self.assertIn("funasr-nano", c2["cross_model_protection"]["models"])
 
-        # 3. Cross-family imported model (qwen -> funasr_nano) -> REQUIRED for funasr-nano.
+        # 3. The shared causal decoder protects all five consumers, not just Qwen.
         res3 = self.run_cli(
             [
                 "scope",
                 "--repo",
                 str(repo_root),
                 "--changed-file",
-                "crates/openasr-core/src/models/qwen/llm_transformer.rs",
+                "crates/openasr-core/src/nn/causal_lm/compile.rs",
                 "--json",
             ],
             {},
@@ -647,6 +647,19 @@ class PerfGateTests(unittest.TestCase):
         self.assertIn("funasr-nano", c3["cross_model_protection"]["models"])
         self.assertIn("firered-llm", c3["cross_model_protection"]["models"])
         self.assertIn("moss-transcribe-diarize", c3["cross_model_protection"]["models"])
+        self.assertIn("mimo-asr", c3["cross_model_protection"]["models"])
+        self.assertIn("qwen3-asr-0.6b", c3["cross_model_protection"]["models"])
+
+        # The Qwen adapter itself no longer supplies the other families' decoder.
+        isolated = self.run_cli(
+            ["scope", "--repo", str(repo_root), "--changed-file",
+             "crates/openasr-core/src/models/qwen/ggml_executor.rs", "--json"],
+            {},
+        )
+        self.assertEqual(isolated.returncode, 0, isolated.stdout + isolated.stderr)
+        adapter = json.loads(isolated.stdout)
+        self.assertEqual(adapter["target_models"], ["qwen3-asr-0.6b"])
+        self.assertEqual(adapter["cross_model_protection"]["status"], "SKIPPED")
 
         # 4. Canary also consumes Cohere's NeMo frontend.
         res4 = self.run_cli(

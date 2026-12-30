@@ -173,8 +173,8 @@ mod tests {
             &preflight.metadata,
         )
         .expect("metadata");
-        let decoder_contract = crate::models::qwen::QwenDecoderContract::bind(
-            crate::models::qwen::QwenDecoderContractGeometry {
+        let decoder_contract = crate::nn::causal_lm::QwenDecoderContract::bind(
+            crate::nn::causal_lm::QwenDecoderContractGeometry {
                 n_layers: execution.llm_layers,
                 d_model: execution.llm_d_model,
                 n_heads: execution.llm_heads,
@@ -214,8 +214,8 @@ mod tests {
             &preflight.metadata,
         )
         .expect("metadata");
-        let decoder_contract = crate::models::qwen::QwenDecoderContract::bind(
-            crate::models::qwen::QwenDecoderContractGeometry {
+        let decoder_contract = crate::nn::causal_lm::QwenDecoderContract::bind(
+            crate::nn::causal_lm::QwenDecoderContractGeometry {
                 n_layers: execution.llm_layers,
                 d_model: execution.llm_d_model,
                 n_heads: execution.llm_heads,

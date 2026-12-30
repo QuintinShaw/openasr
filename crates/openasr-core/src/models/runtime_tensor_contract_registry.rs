@@ -17,8 +17,8 @@ use crate::arch::{
     QWEN3_ASR_RUNTIME_TENSOR_CONTRACT_ID,
 };
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
-use crate::models::qwen::QwenDecoderContract;
 use crate::models::runtime_contract::ScalarMetadataView;
+use crate::nn::causal_lm::QwenDecoderContract;
 
 #[cfg(test)]
 use super::qwen::runtime_contract::qwen3_runtime_tensor_descriptors;
@@ -177,8 +177,8 @@ fn family_owned_runtime_contract_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::qwen::QwenDecoderContractGeometry;
     use crate::models::qwen::runtime_contract::qwen3_asr_decoder_profile;
+    use crate::nn::causal_lm::QwenDecoderContractGeometry;
 
     fn qwen_metadata() -> Qwen3AsrExecutionMetadata {
         Qwen3AsrExecutionMetadata {

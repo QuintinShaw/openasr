@@ -3,7 +3,7 @@
 //! / conv2 stride 2) -> [`rvq`] (first 8 codebooks, residual argmin) -> 8-way
 //! embedding sum + 6L input-local transformer + group downcast
 //! [`input_local_graph`] -> ChatML/`<|sosp|>`/`<|eosp|>` splice
-//! ([`decode_prompt`] + `qwen::build_qwen3_prompt_embeddings_with_audio_splice`)
+//! ([`decode_prompt`] + `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`)
 //! -> 36L Qwen2 [`llm_transformer`] prefill/decode, driven through the ONE
 //! shared greedy decode loop
 //! (`decode_policy_component_registry::run_builtin_seq2seq_decode_policy`) --
@@ -41,15 +41,15 @@ use crate::models::incremental_streaming_driver::{
 use crate::models::native_execution_services::session::{SessionCheckout, SessionPool};
 use crate::models::native_execution_services::session::{SessionError, SessionPoolLimits};
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
-use crate::models::qwen::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+};
+use crate::nn::causal_lm::{
+    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
 };
 
 use super::audio_tokenizer_graph::{MimoAudiotokEncoderOutput, MimoAudiotokEncoderRuntime};

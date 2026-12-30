@@ -15,26 +15,13 @@ use super::decode_prompt::{Qwen3AsrDecodePromptError, build_qwen3_decode_prompt}
 use super::frontend::{
     Qwen3AsrMelFeatures, Qwen3AsrMelFrontendError, qwen3_mel_features_from_prepared_audio,
 };
-use super::graph_config::{
-    qwen_decoder_graph_config, qwen_encoder_graph_config, qwen_runtime_graph_config,
-};
+use super::graph_config::qwen_encoder_graph_config;
 use super::greedy_decode::{greedy_decode_message, run_qwen3_greedy_decode_loop};
-use super::kv_cache::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-};
 use super::llm_prefill::build_qwen3_llm_prefill_input;
-use super::llm_transformer::{
-    Qwen3AsrLlmWholeDecoderGraphExecutor, QwenQkvExecutionMode,
-    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
-};
-use super::logits_head::{Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime};
 use super::lora::{qwen_adapter_cache_fingerprint, resolve_qwen_lora_adapter};
 #[cfg(test)]
 use super::prepared_runtime::Qwen3AsrPreparedRuntime;
 use super::prepared_runtime::Qwen3AsrPreparedRuntimeError;
-use super::prompt_embedding::{
-    Qwen3AsrPromptTokenInput, build_qwen3_prompt_embeddings_with_audio_positions,
-};
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use crate::arch::block_stack::{OpenAsrBlockKind, OpenAsrOrchestrationShape};
 use crate::arch::hparams::{QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY};
@@ -84,6 +71,14 @@ use crate::models::seq2seq_greedy_decode::{
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
+use crate::nn::causal_lm::{
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor,
+    Qwen3AsrPromptTokenInput, QwenQkvExecutionMode,
+    build_qwen3_prompt_embeddings_with_audio_positions, qwen_decoder_graph_config,
+    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
+    qwen_runtime_graph_config,
+};
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
     GgmlAsrPreparedAudioView, GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
@@ -327,7 +322,6 @@ fn qwen_decode_owners(
 
 fn qwen_unified_runtime_owner_enabled(
     resolved_runtime: ResolvedFamilyRuntimeInput,
-    _native_gqa: GgmlNativeGqaCapability,
     native_logits_runtime: bool,
     backend_preference: Option<&RequestBackendPreference>,
     placement: Option<ExecutionPlacement>,
@@ -347,8 +341,7 @@ fn qwen_unified_runtime_owner_enabled(
     }
     let encoder = qwen_encoder_graph_config(backend);
     let decoder = qwen_decoder_graph_config(backend);
-    let logits = qwen_decoder_graph_config(backend);
-    [encoder, decoder, logits].into_iter().all(|config| {
+    [encoder, decoder].into_iter().all(|config| {
         config.backend == backend && config.backend.is_gpu_class() && !config.use_scheduler
     })
 }
@@ -399,7 +392,7 @@ pub(crate) fn qwen_serial_decoder_runtime(
             // mixed Q4_K packs retain both their host plan and split owners.
             runtime.backend() == GgmlCpuGraphBackend::Cpu
                 && !adapter_active
-                && super::audio_decoder::cpu_split_weights(true, tensor_types)
+                && crate::nn::causal_lm::audio_decoder::cpu_split_weights(true, tensor_types)
         }
         _ => false,
     };
@@ -425,7 +418,7 @@ fn qwen_cpu_split_candidate(
     tensor_types: impl Iterator<Item = i32>,
 ) -> bool {
     qwen_cpu_session(backend, model_id, adapter_active)
-        && super::audio_decoder::cpu_split_weights(resident, tensor_types)
+        && crate::nn::causal_lm::audio_decoder::cpu_split_weights(resident, tensor_types)
 }
 
 fn qwen_cpu_prefill_width(split_loaded: bool, default: usize) -> usize {
@@ -946,7 +939,6 @@ impl Qwen3AsrGgmlExecutor {
         let unified_gpu = !adapter_active
             && qwen_unified_runtime_owner_enabled(
                 request.resolved_runtime,
-                native_gqa,
                 native_logits_runtime,
                 backend_preference.as_ref(),
                 placement,
@@ -1171,7 +1163,7 @@ impl Qwen3AsrGgmlExecutor {
         // decoder will actually seed a resident graph.
         let kv_cache_started_at = qwen_decode_profile_start();
         let host_mode = qwen_host_kv_mode_for_resolved_runtime(request.resolved_runtime);
-        let kv_cache_spec = super::llm_transformer::resolve_qwen_family_production_kv_cache_policy(
+        let kv_cache_spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
             decoder_backend,
             metadata.llm_head_dim,
         )
@@ -2006,7 +1998,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
             ensure_prefill_chunk_not_canceled(&self.control)?;
             let remaining = token_count - position_offset;
             let chunk_len = if require_even_chunks {
-                super::even_prefill_chunk_len(remaining, chunk_size)
+                crate::nn::causal_lm::even_prefill_chunk_len(remaining, chunk_size)
             } else {
                 remaining.min(chunk_size)
             };
@@ -2068,7 +2060,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
     fn write_prefill_step_outputs_and_compute_last_logits(
         &mut self,
         token_count: usize,
-        step: super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
     ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
         let final_hidden = self.write_prefill_chunk_outputs(0, token_count, step)?;
         self.cache_prompt_tokens = token_count;
@@ -2083,7 +2075,7 @@ impl Qwen3AsrPrefillOnlyGreedyStepExecutor<'_> {
         &mut self,
         position_offset: usize,
         token_count: usize,
-        step: super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
     ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
         if step.layer_kv.len() != self.layer_kv_caches.len() {
             return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
@@ -2739,7 +2731,6 @@ mod tests {
             );
             let enabled = qwen_unified_runtime_owner_enabled(
                 resolved,
-                GgmlNativeGqaCapability::Validated,
                 true,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
@@ -2777,7 +2768,6 @@ mod tests {
             );
             assert!(!qwen_unified_runtime_owner_enabled(
                 resolved,
-                resolved.native_gqa_capability(),
                 true,
                 Some(&preference),
                 Some(ExecutionPlacement::FullDevice),
@@ -3057,7 +3047,7 @@ mod tests {
         assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
         assert_eq!(
             qwen_host_kv_mode_for_resolved_runtime(plan),
-            super::super::kv_cache::Qwen3AsrHostKvMode::ResidentOnly
+            crate::nn::causal_lm::Qwen3AsrHostKvMode::ResidentOnly
         );
         assert_eq!(plan.output_plan(), GgmlDecodeOutputPlan::FullLogits);
         let nano = crate::arch::FUNASR_NANO_GGML_ADAPTER_ID;

@@ -18,7 +18,7 @@
 //! already uses -- so this reuses `qwen3-asr`'s exact per-layer tensor slot
 //! names (`attn_q_norm`/`attn_k_norm`, no `*_bias` slots) under this
 //! family's own `moss.llm.blk.N.*` scope, so a runtime loader written
-//! against `qwen::QwenFamilyLlmLayerTensorNames`'s generic tensor-name-driven
+//! against `crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames`'s generic tensor-name-driven
 //! loaders can consume this pack's decoder branch without modification.
 
 use crate::models::tensor_schema::layer_tensor_names;

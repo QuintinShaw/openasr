@@ -4,12 +4,7 @@ use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tokenizer::Qwen3AsrTokenizer;
 use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Qwen3AsrDecodePrompt {
-    pub token_ids: Vec<u32>,
-    pub audio_pad_start_index: usize,
-    pub audio_pad_count: usize,
-}
+use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum Qwen3AsrDecodePromptError {

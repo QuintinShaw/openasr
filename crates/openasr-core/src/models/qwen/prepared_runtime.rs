@@ -3,8 +3,6 @@ use thiserror::Error;
 
 use super::audio_encoder::Qwen3AsrAudioEncoderWeights;
 use super::frontend::Qwen3AsrMelFrontendPlan;
-use super::llm_transformer::QwenWholeDecoderPlan;
-use super::logits_head::Qwen3AsrLlmLogitsHead;
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tokenizer::Qwen3AsrTokenizer;
 use crate::QWEN3_ASR_GGML_ARCHITECTURE_ID;
@@ -18,6 +16,8 @@ use crate::models::runtime_component_bootstrap::{
 use crate::models::runtime_weight_component_registry::{
     BuiltinRuntimeWeightComponentRegistryError, materialize_builtin_runtime_weight_components,
 };
+use crate::nn::causal_lm::Qwen3AsrLlmLogitsHead;
+use crate::nn::causal_lm::QwenWholeDecoderPlan;
 
 use crate::models::native_execution_services::session::LoadedModel;
 
@@ -86,7 +86,11 @@ impl Qwen3AsrPreparedRuntime {
             quote.add_tensor_f32_or_raw_upper_bound(context.tensor_index, &tensor.name)?;
             quote.add_tensor_metadata(context.tensor_index, &tensor.name)?;
         }
-        super::add_qwen_decoder_prepared_runtime_quote(&mut quote, context, &decoder_contract)?;
+        crate::nn::causal_lm::add_qwen_decoder_prepared_runtime_quote(
+            &mut quote,
+            context,
+            &decoder_contract,
+        )?;
         quote.finish()
     }
 

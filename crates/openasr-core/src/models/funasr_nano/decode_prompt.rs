@@ -11,7 +11,7 @@
 //! output frame (`n_aud`, the low-frame-rate-truncated audio-token count),
 //! standing in for the audio embeddings the executor splices in afterward --
 //! the exact same contiguous-span shape as qwen3-asr's `<|audio_pad|>` run, so
-//! this reuses `qwen::Qwen3AsrDecodePrompt` /
+//! this reuses `crate::nn::causal_lm::Qwen3AsrDecodePrompt` /
 //! `build_qwen3_prompt_embeddings_with_audio_splice` directly (mirrors
 //! `firered_llm::decode_prompt`). The placeholder token id is irrelevant to the
 //! forward pass -- its embedding is overwritten by the spliced audio rows -- so
@@ -19,7 +19,7 @@
 
 use thiserror::Error;
 
-use crate::models::qwen::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
 
 use super::tokenizer::FunasrNanoTokenizer;
 

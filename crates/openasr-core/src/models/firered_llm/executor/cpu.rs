@@ -13,8 +13,8 @@ use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteBuilder,
     PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
-use crate::models::qwen::qwen_decoder_graph_config;
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
+use crate::nn::causal_lm::qwen_decoder_graph_config;
 
 // Keep the BPE table under the same admission as the immutable source proof.
 // The broker accounts mapped tensor pages separately from these owned bytes.

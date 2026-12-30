@@ -285,6 +285,27 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
     }
 }
 
+impl<M: crate::nn::causal_lm::audio_decoder::AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor
+    for crate::nn::causal_lm::audio_decoder::AudioGreedySteps<'_, M>
+{
+    fn decode_step_logits(
+        &mut self,
+        input: Seq2SeqGreedyDecodeStepInput<'_>,
+    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
+        let output = self
+            .next_logits(input.generated_tokens)
+            .map_err(|reason| Seq2SeqGreedyDecodeError::DecoderStepFailed { reason })?;
+        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
+            logits: output.logits,
+            greedy_token_hint: output.greedy_token_hint,
+        })
+    }
+
+    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
+        self.take_compute_evidence()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_seq2seq_greedy_decode_loop_with_adapter_v0(
     config: &Seq2SeqGreedyDecodeConfig,

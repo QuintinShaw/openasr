@@ -121,9 +121,11 @@ fn plan_qwen3_decoder_state_with_components(
                 reason: "stable prompt position budget overflowed".to_string(),
             },
         )?;
-    let spec =
-        super::resolve_qwen_family_production_kv_cache_policy(input.backend, metadata.llm_head_dim)
-            .to_spec();
+    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
+        input.backend,
+        metadata.llm_head_dim,
+    )
+    .to_spec();
     crate::capacity::topology::DecoderStatePlan::build(
         &Qwen3DecoderStateTopology::new(
             metadata,

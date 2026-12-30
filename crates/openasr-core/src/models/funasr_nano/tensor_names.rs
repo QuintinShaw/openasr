@@ -10,7 +10,7 @@
 //! decoder is a stock Qwen3-0.6B (QK-norm, no attention bias, GQA, tied
 //! embeddings), so it reuses `qwen3-asr`'s exact per-layer tensor slot names
 //! (`attn_q_norm`/`attn_k_norm`, no `*_bias`) under a bare `blk.N.*` scope, so a
-//! runtime loader written against `qwen::QwenFamilyLlmLayerTensorNames`'s
+//! runtime loader written against `crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames`'s
 //! generic loaders consumes the decoder branch without modification.
 
 use crate::models::tensor_schema::layer_tensor_names;
