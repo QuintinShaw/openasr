@@ -4336,12 +4336,17 @@ impl WhisperGgmlExecutor {
             reason: error.to_string(),
         })?;
         let preflight = request.runtime_source_preflight();
-        // Short Metal clips use the same bounded, capacity-keyed actors as
-        // windows. Keep request-scoped teardown on constrained placements.
+        // Short clips on qualified direct lanes use the same bounded sessions
+        // as long-form windows. Constrained placements retain request teardown.
+        let backend = request.resolved_runtime.backend();
         let reuse_runtime_state = request.request_options.longform_mode_enabled()
-            || (request.resolved_runtime.backend() == GgmlCpuGraphBackend::Metal
-                && current_execution_placement() == Some(ExecutionPlacement::FullDevice)
-                && reusable_decode_graph_supported(request.resolved_runtime.reuse_mode()));
+            || (current_execution_placement() == Some(ExecutionPlacement::FullDevice)
+                && reusable_decode_graph_supported(request.resolved_runtime.reuse_mode())
+                && (backend == GgmlCpuGraphBackend::Metal
+                    || (backend == GgmlCpuGraphBackend::Gpu
+                        && crate::ggml_runtime::proven_discrete_gpu_provider(
+                            request_backend_override().as_ref(),
+                        ) == Some(ExecutionProvider::Cuda))));
         let failed = |error: WhisperGgmlExecutorError| GgmlAsrExecutionError::ExecutorFailed {
             executor_id: GgmlAsrViewExecutor::executor_id(self),
             adapter_id: request.selected_family.adapter_id,
