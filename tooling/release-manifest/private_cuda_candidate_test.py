@@ -74,6 +74,28 @@ class CandidateTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             candidate.generate(self.args)
 
+    def test_v4_fingerprint_uses_surface_not_provenance(self):
+        abi = dict(self.abi, schema_version=4, ggml_host_surface_sha256='e' * 64)
+        text = ('schema=4\nactivation_policy=local-trial-v2-rescue\ntarget=x86_64-pc-windows-msvc\n'
+                f'crt=msvc-md\ntoolchain=msvc-v143\ncompile_flags_sha256={abi["compile_flags_sha256"]}\n'
+                'backend_dl=1\nshared=1\nbackend_api_version=1\n'
+                f'openasr_ffi_sha256={"c" * 64}\nopenasr_extension_sha256={"d" * 64}\n'
+                f'ggml_host_surface_sha256={"e" * 64}\n')
+        abi['fingerprint'] = hashlib.sha256(text.encode()).hexdigest()
+        self.args.host_abi.write_text(json.dumps(abi))
+        plugin = self.args.plugin
+        plugin.write_bytes(plugin.read_bytes()[:88] + abi['fingerprint'].encode())
+        self.entry['files'][0]['sha256'] = backend_catalog.sha256_size(plugin)[0]
+        pack = dict(abi, ggml_revision='f' * 40, ggml_headers_sha256='1' * 64)
+        candidate.validate_abi(pack)
+        self.entry['host_abi'] = pack
+        catalog = json.loads(candidate.generate(self.args).read_bytes())
+        self.assertEqual(catalog['backends'][0]['host_abi'], pack)
+        with self.assertRaisesRegex(ValueError, 'fingerprint'):
+            candidate.validate_abi(dict(abi, ggml_host_surface_sha256='a' * 64))
+        with self.assertRaisesRegex(ValueError, 'fingerprint'):
+            candidate.validate_abi(dict(self.abi, ggml_revision='f' * 40))
+
     def test_rejects_wrong_abi_version_target_and_zip(self):
         self.args.version = '0.0.0'
         with self.assertRaises(ValueError): candidate.generate(self.args)

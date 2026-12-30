@@ -26,11 +26,15 @@ def validate_abi(abi: dict) -> None:
     flags = hashlib.sha256(b"build_shared_libs=1\nggml_backend_dl=1\nverified_backend_loading_only=1\nposition_independent_code=1\nopenasr_backend_abi_export=1\n").hexdigest()
     if abi["compile_flags_sha256"] != flags:
         raise ValueError("host ABI is not a verified-only shared backend host")
-    contract = (f"schema=3\nactivation_policy=local-trial-v2-rescue\ntarget={abi['target']}\n"
+    schema = abi["schema_version"]
+    legacy = (f"ggml_revision={abi['ggml_revision']}\nggml_headers_sha256={abi['ggml_headers_sha256']}\n"
+              if schema == 3 else "")
+    contract = (f"schema={schema}\nactivation_policy=local-trial-v2-rescue\ntarget={abi['target']}\n"
         f"crt={abi['crt']}\ntoolchain={abi['toolchain']}\ncompile_flags_sha256={flags}\n"
         f"backend_dl=1\nshared=1\nbackend_api_version={abi['ggml_backend_api_version']}\n"
-        f"ggml_revision={abi['ggml_revision']}\nggml_headers_sha256={abi['ggml_headers_sha256']}\n"
-        f"openasr_ffi_sha256={abi['openasr_ffi_sha256']}\nopenasr_extension_sha256={abi['openasr_extension_sha256']}\n")
+        f"{legacy}openasr_ffi_sha256={abi['openasr_ffi_sha256']}\nopenasr_extension_sha256={abi['openasr_extension_sha256']}\n")
+    if schema == 4:
+        contract += f"ggml_host_surface_sha256={abi['ggml_host_surface_sha256']}\n"
     if hashlib.sha256(contract.encode()).hexdigest() != abi["fingerprint"]:
         raise ValueError("host ABI fingerprint does not match its contract")
 
@@ -57,7 +61,7 @@ def generate(args: argparse.Namespace) -> Path:
         raise ValueError("vendor tree must contain only regular files and directories")
     entries = backend.compile_shared_entries(args)
     entry = entries["backend-pack-cuda-sm_86.json"]
-    if entry["host_abi"] != abi or entry["targets"] != ["sm_86"]:
+    if not backend.host_abi_compatible(entry["host_abi"], abi) or entry["targets"] != ["sm_86"]:
         raise ValueError("candidate does not match host ABI and exact sm_86 target")
     # This is a non-release test catalog, never the release activation policy.
     entry["activation"] = {"state": "published-inert"}

@@ -50,6 +50,8 @@ pub struct QualificationHostAbi {
     pub ggml_backend_api_version: u32,
     pub ggml_revision: String,
     pub ggml_headers_sha256: String,
+    #[serde(default)]
+    pub ggml_host_surface_sha256: String,
     pub openasr_ffi_sha256: String,
     pub openasr_extension_sha256: String,
 }
@@ -712,6 +714,10 @@ fn validate_host_abi(host_abi: &QualificationHostAbi) -> Result<(), Qualificatio
             host_abi.ggml_headers_sha256.as_str(),
         ),
         (
+            "host_abi.ggml_host_surface_sha256",
+            host_abi.ggml_host_surface_sha256.as_str(),
+        ),
+        (
             "host_abi.openasr_ffi_sha256",
             host_abi.openasr_ffi_sha256.as_str(),
         ),
@@ -914,6 +920,7 @@ mod tests {
                 "compile_flags_sha256": "2".repeat(64),
                 "ggml_backend_api_version": 3,
                 "ggml_revision": "3".repeat(40),
+                "ggml_host_surface_sha256": "e".repeat(64),
                 "ggml_headers_sha256": "4".repeat(64),
                 "openasr_ffi_sha256": "5".repeat(64),
                 "openasr_extension_sha256": "6".repeat(64),
@@ -1148,6 +1155,8 @@ mod tests {
         for (field, value) in [
             ("target", "aarch64-pc-windows-msvc"),
             ("crt", "msvc-static"),
+            ("ggml_revision", "not-a-commit"),
+            ("ggml_host_surface_sha256", ""),
         ] {
             let mut manifest = manifest_value();
             manifest["host_abi"][field] = serde_json::json!(value);

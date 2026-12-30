@@ -103,7 +103,7 @@ def review_inputs(commit, target, row):
     return inputs(anchor, target, reviewed=True)
 
 
-def inputs(commit, version, *, reviewed=False):
+def inputs(commit, version, *, reviewed=False, host_surface=None):
     # Compare the complete release recipe, not a hand-picked list of C++ files.
     # Ignore only non-plugin content and the workspace's own version fields.
     rows = {}
@@ -120,6 +120,13 @@ def inputs(commit, version, *, reviewed=False):
         )}:
             continue
         rows[name] = meta.decode()
+    if host_surface is not None:
+        # v4 binds the compiled host surface. Review receipts still bind the entire tree.
+        pin = "crates/openasr-core/third_party/openasr-ggml"
+        require(not reviewed and re.fullmatch(r"[a-f0-9]{64}", host_surface)
+                and re.fullmatch(r"160000 commit [a-f0-9]{40}", rows.get(pin, "")),
+                "invalid ggml surface or submodule")
+        rows[pin] = "host-surface-sha256 " + host_surface
     for name in ("Cargo.toml", "Cargo.lock", "tooling/system-audio-check/Cargo.lock"):
         require(rows[name].startswith("100644 blob "), "unexpected manifest mode")
         data = tomllib.loads(git("show", f"{commit}:{name}").decode())
@@ -172,9 +179,9 @@ def validate_review(review, digest, source_commit, target, entries):
     require(len({r["receipt"]["log_sha256"] for r in runs.values()}) == 3, "duplicate device log")
 
 
-def check_inputs(source, target, commits, row):
-    before = inputs(commits[source], source)
-    after = inputs(commits[target], target)
+def check_inputs(source, target, commits, row, *, host_surface=None):
+    before = inputs(commits[source], source, host_surface=host_surface)
+    after = inputs(commits[target], target, host_surface=host_surface)
     if row is not None:
         require((row["source"], row["source_commit"]) == (source, commits[source]),
                 "unexpected backend source")
@@ -216,7 +223,6 @@ def resolve(source, target, root, staged_host=None):
         commits[version] = sha
     tracked = git("ls-tree", commits[target], "--", POLICY)
     row = policy(target, commits[target]) if tracked else None
-    fingerprint, target_inputs, review = check_inputs(source, target, commits, row)
     status = json.loads(subprocess.check_output([
         "gh", "release", "view", "v" + source, "--repo", qualification.ATTESTATION_REPOSITORY,
         "--json", "isDraft,isPrerelease,tagName",
@@ -243,7 +249,10 @@ def resolve(source, target, root, staged_host=None):
         hosts[version] = qualification._host_archive_identity(host)[1]
         if version == source:
             source_subjects = subjects
-    require(hosts[source] == hosts[target], "incompatible BackendHostAbi")
+    require(catalog.host_abi_compatible(hosts[source], hosts[target]), "incompatible BackendHostAbi")
+    fingerprint, target_inputs, review = check_inputs(
+        source, target, commits, row, host_surface=hosts[source].get("ggml_host_surface_sha256")
+    )
     if review:
         require(review["host_abi"] == hosts[target]["fingerprint"], "reviewed ABI differs from release host")
     gh_release.download_asset("v" + source, metadata.CANDIDATE, root,
@@ -263,7 +272,7 @@ def resolve(source, target, root, staged_host=None):
     catalog.verify_backend_compatibility(live, live, release=True, release_version=target)
     for path in paths:
         row = metadata._read(path)
-        require(row["host_abi"] == hosts[target], "pack ABI differs from host")
+        require(catalog.host_abi_compatible(row["host_abi"], hosts[target]), "pack ABI differs from host")
         require(entries.get(row["id"]) == row and row["activation"] == {"state": "local-trial"},
                 "missing, revoked or changed backend")
     if review:

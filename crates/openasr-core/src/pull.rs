@@ -6022,7 +6022,9 @@ pub fn verify_installed_backend_with_scope(
         || installed.backend_id != resolved.backend_id
         || installed.vendor != expected_vendor
         || installed.version != resolved.version
-        || installed.host_abi != resolved.host_abi
+        || !installed
+            .host_abi
+            .matches_build_metadata(&resolved.host_abi)
         || installed.artifact_fingerprint != backend_artifact_fingerprint(resolved)
         || installed.files.len() != resolved.files.len()
         || !installed

@@ -5,6 +5,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+# Git metadata is intentionally excluded from the build context.
+ARG OPENASR_GGML_REVISION_OVERRIDE
 COPY . .
 RUN cargo build --release -p openasr-cli
 

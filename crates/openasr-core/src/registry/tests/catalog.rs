@@ -606,6 +606,96 @@ fn catalog_parser_hides_unrecognized_model_kind_via_full_parse_pipeline() {
 }
 
 #[test]
+fn mixed_signed_catalog_is_readable_before_schema_filtering_by_released_clients() {
+    // Frozen v0.2.4 through v0.2.10 wire type. In particular, revision and
+    // headers are required even for entries the reader will subsequently hide.
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct ReleasedHostAbi {
+        schema_version: u32,
+        fingerprint: String,
+        target: String,
+        crt: String,
+        #[serde(default)]
+        toolchain: String,
+        #[serde(default)]
+        compile_flags_sha256: String,
+        ggml_backend_api_version: u32,
+        ggml_revision: String,
+        ggml_headers_sha256: String,
+        openasr_ffi_sha256: String,
+        #[serde(default)]
+        openasr_extension_sha256: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct ReleasedBackend {
+        id: String,
+        host_abi: ReleasedHostAbi,
+    }
+    #[derive(serde::Deserialize)]
+    struct ReleasedCatalog {
+        models: Vec<CatalogModel>,
+        backends: Vec<ReleasedBackend>,
+    }
+
+    let mut mixed: ModelCatalog =
+        serde_json::from_str(&catalog_json_with_backends(&valid_hip_backend_json())).unwrap();
+    let mut old = mixed.backends[0].clone();
+    old.id = "legacy-hip".into();
+    old.host_abi.schema_version = 3;
+    old.host_abi.ggml_host_surface_sha256.clear();
+    old.host_abi.fingerprint = BACKEND_SHA_B.into();
+    mixed.backends.push(old);
+    let contents = serde_json::to_string(&mixed).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mixed.json");
+    crate::testing::write_local_dev_signed_catalog(&path, &contents, 1);
+    let source = format!("file://{}", path.display());
+    let current = load_model_catalog(Some(&source), temp.path().join("home")).unwrap();
+    assert_eq!(current.backends.len(), 1);
+    assert_eq!(current.backends[0].id, "hip-radeon");
+    let mut released: ReleasedCatalog = serde_json::from_str(&contents).unwrap();
+    assert_eq!(released.models.len(), current.models.len());
+    assert_eq!(released.backends.len(), 2);
+    released
+        .backends
+        .retain(|entry| entry.host_abi.schema_version == 3);
+    assert_eq!(released.backends.len(), 1);
+    assert_eq!(released.backends[0].id, "legacy-hip");
+
+    for field in ["ggml_revision", "ggml_headers_sha256"] {
+        let mut malformed = serde_json::to_value(&mixed).unwrap();
+        malformed["backends"][0]["host_abi"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        assert!(serde_json::from_value::<ReleasedCatalog>(malformed).is_err());
+    }
+}
+
+#[test]
+fn catalog_rejects_invalid_surface_or_revision_provenance() {
+    let contents = catalog_json_with_backends(&valid_hip_backend_json());
+    for (field, value) in [
+        ("ggml_revision", "".to_string()),
+        ("ggml_revision", "z".repeat(40)),
+        ("ggml_headers_sha256", "z".repeat(64)),
+        ("ggml_host_surface_sha256", "0".repeat(63)),
+        ("ggml_host_surface_sha256", "A".repeat(64)),
+    ] {
+        let mut invalid: serde_json::Value = serde_json::from_str(&contents).unwrap();
+        invalid["backends"][0]["host_abi"][field] = value.into();
+        let error = parse_model_catalog(&invalid.to_string(), "fixture").unwrap_err();
+        assert!(error.to_string().contains(field));
+    }
+    let mut missing: serde_json::Value = serde_json::from_str(&contents).unwrap();
+    missing["backends"][0]["host_abi"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ggml_host_surface_sha256");
+    assert!(parse_model_catalog(&missing.to_string(), "fixture").is_err());
+}
+
+#[test]
 fn catalog_abi_filter_summarizes_repeated_mismatches_per_load() {
     let contents = catalog_json_with_backends(&valid_hip_backend_json());
     let original: ModelCatalog = serde_json::from_str(&contents).unwrap();
@@ -1373,7 +1463,10 @@ fn trial_requires_current_production_catalog_and_exact_entries() {
     let digest = verify_trial_catalog(home, &catalog).unwrap();
     assert_eq!(digest.len(), 64);
     let mut changed = catalog.clone();
-    changed.backends[0].activation.state = CatalogBackendActivationState::LocalTrial;
+    // The production catalog can contain only older ABI entries, all hidden.
+    let mut injected: CatalogBackend = serde_json::from_str(&valid_hip_backend_json()).unwrap();
+    injected.activation.state = CatalogBackendActivationState::LocalTrial;
+    changed.backends.push(injected);
     assert!(verify_trial_catalog(home, &changed).is_err());
     catalog_security::record_catalog_epoch(home, u64::MAX - 1).unwrap();
     assert!(verify_trial_catalog(home, &catalog).is_err());
@@ -2739,6 +2832,7 @@ fn valid_hip_backend_json() -> String {
         "ggml_backend_api_version": 3,
         "ggml_revision": "cccccccccccccccccccccccccccccccccccccccc",
         "ggml_headers_sha256": "{BACKEND_SHA_B}",
+        "ggml_host_surface_sha256": "{BACKEND_SHA_C}",
         "openasr_ffi_sha256": "{BACKEND_SHA_A}",
         "openasr_extension_sha256": "{BACKEND_SHA_B}"
       }},
@@ -3342,7 +3436,8 @@ fn compatible_backend_resolution_requires_exact_host_abi() {
         "fixture",
     )
     .unwrap();
-    let host = catalog.backends[0].host_abi.clone();
+    let mut host = catalog.backends[0].host_abi.clone();
+    host.ggml_revision = "d".repeat(40);
     let resolved = resolve_compatible_catalog_backend_pull(
         &catalog,
         CatalogBackendVendor::Hip,

@@ -70,6 +70,10 @@ the signing keys, and the epoch/signature verification math are untouched.
   version. Historical releases therefore do not produce a separate log line
   for every pack. Other compatibility diagnostics and all validation failures
   remain unchanged; this is per-load reporting, not process-global suppression.
+  Filtering happens **after** deserialization. Schema 4 must still serialize
+  `ggml_revision` and `ggml_headers_sha256` for schema 3 readers. They are
+  provenance only; v4 binds `ggml_host_surface_sha256` in the fingerprint.
+  Do not remove the old fields from mixed signed catalogs.
 - **Unknown backend activation states.** A client hides the affected pack
   before validating the rest of the catalog. A newly released ABI can carry
   `local-trial` while clients that only recognize `published-inert` keep

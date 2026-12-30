@@ -31,6 +31,13 @@ def tag_commit(version):
     return ref.git("rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}").decode().strip()
 
 
+def signed_packs(version):
+    root = Path("model-registry")
+    live = ref._verified_catalog(root / "catalog.public.json", root / "catalog.public.signature.json")
+    return [entry for entry in ref.catalog.backend_entries(live).values()
+            if entry["version"] == version]
+
+
 def plan(target):
     row = ref.policy(target)
     if not row:
@@ -38,7 +45,15 @@ def plan(target):
     source = row["source"]
     commits = {version: tag_commit(version) for version in (source, target)}
     require(row == ref.policy(target, commits[target]), "reuse policy changed after tagging")
-    ref.check_inputs(source, target, commits, row)
+    # Planning has no target archive yet. resolve() must independently verify both hosts.
+    packs = signed_packs(source)
+    surface = None
+    if packs and all(pack["host_abi"]["schema_version"] == 4 for pack in packs):
+        abi = packs[0]["host_abi"]
+        require(all(ref.catalog.host_abi_compatible(abi, pack["host_abi"]) for pack in packs),
+                "inconsistent source ABI")
+        surface = abi["ggml_host_surface_sha256"]
+    ref.check_inputs(source, target, commits, row, host_surface=surface)
     return source
 
 
@@ -91,11 +106,9 @@ def probe(host_path):
     target = upcoming if ref.policy(upcoming) else version
     row = ref.policy(target)
     pack_version = row["source"] if row else version
-    root = Path("model-registry")
-    live = ref._verified_catalog(root / "catalog.public.json", root / "catalog.public.signature.json")
     abi = ref.metadata._read(host_path)
-    packs = [entry for entry in ref.catalog.backend_entries(live).values()
-             if entry["version"] == pack_version]
+    ref.catalog.validate_v4_metadata(abi)
+    packs = signed_packs(pack_version)
     # A fresh ABI release has no reuse row yet; still compare its staged packs
     # so a host ABI change cannot silently diverge from the signed catalog.
     # Unreleased versions without staged packs stay ungated.
@@ -105,7 +118,8 @@ def probe(host_path):
         cells = {f"backend-pack-{p}-{t}.json" for p, t in map(qualification.artifact_cell, packs)}
         require(len(cells) == len(packs) and cells == set(release.backend_pack_names(release.load_matrix())),
                 "incomplete source catalog")
-    require(all(entry["host_abi"] == abi and entry["activation"] == {"state": "local-trial"}
+    require(all(ref.catalog.host_abi_compatible(entry["host_abi"], abi)
+                and entry["activation"] == {"state": "local-trial"}
                 for entry in packs), "signed pack ABI or activation mismatch")
     print(f"Windows host {abi['fingerprint']} matches {len(packs)} signed packs from {pack_version}")
 

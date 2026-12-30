@@ -21,7 +21,11 @@ fn resolve(catalog: &ModelCatalog, host: &BackendHostAbi) -> Result<ResolvedCata
         "expected one inert candidate without approvals"
     );
     let pack = resolve_catalog_backend_pull_for_host(catalog, CatalogBackendVendor::Cuda, host)?;
-    ensure!(pack.host_abi == *host, "host metadata mismatch");
+    ensure!(host.has_valid_provenance(), "invalid host build provenance");
+    ensure!(
+        pack.host_abi.matches_build_metadata(host),
+        "host metadata mismatch"
+    );
     ensure!(
         pack.version == VERSION
             && pack.min_cli_version == VERSION
@@ -193,7 +197,7 @@ mod tests {
 
     #[test]
     fn only_exact_inert_shared_cell_is_eligible() {
-        let mut catalog = parse_model_catalog(PUBLIC, IDENTITY).unwrap();
+        let mut catalog: ModelCatalog = serde_json::from_str(PUBLIC).unwrap();
         let mut entry = catalog
             .backends
             .iter()
@@ -204,7 +208,9 @@ mod tests {
             })
             .unwrap()
             .clone();
-        let host = entry.host_abi.clone();
+        let host = BackendHostAbi::current();
+        entry.host_abi = host.clone();
+        entry.host_abi.ggml_revision = "d".repeat(40);
         entry.version = VERSION.into();
         entry.min_cli_version = VERSION.into();
         entry.activation = Default::default();
@@ -223,7 +229,13 @@ mod tests {
             openasr_core::CatalogBackendActivationState::LocalTrial;
         assert!(resolve(&catalog, &host).is_err());
         catalog.backends[0] = entry.clone();
-        catalog.backends[0].host_abi.ggml_revision.clear();
+        catalog.backends[0]
+            .host_abi
+            .ggml_host_surface_sha256
+            .clear();
+        assert!(resolve(&catalog, &host).is_err());
+        catalog.backends[0] = entry.clone();
+        catalog.backends[0].host_abi.toolchain.clear();
         assert!(resolve(&catalog, &host).is_err());
         catalog.backends[0] = entry.clone();
         catalog.backends[0].targets = vec!["sm_80".into()];

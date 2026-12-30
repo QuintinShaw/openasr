@@ -4133,6 +4133,11 @@ fn installed_backend_full_verification_accepts_declared_files_only() {
         install_backend_pack_with_client(&resolved, home.path(), &mut client, |_| {}).unwrap();
 
     read_and_verify_installed_backend(&installed.dir, &resolved).unwrap();
+    let mut updated = resolved;
+    updated.host_abi.ggml_revision = "a".repeat(40);
+    read_and_verify_installed_backend(&installed.dir, &updated).unwrap();
+    updated.host_abi.ggml_host_surface_sha256 = "b".repeat(64);
+    assert!(read_and_verify_installed_backend(&installed.dir, &updated).is_err());
 }
 
 #[test]

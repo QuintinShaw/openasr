@@ -19,7 +19,7 @@ identity is for signature binding only. No server, tag or release is involved.
 
 Use a reviewed checkout with cached Cargo dependencies, Python 3.11+ and
 private staging outside the checkout. Build the neutral host and shared CUDA
-plugin from the same revision. Use the neutral host's ABI JSON, the plugin's
+plugin against the same ABI contract. Use the neutral host's ABI JSON, the plugin's
 build JSON and final DLL bytes (including any required Authenticode signature).
 Name the DLL `openasr-<version>-windows-x86_64-cuda-shared-plugin.dll`.
 The ZIP and its unpacked tree must contain only `cudart64_12.dll`,
@@ -74,8 +74,23 @@ This diagnostic is not a release qualification or permission to activate.
 
 ## Host and plugin compatibility
 
-Every module is built from the same vendored ggml revision and generated host
-ABI contract. Activation binds provider, SM/gfx targets, minimum driver,
+Schema 4 requires a matching host fingerprint and `ggml_host_surface_sha256`.
+Rebuild modules once when migrating from schema 3. Keep `ggml_revision` and
+`ggml_headers_sha256` as provenance for older catalog readers; the revision is
+not a v4 compatibility key. For Git-free snapshots, provide the original ggml
+commit via `OPENASR_GGML_REVISION_OVERRIDE` (40 lowercase hex digits).
+For source Docker builds, export it as shown in `compose.yaml` and use
+`--build-arg OPENASR_GGML_REVISION_OVERRIDE` with direct `docker build`.
+The Windows shared plugin builder checks `SCREENED_SURFACE` before CMake;
+review shared target selection before updating that pin for a new surface.
+
+The surface covers the ggml build roots, including GPU sources and build rules.
+Only known local CPU, Metal and disabled ET source extensions are excluded.
+`ggml-cpu-impl.h` is shared and remains hashed. Other private CPU includes
+from the retained non-CPU tree fail the build. The native build cache still
+tracks every source, including excluded kernels.
+
+Activation binds provider, SM/gfx targets, minimum driver,
 plugin bytes, and vendor-tree bytes. A matching ABI string is necessary but is
 not sufficient: installation rehashes every declared file and activation
 probes the real exported backend API before committing the selected provider.

@@ -43,6 +43,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}"
 
 WORKDIR /app
+# Git metadata is intentionally excluded from the build context.
+ARG OPENASR_GGML_REVISION_OVERRIDE
 COPY . .
 
 ENV OPENASR_CUDA_GPU_TARGETS=${OPENASR_CUDA_GPU_TARGETS}

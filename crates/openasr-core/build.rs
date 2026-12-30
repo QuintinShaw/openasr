@@ -282,6 +282,7 @@ fn main() {
             ),
             ("GGML_CPU_ALL_VARIANTS", on_off(ggml_cpu_all_variants)),
             ("GGML_BUILD_TESTS", "OFF".to_owned()),
+            ("GGML_ET", "OFF".to_owned()),
             ("GGML_BUILD_EXAMPLES", "OFF".to_owned()),
             ("GGML_NATIVE", on_off(ggml_native)),
             ("GGML_LLAMAFILE", "OFF".to_owned()),
@@ -346,6 +347,8 @@ fn main() {
         ))
         .arg(cmake_flag("GGML_CPU_ALL_VARIANTS", ggml_cpu_all_variants))
         .arg("-DGGML_BUILD_TESTS=OFF")
+        // ET's comparison code includes private CPU headers outside the ABI surface.
+        .arg("-DGGML_ET=OFF")
         .arg("-DGGML_BUILD_EXAMPLES=OFF")
         .arg(cmake_flag("GGML_NATIVE", ggml_native))
         .arg("-DGGML_LLAMAFILE=OFF")
@@ -1199,7 +1202,19 @@ fn emit_backend_host_abi(
     target: &str,
     backend_dl: bool,
 ) -> (String, serde_json::Value) {
-    const SCHEMA_VERSION: u32 = 3;
+    use windows_cmake_cache::host_surface;
+    const SCHEMA_VERSION: u32 = 4;
+    let surface = host_surface::digest(source_dir)
+        .unwrap_or_else(|error| panic!("invalid ggml host surface: {error}"));
+    // Shared GPU builds pin the reviewed surface before running any CMake code.
+    println!("cargo:rerun-if-env-changed=OPENASR_EXPECTED_GGML_HOST_SURFACE_SHA256");
+    if let Some(expected) = env::var_os("OPENASR_EXPECTED_GGML_HOST_SURFACE_SHA256") {
+        assert_eq!(
+            expected.to_str(),
+            Some(surface.as_str()),
+            "unreviewed ggml host surface"
+        );
+    }
     let backend_impl = source_dir.join("src/ggml-backend-impl.h");
     let header_paths = [
         source_dir.join("include/ggml.h"),
@@ -1216,12 +1231,8 @@ fn emit_backend_host_abi(
         backend_impl.clone(),
     ]);
     let backend_api_version = parse_backend_api_version(&backend_impl);
-    // Source snapshots used by the Desktop packager intentionally contain no
-    // `.git` metadata. Let that packager carry the revision from the clean
-    // source checkout so a host built from an immutable snapshot has the same
-    // ABI identity as optional modules built from the checkout itself. The
-    // content-bearing header/FFI/extension hashes below remain authoritative;
-    // this token cannot make different source bytes compatible.
+    // Keep real provenance for legacy catalog readers. Snapshots without Git
+    // metadata must supply it separately; it never enters the v4 contract.
     let ggml_revision = env::var("OPENASR_GGML_REVISION_OVERRIDE")
         .ok()
         .inspect(|revision| {
@@ -1234,7 +1245,7 @@ fn emit_backend_host_abi(
             );
         })
         .or_else(|| read_git_revision(source_dir))
-        .unwrap_or_else(|| format!("source-{headers_sha256}"));
+        .expect("missing ggml revision; set OPENASR_GGML_REVISION_OVERRIDE for source snapshots");
     let crt = if target.ends_with("windows-msvc") {
         "msvc-md"
     } else if target.ends_with("windows-gnu") {
@@ -1278,11 +1289,11 @@ fn emit_backend_host_abi(
         "activated-catalog-v1"
     };
     let build_contract = format!(
-        "schema={SCHEMA_VERSION}\nactivation_policy={policy}\ntarget={target}\ncrt={crt}\ntoolchain={toolchain}\ncompile_flags_sha256={compile_flags_sha256}\nbackend_dl={}\nshared={}\nbackend_api_version={backend_api_version}\nggml_revision={ggml_revision}\nggml_headers_sha256={headers_sha256}\nopenasr_ffi_sha256={openasr_ffi_sha256}\nopenasr_extension_sha256={openasr_extension_sha256}\n",
+        "schema={SCHEMA_VERSION}\nactivation_policy={policy}\ntarget={target}\ncrt={crt}\ntoolchain={toolchain}\ncompile_flags_sha256={compile_flags_sha256}\nbackend_dl={}\nshared={}\nbackend_api_version={backend_api_version}\nopenasr_ffi_sha256={openasr_ffi_sha256}\nopenasr_extension_sha256={openasr_extension_sha256}\n",
         u8::from(backend_dl),
         u8::from(backend_dl),
     );
-    let fingerprint = sha256_hex(build_contract.as_bytes());
+    let fingerprint = host_surface::fingerprint(&build_contract, &surface);
 
     println!("cargo:rustc-env=OPENASR_BACKEND_ABI_SCHEMA_VERSION={SCHEMA_VERSION}");
     println!("cargo:rustc-env=OPENASR_BACKEND_HOST_ABI_FINGERPRINT={fingerprint}");
@@ -1292,6 +1303,7 @@ fn emit_backend_host_abi(
     println!("cargo:rustc-env=OPENASR_BACKEND_COMPILE_FLAGS_SHA256={compile_flags_sha256}");
     println!("cargo:rustc-env=OPENASR_GGML_BACKEND_API_VERSION={backend_api_version}");
     println!("cargo:rustc-env=OPENASR_GGML_REVISION={ggml_revision}");
+    println!("cargo:rustc-env=OPENASR_GGML_HOST_SURFACE_SHA256={surface}");
     println!("cargo:rustc-env=OPENASR_GGML_HEADERS_SHA256={headers_sha256}");
     println!("cargo:rustc-env=OPENASR_GGML_FFI_SHA256={openasr_ffi_sha256}");
     println!("cargo:rustc-env=OPENASR_GGML_EXTENSION_SHA256={openasr_extension_sha256}");
@@ -1307,6 +1319,7 @@ fn emit_backend_host_abi(
         "compile_flags_sha256": compile_flags_sha256,
         "ggml_backend_api_version": backend_api_version,
         "ggml_revision": ggml_revision,
+        "ggml_host_surface_sha256": surface,
         "ggml_headers_sha256": headers_sha256,
         "openasr_ffi_sha256": openasr_ffi_sha256,
         "openasr_extension_sha256": openasr_extension_sha256,
@@ -1389,24 +1402,28 @@ fn read_git_revision(source_dir: &Path) -> Option<String> {
         let relative = text.trim().strip_prefix("gitdir:")?.trim();
         source_dir.join(relative)
     };
+    println!("cargo:rerun-if-changed={}", git_dir.join("HEAD").display());
     let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
     if is_git_object_id(head) {
         return Some(head.to_ascii_lowercase());
     }
     let reference = head.strip_prefix("ref:")?.trim();
-    let direct = git_dir.join(reference);
+    let common_dir = fs::read_to_string(git_dir.join("commondir"))
+        .map(|common| git_dir.join(common.trim()))
+        .unwrap_or(git_dir);
+    let direct = common_dir.join(reference);
+    println!("cargo:rerun-if-changed={}", direct.display());
     if let Ok(value) = fs::read_to_string(direct) {
         let value = value.trim();
-        if is_git_object_id(value) {
-            return Some(value.to_ascii_lowercase());
-        }
+        return is_git_object_id(value).then(|| value.to_ascii_lowercase());
     }
-    let common = fs::read_to_string(git_dir.join("commondir")).ok()?;
-    let common_dir = git_dir.join(common.trim());
-    let value = fs::read_to_string(common_dir.join(reference)).ok()?;
-    let value = value.trim();
-    is_git_object_id(value).then(|| value.to_ascii_lowercase())
+    let packed = common_dir.join("packed-refs");
+    println!("cargo:rerun-if-changed={}", packed.display());
+    fs::read_to_string(packed).ok()?.lines().find_map(|line| {
+        let (value, name) = line.split_once(' ')?;
+        (name == reference && is_git_object_id(value)).then(|| value.to_ascii_lowercase())
+    })
 }
 
 fn is_git_object_id(value: &str) -> bool {
@@ -1717,6 +1734,7 @@ fn windows_cmake_build_contract(
         "GGML_VULKAN",
         "GGML_HIP",
         "GGML_SYCL",
+        "GGML_ET",
         "CMAKE_CUDA_ARCHITECTURES",
         "AMDGPU_TARGETS",
     ] {
@@ -1738,6 +1756,7 @@ fn windows_cmake_build_contract(
         "GGML_VULKAN",
         "GGML_HIP",
         "GGML_SYCL",
+        "GGML_ET",
     ] {
         assert!(
             entries.contains_key(required),

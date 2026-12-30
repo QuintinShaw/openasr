@@ -13,6 +13,9 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+#[path = "host_surface.rs"]
+pub(crate) mod host_surface;
+
 /// Find the staging directory beside Cargo's executable, including cross builds.
 /// Cargo 1.95 uses build/pkg-hash/out, 1.100 uses build/pkg/hash/out.
 pub(crate) fn cargo_profile_dir(out: &Path) -> Option<&Path> {
@@ -50,18 +53,7 @@ pub(crate) const SOURCE_FINGERPRINT_STAMP: &str = "openasr-native-inputs.sha256"
 /// contents. The result is independent of checkout location, directory
 /// enumeration order, file mtimes, and git metadata.
 pub(crate) fn build_relevant_fingerprint(source_dir: &Path) -> io::Result<String> {
-    let mut files = Vec::new();
-    for relative in BUILD_RELEVANT_DIRECTORIES {
-        collect_regular_files(source_dir, Path::new(relative), &mut files)?;
-    }
-    for relative in BUILD_RELEVANT_FILES {
-        let relative = PathBuf::from(relative);
-        ensure_regular_file(&source_dir.join(&relative))?;
-        files.push(relative);
-    }
-
-    files.sort_by_key(|path| normalized_relative_path(path));
-
+    let files = native_inputs(source_dir)?;
     let mut digest = Sha256::new();
     digest.update(b"openasr-native-inputs-v1\0");
     let mut buffer = [0_u8; 64 * 1024];
@@ -84,6 +76,27 @@ pub(crate) fn build_relevant_fingerprint(source_dir: &Path) -> io::Result<String
     Ok(hex::encode(digest.finalize()))
 }
 
+fn native_inputs(source_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    if !source_dir.symlink_metadata()?.is_dir() {
+        return Err(io::Error::other("expected a real ggml directory"));
+    }
+    let mut files = Vec::new();
+    for relative in BUILD_RELEVANT_DIRECTORIES {
+        collect_regular_files(source_dir, Path::new(relative), &mut files)?;
+    }
+    for relative in BUILD_RELEVANT_FILES {
+        let relative = PathBuf::from(relative);
+        ensure_regular_file(&source_dir.join(&relative))?;
+        files.push(relative);
+    }
+
+    if files.iter().any(|path| path.to_str().is_none()) {
+        return Err(io::Error::other("non-UTF-8 native input path"));
+    }
+    files.sort_by_cached_key(|path| normalized_relative_path(path));
+    Ok(files)
+}
+
 /// A missing or different stamp means the private CMake tree cannot be reused.
 /// Trimming accepts the newline written by `build.rs` without weakening the
 /// exact fingerprint comparison.
@@ -100,7 +113,7 @@ fn collect_regular_files(
     files: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
     let directory = source_dir.join(relative_dir);
-    if !directory.is_dir() {
+    if !directory.symlink_metadata()?.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("native input directory is missing: {}", directory.display()),
@@ -129,7 +142,7 @@ fn collect_regular_files(
 }
 
 fn ensure_regular_file(path: &Path) -> io::Result<()> {
-    if path.is_file() {
+    if path.symlink_metadata()?.is_file() {
         Ok(())
     } else {
         Err(io::Error::new(

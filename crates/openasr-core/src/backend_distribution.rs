@@ -161,10 +161,9 @@ pub fn supervised_cpu_only() -> bool {
             .is_ok_and(|backend| backend.trim().eq_ignore_ascii_case("cpu"))
 }
 
-// Schema 3 makes catalog activation state part of the neutral-host contract.
-// Older hosts ignore unknown catalog fields, so reusing schema 2 would let a
-// pre-qualification binary activate a newly published-inert pack.
-pub const BACKEND_HOST_ABI_SCHEMA_VERSION: u32 = 3;
+// Schema 4 keeps the schema 3 activation policy but binds the shared host
+// surface instead of the source revision. Never mix plugin generations.
+pub const BACKEND_HOST_ABI_SCHEMA_VERSION: u32 = 4;
 pub const ACTIVATED_BACKEND_SCHEMA_VERSION: u32 = 2;
 pub const QUALIFICATION_BACKEND_SCHEMA_VERSION: u32 = 1;
 pub const BACKEND_QUALIFICATION_SCOPE_ENV: &str = "OPENASR_BACKEND_QUALIFICATION_SCOPE";
@@ -180,8 +179,12 @@ pub struct BackendHostAbi {
     #[serde(default)]
     pub compile_flags_sha256: String,
     pub ggml_backend_api_version: u32,
+    /// Required by older catalog readers; provenance only from schema 4 onward.
     pub ggml_revision: String,
+    /// Legacy header subset, superseded by the host surface in schema 4.
     pub ggml_headers_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ggml_host_surface_sha256: String,
     pub openasr_ffi_sha256: String,
     #[serde(default)]
     pub openasr_extension_sha256: String,
@@ -1632,14 +1635,50 @@ impl BackendHostAbi {
                 .expect("build.rs emitted an invalid ggml backend API version"),
             ggml_revision: env!("OPENASR_GGML_REVISION").to_string(),
             ggml_headers_sha256: env!("OPENASR_GGML_HEADERS_SHA256").to_string(),
+            ggml_host_surface_sha256: env!("OPENASR_GGML_HOST_SURFACE_SHA256").to_string(),
             openasr_ffi_sha256: env!("OPENASR_GGML_FFI_SHA256").to_string(),
             openasr_extension_sha256: env!("OPENASR_GGML_EXTENSION_SHA256").to_string(),
         }
     }
 
     pub fn is_compatible_with(&self, candidate: &Self) -> bool {
-        self.schema_version == candidate.schema_version && self.fingerprint == candidate.fingerprint
+        self.schema_version == candidate.schema_version
+            && self.fingerprint == candidate.fingerprint
+            && (self.schema_version == 3
+                || (self.schema_version == BACKEND_HOST_ABI_SCHEMA_VERSION
+                    && self.has_valid_host_surface()
+                    && self.ggml_host_surface_sha256 == candidate.ggml_host_surface_sha256))
     }
+
+    pub(crate) fn has_valid_host_surface(&self) -> bool {
+        is_lower_hex(&self.ggml_host_surface_sha256, 64)
+    }
+
+    pub fn has_valid_provenance(&self) -> bool {
+        is_lower_hex(&self.ggml_revision, 40) && is_lower_hex(&self.ggml_headers_sha256, 64)
+    }
+
+    /// Compare the recorded build fields as well as the ABI, excluding v4 source provenance.
+    pub fn matches_build_metadata(&self, candidate: &Self) -> bool {
+        if self.schema_version == 3 {
+            return self == candidate;
+        }
+        self.is_compatible_with(candidate)
+            && self.target == candidate.target
+            && self.crt == candidate.crt
+            && self.toolchain == candidate.toolchain
+            && self.compile_flags_sha256 == candidate.compile_flags_sha256
+            && self.ggml_backend_api_version == candidate.ggml_backend_api_version
+            && self.openasr_ffi_sha256 == candidate.openasr_ffi_sha256
+            && self.openasr_extension_sha256 == candidate.openasr_extension_sha256
+    }
+}
+
+fn is_lower_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 #[cfg(test)]
@@ -2099,13 +2138,6 @@ mod tests {
         }
     }
 
-    fn is_lower_hex(value: &str, len: usize) -> bool {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    }
-
     #[test]
     fn current_backend_host_abi_is_complete_and_self_compatible() {
         let current = BackendHostAbi::current();
@@ -2116,8 +2148,8 @@ mod tests {
         assert!(!current.toolchain.is_empty());
         assert!(is_lower_hex(&current.compile_flags_sha256, 64));
         assert!(current.ggml_backend_api_version > 0);
-        assert!(!current.ggml_revision.is_empty());
-        assert!(is_lower_hex(&current.ggml_headers_sha256, 64));
+        assert!(current.has_valid_provenance());
+        assert!(current.has_valid_host_surface());
         assert!(is_lower_hex(&current.openasr_ffi_sha256, 64));
         assert!(is_lower_hex(&current.openasr_extension_sha256, 64));
         assert!(current.is_compatible_with(&current));
@@ -2278,6 +2310,25 @@ mod tests {
     #[test]
     fn compatibility_is_exact_and_schema_scoped() {
         let current = BackendHostAbi::current();
+        let mut candidate = current.clone();
+        candidate.ggml_revision = "a".repeat(40);
+        candidate.ggml_headers_sha256 = "c".repeat(64);
+        assert!(current.is_compatible_with(&candidate));
+        assert!(current.matches_build_metadata(&candidate));
+        candidate.ggml_host_surface_sha256 = "b".repeat(64);
+        assert!(!current.is_compatible_with(&candidate));
+        candidate.ggml_host_surface_sha256.clear();
+        assert!(!candidate.is_compatible_with(&candidate));
+
+        let mut legacy = current.clone();
+        legacy.schema_version = 3;
+        legacy.ggml_host_surface_sha256.clear();
+        let mut other_legacy = legacy.clone();
+        other_legacy.ggml_revision = "d".repeat(40);
+        assert!(legacy.is_compatible_with(&other_legacy));
+        assert!(!legacy.matches_build_metadata(&other_legacy));
+        assert!(!current.is_compatible_with(&legacy));
+
         let mut different_fingerprint = current.clone();
         different_fingerprint.fingerprint = "0".repeat(64);
         assert!(!current.is_compatible_with(&different_fingerprint));

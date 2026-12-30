@@ -975,8 +975,7 @@ pub struct CatalogQuantRecommendationProfile {
 pub struct CatalogBackend {
     pub id: String,
     pub vendor: CatalogBackendVendor,
-    /// Pack version, pinned to the ggml commit the core was built from so a
-    /// plugin is never loaded against a mismatched core ABI.
+    /// Pack release version. Host compatibility is checked through `host_abi`.
     pub version: String,
     pub display_name: String,
     #[serde(default)]
@@ -3336,7 +3335,6 @@ fn validate_catalog_backend(backend: &CatalogBackend, source: &str) -> Result<()
     }
     for (field, value) in [
         ("fingerprint", host_abi.fingerprint.as_str()),
-        ("ggml_headers_sha256", host_abi.ggml_headers_sha256.as_str()),
         ("openasr_ffi_sha256", host_abi.openasr_ffi_sha256.as_str()),
         (
             "openasr_extension_sha256",
@@ -3354,10 +3352,21 @@ fn validate_catalog_backend(backend: &CatalogBackend, source: &str) -> Result<()
             )));
         }
     }
+    if !host_abi.has_valid_host_surface() {
+        return Err(CatalogError::InvalidCatalog(format!(
+            "backend '{}' host_abi.ggml_host_surface_sha256 must be 64 lowercase hex characters",
+            backend.id
+        )));
+    }
+    if !host_abi.has_valid_provenance() {
+        return Err(CatalogError::InvalidCatalog(format!(
+            "backend '{}' host_abi.ggml_revision and ggml_headers_sha256 must be 40 and 64 lowercase hex characters",
+            backend.id
+        )));
+    }
     if host_abi.target.trim().is_empty()
         || host_abi.crt.trim().is_empty()
         || host_abi.toolchain.trim().is_empty()
-        || host_abi.ggml_revision.trim().is_empty()
         || host_abi.ggml_backend_api_version == 0
     {
         return Err(CatalogError::InvalidCatalog(format!(
