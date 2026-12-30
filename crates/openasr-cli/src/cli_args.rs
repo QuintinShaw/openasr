@@ -1406,20 +1406,6 @@ pub(crate) enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportXasrZipformerQuantization::Fp16)]
         quantization: ImportXasrZipformerQuantization,
     },
-    /// Import one local wav2vec2-CTC (facebook/wav2vec2-*) HF-style source directory into one runtime pack file (`.oasr`).
-    #[command(name = "wav2vec2-ctc")]
-    Wav2Vec2Ctc {
-        /// Source directory containing config.json, vocab.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output (conv kernels always stay f16).
-        #[arg(long, value_enum, default_value_t = ImportWav2Vec2Quantization::Q4_K)]
-        quantization: ImportWav2Vec2Quantization,
-    },
     /// Import one local facebook/s2t-small-librispeech-asr HF-style source directory (config.json, preprocessor_config.json, vocab.json, model.safetensors) into one runtime pack file (`.oasr`).
     #[command(name = "s2t")]
     S2t {
@@ -1676,14 +1662,6 @@ pub(crate) enum ImportDolphinLanguageScheme {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[allow(non_camel_case_types)]
 pub(crate) enum ImportXasrZipformerQuantization {
-    Fp16,
-    Q8_0,
-    Q4_K,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[allow(non_camel_case_types)]
-pub(crate) enum ImportWav2Vec2Quantization {
     Fp16,
     Q8_0,
     Q4_K,

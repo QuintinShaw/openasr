@@ -6,11 +6,7 @@
 //! f16 direction scattered across `nn/decoder.rs` and
 //! half a dozen `models/*/package_import.rs` / `encoder_graph.rs` /
 //! `decoder_graph.rs` files, encoding at least four different rounding
-//! behaviors. One of them (`models/wav2vec2_ctc/encoder_graph.rs`) did not
-//! round at all -- it truncated the mantissa unconditionally, which is a real
-//! correctness bug: the exact same source f32 weight was quantized to a
-//! different f16 bit pattern than every other model family. That direction
-//! was consolidated into [`f32_to_f16_bits`] first.
+//! behaviors. The f32 to f16 conversion is consolidated in [`f32_to_f16_bits`].
 //!
 //! A follow-up 2026-07 audit found the same drift in the *reverse* direction:
 //! **5 independent reimplementations** of f16 bits -> f32, in

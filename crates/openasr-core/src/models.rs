@@ -89,7 +89,6 @@ pub(crate) mod tensor_schema;
 pub(crate) mod text_prefix;
 mod token_table;
 pub(crate) mod tokenizer_component_registry;
-pub(crate) mod wav2vec2_ctc;
 pub mod whisper;
 pub(crate) mod xasr_zipformer;
 

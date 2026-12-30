@@ -33,7 +33,7 @@ use hparams::{
     MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_CTC_HPARAM_SCHEMA,
     PARAKEET_TDT_HPARAM_SCHEMA, QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA,
     QWEN3_AUDIO_LAYERS_KEY, QWEN3_LLM_LAYERS_KEY, S2T_HPARAM_SCHEMA, SENSEVOICE_HPARAM_SCHEMA,
-    WAV2VEC2_CTC_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
+    WHISPER_HPARAM_SCHEMA, XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
 pub(crate) const GENERAL_ARCHITECTURE_KEY: &str = "general.architecture";
@@ -153,15 +153,6 @@ const NEMOTRON_STREAMING_RECOGNIZED_LANGUAGES: &[&str] = &[
     "ar", "bg", "cs", "da", "de", "en", "es", "et", "fi", "fr", "hi", "hr", "hu", "it", "ja", "ko",
     "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sv", "tr", "uk", "vi", "zh",
 ];
-
-// wav2vec2-ctc (facebook/wav2vec2-base-960h, raw-waveform CTC onboarding).
-pub const WAV2VEC2_CTC_GGML_ARCHITECTURE_ID: &str = "wav2vec2-ctc";
-pub const WAV2VEC2_CTC_GGML_ADAPTER_ID: &str = "ggml-family-wav2vec2-ctc-runtime-v1";
-pub const WAV2VEC2_CTC_AUDIO_FRONTEND_ID: &str = "wav2vec2-ctc.raw-waveform.16khz.mono.v0";
-pub const WAV2VEC2_CTC_TOKENIZER_ID: &str = "wav2vec2-ctc.char.v0";
-pub const WAV2VEC2_CTC_DECODE_POLICY_ID: &str = "wav2vec2-ctc.greedy.ctc.v0";
-pub(crate) const WAV2VEC2_CTC_RUNTIME_TENSOR_CONTRACT_ID: &str = "wav2vec2-ctc.runtime-tensors.v0";
-pub(crate) const WAV2VEC2_CTC_EXECUTOR_COMPONENT_ID: &str = "wav2vec2-ctc.ggml-executor.v0";
 
 // s2t (facebook/s2t-small-librispeech-asr, MIT): Speech2Text transformer
 // encoder-decoder -- Kaldi 80-mel fbank + utterance CMVN -> 2x Conv1d k5/s2
@@ -900,7 +891,6 @@ pub(crate) enum SkeletonFixtureKind {
     ParakeetCtc,
     ParakeetTdt,
     NemotronStreaming,
-    Wav2Vec2Ctc,
     XasrZipformer,
     Moonshine,
     Dolphin,
@@ -1634,10 +1624,6 @@ impl OpenAsrArchitectureRegistry {
         // shape (S0) is encoder-only (`decoder_stage: None`); the autoregressive
         // shapes require a decoder stage. `expected_decoder_kind` is `None` for
         // Ctc, `Some` otherwise.
-        // The Ctc shape accepts more than one encoder block (parakeet's
-        // FastConformer `ConformerBlock` and wav2vec2's post-norm transformer
-        // layer are both valid CTC encoders), so the expected-encoder check is a
-        // small allowed-set, not a single kind.
         let (expected_encoder_kinds, expected_decoder_kind): (&[OpenAsrBlockKind], _) =
             match block_stack.orchestration_shape {
                 OpenAsrOrchestrationShape::LlmDecoder => (
@@ -1654,7 +1640,6 @@ impl OpenAsrArchitectureRegistry {
                 OpenAsrOrchestrationShape::Ctc => (
                     &[
                         OpenAsrBlockKind::ConformerBlock,
-                        OpenAsrBlockKind::Wav2Vec2PostNormEncoderLayer,
                         OpenAsrBlockKind::SanMFsmnEncoderLayer,
                     ],
                     None,
@@ -2213,68 +2198,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
         optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
         quantization_contract: quantization(crate::models::parakeet_tdt::package_import::TENSOR_QUANTIZATION_CONTRACT),
         conformance_contract: with_fixture("parakeet-tdt", SkeletonFixtureKind::ParakeetTdt, None),
-    },
-    OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::TEXT_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &["wav2vec2-ctc", "wav2vec2"],
-            model_family: "wav2vec2-ctc",
-            model_architecture: WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-            adapter_id: WAV2VEC2_CTC_GGML_ADAPTER_ID,
-            catalog_family_id: "wav2vec2",
-            module_slug: "wav2vec2_ctc",
-            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            wav2vec2_ctc::convert_local_wav2vec2_ctc_source_to_runtime_pack,
-            audio_frontend_id: WAV2VEC2_CTC_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: WAV2VEC2_CTC_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: WAV2VEC2_CTC_TOKENIZER_ID,
-            hparam_schema: WAV2VEC2_CTC_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: WAV2VEC2_CTC_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::wav2vec2_ctc::executor::Wav2Vec2CtcGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Always,
-            supports_translation_task: false,
-            supports_source_language_hint: false,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::Native,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Elastic,
-            // Character CTC: same BYO-checkpoint reasoning as parakeet-ctc above.
-            emits_punctuation: None,
-        },
-        topology_contract: OpenAsrTopologyContract {
-            // Non-autoregressive CTC: raw-waveform conv extractor + post-norm
-            // transformer encoder + CTC head, no decoder stage.
-            decoder_state_topology: OpenAsrDecoderStateTopology::None,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedCtcGreedy {
-                policy: decode_policy::WAV2VEC2_CTC_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Ctc,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::Wav2Vec2PostNormEncoderLayer,
-                    layer_count_hparam: "wav2vec2.n_layers",
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: None,
-            }),
-            // Post-norm transformer encoder is full self-attention over the
-            // whole chunk: quadratic in chunk length (issue #68).
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::wav2vec2_ctc::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("wav2vec2", SkeletonFixtureKind::Wav2Vec2Ctc, None),
     },
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::STREAM_STATE_FOOTPRINT,
@@ -3339,7 +3262,7 @@ mod tests {
         ] {
             assert_eq!(support.get(family), Some(&false), "{family}");
         }
-        for family in ["whisper", "parakeet", "parakeet-tdt", "wav2vec2"] {
+        for family in ["whisper", "parakeet", "parakeet-tdt"] {
             assert_eq!(support.get(family), Some(&true), "{family}");
         }
         assert!(!support.contains_key("unknown-family"));
@@ -3585,7 +3508,6 @@ mod tests {
             (PARAKEET_CTC_GGML_ADAPTER_ID, false, false),
             (PARAKEET_TDT_GGML_ADAPTER_ID, false, false),
             (NEMOTRON_STREAMING_GGML_ADAPTER_ID, false, true),
-            (WAV2VEC2_CTC_GGML_ADAPTER_ID, false, false),
             (XASR_ZIPFORMER_GGML_ADAPTER_ID, false, false),
             (MOONSHINE_GGML_ADAPTER_ID, false, false),
             (DOLPHIN_GGML_ADAPTER_ID, false, false),
@@ -3664,11 +3586,6 @@ mod tests {
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 Some(true),
-            ),
-            (
-                WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                None,
             ),
             (
                 NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
@@ -3937,10 +3854,6 @@ mod tests {
                 AutoGpuPolicy::AllBackends,
             ),
             (
-                WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-                AutoGpuPolicy::AllBackends,
-            ),
-            (
                 NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::Never,
             ),
@@ -4130,12 +4043,6 @@ mod tests {
             ),
             (
                 PARAKEET_TDT_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
-            ),
-            (
-                WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::GlobalQuadratic {
                     max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
                 },

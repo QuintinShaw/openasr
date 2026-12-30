@@ -1020,7 +1020,7 @@ fn model_pack_validate_rejects_unknown_magic() {
         .stderr(predicate::str::contains("unknown magic bytes"));
 }
 
-// --- New local-import subcommands (parakeet-ctc / wav2vec2-ctc / moonshine) ---
+// --- New local-import subcommands (parakeet-ctc / moonshine) ---
 //
 // These cover the CLI surface (parser wiring, required flags, quantization
 // default) and the `.oasr`-only output contract at the CLI boundary, without
@@ -1038,17 +1038,6 @@ fn import_parakeet_ctc_local_help_lists_flags_and_quant_default() {
         .stdout(predicate::str::contains("--quantization"))
         .stdout(predicate::str::contains("[default: fp16]"))
         .stdout(predicate::str::contains("q4-k"));
-}
-
-#[test]
-fn import_wav2vec2_ctc_local_help_lists_flags_and_quant_default() {
-    openasr()
-        .args(["model-pack", "import", "wav2vec2-ctc", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--package-id"))
-        .stdout(predicate::str::contains("--quantization"))
-        .stdout(predicate::str::contains("[default: q4-k]"));
 }
 
 #[test]
@@ -1169,27 +1158,6 @@ fn import_parakeet_ctc_local_rejects_non_oasr_output() {
             &output.display().to_string(),
             "--package-id",
             "parakeet-ctc-0.6b",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("must end with .oasr"));
-}
-
-#[test]
-fn import_wav2vec2_ctc_local_rejects_non_oasr_output() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let source = temp.path().join("nonexistent-src");
-    let output = temp.path().join("model.gguf");
-
-    openasr()
-        .args([
-            "model-pack",
-            "import",
-            "wav2vec2-ctc",
-            &source.display().to_string(),
-            &output.display().to_string(),
-            "--package-id",
-            "wav2vec2-base-960h",
         ])
         .assert()
         .failure()

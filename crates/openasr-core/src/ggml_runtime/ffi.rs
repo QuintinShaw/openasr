@@ -913,8 +913,7 @@ unsafe extern "C" {
     pub(crate) fn ggml_sum_rows(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_mean(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_norm(ctx: GgmlContextRaw, a: GgmlTensorRaw, eps: f32) -> GgmlTensorRaw;
-    // group normalize along ne0*ne1*n_groups (ggml.h:1382). wav2vec2 base uses
-    // feat_extract_norm=="group" with n_groups == n_channels (per-channel norm).
+    // group normalize along ne0*ne1*n_groups.
     pub(crate) fn ggml_group_norm(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,

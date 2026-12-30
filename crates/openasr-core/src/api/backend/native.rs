@@ -3096,7 +3096,7 @@ mod tests {
         adapter_id: &'static str,
     }
 
-    fn streaming_runtime_fixture_cases() -> [StreamingRuntimeFixtureCase; 6] {
+    fn streaming_runtime_fixture_cases() -> [StreamingRuntimeFixtureCase; 5] {
         [
             StreamingRuntimeFixtureCase {
                 slug: "cohere",
@@ -3109,10 +3109,6 @@ mod tests {
             StreamingRuntimeFixtureCase {
                 slug: "parakeet-ctc",
                 adapter_id: crate::PARAKEET_CTC_GGML_ADAPTER_ID,
-            },
-            StreamingRuntimeFixtureCase {
-                slug: "wav2vec2-ctc",
-                adapter_id: crate::WAV2VEC2_CTC_GGML_ADAPTER_ID,
             },
             StreamingRuntimeFixtureCase {
                 slug: "qwen",
@@ -3483,7 +3479,7 @@ mod tests {
 
     #[test]
     fn native_runtime_phrase_bias_capability_matrix_is_per_family() {
-        let cases: [(&str, &str, bool); 7] = [
+        let cases: [(&str, &str, bool); 6] = [
             ("whisper", crate::WHISPER_GGML_ARCHITECTURE_ID, true),
             (
                 "cohere",
@@ -3495,11 +3491,6 @@ mod tests {
             (
                 "parakeet-ctc",
                 crate::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
-                true,
-            ),
-            (
-                "wav2vec2-ctc",
-                crate::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
                 true,
             ),
             (

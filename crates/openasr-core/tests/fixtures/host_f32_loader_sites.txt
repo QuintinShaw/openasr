@@ -62,7 +62,6 @@ nn/causal_lm/test_support.rs
 qwen/audio_encoder.rs
 qwen/frontend.rs
 sensevoice/encoder_weights.rs
-wav2vec2_ctc/encoder_weights.rs
 # Both Whisper bundles share the same native type reader. F16 stays in bits,
 # Q8_0 and Q4_K stay packed. Only original F32 tensors use the host f32 copy.
 whisper/ggml_weight.rs

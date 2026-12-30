@@ -356,14 +356,6 @@ fn import_command(command: ImportCommand) -> Result<()> {
             &package_id,
             quantization,
         ),
-        ImportCommand::Wav2Vec2Ctc {
-            source_root,
-            output_root,
-            package_id,
-            quantization,
-        } => {
-            import_wav2vec2_ctc_local_command(&source_root, &output_root, &package_id, quantization)
-        }
         ImportCommand::S2t {
             source_root,
             output_root,
@@ -925,36 +917,6 @@ fn import_canary_local_command(
         result.output_path.display(),
         result.tensor_count,
         result.vocab_size
-    );
-    Ok(())
-}
-
-fn import_wav2vec2_ctc_local_command(
-    source_root: &Path,
-    output_root: &Path,
-    package_id: &str,
-    quantization: ImportWav2Vec2Quantization,
-) -> Result<()> {
-    let request = openasr_core::Wav2Vec2CtcImportRequest {
-        source_root: source_root.to_path_buf(),
-        output_root: output_root.to_path_buf(),
-        model_id: package_id.to_string(),
-        quantization: match quantization {
-            ImportWav2Vec2Quantization::Fp16 => openasr_core::Wav2Vec2CtcQuantizationMode::Fp16,
-            ImportWav2Vec2Quantization::Q8_0 => openasr_core::Wav2Vec2CtcQuantizationMode::Q8_0,
-            ImportWav2Vec2Quantization::Q4_K => openasr_core::Wav2Vec2CtcQuantizationMode::Q4_K,
-        },
-    };
-
-    ensure_ggml_package_output_suffix(output_root)?;
-    let result = openasr_core::convert_local_wav2vec2_ctc_source_to_runtime_pack(&request)
-        .map_err(anyhow::Error::new)?;
-    println!(
-        "Imported wav2vec2-CTC local source into runtime pack:\n- source: {}\n- output: {}\n- tensor_count: {}\n- blank_token_id: {}",
-        source_root.display(),
-        result.output_path.display(),
-        result.tensor_count,
-        result.blank_token_id
     );
     Ok(())
 }

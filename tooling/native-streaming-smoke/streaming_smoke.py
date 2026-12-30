@@ -145,23 +145,6 @@ FAMILIES: tuple[Family, ...] = (
         ),
     ),
     Family(
-        name="wav2vec2",
-        inventory_profile_id="wav2vec2",
-        source="tmp/models/wav2vec2-base-960h-source",
-        output_name="wav2vec2-base-960h-q4_k.streaming.oasr",
-        import_args=(
-            "model-pack",
-            "import",
-            "wav2vec2-ctc",
-            "{source}",
-            "{output}",
-            "--package-id",
-            "wav2vec2-base-960h",
-            "--quantization",
-            "q4-k",
-        ),
-    ),
-    Family(
         name="xasr",
         inventory_profile_id="xasr-zipformer",
         source="tmp/models/xasr-zh-en",

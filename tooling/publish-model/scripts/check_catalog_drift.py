@@ -42,7 +42,6 @@ FAMILY_DOC_KEYWORDS = {
     "dolphin": "dolphin",
     "xasr-zipformer": "x-asr",
     "parakeet": "parakeet",
-    "wav2vec2": "wav2vec2",
     "sensevoice": "sensevoice",
     "firered-aed": "firered",
     "firered2-llm": "fireredasr2-llm",

@@ -41,7 +41,6 @@ FAMILY_TO_MODEL_ID: dict[str, str] = {
     "mimo_asr": "mimo-asr",
     "nemotron_streaming": "nemotron-streaming",
     "xasr_zipformer": "xasr-zipformer",
-    "wav2vec2_ctc": "wav2vec2-ctc",
     "s2t": "s2t",
     "pyannote": "pyannote",
 }

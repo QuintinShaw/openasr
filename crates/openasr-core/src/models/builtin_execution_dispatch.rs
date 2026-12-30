@@ -661,12 +661,6 @@ mod tests {
             ),
             (
                 crate::arch::builtin_adapter_descriptor(
-                    crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
-                ),
-                "wav2vec2-ctc-ggml-snapshot-streaming-executor-v1",
-            ),
-            (
-                crate::arch::builtin_adapter_descriptor(
                     crate::arch::SENSEVOICE_GGML_ARCHITECTURE_ID,
                 ),
                 "sensevoice-ggml-snapshot-streaming-executor-v1",

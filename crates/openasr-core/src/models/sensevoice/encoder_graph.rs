@@ -69,7 +69,7 @@ pub(crate) struct SenseVoiceEncoderOutput {
 
 // `WeightSlot` (imported above from `ggml_runtime`): arena tensor or
 // zero-copy bound to the mmap'd pack (native f16/q8_0/q4_k — the
-// keep-quantized seam). Shared with parakeet-ctc/parakeet-tdt/wav2vec2-ctc —
+// keep-quantized seam). Shared with parakeet-ctc/parakeet-tdt —
 // see `ggml_runtime::arena_weight_pipeline` — since it is pure residency
 // plumbing with no sensevoice-specific semantics.
 

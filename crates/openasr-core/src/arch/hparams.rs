@@ -363,19 +363,6 @@ pub(crate) static MIMO_ASR_HPARAM_SCHEMA: &[&str] = &[
     "mimo.special.eostm_id",
 ];
 
-// ── wav2vec2-ctc (facebook/wav2vec2-base-960h) hparam schema ─────────────────
-pub(crate) static WAV2VEC2_CTC_HPARAM_SCHEMA: &[&str] = &[
-    "wav2vec2.n_layers",
-    "wav2vec2.hidden_size",
-    "wav2vec2.n_heads",
-    "wav2vec2.head_dim",
-    "wav2vec2.ffn_dim",
-    "wav2vec2.vocab_size",
-    "wav2vec2.num_conv_pos_embeddings",
-    "wav2vec2.num_conv_pos_embedding_groups",
-    "ctc.blank_token_id",
-];
-
 // ── X-ASR Zipformer transducer (GilgameshWind/X-ASR-zh-en) ───────────────────
 pub(crate) static XASR_ZIPFORMER_HPARAM_SCHEMA: &[&str] = &[
     "xasr.num_stacks",

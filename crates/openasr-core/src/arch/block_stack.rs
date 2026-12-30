@@ -24,10 +24,6 @@ pub(crate) enum OpenAsrBlockKind {
     /// `nn::encoder::conformer_block` — macaron FFN + relative-position
     /// self-attention + depthwise conv (cohere encoder).
     ConformerBlock,
-    /// `nn::wav2vec2::wav2vec2_post_norm_encoder_layer` — post-norm
-    /// (`do_stable_layer_norm=False`) self-attention + GeLU FFN, full
-    /// bidirectional attention, no rel-pos (wav2vec2 base/hubert/data2vec).
-    Wav2Vec2PostNormEncoderLayer,
     /// `nn::encoder::sanm_fsmn_encoder_layer` — SenseVoice/Paraformer SAN-M
     /// block: multi-head self-attention whose attention context is summed with a
     /// DFSMN memory branch (a depthwise conv1d over the value/context sequence,

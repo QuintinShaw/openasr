@@ -16,8 +16,8 @@ use crate::nn::attn::{
     STANDARD_HEAD_PERMUTE_AXES, attention_context_from_probs,
     reshape_projection_to_attention_heads,
 };
+use crate::nn::grouped_conv::{GroupedConv1dParams, grouped_conv_1d};
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
-use crate::nn::wav2vec2::{GroupedConv1dParams, grouped_conv_1d};
 
 use super::config::{
     CONFORMER_DIM, CONFORMER_HEADS, CONFORMER_KERNEL, CONFORMER_LAYERS, CONV_CHANNELS,
@@ -984,7 +984,6 @@ fn positional_convolution<'a>(
             groups: GROUPS,
             time: frames,
             in_per_group,
-            out_per_group,
             stride: 1,
             padding: KERNEL / 2,
             dilation: 1,

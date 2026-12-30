@@ -7426,7 +7426,7 @@ fn depthwise_conv_2d_executes_on_metal_backend() {
 }
 
 /// `group_norm` with `n_groups == n_channels` (per-channel instance norm),
-/// the wav2vec2 `feat_extract_norm=="group"` case. Input is `[ne0=2, ne1=1,
+/// a per-channel group norm. Input is `[ne0=2, ne1=1,
 /// ne2=2 channels]`; each channel's 2 elements are normalized to mean 0 /
 /// var 1. Reference computed in numpy (eps 1e-5).
 #[test]
@@ -7459,7 +7459,7 @@ fn group_norm_per_channel_matches_numpy_reference() {
 }
 
 /// `concat` two `[d, n]` tensors along the channel axis (dim 1): the building
-/// block that stitches the per-group conv outputs of the wav2vec2 grouped
+/// block that stitches the per-group conv outputs of a grouped
 /// pos-conv back into one tensor.
 #[test]
 fn concat_along_dim1_stacks_rows() {
@@ -7489,7 +7489,7 @@ fn concat_along_dim1_stacks_rows() {
 }
 
 /// Grouped Conv1d emulated by a per-group loop of `conv_1d` over channel-sliced
-/// views + `concat` — the exact construction the wav2vec2 grouped positional
+/// views + `concat` — the exact construction a grouped positional
 /// conv uses (groups != 1 and != channels). Tiny case: in=4, out=4, groups=2,
 /// kernel=2, T=3, no padding/bias. Reference computed with a PyTorch grouped
 /// `nn.Conv1d` (values embedded below in ggml kernel layout `[K, in/g, out/g]`).
@@ -7526,7 +7526,7 @@ fn grouped_conv_1d_via_per_group_loop_matches_pytorch_reference() {
         .start_static_tensor_arena(GgmlCpuGraphConfig::conservative_default().context_bytes)
         .expect("static arena should initialize");
     // Stage the per-group kernels as f16 arena tensors (the layout the
-    // wav2vec2 graph uses for conv kernels). Allocate ALL tensors first (the
+    // the grouped convolution uses for kernels). Allocate ALL tensors first (the
     // arena freezes on the first upload), then upload.
     let kernel_handles: Vec<_> = (0..G)
         .map(|_| {
@@ -7587,7 +7587,7 @@ fn grouped_conv_1d_via_per_group_loop_matches_pytorch_reference() {
     }
 }
 
-/// LayerNorm OVER CHANNELS — the wav2vec2 `feat_extract_norm=="layer"` case.
+/// LayerNorm OVER CHANNELS on a channel-first tensor.
 /// Conv output is `[T, C]` (T-fastest); HF normalizes over the channel dim C
 /// for each time step, then applies an affine gamma/beta `[C]`. The graph
 /// does this by transposing to `[C, T]`, `norm` over ne0=C, scale+shift,

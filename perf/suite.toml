@@ -295,48 +295,12 @@ reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE C
 optional = true
 gating = false
 
-# wav2vec2-base-960h (onboarding model #3 — FIRST NEW-ARCHITECTURE family). New Ctc-shape
-# family: raw-waveform 7-conv feature extractor + grouped positional-conv (weight-norm) +
-# post-norm transformer encoder + char-CTC. New FFI (ggml_group_norm/concat) + nn/wav2vec2.rs.
-# q4_k 63MB, WER 0.00% (metal+cpu). Unlocks the wav2vec2/hubert/data2vec/wavLM/MMS family.
-[[entries]]
-id = "wav2vec2-base-960h-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/wav2vec2-base-960h/wav2vec2-base-960h.q4_k.oasr"
-audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
 # whisper-medium.en (onboarding — data-only, whisper-arch). q4_k 498MB, WER 0.00% metal.
 [[entries]]
 id = "whisper-medium-en-q4k"
 family = "whisper"
 quant = "q4_k"
 pack_path = "tmp/models/whisper/whisper-medium.en.q4_k.oasr"
-audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-# wav2vec2-ctc siblings (#5,#6 — reuse the family infra via config-flag branches:
-# feat_extract_norm=layer, do_stable_layer_norm=true, conv_bias). q4_k 188MB, WER 0.00%.
-[[entries]]
-id = "hubert-large-ls960-ft-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/wav2vec2-base-960h/hubert-large-ls960-ft.q4_k.oasr"
-audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-[[entries]]
-id = "wav2vec2-large-960h-lv60-self-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/wav2vec2-base-960h/wav2vec2-large-960h-lv60-self.q4_k.oasr"
 audio_path = "tmp/audio/librispeech/237-134500-0000.wav"
 reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
 optional = true
@@ -388,40 +352,6 @@ reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE C
 optional = true
 gating = false
 
-# Data-only onboarding batch #11-14 (reuse existing whisper + wav2vec2-ctc
-# importers, zero code changes). All verified metal==cpu (identical transcripts
-# on both backends), q4_k. WER recorded honestly: the two non-zero entries are
-# genuine model nuances (single-word substitution), NOT bugs.
-#
-# wav2vec2-large-960h: the upstream facebook repo ships ONLY pytorch_model.bin
-# (no safetensors on the mirror) and an old transformers config without
-# pad_token_id. Onboarded by converting .bin -> model.safetensors locally and
-# adding pad_token_id: 0 (== CTC blank, matching the already-supported
-# wav2vec2-base-960h sibling's identical 32-token vocab). Input-format prep only;
-# the importer was unchanged. WER 0.00% metal+cpu.
-[[entries]]
-id = "wav2vec2-large-960h-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/onboard-batch/wav2vec2-large-960h.q4_k.oasr"
-audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-# wav2vec2-large-xlsr-53-english (jonatasgrosman): wav2vec2-large XLSR finetune,
-# reuses the layer-norm/stable-norm branch. WER 5.88% metal+cpu (single sub
-# "angreer"/"angrier" -- a finetune artifact, real transcript, no leaked tokens).
-[[entries]]
-id = "wav2vec2-large-xlsr-53-english-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/onboard-batch/wav2vec2-large-xlsr-53-english.q4_k.oasr"
-audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
 # whisper-tiny (multilingual): data-only via the whisper importer + the
 # multilingual decode fix. WER 5.88% metal+cpu (homophone "Reed"/"read" -- the
 # 39M-param tiny model, real transcript).
@@ -459,31 +389,6 @@ id = "parakeet-ctc-1.1b-q4k"
 family = "parakeet-ctc"
 quant = "q4_k"
 pack_path = "tmp/models/onboard-batch/parakeet-ctc-1.1b.q4_k.oasr"
-audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-# wav2vec2-large-robust-ft-libri-960h (#22 — facebook robust-pretrain finetune).
-# Data-only, reuses the wav2vec2-ctc family unchanged. WER 0.00% metal+cpu.
-[[entries]]
-id = "wav2vec2-large-robust-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/onboard-batch/wav2vec2-large-robust.q4_k.oasr"
-audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-# hubert-xlarge-ls960-ft (#23 — ~48 transformer layers, 2x large's depth). First
-# model to exercise the wav2vec2-ctc cgraph layer-count sizing (the default
-# 4096-node cap would overflow). 3.6GB source -> 543MB q4_k. WER 0.00% metal+cpu.
-[[entries]]
-id = "hubert-xlarge-ls960-ft-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/onboard-batch/hubert-xlarge-ls960-ft.q4_k.oasr"
 audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
 reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
 optional = true
@@ -530,23 +435,6 @@ id = "moonshine-base-q4k"
 family = "moonshine"
 quant = "q4_k"
 pack_path = "tmp/models/onboard-batch/moonshine-base.q4_k.oasr"
-audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
-reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
-optional = true
-gating = false
-
-# data2vec-audio-large-960h (#27 — 7th pretraining family, rides the wav2vec2-ctc
-# architecture). Onboarded via a NEW pos-conv branch in the wav2vec2-ctc family:
-# data2vec stacks 5 plain grouped convs (kernel 19, odd, no SamePad crop, gelu
-# each, sequential + residual add) vs wav2vec2's single weight-norm conv; and uses
-# a POST-norm encoder (its config do_stable_layer_norm=true is an ignored inherited
-# field — forced post-norm at import). WER 0.00% metal==cpu (the WER gate caught the
-# initial pre-norm bug: garbage -> 0% after the fix). 1.2GB source -> q4_k.
-[[entries]]
-id = "data2vec-audio-large-960h-q4k"
-family = "wav2vec2-ctc"
-quant = "q4_k"
-pack_path = "tmp/models/onboard-batch/data2vec-audio-large-960h.q4_k.oasr"
 audio_path = "tmp/audio/generated/frank_read_english_16k.wav"
 reference = "FRANK READ ENGLISH SLOWLY AND THE MORE HE READ ABOUT THIS DIVORCE CASE THE ANGRIER HE GREW"
 optional = true

@@ -416,7 +416,7 @@ mod tests {
     /// so they must install `request.backend_preference` -- and now also the
     /// resolved family runtime input -- themselves, or an explicit choice
     /// (or the family's own `AutoGpuPolicy` gate) is silently dropped for
-    /// CTC (parakeet/wav2vec2) streaming.
+    /// Parakeet CTC streaming.
     #[test]
     fn ctc_streaming_closures_install_request_backend_override() {
         use crate::ggml_runtime::{
@@ -431,7 +431,7 @@ mod tests {
             let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
                 backend_preference.request_backend_override(),
                 crate::arch::family_auto_gpu_policy_for_model_architecture(
-                    crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
+                    crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
                 ),
             );
             let runtime_source_preflight =
@@ -444,10 +444,10 @@ mod tests {
                 verified_pack:
                     crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
                         runtime_source_preflight,
-                        crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
+                        crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
                     ),
                 selected_family: crate::arch::builtin_adapter_descriptor(
-                    crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
+                    crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID,
                 ),
                 request_options: crate::GgmlAsrExecutionOptions::default(),
                 configured_diarize: false,
@@ -495,7 +495,7 @@ mod tests {
             let mut driver = build_ctc_streaming_driver(
                 (),
                 "ctc-backend-override-test-executor",
-                crate::WAV2VEC2_CTC_GGML_ADAPTER_ID,
+                crate::PARAKEET_CTC_GGML_ADAPTER_ID,
                 &request,
                 crate::models::incremental_streaming_driver::STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
                 move |_executor: &(), _request: &GgmlAsrExecutionViewRequest| {
@@ -570,7 +570,7 @@ mod tests {
             partial.1
         }
 
-        // Auto: no override installed. wav2vec2-ctc's policy is `AllBackends`
+        // Auto: no override installed. Parakeet CTC's policy is `AllBackends`
         // (a no-op gate), so the resolved input must match the generic
         // Auto-mode resolution exactly -- host-independent equality, not a
         // fixed value, since this dev machine's own GPU availability decides

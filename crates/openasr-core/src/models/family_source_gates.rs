@@ -1284,11 +1284,6 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "DolphinPreparedRuntimeCacheKey",
         &["PackContentKey", "ExecutionLaneKey"],
     );
-    assert_tuple_alias_components(
-        &root.join("wav2vec2_ctc/executor.rs"),
-        "Wav2Vec2RuntimeCacheKey",
-        &["PackContentKey", "ExecutionLaneKey"],
-    );
 
     let forbidden = [
         "GgmlDecodeOutputPlan",
@@ -1301,7 +1296,6 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
         "whisper/ggml_decoder_graph.rs",
         "whisper/batched_decode.rs",
         "dolphin/executor.rs",
-        "wav2vec2_ctc/executor.rs",
         "parakeet_tdt/executor.rs",
         "nemotron_streaming/executor.rs",
     ] {

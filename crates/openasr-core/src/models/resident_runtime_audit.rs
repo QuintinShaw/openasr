@@ -320,10 +320,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
     (
-        "models/wav2vec2_ctc/executor.rs",
-        "try_allocate_transaction",
-    ),
-    (
         "models/xasr_zipformer/runtime.rs",
         "try_allocate_transaction",
     ),
@@ -562,7 +558,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ("models/qwen/ggml_executor.rs", "Qwen3AsrRuntimeOwnerPool"),
         ("models/sensevoice/executor.rs", "SenseVoiceRuntimePool"),
         ("models/s2t/executor.rs", "RuntimePool"),
-        ("models/wav2vec2_ctc/executor.rs", "Wav2Vec2RuntimePool"),
         (
             "models/whisper/ggml_executor.rs",
             "WhisperDecoderRuntimePool",

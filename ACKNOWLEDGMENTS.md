@@ -43,8 +43,7 @@ credits the people who built the original.
   dialects; WeNet/ESPnet E-Branchformer, CTC + attention rescoring).
 - SenseVoice (FunAudioLLM, Alibaba Group; FunASR Model License v1.1) --
   <https://huggingface.co/OpenASR/sensevoice-small>
-- Parakeet-CTC (NVIDIA NeMo) and wav2vec2 / data2vec (Meta AI) run from
-  user-imported packs.
+- Parakeet-CTC (NVIDIA NeMo) runs from user-imported packs.
 - Parakeet TDT 0.6B v3 (NVIDIA, CC-BY-4.0) --
   <https://huggingface.co/OpenASR/parakeet-tdt-0.6b-v3> (25 European languages;
   FastConformer + Token-and-Duration Transducer, trained with NeMo on the

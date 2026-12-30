@@ -167,7 +167,7 @@ else
       die "model $MODEL has no import recipe: declare import_command or external_converter in models-publish.toml (current import_subcommand is descriptive prose: $SUBCMD)"
       ;;
   esac
-  # Two generic CLI arg shapes: the CTC families (parakeet/wav2vec2) take only
+  # Two generic CLI arg shapes: the Parakeet CTC takes only
   # --package-id + --quantization; the rest also accept source/license metadata.
   args=("$SRC" "$OUT" --package-id "$REGISTRY_ID" --quantization "$TOKEN")
   if [[ "$(cat_field "$MODEL" needs_license_flags)" == "true" ]]; then

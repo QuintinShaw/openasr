@@ -850,7 +850,7 @@ fn block_attention<'a>(
 /// convs are algebraically identical to a per-frame linear layer over the
 /// channel axis, so they are implemented as `mul_mat`, not `conv_1d`; only the
 /// genuinely temporal depthwise conv uses `depthwise_conv_2d` (2D op with the
-/// unused spatial axis fixed at 1), same idiom as the `dolphin`/`wav2vec2`
+/// unused spatial axis fixed at 1), same idiom as the `dolphin`
 /// conv modules elsewhere in this crate.
 fn conv_module<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,

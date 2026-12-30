@@ -906,10 +906,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
     }
 
     /// GroupNorm over `ne0*ne1*n_groups` (ggml semantics): the channel axis is
-    /// `ne2`, split into `n_groups` groups. wav2vec2 base's first feature-extractor
-    /// conv layer uses `feat_extract_norm=="group"` with `n_groups == n_channels`
-    /// (per-channel instance norm). The gamma/beta affine is applied separately by
-    /// the caller. Input must be f32.
+    /// `ne2`, split into `n_groups` groups. Input must be f32.
     pub(crate) fn group_norm(
         &self,
         input: GgmlCpuTensor<'a>,

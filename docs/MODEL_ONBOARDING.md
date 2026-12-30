@@ -23,7 +23,7 @@ Families are onboarded across several orchestration shapes:
   (dedicated executor), FireRedASR-AED (Conformer encoder + Transformer
   decoder, no CTC branch, dedicated executor).
 - `LlmDecoder` — Qwen3-ASR (data-driven composer).
-- `Ctc` (non-autoregressive encoder + CTC head) — Parakeet-CTC and wav2vec2-CTC
+- `Ctc` (non-autoregressive encoder + CTC head) — SenseVoice and Parakeet-CTC
   (`+data2vec`), dedicated executors; SenseVoice (SAN-M/DFSMN encoder with a
   20-block tp stage and a 4-token prompt splice), dedicated executor.
 - Joint CTC + attention (E-Branchformer encoder + CTC head + Transformer
