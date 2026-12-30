@@ -1429,50 +1429,6 @@ mod parity_tests {
         .expect("encode_with_layer_taps")
     }
 
-    /// Layer-by-layer CPU-vs-Metal bisection: prints a cosine/max-abs-diff
-    /// table for the subsample stem + every transformer layer + the final
-    /// `encoder_out`, so the first layer that decorrelates is visible by eye.
-    /// `--nocapture` only, not a pass/fail gate by itself -- see
-    /// `metal_encoder_matches_cpu_reference` below for the actual assertion.
-    #[test]
-    #[ignore = "manual real-pack Metal bisection harness: set OPENASR_MOSS_TD_ENCODER_REAL_PACK to the real moss-transcribe-diarize .oasr pack; requires a Metal device"]
-    fn dump_cpu_vs_metal_layer_cosine_table() {
-        let cpu = run_tapped_encoder(GgmlCpuGraphBackend::Cpu);
-        let metal = run_tapped_encoder(GgmlCpuGraphBackend::Metal);
-
-        assert_eq!(cpu.d_model, metal.d_model);
-        assert_eq!(cpu.layer_rows.len(), metal.layer_rows.len());
-        let dim = cpu.d_model;
-
-        let subsample_cosine =
-            mean_frame_cosine_similarity(&metal.subsample_rows, &cpu.subsample_rows, dim);
-        eprintln!(
-            "moss encoder cpu-vs-metal subsample: cosine={subsample_cosine:.6} max_abs_diff={:.6}",
-            crate::models::parity::tensor_diff(&metal.subsample_rows, &cpu.subsample_rows).max_abs
-        );
-
-        for (idx, (metal_rows, cpu_rows)) in metal
-            .layer_rows
-            .iter()
-            .zip(cpu.layer_rows.iter())
-            .enumerate()
-        {
-            let cosine = mean_frame_cosine_similarity(metal_rows, cpu_rows, dim);
-            eprintln!(
-                "moss encoder cpu-vs-metal layer[{idx:02}]: cosine={cosine:.6} max_abs_diff={:.6}",
-                crate::models::parity::tensor_diff(metal_rows, cpu_rows).max_abs
-            );
-        }
-
-        let final_cosine =
-            mean_frame_cosine_similarity(&metal.encoder_out_rows, &cpu.encoder_out_rows, dim);
-        eprintln!(
-            "moss encoder cpu-vs-metal encoder_out: cosine={final_cosine:.6} max_abs_diff={:.6}",
-            crate::models::parity::tensor_diff(&metal.encoder_out_rows, &cpu.encoder_out_rows)
-                .max_abs
-        );
-    }
-
     /// CPU-vs-Metal parity gate for the family's current
     /// `AutoGpuPolicy::AllBackends` descriptor (see `arch/mod.rs`).
     ///
@@ -1480,13 +1436,7 @@ mod parity_tests {
     /// explicit accelerated request in this harness currently PASSES on this
     /// host: on
     /// `fixtures/jfk.wav`'s 30s chunk, `encoder_out` cosine = 0.999542
-    /// (threshold 0.999); the per-layer breakdown from
-    /// `dump_cpu_vs_metal_layer_cosine_table` shows layer 7 onward carrying
-    /// a large but cosine-preserving `max_abs_diff` (a few late-layer
-    /// activations grow to a magnitude in the single digits, then a shared
-    /// scale factor keeps direction -- hence cosine, not max-abs-diff, is
-    /// the pass/fail metric here) and layer 23 is the sharpest single-layer
-    /// drop (cosine 0.999128) before recovering slightly at `encoder_out`.
+    /// (threshold 0.999).
     ///
     /// This remains a measured parity data point rather than a performance
     /// claim: it covers one host and one 30s clip, while the `en_zh_mixed` e2e
@@ -1521,9 +1471,7 @@ mod parity_tests {
             mean_frame_cosine_similarity(&metal.encoder_out_rows, &cpu.encoder_out_rows, dim);
         assert!(
             cosine > 0.999,
-            "moss encoder_out cpu-vs-metal cosine too low: {cosine:.6} (see arch/mod.rs's \
-             auto_gpu_policy history; run dump_cpu_vs_metal_layer_cosine_table for the per-layer \
-             breakdown)"
+            "moss encoder_out CPU-vs-Metal cosine too low: {cosine:.6}"
         );
     }
 }

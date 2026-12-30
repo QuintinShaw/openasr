@@ -246,7 +246,6 @@ mod tests {
     use crate::models::fastconformer::parakeet_import::{
         normalize_weight_dims, quantized_tensor_type_for_tensor,
     };
-    use std::path::Path;
 
     fn fixture_config() -> ParakeetTdtConfigJson {
         ParakeetTdtConfigJson {
@@ -378,34 +377,6 @@ mod tests {
         assert_eq!(
             metadata.get(PARAKEET_TDT_SCALE_INPUT_KEY),
             Some(&GgufWriteValue::U32(0))
-        );
-    }
-
-    /// Producer (run with `--ignored`) that writes the host-local fp16 pack the
-    /// encoder smoke + transcription gates consume. Not a gate; emits the file.
-    #[test]
-    #[ignore = "produces the host-local parakeet-tdt-0.6b-v3 .oasr pack"]
-    fn produce_parakeet_tdt_06b_v3_fp16_pack() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/models/parakeet-tdt-0.6b-v3-source");
-        if !source.join(SOURCE_MODEL_SAFETENSORS).exists() {
-            eprintln!("skipping: parakeet-tdt-0.6b-v3 source not present");
-            return;
-        }
-        let output = source.join("openasr/parakeet-tdt-0.6b-v3-fp16.oasr");
-        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
-        let result = convert_local_parakeet_tdt_source_to_runtime_pack(&ParakeetTdtImportRequest {
-            source_root: source,
-            output_root: output.clone(),
-            model_id: "parakeet-tdt-0.6b-v3".to_string(),
-            quantization: ParakeetTdtQuantizationMode::Fp16,
-        })
-        .expect("parakeet-tdt fp16 pack");
-        eprintln!(
-            "wrote {} ({} tensors, blank {})",
-            output.display(),
-            result.tensor_count,
-            result.blank_token_id
         );
     }
 }

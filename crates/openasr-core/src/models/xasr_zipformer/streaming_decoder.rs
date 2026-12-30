@@ -634,14 +634,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn xasr_incremental_streaming_matches_batch_on_real_speech() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/jfk.wav")
             .canonicalize()
@@ -749,14 +748,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn early_exit_finish_matches_full_pad_finish_byte_for_byte() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let preflight =
             load_runtime_source_metadata_and_tensor_index(&pack).expect("runtime preflight");
         let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
@@ -859,14 +857,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn warm_up_initializes_the_encoder_runner_and_resets_decoder_state() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let preflight =
             load_runtime_source_metadata_and_tensor_index(&pack).expect("runtime preflight");
         let mut request = xasr_streaming_request();
@@ -944,14 +941,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires an X-ASR q8_0 pack via OPENASR_XASR_PACK"]
     fn warm_up_does_not_change_subsequent_transcription_of_real_speech() {
-        let pack = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let wav = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/jfk.wav")
             .canonicalize()

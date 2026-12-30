@@ -10,27 +10,6 @@ fn path(key: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "requires local NVIDIA checkpoint"]
-fn real_import() {
-    use crate::models::pack_quant::PackQuant::*;
-    let quantization = match env::var("NEMOTRON_QUANT").unwrap().as_str() {
-        "fp16" => Fp16,
-        "q8_0" => Q8_0,
-        "q4_k" => Q4_K,
-        _ => panic!("unknown quant"),
-    };
-    let result =
-        convert_local_nemotron_streaming_source_to_runtime_pack(&NemotronStreamingImportRequest {
-            source_root: path("NEMOTRON_SOURCE"),
-            output_root: path("NEMOTRON_PACK"),
-            model_id: "nemotron-3.5-asr-streaming-0.6b".into(),
-            quantization,
-        })
-        .unwrap();
-    assert_eq!(result.tensor_count, 655);
-}
-
-#[test]
 #[ignore = "requires local .oasr pack and speech fixture"]
 fn real_stream() {
     check_stream(GgmlCpuGraphBackend::Cpu);
