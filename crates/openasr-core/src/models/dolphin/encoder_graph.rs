@@ -16,9 +16,7 @@
 //! norms. Swish/SiLU FFN activation, GELU (erf) cgMLP projection, identity CSGU
 //! gate, LayerNorm eps 1e-5.
 //!
-//! WIP: this is the numeric core validated by the `parity` dev harness; the
-//! executor/frontend wiring lands separately, so the public surface is dead in a
-//! plain lib build until then.
+//! Only the final encoder output is retained for readback.
 #![allow(dead_code)]
 
 use std::collections::HashMap;
@@ -141,21 +139,10 @@ impl DolphinEncoderConfig {
     }
 }
 
-/// Full encoder result. `encoder_out` is always populated; `after_subsample`
-/// and `blocks` are per-stage taps that [`encode`]'s `capture_taps` flag only
-/// materializes for `#[cfg(test)]` parity gating (empty otherwise -- see
-/// [`encode`]'s doc comment, P6).
 #[derive(Debug, Clone)]
 pub(crate) struct DolphinEncoderOutput {
     pub frames: usize,
     pub dim: usize,
-    /// Frame-major `[frames, dim]` output of `Conv2dSubsampling4 * sqrt(d_model)`
-    /// (the hidden entering block 0). Empty unless `encode` was called with
-    /// `capture_taps: true`.
-    pub after_subsample: Vec<f32>,
-    /// Frame-major `[frames, dim]` output after each block's `norm_final`.
-    /// Empty unless `encode` was called with `capture_taps: true`.
-    pub blocks: Vec<Vec<f32>>,
     /// Frame-major `[frames, dim]` encoder output = `after_norm(block_last)`.
     pub encoder_out: Vec<f32>,
 }
@@ -1031,17 +1018,6 @@ fn subsample<'a>(
     Ok((scaled, frames))
 }
 
-// Perf (P6): every per-block tap unconditionally `set_output` + f32-materialized
-// used to pin ~200MB+ of intermediate hidden state resident for the whole graph
-// (plus a host copy per block) on every production call, even though the
-// executor (`executor::run_dolphin_pipeline`) only ever reads `encoder_out` --
-// `blocks`/`after_subsample` exist solely for `#[cfg(test)]` parity
-// (`parity::dolphin_encoder_parity`). With `capture_taps: false` (the
-// production default), only `encoder_out` is declared an output, so gallocr's
-// liveness-based allocator is free to recycle each block's buffer as soon as
-// the next block stops reading it, exactly like every other tap-free encoder
-// in this codebase.
-
 /// Build-once/run-many Dolphin encoder runtime (perf: arena residency).
 ///
 /// [`Self::new`] loads every encoder weight tensor plus the full
@@ -1258,16 +1234,11 @@ impl DolphinEncoderRuntime {
         }
     }
 
-    /// Build and run one forward graph over already-resident weights. Always
-    /// returns `encoder_out`; when `capture_taps` is true it additionally
-    /// materializes `after_subsample` and every per-block hidden state for the
-    /// parity harness (see [`DolphinEncoderOutput`] and the free [`encode`]'s
-    /// P6 note).
+    /// Build and run one forward graph, reading only the final encoder output.
     pub(crate) fn encode(
         &mut self,
         features: &[f32],
         frames_in: usize,
-        capture_taps: bool,
     ) -> Result<DolphinEncoderOutput, DolphinEncoderError> {
         let config = self.config;
         let feat = config.feature_dim;
@@ -1354,20 +1325,9 @@ impl DolphinEncoderRuntime {
                 reason: format!("subsample produced {frames_check} frames, expected {frames}"),
             });
         }
-        let mut taps: Vec<GgmlCpuTensor> = Vec::with_capacity(if capture_taps {
-            config.num_blocks + 2
-        } else {
-            1
-        });
-        if capture_taps {
-            taps.push(after_subsample);
-        }
         let mut hidden = after_subsample;
         for block in &weights.blocks {
             hidden = encoder_block(&mut graph, hidden, pos_emb, block, &config, frames)?;
-            if capture_taps {
-                taps.push(hidden);
-            }
         }
         let encoder_out = affine_ln(
             &graph,
@@ -1377,12 +1337,9 @@ impl DolphinEncoderRuntime {
             weights.after_norm_b,
             "after_norm",
         )?;
-        // encoder_out is always the last (and, when `!capture_taps`, only) tap.
-        taps.push(encoder_out);
-
-        for tap in &taps {
-            graph.set_output(*tap).map_err(ggml_err("set_output"))?;
-        }
+        graph
+            .set_output(encoder_out)
+            .map_err(ggml_err("set_output"))?;
         // Only the audio-feature leaf is a fresh per-call graph tensor with no
         // buffer of its own; the weights and position table are arena-resident
         // (their backend buffer is already allocated), so -- like the decoder's
@@ -1390,12 +1347,9 @@ impl DolphinEncoderRuntime {
         graph
             .set_input(input)
             .map_err(ggml_err("mark_input(features)"))?;
-        // Allocate the forward graph through the scheduler's gallocr for
-        // liveness-based buffer reuse before uploading inputs -- every tap above
-        // is already marked as an output, so gallocr keeps each one's buffer
-        // resident instead of recycling it once a later block stops reading it.
+        // Mark only the terminal output so the allocator can recycle intermediates.
         graph
-            .prepare_outputs_for_upload(&taps)
+            .prepare_outputs_for_upload(&[encoder_out])
             .map_err(ggml_err("prepare_outputs"))?;
 
         // Phase D: upload the audio features, then compute.
@@ -1404,26 +1358,15 @@ impl DolphinEncoderRuntime {
             .map_err(ggml_err("upload_features"))?;
 
         let expected = frames * config.d_model;
-        let output_specs: Vec<(GgmlCpuTensor, usize)> =
-            taps.iter().map(|tap| (*tap, expected)).collect();
-        let mut outputs = graph
-            .compute_outputs_f32(&output_specs)
-            .map_err(ggml_err("compute"))?;
-
-        let encoder_out = outputs.pop().expect("encoder_out tap");
-        let (after_subsample, blocks) = if capture_taps {
-            let blocks = outputs.split_off(1);
-            let after_subsample = outputs.pop().expect("after_subsample tap");
-            (after_subsample, blocks)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let encoder_out = graph
+            .compute_outputs_f32(&[(encoder_out, expected)])
+            .map_err(ggml_err("compute"))?
+            .pop()
+            .expect("one encoder output");
 
         Ok(DolphinEncoderOutput {
             frames,
             dim: config.d_model,
-            after_subsample,
-            blocks,
             encoder_out,
         })
     }
@@ -1436,8 +1379,7 @@ impl DolphinEncoderRuntime {
 }
 
 /// One-shot convenience wrapper over [`DolphinEncoderRuntime`] for callers
-/// that only need a single encode (the `parity` dev harness and the
-/// encoder-from-pack regression tests). The production pipeline builds and
+/// that only need a single encode. The production pipeline builds and
 /// caches the runtime directly (see `executor::DolphinPreparedRuntime`)
 /// instead of paying the weight upload per call. The multilingual one-shot
 /// runtime is sized exactly for this call's `frames`, matching the
@@ -1448,7 +1390,6 @@ pub(crate) fn encode(
     features: &[f32],
     frames_in: usize,
     backend: GgmlCpuGraphBackend,
-    capture_taps: bool,
 ) -> Result<DolphinEncoderOutput, DolphinEncoderError> {
     let feat = config.feature_dim;
     if features.len() != frames_in * feat {
@@ -1464,7 +1405,7 @@ pub(crate) fn encode(
     // check and `subsample_len`).
     let frames = subsample_len(frames_in)?;
     let mut runtime = DolphinEncoderRuntime::new(config, provider, backend, frames)?;
-    runtime.encode(features, frames_in, capture_taps)
+    runtime.encode(features, frames_in)
 }
 
 /// Deterministic pseudo-random weight values for the synthetic tiny-model
@@ -1526,7 +1467,6 @@ mod tests {
             &features,
             frames_in,
             GgmlCpuGraphBackend::Cpu,
-            false,
         );
         assert!(
             matches!(result, Err(DolphinEncoderError::Shape { .. })),
@@ -1711,7 +1651,6 @@ mod tests {
                 &features,
                 frames_in,
                 GgmlCpuGraphBackend::Cpu,
-                false,
             )
             .expect("one-shot encode");
 
@@ -1723,10 +1662,10 @@ mod tests {
             )
             .expect("runtime");
             let first = runtime
-                .encode(&features, frames_in, false)
+                .encode(&features, frames_in)
                 .expect("runtime encode #1");
             let second = runtime
-                .encode(&features, frames_in, false)
+                .encode(&features, frames_in)
                 .expect("runtime encode #2");
 
             assert_eq!(first.frames, one_shot.frames);
@@ -1759,7 +1698,7 @@ mod tests {
         // 15 input frames subsample to 3 > capacity 2.
         assert!(!runtime.supports_input_frames(15));
         let features = synthetic_test_tensor("features", 15 * config.feature_dim);
-        let result = runtime.encode(&features, 15, false);
+        let result = runtime.encode(&features, 15);
         assert!(
             matches!(result, Err(DolphinEncoderError::Shape { .. })),
             "expected a typed Shape error, got {result:?}"

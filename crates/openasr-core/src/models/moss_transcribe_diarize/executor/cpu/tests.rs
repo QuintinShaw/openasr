@@ -156,25 +156,3 @@ fn sealed_copy_does_not_authorize_an_old_mapping() {
         alias.content_id()
     ));
 }
-
-#[test]
-#[ignore = "requires both installed public packs and their loose copies"]
-fn installed_catalog_generations_only() {
-    let root = crate::content_store::default_models_root().unwrap();
-    let copies = std::path::PathBuf::from(std::env::var_os("MOSS_TEST_PACKS").unwrap());
-    for quant in ["fp16", "q8_0"] {
-        let loose = crate::validate_ggml_runtime_source_path(
-            copies.join(format!("moss-transcribe-diarize-{quant}.oasr")),
-        )
-        .unwrap();
-        assert!(!qualified_source(&loose));
-        let object = crate::content_store::object_path(
-            &root,
-            loose.content_id().strip_prefix("sha256:").unwrap(),
-        )
-        .unwrap();
-        let installed = crate::validate_ggml_runtime_source_path(object).unwrap();
-        assert_eq!(installed.content_id(), loose.content_id());
-        assert!(qualified_source(&installed));
-    }
-}

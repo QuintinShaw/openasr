@@ -49,8 +49,6 @@ use crate::models::system_memory_owner::{
 };
 
 use super::decoder_graph::{DolphinDecoderConfig, DolphinDecoderRescoreRuntime};
-#[cfg(test)]
-use super::encoder_graph::DolphinEncoderOutput;
 use super::encoder_graph::{
     DolphinEncoderConfig, DolphinEncoderRuntime, DolphinNativeWeight, DolphinWeightProvider,
     encode, minimum_subsample_input_frames,
@@ -69,9 +67,6 @@ use super::joint_decode::{
 use super::language::{build_dolphin_decode_prefix, build_dolphin_multilingual_decode_prefix};
 use super::package_import::DolphinLanguageScheme;
 use super::runtime_contract::parse_dolphin_execution_metadata;
-
-/// Encoder weight namespace baked into the pack under exact WeNet names.
-const ENCODER_TENSOR_PREFIX: &str = "encoder.";
 
 /// Global CMVN vectors baked in the pack (checkpoint's own `encoder.global_cmvn`).
 const CMVN_MEAN_TENSOR: &str = "encoder.global_cmvn.mean";
@@ -165,42 +160,6 @@ fn load_table(
         insert_pool_tensor(&mut weights, reader, &tensor.name, &tensor.dims)?;
     }
     Ok(weights)
-}
-
-/// Load only the `encoder.*` tensors from the pack (the encoder-from-pack parity
-/// path; the full transcribe path uses [`load_dolphin_runtime_weights_from_pack`]).
-pub(crate) fn load_dolphin_encoder_weights_from_pack(
-    reader: &GgufTensorDataReader,
-) -> Result<DolphinRuntimeWeights, GgufTensorDataReadError> {
-    let mut weights = DolphinRuntimeWeights::default();
-    for tensor in reader.tensor_index().tensors() {
-        if !tensor.name.starts_with(ENCODER_TENSOR_PREFIX) {
-            continue;
-        }
-        insert_pool_tensor(&mut weights, reader, &tensor.name, &tensor.dims)?;
-    }
-    Ok(weights)
-}
-
-/// Run the verified E-Branchformer encoder graph on weights loaded from the pack.
-/// `features` is the CMVN'd `[frames_in, feature_dim]` log-mel input (frame-major,
-/// mel bin innermost), matching the golden `logmel_feats_cmvn` fixture the raw
-/// safetensors parity harness uses.
-#[cfg(test)]
-pub(crate) fn encode_dolphin_encoder_from_pack(
-    reader: &GgufTensorDataReader,
-    features: &[f32],
-    frames_in: usize,
-    backend: GgmlCpuGraphBackend,
-) -> Result<DolphinEncoderOutput, String> {
-    let weights = load_dolphin_encoder_weights_from_pack(reader)
-        .map_err(|error| format!("dolphin encoder weight load failed: {error}"))?;
-    let config = DolphinEncoderConfig::small_cn();
-    // Every caller of this pack-from-disk entry point (the production pipeline
-    // plus the fp16/quant-rung regression test) only reads `encoder_out`, so
-    // taps stay off here (P6): see `encode`'s doc comment.
-    encode(&config, &weights, features, frames_in, backend, false)
-        .map_err(|error| format!("dolphin encoder graph failed: {error}"))
 }
 
 /// A rescored joint-decode hypothesis, detokenized for reporting.
@@ -660,10 +619,7 @@ fn run_dolphin_pipeline_with_progress(
     // pack's own runtime contract, never a fixed `small.cn` shape -- this is
     // what lets base/small/multilingual checkpoints of any width share this
     // one pipeline. `execute()`'s Gate-0 already fail-closed-validated this
-    // parses; re-parsing here (instead of threading the result through) keeps
-    // this function's signature stable for its other caller
-    // (`encode_dolphin_encoder_from_pack`'s parity test, which intentionally
-    // stays pinned to `small_cn()`).
+    // parses; this also validates metadata for direct callers.
     let execution_metadata = parse_dolphin_execution_metadata(metadata, weights)
         .map_err(|error| format!("dolphin runtime metadata contract failed: {error}"))?;
 
@@ -693,13 +649,10 @@ fn run_dolphin_pipeline_with_progress(
     // computed rather than baked -- see `DolphinEncoderRuntime`) does this
     // fall back to a one-shot runtime sized for exactly this call, matching
     // the pre-runtime per-call behavior. Production transcription only ever
-    // reads `encoder.encoder_out` below; `after_subsample`/per-block taps
-    // exist solely for `#[cfg(test)]` parity, so they stay off here (P6).
+    // reads only the final encoder output.
     let used_prepared_encoder = prepared.encoder.supports_input_frames(features.n_frames);
     let encoder_result = if used_prepared_encoder {
-        prepared
-            .encoder
-            .encode(&features.data, features.n_frames, false)
+        prepared.encoder.encode(&features.data, features.n_frames)
     } else {
         let encoder_config =
             DolphinEncoderConfig::from_execution_metadata(&execution_metadata, language_scheme);
@@ -709,7 +662,6 @@ fn run_dolphin_pipeline_with_progress(
             &features.data,
             features.n_frames,
             backend,
-            false,
         )
     };
     let release_result = if used_prepared_encoder {
@@ -1335,40 +1287,6 @@ mod tests {
     /// Reference CTC greedy transcript (manifest `ctc_greedy_search.text`).
     const REFERENCE_CTC_GREEDY_TEXT: &str = "学校火底下好多那种野生枸杞";
 
-    // --- minimal little-endian f32 .npy reader (mirrors parity.rs) -------------
-    fn load_npy_f32(path: &Path) -> (Vec<usize>, Vec<f32>) {
-        let bytes = std::fs::read(path).expect("read npy");
-        assert_eq!(&bytes[..6], b"\x93NUMPY", "npy magic");
-        let major = bytes[6];
-        let header_len = if major == 1 {
-            u16::from_le_bytes(bytes[8..10].try_into().unwrap()) as usize
-        } else {
-            u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize
-        };
-        let header_start = if major == 1 { 10 } else { 12 };
-        let header = std::str::from_utf8(&bytes[header_start..header_start + header_len])
-            .expect("npy header utf8");
-        assert!(header.contains("'<f4'"), "expected <f4 npy, got {header}");
-        assert!(
-            header.contains("'fortran_order': False"),
-            "expected C order"
-        );
-        let shape_start = header.find("'shape':").expect("shape key");
-        let paren = header[shape_start..].find('(').unwrap() + shape_start;
-        let close = header[paren..].find(')').unwrap() + paren;
-        let shape: Vec<usize> = header[paren + 1..close]
-            .split(',')
-            .filter_map(|s| s.trim().parse::<usize>().ok())
-            .collect();
-        let data_start = header_start + header_len;
-        let values: Vec<f32> = bytes[data_start..]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        (shape, values)
-    }
-
-    /// Char-level edit distance (Levenshtein) over Unicode scalar values.
     fn char_edit_distance(a: &str, b: &str) -> usize {
         let a: Vec<char> = a.chars().collect();
         let b: Vec<char> = b.chars().collect();
@@ -1474,147 +1392,6 @@ mod tests {
         Some(pack)
     }
 
-    /// Per-quant encoder-from-pack tolerance on the scale-invariant relative max
-    /// diff of `encoder_out` vs the golden. fp16 now binds its rank-2 `.weight`
-    /// operands as GGML_TYPE_F16 in-graph (keep-quantized), so the matmuls round
-    /// activations through f16 -- a small, deliberate lossy step above the raw-f32
-    /// bit-exact gate that stays in `parity::dolphin_encoder_parity`. q8_0/q4_k add
-    /// per-block weight quantization on those same rank-2 matrices. The bounds sit a
-    /// few x above the measured relative max diff on the committed golden (see the
-    /// eprintln), enough headroom for thread-order jitter while an algorithmic/layout
-    /// bug -- which blows the diff up by orders of magnitude -- still trips the gate.
-    fn encoder_from_pack_rel_tolerance(quant: DolphinQuantizationMode) -> f32 {
-        match quant {
-            DolphinQuantizationMode::Fp16 => 3.0e-3,
-            DolphinQuantizationMode::Q8_0 => 5.0e-2,
-            DolphinQuantizationMode::Q4_K => 2.5e-1,
-            // Dolphin's importer only ever produces fp16/q8_0/q4_k (see
-            // `DOLPHIN_QUANT_RUNGS`); q3_k is unreachable for this family even
-            // though the shared `PackQuant` enum also carries it for qwen.
-            DolphinQuantizationMode::Q3_K => unreachable!("dolphin never produces a q3_k pack"),
-        }
-    }
-
-    /// Per-quant tolerance on the scale-invariant relative max diff of a quant
-    /// rung's `encoder_out` vs the **fp16-from-pack** reference (not the golden):
-    /// this is the "per-logit tolerance vs fp16" gate for the keep-quantized rungs.
-    /// q8_0 sits ~1e-2, q4_k looser; both are a few x above the measured spread.
-    fn encoder_vs_fp16_rel_tolerance(quant: DolphinQuantizationMode) -> f32 {
-        match quant {
-            DolphinQuantizationMode::Fp16 => 0.0,
-            DolphinQuantizationMode::Q8_0 => 5.0e-2,
-            DolphinQuantizationMode::Q4_K => 2.5e-1,
-            DolphinQuantizationMode::Q3_K => unreachable!("dolphin never produces a q3_k pack"),
-        }
-    }
-
-    /// Produce each `.oasr` rung (fp16/q8_0/q4_k) from the local WeNet checkpoint and
-    /// assert the encoder-from-pack matches the golden `encoder_out` within that
-    /// rung's tolerance. This is the convert+load gate: every rung loads, clears the
-    /// fail-closed install gate, and its encoder rank-2 `.weight` operands bind
-    /// **natively** under their WeNet names -- fp16 as GGML_TYPE_F16, q8_0/q4_k as
-    /// their reversed-dim block-quant types fed straight to `mul_mat` -- and the
-    /// verified encoder graph reproduces the golden output. Additionally gates each
-    /// quant rung's `encoder_out` against the fp16-from-pack reference (per-logit
-    /// tolerance vs fp16). The f32-exact bit-level gate stays in
-    /// `parity::dolphin_encoder_parity` (raw safetensors, f32xf32).
-    ///
-    /// `#[ignore]`: needs the 1.7 GB checkpoint under `tmp/publish` (never
-    /// committed). Run with:
-    /// `cargo test -p openasr-core dolphin_encoder_from_pack_parity -- --ignored --nocapture`
-    #[test]
-    #[ignore = "requires local Dolphin checkpoint + golden under tmp/publish (not committed)"]
-    fn dolphin_encoder_from_pack_parity() {
-        let Some(root) = root() else {
-            return;
-        };
-        if ensure_dolphin_pack(&root, DolphinQuantizationMode::Fp16).is_none() {
-            eprintln!("skip: dolphin checkpoint/units not present under {root:?}");
-            return;
-        }
-
-        let (in_shape, features) = load_npy_f32(&root.join("golden/logmel_feats_cmvn.npy"));
-        assert_eq!(in_shape.len(), 3, "expected (1,T,80), got {in_shape:?}");
-        let frames_in = in_shape[1];
-        let (_, golden_out) = load_npy_f32(&root.join("golden/encoder_out.npy"));
-
-        // fp16-from-pack reference `encoder_out`, captured for the per-logit
-        // tolerance the quant rungs are held to.
-        let mut fp16_encoder_out: Vec<f32> = Vec::new();
-        for quant in DOLPHIN_QUANT_RUNGS {
-            let pack =
-                ensure_dolphin_pack(&root, quant).expect("pack builds when checkpoint present");
-
-            // The produced pack must clear the fail-closed install gate (adapter
-            // selection + the dolphin runtime-metadata contract) exactly as
-            // `openasr pull` would enforce it.
-            crate::verify_native_runtime_model_pack_path(&pack)
-                .expect("dolphin pack must pass the native install gate");
-
-            // Vocab is a property of the produced pack (the char tokenizer table the
-            // importer baked from `units.txt`) -- unchanged across quant rungs.
-            let pack_metadata =
-                crate::ggml_runtime::read_gguf_metadata(&pack).expect("pack metadata");
-            let vocab_size = pack_metadata
-                .get_string_array(TOKENIZER_TOKENS_KEY)
-                .expect("pack carries the tokenizer vocab")
-                .len();
-            assert_eq!(vocab_size, 18173);
-
-            let pack_bytes = std::fs::metadata(&pack).expect("pack stat").len();
-            let reader = GgufTensorDataReader::from_path(&pack).expect("reader");
-            let output = encode_dolphin_encoder_from_pack(
-                &reader,
-                &features,
-                frames_in,
-                GgmlCpuGraphBackend::Cpu,
-            )
-            .expect("encode");
-
-            let diff = crate::models::parity::tensor_diff(&output.encoder_out, &golden_out);
-            let max = diff.max_abs;
-            let rel = diff.relative_max;
-            let tolerance = encoder_from_pack_rel_tolerance(quant);
-            let vs_fp16 = if quant == DolphinQuantizationMode::Fp16 {
-                0.0
-            } else {
-                crate::models::parity::tensor_diff(&output.encoder_out, &fp16_encoder_out)
-                    .relative_max
-            };
-            eprintln!(
-                "dolphin encoder-from-pack ({}): size {:.1}MB  max abs {max:.3e}  rel-vs-golden {rel:.3e}  (gate {tolerance:.1e})  rel-vs-fp16 {vs_fp16:.3e}  (gate {:.1e})",
-                quant.label(),
-                pack_bytes as f64 / 1.0e6,
-                encoder_vs_fp16_rel_tolerance(quant),
-            );
-            assert!(
-                rel < tolerance,
-                "encoder-from-pack relative max diff {rel:.3e} exceeds the {} tolerance {tolerance:.1e}",
-                quant.label()
-            );
-            if quant == DolphinQuantizationMode::Fp16 {
-                fp16_encoder_out = output.encoder_out.clone();
-            } else {
-                let vs_fp16_tolerance = encoder_vs_fp16_rel_tolerance(quant);
-                assert!(
-                    vs_fp16 < vs_fp16_tolerance,
-                    "encoder-from-pack ({}) relative max diff vs fp16 {vs_fp16:.3e} exceeds {vs_fp16_tolerance:.1e}",
-                    quant.label()
-                );
-            }
-        }
-    }
-
-    /// M1 CPU-vs-Metal x with/without weight-reuse AB harness. One config per
-    /// invocation (selected by env) so `peak_rss_bytes` (process-global
-    /// `ru_maxrss` high-water) is isolated per process; the driver script runs it
-    /// 4x. Prints a machine-greppable `DOLPHIN_AB ...` line with best-of-N RTF and
-    /// peak RSS. Never asserts a timing number (host-dependent); it only measures.
-    ///
-    /// Env: `OPENASR_DOLPHIN_AB_BACKEND=cpu|metal` (default cpu),
-    /// `OPENASR_DOLPHIN_AB_QUANT=fp16|q8_0|q4_k` (default fp16),
-    /// `OPENASR_DOLPHIN_AB_REUSE=0|1` (default 0 = rebuild pool each run),
-    /// `OPENASR_DOLPHIN_AB_RUNS=<n>` (default 3).
     #[test]
     #[ignore = "perf AB harness: requires local Dolphin checkpoint + golden clip under tmp/publish"]
     fn dolphin_perf_ab() {

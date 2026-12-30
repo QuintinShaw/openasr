@@ -1589,10 +1589,8 @@ mod tests {
     //
     // The only real caller (`models::sensevoice::encoder_graph`) exercises the
     // `input_dim != d_model` branch (the 560-dim LFR+prompt feature feeding
-    // `enc.blk.0`) only through a bring-up test gated on
-    // `#[ignore = "requires SENSEVOICE_BRINGUP_DIR + SENSEVOICE_PACK ..."]`,
-    // which needs a local oracle pack and never runs in CI. These tiny
-    // synthetic-tensor tests exercise both sides of the residual-skip
+    // `enc.blk.0`). These tiny synthetic-tensor tests exercise both sides of
+    // the residual-skip
     // conditional (`config.input_dim == d_model` above) directly, independent
     // of any real pack.
 

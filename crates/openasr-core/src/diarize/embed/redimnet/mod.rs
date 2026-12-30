@@ -11,10 +11,8 @@
 //!   * [x] Front end (`frontend`): TFMelBanks port, parity vs `frontend_dump/`.
 //!   * [x] Structural constants (`config`): per-stage dims from the checkpoint.
 //!   * [x] Backbone ggml graph (`backbone`): stem -> 6 stages -> `fin_wght1d`
-//!     -> head -> ASTP pool -> BN -> linear -> 192-d embedding. End-to-end
-//!     cosine vs the golden embeddings is > 0.9999 for all three fixture
-//!     samples (`#[ignore]`d parity tests in `backbone::tests`, gated on the
-//!     local `redimnet2-spike` assets).
+//!     -> head -> ASTP pool -> BN -> linear -> 192-d embedding. Opt-in checks in `embed::tests` compare
+//!     full embeddings with the official reference and check cancellation.
 //!   * [x] `SpeakerEmbedder` impl (`backbone::RedimNet2Model` +
 //!     `super::RedimNet2Embedder`), runtime pack resolution
 //!     (`OPENASR_REDIMNET_PACK` / installed-dir hint, `super::pack`), and a

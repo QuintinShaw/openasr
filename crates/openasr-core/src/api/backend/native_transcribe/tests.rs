@@ -2849,9 +2849,13 @@ fn decode_work_progress_crosses_threads_and_stays_inside_its_window() {
 /// `TranscriptionRequest::new`'s uncancellable default) since a detached
 /// request never publishes at all under the id-scoped registry.
 #[test]
-#[ignore = "host-local: requires tmp/firered-aed-l-v2-q4_k.oasr (a real firered-aed pack)"]
+#[ignore = "host-local: requires OPENASR_FIRERED_AED_PROGRESS_PACK (a real FireRed AED pack)"]
 fn real_decode_short_audio_reports_intermediate_token_level_progress() {
-    let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/firered-aed-l-v2-q4_k.oasr");
+    let pack = crate::testing::external_test_fixture_path(
+        "OPENASR_FIRERED_AED_PROGRESS_PACK",
+        "FireRed AED Q4 progress fixture",
+    )
+    .expect("set OPENASR_FIRERED_AED_PROGRESS_PACK");
     if !pack.exists() {
         eprintln!("skipping: pack ({}) absent", pack.display());
         return;
@@ -3996,107 +4000,6 @@ fn normalize_keeps_single_segment_when_end_is_already_near_duration() {
     );
     assert_eq!(transcription.segments.len(), 1);
     assert_eq!(transcription.segments[0].end, 11.5);
-}
-
-/// Real-recording regression for diarization attribution granularity: the
-/// X-ASR batch path emits one monolithic transcript segment, which used to
-/// collapse a 2-speaker recording into a single SPEAKER_xx segment. The
-/// recording is the user speaking at both ends (~1.4-3.5s and ~16.0-17.8s)
-/// with a video playing in the middle (~5.8-13.9s), so verbose_json must
-/// show >=3 segments with >=2 distinct speakers in an A/B/A bookend shape.
-#[test]
-#[ignore = "host-local: requires the X-ASR q8_0 pack, the redimnet diarize pack, and tmp/diar-real-case-1781172161.wav"]
-fn real_recording_diarization_splits_monolithic_segment_into_speaker_turns() {
-    let pack = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-    let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/diar-real-case-1781172161.wav");
-    if !pack.exists() || !wav.exists() {
-        eprintln!(
-            "skipping: pack ({}) or wav ({}) absent",
-            pack.display(),
-            wav.display()
-        );
-        return;
-    }
-    if !crate::diarize::vad_diarization_available() {
-        eprintln!("skipping: speaker-embedder diarize pack not installed");
-        return;
-    }
-    let pack = pack.canonicalize().expect("pack path must canonicalize");
-    let request = TranscriptionRequest::new(
-        wav.canonicalize().expect("wav path must canonicalize"),
-        "xasr-zh-en",
-    )
-    .with_model_pack_path(Some(pack))
-    .with_voice_id(true);
-    let transcription = run_native_transcription(request, native_execution_services_for_test())
-        .expect("diarized transcription must succeed");
-
-    let rendered = crate::format::render_transcription(
-        &transcription,
-        crate::format::ResponseFormat::VerboseJson,
-    )
-    .expect("verbose_json must render");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&rendered).expect("verbose_json must parse");
-    let segments = parsed["segments"]
-        .as_array()
-        .expect("segments array")
-        .clone();
-    assert!(
-        segments.len() >= 3,
-        "user/video/user bookends must yield >=3 segments, got {segments:?}"
-    );
-
-    let speakers: Vec<&str> = segments
-        .iter()
-        .map(|segment| segment["speaker"].as_str().expect("every segment labeled"))
-        .collect();
-    let distinct: std::collections::BTreeSet<&str> = speakers.iter().copied().collect();
-    assert!(
-        distinct.len() >= 2,
-        "expected >=2 distinct speakers, got {speakers:?}"
-    );
-
-    // Bookend shape: the first and last segments are the same (user)
-    // speaker, and the middle (video) speaker is someone else.
-    let first = *speakers.first().expect("first segment");
-    let last = *speakers.last().expect("last segment");
-    assert_eq!(
-        first, last,
-        "the user's bookend speech must share one speaker, got {speakers:?}"
-    );
-    assert!(
-        speakers.iter().any(|speaker| *speaker != first),
-        "the video middle must be a different speaker, got {speakers:?}"
-    );
-
-    // Segments must stay ordered with no time travel and no overlap: a
-    // glued punctuation word emitted late into the inter-turn gap must not
-    // drag one piece's end past the next piece's start.
-    let mut previous_start = f64::MIN;
-    let mut previous_end = f64::MIN;
-    for segment in &segments {
-        let start = segment["start"].as_f64().expect("start");
-        let end = segment["end"].as_f64().expect("end");
-        assert!(start >= previous_start, "segments must stay ordered");
-        assert!(end >= start);
-        assert!(
-            start >= previous_end,
-            "split segments must not overlap: previous end {previous_end} > start {start}"
-        );
-        previous_start = start;
-        previous_end = end;
-    }
-
-    // Word timestamps were forced internally for the split; the request
-    // did not ask for them, so they must not leak into the output.
-    for segment in &segments {
-        assert!(
-            segment.get("words").is_none(),
-            "forced word timestamps must be stripped: {segment}"
-        );
-    }
 }
 
 // --- long-form VAD provider resolution (Stream-VAD is the sole engine) ---

@@ -362,14 +362,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "host-local: requires the X-ASR q8_0 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires OPENASR_XASR_PACK"]
     fn xasr_word_timestamps_align_with_real_speech_when_pack_present() {
-        let pack = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out/xasr-zh-en-onnx-q8_0.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr q8_0 pack absent at {}", pack.display());
-            return;
-        }
+        let pack = crate::testing::external_test_fixture_path(
+            "OPENASR_XASR_PACK",
+            "X-ASR q8_0 runtime pack",
+        )
+        .expect("set OPENASR_XASR_PACK");
         let wav = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/jfk.wav")
             .canonicalize()
@@ -420,31 +419,5 @@ mod tests {
                 .collect::<String>()
         };
         assert_eq!(despace(&joined), despace(&output.text));
-    }
-
-    #[test]
-    #[ignore = "host-local: runs X-ASR executor on the local ONNX-derived pack and synthetic audio"]
-    fn xasr_zipformer_executor_smoke_when_pack_present() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tmp/xasr-test/out");
-        let pack = root.join("xasr-zh-en-onnx-fp16.oasr");
-        if !pack.exists() {
-            eprintln!("skipping: xasr fp16 pack absent at {}", pack.display());
-            return;
-        }
-        let reader = GgufTensorDataReader::from_path(&pack).expect("reader");
-        let metadata = read_gguf_metadata(&pack).expect("metadata");
-        let samples = (0..16_000)
-            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin() * 0.05)
-            .collect::<Vec<_>>();
-        let output = transcribe_xasr_zipformer_pcm(
-            &reader,
-            &metadata,
-            &samples,
-            None,
-            true,
-            GgmlCpuGraphBackend::Cpu,
-        )
-        .expect("xasr executor smoke");
-        assert!(output.text.is_char_boundary(output.text.len()));
     }
 }

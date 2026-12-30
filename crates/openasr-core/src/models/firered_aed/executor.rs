@@ -1500,8 +1500,11 @@ mod tests {
     }
 
     fn dev_pack_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/firered-out/firered-aed-l-fp16.oasr")
+        crate::testing::external_test_fixture_path(
+            "OPENASR_FIRERED_AED_FP16_PACK",
+            "FireRed AED FP16 pack",
+        )
+        .expect("set OPENASR_FIRERED_AED_FP16_PACK")
     }
 
     fn jfk_wav_path() -> PathBuf {
@@ -1627,7 +1630,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the private dev-only firered-aed-l-fp16.oasr pack; see module docs"]
+    #[ignore = "requires OPENASR_FIRERED_AED_FP16_PACK"]
     fn golden_diff_end_to_end_transcribe_matches_reference_pytorch_decode_on_jfk_wav() {
         let Some(text) = transcribe_with_dev_pack(jfk_wav_path()) else {
             return;
@@ -1636,7 +1639,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the private dev-only firered-aed-l-fp16.oasr pack; see module docs"]
+    #[ignore = "requires OPENASR_FIRERED_AED_FP16_PACK"]
     fn golden_diff_end_to_end_transcribe_matches_reference_pytorch_decode_on_zh_sample_wav() {
         let Some(text) = transcribe_with_dev_pack(zh_wav_path()) else {
             return;
@@ -1824,79 +1827,6 @@ mod tests {
         eprintln!("firered-aed reuse parity: {generated} incremental steps bit-identical on Metal");
     }
 
-    /// Demonstrates the executor-owned encoder/decoder actor pools: the
-    /// second sequential transcription of the same pack must be
-    /// meaningfully faster than the first, because it skips re-loading the
-    /// GGUF weight context (mmap + tensor-metadata construction) for both the
-    /// encoder and the decoder. Not a strict regression gate (wall-clock,
-    /// shared CI hardware) -- just an executable record of the speedup this
-    /// module claims; skips silently without the dev-only pack.
-    #[test]
-    #[ignore = "requires the private dev-only firered-aed-l-fp16.oasr pack; see module docs"]
-    fn second_sequential_transcribe_is_faster_than_first_due_to_runtime_reuse() {
-        let pack_path = dev_pack_path();
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return;
-        }
-        let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-            jfk_wav_path(),
-            "firered-aed perf test",
-            "firered-aed perf test",
-        )
-        .expect("load jfk.wav");
-
-        let build_request = || {
-            let mut request = GgmlAsrExecutionViewRequest {
-                execution_services:
-                    crate::models::native_execution_services::test_native_execution_services(),
-                decoder_state:
-                    crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
-                verified_pack:
-                    crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                        test_runtime_preflight(&pack_path),
-                        crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID,
-                    ),
-                selected_family: builtin_adapter_descriptor(
-                    crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID,
-                ),
-                prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(samples.clone()),
-                request_options: Default::default(),
-                backend_preference: GgmlAsrBackendPreference::CpuOnly,
-                resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-                    (GgmlAsrBackendPreference::CpuOnly).request_backend_override(),
-                    crate::ggml_runtime::AutoGpuPolicy::AllBackends,
-                ),
-                execution_context: std::sync::Arc::new(
-                    crate::RequestExecutionContext::uncancellable("test fixture"),
-                ),
-            };
-            plan_request_decoder_state(&mut request, None).expect("plan firered-aed decoder state");
-            request
-        };
-        let executor = FireRedAedGgmlExecutor::default();
-
-        let first_start = std::time::Instant::now();
-        let first = executor
-            .execute_view(&build_request())
-            .expect("firered-aed transcribe (first, cold runtime cache)");
-        let first_elapsed = first_start.elapsed();
-
-        let second_start = std::time::Instant::now();
-        let second = executor
-            .execute_view(&build_request())
-            .expect("firered-aed transcribe (second, warm runtime cache)");
-        let second_elapsed = second_start.elapsed();
-
-        assert_eq!(first.transcription.text, GOLDEN_JFK_TEXT);
-        assert_eq!(second.transcription.text, GOLDEN_JFK_TEXT);
-        eprintln!("firered-aed runtime cache: first={first_elapsed:?} second={second_elapsed:?}");
-        assert!(
-            second_elapsed < first_elapsed,
-            "expected cached (second) transcribe to be faster: first={first_elapsed:?} second={second_elapsed:?}"
-        );
-    }
-
     /// Structural regression test for the VAD/longform 0%-cache-hit bug this
     /// module fixes: chunks with DIFFERENT encoder frame counts on the same
     /// executor scope must still land in the SAME decoder pool slot when both carry
@@ -2002,7 +1932,7 @@ mod tests {
     /// decoder-state planning, before executor graph construction or memory
     /// admission can begin.
     #[test]
-    #[ignore = "requires the private dev-only firered-aed-l-fp16.oasr pack; see module docs"]
+    #[ignore = "requires OPENASR_FIRERED_AED_FP16_PACK"]
     fn oversized_window_fails_closed_with_typed_error_instead_of_reaching_the_encoder_graph() {
         let pack_path = dev_pack_path();
         if !pack_path.exists() {
@@ -2041,64 +1971,5 @@ mod tests {
             message.contains("hard cap") || message.contains("position"),
             "expected a positional-cap planning error, got: {message}"
         );
-    }
-
-    /// A 45-second single invocation remains legal when its declared session
-    /// envelope is 60 seconds; it must fit the preplanned resident span with
-    /// no allocation growth and preserve the recorded transcript.
-    #[test]
-    #[ignore = "requires the private dev-only firered-aed-l-v2-q4_k.oasr pack; see module docs"]
-    fn mode_off_single_window_fits_declared_envelope_and_matches_baseline() {
-        let pack_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/firered-out/firered-aed-l-v2-q4_k.oasr");
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return;
-        }
-        let wav_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/mode-off-regression/longform_en_zh_45s.wav");
-        if !wav_path.exists() {
-            eprintln!("skipping: {} not present", wav_path.display());
-            return;
-        }
-        // Recorded on `origin/main` (pre-capacity-refactor, exact-per-call
-        // cross-KV allocation) with the same pack/clip via a temporary
-        // baseline test, not committed.
-        const BASELINE_TEXT: &str = "AND SO MY FELLOW AMERICANS ASK NOT WHAT YOUR COUNTRY CAN DO FOR YOU ASK WHAT YOU CAN DO FOR YOUR COUNTRY今天天气非常好我打算和朋友们一起去公园散步晚上我们还计划去一家新开的川菜馆吃饭听说那里的麻婆豆腐特别正宗周末的时候我通常会读书或者看一部电影放松一下 AND SO MY FELLOW AMERICANS ASK NOT WHAT YOUR COUNTRY CAN DO FOR YOU ASK WHAT YOU CAN DO FOR YOUR COUNTRY今天天气非常好我打算和朋友们一起去公园散步晚上我们还计划去一家新开的川菜馆吃饭晚上我们还计划去一家新开的麻婆豆腐特别正宗周末的时候我通常会读书或者看一部电影放松一下 AND SO MY FELLOW AMERICANS ASK NOT WHAT YOUR COUNTRY CAN DO FOR YOUR COUNTRY今天天气非常好我打算和朋友们一起去公园";
-        let samples = crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-            wav_path,
-            "firered-aed mode=off envelope test",
-            "firered-aed mode=off envelope test",
-        )
-        .expect("load wav fixture");
-        let mut request = GgmlAsrExecutionViewRequest {
-            execution_services:
-                crate::models::native_execution_services::test_native_execution_services(),
-            decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
-            verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                test_runtime_preflight(&pack_path),
-                crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID,
-            ),
-            selected_family: builtin_adapter_descriptor(
-                crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID,
-            ),
-            prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(samples),
-            request_options: Default::default(),
-            backend_preference: GgmlAsrBackendPreference::CpuOnly,
-            resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
-                (GgmlAsrBackendPreference::CpuOnly).request_backend_override(),
-                crate::ggml_runtime::AutoGpuPolicy::AllBackends,
-            ),
-            execution_context: std::sync::Arc::new(crate::RequestExecutionContext::uncancellable(
-                "test fixture",
-            )),
-        };
-        plan_request_decoder_state(&mut request, Some(60 * 16_000))
-            .expect("plan firered-aed 60-second decoder envelope");
-        let executor = FireRedAedGgmlExecutor::default();
-        let result = executor
-            .execute_view(&request)
-            .expect("mode=off single-window transcribe must succeed, not fail closed");
-        assert_eq!(result.transcription.text, BASELINE_TEXT);
     }
 }

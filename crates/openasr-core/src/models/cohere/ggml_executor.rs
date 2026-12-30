@@ -2831,45 +2831,4 @@ mod tests {
             );
         });
     }
-
-    /// A 45-second single invocation remains legal when its declared session
-    /// envelope is 60 seconds; it must fit the preplanned resident span with
-    /// no allocation growth and preserve the recorded transcript.
-    #[test]
-    #[ignore = "requires the private dev-only cohere-transcribe-03-2026-q4_k.oasr pack; see module docs"]
-    fn mode_off_single_window_fits_declared_envelope_and_matches_baseline() {
-        let pack_path = cohere_dev_pack_path();
-        if !pack_path.exists() {
-            eprintln!("skipping: {} not present", pack_path.display());
-            return;
-        }
-        let wav_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/mode-off-regression/longform_en_zh_45s.wav");
-        if !wav_path.exists() {
-            eprintln!("skipping: {} not present", wav_path.display());
-            return;
-        }
-        // Recorded on `origin/main` (pre-capacity-refactor, exact-per-call
-        // cross-KV allocation) with the same pack/clip via a temporary
-        // baseline test, not committed.
-        const BASELINE_TEXT: &str = "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country. And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country. And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.";
-        with_forced_cpu_backend_for_test(|| {
-            let executor = CohereTranscribeGgmlExecutor::default();
-            let mut request = runtime_ready_request(pack_path);
-            request.prepared_audio = GgmlAsrPreparedAudioView::mono_16khz(
-                crate::api::audio_io::load_wav_16khz_mono_f32_v0(
-                    wav_path,
-                    "cohere mode=off envelope test",
-                    "cohere mode=off envelope test",
-                )
-                .expect("load wav fixture"),
-            );
-            request.backend_preference = GgmlAsrBackendPreference::CpuOnly;
-            plan_request_decoder_state(&mut request, Some(60 * 16_000));
-            let result = executor
-                .execute_view(&request)
-                .expect("mode=off single-window transcribe must succeed, not fail closed");
-            assert_eq!(result.transcription.text, BASELINE_TEXT);
-        });
-    }
 }

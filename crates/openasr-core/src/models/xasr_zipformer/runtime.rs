@@ -1154,25 +1154,12 @@ mod tests {
         assert_eq!(normal, key());
     }
 
-    fn xasr_test_pack_or_skip(file_name: &str) -> Option<PathBuf> {
-        let pack = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tmp/xasr-test/out")
-            .join(file_name);
-        if pack.exists() {
-            Some(pack)
-        } else {
-            eprintln!("skipping: xasr pack absent at {}", pack.display());
-            None
-        }
-    }
-
     #[test]
-    #[ignore = "host-local: requires the X-ASR fp16 pack under tmp/xasr-test/out"]
+    #[ignore = "host-local: requires OPENASR_XASR_PACK"]
     fn idle_unload_clears_the_pool_and_the_next_checkout_rebuilds_cleanly() {
-        let Some(pack) = xasr_test_pack_or_skip("xasr-zh-en-onnx-fp16.oasr") else {
-            return;
-        };
-
+        let pack =
+            crate::testing::external_test_fixture_path("OPENASR_XASR_PACK", "X-ASR runtime pack")
+                .expect("set OPENASR_XASR_PACK");
         let resolved_backend = crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend;
         let preflight = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&pack)
             .expect("runtime preflight");
