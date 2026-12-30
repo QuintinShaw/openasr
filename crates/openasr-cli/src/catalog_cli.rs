@@ -107,7 +107,7 @@ fn load_cli_model_catalog_from_candidates(
             // preview, and must never be cached into `$OPENASR_HOME`'s shared
             // `catalog.json` -- that would contaminate the same cache a REAL
             // installed OpenASR binary reads as its offline fallback with
-            // unreleased-model data (see `RELEASING.md#catalog-compatibility`).
+            // unreleased-model data (see `docs/RELEASING.md#catalog-compatibility`).
             return preview_local_catalog_file_with_identity(
                 path,
                 default_catalog_url(),

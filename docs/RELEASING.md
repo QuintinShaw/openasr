@@ -46,7 +46,7 @@ file role or activation state, or unsupported host ABI schemas. Summarize hidden
 speaker/timestamp sources require external processing, not native support.
 Filtering follows deserialization: mixed signed catalogs for v0.2.4–v0.2.10
 must retain `ggml_revision` and `ggml_headers_sha256` on schema 4 entries.
-Preserve [historical lookups](tooling/release-manifest/README.md#historical-backend-lookups),
+Preserve [historical lookups](../tooling/release-manifest/README.md#historical-backend-lookups),
 including IDs, payloads and availability requirements.
 
 ## Windows GPU plugins
@@ -333,7 +333,7 @@ For changed inputs, review the diff and collect compatibility evidence before
 authorizing a reference. For a later delivery-only edit to the same version,
 pin the original `review_commit` and preserve the device receipts. The
 verifier checks ancestry, the exact file list and the original digest.
-See [the release tooling guide](tooling/release-manifest/README.md).
+See [the release tooling guide](../tooling/release-manifest/README.md).
 Do not use this path to deliver changed accelerator code or a security fix in
 a plugin. A conflicting same-ABI replacement requires a separate migration.
 
@@ -421,9 +421,9 @@ release assets (no second cargo build inside Docker):
 
 - CPU multi-arch (`linux/amd64` + `linux/arm64`) from
   `openasr-<version>-linux-x86_64.tar.gz` / `linux-arm64.tar.gz` via
-  `Dockerfile.release`
+  `docker/Dockerfile.release`
 - CUDA (`linux/amd64` only) from `openasr-<version>-linux-x86_64-cuda.tar.gz`
-  via `Dockerfile.cuda.release`
+  via `docker/Dockerfile.cuda.release`
 
 Images push to Docker Hub under the `quintinshaw` namespace:
 
@@ -461,7 +461,7 @@ gh workflow run docker-release.yml \
   -f version=X.Y.Z -f tag=vX.Y.Z -f push=false -f mark_latest=false -f variants=all
 ```
 
-Local source-build Dockerfiles (`Dockerfile`, `Dockerfile.cuda`) remain for
+Local source-build Dockerfiles (`docker/Dockerfile`, `docker/Dockerfile.cuda`) remain for
 development and `docker-smoke.yml`; they are not the release path.
 
 ## China mirror (CNB)

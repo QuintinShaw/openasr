@@ -4,12 +4,12 @@ OpenASR is the public, **Apache-2.0** open core of a local-first speech-to-text
 platform, under active native ggml-backed ASR development. Contributions are
 welcome — issues, docs, and focused PRs alike.
 
-Before writing code, skim [AGENTS.md](AGENTS.md): it lists the load-bearing
+Before writing code, skim [AGENTS.md](../AGENTS.md): it lists the load-bearing
 invariants (fail-closed `native` default, explicit `--backend mock` test stub,
 `.oasr`-only pack format, no silent downloads, open-core trust boundary) that a
 PR must not regress.
 
-Keep contributions aligned with active behavior and the [architecture](ARCHITECTURE.md):
+Keep contributions aligned with active behavior and the [architecture](../docs/ARCHITECTURE.md):
 
 - the default executable backend is `native` (local ggml, fail-closed); `mock` is a deterministic opt-in stub (`--backend mock`) used in tests;
 - `native` runs local `.oasr` packs and is fail-closed by staged boundaries;
@@ -58,7 +58,7 @@ cargo nextest run --workspace   # or: cargo test
 Do not require model weights, runtime binaries, private data, or network access in
 default test paths. Tests default to the CPU ggml backend.
 
-On pull requests, [platform selection](.github/ci/platforms.sh) skips a native
+On pull requests, [platform selection](ci/platforms.sh) skips a native
 job only if every changed path is known to be independent of it. CoreAudio
 is checked separately from the iOS engine and Windows CLI. Changes to CI
 selection, workspace manifests or unknown paths retain all three jobs.
@@ -80,7 +80,7 @@ cargo run -p openasr-cli -- doctor
 Source-build image (what `docker-smoke.yml` exercises; good for local tree changes):
 
 ```bash
-docker build -t openasr:local .
+docker build -f docker/Dockerfile -t openasr:local .
 docker run --rm -d --name openasr-docker-smoke -p 18080:8080 openasr:local
 curl -kfsS https://127.0.0.1:18080/health
 docker logs openasr-docker-smoke
@@ -89,8 +89,8 @@ docker rm -f openasr-docker-smoke
 
 Published release images live on Docker Hub (`quintinshaw/openasr`,
 `quintinshaw/openasr:cuda-*`) and are assembled from GitHub Release assets by
-`.github/workflows/docker-release.yml` via `Dockerfile.release` /
-`Dockerfile.cuda.release`. See [RELEASING.md](RELEASING.md#docker-hub-images).
+`.github/workflows/docker-release.yml` via `docker/Dockerfile.release` /
+`docker/Dockerfile.cuda.release`. See [RELEASING.md](../docs/RELEASING.md#docker-hub-images).
 Runtime images contain the binary and model-registry metadata only; they do
 not include benchmark inputs.
 
@@ -176,7 +176,7 @@ and internal session links out of submissions.
 ## Contribution license
 
 OpenASR uses **inbound = outbound**: contributions are accepted under the same
-[Apache-2.0](LICENSE) license that covers the project. No DCO sign-off is required.
+[Apache-2.0](../LICENSE) license that covers the project. No DCO sign-off is required.
 
 ## PR checklist
 

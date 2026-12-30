@@ -2,4 +2,4 @@ blank_issues_enabled: false
 contact_links:
   - name: Report a security vulnerability
     url: https://github.com/QuintinShaw/openasr/security/advisories/new
-    about: Please report vulnerabilities privately here, never as a public issue. See SECURITY.md.
+    about: Please report vulnerabilities privately here, never as a public issue. See .github/SECURITY.md.

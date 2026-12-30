@@ -87,7 +87,7 @@ FAMILY_COUNT_RE = re.compile(
 
 # Docs checked for a stale "N families" literal against the actual family
 # count (len(MODEL_FAMILY_CAPABILITIES), the generated Rust inventory SSOT).
-FAMILY_COUNT_DOCS = ("README.md", "ARCHITECTURE.md")
+FAMILY_COUNT_DOCS = ("README.md", "docs/ARCHITECTURE.md")
 
 
 def load_json(path: Path) -> dict:

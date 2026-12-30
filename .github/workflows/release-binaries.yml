@@ -1116,7 +1116,7 @@ jobs:
       # Windows signing docs for the account itself. The service
       # principal behind these secrets needs the "Artifact Signing
       # Certificate Profile Signer" role on that account (see this repo's
-      # RELEASING.md); it may be a different App Registration than the
+      # docs/RELEASING.md); it may be a different App Registration than the
       # desktop product's, but must be granted the same role on the same
       # account/profile.
       # GitHub's windows runner image stopped shipping a pre-registered PSGallery

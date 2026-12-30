@@ -6,7 +6,7 @@ handoffs. A scoped PR can land independently of the overall integration.
 Full onboarding includes technical readiness for publication unless explicitly
 scoped otherwise. Only the owner can reduce the agreed target.
 
-Start with the [architecture](../ARCHITECTURE.md) and the [Moonshine adapter](../crates/openasr-core/src/models/moonshine/).
+Start with the [architecture](ARCHITECTURE.md) and the [Moonshine adapter](../crates/openasr-core/src/models/moonshine/).
 
 The architectural model is **one inventory row plus a narrow family adapter**:
 shared `nn/` blocks, decode/cancel drivers, runtime ownership, and backend

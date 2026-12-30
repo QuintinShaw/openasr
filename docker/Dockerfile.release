@@ -6,7 +6,7 @@
 # development and CI smoke still use the source-build Dockerfile.
 #
 # Build (single arch example):
-#   docker build -f Dockerfile.release \
+#   docker build -f docker/Dockerfile.release \
 #     --build-arg OPENASR_VERSION=0.1.28 \
 #     -t quintinshaw/openasr:0.1.28 .
 #

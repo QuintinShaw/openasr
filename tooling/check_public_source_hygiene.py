@@ -22,9 +22,7 @@ SCAN_PREFIXES = (
     ".github/",
     "README.md",
     "README.zh-CN.md",
-    "SECURITY.md",
     "AGENTS.md",
-    "CONTRIBUTING.md",
 )
 SKIP_PREFIXES = (
     "crates/openasr-core/third_party/",
@@ -73,9 +71,7 @@ def tracked_source_files() -> list[Path]:
         if path.suffix and path.suffix not in TEXT_SUFFIXES and path.name not in {
             "README.md",
             "README.zh-CN.md",
-            "SECURITY.md",
             "AGENTS.md",
-            "CONTRIBUTING.md",
         }:
             # Allow extensionless files only when explicitly listed above.
             if path.suffix:

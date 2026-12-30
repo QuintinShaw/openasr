@@ -7,7 +7,7 @@
 #
 # A local ("file://" or bare filesystem path) catalog_url now requires a
 # signed catalog.signature.json sidecar exactly like the production HTTPS
-# catalog does (see RELEASING.md#catalog-compatibility). This script fills
+# catalog does (see docs/RELEASING.md#catalog-compatibility). This script fills
 # that requirement for local dev catalogs.
 #
 #   sign_local_catalog.sh [<catalog.json>] [--out <path>] [--epoch <n>] [--catalog-url <url>]
@@ -18,7 +18,7 @@
 #   --catalog-url    `file://<absolute path to <catalog.json>>`. The dev key
 #                     is ONLY accepted for a non-production (local) identity
 #                     (see catalog_security::classify_catalog_identity /
-#                     RELEASING.md#catalog-compatibility): the CLI's
+#                     docs/RELEASING.md#catalog-compatibility): the CLI's
 #                     repo-checkout auto-discovery of model-registry/catalog.json
 #                     verifies against the canonical production
 #                     `https://.../catalog.json` identity and requires the

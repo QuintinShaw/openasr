@@ -352,7 +352,7 @@ pub enum CatalogModelKind {
     /// unrecognized wire string here instead of failing the whole catalog
     /// parse; a model in this state is dropped from the loaded catalog by
     /// [`filter_forward_compatible_catalog`] (hidden, not rejected) with a
-    /// one-line diagnostic -- see `RELEASING.md#catalog-compatibility`.
+    /// one-line diagnostic -- see `docs/RELEASING.md#catalog-compatibility`.
     #[serde(other)]
     Unknown,
 }
@@ -404,7 +404,7 @@ pub enum CatalogLanguageMode {
     /// A `language_mode` value this build does not recognize. Purely
     /// descriptive metadata (never gates pull/dispatch), so an unrecognized
     /// value is tolerated in place rather than failing the catalog parse --
-    /// see `RELEASING.md#catalog-compatibility`.
+    /// see `docs/RELEASING.md#catalog-compatibility`.
     #[serde(other)]
     Unknown,
 }
@@ -1583,7 +1583,7 @@ pub fn load_model_catalog_with_transport(
                 // even though the signature verified: fall through to the
                 // same cache/embedded degrade chain as a transport/signature
                 // failure, rather than hard-failing the whole load. See
-                // RELEASING.md#catalog-compatibility --
+                // docs/RELEASING.md#catalog-compatibility --
                 // this is the fix for the incident where a signature-valid
                 // but structurally-wrong cached payload bricked the daemon
                 // with no fallback attempted.
@@ -1674,7 +1674,7 @@ pub(crate) fn load_model_catalog_from_verified_cache(
 /// internal, full `model-registry/catalog.json` (which intentionally carries
 /// staged entries for repo-checkout dev preview, see
 /// [`preview_local_catalog_file_with_identity`]) that ended up in the
-/// runtime's `$OPENASR_HOME/catalog.json` cache (see `RELEASING.md#catalog-compatibility`). Refusing to use it
+/// runtime's `$OPENASR_HOME/catalog.json` cache (see `docs/RELEASING.md#catalog-compatibility`). Refusing to use it
 /// here routes the caller into the normal cache/embedded fallback chain
 /// rather than serving unreleased models under the production identity.
 ///
@@ -1828,7 +1828,7 @@ fn read_and_verify_local_catalog_file(
     ) {
         Ok(catalog_security::BootEpochOutcome::Current) => None,
         Ok(catalog_security::BootEpochOutcome::BelowFloor { floor }) => Some(format!(
-            "local catalog '{source_label}' epoch {} is below the epoch floor {floor} recorded on this machine; loading it anyway as a degraded boot candidate rather than refusing to start (see RELEASING.md#catalog-compatibility)",
+            "local catalog '{source_label}' epoch {} is below the epoch floor {floor} recorded on this machine; loading it anyway as a degraded boot candidate rather than refusing to start (see docs/RELEASING.md#catalog-compatibility)",
             verified.catalog_epoch
         )),
         Err(error) => {
@@ -1931,7 +1931,7 @@ pub fn load_local_catalog_file_with_identity(
 ///   into the same cache a REAL installed OpenASR binary reads as its offline
 ///   fallback would contaminate it with unreleased-model data -- this is the
 ///   exact mechanism that produced a stale/incompatible cached catalog on a
-///   contributor's machine (see `RELEASING.md#catalog-compatibility`). A plain
+///   contributor's machine (see `docs/RELEASING.md#catalog-compatibility`). A plain
 ///   `cargo run -p openasr-cli -- doctor` from a checkout gains nothing from
 ///   caching this file (it is re-read fresh from the repo tree every run), so
 ///   there is no functional tradeoff in never writing it.
@@ -2105,7 +2105,7 @@ pub fn resolve_runtime_catalog(
 /// `schema_version`, or a structurally invalid entry that survives filtering
 /// (bad hex digest, URL not pinned to `hf_repo`/`hf_revision`, ...) --
 /// `validate_model_catalog` below is unchanged for those. See
-/// `RELEASING.md#catalog-compatibility` for the full contract and
+/// `docs/RELEASING.md#catalog-compatibility` for the full contract and
 /// `registry::load_model_catalog` for how a caller that gets `Err` here
 /// degrades to a cached/embedded catalog instead of failing to start.
 pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog, CatalogError> {
@@ -2138,7 +2138,7 @@ pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog,
 /// never panics. Deliberately does NOT touch `languages` -- a plain
 /// `Vec<String>`, any code (including one this build has no curated label
 /// for) is always tolerated and displayed as-is, no filtering needed. See
-/// `RELEASING.md#catalog-compatibility`.
+/// `docs/RELEASING.md#catalog-compatibility`.
 fn filter_forward_compatible_catalog(catalog: &mut ModelCatalog) -> Vec<String> {
     let mut notes = Vec::new();
     let mut incompatible_abi_counts = BTreeMap::<u32, usize>::new();
@@ -2946,7 +2946,7 @@ fn read_and_verify_catalog_manifest(
 /// embedded snapshot, recording [`catalog_security::record_catalog_degraded`]
 /// (with a clear stderr line) on whichever tier actually succeeds, so the
 /// daemon still starts instead of bricking on a bad primary source -- see
-/// `RELEASING.md#catalog-compatibility`.
+/// `docs/RELEASING.md#catalog-compatibility`.
 fn load_cached_signed_catalog(
     source: &str,
     home: &Path,
@@ -3039,7 +3039,7 @@ pub fn load_embedded_signed_catalog(home: &Path) -> Result<ModelCatalog, Catalog
         Ok(catalog_security::BootEpochOutcome::Current) => {}
         Ok(catalog_security::BootEpochOutcome::BelowFloor { floor }) => {
             let reason = format!(
-                "embedded catalog epoch {} is below the epoch floor {floor} recorded on this machine; using it anyway as a degraded boot candidate rather than refusing to start (see RELEASING.md#catalog-compatibility)",
+                "embedded catalog epoch {} is below the epoch floor {floor} recorded on this machine; using it anyway as a degraded boot candidate rather than refusing to start (see docs/RELEASING.md#catalog-compatibility)",
                 verified.catalog_epoch
             );
             let _ = writeln!(std::io::stderr().lock(), "openasr: warning: {reason}");

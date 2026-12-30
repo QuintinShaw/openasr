@@ -266,11 +266,26 @@ jobs:
           echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
           echo "tags=${tags}"
 
+      - name: Locate the CPU assembly Dockerfile
+        id: dockerfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=docker/Dockerfile.release
+          if [[ ! -f "$file" ]]; then
+            file=Dockerfile.release  # Legacy checkout before the docker/ move.
+          fi
+          if [[ ! -f "$file" ]]; then
+            echo "::error::Checkout has neither docker/Dockerfile.release nor Dockerfile.release. Set ref to a checkout with a release assembly Dockerfile." >&2
+            exit 1
+          fi
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
       - name: Build and push CPU image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.release
+          file: ${{ steps.dockerfile.outputs.file }}
           platforms: linux/amd64,linux/arm64
           # Multi-arch cannot `load` into the local docker driver. When not
           # pushing, export type=cacheonly so the dry-run still compiles every
@@ -334,11 +349,26 @@ jobs:
           echo "tags=${tags}" >> "${GITHUB_OUTPUT}"
           echo "tags=${tags}"
 
+      - name: Locate the CUDA assembly Dockerfile
+        id: dockerfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=docker/Dockerfile.cuda.release
+          if [[ ! -f "$file" ]]; then
+            file=Dockerfile.cuda.release  # Legacy checkout before the docker/ move.
+          fi
+          if [[ ! -f "$file" ]]; then
+            echo "::error::Checkout has neither docker/Dockerfile.cuda.release nor Dockerfile.cuda.release. Set ref to a checkout with a release assembly Dockerfile." >&2
+            exit 1
+          fi
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
       - name: Build and push CUDA image
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile.cuda.release
+          file: ${{ steps.dockerfile.outputs.file }}
           platforms: linux/amd64
           push: ${{ needs.resolve.outputs.do_push == 'true' }}
           outputs: ${{ needs.resolve.outputs.do_push == 'true' && 'type=registry' || 'type=cacheonly' }}

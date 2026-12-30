@@ -19,22 +19,22 @@ A transcription request crosses three layers. The entry point changes how audio 
 
 - The CLI reads files or captures audio through `openasr-system-audio`. Remote compute is opt-in; `openasr-client` handles pairing and certificate pinning.
 - Server transcription uses a local pack. Only an authenticated operator can install through the server pull endpoint. Shared resolution never downloads a missing model.
-- `openasr-ffi` exposes the engine through a [C ABI](crates/openasr-ffi/include/openasr.h).
+- `openasr-ffi` exposes the engine through a [C ABI](../crates/openasr-ffi/include/openasr.h).
 
 ## 2. Model selection and ownership
 
 Model lookups are read-only. Before resolving an installed default, CLI and server startup migrate legacy packs in the configured models directory. `openasr serve` shares one `ServerStartup` preparation with the server. Migration takes the install lock for each variant and publishes verified content before removing its legacy copy. Busy or conflicting records produce warnings and can be retried on a later start.
 
-Verify the [pack](docs/format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [architecture registry](crates/openasr-core/src/arch/mod.rs) describes 16 model families. It selects the frontend, tokenizer, execution strategy and decode policy. The [family adapters](crates/openasr-core/src/models.rs) bind tensors and implement model-specific operations. Registry support does not imply [public availability](https://openasr.org/models/).
+Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [architecture registry](../crates/openasr-core/src/arch/mod.rs) describes 16 model families. It selects the frontend, tokenizer, execution strategy and decode policy. The [family adapters](../crates/openasr-core/src/models.rs) bind tensors and implement model-specific operations. Registry support does not imply [public availability](https://openasr.org/models/).
 
 `SealedModelCache` coordinates construction and eviction. A `LoadedModel` holds immutable state that can outlive one request. Reuse depends on verified content and execution lane, not a filename. The memory broker charges shared mappings once and separate device allocations independently.
 
-`SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. See [Granite Speech's CPU session](crates/openasr-core/src/models/granite_speech/cpu_session.rs) for an example.
+`SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. See [Granite Speech's CPU session](../crates/openasr-core/src/models/granite_speech/cpu_session.rs) for an example.
 
 ## 3. Graph execution
 
-The frontend converts audio into features. Families compose [shared neural blocks](crates/openasr-core/src/nn/) for attention, convolution, normalization and feed-forward layers. The ggml runtime schedules the graph on the selected device. Shared decode drivers turn its outputs into tokens and handle cancellation. A failed stage returns a typed error, never a fabricated transcript or an implicit remote retry.
+The frontend converts audio into features. Families compose [shared neural blocks](../crates/openasr-core/src/nn/) for attention, convolution, normalization and feed-forward layers. The ggml runtime schedules the graph on the selected device. Shared decode drivers turn its outputs into tokens and handle cancellation. A failed stage returns a typed error, never a fabricated transcript or an implicit remote retry.
 
 A family may use shared blocks, but not another family's private modules. The neural, audio, ggml, device, capacity and pack storage layers do not import concrete families. Model selection belongs to the registry and API routing layers; diarization and punctuation can call their auxiliary models.
 
-For changes, start with [model onboarding](docs/MODEL_ONBOARDING.md), [GPU plugins](RELEASING.md#windows-gpu-plugins) or [contributor checks](CONTRIBUTING.md).
+For changes, start with [model onboarding](MODEL_ONBOARDING.md), [GPU plugins](RELEASING.md#windows-gpu-plugins) or [contributor checks](../.github/CONTRIBUTING.md).

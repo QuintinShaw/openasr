@@ -24,7 +24,7 @@ authors = ["OpenASR contributors"]
 # Inter-crate deps are path-only (no crates.io publish, no `version = ".."`
 # pin to maintain): every member crate inherits its version from
 # [workspace.package] via `version.workspace = true`, so a release bump only
-# ever touches that one field (see scripts/bump-version.sh, RELEASING.md).
+# ever touches that one field (see scripts/bump-version.sh, docs/RELEASING.md).
 openasr-core = { path = "crates/openasr-core" }
 openasr-client = { path = "crates/openasr-client" }
 openasr-server = { path = "crates/openasr-server" }

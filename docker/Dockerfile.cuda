@@ -9,7 +9,7 @@
 # published binary matches this image's Turing floor without a second compile.
 #
 # Keep this Dockerfile for:
-#   - `docker compose --profile gpu` / unreleased tree testing
+#   - `docker compose -f docker/compose.yaml --profile gpu` / unreleased tree testing
 #   - validating a CUDA build when no release asset exists yet
 #
 # CUDA toolkit version (13.2.0) and base OS (Ubuntu 22.04) match the

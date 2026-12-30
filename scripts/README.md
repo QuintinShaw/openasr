@@ -1,6 +1,6 @@
 # Repository scripts
 
-Run these from the repository root unless the script's usage says otherwise. See the [release guide](../RELEASING.md) for release procedures and authorization.
+Run these from the repository root unless the script's usage says otherwise. See the [release guide](../docs/RELEASING.md) for release procedures and authorization.
 
 - [`activate-windows-backend-catalog-release.sh`](activate-windows-backend-catalog-release.sh) — Prepare a signed Windows backend activation for an already published release.
 - [`build-xcframework.sh`](build-xcframework.sh) — Build the static OpenASR XCFramework for Apple SDK targets.

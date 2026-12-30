@@ -14,7 +14,7 @@ name: Release core
 #   4. publish is explicit. It re-checks the draft, gates the committed
 #      initial release catalog, and still requires Environment approval.
 # Retrying the default action never stages public bytes or publishes.
-# See RELEASING.md for the two local signing steps.
+# See docs/RELEASING.md for the two local signing steps.
 
 on:
   workflow_dispatch:
@@ -88,7 +88,7 @@ jobs:
             exit 1
           fi
           if [ "${version}" != "${want}" ]; then
-            echo "::error::dispatch version ${want} does not match Cargo.toml ${version} on this ref. Dispatch inputs confirm the committed pin; they cannot override it. See RELEASING.md." >&2
+            echo "::error::dispatch version ${want} does not match Cargo.toml ${version} on this ref. Dispatch inputs confirm the committed pin; they cannot override it. See docs/RELEASING.md." >&2
             exit 1
           fi
           tag="v${version}"
@@ -105,7 +105,7 @@ jobs:
           if ! git ls-remote --exit-code --tags origin "refs/tags/${tag}" >/dev/null 2>&1; then
             {
               echo "::error::tag ${tag} not found on origin."
-              echo "Did you run scripts/bump-version.sh ${version} --notes \"...\" and git push --follow-tags? See RELEASING.md."
+              echo "Did you run scripts/bump-version.sh ${version} --notes \"...\" and git push --follow-tags? See docs/RELEASING.md."
             } >&2
             exit 1
           fi
@@ -176,7 +176,7 @@ jobs:
           body="$(git for-each-ref "refs/tags/${tag}" --format='%(contents)' \
             | sed '/-----BEGIN PGP SIGNATURE-----/,$d')"
           if [ -z "${body// /}" ]; then
-            echo "::error::tag ${tag} has an empty annotation -- was it created with \`git tag -a\` (not \`git tag\`)? See RELEASING.md." >&2
+            echo "::error::tag ${tag} has an empty annotation -- was it created with \`git tag -a\` (not \`git tag\`)? See docs/RELEASING.md." >&2
             exit 1
           fi
           {

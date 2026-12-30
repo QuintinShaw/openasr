@@ -51,5 +51,5 @@
 
 <!-- IMPORTANT: please do NOT delete this section. -->
 
-- [ ] I have read and agree with the [contributing guidelines](../CONTRIBUTING.md).
+- [ ] I have read and agree with the [contributing guidelines](CONTRIBUTING.md).
 - [ ] I have reviewed this change, can explain it and take responsibility for maintaining it.

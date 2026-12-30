@@ -7,12 +7,12 @@
 # from source: faster CI, and bit-identical to the published CUDA CLI.
 #
 # Local GPU development that needs an unreleased tree still uses the
-# source-build Dockerfile.cuda (compose.yaml --profile gpu).
+# source-build Dockerfile.cuda (`docker compose -f docker/compose.yaml --profile gpu`).
 #
 # linux/amd64 only (matches the release-binaries.yml CUDA leg).
 #
 # Build:
-#   docker build -f Dockerfile.cuda.release \
+#   docker build -f docker/Dockerfile.cuda.release \
 #     --build-arg OPENASR_VERSION=0.1.28 \
 #     -t quintinshaw/openasr:cuda-0.1.28 .
 

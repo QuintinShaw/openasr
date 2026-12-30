@@ -65,7 +65,7 @@ def policy(target, commit=None):
 REVIEW_ONLY = frozenset({
     POLICY,
     "README.md",
-    "RELEASING.md",
+    "docs/RELEASING.md",
     ".github/workflows/deploy-catalog.yml",
     "scripts/deploy-catalog-edgeone.sh",
     "tooling/release-manifest/README.md",

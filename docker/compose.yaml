@@ -6,7 +6,8 @@ services:
   #   docker pull quintinshaw/openasr:cuda-latest
   openasr:
     build:
-      context: .
+      context: ..
+      dockerfile: docker/Dockerfile
       args: [OPENASR_GGML_REVISION_OVERRIDE]
     image: openasr:local
     ports:
@@ -25,10 +26,10 @@ services:
         "/data/pairing-admin-token",
       ]
 
-  # NVIDIA GPU variant (Dockerfile.cuda). Requires the NVIDIA Container
+  # NVIDIA GPU variant (docker/Dockerfile.cuda). Requires the NVIDIA Container
   # Toolkit on the host (https://github.com/NVIDIA/nvidia-container-toolkit)
   # and a driver compatible with CUDA 13.2. Opt in explicitly:
-  #   docker compose --profile gpu up openasr-cuda
+  #   docker compose -f docker/compose.yaml --profile gpu up openasr-cuda
   # The entrypoint (scripts/docker-cuda-entrypoint.sh) runs `openasr doctor`
   # before serving and refuses to start if no GPU device is visible inside
   # the container -- it will NOT silently fall back to CPU. If startup fails
@@ -38,8 +39,8 @@ services:
   openasr-cuda:
     profiles: ["gpu"]
     build:
-      context: .
-      dockerfile: Dockerfile.cuda
+      context: ..
+      dockerfile: docker/Dockerfile.cuda
       args: [OPENASR_GGML_REVISION_OVERRIDE]
     image: openasr:cuda-local
     ports:

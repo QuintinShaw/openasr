@@ -589,14 +589,14 @@ class PerfGateTests(unittest.TestCase):
 
     def test_scope_contract_skips_isolated_model_and_requires_shared_or_unknown(self):
         repo_root = Path(perf_gate.__file__).resolve().parents[2]
-        # 1. Isolated single-family change (like Parakeet TDT executor + ARCHITECTURE.md) -> SKIPPED.
+        # 1. Isolated single-family change (like Parakeet TDT executor + docs/ARCHITECTURE.md) -> SKIPPED.
         res = self.run_cli(
             [
                 "scope",
                 "--repo",
                 str(repo_root),
                 "--changed-file",
-                "ARCHITECTURE.md",
+                "docs/ARCHITECTURE.md",
                 "--changed-file",
                 "crates/openasr-core/src/models/parakeet_tdt/executor.rs",
                 "--json",
