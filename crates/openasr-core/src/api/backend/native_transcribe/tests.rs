@@ -4123,21 +4123,14 @@ fn zh_wav_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/zh_sample.wav")
 }
 
-fn assert_stream_vad_slices_real_audio_without_panicking(wav_path: std::path::PathBuf) {
-    let samples = load_wav_16khz_mono_f32_v0(
-        &wav_path,
-        "longform VAD smoke test",
-        "longform VAD smoke test",
-    )
-    .expect("load wav fixture");
-
+#[test]
+fn stream_vad_slices_real_audio_without_panicking() {
     let mut options = crate::LongFormOptions {
         mode: LongFormMode::Vad,
         ..crate::LongFormOptions::default()
     };
-    // Keep the fixture (11-20s) comfortably above the min chunk size so
-    // `Vad` mode actually exercises slicing rather than the `total <=
-    // chunk_samples` single-slice shortcut.
+    // Use enough real speech in each fixture to exercise the VAD path rather
+    // than the single-slice shortcut, without processing the entire recording.
     options.chunk_seconds = 2.0;
     let (provider, label) = resolve_longform_vad_provider(
         &options,
@@ -4150,27 +4143,36 @@ fn assert_stream_vad_slices_real_audio_without_panicking(wav_path: std::path::Pa
         "Stream-VAD's vendored weights must load in tests"
     );
 
-    let plan = plan_longform_slices(&samples, 16_000, &options, Some(provider.as_ref()))
+    for wav_path in [jfk_wav_path(), zh_wav_path()] {
+        let samples = load_wav_16khz_mono_f32_v0(
+            &wav_path,
+            "longform VAD smoke test",
+            "longform VAD smoke test",
+        )
+        .expect("load wav fixture");
+        const FRAMES: usize = 4 * 16_000;
+        assert!(
+            samples.len() >= FRAMES,
+            "speech fixture too short: {}",
+            wav_path.display()
+        );
+        let plan = plan_longform_slices(
+            &samples[..FRAMES],
+            16_000,
+            &options,
+            Some(provider.as_ref()),
+        )
         .unwrap_or_else(|error| panic!("{label} produced an invalid slice plan: {error}"));
-    assert!(
-        !plan.slices.is_empty(),
-        "{label} must produce at least one slice for {}",
-        wav_path.display()
-    );
-    for slice in &plan.slices {
-        assert!(slice.end_sample > slice.start_sample);
-        assert!(slice.end_sample <= plan.total_samples);
+        assert!(
+            !plan.slices.is_empty(),
+            "{label} must produce at least one slice for {}",
+            wav_path.display()
+        );
+        for slice in &plan.slices {
+            assert!(slice.end_sample > slice.start_sample);
+            assert!(slice.end_sample <= plan.total_samples);
+        }
     }
-}
-
-#[test]
-fn stream_vad_slices_real_jfk_audio_without_panicking() {
-    assert_stream_vad_slices_real_audio_without_panicking(jfk_wav_path());
-}
-
-#[test]
-fn stream_vad_slices_real_zh_audio_without_panicking() {
-    assert_stream_vad_slices_real_audio_without_panicking(zh_wav_path());
 }
 
 fn segment(start: f32, end: f32, text: &str) -> Segment {

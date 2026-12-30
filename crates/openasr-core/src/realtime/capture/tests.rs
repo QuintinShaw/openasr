@@ -533,6 +533,26 @@ mod tests {
         }
     }
 
+    fn live_f32_cases() -> impl proptest::strategy::Strategy<Value = (u32, u16, usize, Vec<f32>)> {
+        use proptest::strategy::Strategy;
+        (
+            0..PROP_RATES_HZ.len(),
+            0..PROP_CHANNELS.len(),
+            0..LIVE_DURATION_KINDS.len(),
+            0..=48_000_usize,
+        ).prop_flat_map(|(rate, channel, kind, payload_len)| {
+            let rate = PROP_RATES_HZ[rate];
+            let channels = PROP_CHANNELS[channel];
+            let frames = input_frames_for(LIVE_DURATION_KINDS[kind], rate);
+            // Generate only the prefix consumed by the test instead of generating
+            // a nominally large random payload and discarding the unused suffix.
+            let used = payload_len.min(frames.saturating_mul(channels as usize));
+            (proptest::strategy::Just((rate, channels, frames)),
+             proptest::collection::vec(proptest::num::f32::ANY, used))
+                .prop_map(|((rate, channels, frames), samples)| (rate, channels, frames, samples))
+        })
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config {
             cases: 48,
@@ -541,20 +561,9 @@ mod tests {
 
         #[test]
         fn live_capture_random_f32_payload_does_not_panic(
-            rate_idx in 0..PROP_RATES_HZ.len(),
-            ch_idx in 0..PROP_CHANNELS.len(),
-            kind_idx in 0..LIVE_DURATION_KINDS.len(),
-            payload in proptest::collection::vec(proptest::num::f32::ANY, 0..=48_000),
+            (sample_rate_hz, channels, input_frames, mut samples) in live_f32_cases(),
         ) {
-            let sample_rate_hz = PROP_RATES_HZ[rate_idx];
-            let channels = PROP_CHANNELS[ch_idx];
-            let input_frames = input_frames_for(LIVE_DURATION_KINDS[kind_idx], sample_rate_hz);
-            let len = input_frames.saturating_mul(channels as usize);
-            let mut samples = payload;
-            samples.truncate(len);
-            if samples.len() < len {
-                samples.resize(len, 0.0);
-            }
+            samples.resize(input_frames.saturating_mul(channels as usize), 0.0);
             run_live_case(
                 sample_rate_hz,
                 channels,
