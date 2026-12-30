@@ -843,28 +843,34 @@ mod tests {
             panic!("no data chunk in {name}");
         };
 
-        let preflight =
-            crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index(&pack)
-                .expect("runtime preflight");
+        let verified = crate::PackVerifier
+            .verify_candidate(crate::PackCandidate::new(pack.clone()))
+            .expect("verify SenseVoice pack");
         let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
-            None,
+            Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
         );
         let services = crate::models::native_execution_services::test_native_execution_services();
-        let _guard =
-            crate::models::native_execution_services::install_native_execution_services(&services);
         let runtime_pool = new_sensevoice_runtime_pool();
+        let transcribe = |samples: &[f32], language: Option<&str>| {
+            crate::models::native_execution_services::with_test_cpu_candidate(
+                &services,
+                &verified,
+                || {
+                    transcribe_sensevoice_pcm_cached(
+                        runtime_pool.as_ref(),
+                        samples,
+                        verified.preflight(),
+                        language,
+                        None,
+                        resolved_runtime,
+                        None,
+                    )
+                },
+            )
+        };
         let zh = read_wav("zh.wav");
-        let zh_out = transcribe_sensevoice_pcm_cached(
-            runtime_pool.as_ref(),
-            &zh,
-            &preflight,
-            Some("zh"),
-            None,
-            resolved_runtime,
-            None,
-        )
-        .expect("zh transcribe");
+        let zh_out = transcribe(&zh, Some("zh")).expect("zh transcribe");
         eprintln!(
             "sensevoice zh: {:?} (lang {:?})",
             zh_out.text, zh_out.language
@@ -888,16 +894,7 @@ mod tests {
         assert_eq!(zh_out.language.as_deref(), Some("zh"));
 
         let en = read_wav("en.wav");
-        let en_out = transcribe_sensevoice_pcm_cached(
-            runtime_pool.as_ref(),
-            &en,
-            &preflight,
-            Some("en"),
-            None,
-            resolved_runtime,
-            None,
-        )
-        .expect("en transcribe");
+        let en_out = transcribe(&en, Some("en")).expect("en transcribe");
         eprintln!(
             "sensevoice en: {:?} (lang {:?})",
             en_out.text, en_out.language
@@ -922,16 +919,7 @@ mod tests {
         }
 
         // auto (LID): zh clip must detect zh.
-        let auto_out = transcribe_sensevoice_pcm_cached(
-            runtime_pool.as_ref(),
-            &zh,
-            &preflight,
-            None,
-            None,
-            resolved_runtime,
-            None,
-        )
-        .expect("auto transcribe");
+        let auto_out = transcribe(&zh, None).expect("auto transcribe");
         eprintln!(
             "sensevoice auto: {:?} (lang {:?})",
             auto_out.text, auto_out.language

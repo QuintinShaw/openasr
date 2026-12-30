@@ -1592,14 +1592,15 @@ mod tests {
         )
         .expect("load wav fixture");
 
+        use crate::models::native_execution_services::{
+            test_native_execution_services, with_test_cpu_candidate,
+        };
         let mut request = GgmlAsrExecutionViewRequest {
-            execution_services:
-                crate::models::native_execution_services::test_native_execution_services(),
+            execution_services: test_native_execution_services(),
             decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
-            verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
-                test_runtime_preflight(&pack_path),
-                crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID,
-            ),
+            verified_pack: crate::PackVerifier
+                .verify_candidate(crate::PackCandidate::new(pack_path))
+                .expect("verify FireRed AED pack"),
             selected_family: builtin_adapter_descriptor(
                 crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID,
             ),
@@ -1616,12 +1617,11 @@ mod tests {
         };
         plan_request_decoder_state(&mut request, None).expect("plan firered-aed decoder state");
 
-        let _services = crate::models::native_execution_services::install_native_execution_services(
-            &request.execution_services,
-        );
         let executor = FireRedAedGgmlExecutor::default();
-        let result = executor
-            .execute_view(&request)
+        let result =
+            with_test_cpu_candidate(&request.execution_services, &request.verified_pack, || {
+                executor.execute_view(&request)
+            })
             .expect("firered-aed transcribe");
         Some(result.transcription.text)
     }
