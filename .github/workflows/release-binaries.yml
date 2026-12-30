@@ -271,6 +271,11 @@ jobs:
           git config --global --add safe.directory '*'
 
       - uses: actions/checkout@v7
+        # The reviewed host surface hashes raw bytes, including in submodules.
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
         with:
           submodules: recursive
           ref: ${{ needs.select-matrix.outputs.source_digest }}

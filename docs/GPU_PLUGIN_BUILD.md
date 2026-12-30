@@ -81,8 +81,12 @@ not a v4 compatibility key. For Git-free snapshots, provide the original ggml
 commit via `OPENASR_GGML_REVISION_OVERRIDE` (40 lowercase hex digits).
 For source Docker builds, export it as shown in `compose.yaml` and use
 `--build-arg OPENASR_GGML_REVISION_OVERRIDE` with direct `docker build`.
-The Windows shared plugin builder checks `SCREENED_SURFACE` before CMake;
-review shared target selection before updating that pin for a new surface.
+The Windows shared plugin builder checks `SCREENED_SURFACE` before CMake.
+The digest uses raw file bytes. For manual host and plugin builds, use a fresh
+`git -c core.autocrlf=false clone --recurse-submodules <url>` so Git preserves
+LF in the ggml submodule, as in CI. Changing the setting after checkout does
+not rewrite existing CRLF files. Do not change the pin to bypass a checkout
+mismatch; review shared target selection before approving a new surface.
 
 The surface covers the ggml build roots, including GPU sources and build rules.
 Only known local CPU, Metal and disabled ET source extensions are excluded.
