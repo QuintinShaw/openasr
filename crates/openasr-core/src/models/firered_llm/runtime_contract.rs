@@ -36,9 +36,11 @@ use crate::models::firered_aed::runtime_contract::{
     FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY, FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY,
     FireRedAedExecutionMetadata,
 };
+use crate::models::oasr_metadata::{
+    required_u32_scalar as u32_key, required_usize_scalar as usize_key,
+};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_usize,
-    validate_bounded_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, validate_bounded_usize, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
@@ -132,19 +134,16 @@ pub(crate) struct FireRedLlmDecoderMetadata {
 pub(crate) fn parse_firered_llm_encoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedAedExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let encoder_n_layers = usize_key(FIRERED_ENCODER_N_LAYERS_KEY)?;
-    let d_model = usize_key(FIRERED_ENCODER_D_MODEL_KEY)?;
-    let n_heads = usize_key(FIRERED_ENCODER_N_HEADS_KEY)?;
-    let head_dim = usize_key(FIRERED_ENCODER_HEAD_DIM_KEY)?;
-    let encoder_ffn_dim = usize_key(FIRERED_ENCODER_FFN_DIM_KEY)?;
-    let conv_kernel = usize_key(FIRERED_ENCODER_CONV_KERNEL_KEY)?;
-    let subsample_channels = usize_key(FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY)?;
-    let subsample_out_dim = usize_key(FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY)?;
-    let feature_dim = usize_key(FIRERED_ENCODER_FEATURE_DIM_KEY)?;
-    let encoder_pe_len = usize_key(FIRERED_ENCODER_PE_LEN_KEY)?;
+    let encoder_n_layers = usize_key(metadata, FIRERED_ENCODER_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, FIRERED_ENCODER_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, FIRERED_ENCODER_N_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, FIRERED_ENCODER_HEAD_DIM_KEY)?;
+    let encoder_ffn_dim = usize_key(metadata, FIRERED_ENCODER_FFN_DIM_KEY)?;
+    let conv_kernel = usize_key(metadata, FIRERED_ENCODER_CONV_KERNEL_KEY)?;
+    let subsample_channels = usize_key(metadata, FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY)?;
+    let subsample_out_dim = usize_key(metadata, FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY)?;
+    let feature_dim = usize_key(metadata, FIRERED_ENCODER_FEATURE_DIM_KEY)?;
+    let encoder_pe_len = usize_key(metadata, FIRERED_ENCODER_PE_LEN_KEY)?;
 
     for (key, value) in [
         (FIRERED_ENCODER_N_LAYERS_KEY, encoder_n_layers),
@@ -311,11 +310,8 @@ pub(crate) fn parse_firered_llm_encoder_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_firered_llm_adapter_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedLlmAdapterMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let downsample_rate = usize_key(FIRERED_LLM_ADAPTER_DOWNSAMPLE_RATE_KEY)?;
-    let llm_dim = usize_key(FIRERED_LLM_ADAPTER_LLM_DIM_KEY)?;
+    let downsample_rate = usize_key(metadata, FIRERED_LLM_ADAPTER_DOWNSAMPLE_RATE_KEY)?;
+    let llm_dim = usize_key(metadata, FIRERED_LLM_ADAPTER_LLM_DIM_KEY)?;
     validate_positive_usize(downsample_rate, FIRERED_LLM_ADAPTER_DOWNSAMPLE_RATE_KEY)?;
     validate_positive_usize(llm_dim, FIRERED_LLM_ADAPTER_LLM_DIM_KEY)?;
     validate_bounded_usize(
@@ -337,24 +333,18 @@ pub(crate) fn parse_firered_llm_adapter_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_firered_llm_decoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedLlmDecoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        crate::models::runtime_contract::u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(FIRERED_LLM_LLM_N_LAYERS_KEY)?;
-    let d_model = usize_key(FIRERED_LLM_LLM_D_MODEL_KEY)?;
-    let n_heads = usize_key(FIRERED_LLM_LLM_N_HEADS_KEY)?;
-    let n_kv_heads = usize_key(FIRERED_LLM_LLM_N_KV_HEADS_KEY)?;
-    let head_dim = usize_key(FIRERED_LLM_LLM_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(FIRERED_LLM_LLM_FFN_DIM_KEY)?;
-    let vocab_size = usize_key(FIRERED_LLM_LLM_VOCAB_SIZE_KEY)?;
-    let max_positions = usize_key(FIRERED_LLM_LLM_MAX_POSITIONS_KEY)?;
-    let chatml_im_start_token_id = u32_key(FIRERED_LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
-    let chatml_im_end_token_id = u32_key(FIRERED_LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
-    let endoftext_token_id = u32_key(FIRERED_LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
-    let speech_token_id = u32_key(FIRERED_LLM_SPEECH_TOKEN_ID_KEY)?;
+    let n_layers = usize_key(metadata, FIRERED_LLM_LLM_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, FIRERED_LLM_LLM_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, FIRERED_LLM_LLM_N_HEADS_KEY)?;
+    let n_kv_heads = usize_key(metadata, FIRERED_LLM_LLM_N_KV_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, FIRERED_LLM_LLM_HEAD_DIM_KEY)?;
+    let ffn_dim = usize_key(metadata, FIRERED_LLM_LLM_FFN_DIM_KEY)?;
+    let vocab_size = usize_key(metadata, FIRERED_LLM_LLM_VOCAB_SIZE_KEY)?;
+    let max_positions = usize_key(metadata, FIRERED_LLM_LLM_MAX_POSITIONS_KEY)?;
+    let chatml_im_start_token_id = u32_key(metadata, FIRERED_LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
+    let chatml_im_end_token_id = u32_key(metadata, FIRERED_LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
+    let endoftext_token_id = u32_key(metadata, FIRERED_LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
+    let speech_token_id = u32_key(metadata, FIRERED_LLM_SPEECH_TOKEN_ID_KEY)?;
 
     for (key, value) in [
         (FIRERED_LLM_LLM_N_LAYERS_KEY, n_layers),

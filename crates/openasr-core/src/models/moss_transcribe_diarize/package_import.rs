@@ -230,20 +230,13 @@ pub fn convert_local_moss_transcribe_diarize_source_to_runtime_pack(
 
     let metadata =
         moss_td_runtime_gguf_metadata(&config, request, &tokens, &merges, audio_token_ids);
-    let verified = OasrPackWriter::write(
+    let (verified, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(MOSS_TD_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "moss-transcribe-diarize OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "moss-transcribe-diarize OASR",
+    )?;
     Ok(MossTdImportResult {
         output_path: request.output_root.clone(),
         verified_pack: verified,

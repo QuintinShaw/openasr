@@ -74,7 +74,10 @@ use crate::models::local_source_import::{
     pad_gpt2_bpe_vocab_tokens, parse_kaldi_cmvn_stats, read_source_json_file, tensor_element_count,
     validate_error, validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY,
+    TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY,
+};
 use crate::models::pack_quant::{
     PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
 };
@@ -88,10 +91,7 @@ const SOURCE_ENCODER_ADAPTER_SAFETENSORS: &str = "model.safetensors";
 const SOURCE_CMVN_TXT: &str = "cmvn.txt";
 const SOURCE_QWEN2_CONFIG_JSON: &str = "config.json";
 
-const TOKENIZER_GGML_MODEL_KEY: &str = "tokenizer.ggml.model";
 const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
-const TOKENIZER_GGML_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
-const TOKENIZER_GGML_MERGES_KEY: &str = "tokenizer.ggml.merges";
 const OPENASR_MODEL_ID_KEY: &str = "openasr.model.id";
 
 /// The `<speech>` placeholder token (`DEFAULT_SPEECH_TOKEN` upstream) is not
@@ -277,20 +277,13 @@ pub fn convert_local_firered_llm_source_to_runtime_pack(
         &tokens,
         &merges,
     );
-    let verified = OasrPackWriter::write(
+    let (verified, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(FIRERED_LLM_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "firered-llm OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "firered-llm OASR",
+    )?;
     Ok(FireRedLlmImportResult {
         output_path: request.output_root.clone(),
         verified_pack: verified,
@@ -889,188 +882,71 @@ fn firered_llm_runtime_gguf_metadata(
     tokens: &[String],
     merges: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    let put_str = |metadata: &mut BTreeMap<String, GgufWriteValue>, key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str(&mut metadata, OPENASR_MODEL_ID_KEY, &request.model_id);
-
-    let put_u32 = |metadata: &mut BTreeMap<String, GgufWriteValue>, key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    // Encoder: same key namespace `firered_aed::package_import` uses (the
-    // architecture is identical -- see this module's doc comment), so a
-    // future consumer can reuse `firered_aed::runtime_contract`'s parser
-    // verbatim on this family's encoder branch.
-    put_u32(
-        &mut metadata,
-        "firered.encoder.n_layers",
-        encoder.n_layers as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.d_model",
-        encoder.d_model as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.n_heads",
-        encoder.n_heads as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.head_dim",
-        encoder.head_dim as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.ffn_dim",
-        encoder.ffn_dim as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.conv_kernel",
-        encoder.conv_kernel as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.subsample_channels",
-        encoder.subsample_channels as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.subsample_out_dim",
-        encoder.subsample_out_dim as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.feature_dim",
-        encoder.feature_dim as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.encoder.pe_len",
-        encoder.pe_len as u32,
-    );
-    put_u32(&mut metadata, "firered.audio.sample_rate", SAMPLE_RATE_HZ);
-    put_u32(&mut metadata, "firered.audio.n_fft", FFT_SIZE as u32);
-    put_u32(
-        &mut metadata,
-        "firered.audio.frame_length_ms",
-        FRAME_LENGTH_MS,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.audio.frame_shift_ms",
-        FRAME_SHIFT_MS,
-    );
-    put_u32(
-        &mut metadata,
-        "firered.audio.n_mels",
-        encoder.feature_dim as u32,
-    );
-
-    // Adapter (2x frame-stacking projector: net new to this family).
-    put_u32(
-        &mut metadata,
-        "firered_llm.adapter.downsample_rate",
-        adapter.downsample_rate as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.adapter.llm_dim",
-        adapter.llm_dim as u32,
-    );
-
-    // LLM (LoRA-merged Qwen2-7B-Instruct decoder).
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.n_layers",
-        decoder.n_layers as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.d_model",
-        decoder.d_model as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.n_heads",
-        decoder.n_heads as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.n_kv_heads",
-        decoder.n_kv_heads as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.head_dim",
-        decoder.head_dim as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.ffn_dim",
-        decoder.ffn_dim as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.vocab_size",
-        decoder.vocab_size as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.max_positions",
-        decoder.max_positions as u32,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.chatml_im_start_token_id",
-        CHATML_IM_START_TOKEN_ID,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.chatml_im_end_token_id",
-        CHATML_IM_END_TOKEN_ID,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.endoftext_token_id",
-        ENDOFTEXT_TOKEN_ID,
-    );
-    put_u32(
-        &mut metadata,
-        "firered_llm.llm.speech_token_id",
-        SPEECH_TOKEN_ID,
-    );
-
-    put_str(
-        &mut metadata,
-        TOKENIZER_GGML_MODEL_KEY,
-        TOKENIZER_GGML_MODEL_VALUE_GPT2,
-    );
-    metadata.insert(
-        TOKENIZER_GGML_TOKENS_KEY.to_string(),
-        GgufWriteValue::StringArray(tokens.to_vec()),
-    );
-    metadata.insert(
-        TOKENIZER_GGML_MERGES_KEY.to_string(),
-        GgufWriteValue::StringArray(merges.to_vec()),
-    );
-
-    put_str(
-        &mut metadata,
-        "openasr.source.name",
-        "FireRedTeam/FireRedASR2-LLM",
-    );
-    put_str(&mut metadata, "openasr.license.name", "Apache-2.0");
-    put_str(
-        &mut metadata,
-        "openasr.license.source",
-        "https://huggingface.co/FireRedTeam/FireRedASR2-LLM",
-    );
-
-    metadata
+    OasrMetadataBuilder::new()
+        .str(OPENASR_MODEL_ID_KEY, &request.model_id)
+        // Encoder: same key namespace `firered_aed::package_import` uses (the
+        // architecture is identical -- see this module's doc comment), so a
+        // future consumer can reuse `firered_aed::runtime_contract`'s parser
+        // verbatim on this family's encoder branch.
+        .u32("firered.encoder.n_layers", encoder.n_layers as u32)
+        .u32("firered.encoder.d_model", encoder.d_model as u32)
+        .u32("firered.encoder.n_heads", encoder.n_heads as u32)
+        .u32("firered.encoder.head_dim", encoder.head_dim as u32)
+        .u32("firered.encoder.ffn_dim", encoder.ffn_dim as u32)
+        .u32("firered.encoder.conv_kernel", encoder.conv_kernel as u32)
+        .u32(
+            "firered.encoder.subsample_channels",
+            encoder.subsample_channels as u32,
+        )
+        .u32(
+            "firered.encoder.subsample_out_dim",
+            encoder.subsample_out_dim as u32,
+        )
+        .u32("firered.encoder.feature_dim", encoder.feature_dim as u32)
+        .u32("firered.encoder.pe_len", encoder.pe_len as u32)
+        .u32("firered.audio.sample_rate", SAMPLE_RATE_HZ)
+        .u32("firered.audio.n_fft", FFT_SIZE as u32)
+        .u32("firered.audio.frame_length_ms", FRAME_LENGTH_MS)
+        .u32("firered.audio.frame_shift_ms", FRAME_SHIFT_MS)
+        .u32("firered.audio.n_mels", encoder.feature_dim as u32)
+        // Adapter (2x frame-stacking projector: net new to this family).
+        .u32(
+            "firered_llm.adapter.downsample_rate",
+            adapter.downsample_rate as u32,
+        )
+        .u32("firered_llm.adapter.llm_dim", adapter.llm_dim as u32)
+        // LLM (LoRA-merged Qwen2-7B-Instruct decoder).
+        .u32("firered_llm.llm.n_layers", decoder.n_layers as u32)
+        .u32("firered_llm.llm.d_model", decoder.d_model as u32)
+        .u32("firered_llm.llm.n_heads", decoder.n_heads as u32)
+        .u32("firered_llm.llm.n_kv_heads", decoder.n_kv_heads as u32)
+        .u32("firered_llm.llm.head_dim", decoder.head_dim as u32)
+        .u32("firered_llm.llm.ffn_dim", decoder.ffn_dim as u32)
+        .u32("firered_llm.llm.vocab_size", decoder.vocab_size as u32)
+        .u32(
+            "firered_llm.llm.max_positions",
+            decoder.max_positions as u32,
+        )
+        .u32(
+            "firered_llm.llm.chatml_im_start_token_id",
+            CHATML_IM_START_TOKEN_ID,
+        )
+        .u32(
+            "firered_llm.llm.chatml_im_end_token_id",
+            CHATML_IM_END_TOKEN_ID,
+        )
+        .u32("firered_llm.llm.endoftext_token_id", ENDOFTEXT_TOKEN_ID)
+        .u32("firered_llm.llm.speech_token_id", SPEECH_TOKEN_ID)
+        .str(TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_MODEL_VALUE_GPT2)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, tokens)
+        .string_array(TOKENIZER_GGML_MERGES_KEY, merges)
+        .str("openasr.source.name", "FireRedTeam/FireRedASR2-LLM")
+        .str("openasr.license.name", "Apache-2.0")
+        .str(
+            "openasr.license.source",
+            "https://huggingface.co/FireRedTeam/FireRedASR2-LLM",
+        )
+        .build_family_metadata()
 }
 
 #[cfg(test)]
