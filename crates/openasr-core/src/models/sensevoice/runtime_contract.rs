@@ -7,12 +7,14 @@
 
 use crate::GgufTensorIndex;
 use crate::ggml_runtime::GgufMetadata;
+use crate::models::oasr_metadata::{
+    TOKENIZER_GGML_TOKENS_KEY, required_u32_scalar, required_usize_scalar,
+};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
-    validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
-    TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
+    TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape, require_tensor,
     validate_tensor_binding_descriptors,
 };
 
@@ -25,7 +27,6 @@ pub(crate) const SENSEVOICE_FSMN_KERNEL_KEY: &str = "sensevoice.fsmn_kernel";
 pub(crate) const SENSEVOICE_FEATURE_DIM_KEY: &str = "sensevoice.feature_dim";
 pub(crate) const SENSEVOICE_VOCAB_SIZE_KEY: &str = "sensevoice.vocab_size";
 pub(crate) const SENSEVOICE_CTC_BLANK_TOKEN_ID_KEY: &str = "ctc.blank_token_id";
-const SENSEVOICE_TOKENIZER_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 
 /// Rows the prompt-embedding table must have at minimum: the prompt builder
 /// addresses indices 0..=15 (`auto`, event/emotion queries, the six language
@@ -84,9 +85,7 @@ fn invalid_tensor_shape(
 pub(crate) fn parse_sensevoice_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<SenseVoiceExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key);
     let n_layers = usize_key(SENSEVOICE_N_LAYERS_KEY)?;
     let tp_layers = usize_key(SENSEVOICE_TP_LAYERS_KEY)?;
     let d_model = usize_key(SENSEVOICE_D_MODEL_KEY)?;
@@ -95,10 +94,7 @@ pub(crate) fn parse_sensevoice_execution_metadata<M: ScalarMetadataView>(
     let fsmn_kernel = usize_key(SENSEVOICE_FSMN_KERNEL_KEY)?;
     let feature_dim = usize_key(SENSEVOICE_FEATURE_DIM_KEY)?;
     let vocab_size = usize_key(SENSEVOICE_VOCAB_SIZE_KEY)?;
-    let blank_token_id = u64_to_u32(
-        required_u64_scalar(metadata, SENSEVOICE_CTC_BLANK_TOKEN_ID_KEY)?,
-        SENSEVOICE_CTC_BLANK_TOKEN_ID_KEY,
-    )?;
+    let blank_token_id = required_u32_scalar(metadata, SENSEVOICE_CTC_BLANK_TOKEN_ID_KEY)?;
 
     for (key, value) in [
         (SENSEVOICE_N_LAYERS_KEY, n_layers),
@@ -356,29 +352,15 @@ pub(crate) fn validate_sensevoice_runtime_tensors_with_index(
         missing_required_tensor,
         invalid_tensor_shape,
     )?;
-    // The prompt table must hold every index the prompt builder can address
-    // (the binding batch above only pins the row width).
-    let embed = index.get("embed.prompt.weight").ok_or_else(|| {
-        SenseVoiceRuntimeContractError::MissingRequiredTensor {
-            name: "embed.prompt.weight".to_string(),
-        }
-    })?;
-    let rows_ok = embed.dims.len() == 2 && {
-        let lhs = embed.dims[0] as usize;
-        let rhs = embed.dims[1] as usize;
-        let has_feature_dim = lhs == metadata.feature_dim || rhs == metadata.feature_dim;
-        // Rows are the dim that is not the row width; a square table keeps
-        // either dim.
-        let rows = if lhs == metadata.feature_dim && rhs != metadata.feature_dim {
-            rhs
-        } else if rhs == metadata.feature_dim && lhs != metadata.feature_dim {
-            lhs
-        } else {
-            lhs.max(rhs)
-        };
-        has_feature_dim && rows >= SENSEVOICE_PROMPT_EMBED_MIN_ROWS
+    // The binding batch already pinned rank and row width, in either order.
+    // Check row coverage afterwards so binding errors still take precedence.
+    let embed = require_tensor(index, "embed.prompt.weight", missing_required_tensor)?;
+    let rows = if embed.dims[0] as usize == metadata.feature_dim {
+        embed.dims[1] as usize
+    } else {
+        embed.dims[0] as usize
     };
-    if !rows_ok {
+    if rows < SENSEVOICE_PROMPT_EMBED_MIN_ROWS {
         return Err(invalid_tensor_shape(
             "embed.prompt.weight",
             &embed.dims,
@@ -398,20 +380,20 @@ pub(crate) fn validate_sensevoice_tokenizer_contract(
     metadata: &GgufMetadata,
     vocab_size: usize,
 ) -> Result<(), MetadataContractError> {
-    let tokens = metadata
-        .get_string_array(SENSEVOICE_TOKENIZER_TOKENS_KEY)
-        .ok_or(MetadataContractError::MissingRequiredKey {
-            key: SENSEVOICE_TOKENIZER_TOKENS_KEY,
-        })?;
+    let tokens = metadata.get_string_array(TOKENIZER_GGML_TOKENS_KEY).ok_or(
+        MetadataContractError::MissingRequiredKey {
+            key: TOKENIZER_GGML_TOKENS_KEY,
+        },
+    )?;
     if tokens.is_empty() {
         return Err(MetadataContractError::InvalidValue {
-            key: SENSEVOICE_TOKENIZER_TOKENS_KEY,
+            key: TOKENIZER_GGML_TOKENS_KEY,
             reason: "tokenizer vocab is empty".to_string(),
         });
     }
     if tokens.len() != vocab_size {
         return Err(MetadataContractError::InvalidValue {
-            key: SENSEVOICE_TOKENIZER_TOKENS_KEY,
+            key: TOKENIZER_GGML_TOKENS_KEY,
             reason: format!(
                 "tokenizer vocab has {} pieces but {SENSEVOICE_VOCAB_SIZE_KEY} declares vocab_size {vocab_size}",
                 tokens.len()
@@ -671,22 +653,45 @@ mod tests {
     }
 
     #[test]
-    fn rejects_prompt_embed_with_too_few_rows() {
+    fn rejects_prompt_embed_with_too_few_rows_in_either_orientation() {
         let file = tempfile::NamedTempFile::new().expect("temp file");
-        let spec = crate::testing::TinyGgufFixtureSpec::sensevoice_oasr_v1_runtime_ready(
-            "sensevoice-runtime-fixture",
-        )
-        .with_tensor_shape("embed.prompt.weight", [28_u64, 8_u64]);
+        for dims in [[28_u64, 8], [8, 28]] {
+            let spec =
+                TinyGgufFixtureSpec::sensevoice_oasr_v1_runtime_ready("sensevoice-runtime-fixture")
+                    .with_tensor_shape("embed.prompt.weight", dims);
+            crate::testing::write_tiny_gguf_runtime_source(file.path(), &spec).expect("write");
+
+            let index = crate::read_gguf_tensor_index(file.path()).expect("read tensor index");
+            let metadata =
+                parse_sensevoice_execution_metadata(&spec.metadata).expect("metadata must parse");
+            let error = validate_sensevoice_runtime_tensors_with_index(&index, metadata)
+                .expect_err("short prompt table must fail closed");
+            assert_eq!(
+                error,
+                invalid_tensor_shape(
+                    "embed.prompt.weight",
+                    &dims,
+                    "prompt embedding table must have at least 16 rows of feature_dim 28".into(),
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn later_missing_binding_precedes_short_prompt_embed() {
+        let file = tempfile::NamedTempFile::new().expect("temp file");
+        let spec =
+            TinyGgufFixtureSpec::sensevoice_oasr_v1_runtime_ready("sensevoice-runtime-fixture")
+                .with_tensor_shape("embed.prompt.weight", [28_u64, 8])
+                .without_tensor("frontend.cmvn.inv_stddev");
         crate::testing::write_tiny_gguf_runtime_source(file.path(), &spec).expect("write");
 
         let index = crate::read_gguf_tensor_index(file.path()).expect("read tensor index");
         let metadata =
             parse_sensevoice_execution_metadata(&spec.metadata).expect("metadata must parse");
-        let error = validate_sensevoice_runtime_tensors_with_index(&index, metadata)
-            .expect_err("short prompt table must fail closed");
-        assert!(
-            matches!(error, SenseVoiceRuntimeContractError::InvalidTensorShape { ref name, .. } if name == "embed.prompt.weight"),
-            "unexpected error: {error}"
+        assert_eq!(
+            validate_sensevoice_runtime_tensors_with_index(&index, metadata),
+            Err(missing_required_tensor("frontend.cmvn.inv_stddev")),
         );
     }
 

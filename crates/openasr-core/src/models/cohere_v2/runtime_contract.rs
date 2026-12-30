@@ -4,34 +4,39 @@
 //! SwiGLU, RoPE, GQA, and tied input/output embeddings, rather than v1's
 //! LayerNorm, absolute positions, and independent output head.
 
-use crate::models::tensor_binding::render_shape;
 use std::collections::BTreeSet;
 
 use thiserror::Error;
 
 use super::package_import::TENSOR_QUANTIZATION_CONTRACT;
-use crate::arch::GENERAL_ARCHITECTURE_KEY;
+use crate::arch::hparams::{
+    COHERE_V2_ARCHITECTURE_VALUE, COHERE_V2_AUDIO_HOP_LENGTH_KEY, COHERE_V2_AUDIO_MELS_COUNT_KEY,
+    COHERE_V2_AUDIO_N_FFT_KEY, COHERE_V2_AUDIO_SAMPLE_RATE_KEY, COHERE_V2_AUDIO_WIN_LENGTH_KEY,
+    COHERE_V2_DECODER_BOS_TOKEN_ID_KEY, COHERE_V2_DECODER_D_MODEL_KEY,
+    COHERE_V2_DECODER_EOS_TOKEN_ID_KEY, COHERE_V2_DECODER_FFN_DIM_KEY,
+    COHERE_V2_DECODER_HEAD_DIM_KEY, COHERE_V2_DECODER_HEADS_KEY, COHERE_V2_DECODER_KV_HEADS_KEY,
+    COHERE_V2_DECODER_LAYERS_KEY, COHERE_V2_DECODER_MAX_CONTEXT_KEY,
+    COHERE_V2_DECODER_PAD_TOKEN_ID_KEY, COHERE_V2_DECODER_START_TOKEN_ID_KEY,
+    COHERE_V2_ENCODER_CONV_KERNEL_KEY, COHERE_V2_ENCODER_D_MODEL_KEY,
+    COHERE_V2_ENCODER_FFN_DIM_KEY, COHERE_V2_ENCODER_HEAD_DIM_KEY, COHERE_V2_ENCODER_HEADS_KEY,
+    COHERE_V2_ENCODER_LAYERS_KEY, COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY,
+    COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY, COHERE_V2_VOCAB_SIZE_KEY,
+};
+use crate::arch::{COHERE_V2_GGML_ARCHITECTURE_ID, GENERAL_ARCHITECTURE_KEY};
+use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW};
 use crate::ggml_runtime::GgufWriteTensorType;
-use crate::models::oasr_metadata::{TOKENIZER_GGML_TOKENS_KEY, required_metadata_string_array};
+use crate::models::oasr_metadata::{
+    TOKENIZER_GGML_TOKENS_KEY, required_metadata_string_array, required_u32_scalar,
+    required_usize_scalar,
+};
 use crate::models::pack_quant::PackQuant;
 use crate::models::runtime_contract::{
     MetadataContractError, ScalarMetadataView, optional_u64_scalar, required_string_scalar,
-    required_u64_scalar, u64_to_u32, u64_to_usize, validate_bounded_usize, validate_positive_usize,
+    validate_bounded_usize, validate_positive_usize,
 };
+use crate::models::tensor_binding::{render_shape, validate_named_tensors};
 use crate::{GgufTensorIndex, GgufTensorMetadata};
 
-pub(crate) const COHERE_V2_ARCHITECTURE_VALUE: &str = "cohere_asr_v2";
-pub(crate) const COHERE_V2_VOCAB_SIZE_KEY: &str = "cohere_v2.vocab_size";
-pub(crate) const COHERE_V2_ENCODER_LAYERS_KEY: &str = "cohere_v2.encoder.n_layers";
-pub(crate) const COHERE_V2_ENCODER_D_MODEL_KEY: &str = "cohere_v2.encoder.d_model";
-pub(crate) const COHERE_V2_ENCODER_HEADS_KEY: &str = "cohere_v2.encoder.n_heads";
-pub(crate) const COHERE_V2_ENCODER_HEAD_DIM_KEY: &str = "cohere_v2.encoder.head_dim";
-pub(crate) const COHERE_V2_ENCODER_FFN_DIM_KEY: &str = "cohere_v2.encoder.ffn_dim";
-pub(crate) const COHERE_V2_ENCODER_CONV_KERNEL_KEY: &str = "cohere_v2.encoder.conv_kernel";
-pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY: &str =
-    "cohere_v2.encoder.subsampling_channels";
-pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY: &str =
-    "cohere_v2.encoder.subsampling_factor";
 /// Optional layout marker emitted by the current importer. Its absence selects
 /// the legacy projection layout so already-installed packs remain loadable.
 pub(crate) const COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY: &str =
@@ -40,22 +45,6 @@ pub(crate) const COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY: &str =
 /// fp16 pointwise tensors, so existing packs remain loadable.
 pub(crate) const COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY: &str =
     "cohere_v2.compact_conformer_pointwise_layout_version";
-pub(crate) const COHERE_V2_DECODER_LAYERS_KEY: &str = "cohere_v2.decoder.n_layers";
-pub(crate) const COHERE_V2_DECODER_D_MODEL_KEY: &str = "cohere_v2.decoder.d_model";
-pub(crate) const COHERE_V2_DECODER_HEADS_KEY: &str = "cohere_v2.decoder.n_heads";
-pub(crate) const COHERE_V2_DECODER_KV_HEADS_KEY: &str = "cohere_v2.decoder.n_kv_heads";
-pub(crate) const COHERE_V2_DECODER_HEAD_DIM_KEY: &str = "cohere_v2.decoder.head_dim";
-pub(crate) const COHERE_V2_DECODER_FFN_DIM_KEY: &str = "cohere_v2.decoder.ffn_dim";
-pub(crate) const COHERE_V2_DECODER_MAX_CONTEXT_KEY: &str = "cohere_v2.decoder.max_ctx";
-pub(crate) const COHERE_V2_DECODER_START_TOKEN_ID_KEY: &str = "cohere_v2.decoder.start_token_id";
-pub(crate) const COHERE_V2_DECODER_BOS_TOKEN_ID_KEY: &str = "cohere_v2.decoder.bos_token_id";
-pub(crate) const COHERE_V2_DECODER_EOS_TOKEN_ID_KEY: &str = "cohere_v2.decoder.eos_token_id";
-pub(crate) const COHERE_V2_DECODER_PAD_TOKEN_ID_KEY: &str = "cohere_v2.decoder.pad_token_id";
-pub(crate) const COHERE_V2_AUDIO_SAMPLE_RATE_KEY: &str = "cohere_v2.audio.sample_rate";
-pub(crate) const COHERE_V2_AUDIO_MELS_COUNT_KEY: &str = "cohere_v2.audio.n_mels";
-pub(crate) const COHERE_V2_AUDIO_N_FFT_KEY: &str = "cohere_v2.audio.n_fft";
-pub(crate) const COHERE_V2_AUDIO_HOP_LENGTH_KEY: &str = "cohere_v2.audio.hop_length";
-pub(crate) const COHERE_V2_AUDIO_WIN_LENGTH_KEY: &str = "cohere_v2.audio.win_length";
 
 const MAX_LAYERS: usize = 512;
 const MAX_D_MODEL: usize = 65_536;
@@ -229,11 +218,13 @@ pub(crate) fn parse_cohere_v2_execution_metadata<M: ScalarMetadataView>(
     let decoder_ffn_dim = required_usize(metadata, COHERE_V2_DECODER_FFN_DIM_KEY, MAX_FFN_DIM)?;
     let decoder_max_context =
         required_usize(metadata, COHERE_V2_DECODER_MAX_CONTEXT_KEY, MAX_CONTEXT)?;
-    let decoder_start_token_id = required_u32(metadata, COHERE_V2_DECODER_START_TOKEN_ID_KEY)?;
-    let decoder_bos_token_id = required_u32(metadata, COHERE_V2_DECODER_BOS_TOKEN_ID_KEY)?;
-    let decoder_eos_token_id = required_u32(metadata, COHERE_V2_DECODER_EOS_TOKEN_ID_KEY)?;
-    let decoder_pad_token_id = required_u32(metadata, COHERE_V2_DECODER_PAD_TOKEN_ID_KEY)?;
-    let sample_rate_hz = required_u32(metadata, COHERE_V2_AUDIO_SAMPLE_RATE_KEY)?;
+    let required_u32 =
+        |key| required_u32_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let decoder_start_token_id = required_u32(COHERE_V2_DECODER_START_TOKEN_ID_KEY)?;
+    let decoder_bos_token_id = required_u32(COHERE_V2_DECODER_BOS_TOKEN_ID_KEY)?;
+    let decoder_eos_token_id = required_u32(COHERE_V2_DECODER_EOS_TOKEN_ID_KEY)?;
+    let decoder_pad_token_id = required_u32(COHERE_V2_DECODER_PAD_TOKEN_ID_KEY)?;
+    let sample_rate_hz = required_u32(COHERE_V2_AUDIO_SAMPLE_RATE_KEY)?;
     let n_mels = required_usize(metadata, COHERE_V2_AUDIO_MELS_COUNT_KEY, MAX_MELS)?;
     let n_fft = required_usize(metadata, COHERE_V2_AUDIO_N_FFT_KEY, MAX_D_MODEL)?;
     let hop_length = required_usize(metadata, COHERE_V2_AUDIO_HOP_LENGTH_KEY, MAX_D_MODEL)?;
@@ -371,21 +362,26 @@ pub(crate) fn validate_cohere_v2_runtime_tensors_with_index(
     index: &GgufTensorIndex,
     metadata: CohereV2ExecutionMetadata,
 ) -> Result<(), CohereV2RuntimeContractError> {
-    for expected in required_tensors(metadata, pre_out_width(metadata)?) {
-        let tensor = index.get(&expected.name).ok_or_else(|| {
-            CohereV2RuntimeContractError::MissingRequiredTensor {
-                name: expected.name.clone(),
+    let required = required_tensors(metadata, pre_out_width(metadata)?);
+    validate_named_tensors(
+        index,
+        required
+            .iter()
+            .map(|expected| (expected.name.as_str(), expected)),
+        |name| CohereV2RuntimeContractError::MissingRequiredTensor {
+            name: name.to_string(),
+        },
+        |tensor, expected| {
+            if tensor.dims != expected.dims {
+                return Err(CohereV2RuntimeContractError::InvalidTensorShape {
+                    name: expected.name.clone(),
+                    shape: render_shape(&tensor.dims),
+                    reason: format!("expected {}", render_shape(&expected.dims)),
+                });
             }
-        })?;
-        if tensor.dims != expected.dims {
-            return Err(CohereV2RuntimeContractError::InvalidTensorShape {
-                name: expected.name,
-                shape: render_shape(&tensor.dims),
-                reason: format!("expected {}", render_shape(&expected.dims)),
-            });
-        }
-        validate_type(tensor, expected.ty)?;
-    }
+            validate_type(tensor, expected.ty)
+        },
+    )?;
     if metadata.fused_projections {
         for name in redundant_legacy_tensors(metadata) {
             if index.get(&name).is_some() {
@@ -421,9 +417,9 @@ fn required_tensors(m: CohereV2ExecutionMetadata, pre: usize) -> Vec<RequiredTen
     );
     let kv = (m.decoder_kv_heads * m.decoder_head_dim) as u64;
     let mut out = vec![
-        tensor("fe.window", vec![m.win_length as u64], TensorTypeRule::F32),
+        tensor(FE_WINDOW, vec![m.win_length as u64], TensorTypeRule::F32),
         tensor(
-            "fe.mel_fb",
+            FE_MEL_FB,
             vec![(m.n_fft / 2 + 1) as u64, m.n_mels as u64],
             TensorTypeRule::F32,
         ),
@@ -758,24 +754,10 @@ fn required_usize<M: ScalarMetadataView>(
     key: &'static str,
     max: usize,
 ) -> Result<usize, CohereV2RuntimeContractError> {
-    let value = u64_to_usize(
-        required_u64_scalar(m, key).map_err(map_metadata_contract_error)?,
-        key,
-    )
-    .map_err(map_metadata_contract_error)?;
+    let value = required_usize_scalar(m, key).map_err(map_metadata_contract_error)?;
     validate_positive_usize(value, key).map_err(map_metadata_contract_error)?;
     validate_bounded_usize(value, key, max).map_err(map_metadata_contract_error)?;
     Ok(value)
-}
-fn required_u32<M: ScalarMetadataView>(
-    m: &M,
-    key: &'static str,
-) -> Result<u32, CohereV2RuntimeContractError> {
-    u64_to_u32(
-        required_u64_scalar(m, key).map_err(map_metadata_contract_error)?,
-        key,
-    )
-    .map_err(map_metadata_contract_error)
 }
 fn invalid<T>(key: &'static str, reason: &str) -> Result<T, CohereV2RuntimeContractError> {
     Err(CohereV2RuntimeContractError::InvalidMetadataValue {
@@ -799,18 +781,27 @@ pub(crate) fn validate_runtime_pack_contract(
     preflight: &crate::GgufRuntimeSourcePreflight,
 ) -> Result<(), String> {
     let m = parse_cohere_v2_execution_metadata(preflight.metadata()).map_err(|e| {
-        crate::models::runtime_pack_contract::metadata_validation_error("cohere-transcribe-v2", e)
+        crate::models::runtime_pack_contract::metadata_validation_error(
+            COHERE_V2_GGML_ARCHITECTURE_ID,
+            e,
+        )
     })?;
     let tokens = required_metadata_string_array(
         preflight.metadata(),
         TOKENIZER_GGML_TOKENS_KEY,
-        "cohere-transcribe-v2",
+        COHERE_V2_GGML_ARCHITECTURE_ID,
     )
     .map_err(|e| {
-        crate::models::runtime_pack_contract::metadata_validation_error("cohere-transcribe-v2", e)
+        crate::models::runtime_pack_contract::metadata_validation_error(
+            COHERE_V2_GGML_ARCHITECTURE_ID,
+            e,
+        )
     })?;
     validate_official_tokenizer_entries(tokens, m).map_err(|e| {
-        crate::models::runtime_pack_contract::metadata_validation_error("cohere-transcribe-v2", e)
+        crate::models::runtime_pack_contract::metadata_validation_error(
+            COHERE_V2_GGML_ARCHITECTURE_ID,
+            e,
+        )
     })?;
     validate_cohere_v2_runtime_tensors_with_index(preflight.tensor_index(), m)
         .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
@@ -1163,6 +1154,30 @@ mod tests {
         tensor.ggml_type = GgufWriteTensorType::Q4_K.ggml_type();
         let legacy_index = GgufTensorIndex::from_snapshot(legacy_snapshot).unwrap();
         assert!(validate_cohere_v2_runtime_tensors_with_index(&legacy_index, legacy).is_err());
+    }
+
+    #[test]
+    fn rejects_literal_shape_before_dtype_and_later_missing_tensor() {
+        let m = parse_cohere_v2_execution_metadata(&metadata()).unwrap();
+        let mut snapshot = index(m).to_snapshot();
+        snapshot.tensors.retain(|tensor| tensor.name != FE_MEL_FB);
+        let window = snapshot
+            .tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == FE_WINDOW)
+            .unwrap();
+        window.dims.insert(0, 1);
+        window.type_name = "f16".to_owned();
+        window.ggml_type = GgufWriteTensorType::F16.ggml_type();
+        let invalid = GgufTensorIndex::from_snapshot(snapshot).unwrap();
+        assert_eq!(
+            validate_cohere_v2_runtime_tensors_with_index(&invalid, m),
+            Err(CohereV2RuntimeContractError::InvalidTensorShape {
+                name: FE_WINDOW.to_owned(),
+                shape: "[1, 400]".to_owned(),
+                reason: "expected [400]".to_owned(),
+            }),
+        );
     }
 
     #[test]

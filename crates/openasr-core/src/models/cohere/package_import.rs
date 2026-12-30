@@ -6,17 +6,16 @@ use serde::Deserialize;
 use crate::VerifiedPack;
 use crate::arch::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID;
 use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW};
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteValue};
 use crate::models::cohere::runtime_contract;
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, compose_model_id,
-    decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    read_source_json_file, split_layer_index, tensor_element_count, validate_error,
-    validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, compose_model_id, read_source_json_file,
+    split_layer_index, validate_error, validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrMetadataBuilder, OasrPackWriter, PackEnvelope};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MODEL_KEY,
+    TOKENIZER_GGML_TOKENS_KEY, encode_count_checked_tensor,
+};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use super::tensor_names::{
@@ -29,9 +28,7 @@ const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_GENERATION_CONFIG_JSON: &str = "generation_config.json";
 const SOURCE_TOKENIZER_JSON: &str = "tokenizer.json";
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
-const TOKENIZER_GGML_MODEL_KEY: &str = "tokenizer.ggml.model";
 const TOKENIZER_GGML_MODEL_VALUE_LLAMA: &str = "llama";
-const TOKENIZER_GGML_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 const OPENASR_MODEL_ID_KEY: &str = "openasr.model.id";
 
 pub type CohereLocalSourceError = LocalSourceImportError;
@@ -144,23 +141,16 @@ pub fn convert_local_cohere_source_to_runtime_pack(
     let metadata =
         cohere_runtime_gguf_metadata(&metadata_fields, request, &model_id, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "Cohere local-source GGUF writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "Cohere local-source GGUF",
+    )?;
     Ok(CohereLocalSourceImportRuntimeResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         model_id,
         tensor_count,
     })
@@ -190,72 +180,15 @@ fn build_cohere_runtime_tensors(
                 force_f32,
                 quantization,
             );
-            let write_tensor = match tensor_type {
-                Some(qtype) => {
-                    let values =
-                        decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                    let expected = tensor_element_count(&tensor.name, &target_dims)?;
-                    if values.len() != expected {
-                        return Err(validate_error(format!(
-                            "Cohere tensor '{}' decoded {} values but expected {} for dims {:?}",
-                            tensor.name,
-                            values.len(),
-                            expected,
-                            target_dims
-                        )));
-                    }
-                    let quantized =
-                        quantize_f32_to_ggml_tensor_data(qtype, &target_dims, &values).map_err(
-                            |error| {
-                                validate_error(format!(
-                                    "Cohere quantization failed for tensor '{}' -> '{}' ({qtype:?}): {error}",
-                                    tensor.name, target_name
-                                ))
-                            },
-                        )?;
-                    GgufWriteTensor {
-                        name: target_name,
-                        dims: target_dims,
-                        tensor_type: qtype,
-                        data: quantized,
-                    }
-                }
-                None if force_f32 => {
-                    let values =
-                        decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                    let expected = tensor_element_count(&tensor.name, &target_dims)?;
-                    if values.len() != expected {
-                        return Err(validate_error(format!(
-                            "Cohere tensor '{}' decoded {} values but expected {} for dims {:?}",
-                            tensor.name,
-                            values.len(),
-                            expected,
-                            target_dims
-                        )));
-                    }
-                    let mut bytes = Vec::with_capacity(values.len() * 4);
-                    for value in values {
-                        bytes.extend_from_slice(&value.to_le_bytes());
-                    }
-                    GgufWriteTensor {
-                        name: target_name,
-                        dims: target_dims,
-                        tensor_type: GgufWriteTensorType::F32,
-                        data: bytes,
-                    }
-                }
-                None => {
-                    let bits =
-                        decode_safetensors_payload_as_f16_bits(&tensor.name, &tensor.dtype, data)?;
-                    GgufWriteTensor {
-                        name: target_name,
-                        dims: target_dims,
-                        tensor_type: GgufWriteTensorType::F16,
-                        data: encode_f16_bits_le(bits),
-                    }
-                }
-            };
-            out.push(write_tensor);
+            out.push(encode_count_checked_tensor(
+                "Cohere",
+                tensor,
+                data,
+                target_name,
+                target_dims,
+                tensor_type,
+                force_f32,
+            )?);
         }
     }
     Ok(out)
@@ -826,6 +759,46 @@ mod tests {
             n_fft: 400,
             hop_length: 160,
             win_length: 400,
+        }
+    }
+
+    #[test]
+    fn tensor_import_rejects_non_finite_f16_when_writing_f32_or_quantizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOURCE_MODEL_SAFETENSORS);
+        for (name, shape, count, quant) in [
+            (
+                "preprocessor.featurizer.window",
+                vec![1],
+                1,
+                PackQuant::Fp16,
+            ),
+            (
+                "encoder.pre_encode.out.weight",
+                vec![2, 32],
+                64,
+                PackQuant::Q8_0,
+            ),
+        ] {
+            let header = serde_json::to_vec(&BTreeMap::from([(
+                name,
+                serde_json::json!({"dtype": "F16", "shape": shape, "data_offsets": [0, 2 * count]}),
+            )]))
+            .unwrap();
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&header);
+            bytes.resize(bytes.len() + 2 * count, 0);
+            for bits in [0x7e00u16, 0x7c00, 0xfc00] {
+                let last_value = bytes.len() - 2;
+                bytes[last_value..].copy_from_slice(&bits.to_le_bytes());
+                std::fs::write(&path, &bytes).unwrap();
+                let source = SafetensorsFile::open(&path).unwrap();
+                assert!(matches!(
+                    build_cohere_runtime_tensors(&source, quant),
+                    Err(LocalSourceImportError::Validate(message))
+                        if message == format!("safetensors tensor '{name}' contains non-finite F16 value")
+                ));
+            }
         }
     }
 

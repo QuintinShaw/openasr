@@ -50,13 +50,25 @@ use crate::models::local_source_import::{
     encode_mapped_tensor, f32_tensor, parse_kaldi_cmvn_stats, validate_error,
     validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
+};
 use crate::models::pack_quant::{
     PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
 };
 
 use super::firered_encoder_support::frontend::{
     FFT_SIZE, FRAME_LENGTH_MS, FRAME_SHIFT_MS, MEL_LOW_HZ, SAMPLE_RATE_HZ,
+};
+use super::runtime_contract::{
+    FIRERED_AUDIO_FRAME_LENGTH_MS_KEY, FIRERED_AUDIO_FRAME_SHIFT_MS_KEY, FIRERED_AUDIO_N_FFT_KEY,
+    FIRERED_AUDIO_N_MELS_KEY, FIRERED_AUDIO_SAMPLE_RATE_KEY, FIRERED_DECODER_FFN_DIM_KEY,
+    FIRERED_DECODER_N_LAYERS_KEY, FIRERED_DECODER_PE_LEN_KEY, FIRERED_ENCODER_CONV_KERNEL_KEY,
+    FIRERED_ENCODER_D_MODEL_KEY, FIRERED_ENCODER_FEATURE_DIM_KEY, FIRERED_ENCODER_FFN_DIM_KEY,
+    FIRERED_ENCODER_HEAD_DIM_KEY, FIRERED_ENCODER_N_HEADS_KEY, FIRERED_ENCODER_N_LAYERS_KEY,
+    FIRERED_ENCODER_PE_LEN_KEY, FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY,
+    FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY, FIRERED_EOS_TOKEN_ID_KEY, FIRERED_PAD_TOKEN_ID_KEY,
+    FIRERED_SOS_TOKEN_ID_KEY, FIRERED_VOCAB_SIZE_KEY,
 };
 
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
@@ -137,23 +149,16 @@ pub fn convert_local_firered_aed_source_to_runtime_pack(
     ));
 
     let metadata = firered_runtime_gguf_metadata(&hparams, request, &vocab_tokens);
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(FIRERED_AED_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "firered-aed OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "firered-aed OASR",
+    )?;
     Ok(FireRedAedImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         vocab_size: vocab_tokens.len(),
     })
@@ -584,50 +589,45 @@ fn firered_runtime_gguf_metadata(
     request: &FireRedAedImportRequest,
     vocab_tokens: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32("firered.encoder.n_layers", hparams.encoder_n_layers as u32);
-    put_u32("firered.encoder.d_model", hparams.d_model as u32);
-    put_u32("firered.encoder.n_heads", hparams.n_heads as u32);
-    put_u32("firered.encoder.head_dim", hparams.head_dim as u32);
-    put_u32("firered.encoder.ffn_dim", hparams.encoder_ffn_dim as u32);
-    put_u32("firered.encoder.conv_kernel", hparams.conv_kernel as u32);
-    put_u32(
-        "firered.encoder.subsample_channels",
-        hparams.subsample_channels as u32,
-    );
-    put_u32(
-        "firered.encoder.subsample_out_dim",
-        hparams.subsample_out_dim as u32,
-    );
-    put_u32("firered.encoder.feature_dim", hparams.feature_dim as u32);
-    put_u32("firered.encoder.pe_len", hparams.encoder_pe_len as u32);
-    put_u32("firered.decoder.n_layers", hparams.decoder_n_layers as u32);
-    put_u32("firered.decoder.ffn_dim", hparams.decoder_ffn_dim as u32);
-    put_u32("firered.decoder.pe_len", hparams.decoder_pe_len as u32);
-    put_u32("firered.vocab_size", hparams.vocab_size as u32);
-    put_u32("firered.sos_token_id", hparams.sos_token_id);
-    put_u32("firered.eos_token_id", hparams.eos_token_id);
-    put_u32("firered.pad_token_id", hparams.pad_token_id);
-    // fbank frontend contract.
-    put_u32("firered.audio.sample_rate", SAMPLE_RATE_HZ);
-    put_u32("firered.audio.n_fft", FFT_SIZE as u32);
-    put_u32("firered.audio.frame_length_ms", FRAME_LENGTH_MS);
-    put_u32("firered.audio.frame_shift_ms", FRAME_SHIFT_MS);
-    put_u32("firered.audio.n_mels", hparams.feature_dim as u32);
-
-    metadata.insert(
-        TOKENIZER_GGML_TOKENS_KEY.to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .u32(
+            FIRERED_ENCODER_N_LAYERS_KEY,
+            hparams.encoder_n_layers as u32,
+        )
+        .u32(FIRERED_ENCODER_D_MODEL_KEY, hparams.d_model as u32)
+        .u32(FIRERED_ENCODER_N_HEADS_KEY, hparams.n_heads as u32)
+        .u32(FIRERED_ENCODER_HEAD_DIM_KEY, hparams.head_dim as u32)
+        .u32(FIRERED_ENCODER_FFN_DIM_KEY, hparams.encoder_ffn_dim as u32)
+        .u32(FIRERED_ENCODER_CONV_KERNEL_KEY, hparams.conv_kernel as u32)
+        .u32(
+            FIRERED_ENCODER_SUBSAMPLE_CHANNELS_KEY,
+            hparams.subsample_channels as u32,
+        )
+        .u32(
+            FIRERED_ENCODER_SUBSAMPLE_OUT_DIM_KEY,
+            hparams.subsample_out_dim as u32,
+        )
+        .u32(FIRERED_ENCODER_FEATURE_DIM_KEY, hparams.feature_dim as u32)
+        .u32(FIRERED_ENCODER_PE_LEN_KEY, hparams.encoder_pe_len as u32)
+        .u32(
+            FIRERED_DECODER_N_LAYERS_KEY,
+            hparams.decoder_n_layers as u32,
+        )
+        .u32(FIRERED_DECODER_FFN_DIM_KEY, hparams.decoder_ffn_dim as u32)
+        .u32(FIRERED_DECODER_PE_LEN_KEY, hparams.decoder_pe_len as u32)
+        .u32(FIRERED_VOCAB_SIZE_KEY, hparams.vocab_size as u32)
+        .u32(FIRERED_SOS_TOKEN_ID_KEY, hparams.sos_token_id)
+        .u32(FIRERED_EOS_TOKEN_ID_KEY, hparams.eos_token_id)
+        .u32(FIRERED_PAD_TOKEN_ID_KEY, hparams.pad_token_id)
+        // fbank frontend contract.
+        .u32(FIRERED_AUDIO_SAMPLE_RATE_KEY, SAMPLE_RATE_HZ)
+        .u32(FIRERED_AUDIO_N_FFT_KEY, FFT_SIZE as u32)
+        .u32(FIRERED_AUDIO_FRAME_LENGTH_MS_KEY, FRAME_LENGTH_MS)
+        .u32(FIRERED_AUDIO_FRAME_SHIFT_MS_KEY, FRAME_SHIFT_MS)
+        .u32(FIRERED_AUDIO_N_MELS_KEY, hparams.feature_dim as u32)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata()
 }
 
 #[cfg(test)]
@@ -966,6 +966,35 @@ mod tests {
                 assert!(message.contains("unrecognized tensor"), "{message}");
             }
             other => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn build_firered_runtime_tensors_rejects_non_finite_f16_when_decoding_to_f32() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Q8_0 import decodes both the F32 norm and the aligned projection.
+        for (name, shape, bits) in [
+            ("decoder.layer_norm_out.weight", &[32][..], 0x7c00_u16),
+            ("decoder.tgt_word_prj.weight", &[1, 32][..], 0x7e00),
+        ] {
+            let header = serde_json::to_vec(&serde_json::json!({
+                (name): {"dtype": "F16", "shape": shape, "data_offsets": [0, 64]}
+            }))
+            .unwrap();
+            let mut payload = [0; 64];
+            payload[..2].copy_from_slice(&bits.to_le_bytes());
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(&payload);
+            std::fs::write(file.path(), bytes).unwrap();
+            let safetensors = SafetensorsFile::open(file.path()).unwrap();
+            let error = build_firered_runtime_tensors(&safetensors, PackQuant::Q8_0)
+                .expect_err("non-finite F16 source must fail when decoded to f32");
+            assert!(matches!(
+                error,
+                LocalSourceImportError::Validate(message)
+                    if message == format!("safetensors tensor '{name}' contains non-finite F16 value")
+            ));
         }
     }
 

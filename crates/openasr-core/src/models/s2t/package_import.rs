@@ -179,23 +179,16 @@ pub fn convert_local_s2t_source_to_runtime_pack(
     }
     let gguf_metadata = s2t_runtime_gguf_metadata(&metadata, request, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(S2T_GGML_ARCHITECTURE_ID),
         gguf_metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "s2t OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "s2t OASR",
+    )?;
     Ok(S2tImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         vocab_size: vocab_tokens.len(),
     })

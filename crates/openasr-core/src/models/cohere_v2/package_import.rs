@@ -5,19 +5,21 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use crate::VerifiedPack;
-use crate::arch::COHERE_V2_GGML_ARCHITECTURE_ID;
+use crate::arch::{COHERE_V2_GGML_ARCHITECTURE_ID, hparams};
+use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW};
 use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, quantize_f32_to_ggml_tensor_data};
 use crate::models::cohere_v2::runtime_contract::{
     COHERE_V2_COMPACT_CONFORMER_POINTWISE_LAYOUT_VERSION_KEY,
     COHERE_V2_FUSED_PROJECTIONS_LAYOUT_VERSION_KEY,
 };
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, compose_model_id,
-    decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    read_source_json_file, tensor_element_count, validate_error, validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, compose_model_id, decode_safetensors_payload_as_f32,
+    encode_mapped_tensor, f32_tensor, read_source_json_file, tensor_element_count, validate_error,
+    validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
-    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MODEL_KEY,
+    TOKENIZER_GGML_TOKENS_KEY,
 };
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
@@ -138,7 +140,7 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
     }
     let config: Config = read_source_json_file(&request.source_root, CONFIG)?;
     let processor: Processor = read_source_json_file(&request.source_root, PROCESSOR)?;
-    if config.model_type != "cohere_asr_v2" {
+    if config.model_type != hparams::COHERE_V2_ARCHITECTURE_VALUE {
         return Err(validate_error(format!(
             "cohere-v2 config model_type must be cohere_asr_v2, got '{}'",
             config.model_type
@@ -148,7 +150,10 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
     let tokenizer: Tokenizer = read_source_json_file(&request.source_root, TOKENIZER)?;
     let tokens = vocab_tokens(&tokenizer.model.vocab, config.vocab_size)?;
     let weights = SafetensorsFile::open(request.source_root.join(WEIGHTS))?;
-    let tensors = runtime_tensors(&weights, request.quantization, &config)?;
+    let tensors = fuse_new_layout_tensors(
+        read_mapped_tensors(&weights, request.quantization)?,
+        &config,
+    )?;
     let model_id = compose_model_id(&request.package_id, request.package_variant.as_deref());
     let verified = OasrPackWriter::write(
         &request.output_root,
@@ -172,10 +177,9 @@ pub fn convert_local_cohere_v2_source_to_runtime_pack(
     })
 }
 
-fn runtime_tensors(
+fn read_mapped_tensors(
     source: &SafetensorsFile,
     quant: PackQuant,
-    config: &Config,
 ) -> Result<Vec<GgufWriteTensor>, LocalSourceImportError> {
     let mut names = BTreeSet::new();
     let mut out = Vec::new();
@@ -191,52 +195,31 @@ fn runtime_tensors(
         }
         let data = source.tensor_data(tensor)?;
         let typ = quant_type(&name, &dims, f32_required, quant);
-        out.push(match typ {
-            Some(typ) => {
-                let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                if values.len() != tensor_element_count(&tensor.name, &dims)? {
-                    return Err(validate_error(format!(
-                        "cohere-v2 tensor '{}' shape/value mismatch",
-                        tensor.name
-                    )));
-                }
-                GgufWriteTensor {
-                    name,
-                    dims: dims.clone(),
-                    tensor_type: typ,
-                    data: quantize_f32_to_ggml_tensor_data(typ, &dims, &values).map_err(|e| {
-                        validate_error(format!(
-                            "cohere-v2 quantization failed for '{}': {e}",
-                            tensor.name
-                        ))
-                    })?,
-                }
+        out.push(if let Some(typ) = typ {
+            let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
+            if values.len() != tensor_element_count(&tensor.name, &dims)? {
+                return Err(validate_error(format!(
+                    "cohere-v2 tensor '{}' shape/value mismatch",
+                    tensor.name
+                )));
             }
-            None if f32_required => {
-                let mut bytes = Vec::new();
-                for value in decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)? {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                GgufWriteTensor {
-                    name,
-                    dims,
-                    tensor_type: GgufWriteTensorType::F32,
-                    data: bytes,
-                }
-            }
-            None => GgufWriteTensor {
+            let data = quantize_f32_to_ggml_tensor_data(typ, &dims, &values).map_err(|e| {
+                validate_error(format!(
+                    "cohere-v2 quantization failed for '{}': {e}",
+                    tensor.name
+                ))
+            })?;
+            GgufWriteTensor {
                 name,
                 dims,
-                tensor_type: GgufWriteTensorType::F16,
-                data: encode_f16_bits_le(decode_safetensors_payload_as_f16_bits(
-                    &tensor.name,
-                    &tensor.dtype,
-                    data,
-                )?),
-            },
+                tensor_type: typ,
+                data,
+            }
+        } else {
+            encode_mapped_tensor("cohere-v2", tensor, data, name, dims, None, f32_required)?
         });
     }
-    fuse_new_layout_tensors(out, config)
+    Ok(out)
 }
 
 /// Materialize the new encoder/decoder projection layout without changing a
@@ -507,22 +490,8 @@ fn insert_f32_vector(
     name: String,
     values: Vec<f32>,
 ) -> Result<(), LocalSourceImportError> {
-    let mut data = Vec::with_capacity(std::mem::size_of_val(values.as_slice()));
-    for value in &values {
-        data.extend_from_slice(&value.to_le_bytes());
-    }
-    if by_name
-        .insert(
-            name.clone(),
-            GgufWriteTensor {
-                name: name.clone(),
-                dims: vec![values.len() as u64],
-                tensor_type: GgufWriteTensorType::F32,
-                data,
-            },
-        )
-        .is_some()
-    {
+    let tensor = f32_tensor(name.clone(), vec![values.len() as u64], &values);
+    if by_name.insert(name.clone(), tensor).is_some() {
         return Err(validate_error(format!(
             "cohere-v2 folded tensor '{name}' conflicts with an existing tensor"
         )));
@@ -541,10 +510,10 @@ fn map_tensor(
                 "cohere-v2 mel filterbank must be [1,n_mels,n_fft_bins], got {shape:?}"
             )));
         }
-        return Ok(Some(("fe.mel_fb".into(), vec![shape[2], shape[1]], true)));
+        return Ok(Some((FE_MEL_FB.into(), vec![shape[2], shape[1]], true)));
     }
     if source == "preprocessor.featurizer.window" {
-        return Ok(Some(("fe.window".into(), shape.to_vec(), true)));
+        return Ok(Some((FE_WINDOW.into(), shape.to_vec(), true)));
     }
     if let Some(tail) = source.strip_prefix("encoder.pre_encode.conv.") {
         return Ok(Some(mapped(format!("enc.pre.conv.{tail}"), shape)));
@@ -649,9 +618,7 @@ fn mapped(name: String, shape: &[u64]) -> (String, Vec<u64>, bool) {
     if dims.len() >= 2 {
         dims.reverse();
     }
-    let f32_required = name == "fe.mel_fb"
-        || name == "fe.window"
-        || name == "enc.final_norm.weight"
+    let f32_required = name == "enc.final_norm.weight"
         || name == "dec.final_norm.weight"
         || name.ends_with(".bias")
         || name.contains(".norm.")
@@ -766,97 +733,106 @@ fn metadata(
         .str("openasr.provenance.source_revision", &req.source_revision)
         .str("openasr.license.name", &req.license_name)
         .str("openasr.license.source", &req.license_source)
-        .str("tokenizer.ggml.model", "llama")
+        .str(TOKENIZER_GGML_MODEL_KEY, "llama")
         .string_array(TOKENIZER_GGML_TOKENS_KEY, tokens)
-        .u32("cohere_v2.vocab_size", u("vocab_size", config.vocab_size)?)
         .u32(
-            "cohere_v2.encoder.n_layers",
+            hparams::COHERE_V2_VOCAB_SIZE_KEY,
+            u("vocab_size", config.vocab_size)?,
+        )
+        .u32(
+            hparams::COHERE_V2_ENCODER_LAYERS_KEY,
             u("encoder layers", e.num_hidden_layers)?,
         )
         .u32(
-            "cohere_v2.encoder.d_model",
+            hparams::COHERE_V2_ENCODER_D_MODEL_KEY,
             u("encoder d_model", e.hidden_size)?,
         )
         .u32(
-            "cohere_v2.encoder.n_heads",
+            hparams::COHERE_V2_ENCODER_HEADS_KEY,
             u("encoder heads", e.num_attention_heads)?,
         )
         .u32(
-            "cohere_v2.encoder.head_dim",
+            hparams::COHERE_V2_ENCODER_HEAD_DIM_KEY,
             u("encoder head_dim", e.hidden_size / e.num_attention_heads)?,
         )
         .u32(
-            "cohere_v2.encoder.ffn_dim",
+            hparams::COHERE_V2_ENCODER_FFN_DIM_KEY,
             u("encoder ffn", e.intermediate_size)?,
         )
         .u32(
-            "cohere_v2.encoder.conv_kernel",
+            hparams::COHERE_V2_ENCODER_CONV_KERNEL_KEY,
             u("encoder conv", e.conv_kernel_size)?,
         )
         .u32(
-            "cohere_v2.encoder.subsampling_channels",
+            hparams::COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY,
             u("encoder subsampling channels", e.subsampling_conv_channels)?,
         )
         .u32(
-            "cohere_v2.encoder.subsampling_factor",
+            hparams::COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY,
             u("encoder subsampling factor", e.subsampling_factor)?,
         )
         .u32(
-            "cohere_v2.decoder.n_layers",
+            hparams::COHERE_V2_DECODER_LAYERS_KEY,
             u("decoder layers", d.num_hidden_layers)?,
         )
         .u32(
-            "cohere_v2.decoder.d_model",
+            hparams::COHERE_V2_DECODER_D_MODEL_KEY,
             u("decoder d_model", d.hidden_size)?,
         )
         .u32(
-            "cohere_v2.decoder.n_heads",
+            hparams::COHERE_V2_DECODER_HEADS_KEY,
             u("decoder heads", d.num_attention_heads)?,
         )
         .u32(
-            "cohere_v2.decoder.n_kv_heads",
+            hparams::COHERE_V2_DECODER_KV_HEADS_KEY,
             u("decoder kv heads", d.num_key_value_heads)?,
         )
         .u32(
-            "cohere_v2.decoder.head_dim",
+            hparams::COHERE_V2_DECODER_HEAD_DIM_KEY,
             u("decoder head_dim", d.head_dim)?,
         )
         .u32(
-            "cohere_v2.decoder.ffn_dim",
+            hparams::COHERE_V2_DECODER_FFN_DIM_KEY,
             u("decoder ffn", d.intermediate_size)?,
         )
         .u32(
-            "cohere_v2.decoder.max_ctx",
+            hparams::COHERE_V2_DECODER_MAX_CONTEXT_KEY,
             u("decoder max context", d.max_position_embeddings)?,
         )
         .u32(
-            "cohere_v2.decoder.start_token_id",
+            hparams::COHERE_V2_DECODER_START_TOKEN_ID_KEY,
             u("decoder start", config.decoder_start_token_id)?,
         )
         .u32(
-            "cohere_v2.decoder.eos_token_id",
+            hparams::COHERE_V2_DECODER_EOS_TOKEN_ID_KEY,
             u("decoder eos", config.eos_token_id)?,
         )
         .u32(
-            "cohere_v2.decoder.bos_token_id",
+            hparams::COHERE_V2_DECODER_BOS_TOKEN_ID_KEY,
             u("decoder bos", config.bos_token_id)?,
         )
         .u32(
-            "cohere_v2.decoder.pad_token_id",
+            hparams::COHERE_V2_DECODER_PAD_TOKEN_ID_KEY,
             u("decoder pad", config.pad_token_id)?,
         )
-        .u32("cohere_v2.audio.sample_rate", processor.sampling_rate)
         .u32(
-            "cohere_v2.audio.n_mels",
+            hparams::COHERE_V2_AUDIO_SAMPLE_RATE_KEY,
+            processor.sampling_rate,
+        )
+        .u32(
+            hparams::COHERE_V2_AUDIO_MELS_COUNT_KEY,
             u("audio mels", processor.feature_size)?,
         )
-        .u32("cohere_v2.audio.n_fft", u("audio fft", processor.n_fft)?)
         .u32(
-            "cohere_v2.audio.hop_length",
+            hparams::COHERE_V2_AUDIO_N_FFT_KEY,
+            u("audio fft", processor.n_fft)?,
+        )
+        .u32(
+            hparams::COHERE_V2_AUDIO_HOP_LENGTH_KEY,
             u("audio hop", processor.hop_length)?,
         )
         .u32(
-            "cohere_v2.audio.win_length",
+            hparams::COHERE_V2_AUDIO_WIN_LENGTH_KEY,
             u("audio window", processor.win_length)?,
         )
         .u32(
@@ -978,17 +954,48 @@ mod tests {
         }
     }
 
-    fn f32_tensor(name: &str, values: &[f32]) -> GgufWriteTensor {
-        let mut data = Vec::with_capacity(std::mem::size_of_val(values));
-        for value in values {
-            data.extend_from_slice(&value.to_le_bytes());
+    fn f32_vector(name: &str, values: &[f32]) -> GgufWriteTensor {
+        f32_tensor(name, vec![values.len() as u64], values)
+    }
+
+    #[test]
+    fn tensor_import_rejects_non_finite_f16_when_writing_f32_or_quantizing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(WEIGHTS);
+        for (name, shape, count, quant) in [
+            (
+                "preprocessor.featurizer.window",
+                vec![1],
+                1,
+                PackQuant::Fp16,
+            ),
+            (
+                "encoder.pre_encode.out.weight",
+                vec![2, 32],
+                64,
+                PackQuant::Q8_0,
+            ),
+        ] {
+            let header = serde_json::to_vec(&BTreeMap::from([(
+                name,
+                serde_json::json!({"dtype": "F16", "shape": shape, "data_offsets": [0, 2 * count]}),
+            )]))
+            .unwrap();
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&header);
+            bytes.resize(bytes.len() + 2 * count, 0);
+            for bits in [0x7e00u16, 0x7c00, 0xfc00] {
+                let last_value = bytes.len() - 2;
+                bytes[last_value..].copy_from_slice(&bits.to_le_bytes());
+                std::fs::write(&path, &bytes).unwrap();
+                let source = SafetensorsFile::open(&path).unwrap();
+                assert!(matches!(
+                    read_mapped_tensors(&source, quant),
+                    Err(LocalSourceImportError::Validate(message))
+                        if message == format!("safetensors tensor '{name}' contains non-finite F16 value")
+                ));
+            }
         }
-        write_tensor(
-            name,
-            vec![values.len() as u64],
-            GgufWriteTensorType::F32,
-            data,
-        )
     }
 
     #[test]
@@ -1232,23 +1239,23 @@ mod tests {
         let mut tensors = BTreeMap::from([
             (
                 format!("{prefix}.conv.dw.bias"),
-                f32_tensor(&format!("{prefix}.conv.dw.bias"), &[5.0, -1.0]),
+                f32_vector(&format!("{prefix}.conv.dw.bias"), &[5.0, -1.0]),
             ),
             (
                 format!("{prefix}.conv.bn.weight"),
-                f32_tensor(&format!("{prefix}.conv.bn.weight"), &[2.0, 4.0]),
+                f32_vector(&format!("{prefix}.conv.bn.weight"), &[2.0, 4.0]),
             ),
             (
                 format!("{prefix}.conv.bn.bias"),
-                f32_tensor(&format!("{prefix}.conv.bn.bias"), &[1.0, 3.0]),
+                f32_vector(&format!("{prefix}.conv.bn.bias"), &[1.0, 3.0]),
             ),
             (
                 format!("{prefix}.conv.bn.mean"),
-                f32_tensor(&format!("{prefix}.conv.bn.mean"), &[1.0, 2.0]),
+                f32_vector(&format!("{prefix}.conv.bn.mean"), &[1.0, 2.0]),
             ),
             (
                 format!("{prefix}.conv.bn.var"),
-                f32_tensor(&format!("{prefix}.conv.bn.var"), &[3.0, 7.0]),
+                f32_vector(&format!("{prefix}.conv.bn.var"), &[3.0, 7.0]),
             ),
         ]);
         fold_encoder_convolution_constants(&mut tensors, prefix).unwrap();
@@ -1272,23 +1279,23 @@ mod tests {
         let mut tensors = BTreeMap::from([
             (
                 format!("{prefix}.conv.dw.bias"),
-                f32_tensor(&format!("{prefix}.conv.dw.bias"), &[0.0]),
+                f32_vector(&format!("{prefix}.conv.dw.bias"), &[0.0]),
             ),
             (
                 format!("{prefix}.conv.bn.weight"),
-                f32_tensor(&format!("{prefix}.conv.bn.weight"), &[1.0]),
+                f32_vector(&format!("{prefix}.conv.bn.weight"), &[1.0]),
             ),
             (
                 format!("{prefix}.conv.bn.bias"),
-                f32_tensor(&format!("{prefix}.conv.bn.bias"), &[0.0]),
+                f32_vector(&format!("{prefix}.conv.bn.bias"), &[0.0]),
             ),
             (
                 format!("{prefix}.conv.bn.mean"),
-                f32_tensor(&format!("{prefix}.conv.bn.mean"), &[0.0]),
+                f32_vector(&format!("{prefix}.conv.bn.mean"), &[0.0]),
             ),
             (
                 format!("{prefix}.conv.bn.var"),
-                f32_tensor(&format!("{prefix}.conv.bn.var"), &[-1.0]),
+                f32_vector(&format!("{prefix}.conv.bn.var"), &[-1.0]),
             ),
         ]);
         assert!(fold_encoder_convolution_constants(&mut tensors, prefix).is_err());
@@ -1300,23 +1307,23 @@ mod tests {
         let mut tensors = BTreeMap::from([
             (
                 format!("{prefix}.conv.dw.bias"),
-                f32_tensor(&format!("{prefix}.conv.dw.bias"), &[0.0]),
+                f32_vector(&format!("{prefix}.conv.dw.bias"), &[0.0]),
             ),
             (
                 format!("{prefix}.conv.bn.weight"),
-                f32_tensor(&format!("{prefix}.conv.bn.weight"), &[f32::NAN]),
+                f32_vector(&format!("{prefix}.conv.bn.weight"), &[f32::NAN]),
             ),
             (
                 format!("{prefix}.conv.bn.bias"),
-                f32_tensor(&format!("{prefix}.conv.bn.bias"), &[0.0]),
+                f32_vector(&format!("{prefix}.conv.bn.bias"), &[0.0]),
             ),
             (
                 format!("{prefix}.conv.bn.mean"),
-                f32_tensor(&format!("{prefix}.conv.bn.mean"), &[0.0]),
+                f32_vector(&format!("{prefix}.conv.bn.mean"), &[0.0]),
             ),
             (
                 format!("{prefix}.conv.bn.var"),
-                f32_tensor(&format!("{prefix}.conv.bn.var"), &[1.0]),
+                f32_vector(&format!("{prefix}.conv.bn.var"), &[1.0]),
             ),
         ]);
         assert!(fold_encoder_convolution_constants(&mut tensors, prefix).is_err());

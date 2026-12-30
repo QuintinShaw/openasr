@@ -294,21 +294,16 @@ pub fn convert_local_canary_source_to_runtime_pack(
         ),
     ]);
     metadata.write_gguf_fields(&mut fields);
-    let verified_pack = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(CANARY_GGML_ARCHITECTURE_ID),
         fields,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "Canary OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
+        "Canary OASR",
+    )?;
     Ok(CanaryImportResult {
         output_path: request.output_root.clone(),
-        tensor_count: verified_pack.preflight().tensor_index().tensors().len(),
+        tensor_count,
         verified_pack,
         vocab_size: metadata.vocab_size,
     })
