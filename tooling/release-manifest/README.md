@@ -246,20 +246,11 @@ live, signature-verified catalog replicas and requires a higher epoch for
 changed bytes. The released-binary doctor gate still checks model registry
 initialization.
 
-Issue #493 predates these checks. Core 0.2.0 replaced the same 21 slots used
-by Core 0.1.41 and raised their minimum CLI version. The one-time recovery
-anchors the displaced and restored slots to their known content digests.
-Every other field retains its current value. Any drift in the displaced
-slots, including qualification or revocation, blocks the recovery. The
-0.2.0 payloads and the later ABI entries stay intact.
-
-Use an isolated `OPENASR_HOME`, an offline file URL, and the public local
-development key to exercise lookup with both released hosts before planning
-any publication. An expected `published-inert` rejection confirms lookup
-reached eligibility, with GPU execution still gated. Check the historical
-payload URLs and independently verify Windows provider query behavior on
-both releases. See [Historical lookup recovery](../../cloudflare/catalog/README.md#historical-lookup-recovery-493)
-for the one-time signed repair and the separate legacy China mirror.
+To check a proposed catalog with older releases, use an isolated
+`OPENASR_HOME`, an offline file URL, and the public local development key.
+An expected `published-inert` rejection confirms that lookup reached
+eligibility without enabling GPU execution. Check historical payload URLs
+and independently verify Windows provider queries on the affected releases.
 
 ## Local contract checks
 
