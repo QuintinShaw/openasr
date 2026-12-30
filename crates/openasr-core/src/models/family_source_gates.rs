@@ -1066,7 +1066,12 @@ fn request_key_components(ty: &syn::Type) -> BTreeSet<String> {
             let name = ident.to_string();
             let normalized = name.replace('_', "").to_ascii_lowercase();
             if [
-                "capacity",
+                "requestcapacity",
+                "decodecapacity",
+                "decodercapacity",
+                "kvcachecapacity",
+                "kvcapacity",
+                "seq2seqresidentcapacity",
                 "positions",
                 "positioncount",
                 "maxcontext",
@@ -1096,7 +1101,12 @@ fn request_key_components(ty: &syn::Type) -> BTreeSet<String> {
 
 #[test]
 fn resident_key_check_ignores_legal_components_and_visits_nested_request_types() {
-    let legal = syn::parse_quote!((PackContentKey, Option<BackendIdentity>, OutputPlan));
+    let legal = syn::parse_quote!((
+        PackContentKey,
+        Option<BackendIdentity>,
+        OutputPlan,
+        BackendCapacityClass
+    ));
     assert!(request_key_components(&legal).is_empty());
     let illegal = syn::parse_quote!((PackContentKey, Option<RequestCapacity>, [u8; MAX_POSITIONS]));
     assert_eq!(
