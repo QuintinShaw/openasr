@@ -3,6 +3,8 @@ pub(crate) mod audio_decoder;
 mod compile;
 mod config;
 mod contract;
+#[cfg(test)]
+mod execution_policy;
 mod kv;
 mod kv_seed;
 mod logits;
