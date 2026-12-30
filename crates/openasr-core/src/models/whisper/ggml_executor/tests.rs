@@ -85,10 +85,75 @@ const TINY_WHISPER_PRELUDE: [f32; 16] = [
     -2.2280273, 3.5140123, 2.1796875, 0.84375, -0.4921875, -1.828125, -3.1640625, 3.5039063,
     96.818474, 91.91941, 87.02035, 82.12128, 77.22221, 80.32706, 83.43189, 78.53283,
 ];
-// The decoder-step logit digest is captured on macOS (Apple Silicon).
-#[cfg(target_os = "macos")]
-const GOLDEN_DIFF_TINY_WHISPER_DECODER_STEP_LOGITS_SHA256: &str =
-    "4f72a3e20dd0da2292427f9dd81610e22a55df2705fc625360592ef76610a6f8";
+// Full logits from the original non-resident CPU step. The production path
+// rounds KV to F16; compare each logit rather than hashing platform-specific
+// floating-point reductions or recording the implementation under test.
+const TINY_DECODER_STEP_LOGITS: [f32; 64] = [
+    61.08313,
+    -15.1604805,
+    4.5584497,
+    60.51955,
+    -15.724058,
+    3.994873,
+    59.95597,
+    -16.287636,
+    3.4312947,
+    59.392395,
+    -16.851215,
+    2.8677173,
+    58.828815,
+    -17.414793,
+    2.3041382,
+    58.265236,
+    -17.978373,
+    1.7405578,
+    57.70166,
+    -18.541948,
+    1.176982,
+    57.13808,
+    -19.105528,
+    0.6134027,
+    56.5745,
+    -19.669106,
+    0.049825072,
+    56.010925,
+    -20.232685,
+    -0.5137534,
+    55.447346,
+    -20.796263,
+    -1.077332,
+    54.883766,
+    -21.35984,
+    -1.6409094,
+    54.32019,
+    -21.92342,
+    -2.2044878,
+    53.75661,
+    -22.486998,
+    -2.7680671,
+    53.19303,
+    -23.050575,
+    -3.3316455,
+    52.629456,
+    -23.614155,
+    -3.8952236,
+    52.06588,
+    -24.177732,
+    -4.4588013,
+    51.5023,
+    -24.74131,
+    -5.0223784,
+    50.93872,
+    -25.304888,
+    -5.585959,
+    50.375145,
+    -25.868467,
+    -6.1495366,
+    49.811565,
+    -26.432045,
+    -6.7131133,
+    49.247986,
+];
 
 fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackendPreference {
     RequestBackendPreference::Exact(crate::device::execution_route::ResolvedExecutionRoute {
@@ -602,48 +667,6 @@ fn sha256_f32_le(values: &[f32]) -> String {
 }
 
 #[derive(Debug, Clone)]
-enum TestPreludeRunnerOutcome {
-    Success,
-}
-
-struct TestPreludeRunner {
-    called: Arc<AtomicBool>,
-    outcome: TestPreludeRunnerOutcome,
-}
-
-impl WhisperEncoderPreludeRunner for TestPreludeRunner {
-    fn runner_id(&self) -> &'static str {
-        "test-whisper-encoder-prelude-runner-v0"
-    }
-
-    fn run_encoder_prelude(
-        &self,
-        _runtime_source: &GgmlRuntimeSource,
-        _encoder_weights: &WhisperEncoderWeightBundle,
-        plan: &WhisperEncoderPreludePlan,
-        mel_input: &WhisperMelFeatureInput,
-        _backend: GgmlCpuGraphBackend,
-    ) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
-        self.called.store(true, Ordering::SeqCst);
-        match &self.outcome {
-            TestPreludeRunnerOutcome::Success => {
-                let output_hidden_f32 = vec![0.0; plan.output_frames * plan.output_hidden_size];
-                assert_eq!(
-                    mel_input.values_f32.len(),
-                    plan.input_shape.mel_frames * plan.input_shape.mel_bins
-                );
-                Ok(WhisperEncoderPreludeSeamResult::GraphExecuted {
-                    runner_id: self.runner_id(),
-                    output_frames: plan.output_frames,
-                    output_hidden_size: plan.output_hidden_size,
-                    output_hidden_f32,
-                })
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 enum TestEncoderGraphRunnerOutcome {
     Success,
 }
@@ -928,9 +951,6 @@ fn host_f16_quote_tracks_transposes_and_decoder_clones_keep_the_mapping() {
     assert_eq!(transposed.2 - native.2, extra as u64);
 }
 
-// Pinned to the reference platform — see
-// GOLDEN_DIFF_TINY_WHISPER_DECODER_STEP_LOGITS_SHA256.
-#[cfg(target_os = "macos")]
 #[test]
 fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -939,15 +959,14 @@ fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
     write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write gguf fixture");
     let runtime_source =
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
-    let metadata =
-        read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
-    let execution =
-        validate_whisper_execution_metadata(&metadata).expect("validate whisper metadata");
-    let tensor_index = load_whisper_tensor_index(&runtime_source).expect("load tensor index");
+    let preflight = GgufRuntimeSourcePreflight::from_runtime_source(&runtime_source)
+        .expect("preflight decoder fixture");
+    let execution = validate_whisper_execution_metadata(preflight.metadata())
+        .expect("validate whisper metadata");
     let tensor_binding =
-        bind_whisper_required_tensors(&tensor_index, &execution).expect("bind tensors");
+        bind_whisper_required_tensors(preflight.tensor_index(), &execution).expect("bind tensors");
     let tensor_reader =
-        GgufTensorDataReader::from_runtime_source(&runtime_source).expect("create tensor reader");
+        build_runtime_tensor_reader_from_preflight(&preflight).expect("create tensor reader");
     let decoder_weights = build_decoder_weight_seam(&tensor_reader, &tensor_binding.bindings)
         .expect("materialize decoder weights");
 
@@ -977,6 +996,24 @@ fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
     let mut decoder_tensor_cache = WhisperDecoderExecutionTensorCache::default();
     let mut decoder_graph_runner =
         GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).expect("decoder graph runner");
+    let persistent = WhisperDecoderPersistentWeightCache::build_static_stage(
+        &mut decoder_graph_runner,
+        &plan,
+        &decoder_weights.tensor_source,
+        &mut decoder_tensor_cache,
+        execution.max_target_positions,
+        &preflight,
+    )
+    .expect("build decoder static stage");
+    persistent
+        .populate_cross_attention_stage(
+            &mut decoder_graph_runner,
+            &plan,
+            &encoder_hidden_f32,
+            WhisperDecoderHiddenStateLayout::SequenceHidden,
+        )
+        .expect("populate decoder cross attention");
+    let self_kv = WhisperDecoderSelfKvCacheState::new();
     let step_logits = run_whisper_decoder_step_ggml_v0(
         &execution,
         &decoder_weights,
@@ -994,8 +1031,8 @@ fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
             layer_norm_epsilon: 1.0e-5_f32,
         },
         &mut decoder_graph_runner,
-        None,
-        None,
+        &persistent,
+        &self_kv,
         &mut decoder_tensor_cache,
         &WhisperDecoderStepSeamInput {
             encoder_frames,
@@ -1012,9 +1049,22 @@ fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
         "decoder step logits must remain finite: {:?}",
         step_logits.logits
     );
-    assert_eq!(
-        sha256_f32_le(&step_logits.logits),
-        GOLDEN_DIFF_TINY_WHISPER_DECODER_STEP_LOGITS_SHA256
+    assert_eq!(step_logits.logits.len(), TINY_DECODER_STEP_LOGITS.len());
+    for (i, (&actual, expected)) in step_logits
+        .logits
+        .iter()
+        .zip(TINY_DECODER_STEP_LOGITS)
+        .enumerate()
+    {
+        assert!(
+            (actual - expected).abs() <= 1.0e-3,
+            "logit[{i}] expected {expected}, got {actual}"
+        );
+    }
+    assert!(
+        step_logits.logits[1..]
+            .iter()
+            .all(|&value| value < step_logits.logits[0])
     );
 }
 
@@ -1028,11 +1078,6 @@ fn whisper_preflight_fails_on_missing_metadata_before_encoder_prelude() {
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
-    let called = Arc::new(AtomicBool::new(false));
-    let runner = Arc::new(TestPreludeRunner {
-        called: Arc::clone(&called),
-        outcome: TestPreludeRunnerOutcome::Success,
-    });
     let graph_runner = WhisperCpuEncoderGraphComputeRunnerV0;
     let mel_called = Arc::new(AtomicBool::new(false));
     let mel_provider = TestMelFeatureInputProvider {
@@ -1048,7 +1093,6 @@ fn whisper_preflight_fails_on_missing_metadata_before_encoder_prelude() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &default_prepared_audio(),
         &mel_provider,
-        runner.as_ref(),
         Arc::new(graph_runner),
     )
     .expect_err("missing whisper metadata must fail preflight");
@@ -1062,10 +1106,6 @@ fn whisper_preflight_fails_on_missing_metadata_before_encoder_prelude() {
     assert_eq!(
         classify_whisper_execution_failure_stage(&error.to_string()),
         WhisperExecutionFailureStage::MetadataPreflight
-    );
-    assert!(
-        !called.load(Ordering::SeqCst),
-        "encoder prelude seam must not run when metadata preflight fails"
     );
     assert!(
         !mel_called.load(Ordering::SeqCst),
@@ -1087,11 +1127,6 @@ fn whisper_tensor_shape_mismatch_fails_before_encoder_prelude() {
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
-    let called = Arc::new(AtomicBool::new(false));
-    let runner = Arc::new(TestPreludeRunner {
-        called: Arc::clone(&called),
-        outcome: TestPreludeRunnerOutcome::Success,
-    });
     let graph_runner = WhisperCpuEncoderGraphComputeRunnerV0;
     let mel_called = Arc::new(AtomicBool::new(false));
     let mel_provider = TestMelFeatureInputProvider {
@@ -1107,10 +1142,9 @@ fn whisper_tensor_shape_mismatch_fails_before_encoder_prelude() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &default_prepared_audio(),
         &mel_provider,
-        runner.as_ref(),
         Arc::new(graph_runner),
     )
-    .expect_err("tensor shape mismatch must fail before prelude seam");
+    .expect_err("tensor shape mismatch must fail before the prelude");
 
     assert!(matches!(
         error,
@@ -1119,10 +1153,6 @@ fn whisper_tensor_shape_mismatch_fails_before_encoder_prelude() {
     assert_eq!(
         classify_whisper_execution_failure_stage(&error.to_string()),
         WhisperExecutionFailureStage::TensorBindingPreflight
-    );
-    assert!(
-        !called.load(Ordering::SeqCst),
-        "encoder prelude seam must not run when tensor shape preflight fails"
     );
     assert!(
         !mel_called.load(Ordering::SeqCst),
@@ -1143,11 +1173,6 @@ fn whisper_tensor_type_mismatch_fails_before_encoder_prelude() {
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
-    let called = Arc::new(AtomicBool::new(false));
-    let runner = Arc::new(TestPreludeRunner {
-        called: Arc::clone(&called),
-        outcome: TestPreludeRunnerOutcome::Success,
-    });
     let graph_runner = WhisperCpuEncoderGraphComputeRunnerV0;
     let mel_called = Arc::new(AtomicBool::new(false));
     let mel_provider = TestMelFeatureInputProvider {
@@ -1163,10 +1188,9 @@ fn whisper_tensor_type_mismatch_fails_before_encoder_prelude() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &default_prepared_audio(),
         &mel_provider,
-        runner.as_ref(),
         Arc::new(graph_runner),
     )
-    .expect_err("tensor type mismatch must fail before prelude seam");
+    .expect_err("tensor type mismatch must fail before the prelude");
 
     assert!(matches!(
         error,
@@ -1182,10 +1206,6 @@ fn whisper_tensor_type_mismatch_fails_before_encoder_prelude() {
         "unexpected mismatch reason: {message}"
     );
     assert!(
-        !called.load(Ordering::SeqCst),
-        "encoder prelude seam must not run when tensor type preflight fails"
-    );
-    assert!(
         !mel_called.load(Ordering::SeqCst),
         "mel/input seam must not run when tensor preflight fails"
     );
@@ -1195,17 +1215,13 @@ fn whisper_tensor_type_mismatch_fails_before_encoder_prelude() {
 fn mel_feature_extraction_failure_fails_before_encoder_execution() {
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime_path = temp.path().join("whisper-mel-seam.gguf");
-    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer("whisper-fixture");
+    let spec =
+        TinyGgufFixtureSpec::whisper_oasr_v1_graph_ready_for_runtime_fail_closed("whisper-fixture");
     write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write gguf fixture");
     let runtime_source =
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
-    let prelude_called = Arc::new(AtomicBool::new(false));
-    let prelude_runner = TestPreludeRunner {
-        called: Arc::clone(&prelude_called),
-        outcome: TestPreludeRunnerOutcome::Success,
-    };
     let graph_called = Arc::new(AtomicBool::new(false));
     let graph_runner = TestEncoderGraphRunner {
         called: Arc::clone(&graph_called),
@@ -1227,39 +1243,28 @@ fn mel_feature_extraction_failure_fails_before_encoder_execution() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &default_prepared_audio(),
         &mel_provider,
-        &prelude_runner,
         Arc::new(graph_runner),
     )
     .expect_err("mel seam should fail closed");
 
-    assert!(
-        matches!(
-            error,
-            WhisperGgmlExecutorError::MelFeatureExtractionFailed { .. }
-                | WhisperGgmlExecutorError::TokenizerMissing { .. }
-                | WhisperGgmlExecutorError::DecoderWeightsMissing { .. }
-                | WhisperGgmlExecutorError::DecoderGraphExecutionFailed { .. }
-        ),
-        "unexpected fail-closed boundary error: {error}"
-    );
-    if matches!(
+    let message = error.to_string();
+    assert!(matches!(
         error,
         WhisperGgmlExecutorError::MelFeatureExtractionFailed { .. }
-    ) {
-        assert_eq!(
-            classify_whisper_execution_failure_stage(&error.to_string()),
-            WhisperExecutionFailureStage::MelFeature
-        );
-        assert!(mel_called.load(Ordering::SeqCst), "mel/input seam must run");
-        assert!(
-            !prelude_called.load(Ordering::SeqCst),
-            "encoder prelude must not run when mel seam fails"
-        );
-        assert!(
-            !graph_called.load(Ordering::SeqCst),
-            "encoder graph must not run when mel seam fails"
-        );
-    }
+    ));
+    assert!(
+        message.contains("frontend fft failed"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        classify_whisper_execution_failure_stage(&message),
+        WhisperExecutionFailureStage::MelFeature
+    );
+    assert!(mel_called.load(Ordering::SeqCst), "mel/input seam must run");
+    assert!(
+        !graph_called.load(Ordering::SeqCst),
+        "encoder graph must not run when mel seam fails"
+    );
 }
 
 #[test]
@@ -1279,95 +1284,6 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         called: Arc::new(AtomicBool::new(false)),
         outcome: TestMelFeatureInputProviderOutcome::RealFrontend,
     };
-    let execution =
-        validate_whisper_execution_metadata(&metadata).expect("metadata should be valid");
-    let tensor_index = load_whisper_tensor_index(&runtime_source).expect("load tensor index");
-    let tensor_binding =
-        bind_whisper_required_tensors(&tensor_index, &execution).expect("bind tensors");
-    let encoder_weights = materialize_whisper_encoder_weights(&runtime_source, &tensor_binding)
-        .expect("materialize encoder");
-    let mel_input = prepare_mel_feature_input_seam(&mel_provider, &execution, &prepared_audio)
-        .expect("real frontend mel preparation");
-    assert!(
-        mel_input.values_f32.iter().all(|value| value.is_finite()),
-        "mel values must stay finite"
-    );
-    let prelude_plan = build_whisper_encoder_prelude_plan(
-        &tensor_binding.bindings,
-        infer_encoder_prelude_input_shape_from_mel_input(&mel_input)
-            .expect("infer prelude input shape"),
-        execution.encoder_hidden_size,
-        execution.encoder_mels_count,
-    )
-    .expect("build prelude plan");
-    let prelude_result = run_encoder_prelude_seam(
-        &runtime_source,
-        &encoder_weights,
-        &prelude_plan,
-        &mel_input,
-        &WhisperCpuEncoderPreludeComputeRunnerV0,
-        GgmlCpuGraphBackend::Cpu,
-    )
-    .expect("run prelude seam");
-    let smoke_shape = tiny_whisper_encoder_smoke_shape_for_default_fixture();
-    let uncached = match prelude_result {
-        WhisperEncoderPreludeSeamResult::GraphExecuted {
-            output_frames,
-            output_hidden_size,
-            output_hidden_f32,
-            ..
-        } => {
-            assert_eq!(output_frames, smoke_shape.output_frames);
-            assert_eq!(output_hidden_size, smoke_shape.hidden_size);
-            assert_tiny_whisper_encoder_output_shape_and_finite(&output_hidden_f32, smoke_shape);
-            output_hidden_f32
-        }
-    };
-    assert_eq!(
-        sha256_f32_le(&TINY_WHISPER_PRELUDE),
-        "1249053500204b8b7e4b08b54e42a7d557e3a1d507a51ff709953ef003c2e826"
-    );
-    assert_eq!(uncached.len(), TINY_WHISPER_PRELUDE.len());
-    for (i, (&actual, expected)) in uncached.iter().zip(TINY_WHISPER_PRELUDE).enumerate() {
-        let max_ulps = u32::from(i >= smoke_shape.hidden_size);
-        assert!(
-            actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
-            "prelude[{i}] expected {expected}, got {actual} (limit {max_ulps} ULP)"
-        );
-    }
-
-    let mut cached_prelude = WhisperEncoderPreludeCachedRuntime::build(
-        &encoder_weights,
-        &prelude_plan,
-        GgmlCpuGraphBackend::Cpu,
-    )
-    .expect("build cached prelude runtime");
-    let first_cached = cached_prelude
-        .run(&mel_input)
-        .expect("run cached prelude first time");
-    let second_cached = cached_prelude
-        .run(&mel_input)
-        .expect("reuse cached prelude second time");
-    let (
-        WhisperEncoderPreludeSeamResult::GraphExecuted {
-            output_hidden_f32: first_values,
-            ..
-        },
-        WhisperEncoderPreludeSeamResult::GraphExecuted {
-            output_hidden_f32: second_values,
-            ..
-        },
-    ) = (first_cached, second_cached);
-    assert_eq!(
-        first_values, second_values,
-        "owner-thread cached prelude must be byte-identical across reuse"
-    );
-    assert_eq!(
-        sha256_f32_le(&first_values),
-        sha256_f32_le(&uncached),
-        "cached and uncached preludes must be byte-identical"
-    );
-
     let services = crate::models::native_execution_services::test_native_execution_services();
     let broker = Arc::clone(services.memory_broker());
     let _services_scope =
@@ -1376,11 +1292,28 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
     let preflight = GgufRuntimeSourcePreflight {
         runtime_source: runtime_source.clone(),
         metadata: Arc::new(metadata.clone()),
-        tensor_index: Arc::new(tensor_index.clone()),
+        tensor_index: Arc::new(
+            load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
+        ),
     };
     let prepared_owner = Arc::new(SystemMemoryOwner::without_allocation(
         build_whisper_prepared_runtime(&preflight).expect("build prepared runtime"),
     ));
+    let execution = &prepared_owner.execution;
+    let mel_input = prepare_mel_feature_input_seam(&mel_provider, execution, &prepared_audio)
+        .expect("real frontend mel preparation");
+    assert!(
+        mel_input.values_f32.iter().all(|value| value.is_finite()),
+        "mel values must stay finite"
+    );
+    let prelude_plan = build_whisper_encoder_prelude_plan(
+        &prepared_owner.tensor_binding.bindings,
+        infer_encoder_prelude_input_shape_from_mel_input(&mel_input)
+            .expect("infer prelude input shape"),
+        execution.encoder_hidden_size,
+        execution.encoder_mels_count,
+    )
+    .expect("build prelude plan");
     let executor = WhisperGgmlExecutor::default();
     let first_actor = checkout_whisper_encoder_runtime(
         &executor.encoder_runtimes,
@@ -1399,12 +1332,38 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         GgmlCpuGraphBackend::Cpu,
     )
     .expect("run first actor prelude");
+    let smoke_shape = tiny_whisper_encoder_smoke_shape_for_default_fixture();
+    assert_eq!(
+        first_actor_output.runner_id,
+        WHISPER_ENCODER_PRELUDE_RUNNER_ID
+    );
+    assert_eq!(first_actor_output.output_frames, smoke_shape.output_frames);
+    assert_eq!(
+        first_actor_output.output_hidden_size,
+        smoke_shape.hidden_size
+    );
+    let values = &first_actor_output.output_hidden_f32;
+    assert_tiny_whisper_encoder_output_shape_and_finite(values, smoke_shape);
+    assert_eq!(
+        sha256_f32_le(&TINY_WHISPER_PRELUDE),
+        "1249053500204b8b7e4b08b54e42a7d557e3a1d507a51ff709953ef003c2e826"
+    );
+    assert_eq!(values.len(), TINY_WHISPER_PRELUDE.len());
+    for (i, (&actual, expected)) in values.iter().zip(TINY_WHISPER_PRELUDE).enumerate() {
+        let max_ulps = u32::from(i >= smoke_shape.hidden_size);
+        assert!(
+            actual.to_bits().abs_diff(expected.to_bits()) <= max_ulps,
+            "prelude[{i}] expected {expected}, got {actual} (limit {max_ulps} ULP)"
+        );
+    }
+    // A replacement plan clones the name while the old allocation is still live.
+    // The address of the inline Option payload itself would not detect a rebuild.
     let first_runtime_identity = first_actor
         .call_mut(|state| {
             state
                 .prelude
                 .as_ref()
-                .map(|runtime| runtime as *const WhisperEncoderPreludeCachedRuntime as usize)
+                .map(|runtime| runtime.plan.conv1.weight_name.as_ptr() as usize)
         })
         .expect("inspect first actor prelude")
         .expect("first actor must retain its prelude runtime");
@@ -1434,12 +1393,70 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
             state
                 .prelude
                 .as_ref()
-                .map(|runtime| runtime as *const WhisperEncoderPreludeCachedRuntime as usize)
+                .map(|runtime| runtime.plan.conv1.weight_name.as_ptr() as usize)
         })
         .expect("inspect cached actor prelude")
         .expect("cached actor must retain its prelude runtime");
     assert_eq!(second_runtime_identity, first_runtime_identity);
     assert_eq!(second_actor_output, first_actor_output);
+    assert_eq!(
+        sha256_f32_le(&second_actor_output.output_hidden_f32),
+        sha256_f32_le(values),
+        "owner-thread cached prelude must be byte-identical across reuse"
+    );
+
+    // Reject an unrepresentable stride in the cached graph before entering ggml.
+    let mut unsupported = prelude_plan.clone();
+    unsupported.conv1.stride = usize::MAX;
+    let error = WhisperEncoderPreludeCachedRuntime::build(
+        &prepared_owner.encoder_weights,
+        &unsupported,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .expect("materialize cached prelude weights")
+    .run(&mel_input)
+    .expect_err("unsupported cached prelude convolution must fail closed");
+    assert!(
+        matches!(
+            error,
+            WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported {
+                primitive: "ggml_conv_1d(conv1)",
+                ..
+            }
+        ),
+        "{error}"
+    );
+
+    // A shorter input must replace the cached plan on the same owner.
+    let mut shorter_mel = mel_input.clone();
+    shorter_mel.shape.mel_frames -= 1;
+    shorter_mel.values_f32 = vec![0.0; shorter_mel.shape.mel_frames * shorter_mel.shape.mel_bins];
+    let shorter_plan = build_whisper_encoder_prelude_plan(
+        &prepared_owner.tensor_binding.bindings,
+        infer_encoder_prelude_input_shape_from_mel_input(&shorter_mel)
+            .expect("infer shorter shape"),
+        execution.encoder_hidden_size,
+        execution.encoder_mels_count,
+    )
+    .expect("build shorter prelude plan");
+    let shorter_output = run_whisper_encoder_prelude_actor(
+        &second_actor,
+        Arc::clone(&prepared_owner),
+        shorter_plan,
+        shorter_mel,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .expect("rebuild cached prelude for shorter input");
+    assert!(shorter_output.output_frames < first_actor_output.output_frames);
+    let restored_output = run_whisper_encoder_prelude_actor(
+        &second_actor,
+        Arc::clone(&prepared_owner),
+        prelude_plan,
+        mel_input,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .expect("restore the original cached prelude shape");
+    assert_eq!(restored_output, first_actor_output);
     drop(second_actor);
     assert_eq!(executor.encoder_runtimes.usage_for_test(), (1, 0));
     assert_eq!(broker.usage(&system_domain), after_first);
@@ -1448,10 +1465,9 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
         &builtin_adapter_descriptor(crate::arch::WHISPER_GGML_ARCHITECTURE_ID),
         &runtime_source,
         &metadata,
-        &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
+        preflight.tensor_index(),
         &prepared_audio,
         &mel_provider,
-        &WhisperCpuEncoderPreludeComputeRunnerV0,
         Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
     );
     match output {
@@ -1491,18 +1507,14 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
 fn invalid_sample_rate_fails_closed_before_encoder_execution() {
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime_path = temp.path().join("whisper-invalid-sample-rate.gguf");
-    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer("whisper-fixture");
+    let spec =
+        TinyGgufFixtureSpec::whisper_oasr_v1_graph_ready_for_runtime_fail_closed("whisper-fixture");
     write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write gguf fixture");
     let runtime_source =
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
 
-    let prelude_called = Arc::new(AtomicBool::new(false));
-    let prelude_runner = TestPreludeRunner {
-        called: Arc::clone(&prelude_called),
-        outcome: TestPreludeRunnerOutcome::Success,
-    };
     let graph_called = Arc::new(AtomicBool::new(false));
     let graph_runner = TestEncoderGraphRunner {
         called: Arc::clone(&graph_called),
@@ -1523,61 +1535,41 @@ fn invalid_sample_rate_fails_closed_before_encoder_execution() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &invalid_audio,
         &mel_provider,
-        &prelude_runner,
         Arc::new(graph_runner),
     )
     .expect_err("invalid sample rate must fail before encoder execution");
-    assert!(
-        matches!(
-            error,
-            WhisperGgmlExecutorError::MelFeatureInputPreparationFailed { .. }
-                | WhisperGgmlExecutorError::TokenizerMissing { .. }
-                | WhisperGgmlExecutorError::DecoderWeightsMissing { .. }
-                | WhisperGgmlExecutorError::DecoderGraphExecutionFailed { .. }
-        ),
-        "unexpected fail-closed boundary error: {error}"
-    );
-    if matches!(
+    let message = error.to_string();
+    assert!(matches!(
         error,
         WhisperGgmlExecutorError::MelFeatureInputPreparationFailed { .. }
-    ) {
-        let message = error.to_string();
-        assert!(
-            message.contains("sample_rate_hz=8000"),
-            "unexpected error: {message}"
-        );
-        assert_eq!(
-            classify_whisper_execution_failure_stage(&message),
-            WhisperExecutionFailureStage::MelFeature
-        );
-        assert!(mel_called.load(Ordering::SeqCst), "mel seam must run");
-        assert!(
-            !prelude_called.load(Ordering::SeqCst),
-            "encoder prelude must not run for invalid sample rate"
-        );
-        assert!(
-            !graph_called.load(Ordering::SeqCst),
-            "encoder graph must not run for invalid sample rate"
-        );
-    }
+    ));
+    assert!(
+        message.contains("sample_rate_hz=8000"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        classify_whisper_execution_failure_stage(&message),
+        WhisperExecutionFailureStage::MelFeature
+    );
+    assert!(mel_called.load(Ordering::SeqCst), "mel/input seam must run");
+    assert!(
+        !graph_called.load(Ordering::SeqCst),
+        "encoder graph must not run for invalid sample rate"
+    );
 }
 
 #[test]
 fn nan_audio_fails_closed_before_encoder_execution() {
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime_path = temp.path().join("whisper-nan-audio.gguf");
-    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer("whisper-fixture");
+    let spec =
+        TinyGgufFixtureSpec::whisper_oasr_v1_graph_ready_for_runtime_fail_closed("whisper-fixture");
     write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write gguf fixture");
     let runtime_source =
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
 
-    let prelude_called = Arc::new(AtomicBool::new(false));
-    let prelude_runner = TestPreludeRunner {
-        called: Arc::clone(&prelude_called),
-        outcome: TestPreludeRunnerOutcome::Success,
-    };
     let graph_called = Arc::new(AtomicBool::new(false));
     let graph_runner = TestEncoderGraphRunner {
         called: Arc::clone(&graph_called),
@@ -1599,58 +1591,42 @@ fn nan_audio_fails_closed_before_encoder_execution() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &nan_audio,
         &mel_provider,
-        &prelude_runner,
         Arc::new(graph_runner),
     )
     .expect_err("non-finite audio must fail before encoder execution");
-    assert!(
-        matches!(
-            error,
-            WhisperGgmlExecutorError::MelFeatureInputPreparationFailed { .. }
-                | WhisperGgmlExecutorError::TokenizerMissing { .. }
-                | WhisperGgmlExecutorError::DecoderWeightsMissing { .. }
-                | WhisperGgmlExecutorError::DecoderGraphExecutionFailed { .. }
-        ),
-        "unexpected fail-closed boundary error: {error}"
-    );
-    if matches!(
+    let message = error.to_string();
+    assert!(matches!(
         error,
         WhisperGgmlExecutorError::MelFeatureInputPreparationFailed { .. }
-    ) {
-        let message = error.to_string();
-        assert!(
-            message.contains("samples_f32 contains non-finite values"),
-            "unexpected error: {message}"
-        );
-        assert_eq!(
-            classify_whisper_execution_failure_stage(&message),
-            WhisperExecutionFailureStage::MelFeature
-        );
-        assert!(mel_called.load(Ordering::SeqCst), "mel seam must run");
-        assert!(
-            !prelude_called.load(Ordering::SeqCst),
-            "encoder prelude must not run for non-finite audio"
-        );
-        assert!(
-            !graph_called.load(Ordering::SeqCst),
-            "encoder graph must not run for non-finite audio"
-        );
-    }
+    ));
+    assert!(
+        message.contains("samples_f32 contains non-finite values"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(
+        classify_whisper_execution_failure_stage(&message),
+        WhisperExecutionFailureStage::MelFeature
+    );
+    assert!(mel_called.load(Ordering::SeqCst), "mel/input seam must run");
+    assert!(
+        !graph_called.load(Ordering::SeqCst),
+        "encoder graph must not run for non-finite audio"
+    );
 }
 
 #[test]
-fn unsupported_primitive_fixture_fails_closed_with_real_prelude_runner() {
+fn whisper_prelude_plan_rejects_insufficient_positional_capacity() {
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime_path = temp.path().join("whisper-prelude-capacity.gguf");
     let spec =
-        TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_unsupported_primitive("whisper-fixture");
+        TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_unsupported_primitive("whisper-fixture")
+            .with_whisper_minimal_tokenizer();
     write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write gguf fixture");
     let runtime_source =
         validate_ggml_runtime_source_path(&runtime_path).expect("validate runtime source");
     let metadata =
         read_gguf_metadata_from_runtime_source(&runtime_source).expect("read gguf metadata");
     let adapter = builtin_adapter_descriptor(crate::arch::WHISPER_GGML_ARCHITECTURE_ID);
-    let runner = WhisperCpuEncoderPreludeComputeRunnerV0;
     let graph_runner = WhisperCpuEncoderGraphComputeRunnerV0;
     let mel_provider = TestMelFeatureInputProvider {
         called: Arc::new(AtomicBool::new(false)),
@@ -1664,35 +1640,25 @@ fn unsupported_primitive_fixture_fails_closed_with_real_prelude_runner() {
         &load_whisper_tensor_index(&runtime_source).expect("load tensor index"),
         &default_prepared_audio(),
         &mel_provider,
-        &runner,
         Arc::new(graph_runner),
     )
     .expect_err("fixture should force unsupported prelude primitive");
 
+    let message = error.to_string();
     assert!(
         matches!(
             error,
-            WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported { .. }
-                | WhisperGgmlExecutorError::TokenizerMissing { .. }
-                | WhisperGgmlExecutorError::DecoderWeightsMissing { .. }
-                | WhisperGgmlExecutorError::DecoderGraphExecutionFailed { .. }
+            WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported {
+                primitive: "encoder.positional_embedding.slice",
+                ..
+            }
         ),
-        "unexpected fail-closed boundary error: {error}"
+        "unexpected fail-closed boundary error: {message}"
     );
-    if matches!(
-        error,
-        WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported { .. }
-    ) {
-        let message = error.to_string();
-        assert_eq!(
-            classify_whisper_execution_failure_stage(&message),
-            WhisperExecutionFailureStage::EncoderPrelude
-        );
-        assert!(
-            message.contains("encoder.positional_embedding.slice"),
-            "unexpected error: {message}"
-        );
-    }
+    assert_eq!(
+        classify_whisper_execution_failure_stage(&message),
+        WhisperExecutionFailureStage::EncoderPrelude
+    );
 }
 
 #[test]

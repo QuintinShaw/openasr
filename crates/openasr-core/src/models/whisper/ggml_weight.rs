@@ -1,7 +1,10 @@
 //! Host tensor materialization shared by Whisper encoder and decoder bundles.
 
 use super::ggml_tensor_binding::{WhisperGgufTensorBinding, WhisperGgufTensorSlot};
-use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+use crate::ggml_runtime::{
+    GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GgmlCpuGraphError,
+    GgmlStaticTensor, GgmlStaticTensorArena, HostF16Bits, HostTensorBytes,
+};
 use crate::{GgufTensorDataReadError, GgufTensorDataReader};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +54,77 @@ impl WhisperMaterializedTensor {
             WhisperMaterializedTensorPayload::Quantized { bytes: values, .. } => {
                 bytes.add_usize(values.retained_bytes(), label)
             }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NormPlan<T> {
+    pub weight: T,
+    pub bias: T,
+}
+
+pub(super) fn vector_shape_matches(dims: &[u64], hidden: usize) -> bool {
+    matches!(dims, [last] | [_, last] if *last == hidden as u64)
+}
+
+impl<T: Clone> NormPlan<T> {
+    pub(super) fn parse<E>(
+        weight: Option<&T>,
+        bias: Option<&T>,
+        hidden: usize,
+        dims: impl Fn(&T) -> &[u64],
+        missing: impl FnOnce() -> E,
+        invalid: impl FnOnce(&T, String) -> E,
+    ) -> Result<Self, E> {
+        let (weight, bias) = weight.zip(bias).ok_or_else(missing)?;
+        for tensor in [weight, bias] {
+            if !vector_shape_matches(dims(tensor), hidden) {
+                return Err(invalid(
+                    tensor,
+                    format!("expected rank-1 [hidden] or rank-2 [*, hidden={hidden}]"),
+                ));
+            }
+        }
+        Ok(Self {
+            weight: weight.clone(),
+            bias: bias.clone(),
+        })
+    }
+}
+
+// Both owners defer uploads until the arena is allocated. Keep the original
+// Vec (encoder) or shared slice (decoder) for F32, and pin mapped host views
+// without copying or decoding their payloads.
+pub(super) enum PersistentTensorUpload<F> {
+    F16(GgmlStaticTensor, HostF16Bits, &'static str),
+    F32(GgmlStaticTensor, F, &'static str),
+    Bytes(GgmlStaticTensor, HostTensorBytes, &'static str),
+}
+
+impl<F: AsRef<[f32]>> PersistentTensorUpload<F> {
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::F16(_, values, _) => std::mem::size_of_val(&values[..]),
+            Self::F32(_, values, _) => std::mem::size_of_val(values.as_ref()),
+            Self::Bytes(_, values, _) => values.len(),
+        }
+    }
+
+    pub(super) fn upload(
+        self,
+        arena: &mut GgmlStaticTensorArena,
+    ) -> Result<(), (&'static str, GgmlCpuGraphError)> {
+        match self {
+            Self::F16(tensor, values, name) => arena
+                .set_f16_bits_slice(tensor, &values, name)
+                .map_err(|err| ("ggml_backend_tensor_set(persistent_f16)", err)),
+            Self::F32(tensor, values, name) => arena
+                .set_f32_slice(tensor, values.as_ref(), name)
+                .map_err(|err| ("ggml_backend_tensor_set(persistent_f32)", err)),
+            Self::Bytes(tensor, values, name) => arena
+                .set_bytes_slice(tensor, &values, name)
+                .map_err(|err| ("ggml_backend_tensor_set(persistent_bytes)", err)),
         }
     }
 }

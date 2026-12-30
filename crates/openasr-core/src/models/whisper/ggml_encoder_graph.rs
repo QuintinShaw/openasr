@@ -85,11 +85,7 @@ pub(crate) struct WhisperEncoderLayerPlan {
     pub mlp_fc2: WhisperEncoderLinearProjectionPlan,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WhisperEncoderNormPlan {
-    pub weight: WhisperEncoderGraphTensorRef,
-    pub bias: WhisperEncoderGraphTensorRef,
-}
+pub(crate) type WhisperEncoderNormPlan = super::ggml_weight::NormPlan<WhisperEncoderGraphTensorRef>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WhisperEncoderLinearProjectionPlan {
@@ -313,21 +309,23 @@ impl<'a> WhisperEncoderGraphBuilder<'a> {
         bias: Option<&WhisperEncoderGraphTensorRef>,
         hidden: usize,
     ) -> Result<WhisperEncoderNormPlan, WhisperEncoderGraphPlanError> {
-        let weight = weight.ok_or_else(|| WhisperEncoderGraphPlanError::MissingTensorBinding {
-            scope: scope.to_string(),
-            slot: slot_prefix,
-        })?;
-        let bias = bias.ok_or_else(|| WhisperEncoderGraphPlanError::MissingTensorBinding {
-            scope: scope.to_string(),
-            slot: slot_prefix,
-        })?;
-
-        validate_norm_shape(scope, slot_prefix, weight, hidden)?;
-        validate_norm_shape(scope, slot_prefix, bias, hidden)?;
-        Ok(WhisperEncoderNormPlan {
-            weight: weight.clone(),
-            bias: bias.clone(),
-        })
+        WhisperEncoderNormPlan::parse(
+            weight,
+            bias,
+            hidden,
+            |tensor| &tensor.dims,
+            || WhisperEncoderGraphPlanError::MissingTensorBinding {
+                scope: scope.to_string(),
+                slot: slot_prefix,
+            },
+            |tensor, reason| WhisperEncoderGraphPlanError::TensorShapeMismatch {
+                scope: scope.to_string(),
+                slot: slot_prefix,
+                tensor_name: tensor.tensor_name.clone(),
+                found_shape: tensor.dims.clone(),
+                reason,
+            },
+        )
     }
 
     fn parse_linear(
@@ -458,31 +456,6 @@ pub(crate) fn build_whisper_encoder_graph_plan(
     input_shape: WhisperEncoderGraphInputShape,
 ) -> Result<WhisperEncoderGraphPlan, WhisperEncoderGraphPlanError> {
     WhisperEncoderGraphBuilder::new(metadata, binding, materialization, input_shape).build()
-}
-
-fn validate_norm_shape(
-    scope: &str,
-    slot: &'static str,
-    tensor: &WhisperEncoderGraphTensorRef,
-    hidden: usize,
-) -> Result<(), WhisperEncoderGraphPlanError> {
-    let hidden_u64 = hidden as u64;
-    let ok = match tensor.dims.as_slice() {
-        [dim] => *dim == hidden_u64,
-        [_, last] => *last == hidden_u64,
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(WhisperEncoderGraphPlanError::TensorShapeMismatch {
-            scope: scope.to_string(),
-            slot,
-            tensor_name: tensor.tensor_name.clone(),
-            found_shape: tensor.dims.clone(),
-            reason: format!("expected rank-1 [hidden] or rank-2 [*, hidden={hidden}]"),
-        })
-    }
 }
 
 fn required_encoder_primitives() -> Vec<&'static str> {

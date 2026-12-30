@@ -1,0 +1,287 @@
+//! Fixed-window, Slaney-filtered log-mel features for Whisper-compatible inputs.
+
+use crate::NativeAsrError;
+use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale};
+use crate::models::audio_frontend::{PadMode, StftFramer, hann_window_periodic_scale_first};
+use crate::tensor::{TensorOwnedF32, TensorViewF32, linear_f32};
+
+pub(crate) const WHISPER_SAMPLE_RATE_HZ: u32 = 16_000;
+pub(crate) const WHISPER_N_FFT: usize = 400;
+pub(crate) const WHISPER_HOP_LENGTH: usize = 160;
+const WHISPER_MEL_FMIN: f32 = 0.0;
+const WHISPER_MEL_FMAX: f32 = 8_000.0;
+const WHISPER_LOG_SPEC_FLOOR: f32 = 1e-10;
+const WHISPER_LOG_SPEC_DYNAMIC_RANGE: f32 = 8.0;
+const WHISPER_LOG_SPEC_SHIFT: f32 = 4.0;
+
+#[derive(Debug, Clone, PartialEq)]
+struct WhisperMelFrontendPlan {
+    n_mels: usize,
+    target_frames: usize,
+    /// Periodic Hann window, `n_fft` (== `WHISPER_N_FFT`) long -- whisper
+    /// never needs the `win_length < n_fft` centering slack
+    /// [`crate::models::audio_frontend::hann_window_centered`] handles for
+    /// other families.
+    window: Vec<f32>,
+    mel_filters: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WhisperMelFeatures {
+    pub n_mels: usize,
+    pub n_frames: usize,
+    // Layout: mel-major ([mel][frame]) contiguous f32.
+    pub data: Vec<f32>,
+}
+
+impl WhisperMelFeatures {
+    fn into_tensor(self) -> Result<TensorOwnedF32, NativeAsrError> {
+        let expected = self.n_mels.checked_mul(self.n_frames).ok_or_else(|| {
+            NativeAsrError::SessionFailed {
+                message: "Whisper mel feature shape overflows value count".to_string(),
+            }
+        })?;
+        if self.data.len() != expected {
+            return Err(NativeAsrError::SessionFailed {
+                message: format!(
+                    "Whisper mel feature value count mismatch: got {}, expected {}",
+                    self.data.len(),
+                    expected
+                ),
+            });
+        }
+        TensorOwnedF32::contiguous(self.data, &[1, self.n_mels, self.n_frames]).map_err(|error| {
+            NativeAsrError::SessionFailed {
+                message: format!("Whisper frontend could not materialize log-mel tensor: {error}"),
+            }
+        })
+    }
+}
+
+fn build_whisper_mel_frontend_plan_v0(
+    n_mels: usize,
+    target_frames: usize,
+) -> Result<WhisperMelFrontendPlan, NativeAsrError> {
+    if n_mels == 0 {
+        return Err(NativeAsrError::UnsupportedModelPack {
+            reason: "Whisper frontend requires num_mel_bins > 0".to_string(),
+        });
+    }
+    if target_frames == 0 {
+        return Err(NativeAsrError::UnsupportedModelPack {
+            reason: "Whisper frontend requires target_frames > 0".to_string(),
+        });
+    }
+    Ok(WhisperMelFrontendPlan {
+        n_mels,
+        target_frames,
+        window: hann_window_periodic_scale_first(WHISPER_N_FFT),
+        mel_filters: crate::models::audio_frontend::mel::filterbank(FilterbankConfig {
+            scale: MelScale::Slaney,
+            sample_rate_hz: WHISPER_SAMPLE_RATE_HZ as f32,
+            n_fft: WHISPER_N_FFT,
+            n_mels,
+            fmin: WHISPER_MEL_FMIN,
+            fmax: WHISPER_MEL_FMAX,
+            // whisper's own pre-refactor filterbank builder computed the
+            // mel-domain edge ratio before scaling by the mel span; see
+            // `MelPointOrder::RatioFirst`'s doc for why this must stay
+            // pinned rather than reuse `parakeet_ctc`'s edge-construction
+            // order.
+            mel_point_order: MelPointOrder::RatioFirst,
+        }),
+    })
+}
+
+pub fn whisper_log_mel_spectrogram_16khz_mono_v0(
+    samples: &[f32],
+    n_mels: usize,
+    target_frames: usize,
+) -> Result<TensorOwnedF32, NativeAsrError> {
+    whisper_mel_features_from_samples(samples, n_mels, target_frames)?.into_tensor()
+}
+
+pub(crate) fn whisper_mel_features_from_samples(
+    samples: &[f32],
+    n_mels: usize,
+    target_frames: usize,
+) -> Result<WhisperMelFeatures, NativeAsrError> {
+    let plan = build_whisper_mel_frontend_plan_v0(n_mels, target_frames)?;
+    if samples.is_empty() {
+        return Err(NativeAsrError::SessionFailed {
+            message: "Whisper frontend requires at least one audio sample".to_string(),
+        });
+    }
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(NativeAsrError::SessionFailed {
+            message: "Whisper frontend input contains non-finite samples".to_string(),
+        });
+    }
+
+    // OpenAI whisper's `log_mel_spectrogram` pads/trims to a fixed
+    // `target_frames * hop` sample window before framing (untrusted-pack
+    // sizes stay checked-arithmetic since `target_frames` comes from parsed
+    // `.oasr` metadata).
+    let target_audio_samples = plan
+        .target_frames
+        .checked_mul(WHISPER_HOP_LENGTH)
+        .ok_or_else(|| NativeAsrError::SessionFailed {
+            message: "Whisper frontend target frame count overflows audio length".to_string(),
+        })?;
+    let audio = pad_or_trim_audio(samples, target_audio_samples);
+
+    let framer = StftFramer::new(
+        WHISPER_N_FFT,
+        WHISPER_N_FFT,
+        WHISPER_HOP_LENGTH,
+        PadMode::ReflectCenter,
+        plan.window,
+    );
+    let spectrogram =
+        framer
+            .power_spectrogram(&audio)
+            .map_err(|error| NativeAsrError::SessionFailed {
+                message: format!("Whisper frontend STFT failed: {error}"),
+            })?;
+
+    // `torch.stft(..., center=True, pad_mode="reflect")` on a signal padded
+    // to exactly `target_frames * hop` samples yields `target_frames + 1`
+    // frames; OpenAI whisper's `log_mel_spectrogram` always drops the
+    // trailing frame (`log_spec[..., :-1]`) to land on exactly
+    // `target_frames`.
+    let fft_bins = framer.n_fft_bins();
+    if spectrogram.n_frames <= plan.target_frames {
+        return Err(NativeAsrError::SessionFailed {
+            message: format!(
+                "Whisper frontend produced {} spectrogram frames, expected more than {}",
+                spectrogram.n_frames, plan.target_frames
+            ),
+        });
+    }
+    let frame_count = plan.target_frames;
+    let power_spectrogram = &spectrogram.data[..frame_count * fft_bins];
+
+    let power_view = TensorViewF32::contiguous(power_spectrogram, &[frame_count, fft_bins])
+        .map_err(|error| NativeAsrError::SessionFailed {
+            message: format!("Whisper frontend power spectrogram view failed: {error}"),
+        })?;
+    let mel_filter_view = TensorViewF32::contiguous(&plan.mel_filters, &[plan.n_mels, fft_bins])
+        .map_err(|error| NativeAsrError::SessionFailed {
+            message: format!("Whisper frontend mel filter view failed: {error}"),
+        })?;
+    let mel_rows = linear_f32(&power_view, &mel_filter_view, None).map_err(|error| {
+        NativeAsrError::SessionFailed {
+            message: format!("Whisper frontend mel projection failed: {error}"),
+        }
+    })?;
+    let mut mel_values = vec![0.0_f32; plan.n_mels * frame_count];
+    for frame_idx in 0..frame_count {
+        let src = &mel_rows[frame_idx * plan.n_mels..(frame_idx + 1) * plan.n_mels];
+        for (mel_idx, value) in src.iter().enumerate() {
+            mel_values[mel_idx * frame_count + frame_idx] = *value;
+        }
+    }
+    normalize_log_mel_in_place(&mut mel_values);
+    emit_mel_probe_trace(&mel_values, plan.n_mels, frame_count);
+    Ok(WhisperMelFeatures {
+        n_mels: plan.n_mels,
+        n_frames: frame_count,
+        data: mel_values,
+    })
+}
+
+fn emit_mel_probe_trace(values: &[f32], n_mels: usize, n_frames: usize) {
+    if std::env::var_os("OPENASR_WHISPER_MEL_TRACE").is_none() {
+        return;
+    }
+    let items = values
+        .iter()
+        .take(12)
+        .map(|value| format!("{value:.6}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (min, max, sum_abs) = values.iter().copied().fold(
+        (f32::INFINITY, f32::NEG_INFINITY, 0.0_f32),
+        |(min, max, sum_abs), value| (min.min(value), max.max(value), sum_abs + value.abs()),
+    );
+    let mean_abs = if values.is_empty() {
+        0.0
+    } else {
+        sum_abs / values.len() as f32
+    };
+    eprintln!(
+        "openasr_whisper_mel_trace n_mels={n_mels} n_frames={n_frames} first_mel_major={items} min={min:.6} max={max:.6} mean_abs={mean_abs:.6}"
+    );
+}
+
+fn pad_or_trim_audio(samples: &[f32], target_audio_samples: usize) -> Vec<f32> {
+    let trimmed = if samples.len() > target_audio_samples {
+        &samples[..target_audio_samples]
+    } else {
+        samples
+    };
+    let mut output = vec![0.0_f32; target_audio_samples];
+    output[..trimmed.len()].copy_from_slice(trimmed);
+    output
+}
+
+fn normalize_log_mel_in_place(values: &mut [f32]) {
+    for value in values.iter_mut() {
+        *value = value.max(WHISPER_LOG_SPEC_FLOOR).log10();
+    }
+    let max_value = values
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, |left, right| left.max(right));
+    let floor = max_value - WHISPER_LOG_SPEC_DYNAMIC_RANGE;
+    for value in values.iter_mut() {
+        *value = ((*value).max(floor) + WHISPER_LOG_SPEC_SHIFT) / WHISPER_LOG_SPEC_SHIFT;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontend_rejects_empty_input() {
+        let error = whisper_log_mel_spectrogram_16khz_mono_v0(&[], 80, 3000)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at least one audio sample"), "{error}");
+    }
+
+    #[test]
+    fn frontend_rejects_non_finite_input() {
+        let error = whisper_log_mel_spectrogram_16khz_mono_v0(&[0.0, f32::NAN], 80, 3000)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-finite"), "{error}");
+    }
+
+    #[test]
+    fn frontend_produces_expected_shape_for_one_second_waveform() {
+        let samples = (0..16_000)
+            .map(|index| {
+                let angle = 2.0 * std::f32::consts::PI * 440.0 * index as f32 / 16_000.0;
+                angle.sin() * 0.25
+            })
+            .collect::<Vec<_>>();
+        let mel = whisper_log_mel_spectrogram_16khz_mono_v0(&samples, 80, 3000).unwrap();
+        assert_eq!(mel.layout().shape(), &[1, 80, 3000]);
+        assert!(mel.data().iter().all(|value| value.is_finite()));
+        assert!(mel.data().iter().any(|value| *value > 0.0));
+    }
+
+    #[test]
+    fn mel_filterbank_matches_openai_whisper_slaney_reference_points() {
+        let plan = build_whisper_mel_frontend_plan_v0(80, 3000).unwrap();
+        assert!((plan.mel_filters[1] - 0.02486259).abs() < 1.0e-7);
+        let fft_bins = WHISPER_N_FFT / 2 + 1;
+        let row1_sum = plan.mel_filters[fft_bins..2 * fft_bins]
+            .iter()
+            .copied()
+            .sum::<f32>();
+        assert!((row1_sum - 0.02486259).abs() < 1.0e-7);
+    }
+}

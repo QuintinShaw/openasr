@@ -130,7 +130,8 @@ use super::ggml_tensor_binding::{
     WhisperGgufTensorBindings, bind_whisper_gguf_tensors,
 };
 use super::ggml_weight::{
-    WeightLoadError, WhisperMaterializedTensor, WhisperMaterializedTensorPayload,
+    PersistentTensorUpload, WeightLoadError, WhisperMaterializedTensor,
+    WhisperMaterializedTensorPayload,
 };
 use super::graph_config::{
     WhisperDecoderPlacementPolicy, whisper_decoder_graph_config, whisper_encoder_graph_config,
@@ -315,13 +316,11 @@ struct WhisperMelFeatureInput {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum WhisperEncoderPreludeSeamResult {
-    GraphExecuted {
-        runner_id: &'static str,
-        output_frames: usize,
-        output_hidden_size: usize,
-        output_hidden_f32: Vec<f32>,
-    },
+struct WhisperEncoderPreludeOutput {
+    runner_id: &'static str,
+    output_frames: usize,
+    output_hidden_size: usize,
+    output_hidden_f32: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -559,7 +558,7 @@ impl WhisperEncoderPreludeCachedRuntime {
         plan: &WhisperEncoderPreludePlan,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, WhisperGgmlExecutorError> {
-        let graph_config = whisper_encoder_prelude_cpu_graph_config(backend);
+        let graph_config = whisper_encoder_prelude_graph_config(backend);
         let runner = GgmlCpuGraphRunner::new(graph_config).map_err(|error| {
             WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
                 reason: format!("could not initialize cached prelude graph runner: {error}"),
@@ -593,7 +592,9 @@ impl WhisperEncoderPreludeCachedRuntime {
 
         let mut arena = runner
             .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(5))
-            .map_err(|error| map_graph_error("cached_prelude_static_tensor_arena", error))?;
+            .map_err(|error| {
+                map_prelude_graph_error("cached_prelude_static_tensor_arena", error)
+            })?;
         let conv1_weight_static = arena
             .new_tensor_3d_f16(
                 plan.conv1.kernel_size,
@@ -601,10 +602,14 @@ impl WhisperEncoderPreludeCachedRuntime {
                 plan.conv1.out_channels,
                 "cached_conv1_w",
             )
-            .map_err(|error| map_graph_error("ggml_new_tensor_3d_f16(cached_conv1_w)", error))?;
+            .map_err(|error| {
+                map_prelude_graph_error("ggml_new_tensor_3d_f16(cached_conv1_w)", error)
+            })?;
         let conv1_bias_static = arena
             .new_tensor_2d_f32(1, plan.conv1.out_channels, "cached_conv1_b")
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(cached_conv1_b)", error))?;
+            .map_err(|error| {
+                map_prelude_graph_error("ggml_new_tensor_2d(cached_conv1_b)", error)
+            })?;
         let conv2_weight_static = arena
             .new_tensor_3d_f16(
                 plan.conv2.kernel_size,
@@ -612,10 +617,14 @@ impl WhisperEncoderPreludeCachedRuntime {
                 plan.conv2.out_channels,
                 "cached_conv2_w",
             )
-            .map_err(|error| map_graph_error("ggml_new_tensor_3d_f16(cached_conv2_w)", error))?;
+            .map_err(|error| {
+                map_prelude_graph_error("ggml_new_tensor_3d_f16(cached_conv2_w)", error)
+            })?;
         let conv2_bias_static = arena
             .new_tensor_2d_f32(1, plan.conv2.out_channels, "cached_conv2_b")
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(cached_conv2_b)", error))?;
+            .map_err(|error| {
+                map_prelude_graph_error("ggml_new_tensor_2d(cached_conv2_b)", error)
+            })?;
         let positional_static = arena
             .new_tensor_2d_f32(
                 plan.output_hidden_size,
@@ -623,7 +632,7 @@ impl WhisperEncoderPreludeCachedRuntime {
                 "cached_encoder_positional",
             )
             .map_err(|error| {
-                map_graph_error("ggml_new_tensor_2d(cached_encoder_positional)", error)
+                map_prelude_graph_error("ggml_new_tensor_2d(cached_encoder_positional)", error)
             })?;
 
         arena
@@ -632,27 +641,27 @@ impl WhisperEncoderPreludeCachedRuntime {
                 conv1_weight_bits.as_ref(),
                 "cached_conv1_w",
             )
-            .map_err(|error| map_graph_error("upload cached_conv1_w", error))?;
+            .map_err(|error| map_prelude_graph_error("upload cached_conv1_w", error))?;
         arena
             .set_f32_slice(conv1_bias_static, conv1_bias_f32.as_ref(), "cached_conv1_b")
-            .map_err(|error| map_graph_error("upload cached_conv1_b", error))?;
+            .map_err(|error| map_prelude_graph_error("upload cached_conv1_b", error))?;
         arena
             .set_f16_bits_slice(
                 conv2_weight_static,
                 conv2_weight_bits.as_ref(),
                 "cached_conv2_w",
             )
-            .map_err(|error| map_graph_error("upload cached_conv2_w", error))?;
+            .map_err(|error| map_prelude_graph_error("upload cached_conv2_w", error))?;
         arena
             .set_f32_slice(conv2_bias_static, conv2_bias_f32.as_ref(), "cached_conv2_b")
-            .map_err(|error| map_graph_error("upload cached_conv2_b", error))?;
+            .map_err(|error| map_prelude_graph_error("upload cached_conv2_b", error))?;
         arena
             .set_f32_slice(
                 positional_static,
                 positional_f32.as_ref(),
                 "cached_encoder_positional",
             )
-            .map_err(|error| map_graph_error("upload cached_encoder_positional", error))?;
+            .map_err(|error| map_prelude_graph_error("upload cached_encoder_positional", error))?;
 
         Ok(Self {
             plan: plan.clone(),
@@ -668,13 +677,13 @@ impl WhisperEncoderPreludeCachedRuntime {
     }
 
     fn matches(&self, plan: &WhisperEncoderPreludePlan, backend: GgmlCpuGraphBackend) -> bool {
-        self.plan == *plan && self.graph_config == whisper_encoder_prelude_cpu_graph_config(backend)
+        self.plan == *plan && self.graph_config == whisper_encoder_prelude_graph_config(backend)
     }
 
     fn run(
         &mut self,
         mel_input: &WhisperMelFeatureInput,
-    ) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
+    ) -> Result<WhisperEncoderPreludeOutput, WhisperGgmlExecutorError> {
         let plan = &self.plan;
         if mel_input.shape.mel_bins != plan.input_shape.mel_bins
             || mel_input.shape.mel_frames != plan.input_shape.mel_frames
@@ -709,10 +718,10 @@ impl WhisperEncoderPreludeCachedRuntime {
                 plan.input_shape.mel_bins,
                 "mel",
             )
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(mel)", error))?;
+            .map_err(|error| map_prelude_graph_error("ggml_new_tensor_2d(mel)", error))?;
         graph
             .set_input(mel)
-            .map_err(|error| map_graph_error("ggml_set_input(mel)", error))?;
+            .map_err(|error| map_prelude_graph_error("ggml_set_input(mel)", error))?;
 
         let conv1 = apply_conv_1d_bias_activation(
             &graph,
@@ -730,7 +739,7 @@ impl WhisperEncoderPreludeCachedRuntime {
                 bias: "ggml_add(conv1_bias)",
                 activation: "ggml_gelu(conv1)",
             },
-            map_graph_error,
+            map_prelude_graph_error,
         )?;
         let conv2 = apply_conv_1d_bias_activation(
             &graph,
@@ -748,18 +757,18 @@ impl WhisperEncoderPreludeCachedRuntime {
                 bias: "ggml_add(conv2_bias)",
                 activation: "ggml_gelu(conv2)",
             },
-            map_graph_error,
+            map_prelude_graph_error,
         )?;
         let conv2 = graph
             .permute(conv2, 1, 0, 2, 3)
             .and_then(|tensor| graph.cont(tensor))
-            .map_err(|error| map_graph_error("ggml_cont(conv2_transposed)", error))?;
+            .map_err(|error| map_prelude_graph_error("ggml_cont(conv2_transposed)", error))?;
         let prelude_output = graph
             .add(conv2, self.arena.graph_tensor(self.positional))
-            .map_err(|error| map_graph_error("ggml_add(encoder_positional)", error))?;
+            .map_err(|error| map_prelude_graph_error("ggml_add(encoder_positional)", error))?;
         graph
             .set_output(prelude_output)
-            .map_err(|error| map_graph_error("ggml_set_output(encoder_prelude)", error))?;
+            .map_err(|error| map_prelude_graph_error("ggml_set_output(encoder_prelude)", error))?;
         graph
             .set_f32_slice(mel, &mel_input.values_f32, "mel")
             .map_err(
@@ -791,7 +800,7 @@ impl WhisperEncoderPreludeCachedRuntime {
                     reason: format!("encoder prelude graph compute failed: {error}"),
                 },
             )?;
-        Ok(WhisperEncoderPreludeSeamResult::GraphExecuted {
+        Ok(WhisperEncoderPreludeOutput {
             runner_id: WHISPER_ENCODER_PRELUDE_RUNNER_ID,
             output_frames: plan.output_frames,
             output_hidden_size: plan.output_hidden_size,
@@ -840,7 +849,7 @@ struct WhisperDecoderActorJob {
     initial_prompt_tokens: Vec<u32>,
     request_options: GgmlAsrExecutionOptions,
     trace: WhisperGgmlTrace,
-    prelude_result: WhisperEncoderPreludeSeamResult,
+    prelude_result: WhisperEncoderPreludeOutput,
     decoder_state: Seq2SeqDecoderState,
     audio_duration: f32,
     allow_persistent_session_reuse: bool,
@@ -1128,21 +1137,6 @@ impl WhisperDecoderTensorSource for WhisperDecoderMaterializedTensorSource {
     }
 }
 
-trait WhisperEncoderPreludeRunner: Send + Sync {
-    fn runner_id(&self) -> &'static str;
-    fn supports_owner_thread_cached_runtime(&self) -> bool {
-        false
-    }
-    fn run_encoder_prelude(
-        &self,
-        _runtime_source: &GgmlRuntimeSource,
-        encoder_weights: &WhisperEncoderWeightBundle,
-        plan: &WhisperEncoderPreludePlan,
-        mel_input: &WhisperMelFeatureInput,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError>;
-}
-
 /// The resolved input one encoder graph compute call runs against: which
 /// pack, which architecture metadata, which materialized weights, the
 /// planned graph shape, the prelude's hidden-state output, and the backend
@@ -1174,9 +1168,6 @@ trait WhisperMelFeatureInputProvider: Send + Sync {
         prepared_audio: &GgmlAsrPreparedAudioView,
     ) -> Result<WhisperMelFeatureInput, WhisperGgmlExecutorError>;
 }
-
-#[derive(Debug, Default, Clone, Copy)]
-struct WhisperCpuEncoderPreludeComputeRunnerV0;
 
 #[derive(Debug, Default, Clone, Copy)]
 struct WhisperCpuEncoderGraphComputeRunnerV0;
@@ -1220,301 +1211,6 @@ struct WhisperDecoderStepPlanLookup {
     plan: Arc<WhisperDecoderGraphPlan>,
     plan_cache_status: WhisperDecoderStepPlanCacheStatus,
     plan_build_ms: u128,
-}
-
-impl WhisperEncoderPreludeRunner for WhisperCpuEncoderPreludeComputeRunnerV0 {
-    fn runner_id(&self) -> &'static str {
-        WHISPER_ENCODER_PRELUDE_RUNNER_ID
-    }
-
-    fn supports_owner_thread_cached_runtime(&self) -> bool {
-        true
-    }
-
-    fn run_encoder_prelude(
-        &self,
-        _runtime_source: &GgmlRuntimeSource,
-        encoder_weights: &WhisperEncoderWeightBundle,
-        plan: &WhisperEncoderPreludePlan,
-        mel_input: &WhisperMelFeatureInput,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
-        if mel_input.shape.mel_bins != plan.input_shape.mel_bins
-            || mel_input.shape.mel_frames != plan.input_shape.mel_frames
-        {
-            return Err(WhisperGgmlExecutorError::MelFeatureInputPreparationFailed {
-                reason: format!(
-                    "mel shape mismatch from source '{}': got ({}, {}), expected ({}, {})",
-                    mel_input.source_label,
-                    mel_input.shape.mel_frames,
-                    mel_input.shape.mel_bins,
-                    plan.input_shape.mel_frames,
-                    plan.input_shape.mel_bins
-                ),
-            });
-        }
-        let expected_mel_values = plan.input_shape.mel_frames * plan.input_shape.mel_bins;
-        if mel_input.values_f32.len() != expected_mel_values {
-            return Err(WhisperGgmlExecutorError::MelFeatureInputPreparationFailed {
-                reason: format!(
-                    "mel value count mismatch from source '{}': got {}, expected {}",
-                    mel_input.source_label,
-                    mel_input.values_f32.len(),
-                    expected_mel_values
-                ),
-            });
-        }
-        if plan.output_frames > plan.positional_embedding.max_positions {
-            return Err(
-                WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported {
-                    primitive: "encoder.positional_embedding.slice",
-                    reason: format!(
-                        "projected frames {} exceed positional capacity {}",
-                        plan.output_frames, plan.positional_embedding.max_positions
-                    ),
-                },
-            );
-        }
-        let mut runner = GgmlCpuGraphRunner::new(whisper_encoder_prelude_cpu_graph_config(backend))
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!("could not initialize ggml cpu graph runner: {error}"),
-                },
-            )?;
-        // Conv-stem weight bytes are constant per pack; resolve and encode them
-        // up front so they can live in a WEIGHTS-usage arena (below) instead of
-        // per-call graph-input leaves. ggml's scheduler only offloads a conv/
-        // matmul when its weight `src` lives in a WEIGHTS buffer, so the two
-        // conv_1d ops used to pin the prelude to the CPU even on a Metal backend.
-        // Mel and the run-length positional slice stay genuine graph inputs.
-        let encoder_tensor_index = build_encoder_tensor_index(encoder_weights);
-        let conv1_weight =
-            lookup_encoder_tensor_for_prelude(&encoder_tensor_index, &plan.conv1.weight_name)?;
-        let conv1_bias =
-            lookup_encoder_tensor_for_prelude(&encoder_tensor_index, &plan.conv1.bias_name)?;
-        let conv2_weight =
-            lookup_encoder_tensor_for_prelude(&encoder_tensor_index, &plan.conv2.weight_name)?;
-        let conv2_bias =
-            lookup_encoder_tensor_for_prelude(&encoder_tensor_index, &plan.conv2.bias_name)?;
-        let positional_embedding = lookup_encoder_tensor_for_prelude(
-            &encoder_tensor_index,
-            &plan.positional_embedding.tensor_name,
-        )?;
-
-        let conv1_weight_bits = encode_prelude_conv_weight_f16_bits(conv1_weight, &plan.conv1)?;
-        let conv1_bias_f32 = encoder_tensor_tail_f32_values(conv1_bias, plan.conv1.out_channels)
-            .map_err(|reason| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed { reason })?;
-        let conv2_weight_bits = encode_prelude_conv_weight_f16_bits(conv2_weight, &plan.conv2)?;
-        let conv2_bias_f32 = encoder_tensor_tail_f32_values(conv2_bias, plan.conv2.out_channels)
-            .map_err(|reason| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed { reason })?;
-        let positional_f32 = slice_encoder_positional_embedding_for_prelude(
-            positional_embedding,
-            plan.output_frames,
-            plan.output_hidden_size,
-        )?;
-
-        // Conv-stem weights resident in the arena's WEIGHTS-usage backend buffer
-        // (mirrors the dolphin/cohere encoders). Allocate then upload once; the
-        // uploaded bytes are identical to the previous per-call graph inputs, so
-        // the prelude output is unchanged -- only the buffer each conv op reads
-        // its weight from moves off the compute graph.
-        let mut arena = runner
-            .start_static_tensor_arena(GgmlCpuGraphConfig::metadata_context_bytes(4))
-            .map_err(|error| map_graph_error("static_tensor_arena", error))?;
-        let conv1_w_static = arena
-            .new_tensor_3d_f16(
-                plan.conv1.kernel_size,
-                plan.conv1.in_channels,
-                plan.conv1.out_channels,
-                "conv1_w",
-            )
-            .map_err(|error| map_graph_error("ggml_new_tensor_3d_f16(conv1_w)", error))?;
-        let conv1_b_static = arena
-            .new_tensor_2d_f32(1, plan.conv1.out_channels, "conv1_b")
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(conv1_b)", error))?;
-        let conv2_w_static = arena
-            .new_tensor_3d_f16(
-                plan.conv2.kernel_size,
-                plan.conv2.in_channels,
-                plan.conv2.out_channels,
-                "conv2_w",
-            )
-            .map_err(|error| map_graph_error("ggml_new_tensor_3d_f16(conv2_w)", error))?;
-        let conv2_b_static = arena
-            .new_tensor_2d_f32(1, plan.conv2.out_channels, "conv2_b")
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(conv2_b)", error))?;
-        arena
-            .set_f16_bits_slice(conv1_w_static, conv1_weight_bits.as_ref(), "conv1_w")
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!(
-                        "could not upload conv1 weight '{}' into prelude arena: {error}",
-                        plan.conv1.weight_name
-                    ),
-                },
-            )?;
-        arena
-            .set_f32_slice(conv1_b_static, conv1_bias_f32.as_ref(), "conv1_b")
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!(
-                        "could not upload conv1 bias '{}' into prelude arena: {error}",
-                        plan.conv1.bias_name
-                    ),
-                },
-            )?;
-        arena
-            .set_f16_bits_slice(conv2_w_static, conv2_weight_bits.as_ref(), "conv2_w")
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!(
-                        "could not upload conv2 weight '{}' into prelude arena: {error}",
-                        plan.conv2.weight_name
-                    ),
-                },
-            )?;
-        arena
-            .set_f32_slice(conv2_b_static, conv2_bias_f32.as_ref(), "conv2_b")
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!(
-                        "could not upload conv2 bias '{}' into prelude arena: {error}",
-                        plan.conv2.bias_name
-                    ),
-                },
-            )?;
-
-        let mut graph = runner.start_graph();
-
-        let mel = graph
-            .new_tensor_2d_f32(
-                plan.input_shape.mel_frames,
-                plan.input_shape.mel_bins,
-                "mel",
-            )
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(mel)", error))?;
-        let positional = graph
-            .new_tensor_2d_f32(
-                plan.output_hidden_size,
-                plan.output_frames,
-                "encoder_positional",
-            )
-            .map_err(|error| map_graph_error("ggml_new_tensor_2d(encoder_positional)", error))?;
-
-        graph
-            .set_input(mel)
-            .map_err(|error| map_graph_error("ggml_set_input(mel)", error))?;
-        graph
-            .set_input(positional)
-            .map_err(|error| map_graph_error("ggml_set_input(encoder_positional)", error))?;
-
-        let conv1_w = arena.graph_tensor(conv1_w_static);
-        let conv1_b = arena.graph_tensor(conv1_b_static);
-        let conv2_w = arena.graph_tensor(conv2_w_static);
-        let conv2_b = arena.graph_tensor(conv2_b_static);
-
-        let conv1 = apply_conv_1d_bias_activation(
-            &graph,
-            conv1_w,
-            mel,
-            conv1_b,
-            Conv1dParams {
-                stride: plan.conv1.stride,
-                padding: plan.conv1.padding,
-                dilation: plan.conv1.dilation,
-            },
-            ConvActivation::Gelu,
-            ConvBlockSteps {
-                conv: "ggml_conv_1d(conv1)",
-                bias: "ggml_add(conv1_bias)",
-                activation: "ggml_gelu(conv1)",
-            },
-            map_graph_error,
-        )?;
-
-        let conv2 = apply_conv_1d_bias_activation(
-            &graph,
-            conv2_w,
-            conv1,
-            conv2_b,
-            Conv1dParams {
-                stride: plan.conv2.stride,
-                padding: plan.conv2.padding,
-                dilation: plan.conv2.dilation,
-            },
-            ConvActivation::Gelu,
-            ConvBlockSteps {
-                conv: "ggml_conv_1d(conv2)",
-                bias: "ggml_add(conv2_bias)",
-                activation: "ggml_gelu(conv2)",
-            },
-            map_graph_error,
-        )?;
-        let conv2 = graph
-            .permute(conv2, 1, 0, 2, 3)
-            .map_err(|error| map_graph_error("ggml_transpose(conv2)", error))?;
-        let conv2 = graph
-            .cont(conv2)
-            .map_err(|error| map_graph_error("ggml_cont(conv2_transposed)", error))?;
-        let prelude_output = graph
-            .add(conv2, positional)
-            .map_err(|error| map_graph_error("ggml_add(encoder_positional)", error))?;
-        graph
-            .set_output(prelude_output)
-            .map_err(|error| map_graph_error("ggml_set_output(encoder_prelude)", error))?;
-
-        // Only the genuine per-call inputs are uploaded into the compute graph;
-        // the conv-stem weights already reside in the arena's WEIGHTS buffer.
-        graph
-            .set_f32_slice(mel, &mel_input.values_f32, "mel")
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!("could not upload mel feature input: {error}"),
-                },
-            )?;
-        graph
-            .set_f32_slice(positional, positional_f32.as_ref(), "encoder_positional")
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!(
-                        "could not upload positional embedding '{}' for prelude compute: {error}",
-                        plan.positional_embedding.tensor_name
-                    ),
-                },
-            )?;
-
-        if std::env::var_os("OPENASR_WHISPER_GGML_TRACE_PRELUDE").is_some() {
-            let conv2_probe = graph
-                .compute_output_f32(conv2, plan.output_frames * plan.output_hidden_size)
-                .map_err(
-                    |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                        reason: format!("encoder prelude conv2 probe compute failed: {error}"),
-                    },
-                )?;
-            emit_tensor_probe_trace(
-                "prelude_probe",
-                "conv2_transposed",
-                &conv2_probe,
-                plan.output_frames,
-                plan.output_hidden_size,
-            );
-        }
-
-        let hidden_by_seq = graph
-            .compute_output_f32(prelude_output, plan.output_frames * plan.output_hidden_size)
-            .map_err(
-                |error| WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-                    reason: format!("encoder prelude graph compute failed: {error}"),
-                },
-            )?;
-
-        Ok(WhisperEncoderPreludeSeamResult::GraphExecuted {
-            runner_id: self.runner_id(),
-            output_frames: plan.output_frames,
-            output_hidden_size: plan.output_hidden_size,
-            output_hidden_f32: hidden_by_seq,
-        })
-    }
 }
 
 impl WhisperEncoderGraphRunner for WhisperCpuEncoderGraphComputeRunnerV0 {
@@ -2032,25 +1728,8 @@ struct WhisperEncoderResidentWeightCache {
     upload_stats: WhisperEncoderGraphUploadStats,
 }
 
-#[derive(Debug)]
-enum WhisperEncoderResidentWeightUpload<'a> {
-    F32 {
-        tensor: GgmlStaticTensor,
-        values: Vec<f32>,
-    },
-    F16BitsBorrowed {
-        tensor: GgmlStaticTensor,
-        values: &'a [u16],
-    },
-    F16BitsOwned {
-        tensor: GgmlStaticTensor,
-        values: HostF16Bits,
-    },
-    QuantizedBytesBorrowed {
-        tensor: GgmlStaticTensor,
-        values: &'a [u8],
-    },
-}
+type EncoderWeightUpload = PersistentTensorUpload<Vec<f32>>;
+const ENCODER_WEIGHT: &str = "resident_encoder_weight";
 
 impl<'a> WhisperEncoderGraphUpload<'a> {
     fn f32_owned(tensor: GgmlCpuTensor<'a>, values: Vec<f32>, label: &'static str) -> Self {
@@ -2725,10 +2404,10 @@ fn upload_encoder_graph_inputs<'a>(
     Ok(stats)
 }
 
-fn build_encoder_resident_weight_cache<'weights>(
+fn build_encoder_resident_weight_cache(
     runner: &GgmlCpuGraphRunner,
-    source_tensors: &HashMap<&str, &'weights WhisperMaterializedTensor>,
-    encoder_weights: &'weights WhisperEncoderWeightBundle,
+    source_tensors: &HashMap<&str, &WhisperMaterializedTensor>,
+    encoder_weights: &WhisperEncoderWeightBundle,
     plan: &WhisperEncoderGraphPlan,
     runtime_preflight: &GgufRuntimeSourcePreflight,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
@@ -2762,7 +2441,7 @@ fn build_encoder_resident_weight_cache<'weights>(
     );
     let mut tensors_by_name = HashMap::with_capacity(source_tensors.len());
     let mut loaded_tensors_by_name = HashMap::new();
-    let mut uploads: Vec<WhisperEncoderResidentWeightUpload<'weights>> = Vec::new();
+    let mut uploads: Vec<EncoderWeightUpload> = Vec::new();
 
     for layer_plan in &plan.layers {
         let layer_weights = encoder_weights
@@ -2774,128 +2453,81 @@ fn build_encoder_resident_weight_cache<'weights>(
                     layer_plan.layer_idx
                 ),
             })?;
-        add_resident_encoder_norm(
-            &arena,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.self_attn_norm,
-            "resident_self_attn_norm",
-        )?;
-        add_resident_encoder_linear(
-            &arena,
-            loaded_weights.as_ref(),
-            loaded_f16_weight_mode,
-            &mut loaded_tensors_by_name,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.self_attn_q,
-            "resident_self_attn_q",
-        )?;
-        add_resident_encoder_bias(
-            &arena,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_weights.self_attn_q_bias,
-            layer_plan.self_attn_q.output_dim,
-            "resident_self_attn_q_bias",
-        )?;
-        add_resident_encoder_linear(
-            &arena,
-            loaded_weights.as_ref(),
-            loaded_f16_weight_mode,
-            &mut loaded_tensors_by_name,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.self_attn_k,
-            "resident_self_attn_k",
-        )?;
-        add_resident_encoder_linear(
-            &arena,
-            loaded_weights.as_ref(),
-            loaded_f16_weight_mode,
-            &mut loaded_tensors_by_name,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.self_attn_v,
-            "resident_self_attn_v",
-        )?;
-        add_resident_encoder_bias(
-            &arena,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_weights.self_attn_v_bias,
-            layer_plan.self_attn_v.output_dim,
-            "resident_self_attn_v_bias",
-        )?;
-        add_resident_encoder_linear(
-            &arena,
-            loaded_weights.as_ref(),
-            loaded_f16_weight_mode,
-            &mut loaded_tensors_by_name,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.self_attn_out,
-            "resident_self_attn_out",
-        )?;
-        add_resident_encoder_bias(
-            &arena,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_weights.self_attn_out_bias,
-            layer_plan.self_attn_out.output_dim,
-            "resident_self_attn_out_bias",
-        )?;
-        add_resident_encoder_norm(
-            &arena,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.mlp_norm,
-            "resident_mlp_norm",
-        )?;
-        add_resident_encoder_linear(
-            &arena,
-            loaded_weights.as_ref(),
-            loaded_f16_weight_mode,
-            &mut loaded_tensors_by_name,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.mlp_fc1,
-            "resident_mlp_fc1",
-        )?;
-        add_resident_encoder_bias(
-            &arena,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_weights.fc1_bias,
-            layer_plan.mlp_fc1.output_dim,
-            "resident_mlp_fc1_bias",
-        )?;
-        add_resident_encoder_linear(
-            &arena,
-            loaded_weights.as_ref(),
-            loaded_f16_weight_mode,
-            &mut loaded_tensors_by_name,
-            source_tensors,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_plan.mlp_fc2,
-            "resident_mlp_fc2",
-        )?;
-        add_resident_encoder_bias(
-            &arena,
-            &mut tensors_by_name,
-            &mut uploads,
-            &layer_weights.fc2_bias,
-            layer_plan.mlp_fc2.output_dim,
-            "resident_mlp_fc2_bias",
-        )?;
+        for (norm, label, projections) in [
+            (
+                &layer_plan.self_attn_norm,
+                "resident_self_attn_norm",
+                &[
+                    (
+                        &layer_plan.self_attn_q,
+                        "resident_self_attn_q",
+                        Some((&layer_weights.self_attn_q_bias, "resident_self_attn_q_bias")),
+                    ),
+                    (&layer_plan.self_attn_k, "resident_self_attn_k", None),
+                    (
+                        &layer_plan.self_attn_v,
+                        "resident_self_attn_v",
+                        Some((&layer_weights.self_attn_v_bias, "resident_self_attn_v_bias")),
+                    ),
+                    (
+                        &layer_plan.self_attn_out,
+                        "resident_self_attn_out",
+                        Some((
+                            &layer_weights.self_attn_out_bias,
+                            "resident_self_attn_out_bias",
+                        )),
+                    ),
+                ][..],
+            ),
+            (
+                &layer_plan.mlp_norm,
+                "resident_mlp_norm",
+                &[
+                    (
+                        &layer_plan.mlp_fc1,
+                        "resident_mlp_fc1",
+                        Some((&layer_weights.fc1_bias, "resident_mlp_fc1_bias")),
+                    ),
+                    (
+                        &layer_plan.mlp_fc2,
+                        "resident_mlp_fc2",
+                        Some((&layer_weights.fc2_bias, "resident_mlp_fc2_bias")),
+                    ),
+                ][..],
+            ),
+        ] {
+            add_resident_encoder_norm(
+                &arena,
+                source_tensors,
+                &mut tensors_by_name,
+                &mut uploads,
+                norm,
+                label,
+            )?;
+            for &(projection, label, bias) in projections {
+                add_resident_encoder_linear(
+                    &arena,
+                    loaded_weights.as_ref(),
+                    loaded_f16_weight_mode,
+                    &mut loaded_tensors_by_name,
+                    source_tensors,
+                    &mut tensors_by_name,
+                    &mut uploads,
+                    projection,
+                    label,
+                )?;
+                if let Some((tensor, bias_label)) = bias {
+                    add_resident_encoder_materialized_f32_vector(
+                        &arena,
+                        &mut tensors_by_name,
+                        &mut uploads,
+                        tensor,
+                        projection.output_dim,
+                        bias_label,
+                    )?;
+                }
+            }
+        }
     }
     add_resident_encoder_norm(
         &arena,
@@ -2906,44 +2538,15 @@ fn build_encoder_resident_weight_cache<'weights>(
         "resident_final_norm",
     )?;
 
-    let mut stats = WhisperEncoderGraphUploadStats { count: 0, bytes: 0 };
+    let mut stats = WhisperEncoderGraphUploadStats {
+        count: uploads.len(),
+        bytes: 0,
+    };
     for upload in uploads {
-        match upload {
-            WhisperEncoderResidentWeightUpload::F32 { tensor, values } => {
-                stats.count = stats.count.saturating_add(1);
-                stats.bytes = stats
-                    .bytes
-                    .saturating_add(values.len().saturating_mul(std::mem::size_of::<f32>()));
-                arena
-                    .set_f32_slice(tensor, &values, "resident_encoder_weight")
-                    .map_err(|error| map_encoder_graph_error("resident_encoder_weight", error))?;
-            }
-            WhisperEncoderResidentWeightUpload::F16BitsBorrowed { tensor, values } => {
-                stats.count = stats.count.saturating_add(1);
-                stats.bytes = stats
-                    .bytes
-                    .saturating_add(values.len().saturating_mul(std::mem::size_of::<u16>()));
-                arena
-                    .set_f16_bits_slice(tensor, values, "resident_encoder_weight")
-                    .map_err(|error| map_encoder_graph_error("resident_encoder_weight", error))?;
-            }
-            WhisperEncoderResidentWeightUpload::F16BitsOwned { tensor, values } => {
-                stats.count = stats.count.saturating_add(1);
-                stats.bytes = stats
-                    .bytes
-                    .saturating_add(values.len().saturating_mul(std::mem::size_of::<u16>()));
-                arena
-                    .set_f16_bits_slice(tensor, &values, "resident_encoder_weight")
-                    .map_err(|error| map_encoder_graph_error("resident_encoder_weight", error))?;
-            }
-            WhisperEncoderResidentWeightUpload::QuantizedBytesBorrowed { tensor, values } => {
-                stats.count = stats.count.saturating_add(1);
-                stats.bytes = stats.bytes.saturating_add(values.len());
-                arena
-                    .set_bytes_slice(tensor, values, "resident_encoder_weight")
-                    .map_err(|error| map_encoder_graph_error("resident_encoder_weight", error))?;
-            }
-        }
+        stats.bytes = stats.bytes.saturating_add(upload.bytes());
+        upload
+            .upload(&mut arena)
+            .map_err(|(_, error)| map_encoder_graph_error(ENCODER_WEIGHT, error))?;
     }
 
     Ok(WhisperEncoderResidentWeightCache {
@@ -2955,11 +2558,11 @@ fn build_encoder_resident_weight_cache<'weights>(
     })
 }
 
-fn add_resident_encoder_norm<'weights>(
+fn add_resident_encoder_norm(
     arena: &GgmlStaticTensorArena,
-    source_tensors: &HashMap<&str, &'weights WhisperMaterializedTensor>,
+    source_tensors: &HashMap<&str, &WhisperMaterializedTensor>,
     tensors_by_name: &mut HashMap<String, GgmlStaticTensor>,
-    uploads: &mut Vec<WhisperEncoderResidentWeightUpload<'weights>>,
+    uploads: &mut Vec<EncoderWeightUpload>,
     norm: &WhisperEncoderNormPlan,
     label: &'static str,
 ) -> Result<(), WhisperGgmlExecutorError> {
@@ -2974,69 +2577,25 @@ fn add_resident_encoder_norm<'weights>(
             norm.weight.tensor_name
         ),
     })?;
-    add_resident_encoder_f32_vector(
-        arena,
-        source_tensors,
-        tensors_by_name,
-        uploads,
-        &norm.weight,
-        hidden,
-        label,
-    )?;
-    add_resident_encoder_f32_vector(
-        arena,
-        source_tensors,
-        tensors_by_name,
-        uploads,
-        &norm.bias,
-        hidden,
-        label,
-    )
+    for tensor in [&norm.weight, &norm.bias] {
+        let tensor = lookup_encoder_tensor_for_resident(source_tensors, &tensor.tensor_name)?;
+        add_resident_encoder_materialized_f32_vector(
+            arena,
+            tensors_by_name,
+            uploads,
+            tensor,
+            hidden,
+            label,
+        )?;
+    }
+    Ok(())
 }
 
-fn add_resident_encoder_bias<'weights>(
+fn add_resident_encoder_materialized_f32_vector(
     arena: &GgmlStaticTensorArena,
     tensors_by_name: &mut HashMap<String, GgmlStaticTensor>,
-    uploads: &mut Vec<WhisperEncoderResidentWeightUpload<'weights>>,
-    tensor: &'weights WhisperMaterializedTensor,
-    expected_len: usize,
-    label: &'static str,
-) -> Result<(), WhisperGgmlExecutorError> {
-    add_resident_encoder_materialized_f32_vector(
-        arena,
-        tensors_by_name,
-        uploads,
-        tensor,
-        expected_len,
-        label,
-    )
-}
-
-fn add_resident_encoder_f32_vector<'weights>(
-    arena: &GgmlStaticTensorArena,
-    source_tensors: &HashMap<&str, &'weights WhisperMaterializedTensor>,
-    tensors_by_name: &mut HashMap<String, GgmlStaticTensor>,
-    uploads: &mut Vec<WhisperEncoderResidentWeightUpload<'weights>>,
-    tensor_ref: &WhisperEncoderGraphTensorRef,
-    expected_len: usize,
-    label: &'static str,
-) -> Result<(), WhisperGgmlExecutorError> {
-    let tensor = lookup_encoder_tensor_for_resident(source_tensors, &tensor_ref.tensor_name)?;
-    add_resident_encoder_materialized_f32_vector(
-        arena,
-        tensors_by_name,
-        uploads,
-        tensor,
-        expected_len,
-        label,
-    )
-}
-
-fn add_resident_encoder_materialized_f32_vector<'weights>(
-    arena: &GgmlStaticTensorArena,
-    tensors_by_name: &mut HashMap<String, GgmlStaticTensor>,
-    uploads: &mut Vec<WhisperEncoderResidentWeightUpload<'weights>>,
-    tensor: &'weights WhisperMaterializedTensor,
+    uploads: &mut Vec<EncoderWeightUpload>,
+    tensor: &WhisperMaterializedTensor,
     expected_len: usize,
     label: &'static str,
 ) -> Result<(), WhisperGgmlExecutorError> {
@@ -3049,22 +2608,23 @@ fn add_resident_encoder_materialized_f32_vector<'weights>(
         .new_tensor_1d_f32(expected_len, label)
         .map_err(|error| map_encoder_graph_error("ggml_new_static_tensor_1d(f32)", error))?;
     tensors_by_name.insert(tensor.tensor_name.clone(), static_tensor);
-    uploads.push(WhisperEncoderResidentWeightUpload::F32 {
-        tensor: static_tensor,
-        values: values.into_owned(),
-    });
+    uploads.push(EncoderWeightUpload::F32(
+        static_tensor,
+        values.into_owned(),
+        ENCODER_WEIGHT,
+    ));
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_resident_encoder_linear<'weights>(
+fn add_resident_encoder_linear(
     arena: &GgmlStaticTensorArena,
     loaded_weights: Option<&GgmlLoadedWeightContext>,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     loaded_tensors_by_name: &mut HashMap<String, GgmlLoadedTensor>,
-    source_tensors: &HashMap<&str, &'weights WhisperMaterializedTensor>,
+    source_tensors: &HashMap<&str, &WhisperMaterializedTensor>,
     tensors_by_name: &mut HashMap<String, GgmlStaticTensor>,
-    uploads: &mut Vec<WhisperEncoderResidentWeightUpload<'weights>>,
+    uploads: &mut Vec<EncoderWeightUpload>,
     projection: &WhisperEncoderLinearProjectionPlan,
     label: &'static str,
 ) -> Result<(), WhisperGgmlExecutorError> {
@@ -3127,12 +2687,9 @@ fn add_resident_encoder_linear<'weights>(
             .map_err(|error| map_encoder_graph_error("ggml_new_static_tensor_2d(f16)", error))?,
     };
     tensors_by_name.insert(projection.weight.tensor_name.clone(), static_tensor);
-    match &tensor.payload {
-        WhisperMaterializedTensorPayload::Quantized {
-            ggml_type: _,
-            bytes,
-        } => {
-            if projection.weight_layout != WhisperEncoderLinearWeightLayout::InputOutput {
+    let upload = match &tensor.payload {
+        WhisperMaterializedTensorPayload::Quantized { bytes, .. } => {
+            if !is_input_output {
                 return Err(WhisperGgmlExecutorError::EncoderGraphExecutionFailed {
                     reason: format!(
                         "quantized linear projection '{}' requires input-output layout",
@@ -3140,18 +2697,10 @@ fn add_resident_encoder_linear<'weights>(
                     ),
                 });
             }
-            uploads.push(WhisperEncoderResidentWeightUpload::QuantizedBytesBorrowed {
-                tensor: static_tensor,
-                values: bytes,
-            });
+            EncoderWeightUpload::Bytes(static_tensor, bytes.clone(), ENCODER_WEIGHT)
         }
-        WhisperMaterializedTensorPayload::F16Bits(values)
-            if projection.weight_layout == WhisperEncoderLinearWeightLayout::InputOutput =>
-        {
-            uploads.push(WhisperEncoderResidentWeightUpload::F16BitsBorrowed {
-                tensor: static_tensor,
-                values,
-            });
+        WhisperMaterializedTensorPayload::F16Bits(values) if is_input_output => {
+            EncoderWeightUpload::F16(static_tensor, values.clone(), ENCODER_WEIGHT)
         }
         _ => {
             let mut values = encoder_tensor_values_f16_bits_lossy(tensor).map_err(|reason| {
@@ -3165,12 +2714,10 @@ fn add_resident_encoder_linear<'weights>(
                 )?
                 .into();
             }
-            uploads.push(WhisperEncoderResidentWeightUpload::F16BitsOwned {
-                tensor: static_tensor,
-                values,
-            });
+            EncoderWeightUpload::F16(static_tensor, values, ENCODER_WEIGHT)
         }
-    }
+    };
+    uploads.push(upload);
     Ok(())
 }
 
@@ -3613,8 +3160,8 @@ fn run_whisper_decoder_step_ggml_v0(
     graph_input: &WhisperDecoderGraphExecutionInput,
     graph_config: WhisperDecoderGraphExecutionConfig,
     graph_runner: &mut GgmlCpuGraphRunner,
-    persistent_weights: Option<&WhisperDecoderPersistentWeightCache>,
-    self_kv_state: Option<&WhisperDecoderSelfKvCacheState>,
+    persistent_weights: &WhisperDecoderPersistentWeightCache,
+    self_kv_state: &WhisperDecoderSelfKvCacheState,
     tensor_cache: &mut WhisperDecoderExecutionTensorCache,
     decode_input: &WhisperDecoderStepSeamInput,
 ) -> Result<WhisperDecoderStepLogits, WhisperGgmlExecutorError> {
@@ -3685,7 +3232,6 @@ fn load_whisper_tokenizer(
 #[derive(Clone)]
 pub(crate) struct WhisperGgmlExecutor {
     mel_feature_input_provider: Arc<dyn WhisperMelFeatureInputProvider>,
-    encoder_prelude_runner: Arc<dyn WhisperEncoderPreludeRunner>,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
     runtime_cache_by_path: PreparedRuntimeCache<WhisperPreparedRuntime>,
     serve_batch_engines: WhisperServeBatchEngineRegistry,
@@ -3718,7 +3264,6 @@ impl Default for WhisperGgmlExecutor {
         );
         Self {
             mel_feature_input_provider: Arc::new(WhisperMelFeatureInputProviderFrontendV0),
-            encoder_prelude_runner: Arc::new(WhisperCpuEncoderPreludeComputeRunnerV0),
             encoder_graph_runner: Arc::new(WhisperCpuEncoderGraphComputeRunnerV0),
             runtime_cache_by_path: PreparedRuntimeCache::default(),
             serve_batch_engines: WhisperServeBatchEngineRegistry::default(),
@@ -4024,7 +3569,7 @@ fn run_whisper_encoder_prelude_state(
     plan: &WhisperEncoderPreludePlan,
     mel_input: &WhisperMelFeatureInput,
     backend: GgmlCpuGraphBackend,
-) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
+) -> Result<WhisperEncoderPreludeOutput, WhisperGgmlExecutorError> {
     if !state
         .prelude
         .as_ref()
@@ -4052,7 +3597,7 @@ fn run_whisper_encoder_prelude_actor(
     plan: WhisperEncoderPreludePlan,
     mel_input: WhisperMelFeatureInput,
     backend: GgmlCpuGraphBackend,
-) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
+) -> Result<WhisperEncoderPreludeOutput, WhisperGgmlExecutorError> {
     actor
         .call_mut_fallible(move |state| {
             run_whisper_encoder_prelude_state(state, prepared.as_ref(), &plan, &mel_input, backend)
@@ -4071,7 +3616,7 @@ fn run_whisper_encoder_prelude_unified(
     plan: WhisperEncoderPreludePlan,
     mel_input: WhisperMelFeatureInput,
     backend: GgmlCpuGraphBackend,
-) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
+) -> Result<WhisperEncoderPreludeOutput, WhisperGgmlExecutorError> {
     let run = move |state: &mut WhisperUnifiedRuntimeActorState| {
         run_whisper_encoder_prelude_state(
             &mut state.encoder,
@@ -4090,57 +3635,49 @@ fn run_whisper_encoder_prelude_unified(
     .map_err(|error| map_whisper_actor_error("unified-prelude", error))?
 }
 
-fn run_whisper_encoder_actor(
-    actor: WhisperEncoderRuntimeActor,
+struct WhisperEncoderActorJob {
     runtime_preflight: GgufRuntimeSourcePreflight,
     prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    execution: WhisperGgmlExecutionMetadata,
     plan: WhisperEncoderGraphPlan,
     encoder_hidden_input: Vec<f32>,
     allow_persistent_session_reuse: bool,
     backend: GgmlCpuGraphBackend,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     trace: WhisperGgmlTrace,
+}
+
+fn run_whisper_encoder_actor(
+    actor: WhisperEncoderRuntimeActor,
+    job: WhisperEncoderActorJob,
 ) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
+    let drop_session_after_run = !job.allow_persistent_session_reuse;
     actor
-        .call_mut(move |state| {
-            run_whisper_encoder_state(
-                state,
-                runtime_preflight,
-                prepared,
-                execution,
-                plan,
-                encoder_hidden_input,
-                allow_persistent_session_reuse,
-                !allow_persistent_session_reuse,
-                backend,
-                loaded_f16_weight_mode,
-                trace,
-            )
-        })
+        .call_mut(move |state| run_whisper_encoder_state(state, job, drop_session_after_run))
         .map_err(|error| map_whisper_actor_error("encoder", error))?
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_whisper_encoder_state(
     state: &mut WhisperEncoderRuntimeActorState,
-    runtime_preflight: GgufRuntimeSourcePreflight,
-    prepared: PreparedRuntimeHandle<WhisperPreparedRuntime>,
-    execution: WhisperGgmlExecutionMetadata,
-    plan: WhisperEncoderGraphPlan,
-    encoder_hidden_input: Vec<f32>,
-    allow_persistent_session_reuse: bool,
+    job: WhisperEncoderActorJob,
     drop_session_after_run: bool,
-    backend: GgmlCpuGraphBackend,
-    loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
-    trace: WhisperGgmlTrace,
 ) -> Result<WhisperEncoderGraphSeamResult, WhisperGgmlExecutorError> {
+    let WhisperEncoderActorJob {
+        runtime_preflight,
+        prepared,
+        plan,
+        encoder_hidden_input,
+        allow_persistent_session_reuse,
+        backend,
+        loaded_f16_weight_mode,
+        trace,
+    } = job;
+    let execution = &prepared.execution;
     let graph_config = whisper_encoder_graph_config(backend);
     let can_reuse = allow_persistent_session_reuse
         && state.session.as_ref().is_some_and(|session| {
             encoder_persistent_session_matches_runtime(
                 session,
-                &execution,
+                execution,
                 &plan,
                 graph_config,
                 loaded_f16_weight_mode,
@@ -4149,7 +3686,7 @@ fn run_whisper_encoder_state(
     if !can_reuse {
         state.session = Some(build_whisper_encoder_persistent_static_session(
             &runtime_preflight,
-            &execution,
+            execution,
             &prepared.encoder_weights,
             &plan,
             graph_config,
@@ -4169,7 +3706,7 @@ fn run_whisper_encoder_state(
     let result = trace.run_stage("encoder_run", || {
         run_encoder_graph_seam(
             WhisperEncoderGraphInput {
-                execution: &execution,
+                execution,
                 encoder_weights: &prepared.encoder_weights,
                 plan: &plan,
                 encoder_hidden_input_f32: &encoder_hidden_input,
@@ -4392,7 +3929,6 @@ impl WhisperGgmlExecutor {
             &self.unified_runtimes,
             cpu,
             self.mel_feature_input_provider.as_ref(),
-            self.encoder_prelude_runner.as_ref(),
             Arc::clone(&self.encoder_graph_runner),
             reuse_runtime_state,
             skip_serve_batch,
@@ -4806,7 +4342,6 @@ fn execute_whisper_with_prepared_runtime(
     unified_runtimes: &WhisperUnifiedRuntimePool,
     cpu: Option<cpu::Pending<'_>>,
     mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
-    prelude_runner: &dyn WhisperEncoderPreludeRunner,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
     reuse_requested: bool,
     skip_serve_batch: bool,
@@ -4975,42 +4510,31 @@ fn execute_whisper_with_prepared_runtime(
         )?)
     };
     let mut prelude_result = trace.run_stage("prelude_run", || {
-        if prelude_runner.supports_owner_thread_cached_runtime() {
-            if let Some(unified_actor) = unified_actor.as_ref() {
-                run_whisper_encoder_prelude_unified(
-                    unified_actor,
-                    Arc::clone(&prepared_owner),
-                    prelude_plan.clone(),
-                    mel_input,
-                    resolved_backend,
-                )
-            } else {
-                run_whisper_encoder_prelude_actor(
-                    encoder_actor.as_ref().ok_or_else(|| {
-                        WhisperGgmlExecutorError::RuntimeOwnershipFailed {
-                            stage: "encoder_prelude",
-                            reason: "split Whisper path is missing the encoder owner".to_string(),
-                        }
-                    })?,
-                    Arc::clone(&prepared_owner),
-                    prelude_plan.clone(),
-                    mel_input,
-                    resolved_backend,
-                )
-            }
+        if let Some(unified_actor) = unified_actor.as_ref() {
+            run_whisper_encoder_prelude_unified(
+                unified_actor,
+                Arc::clone(&prepared_owner),
+                prelude_plan.clone(),
+                mel_input,
+                resolved_backend,
+            )
         } else {
-            run_encoder_prelude_seam(
-                runtime_source,
-                &runtime.encoder_weights,
-                &prelude_plan,
-                &mel_input,
-                prelude_runner,
+            run_whisper_encoder_prelude_actor(
+                encoder_actor.as_ref().ok_or_else(|| {
+                    WhisperGgmlExecutorError::RuntimeOwnershipFailed {
+                        stage: "encoder_prelude",
+                        reason: "split Whisper path is missing the encoder owner".to_string(),
+                    }
+                })?,
+                Arc::clone(&prepared_owner),
+                prelude_plan.clone(),
+                mel_input,
                 resolved_backend,
             )
         }
     })?;
     if std::env::var_os("OPENASR_WHISPER_GGML_TRACE_PRELUDE").is_some() {
-        let WhisperEncoderPreludeSeamResult::GraphExecuted {
+        let WhisperEncoderPreludeOutput {
             output_frames,
             output_hidden_size,
             output_hidden_f32,
@@ -5041,13 +4565,23 @@ fn execute_whisper_with_prepared_runtime(
     })?;
     // The single CPU owner consumes this buffer exactly once. The decoder
     // needs only the prelude dimensions and runner ID for diagnostics.
-    let WhisperEncoderPreludeSeamResult::GraphExecuted {
+    let WhisperEncoderPreludeOutput {
         output_hidden_f32, ..
     } = &mut prelude_result;
     let prelude_hidden_output = if matches!(unified_actor, Some(UnifiedOwner::Cpu(_))) {
         std::mem::take(output_hidden_f32)
     } else {
         output_hidden_f32.clone()
+    };
+    let encoder_job = WhisperEncoderActorJob {
+        runtime_preflight: preflight.clone(),
+        prepared: Arc::clone(&prepared_owner),
+        plan: encoder_plan,
+        encoder_hidden_input: prelude_hidden_output,
+        allow_persistent_session_reuse,
+        backend: resolved_backend,
+        loaded_f16_weight_mode,
+        trace: trace.clone(),
     };
     let audio_duration = audio_duration_seconds(prepared_audio);
     if let Some(serve_batch_config) = serve_batch_config.filter(|_| can_use_serve_batch) {
@@ -5056,18 +4590,7 @@ fn execute_whisper_with_prepared_runtime(
                 stage: "encoder",
                 reason: "serve-batch Whisper path is missing the encoder owner".to_string(),
             })?;
-        let encoder_result = run_whisper_encoder_actor(
-            encoder_actor,
-            preflight.clone(),
-            Arc::clone(&prepared_owner),
-            runtime.execution.clone(),
-            encoder_plan.clone(),
-            prelude_hidden_output.clone(),
-            allow_persistent_session_reuse,
-            resolved_backend,
-            loaded_f16_weight_mode,
-            trace.clone(),
-        )?;
+        let encoder_result = run_whisper_encoder_actor(encoder_actor, encoder_job)?;
         let WhisperEncoderGraphSeamResult::GraphExecuted {
             output_frames,
             output_hidden_size,
@@ -5145,6 +4668,25 @@ fn execute_whisper_with_prepared_runtime(
             },
         });
     }
+    let decoder_job_for_config = |graph_config| WhisperDecoderActorJob {
+        runtime_preflight: preflight.clone(),
+        prepared: Arc::clone(&prepared_owner),
+        prelude_plan,
+        initial_prompt_tokens,
+        request_options: request_options.clone(),
+        trace,
+        prelude_result,
+        decoder_state,
+        audio_duration,
+        allow_persistent_session_reuse,
+        graph_config,
+        reuse_mode,
+        loaded_f16_weight_mode,
+        control: Arc::clone(&execution_context.control),
+        decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
+        unstable_decode_text: execution_context.unstable_decode_text_observer().cloned(),
+        expected_loaded_weight_binding: None,
+    };
     if let Some(owner) = unified_actor {
         let mut graph_config = decoder_graph_config;
         if shared_cpu {
@@ -5152,27 +4694,7 @@ fn execute_whisper_with_prepared_runtime(
             // buffer. Keep the wide encoder on its liveness allocator.
             graph_config.use_scheduler = false;
         }
-        let unified_execution = runtime.execution.clone();
-        let unified_preflight: GgufRuntimeSourcePreflight = (*preflight).clone();
-        let mut decoder_job = WhisperDecoderActorJob {
-            runtime_preflight: unified_preflight.clone(),
-            prepared: Arc::clone(&prepared_owner),
-            prelude_plan: prelude_plan.clone(),
-            initial_prompt_tokens,
-            request_options: request_options.clone(),
-            trace: trace.clone(),
-            prelude_result,
-            decoder_state,
-            audio_duration,
-            allow_persistent_session_reuse,
-            graph_config,
-            reuse_mode,
-            loaded_f16_weight_mode,
-            control: Arc::clone(&execution_context.control),
-            decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
-            unstable_decode_text: execution_context.unstable_decode_text_observer().cloned(),
-            expected_loaded_weight_binding: None,
-        };
+        let mut decoder_job = decoder_job_for_config(graph_config);
         let unified_actor = match owner {
             UnifiedOwner::Actor(actor) => actor,
             UnifiedOwner::Cpu(session) => {
@@ -5180,16 +4702,8 @@ fn execute_whisper_with_prepared_runtime(
                     .run(Stage::Encoder, move |state| {
                         run_whisper_encoder_state(
                             &mut state.graphs.encoder,
-                            unified_preflight,
-                            prepared_owner,
-                            unified_execution,
-                            encoder_plan,
-                            prelude_hidden_output,
-                            allow_persistent_session_reuse,
+                            encoder_job,
                             !allow_persistent_session_reuse,
-                            resolved_backend,
-                            loaded_f16_weight_mode,
-                            trace,
                         )
                     })
                     .map_err(|error| map_whisper_actor_error("cpu-encoder", error))??;
@@ -5217,16 +4731,8 @@ fn execute_whisper_with_prepared_runtime(
                 }
                 let encoder_result = run_whisper_encoder_state(
                     &mut state.encoder,
-                    unified_preflight,
-                    Arc::clone(&prepared_owner),
-                    unified_execution,
-                    encoder_plan,
-                    prelude_hidden_output,
-                    allow_persistent_session_reuse,
+                    encoder_job,
                     shared_cpu && !allow_persistent_session_reuse,
-                    resolved_backend,
-                    loaded_f16_weight_mode,
-                    trace,
                 )?;
                 if encoder_needs_build {
                     let binding = state
@@ -5270,39 +4776,8 @@ fn execute_whisper_with_prepared_runtime(
         loaded_f16_weight_mode,
     )?;
 
-    let decoder_job = WhisperDecoderActorJob {
-        runtime_preflight: preflight.clone(),
-        prepared: Arc::clone(&prepared_owner),
-        prelude_plan: prelude_plan.clone(),
-        initial_prompt_tokens,
-        request_options: request_options.clone(),
-        trace: trace.clone(),
-        prelude_result,
-        decoder_state,
-        audio_duration,
-        allow_persistent_session_reuse,
-        graph_config: decoder_graph_config,
-        reuse_mode,
-        loaded_f16_weight_mode,
-        control: Arc::clone(&execution_context.control),
-        decode_work_progress: execution_context.decode_work_progress_observer().cloned(),
-        unstable_decode_text: execution_context.unstable_decode_text_observer().cloned(),
-        expected_loaded_weight_binding: None,
-    };
-    let run_encoder = || {
-        run_whisper_encoder_actor(
-            encoder_actor,
-            preflight.clone(),
-            Arc::clone(&prepared_owner),
-            runtime.execution.clone(),
-            encoder_plan,
-            prelude_hidden_output,
-            allow_persistent_session_reuse,
-            resolved_backend,
-            loaded_f16_weight_mode,
-            trace,
-        )
-    };
+    let decoder_job = decoder_job_for_config(decoder_graph_config);
+    let run_encoder = || run_whisper_encoder_actor(encoder_actor, encoder_job);
 
     if whisper_parallel_encoder_and_decoder_static_enabled(
         resolved_backend,
@@ -5362,7 +4837,6 @@ fn execute_whisper_ggml_non_streaming_cpu(
     tensor_index: &GgufTensorIndex,
     prepared_audio: &GgmlAsrPreparedAudioView,
     mel_feature_input_provider: &dyn WhisperMelFeatureInputProvider,
-    prelude_runner: &dyn WhisperEncoderPreludeRunner,
     encoder_graph_runner: Arc<dyn WhisperEncoderGraphRunner>,
 ) -> Result<String, WhisperGgmlExecutorError> {
     let preflight = GgufRuntimeSourcePreflight {
@@ -5388,7 +4862,6 @@ fn execute_whisper_ggml_non_streaming_cpu(
         &executor.unified_runtimes,
         None,
         mel_feature_input_provider,
-        prelude_runner,
         encoder_graph_runner,
         false,
         false,
@@ -5475,25 +4948,12 @@ fn bind_whisper_required_tensors(
     })
 }
 
-#[cfg(test)]
-fn materialize_whisper_encoder_weights(
-    runtime_source: &GgmlRuntimeSource,
-    tensor_binding: &WhisperGgmlTensorBinding,
-) -> Result<WhisperEncoderWeightBundle, WhisperGgmlExecutorError> {
-    let reader = GgufTensorDataReader::from_runtime_source(runtime_source).map_err(|error| {
-        WhisperGgmlExecutorError::TensorMaterializationFailed {
-            reason: error.to_string(),
-        }
-    })?;
-    materialize_whisper_encoder_weights_from_reader(tensor_binding, &reader)
-}
-
 fn materialize_whisper_encoder_weights_from_reader(
     tensor_binding: &WhisperGgmlTensorBinding,
     reader: &GgufTensorDataReader,
 ) -> Result<WhisperEncoderWeightBundle, WhisperGgmlExecutorError> {
     materialize_whisper_encoder_weight_bundle(&tensor_binding.bindings, reader)
-        .map_err(map_encoder_weight_materialization_error)
+        .map_err(|error| map_weight_materialization_error(WeightStage::Encoder, error))
 }
 
 fn materialize_whisper_encoder_tensor_seam(
@@ -5503,23 +4963,6 @@ fn materialize_whisper_encoder_tensor_seam(
         source_label: "gguf-tensor-data-reader-v0",
         materialized_tensor_count: encoder_weights.materialized_tensor_count(),
     }
-}
-
-fn run_encoder_prelude_seam(
-    runtime_source: &GgmlRuntimeSource,
-    encoder_weights: &WhisperEncoderWeightBundle,
-    prelude_plan: &WhisperEncoderPreludePlan,
-    mel_input: &WhisperMelFeatureInput,
-    prelude_runner: &dyn WhisperEncoderPreludeRunner,
-    backend: GgmlCpuGraphBackend,
-) -> Result<WhisperEncoderPreludeSeamResult, WhisperGgmlExecutorError> {
-    prelude_runner.run_encoder_prelude(
-        runtime_source,
-        encoder_weights,
-        prelude_plan,
-        mel_input,
-        backend,
-    )
 }
 
 fn run_encoder_graph_seam(
@@ -5592,7 +5035,7 @@ pub(super) fn build_decoder_weight_seam(
     tensor_bindings: &WhisperGgufTensorBindings,
 ) -> Result<WhisperDecoderWeightSeam, WhisperGgmlExecutorError> {
     let mut bundle = materialize_whisper_decoder_weight_bundle(tensor_bindings, tensor_reader)
-        .map_err(map_decoder_weight_materialization_error)?;
+        .map_err(|error| map_weight_materialization_error(WeightStage::Decoder, error))?;
     prepare_decoder_runtime_weight_payloads(&mut bundle)?;
     let decoder = tensor_bindings.decoder();
     if decoder.layers.is_empty() {
@@ -6410,8 +5853,8 @@ impl Seq2SeqGreedyDecodeStepExecutor for WhisperGreedyDecodeStepRunnerAdapter<'_
                 &self.decoder_graph_input,
                 self.decoder_graph_config,
                 self.decoder_graph_runner,
-                Some(self.decoder_persistent_weights),
-                Some(&self.decoder_self_kv_state),
+                self.decoder_persistent_weights,
+                &self.decoder_self_kv_state,
                 &mut self.decoder_tensor_cache,
                 &self.decoder_step_input,
             )
@@ -6494,7 +5937,7 @@ fn run_whisper_decode_loop(
     decoder_weights: &WhisperDecoderWeightSeam,
     tokenizer_and_initial_prompt: (&WhisperTokenizer, &[u32]),
     request_options: &GgmlAsrExecutionOptions,
-    prelude_result: &WhisperEncoderPreludeSeamResult,
+    prelude_result: &WhisperEncoderPreludeOutput,
     encoder_result: &WhisperEncoderGraphSeamResult,
     audio_duration_seconds: f32,
     decoder_persistent_cache_populated: bool,
@@ -6504,16 +5947,15 @@ fn run_whisper_decode_loop(
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
     reuse_mode: GgmlDecodeReuseMode,
 ) -> Result<WhisperExecutionOutput, WhisperGgmlExecutorError> {
-    let prelude_summary = match prelude_result {
-        WhisperEncoderPreludeSeamResult::GraphExecuted {
-            runner_id,
-            output_frames,
-            output_hidden_size,
-            ..
-        } => format!(
-            "encoder prelude graph executed via runner '{runner_id}' (frames={output_frames}, hidden={output_hidden_size})"
-        ),
-    };
+    let WhisperEncoderPreludeOutput {
+        runner_id,
+        output_frames,
+        output_hidden_size,
+        ..
+    } = prelude_result;
+    let prelude_summary = format!(
+        "encoder prelude graph executed via runner '{runner_id}' (frames={output_frames}, hidden={output_hidden_size})"
+    );
     let encoder_summary = match encoder_result {
         WhisperEncoderGraphSeamResult::GraphExecuted {
             runner_id,
@@ -6864,10 +6306,6 @@ fn run_whisper_decode_loop(
     })
 }
 
-fn whisper_encoder_prelude_cpu_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
-    whisper_encoder_prelude_graph_config(backend)
-}
-
 fn map_greedy_decode_error(error: Seq2SeqGreedyDecodeError) -> WhisperGgmlExecutorError {
     match error {
         Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
@@ -7123,109 +6561,96 @@ fn map_decoder_graph_execution_error(
     }
 }
 
-fn map_decoder_weight_materialization_error(error: WeightLoadError) -> WhisperGgmlExecutorError {
-    match error {
-        WeightLoadError::BindingInvariant { reason } => {
-            WhisperGgmlExecutorError::DecoderWeightsMissing { reason }
-        }
-        WeightLoadError::BindingTypeMismatch {
-            tensor_name,
-            expected_type,
-            actual_type,
-        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
-            name: tensor_name,
-            reason: format!(
-                "decoder materialization type mismatch: expected ggml_type={expected_type}, actual={actual_type}"
-            ),
-        },
-        WeightLoadError::BindingShapeMismatch {
-            tensor_name,
-            expected_shape,
-            actual_shape,
-        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
-            name: tensor_name,
-            reason: format!(
-                "decoder materialization shape mismatch: expected={expected_shape:?}, actual={actual_shape:?}"
-            ),
-        },
-        WeightLoadError::UnsupportedTensorType {
-            tensor_name,
-            ggml_type,
-            type_name,
-        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
-            name: tensor_name,
-            reason: format!(
-                "decoder materialization has unsupported ggml type {ggml_type} ({type_name})"
-            ),
-        },
-        WeightLoadError::TensorRead {
-            slot,
-            tensor_name,
-            source,
-        } => WhisperGgmlExecutorError::TensorMaterializationFailed {
-            reason: format!(
-                "decoder slot '{slot}' tensor '{tensor_name}' failed to materialize: {source}"
-            ),
-        },
-    }
+#[derive(Clone, Copy)]
+enum WeightStage {
+    Encoder,
+    Decoder,
 }
 
-fn map_encoder_weight_materialization_error(error: WeightLoadError) -> WhisperGgmlExecutorError {
+fn map_weight_materialization_error(
+    stage: WeightStage,
+    error: WeightLoadError,
+) -> WhisperGgmlExecutorError {
+    let prefix = match stage {
+        WeightStage::Encoder => "",
+        WeightStage::Decoder => "decoder ",
+    };
     match error {
-        WeightLoadError::BindingInvariant { reason } => {
-            WhisperGgmlExecutorError::EncoderGraphBindingUnsupported { reason }
-        }
-        WeightLoadError::BindingTypeMismatch {
-            tensor_name,
-            expected_type,
-            actual_type,
-        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
-            name: tensor_name,
-            reason: format!(
-                "materialization type mismatch: expected ggml_type={expected_type}, actual={actual_type}"
-            ),
-        },
-        WeightLoadError::BindingShapeMismatch {
-            tensor_name,
-            expected_shape,
-            actual_shape,
-        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
-            name: tensor_name,
-            reason: format!(
-                "materialization shape mismatch: expected={expected_shape:?}, actual={actual_shape:?}"
-            ),
-        },
-        WeightLoadError::UnsupportedTensorType {
-            tensor_name,
-            ggml_type,
-            type_name,
-        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
-            name: tensor_name,
-            reason: format!("unsupported materialized ggml tensor type {ggml_type} ({type_name})"),
-        },
-        WeightLoadError::TensorRead {
-            slot,
-            tensor_name,
-            source,
-        } => WhisperGgmlExecutorError::TensorMaterializationFailed {
-            reason: format!("slot '{slot}' tensor '{tensor_name}' failed to materialize: {source}"),
-        },
-    }
-}
-
-fn map_graph_error(primitive: &'static str, error: GgmlCpuGraphError) -> WhisperGgmlExecutorError {
-    match error {
-        GgmlCpuGraphError::UnsupportedOperation { .. }
-        | GgmlCpuGraphError::UnsupportedInputs { .. }
-        | GgmlCpuGraphError::GraphBuildFailed { .. } => {
-            WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported {
-                primitive,
-                reason: error.to_string(),
+        WeightLoadError::BindingInvariant { reason } => match stage {
+            WeightStage::Encoder => {
+                WhisperGgmlExecutorError::EncoderGraphBindingUnsupported { reason }
             }
-        }
-        _ => WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
-            reason: format!("{primitive} failed: {error}"),
+            WeightStage::Decoder => WhisperGgmlExecutorError::DecoderWeightsMissing { reason },
         },
+        WeightLoadError::BindingTypeMismatch {
+            tensor_name,
+            expected_type,
+            actual_type,
+        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
+            name: tensor_name,
+            reason: format!(
+                "{prefix}materialization type mismatch: expected ggml_type={expected_type}, actual={actual_type}"
+            ),
+        },
+        WeightLoadError::BindingShapeMismatch {
+            tensor_name,
+            expected_shape,
+            actual_shape,
+        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
+            name: tensor_name,
+            reason: format!(
+                "{prefix}materialization shape mismatch: expected={expected_shape:?}, actual={actual_shape:?}"
+            ),
+        },
+        WeightLoadError::UnsupportedTensorType {
+            tensor_name,
+            ggml_type,
+            type_name,
+        } => WhisperGgmlExecutorError::InvalidRequiredTensor {
+            name: tensor_name,
+            reason: match stage {
+                WeightStage::Encoder => {
+                    format!("unsupported materialized ggml tensor type {ggml_type} ({type_name})")
+                }
+                WeightStage::Decoder => format!(
+                    "decoder materialization has unsupported ggml type {ggml_type} ({type_name})"
+                ),
+            },
+        },
+        WeightLoadError::TensorRead {
+            slot,
+            tensor_name,
+            source,
+        } => WhisperGgmlExecutorError::TensorMaterializationFailed {
+            reason: format!(
+                "{prefix}slot '{slot}' tensor '{tensor_name}' failed to materialize: {source}"
+            ),
+        },
+    }
+}
+
+fn is_encoder_primitive_unsupported(error: &GgmlCpuGraphError) -> bool {
+    matches!(
+        error,
+        GgmlCpuGraphError::UnsupportedOperation { .. }
+            | GgmlCpuGraphError::UnsupportedInputs { .. }
+            | GgmlCpuGraphError::GraphBuildFailed { .. }
+    )
+}
+
+fn map_prelude_graph_error(
+    primitive: &'static str,
+    error: GgmlCpuGraphError,
+) -> WhisperGgmlExecutorError {
+    if is_encoder_primitive_unsupported(&error) {
+        WhisperGgmlExecutorError::EncoderPreludePrimitiveUnsupported {
+            primitive,
+            reason: error.to_string(),
+        }
+    } else {
+        WhisperGgmlExecutorError::EncoderPreludeExecutionFailed {
+            reason: format!("{primitive} failed: {error}"),
+        }
     }
 }
 
@@ -7233,18 +6658,15 @@ fn map_encoder_graph_error(
     primitive: &'static str,
     error: GgmlCpuGraphError,
 ) -> WhisperGgmlExecutorError {
-    match error {
-        GgmlCpuGraphError::UnsupportedOperation { .. }
-        | GgmlCpuGraphError::UnsupportedInputs { .. }
-        | GgmlCpuGraphError::GraphBuildFailed { .. } => {
-            WhisperGgmlExecutorError::EncoderGraphPrimitiveUnsupported {
-                primitive,
-                reason: error.to_string(),
-            }
+    if is_encoder_primitive_unsupported(&error) {
+        WhisperGgmlExecutorError::EncoderGraphPrimitiveUnsupported {
+            primitive,
+            reason: error.to_string(),
         }
-        _ => WhisperGgmlExecutorError::EncoderGraphExecutionFailed {
+    } else {
+        WhisperGgmlExecutorError::EncoderGraphExecutionFailed {
             reason: format!("{primitive} failed: {error}"),
-        },
+        }
     }
 }
 
