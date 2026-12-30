@@ -7,8 +7,10 @@
 //! invocation shape inside them without growth.
 //!
 use super::decode_budget::firered_aed_decode_budget;
-use super::encoder_graph::predicted_encoder_time_frames;
-use super::frontend::{FRAME_LENGTH_SAMPLES, FRAME_SHIFT_SAMPLES, SAMPLE_RATE_HZ};
+use super::firered_encoder_support::frontend::{
+    FRAME_LENGTH_SAMPLES, FRAME_SHIFT_SAMPLES, SAMPLE_RATE_HZ,
+};
+use super::firered_encoder_support::graph::predicted_encoder_time_frames;
 use super::runtime_contract::FireRedAedExecutionMetadata;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,

@@ -11,7 +11,7 @@
 
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
-    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlDecodeReuseMode, GgmlGraphShapeKey, GgmlLoadedTensor,
+    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlGraphShapeKey, GgmlLoadedTensor,
     GgmlLoadedWeightContext, GgmlSameShapePersistentGraph, GgmlSelectionEvidenceRef,
     GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight, WeightSlot,
     alloc_static_f16 as arena_alloc_static_f16, alloc_static_f32 as arena_alloc_static_f32,
@@ -21,17 +21,22 @@ use crate::ggml_runtime::{
 use crate::models::runtime_memory::{checked_sum, element_bytes};
 use crate::models::system_memory_owner::{SystemMemoryCapacity, SystemMemoryOwnerError};
 use crate::nn::encoder::{
-    SanMFsmnBlockConfig, SanMFsmnBlockWeights, sanm_fsmn_encoder_layer,
+    SanMFsmnBlockConfig, SanMFsmnBlockWeights, SinusoidalChannelLayout,
+    build_sinusoidal_position_encoding_graph, sanm_fsmn_encoder_layer,
     sanm_fsmn_graph_node_capacity,
 };
 use crate::nn::half::f32_to_f16_bits;
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 
 use super::encoder_weights::{NamedTensor, SenseVoiceEncoderWeights, SenseVoiceLayerWeights};
-use super::graph_config::{
-    sensevoice_encoder_graph_config, sensevoice_sanm_flash_attention_for_current_request,
-};
+use super::graph_config::sensevoice_sanm_flash_attention_for_current_request;
 use super::runtime_contract::SenseVoiceExecutionMetadata;
+use super::sanm_support::input::sanm_inverse_timescales;
+pub(crate) use super::sanm_support::input::{
+    SanmEncoderInput as SenseVoiceEncoderInput,
+    build_sanm_encoder_input as build_sensevoice_encoder_input,
+};
+use super::sanm_support::sanm_graph_config;
 
 const SANM_ARENA_TENSORS_PER_LAYER: usize = 9;
 const SENSEVOICE_FIXED_ARENA_TENSORS: usize = 6;
@@ -55,16 +60,6 @@ pub(crate) enum SenseVoiceEncoderError {
 
 fn bf(step: &'static str) -> impl Fn(GgmlCpuGraphError) -> SenseVoiceEncoderError {
     move |source| SenseVoiceEncoderError::GraphBuildFailed { step, source }
-}
-
-/// Encoder input: the host-prepared `[feature_dim, n_frames]` matrix
-/// (feature-fastest): 4 prompt embeddings + LFR+CMVN features, already scaled
-/// by `sqrt(d_model)` and with the 560-dim sinusoidal PE added.
-#[derive(Debug, Clone)]
-pub(crate) struct SenseVoiceEncoderInput {
-    pub data: Vec<f32>,
-    pub n_frames: usize,
-    pub feature_dim: usize,
 }
 
 /// Encoder output: per-frame CTC logits, `logits[frame * vocab_size + v]`.
@@ -231,10 +226,9 @@ impl SenseVoiceEncoderGraph {
         metadata: SenseVoiceExecutionMetadata,
         runtime_preflight: &GgufRuntimeSourcePreflight,
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-        _reuse_mode: GgmlDecodeReuseMode,
     ) -> Result<Self, SenseVoiceEncoderError> {
         let total_layers = weights.enc_layers.len() + weights.tp_layers.len();
-        let mut config = sensevoice_encoder_graph_config(backend);
+        let mut config = sanm_graph_config(backend);
         let use_flash_attention = sensevoice_sanm_flash_attention_for_current_request(&config);
         let graph_capacity = sanm_fsmn_graph_node_capacity(
             total_layers,
@@ -332,9 +326,8 @@ impl SenseVoiceEncoderGraph {
             &weights.ctc_head_bias,
             "ctc_head_b",
         )?;
-        let log_timescale_increment = (10_000.0f64).ln() / (positional_half as f64 - 1.0);
-        let positional_inv_timescales = (0..positional_half)
-            .map(|index| (-(index as f64) * log_timescale_increment).exp() as f32)
+        let positional_inv_timescales = sanm_inverse_timescales(positional_half)
+            .map(|value| value as f32)
             .collect::<Vec<_>>();
         arena
             .set_f32_slice(
@@ -371,9 +364,10 @@ impl SenseVoiceEncoderGraph {
         self.runner.backend_kind()
     }
 
-    pub(crate) fn encode(
+    #[cfg(test)]
+    fn encode(
         &mut self,
-        input: &SenseVoiceEncoderInput,
+        input: &super::sanm_support::input::SanmEncoderInput,
     ) -> Result<SenseVoiceEncoderOutput, SenseVoiceEncoderError> {
         let metadata = self.metadata;
         let frames = input.n_frames;
@@ -690,12 +684,15 @@ fn compose_lfr_graph<'a>(
     let scaled = graph
         .scale(combined, (metadata.d_model as f32).sqrt())
         .map_err(bf("input_scale"))?;
-    let angles = graph
-        .mul_mat(arena.graph_tensor(positional_inv_timescales), position)
-        .map_err(bf("positional_outer_product"))?;
-    let sin = graph.sin(angles).map_err(bf("positional_sin"))?;
-    let cos = graph.cos(angles).map_err(bf("positional_cos"))?;
-    let positional = graph.concat(sin, cos, 0).map_err(bf("positional_concat"))?;
+    let positional = build_sinusoidal_position_encoding_graph(
+        graph,
+        arena.graph_tensor(positional_inv_timescales),
+        position,
+        metadata.feature_dim / 2,
+        frames,
+        SinusoidalChannelLayout::HalfSplit,
+    )
+    .map_err(bf("positional_encoding"))?;
     let state = graph
         .add(scaled, positional)
         .map_err(bf("positional_add"))?;
@@ -761,24 +758,17 @@ fn compose_sensevoice_encoder_logits<'a>(
     use_flash_attention: bool,
 ) -> Result<GgmlCpuTensor<'a>, SenseVoiceEncoderError> {
     let map = |step, source| SenseVoiceEncoderError::GraphBuildFailed { step, source };
-    for handles in enc_layers {
-        state = sanm_fsmn_encoder_layer(
-            graph,
-            state,
-            SanMFsmnBlockConfig {
-                d_model: metadata.d_model,
-                input_dim: handles.input_dim,
-                attention_heads: metadata.n_heads,
-                head_dim: metadata.head_dim,
-                frame_count: frames,
-                fsmn_kernel: metadata.fsmn_kernel,
-                layer_norm_epsilon: ENCODER_LAYER_NORM_EPSILON,
-                use_flash_attention,
-            },
-            sanm_weights(arena, handles),
-            map,
-        )?;
-    }
+    let layer_config = SanMFsmnBlockConfig {
+        d_model: metadata.d_model,
+        input_dim: metadata.d_model,
+        attention_heads: metadata.n_heads,
+        head_dim: metadata.head_dim,
+        frame_count: frames,
+        fsmn_kernel: metadata.fsmn_kernel,
+        layer_norm_epsilon: ENCODER_LAYER_NORM_EPSILON,
+        use_flash_attention,
+    };
+    state = apply_sanm_stack(graph, state, arena, enc_layers, layer_config)?;
     state = apply_affine_layer_norm(
         graph,
         state,
@@ -792,24 +782,7 @@ fn compose_sensevoice_encoder_logits<'a>(
         },
         map,
     )?;
-    for handles in tp_layers {
-        state = sanm_fsmn_encoder_layer(
-            graph,
-            state,
-            SanMFsmnBlockConfig {
-                d_model: metadata.d_model,
-                input_dim: handles.input_dim,
-                attention_heads: metadata.n_heads,
-                head_dim: metadata.head_dim,
-                frame_count: frames,
-                fsmn_kernel: metadata.fsmn_kernel,
-                layer_norm_epsilon: ENCODER_LAYER_NORM_EPSILON,
-                use_flash_attention,
-            },
-            sanm_weights(arena, handles),
-            map,
-        )?;
-    }
+    state = apply_sanm_stack(graph, state, arena, tp_layers, layer_config)?;
     state = apply_affine_layer_norm(
         graph,
         state,
@@ -834,6 +807,28 @@ fn compose_sensevoice_encoder_logits<'a>(
     graph
         .add(logits, arena.graph_tensor(ctc_head_bias))
         .map_err(bf("ctc_head_bias"))
+}
+
+fn apply_sanm_stack<'a>(
+    graph: &mut GgmlCpuGraphBuilder<'a>,
+    mut state: GgmlCpuTensor<'a>,
+    arena: &GgmlStaticTensorArena,
+    layers: &[LayerArena],
+    config: SanMFsmnBlockConfig,
+) -> Result<GgmlCpuTensor<'a>, SenseVoiceEncoderError> {
+    for handles in layers {
+        state = sanm_fsmn_encoder_layer(
+            graph,
+            state,
+            SanMFsmnBlockConfig {
+                input_dim: handles.input_dim,
+                ..config
+            },
+            sanm_weights(arena, handles),
+            |step, source| SenseVoiceEncoderError::GraphBuildFailed { step, source },
+        )?;
+    }
+    Ok(state)
 }
 
 fn alloc_layer(
@@ -906,75 +901,6 @@ fn sanm_weights<'a>(arena: &GgmlStaticTensorArena, h: &LayerArena) -> SanMFsmnBl
     }
 }
 
-/// Build the encoder input matrix from the 4 prompt-embedding rows + the
-/// LFR+CMVN features: `x = concat(prompt, lfr) * sqrt(d_model) + sinusoidal_pe`
-/// (FunASR `SinusoidalPositionEncoder`: positions start at 1, first half sin,
-/// second half cos, inverse timescales `exp(-i * ln(10000) / (depth/2 - 1))`).
-pub(crate) fn build_sensevoice_encoder_input(
-    prompt_rows: &[&[f32]],
-    lfr_features: &[f32],
-    feature_dim: usize,
-    d_model: usize,
-) -> Result<SenseVoiceEncoderInput, SenseVoiceEncoderError> {
-    if feature_dim == 0 || !lfr_features.len().is_multiple_of(feature_dim) {
-        return Err(SenseVoiceEncoderError::Shape {
-            reason: format!(
-                "lfr feature length {} is not a multiple of feature dim {feature_dim}",
-                lfr_features.len()
-            ),
-        });
-    }
-    for row in prompt_rows {
-        if row.len() != feature_dim {
-            return Err(SenseVoiceEncoderError::Shape {
-                reason: format!(
-                    "prompt row has {} values, expected feature dim {feature_dim}",
-                    row.len()
-                ),
-            });
-        }
-    }
-    let lfr_frames = lfr_features.len() / feature_dim;
-    let n_frames = prompt_rows.len() + lfr_frames;
-    let scale = (d_model as f32).sqrt();
-
-    let mut data = Vec::with_capacity(n_frames * feature_dim);
-    for row in prompt_rows {
-        data.extend_from_slice(row);
-    }
-    data.extend_from_slice(lfr_features);
-    for value in &mut data {
-        *value *= scale;
-    }
-
-    // Sinusoidal PE over the concatenated sequence.
-    let half = feature_dim / 2;
-    if half < 2 {
-        return Err(SenseVoiceEncoderError::Shape {
-            reason: format!("feature dim {feature_dim} too small for sinusoidal PE"),
-        });
-    }
-    let log_timescale_increment = (10_000.0f64).ln() / (half as f64 - 1.0);
-    let inv_timescales: Vec<f64> = (0..half)
-        .map(|i| (-(i as f64) * log_timescale_increment).exp())
-        .collect();
-    for frame in 0..n_frames {
-        let position = (frame + 1) as f64;
-        let row = &mut data[frame * feature_dim..(frame + 1) * feature_dim];
-        for (i, &inv) in inv_timescales.iter().enumerate() {
-            let scaled = position * inv;
-            row[i] += scaled.sin() as f32;
-            row[half + i] += scaled.cos() as f32;
-        }
-    }
-
-    Ok(SenseVoiceEncoderInput {
-        data,
-        n_frames,
-        feature_dim,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,31 +911,13 @@ mod tests {
     use crate::models::sensevoice::runtime_contract::parse_sensevoice_execution_metadata;
 
     #[test]
-    fn encoder_same_shape_reuse_is_not_gated_on_decode_reusable_graph() {
-        const SRC: &str = include_str!("encoder_graph.rs");
-        assert!(
-            crate::ggml_runtime::encoder_same_shape_reuse_is_enabled(),
-            "encoder same-shape reuse must stay on when decode evidence is FreshGraph"
-        );
-        let forbidden = format!(
-            "reuse_enabled: reuse_mode == {}::ReusableGraph",
-            "GgmlDecodeReuseMode"
-        );
-        assert!(
-            !SRC.contains(&forbidden),
-            "SenseVoice encoder same-shape must not bind to decode capture evidence"
-        );
-        assert!(
-            SRC.contains("encoder_same_shape_reuse_is_enabled()"),
-            "SenseVoice encoder must take same-shape reuse from the shared helper"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires SENSEVOICE_PACK pointing to a local SenseVoice .oasr pack"]
     fn prompt_rows_match_bulk_logits_and_preserve_visitor_errors() {
-        let pack =
-            std::path::PathBuf::from(std::env::var_os("SENSEVOICE_PACK").expect("SENSEVOICE_PACK"));
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let pack = dir.path().join("sensevoice-fixture.oasr");
+        let fixture = crate::testing::TinyGgufFixtureSpec::sensevoice_oasr_v1_runtime_ready(
+            "sensevoice-runtime-fixture",
+        );
+        crate::testing::write_tiny_gguf_runtime_source(&pack, &fixture).expect("fixture pack");
         let preflight = load_runtime_source_metadata_and_tensor_index(&pack).expect("preflight");
         let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
         let metadata =
@@ -1025,13 +933,17 @@ mod tests {
                 metadata,
                 &preflight,
                 crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-                GgmlDecodeReuseMode::FreshGraph,
             )
             .expect("graph");
+            assert!(
+                graph.reuse_enabled,
+                "encoder reuse is independent of decoder plans"
+            );
             graph.reuse_enabled = reuse;
             let bulk = graph
                 .encode_lfr_with_prompt(&features, &prompt)
                 .expect("bulk");
+            assert_eq!(graph.reuse_tensors.is_some(), reuse);
             assert_eq!(bulk.frame_count, 16 + prompt.len());
             assert!(bulk.logits.iter().all(|x| x.is_finite()));
             let error = graph
@@ -1096,8 +1008,13 @@ mod tests {
         let dim = metadata.feature_dim;
         let row = |i: usize| &embed.values[i * dim..(i + 1) * dim];
         let prompt = [row(3), row(1), row(2), row(15)];
-        let input =
-            build_sensevoice_encoder_input(&prompt, &lfr, dim, metadata.d_model).expect("input");
+        let input = super::super::sanm_support::input::build_sanm_encoder_input(
+            &prompt,
+            &lfr,
+            dim,
+            metadata.d_model,
+        )
+        .expect("input");
         assert_eq!(input.n_frames, ref_logits.len() / metadata.vocab_size);
 
         let mut graph = SenseVoiceEncoderGraph::new(
@@ -1105,7 +1022,6 @@ mod tests {
             metadata,
             &preflight,
             crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-            crate::ggml_runtime::GgmlDecodeReuseMode::FreshGraph,
         )
         .expect("graph");
         let out = graph.encode(&input).expect("encode");

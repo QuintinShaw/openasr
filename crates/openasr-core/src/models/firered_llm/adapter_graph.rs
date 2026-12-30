@@ -318,7 +318,7 @@ mod tests {
     }
 
     /// Reference scalar implementation (byte-for-byte the removed production
-    /// code): dequantizes both weight matrices once via
+    /// code), with the CPU kernel's activation precision. Dequantizes both weights via
     /// `host_tensor_f32_copy_dequantized_by_name` and runs the same
     /// stack -> linear1 -> relu -> linear2 math in plain Rust. Kept only as a
     /// test oracle for the numeric-parity check below.
@@ -330,6 +330,20 @@ mod tests {
         downsample_rate: usize,
         llm_dim: usize,
     ) -> (Vec<f32>, usize) {
+        // The Q4_K pack keeps both adapter matrices at Q8_0. CPU mul_mat
+        // quantizes the other operand to Q8_0 too, including after ReLU.
+        // Match that rounding, but keep both dot products independent and scalar.
+        let q8 = crate::ggml_runtime::GgmlKvElementType::Q8_0;
+        for name in [ADAPTER_LINEAR1_WEIGHT, ADAPTER_LINEAR2_WEIGHT] {
+            assert_eq!(
+                reader.tensor_index().get(name).unwrap().ggml_type,
+                q8.ggml_type()
+            );
+        }
+        let round_activation = |row: &[f32]| {
+            let bytes = q8.quantize_rows_from_f32(row, row.len(), 1).unwrap();
+            crate::ggml_runtime::dequantize_q8_0_rows(&bytes, row.len(), 1).unwrap()
+        };
         let stacked_width = encoder_d_model * downsample_rate;
         let linear1_weight = reader
             .host_tensor_f32_copy_dequantized_by_name(
@@ -354,13 +368,14 @@ mod tests {
         let mut output = Vec::with_capacity(output_frame_count * llm_dim);
         for out_frame in 0..output_frame_count {
             let src_start = out_frame * downsample_rate * encoder_d_model;
-            let stacked_row = &encoder_rows[src_start..src_start + stacked_width];
+            let stacked_row = round_activation(&encoder_rows[src_start..src_start + stacked_width]);
             let mut hidden_row = vec![0.0_f32; llm_dim];
             for (out_idx, out_value) in hidden_row.iter_mut().enumerate() {
                 let row = &linear1_weight[out_idx * stacked_width..(out_idx + 1) * stacked_width];
                 let acc: f32 = stacked_row.iter().zip(row.iter()).map(|(a, b)| a * b).sum();
                 *out_value = (acc + linear1_bias[out_idx]).max(0.0);
             }
+            let hidden_row = round_activation(&hidden_row);
             let mut out_row = vec![0.0_f32; llm_dim];
             for (out_idx, out_value) in out_row.iter_mut().enumerate() {
                 let row = &linear2_weight[out_idx * llm_dim..(out_idx + 1) * llm_dim];
@@ -460,21 +475,15 @@ mod tests {
         assert_eq!(ggml_rows.len(), reference_rows.len());
         let mut max_abs_diff = 0.0_f32;
         for (a, b) in ggml_rows.iter().zip(reference_rows.iter()) {
+            assert!(a.is_finite() && b.is_finite());
             max_abs_diff = max_abs_diff.max((a - b).abs());
         }
         eprintln!(
             "adapter parity: frames={ggml_frame_count} llm_dim={} max_abs_diff={max_abs_diff:.3e}",
             adapter_metadata.llm_dim
         );
-        // Both paths run the same math in f32; q4_k mul_mat's on-the-fly
-        // dequant kernel and the reference's `host_tensor_f32_copy_dequantized_by_name`
-        // use the same block-wise q4_k dequant formula, so this should be
-        // near bit-identical modulo summation-order rounding (ggml's SIMD
-        // `mul_mat` accumulates in a different order than the scalar
-        // straight-line sum above). 1e-2 covers that reordering across a
-        // 3584-wide dot product without masking a real regression (a wrong
-        // graph -- e.g. a transposed weight or a dropped bias -- would be off
-        // by orders of magnitude, not fractions of a percent).
+        // Block dot products and scalar sums accumulate in different orders.
+        // Small differences can also cross a second-layer quantization boundary.
         assert!(
             max_abs_diff < 1.0e-2,
             "adapter ggml graph diverged from the reference scalar implementation: \

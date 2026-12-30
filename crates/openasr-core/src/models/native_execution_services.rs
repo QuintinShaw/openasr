@@ -3000,6 +3000,27 @@ pub(crate) fn test_native_execution_services() -> Arc<NativeExecutionServices> {
     test_native_execution_services_with_receipts(RuntimeReceiptCollector::new)
 }
 
+/// Direct executor tests bypass dispatch, but nested allocations still need
+/// the same pack reservation and candidate scope as a production request.
+#[cfg(test)]
+pub(crate) fn with_test_cpu_candidate<T, E>(
+    services: &NativeExecutionServices,
+    pack: &VerifiedPack,
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let _services = install_native_execution_services(services);
+    let candidate = resolve_candidate_activation_lane(services, pack, ExecutionIntent::CpuOnly)
+        .expect("resolve CPU candidate");
+    let _pack = install_candidate_activation_pack(pack.clone());
+    let attempt = run_execution_candidate_attempt(services, &candidate, run);
+    assert!(
+        attempt.candidate_failure.is_none(),
+        "{:?}",
+        attempt.candidate_failure
+    );
+    attempt.result
+}
+
 #[cfg(test)]
 pub(crate) fn test_native_execution_services_with_entropy_failure() -> Arc<NativeExecutionServices>
 {

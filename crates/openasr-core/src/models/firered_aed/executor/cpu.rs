@@ -1,4 +1,5 @@
-use super::super::graph_config::{firered_decoder_graph_config, firered_encoder_graph_config};
+use super::super::firered_encoder_support::graph_config::firered_encoder_graph_config;
+use super::super::graph_config::firered_decoder_graph_config;
 use super::*;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::models::native_execution_services::selection_evidence_requested;

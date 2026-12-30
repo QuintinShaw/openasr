@@ -52,7 +52,9 @@ use crate::nn::decoder::{
 use crate::nn::ffn::FeedForwardActivation;
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 
-use super::decoder_weights::{FireRedDecoderWeights, FireRedDecoderWeightsError};
+use super::decoder_weights::{
+    FireRedDecoderLayerWeights, FireRedDecoderWeights, FireRedDecoderWeightsError,
+};
 use super::graph_config::firered_decoder_graph_config;
 use super::runtime_contract::FireRedAedExecutionMetadata;
 
@@ -364,6 +366,7 @@ impl FireRedDecoderGraphRuntime {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         preflight: &GgufRuntimeSourcePreflight,
         metadata: FireRedAedExecutionMetadata,
@@ -648,32 +651,12 @@ impl FireRedDecoderGraphRuntime {
     /// append exactly one new token. A single-token step may use the
     /// planner-authorized build-once/re-run graph; unknown reuse evidence
     /// rebuilds a fresh graph.
+    #[cfg(test)]
     pub(crate) fn compute_step_logits(
         &mut self,
         decoder_tokens: &[u32],
     ) -> Result<Vec<f32>, FireRedDecoderError> {
-        let output = self.compute_step_output_impl(
-            decoder_tokens,
-            true,
-            DeviceGreedyStepOutputMode::FullLogits,
-        )?;
-        debug_assert!(output.greedy_token_hint.is_none());
-        Ok(output.logits)
-    }
-
-    /// Test-only bypass of the reusable-graph dispatch: always rebuild a
-    /// fresh graph for this step, so the reused-vs-rebuilt byte-identity test
-    /// can drive both paths on the same backend against the same inputs.
-    #[cfg(test)]
-    pub(crate) fn compute_step_logits_forcing_fresh_graph(
-        &mut self,
-        decoder_tokens: &[u32],
-    ) -> Result<Vec<f32>, FireRedDecoderError> {
-        let output = self.compute_step_output_impl(
-            decoder_tokens,
-            false,
-            DeviceGreedyStepOutputMode::FullLogits,
-        )?;
+        let output = self.compute_step_output(decoder_tokens)?;
         debug_assert!(output.greedy_token_hint.is_none());
         Ok(output.logits)
     }
@@ -690,15 +673,7 @@ impl FireRedDecoderGraphRuntime {
         &mut self,
         decoder_tokens: &[u32],
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, FireRedDecoderError> {
-        self.compute_step_output_impl(decoder_tokens, true, self.greedy_step_output_mode)
-    }
-
-    fn compute_step_output_impl(
-        &mut self,
-        decoder_tokens: &[u32],
-        allow_reuse: bool,
-        output_mode: DeviceGreedyStepOutputMode,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, FireRedDecoderError> {
+        let output_mode = self.greedy_step_output_mode;
         self.last_step_compute_evidence = None;
         let total_prefix_tokens = decoder_tokens.len();
         if total_prefix_tokens == 0 {
@@ -735,11 +710,7 @@ impl FireRedDecoderGraphRuntime {
         let total_token_count = position_offset
             .checked_add(token_count)
             .ok_or(FireRedDecoderError::ShapeOverflow)?;
-        if allow_reuse
-            && position_offset > 0
-            && token_count == 1
-            && self.supports_reusable_decode_graph()
-        {
+        if position_offset > 0 && token_count == 1 && self.supports_reusable_decode_graph() {
             return self.compute_reused_incremental_step_output(
                 decode_tokens[0],
                 position_offset,
@@ -828,30 +799,7 @@ impl FireRedDecoderGraphRuntime {
                 cross_kv_max_positions: self.decoder_state.cross_attention.resident_positions,
                 cross_hidden_size: d_model,
             };
-            let weights = Seq2SeqLayerWeights {
-                self_attn_norm_weight: layer.self_attn_norm_weight.as_graph_tensor(),
-                self_attn_norm_bias: layer.self_attn_norm_bias.as_graph_tensor(),
-                self_attn_q_weight: layer.self_attn_q_weight.as_graph_tensor(),
-                self_attn_q_bias: layer.self_attn_q_bias.as_graph_tensor(),
-                self_attn_k_weight: layer.self_attn_k_weight.as_graph_tensor(),
-                self_attn_k_bias: zero_bias_tensor,
-                self_attn_v_weight: layer.self_attn_v_weight.as_graph_tensor(),
-                self_attn_v_bias: layer.self_attn_v_bias.as_graph_tensor(),
-                self_attn_o_weight: layer.self_attn_out_weight.as_graph_tensor(),
-                self_attn_o_bias: layer.self_attn_out_bias.as_graph_tensor(),
-                cross_attn_norm_weight: layer.cross_attn_norm_weight.as_graph_tensor(),
-                cross_attn_norm_bias: layer.cross_attn_norm_bias.as_graph_tensor(),
-                cross_attn_q_weight: layer.cross_attn_q_weight.as_graph_tensor(),
-                cross_attn_q_bias: layer.cross_attn_q_bias.as_graph_tensor(),
-                cross_attn_o_weight: layer.cross_attn_out_weight.as_graph_tensor(),
-                cross_attn_o_bias: layer.cross_attn_out_bias.as_graph_tensor(),
-                ffn_norm_weight: layer.ffn_norm_weight.as_graph_tensor(),
-                ffn_norm_bias: layer.ffn_norm_bias.as_graph_tensor(),
-                ffn_up_weight: layer.ffn_up_weight.as_graph_tensor(),
-                ffn_up_bias: layer.ffn_up_bias.as_graph_tensor(),
-                ffn_down_weight: layer.ffn_down_weight.as_graph_tensor(),
-                ffn_down_bias: layer.ffn_down_bias.as_graph_tensor(),
-            };
+            let weights = decoder_layer_weights(layer, zero_bias_tensor);
             let self_kv_handle = SelfKvHandle {
                 key: self.arena.graph_tensor(self_kv.key),
                 value: self.arena.graph_tensor(self_kv.value),
@@ -1193,30 +1141,7 @@ impl FireRedDecoderGraphRuntime {
                 cross_kv_max_positions: resident_cross_positions,
                 cross_hidden_size: d_model,
             };
-            let weights = Seq2SeqLayerWeights {
-                self_attn_norm_weight: layer.self_attn_norm_weight.as_graph_tensor(),
-                self_attn_norm_bias: layer.self_attn_norm_bias.as_graph_tensor(),
-                self_attn_q_weight: layer.self_attn_q_weight.as_graph_tensor(),
-                self_attn_q_bias: layer.self_attn_q_bias.as_graph_tensor(),
-                self_attn_k_weight: layer.self_attn_k_weight.as_graph_tensor(),
-                self_attn_k_bias: zero_bias_tensor,
-                self_attn_v_weight: layer.self_attn_v_weight.as_graph_tensor(),
-                self_attn_v_bias: layer.self_attn_v_bias.as_graph_tensor(),
-                self_attn_o_weight: layer.self_attn_out_weight.as_graph_tensor(),
-                self_attn_o_bias: layer.self_attn_out_bias.as_graph_tensor(),
-                cross_attn_norm_weight: layer.cross_attn_norm_weight.as_graph_tensor(),
-                cross_attn_norm_bias: layer.cross_attn_norm_bias.as_graph_tensor(),
-                cross_attn_q_weight: layer.cross_attn_q_weight.as_graph_tensor(),
-                cross_attn_q_bias: layer.cross_attn_q_bias.as_graph_tensor(),
-                cross_attn_o_weight: layer.cross_attn_out_weight.as_graph_tensor(),
-                cross_attn_o_bias: layer.cross_attn_out_bias.as_graph_tensor(),
-                ffn_norm_weight: layer.ffn_norm_weight.as_graph_tensor(),
-                ffn_norm_bias: layer.ffn_norm_bias.as_graph_tensor(),
-                ffn_up_weight: layer.ffn_up_weight.as_graph_tensor(),
-                ffn_up_bias: layer.ffn_up_bias.as_graph_tensor(),
-                ffn_down_weight: layer.ffn_down_weight.as_graph_tensor(),
-                ffn_down_bias: layer.ffn_down_bias.as_graph_tensor(),
-            };
+            let weights = decoder_layer_weights(layer, zero_bias_tensor);
             let self_kv_handle = SelfKvHandle {
                 key: self.arena.graph_tensor(self_kv.key),
                 value: self.arena.graph_tensor(self_kv.value),
@@ -1292,6 +1217,36 @@ impl FireRedDecoderGraphRuntime {
         );
         self.reuse_cross_frame_count = cross_frame_count;
         Ok(())
+    }
+}
+
+fn decoder_layer_weights<'a>(
+    layer: &FireRedDecoderLayerWeights,
+    zero_bias: GgmlCpuTensor<'a>,
+) -> Seq2SeqLayerWeights<'a> {
+    Seq2SeqLayerWeights {
+        self_attn_norm_weight: layer.self_attn_norm_weight.as_graph_tensor(),
+        self_attn_norm_bias: layer.self_attn_norm_bias.as_graph_tensor(),
+        self_attn_q_weight: layer.self_attn_q_weight.as_graph_tensor(),
+        self_attn_q_bias: layer.self_attn_q_bias.as_graph_tensor(),
+        self_attn_k_weight: layer.self_attn_k_weight.as_graph_tensor(),
+        self_attn_k_bias: zero_bias,
+        self_attn_v_weight: layer.self_attn_v_weight.as_graph_tensor(),
+        self_attn_v_bias: layer.self_attn_v_bias.as_graph_tensor(),
+        self_attn_o_weight: layer.self_attn_out_weight.as_graph_tensor(),
+        self_attn_o_bias: layer.self_attn_out_bias.as_graph_tensor(),
+        cross_attn_norm_weight: layer.cross_attn_norm_weight.as_graph_tensor(),
+        cross_attn_norm_bias: layer.cross_attn_norm_bias.as_graph_tensor(),
+        cross_attn_q_weight: layer.cross_attn_q_weight.as_graph_tensor(),
+        cross_attn_q_bias: layer.cross_attn_q_bias.as_graph_tensor(),
+        cross_attn_o_weight: layer.cross_attn_out_weight.as_graph_tensor(),
+        cross_attn_o_bias: layer.cross_attn_out_bias.as_graph_tensor(),
+        ffn_norm_weight: layer.ffn_norm_weight.as_graph_tensor(),
+        ffn_norm_bias: layer.ffn_norm_bias.as_graph_tensor(),
+        ffn_up_weight: layer.ffn_up_weight.as_graph_tensor(),
+        ffn_up_bias: layer.ffn_up_bias.as_graph_tensor(),
+        ffn_down_weight: layer.ffn_down_weight.as_graph_tensor(),
+        ffn_down_bias: layer.ffn_down_bias.as_graph_tensor(),
     }
 }
 
