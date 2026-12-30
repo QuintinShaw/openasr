@@ -2,10 +2,7 @@ name: Guidance contracts
 on:
   pull_request:
     paths:
-      - AGENTS.md
-      - docs/MODEL_ONBOARDING.md
-      - docs/design/model-*.md
-      - docs/format/OASR_PACKAGE_CONTRACT_V1.md
+      - "**/*.md"
       - skills/openasr/**
       - crates/openasr-core/src/models/retired_guidance.txt
       - crates/openasr-core/src/models/family_source_gates.rs

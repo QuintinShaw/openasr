@@ -1,6 +1,6 @@
 # OpenASR performance regression suite (committed).
 #
-# This file + perf/baselines/*.json + perf/PERFORMANCE.md are the committed
+# This file + perf/baselines/*.json are the committed
 # performance "ruler". Model packs and audio live under tmp/ (gitignored,
 # host-local) so the `pack_path`/`audio_path` values below are machine-specific
 # — update them per host. The baseline NUMBERS are committed separately.
@@ -557,7 +557,7 @@ gating = false
 # far. Sichuan clip; reference is the model's own golden attention_rescoring output
 # (CER 0.0000, byte-identical CPU + Metal). Non-gating (fp16, host-local pack).
 #
-# Perf is AB-measured (perf/PERFORMANCE.md): unlike xasr's chunked encoder where
+# Perf is AB-measured: unlike xasr's chunked encoder where
 # Metal loses, this 0.4B E-Branchformer is wide enough per step that Metal is
 # ~1.45x FASTER than CPU (warm RTF 0.47 vs 0.68) at comparable peak RSS. The
 # committed baseline below is the CPU default (the golden, parity-validated path);

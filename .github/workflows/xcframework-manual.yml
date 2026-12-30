@@ -1,7 +1,7 @@
 name: xcframework (manual)
 
 # Manual-only: builds the iOS/macOS xcframework SDK artifact (see
-# scripts/build-xcframework.sh, docs/SDK_IOS_MACOS.md). Kept in its own
+# scripts/build-xcframework.sh). Kept in its own
 # workflow_dispatch-only workflow so it does not show up as a skipped check on
 # every push/PR; the per-push `ios-compile` gate in ci.yml already covers
 # openasr-ffi's iOS compile health. The release train's version lives in

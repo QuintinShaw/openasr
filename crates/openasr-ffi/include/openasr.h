@@ -98,7 +98,7 @@ typedef enum OpenAsrPcmFormat {
  * Hardware target for a streaming session's decode, mirroring
  * [`openasr_core::NativeAsrHardwareTarget`]. `Auto` lets the runtime choose;
  * on iOS/macOS only `Auto`, `Cpu`, `Accelerated`, and `AppleSilicon` are
- * meaningful (the SDK is CPU-only today -- see `docs/SDK_IOS_MACOS.md`), but
+ * meaningful (the SDK is CPU-only today), but
  * the full set is mapped so the contract does not silently drop a value.
  */
 typedef enum OpenAsrHardwareTarget {

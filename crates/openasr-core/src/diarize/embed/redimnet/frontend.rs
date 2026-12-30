@@ -8,7 +8,7 @@
 //! formula (Slaney `2595*log10` vs Kaldi `1127*ln`), `f_max` (7600 vs 8000),
 //! signal scaling (per-utterance zero-mean/unit-std vs int16 full-scale), window
 //! (Hamming vs Povey), and STFT path (explicit cos/sin conv-DFT vs rustfft), so
-//! nothing is shared. See `docs/design/redimnet2-b6-embedder.md`.
+//! nothing is shared.
 //!
 //! Forward order (`TFMelBanks.forward` composed with the outer `torchfbank`
 //! `Sequential`):

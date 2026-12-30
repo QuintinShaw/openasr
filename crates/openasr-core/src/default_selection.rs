@@ -4,8 +4,7 @@
 //! pointer recording the last pack a default write installed). Before this
 //! module existed, the server, the CLI, and the config layer each carried
 //! their own reading of these two files, and only the server's read the
-//! `default.json` pointer as a fallback -- see `docs/default-model-resolution.md`
-//! for the contract this module now owns for every caller (server routes,
+//! `default.json` pointer as a fallback. This module now owns the contract for every caller (server routes,
 //! CLI serve/transcribe pack lookup, and eventually the desktop shell).
 //!
 //! Fail-closed by design: `resolve` never invents a default when nothing is

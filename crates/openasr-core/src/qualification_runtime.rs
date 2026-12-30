@@ -1310,7 +1310,7 @@ mod tests {
             &[
                 ("release/openasr.exe", b"host"),
                 ("release/ggml.dll", b"runtime"),
-                ("release/docs/FAQ.md", b"docs"),
+                ("release/docs/example.md", b"docs"),
             ],
         );
         verify_prepared_archive_tree(&bundle).unwrap();
@@ -1319,7 +1319,7 @@ mod tests {
         fs::write(extracted.join("openasr.exe"), b"host").unwrap();
         fs::write(extracted.join("ggml.dll"), b"runtime").unwrap();
         fs::create_dir(extracted.join("docs")).unwrap();
-        fs::write(extracted.join("docs").join("FAQ.md"), b"docs").unwrap();
+        fs::write(extracted.join("docs").join("example.md"), b"docs").unwrap();
         let binary = QualificationBinaryArtifact {
             file_name: "openasr.exe".to_string(),
             sha256: hex::encode(Sha256::digest(b"host")),
@@ -1338,7 +1338,11 @@ mod tests {
         let bound =
             verify_binary_bundle_at_path(&bundle, &binary, &extracted.join("openasr.exe")).unwrap();
         assert_eq!(bound.len(), 3);
-        assert!(bound.iter().any(|file| file.relative_path == "docs/FAQ.md"));
+        assert!(
+            bound
+                .iter()
+                .any(|file| file.relative_path == "docs/example.md")
+        );
 
         fs::write(extracted.join("ggml.dll"), b"changed").unwrap();
         assert!(matches!(

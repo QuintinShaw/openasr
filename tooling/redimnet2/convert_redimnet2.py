@@ -6,7 +6,7 @@ Target: the B6 Chinese-enhanced checkpoint
 ``b6-vb2+vox2+cnc2_v0-lm.pt`` from PalabraAI/redimnet2 (MIT), a 12.46 M-param
 UNet-style "dimension reshaping" speaker net that outputs a 192-d embedding.
 
-Design (see ``docs/design/redimnet2-b6-embedder.md``):
+Design:
 
   * ReDimNet2 runs through a **ggml graph** (ggml-only invariant), unlike the
     former pure-Rust WeSpeaker ResNet34 (now removed). So this pack follows the standard ggml

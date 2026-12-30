@@ -19,14 +19,10 @@
 //!     `super::RedimNet2Embedder`), runtime pack resolution
 //!     (`OPENASR_REDIMNET_PACK` / installed-dir hint, `super::pack`), and a
 //!     dedicated calibration profile (`REDIMNET_CALIBRATION`).
-//!
-//! See `docs/design/redimnet2-b6-embedder.md` for the backbone plan and golden
-//! anchors.
 
 // A handful of `config`/`frontend` items (e.g. `StageConfig::{sf,st}`,
 // `RedimNetFrontend::n_mels`) are checkpoint-structural fields kept for
-// parity-table readability and cross-checking against the checkpoint (see
-// `docs/design/redimnet2-b6-embedder.md` "per-stage hard-coded dims") even
+// parity-table readability and cross-checking against the checkpoint even
 // though the current graph builder derives its shapes from the pack's own
 // tensor shapes instead of reading them back. `backbone` itself has no
 // remaining dead code now that `RedimNet2Model` wires the full forward path.

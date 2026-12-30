@@ -347,7 +347,7 @@ catalog process. Do not replace assets in either stable release.
 sidecars are historical compatibility tooling for core 0.1.33 and earlier.
 Do not generate, sign, attach, or CDN-sync them for core 0.1.34 or later.
 Current releases distribute one neutral Windows host plus target-scoped
-CUDA/HIP backend packs; the production-signed model/backend catalog is their
+CUDA, HIP and Vulkan backend packs. The production-signed model/backend catalog is their
 only activation trust plane.
 
 ## Homebrew tap

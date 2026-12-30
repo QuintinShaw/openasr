@@ -1,7 +1,6 @@
 //! Structural constants for the ReDimNet2-B6 backbone.
 //!
-//! Every dimension is hard-coded from the B6 checkpoint (see
-//! `docs/design/redimnet2-b6-embedder.md` and `B6_STRUCTURE_SPEC.md`). B6 is
+//! Every dimension is hard-coded from the B6 checkpoint. B6 is
 //! *not* a uniform scale-up of B3, so per-stage values (block counts, conv
 //! expansion, attention hidden dims) are listed explicitly and must not be
 //! derived from a single global constant.

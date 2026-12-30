@@ -6,11 +6,7 @@ handoffs. A scoped PR can land independently of the overall integration.
 Full onboarding includes technical readiness for publication unless explicitly
 scoped otherwise. Only the owner can reduce the agreed target.
 
-See the [Model-family lifecycle](design/model-family-lifecycle.md)
-for the required descriptor facets, pack proof chain, optimization
-contract, generated projections, and cleanup rule. For getting OpenASR running,
-see [QUICKSTART](QUICKSTART.md). For the reviewer-facing anti-fragmentation
-checklist, see the [Model Onboarding Contract](design/model-onboarding-contract.md).
+Start with the [architecture](../ARCHITECTURE.md) and the [Canary adapter](../crates/openasr-core/src/models/canary/).
 
 The architectural model is **one inventory row plus a narrow family adapter**:
 shared `nn/` blocks, decode/cancel drivers, runtime ownership, and backend
@@ -39,7 +35,6 @@ Families are onboarded across several orchestration shapes:
   conformer block for its encoder. Nemotron 3.5 ASR Streaming uses a
   cache-aware FastConformer, a language prompt and a two-layer RNN-T
   predictor. Its 320 ms stream and file routes share the same state machine.
-  See the [local import and qualification guide](../crates/openasr-core/src/models/nemotron_streaming/README.md).
 
 `whisper`, `moonshine`, `dolphin`, `x-asr`, `nemotron-streaming`, `parakeet-tdt`, and `firered-aed` use
 dedicated graph strategies because their mathematical topology is not expressed
@@ -79,7 +74,7 @@ implementation details; the lifecycle and descriptor contracts are normative:
   dispatch, shared ownership/eviction coverage, and audit enumeration from the one
   descriptor inventory. Do not add a central hand-written match.
 - One-open GGUF provenance through
-  [`GgufRuntimeSourcePreflight`](design/runtime-source-preflight.md): contract
+  `GgufRuntimeSourcePreflight`: contract
   validation, quoting, tensor readers, graph actors, and native weight contexts
   all consume the same preflighted file generation.
 - Universal local file Voice ID routing. The architecture descriptor's
@@ -165,7 +160,7 @@ contract:
   projection in its original owner rather than uploading a second copy.
   Production constructors accept the shared runtime preflight, never a path or
   bare runtime source; see the
-  [runtime-source provenance contract](design/runtime-source-preflight.md).
+  `GgufRuntimeSourcePreflight` contract.
 - **Audio encoder** glue — assemble its stage via the shared `compose_*` walker
   over the appropriate `nn/` block; add a new block under `nn/` only if your
   attention variant or head does not exist yet.
@@ -270,7 +265,7 @@ identity through the generated inventory.
 After the pack gate, gate the execution result byte-identically:
 
 If you extend or refactor an existing working family, you MUST prove byte-identity
-(see [Performance](../perf/PERFORMANCE.md) and the bit-identity discipline): qwen
+against a baseline: qwen
 golden-diff, cohere stash-diff. A brand-new family has no prior golden, so add it
 to the bench-suite (`perf/suite.toml`) and freeze its first transcript as the
 reference. Then run the [keep-quantized self-check](#self-check-after-publishing)
@@ -279,7 +274,7 @@ on the rendered card.
 **Byte-identity is necessary but not sufficient.** A golden/parity fixture
 proves the *numbers* are right; it says nothing about which backend actually
 computed them, because ggml produces the same output on CPU or GPU. Run the
-[GPU weight placement gate](design/gpu-weight-placement.md) as well --
+[GPU weight placement gate](../scripts/gpu-weight-placement-gate.sh) as well --
 `scripts/gpu-weight-placement-gate.sh` plus a one-shot `GGML_SCHED_DEBUG=2`
 real forward pass -- so a new encoder/decoder that quietly uploads its weights
 per-request (and is therefore pinned to CPU under any GPU backend) doesn't
@@ -304,20 +299,22 @@ Report the scope reached by this change and any outstanding delivery requirement
   do not yet exist.
 - **Public-ready:** in addition to the staged inputs, every shipped quant has a
   verified `.oasr` result sidecar, immutable upstream/Hugging Face revision,
-  measured C-class receipt, passing [qualification](model-audits/README.md), and a real regression case
+  measured C-class receipt, passing qualification, and a real regression case
   plus committed golden under `tooling/family-regression/`. The release tooling,
   not the model-family code, decides when those facts may project to
   `public:true`.
 
-The catalog ownership and staging rules are normative in
-[Model Catalog, Registry, and Distribution](MODEL_CATALOG_ARCHITECTURE.md).
-Use the read-only readiness report to identify the next safe release action:
+Keep raw logs outside the repository. Export one sanitized result per registry
+ID to `tooling/publish-model/qualification/<id>.json`. Use the [test fixture](../tooling/publish-model/scripts/qualification_test.py)
+for the schema only. Supply actual pack digests, measurements and the pinned
+upstream revision. Check qualification and release readiness from the repository root:
 
 ```bash
-python3 tooling/publish-model/scripts/onboarding_readiness.py --model <model-id>
+python3 tooling/publish-model/scripts/qualification.py --model MODEL_ID
+python3 tooling/publish-model/scripts/onboarding_readiness.py --model MODEL_ID
 ```
 
-For generated registry/catalog output, follow that document and use
+For generated registry/catalog output, use
 `tooling/publish-model/scripts/regenerate_all.sh`; `--check` is the CI-safe drift
 gate. Before the first public release, register the smallest public
 checkpoint/quant with a committed golden as described by
@@ -413,7 +410,7 @@ before any pack is built:
 - `models::resident_runtime_audit::k1_host_f32_loader_sites_match_inventory` locks
   the set of source files that materialize a tensor to a host `Vec<f32>` (the
   reader's `host_tensor_f32_copy*` helpers) against the committed inventory
-  `docs/model-audits/host_f32_loader_sites.txt`. **Adding a new host-f32 loader
+  `crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt`. **Adding a new host-f32 loader
   site turns CI red** until the file is listed there.
 - Listing a file is a reviewed certification that it loads **only** the sanctioned
   f32/f16 tensors above (norms, biases, conv kernels, `get_rows` embeddings,
@@ -440,21 +437,14 @@ re-derive state that never changes between requests against the same pack — th
 is what mimo-asr did before its `MimoAsrPreparedRuntime` cache, and what granite
 did before it was caught.
 
-**The seam** is the explicitly injected `Arc<NativeExecutionServices>`:
+Follow [Canary's CPU session](../crates/openasr-core/src/models/canary/cpu_session.rs).
+Use the injected `NativeExecutionServices` and `SealedModelCache` for immutable
+`LoadedModel` state. Key reuse by verified pack content, representation and
+execution lane, never a bare path. Keep mutable state on the owner thread
+and acquire it through `SessionPool`. Do not add family-global caches.
 
-- Send-safe parsed state belongs in its content/representation/lane-keyed
-  admitted host cache. Mutable or thread-confined ggml state belongs in an
-  admitted pinned-runtime actor or checkout pool. Cache identity includes the
-  verified pack content id and exact execution lane; a bare path is never a
-  runtime identity.
-- Every owner carries the memory lease that admitted its allocation. Idle
-  unload and pack replacement evict through the service root, then synchronously
-  destroy owner-thread runtimes before refunding bytes. Do not add family-global
-  maps, thread-local model owners, generation clocks, or no-op compatibility
-  cleanup hooks.
-- **Reference families:** `firered_llm`, `mimo_asr`, and `dolphin` for ASR
-  runtimes; ReDimNet and DiariZen for auxiliary parsed-host plus pinned-actor
-  ownership. New families must reuse these shared ownership primitives.
+Keep each memory lease until its owner is destroyed. On idle unload or pack
+replacement, evict through the service root before refunding the allocation.
 
 ### CI gate (K2) — every ggml-executor family is checked
 
@@ -473,7 +463,7 @@ did before it was caught.
   different file lengths can reuse a binding. Only declare `SharedDecoder`
   after verifying a single weight owner, independent rows, cancellation and
   group limits. Server concurrency has a separate contract.
-- Before publishing a new family, run the [offline ablation](design/offline-memory.md#compare-execution-strategies)
+- Before publishing a new family, run the offline ablation
   and record the decision with the measurement logs. Choose the experiment from a
   measured bottleneck. Serial execution is a valid outcome. For a fix,
   replay the failing case with the same pack, backend, inputs and file

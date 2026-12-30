@@ -4,7 +4,7 @@
 # ggml subgraph) feeding its 2D matmul weights through a per-request upload path
 # instead of a resident WEIGHTS-usage backend buffer.
 #
-# Background (see docs/design/gpu-weight-placement.md for the full writeup):
+# Background:
 # ggml's scheduler only offloads a MUL_MAT/MUL_MAT_ID op to a GPU backend when
 # its weight operand's buffer usage is GGML_BACKEND_BUFFER_USAGE_WEIGHTS
 # (ggml-backend.cpp:908-928). OpenASR has exactly two code paths that land a
@@ -21,8 +21,8 @@
 # the numbers can be right while the encoder silently runs 100% on CPU under
 # a GPU backend.
 #
-# This script is the static half of the two-part acceptance gate (see
-# docs/design/gpu-weight-placement.md for the dynamic half, a one-shot
+# This script is the static half of the two-part acceptance gate (the
+# dynamic half is a one-shot
 # GGML_SCHED_DEBUG=2 run). It is pure grep over committed source: no build, no
 # inference, no weights on disk. Safe to run on every PR.
 #
@@ -48,7 +48,7 @@
 # buffer to hold their matmul weights in the first place. A family with zero
 # safe-path evidence anywhere in its encoder/executor files is a real finding,
 # not a false positive from this ambiguity -- confirmed by manual review for
-# every family in this tree as of 2026-07 (see docs/design/gpu-weight-placement.md).
+# every family in this tree as of 2026-07.
 # Every finding fails the gate; there are no exemptions or escape lists.
 #
 # Usage:
@@ -152,7 +152,7 @@ if [[ ${#violations[@]} -gt 0 ]]; then
   echo
   echo "Fix: bind the encoder/executor's 2D matmul weights via load_gguf_weight_context"
   echo "(zero-copy) or GgmlStaticTensorArena (norm/bias), not runner.start_graph() +"
-  echo "uploads.push()/.upload(). See docs/design/gpu-weight-placement.md."
+  echo "uploads.push()/.upload(). See docs/MODEL_ONBOARDING.md."
   exit 1
 fi
 

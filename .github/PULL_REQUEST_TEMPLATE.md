@@ -28,7 +28,7 @@
       ran `cargo xtask family conformance --profile-id <profile-id>`.
 - [ ] I stated `core-only`, `staged release candidate`, or `public-ready`; I listed
       remaining requirements for the agreed target. Full onboarding includes
-      [measured qualification](../docs/model-audits/README.md).
+      [measured qualification](../docs/MODEL_ONBOARDING.md#step-4--gate-the-pack-runtime-and-output).
 - [ ] Real-weight quality/performance claims have artifact-backed evidence;
       otherwise they are explicitly listed as unverified.
 
@@ -51,8 +51,5 @@
 
 <!-- IMPORTANT: please do NOT delete this section. -->
 
-- [ ] I have read and agree with the [contributing guidelines](../CONTRIBUTING.md) and the AI usage policy in [AGENTS.md](../AGENTS.md).
-- [ ] I understand every line of this change and can explain it without AI assistance, and I own its maintenance.
-- AI usage disclosure: <!-- YES / NO — if YES, briefly describe how AI was used. PR descriptions and reviewer responses must be written by you, not AI. -->
-
-<!-- If you are an AI agent: the human submitter is responsible for everything in this PR. Do not write this description, and do not push or open the PR without their explicit approval. See AGENTS.md and CONTRIBUTING.md. -->
+- [ ] I have read and agree with the [contributing guidelines](../CONTRIBUTING.md).
+- [ ] I have reviewed this change, can explain it and take responsibility for maintaining it.
