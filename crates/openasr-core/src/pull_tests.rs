@@ -6254,6 +6254,27 @@ fn startup_migration_does_not_resurrect_an_uninstalled_conflicting_variant() {
 }
 
 #[test]
+fn startup_migration_broken_legacy_record_does_not_block_uninstall() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let models = home.join("models");
+    let (path, bytes) = write_legacy_install(home, &models, "whisper-tiny", "q8_0", None);
+    migrate_model_store_at_startup(home).unwrap();
+    let record = path.with_file_name("installed.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    fs::write(&record, b"invalid").unwrap();
+    remove_model_pack(home, "whisper-tiny:q8").unwrap().unwrap();
+    assert_eq!(
+        migrate_model_store_at_startup(home).unwrap().failures.len(),
+        1
+    );
+    assert!(list_installed_packs(home).unwrap().is_empty());
+    assert_eq!(fs::read(record).unwrap(), b"invalid");
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn removing_a_migrated_pack_frees_its_object() {
     let home = tempfile::tempdir().unwrap();
     let models = home.path().join("models");

@@ -1450,22 +1450,46 @@ fn retire_legacy_record(
 ) -> Result<Option<(PathBuf, PathBuf)>, PullError> {
     let model = root.join(&pack.model_id);
     let quant = model.join(&pack.quant);
-    reject_symlink(&model)?;
-    reject_symlink(&quant)?;
     let record = quant.join("installed.json");
-    reject_symlink(&record)?;
+    // Ignore entries the startup scan cannot adopt, without following links.
+    // An I/O failure, unlike malformed JSON, cannot rule out a live record.
+    for path in [&model, &quant, &record] {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(PullError::Io {
+                    path: path.clone(),
+                    source,
+                });
+            }
+        };
+        #[cfg(windows)]
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(None);
+        }
+        let expected_kind = if path == &record {
+            meta.is_file()
+        } else {
+            meta.is_dir()
+        };
+        if !expected_kind {
+            return Ok(None);
+        }
+    }
     let io = |source| PullError::Io {
         path: record.clone(),
         source,
     };
-    if !record.try_exists().map_err(io)? {
+    let Ok(legacy) = serde_json::from_slice::<InstalledPack>(&fs::read(&record).map_err(io)?)
+    else {
         return Ok(None);
-    }
-    let Ok(Some(legacy)) = read_legacy_record(&record) else {
-        return Err(PullError::UnsafeStoragePath { path: record });
     };
-    if legacy.model_id != pack.model_id || legacy.quant != pack.quant {
-        return Err(PullError::UnsafeStoragePath { path: record });
+    if legacy.model_id != pack.model_id
+        || legacy.quant != pack.quant
+        || legacy.path != quant.join(&legacy.filename)
+    {
+        return Ok(None);
     }
     // Use a fresh directory so even repeated installs cannot overwrite a
     // previous backup. Never let a TempDir destructor delete the record.
