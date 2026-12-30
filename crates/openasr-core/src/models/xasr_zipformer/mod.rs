@@ -24,7 +24,8 @@ mod decoder;
 pub(crate) mod device_head_graph;
 pub(crate) mod encoder_graph;
 pub(crate) mod encoder_ops;
-pub(crate) mod encoder_reference;
+#[cfg(test)]
+mod encoder_reference;
 pub(crate) mod encoder_weights;
 pub(crate) mod executor;
 pub(crate) mod frontend;

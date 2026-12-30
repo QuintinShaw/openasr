@@ -1,9 +1,8 @@
-//! Pure Rust Zipformer2 encoder fragments used as parity scaffolding.
-//!
-//! The production target is GGML execution. This reference keeps operator
-//! semantics explicit while the GGML graph is brought up stage by stage.
+//! Test-only scalar oracles for Zipformer2 graph parity.
 
-use super::encoder_ops::{apply_swoosh_l, apply_swoosh_r, bias_norm_last_dim};
+use super::encoder_ops::{
+    apply_swoosh_l, apply_swoosh_r, bias_norm_last_dim, streaming_key_padding_mask,
+};
 use super::encoder_weights::{
     XasrConv1dWeights, XasrConv2dWeights, XasrConvolutionModuleWeights, XasrEncoderEmbedWeights,
     XasrEncoderLayerWeights, XasrLinearPairWeights, XasrLinearWithBias, XasrNonlinAttentionWeights,
@@ -540,24 +539,6 @@ pub(crate) fn self_attention_weights_streaming_reference(
         weights: attn,
         new_cached_key,
     })
-}
-
-pub(crate) fn streaming_key_padding_mask(
-    left_context_len: usize,
-    frames: usize,
-    valid_left_context_len: usize,
-) -> Result<Vec<bool>, String> {
-    if valid_left_context_len > left_context_len {
-        return Err(format!(
-            "xasr attention valid left context {valid_left_context_len} exceeds {left_context_len}"
-        ));
-    }
-    let mut mask = vec![false; left_context_len + frames];
-    let masked_left = left_context_len - valid_left_context_len;
-    for item in mask.iter_mut().take(masked_left) {
-        *item = true;
-    }
-    Ok(mask)
 }
 
 pub(crate) fn nonlin_attention_streaming_reference(
@@ -1431,15 +1412,6 @@ mod tests {
         for row in encoding.chunks_exact(4) {
             assert_eq!(row[3], 1.0);
         }
-    }
-
-    #[test]
-    fn streaming_key_padding_mask_keeps_recent_left_context_and_current_frames() {
-        let mask = streaming_key_padding_mask(5, 3, 2).unwrap();
-        assert_eq!(
-            mask,
-            vec![true, true, true, false, false, false, false, false]
-        );
     }
 
     #[test]
