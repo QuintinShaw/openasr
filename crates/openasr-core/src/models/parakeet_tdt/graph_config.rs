@@ -1,11 +1,11 @@
 use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig};
-
-pub(super) const V3_Q8_0: &str =
-    "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454";
 use crate::models::graph_runtime_config::{
     ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
 };
+
+pub(super) const V3_Q8_0: &str =
+    "sha256:4416134e5f4d42690ecfe6b2be8c30fcb3186eb5491434195355a1597f497454";
 
 const OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE: &str =
     "OPENASR_PARAKEET_TDT_RESIDENT_PREDICTOR_STATE";

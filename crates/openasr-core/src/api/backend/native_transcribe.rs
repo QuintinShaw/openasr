@@ -5087,6 +5087,21 @@ fn capture_request_execution_facts(
     Ok(execution_lane)
 }
 
+// Only the serial Qwen graph has a qualified reusable scalar output. A batch
+// needs complete rows even when it happens to drain a single slot.
+fn reusable_compact_for_request(
+    adapter_id: &str,
+    candidate: &ExecutionCandidate,
+    options: &GgmlAsrExecutionOptions,
+) -> bool {
+    adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
+        && candidate.placement == ExecutionPlacement::FullDevice
+        && candidate.device.route.provider == ExecutionProvider::Cuda
+        && !options.serve_batch.enabled()
+        && options.phrase_bias.is_none()
+        && !crate::models::native_execution_services::selection_evidence_requested()
+}
+
 /// Builds the request's resolved runtime from the exact candidate route passed
 /// by the policy loop. Recomputing it per attempt is required because a retry
 /// can change both provider and placement.
@@ -5104,14 +5119,8 @@ fn run_dispatch_once(
     execution_context: &Arc<crate::RequestExecutionContext>,
 ) -> Result<GgmlAsrExecutionResult, BackendError> {
     let runtime_preflight = verified_pack.preflight();
-    // Only the serial Qwen graph has a qualified reusable scalar output.
-    // A batch needs complete rows even when it happens to drain a single slot.
-    let reusable_compact = selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
-        && candidate.placement == ExecutionPlacement::FullDevice
-        && candidate.device.route.provider == ExecutionProvider::Cuda
-        && !request_options.serve_batch.enabled()
-        && request_options.phrase_bias.is_none()
-        && !crate::models::native_execution_services::selection_evidence_requested();
+    let reusable_compact =
+        reusable_compact_for_request(selected_family.adapter_id, candidate, &request_options);
     let mut consumers =
         decode_logits_consumers_for_options(selected_family.adapter_id, &request_options);
     if reusable_compact && request_options.word_timestamps_forced_for_diarization {
@@ -10205,6 +10214,47 @@ mod tests {
             },
             placement,
         }
+    }
+
+    #[test]
+    fn reusable_compact_is_isolated_to_serial_qwen_cuda_without_trace() {
+        use crate::models::native_execution_services::install_execution_receipt_collector;
+        let mut options = GgmlAsrExecutionOptions::default();
+        let qwen = crate::QWEN3_ASR_GGML_ADAPTER_ID;
+        let mut cuda = policy_test_candidate(
+            ExecutionProvider::Cuda,
+            "CUDA0",
+            ExecutionPlacement::FullDevice,
+        );
+        for descriptor in crate::arch::OpenAsrArchitectureRegistry::with_builtins().descriptors() {
+            let id = descriptor.identity.adapter_id;
+            assert_eq!(
+                reusable_compact_for_request(id, &cuda, &options),
+                id == qwen,
+                "{id}"
+            );
+        }
+        assert!(reusable_compact_for_request(qwen, &cuda, &options));
+        for provider in [
+            ExecutionProvider::Cpu,
+            ExecutionProvider::Metal,
+            ExecutionProvider::Hip,
+            ExecutionProvider::Vulkan,
+        ] {
+            let other =
+                policy_test_candidate(provider, provider.as_str(), ExecutionPlacement::FullDevice);
+            assert!(!reusable_compact_for_request(qwen, &other, &options));
+        }
+        cuda.placement = ExecutionPlacement::Hybrid;
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
+        cuda.placement = ExecutionPlacement::FullDevice;
+        options.serve_batch.max_native_sessions = 2;
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
+        options.serve_batch.max_native_sessions = 1;
+        let receipt = crate::NativeExecutionReceiptCollector::new();
+        receipt.enable_full_logits_trace();
+        let _scope = install_execution_receipt_collector(Some(receipt));
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
     }
 
     fn typed_fallback_test_plan() -> ExecutionPlan {
