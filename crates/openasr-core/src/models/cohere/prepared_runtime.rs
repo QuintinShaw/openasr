@@ -4,22 +4,21 @@ use thiserror::Error;
 
 use super::decoder_weights::CohereTranscribeDecoderWeights;
 use super::encoder_weights::CohereTranscribeEncoderWeights;
-use super::frontend::CohereTranscribeFrontendPlan;
 use super::prompt::{
     CohereTranscribeDecodePrompt, CohereTranscribeDecodePromptError,
     build_cohere_transcribe_decode_prompt,
 };
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
-use super::tokenizer::CohereTranscribeTokenizer;
+use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW, NemoFilterbankPlan, load_frontend_plan};
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
 use crate::models::native_execution_services::session::LoadedModel;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 
 use super::decoder_weights::load_cohere_transcribe_decoder_weights_for_runtime_from_reader;
 use super::encoder_weights::load_cohere_transcribe_encoder_weights_from_reader;
-use super::frontend::load_cohere_transcribe_frontend_plan_from_reader;
 use super::runtime_contract::{
     parse_cohere_transcribe_execution_metadata,
     validate_cohere_transcribe_runtime_tensors_with_index,
@@ -31,7 +30,7 @@ pub(crate) type CoherePreparedRuntime = LoadedModel<CoherePreparedWeights>;
 pub(crate) struct CoherePreparedWeights {
     pub metadata: CohereTranscribeExecutionMetadata,
     pub tokenizer: Arc<CohereTranscribeTokenizer>,
-    pub frontend_plan: CohereTranscribeFrontendPlan,
+    pub frontend_plan: NemoFilterbankPlan,
     pub encoder_weights: Arc<CohereTranscribeEncoderWeights>,
     pub decoder_weights: Arc<CohereTranscribeDecoderWeights>,
     // CPU sessions join this file-backed charge. Tearing down a session must
@@ -163,9 +162,7 @@ fn add_cohere_owned_payload_metadata(
 }
 
 fn cohere_tensor_materializes_f32(name: &str) -> bool {
-    use super::tensor_names::{
-        ENC_PRE_OUT_BIAS, ENC_PRE_OUT_WEIGHT, ENC_PROJ_BIAS, FE_MEL_FB, FE_WINDOW,
-    };
+    use super::tensor_names::{ENC_PRE_OUT_BIAS, ENC_PRE_OUT_WEIGHT, ENC_PROJ_BIAS};
 
     if matches!(
         name,
@@ -254,12 +251,19 @@ pub(crate) fn build_cohere_prepared_runtime(
         );
     }
     let frontend_start = Instant::now();
-    let frontend_plan = load_cohere_transcribe_frontend_plan_from_reader(&tensor_reader, metadata)
-        .map_err(
-            |error| CoherePreparedRuntimeError::FrontendPlanBuildFailed {
-                reason: error.to_string(),
-            },
-        )?;
+    let frontend_plan = load_frontend_plan(
+        &tensor_reader,
+        metadata.n_fft,
+        metadata.hop_length,
+        metadata.win_length,
+        metadata.sample_rate_hz,
+        metadata.n_mels,
+    )
+    .map_err(
+        |error| CoherePreparedRuntimeError::FrontendPlanBuildFailed {
+            reason: error.to_string(),
+        },
+    )?;
     if debug_timings {
         eprintln!(
             "openasr cohere prepared-runtime: stage=frontend_plan elapsed_ms={:.2}",

@@ -1,7 +1,5 @@
 use crate::models::tensor_schema::layer_tensor_names;
 
-pub(crate) const FE_MEL_FB: &str = "fe.mel_fb";
-pub(crate) const FE_WINDOW: &str = "fe.window";
 pub(crate) const ENC_PRE_OUT_WEIGHT: &str = "enc.pre.out.weight";
 pub(crate) const ENC_PRE_OUT_BIAS: &str = "enc.pre.out.bias";
 pub(crate) const ENC_PROJ_WEIGHT: &str = "enc.proj.weight";

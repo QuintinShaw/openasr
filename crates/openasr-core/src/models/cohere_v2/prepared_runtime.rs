@@ -1,9 +1,6 @@
 use super::runtime_contract::{CohereV2ExecutionMetadata, parse_cohere_v2_execution_metadata};
+use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW, NemoFilterbankPlan, load_frontend_plan};
 use crate::ggml_runtime::{GgufRuntimeSourcePreflight, build_runtime_tensor_reader_from_preflight};
-use crate::models::cohere::{
-    frontend::{CohereTranscribeFrontendPlan, load_frontend_plan},
-    tokenizer::CohereTranscribeTokenizer,
-};
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteBuilder, PreparedRuntimeQuoteContext,
     SystemMemoryMaterialization,
@@ -11,13 +8,14 @@ use crate::models::prepared_runtime_cache::{
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationQuote, SystemMemoryCapacity, SystemMemoryOwnerError,
 };
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 
 /// Only host-side state belongs in the content-keyed prepared cache. The graph
 /// runner loads model weights through the shared physical-lane weight owner.
 #[derive(Debug, Clone)]
 pub(super) struct PreparedRuntime {
     pub(super) metadata: CohereV2ExecutionMetadata,
-    pub(super) frontend: CohereTranscribeFrontendPlan,
+    pub(super) frontend: NemoFilterbankPlan,
     pub(super) tokenizer: CohereTranscribeTokenizer,
 }
 
@@ -68,8 +66,8 @@ impl HostNeutralPreparedRuntime for PreparedRuntime {
     ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
         let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(content_id);
         quote.add_tokenizer_metadata(context.metadata, true)?;
-        quote.add_tensor_f32(context.tensor_index, "fe.mel_fb")?;
-        quote.add_tensor_f32(context.tensor_index, "fe.window")?;
+        quote.add_tensor_f32(context.tensor_index, FE_MEL_FB)?;
+        quote.add_tensor_f32(context.tensor_index, FE_WINDOW)?;
         quote.finish()
     }
 }

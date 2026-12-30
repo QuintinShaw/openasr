@@ -1,3 +1,5 @@
+//! GGUF SentencePiece-BPE vocabulary and token decoding shared by both Cohere generations.
+
 use std::collections::BTreeMap;
 
 use crate::NativeAsrError;

@@ -7,15 +7,16 @@
 //! activates each invocation's logical spans inside them without growth.
 //!
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
+use crate::audio::nemo_filterbank::encoder_frame_count;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
     PositionBoundProof, StateBytes, StateDemand, StateKind, TopologyError,
 };
-use crate::models::audio_frontend::{PadMode, StftFramer};
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqStateIds;
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 
 const SELF_KV_STATE_ID: &str = "cohere.decoder.self_kv";
 const CROSS_KV_STATE_ID: &str = "cohere.decoder.cross_kv";
@@ -48,15 +49,13 @@ pub(crate) fn plan_cohere_decoder_state(
             reason: error.to_string(),
         },
     )?;
-    let tokenizer = super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-        input.preflight.metadata.as_ref(),
-    )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: error.to_string(),
-        },
-    )?;
+    let tokenizer =
+        CohereTranscribeTokenizer::from_gguf_metadata(input.preflight.metadata.as_ref()).map_err(
+            |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
+                family,
+                reason: error.to_string(),
+            },
+        )?;
     plan_cohere_decoder_state_with_components(input, metadata, &tokenizer)
 }
 
@@ -70,7 +69,7 @@ pub(crate) fn plan_cohere_decoder_state_with_prepared_runtime(
 fn plan_cohere_decoder_state_with_components(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
     metadata: CohereTranscribeExecutionMetadata,
-    tokenizer: &super::tokenizer::CohereTranscribeTokenizer,
+    tokenizer: &CohereTranscribeTokenizer,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "cohere-transcribe";
     let base_prompt = super::prompt::build_cohere_transcribe_decode_prompt(
@@ -141,47 +140,18 @@ fn cohere_resident_kv_bytes(
     Ok(StateBytes { host: 0, resident })
 }
 
-pub(crate) fn cohere_encoder_frame_count_for_samples(
+fn cohere_encoder_frame_count_for_samples(
     metadata: CohereTranscribeExecutionMetadata,
     samples: usize,
     sample_rate_hz: u32,
 ) -> Result<usize, TopologyError> {
-    encoder_frames(
+    encoder_frame_count(
         metadata.n_fft,
         metadata.hop_length,
         metadata.sample_rate_hz,
         samples,
         sample_rate_hz,
     )
-}
-
-pub(crate) fn encoder_frames(
-    n_fft: usize,
-    hop: usize,
-    expected_rate: u32,
-    samples: usize,
-    sample_rate_hz: u32,
-) -> Result<usize, TopologyError> {
-    if sample_rate_hz != expected_rate {
-        return Err(TopologyError::UnsupportedSampleRate {
-            expected_hz: expected_rate,
-            actual_hz: sample_rate_hz,
-        });
-    }
-    let mel_frames = StftFramer::output_frame_count_for(n_fft, hop, PadMode::ZeroCenter, samples)
-        .map_err(|error| TopologyError::Unavailable {
-            reason: format!("cohere STFT shape is invalid: {error}"),
-        })?
-        .checked_sub(1)
-        .filter(|&frames| frames > 0)
-        .ok_or(TopologyError::Unavailable {
-            reason: "cohere audio is too short after the final mel-row drop".to_string(),
-        })?;
-    super::encoder_graph::predicted_encoder_time_frames(mel_frames).map_err(|error| {
-        TopologyError::Unavailable {
-            reason: format!("cohere encoder shape is invalid: {error}"),
-        }
-    })
 }
 
 #[derive(Debug, Clone, Copy)]

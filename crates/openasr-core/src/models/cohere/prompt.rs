@@ -4,7 +4,7 @@ use crate::models::decode_token_history::trim_prompt_token_tail;
 use crate::models::ggml_family_adapter::LanguageFamilyHint;
 
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
-use super::tokenizer::CohereTranscribeTokenizer;
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 use thiserror::Error;
 
 // This family declares `arch::SpeakerSegmentationSource::External`: its
