@@ -302,7 +302,7 @@ impl GgmlCpuGraphConfig {
         // while autoregressive decoder steps are latency-bound and lose more to
         // oversubscription. GPU-class runs also leave CPU headroom for driver
         // work. Do not flatten this table without a multi-core thread sweep
-        // (small and large hosts); the bench-suite's single-host RTF gate is not
+        // (small and large hosts); a single-host RTF measurement is not
         // enough evidence for thread policy changes.
         let (numerator, denominator, min_threads) = if backend.is_gpu_class() {
             match workload {

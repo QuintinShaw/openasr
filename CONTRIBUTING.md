@@ -92,7 +92,7 @@ Published release images live on Docker Hub (`quintinshaw/openasr`,
 `.github/workflows/docker-release.yml` via `Dockerfile.release` /
 `Dockerfile.cuda.release`. See [RELEASING.md](RELEASING.md#docker-hub-images).
 Runtime images contain the binary and model-registry metadata only; they do
-not include `perf/` bench-suite fixtures or baselines.
+not include benchmark inputs.
 
 ## Formatting and linting
 

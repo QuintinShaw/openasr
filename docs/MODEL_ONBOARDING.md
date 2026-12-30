@@ -268,8 +268,7 @@ After the pack gate, gate the execution result byte-identically:
 If you extend or refactor an existing working family, you MUST prove byte-identity
 against a baseline: qwen
 golden-diff, cohere stash-diff. A brand-new family has no prior golden, so add it
-to the bench-suite (`perf/suite.toml`) and freeze its first transcript as the
-reference. Then run the [keep-quantized self-check](#self-check-after-publishing)
+to the family regression cases and freeze its first transcript as the reference. Then run the [keep-quantized self-check](#self-check-after-publishing)
 on the rendered card.
 
 **Byte-identity is necessary but not sufficient.** A golden/parity fixture

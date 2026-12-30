@@ -85,7 +85,7 @@ expand_template() {
 # The pack filename for one (model, quant): qwen3-asr-1.7b-q8_0.oasr
 pack_file() { echo "$(packs_dir "$1")/$1-$2.oasr"; }
 
-# The release CLI binary (built once; bench-suite + imports use it).
+# The release CLI binary (built once; bench-entry + imports use it).
 openasr_bin() {
   local bin="$REPO_ROOT/target/release/openasr"
   if [[ ! -x "$bin" ]]; then

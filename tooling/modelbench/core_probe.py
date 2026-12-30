@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adapt one OpenASR bench-suite entry to a diagnostic runner job."""
+"""Adapt one OpenASR bench-entry entry to a diagnostic runner job."""
 import argparse
 import hashlib
 import json
@@ -51,57 +51,45 @@ def probe(args):
              for key in ("binary", "pack", "audio")}
     if args.reference is not None:
         paths["reference"] = str(Path(args.reference).resolve(strict=True))
-    # JSON strings are TOML basic strings; retain non-BMP characters directly.
-    def quote(value):
-        return json.dumps(value, ensure_ascii=False)
-    config = ('schema_version = 1\n[[entries]]\nid = "probe"\n'
-              f'family = {quote(args.family)}\nquant = {quote(args.quant)}\n'
-              f'pack_path = {quote(paths["pack"])}\n'
-              f'audio_path = {quote(paths["audio"])}\noptional = false\n')
+    command = [paths["binary"], "bench-entry", "--id", "probe", "--family", args.family,
+               "--quant", args.quant, "--pack", paths["pack"], "--audio", paths["audio"],
+               "--runs", str(args.runs)]
     if "reference" in paths:
-        config += f'reference_text_path = {quote(paths["reference"])}\n'
+        command += ["--reference", paths["reference"]]
     with tempfile.TemporaryDirectory(prefix="openasr-probe-") as temp:
-        root = Path(temp)
-        home = root / "home"
+        home = Path(temp) / "home"
         home.mkdir()
-        config_path = root / "suite.toml"
-        config_path.write_text(config, encoding="utf-8")
         env = os.environ.copy()
-        env.update(OPENASR_HOME=str(home), OPENASR_GGML_BACKEND=args.backend,
-                   OPENASR_BENCH_SUITE_CAPTURE_TRANSCRIPT="1")
+        env.update(OPENASR_HOME=str(home), OPENASR_GGML_BACKEND=args.backend)
         # Cohere and FireRed check presence, so even an inherited '0' enables logging.
         profile = getattr(args, 'profile', False)
         for name in PROFILE_FLAGS + BLOCKED_DIAGNOSTICS:
             env.pop(name, None)
         if profile:
             env.update(dict.fromkeys(PROFILE_FLAGS, '1'))
-        result = subprocess.run([paths["binary"], "bench-suite", "--config", str(config_path),
-                                 "--runs", str(args.runs), "--run-single-entry", "probe"],
-                                env=env, cwd=temp, capture_output=True, encoding='utf-8', check=False)
+        result = subprocess.run(command, env=env, cwd=temp, capture_output=True,
+                                encoding="utf-8", check=False)
         if result.returncode:
-            raise RuntimeError(f"bench-suite exited {result.returncode}")
+            raise RuntimeError(f"bench-entry exited {result.returncode}")
         lines = [line[len(MARKER):].strip() for line in result.stdout.splitlines()
                  if line.startswith(MARKER)]
         if len(lines) != 1:
-            raise ValueError("expected exactly one bench-suite metrics envelope")
+            raise ValueError("expected exactly one bench-entry metrics envelope")
         envelope = json.loads(lines[0])
-        if not isinstance(envelope, dict) or envelope.get("schema_version") != 1 or not isinstance(envelope.get("metrics"), dict):
-            raise ValueError("invalid or skipped bench-suite metrics envelope")
+        if not isinstance(envelope, dict) or envelope.get("schema_version") != 2 or not isinstance(envelope.get("metrics"), dict):
+            raise ValueError("invalid bench-entry metrics envelope")
         measured = envelope["metrics"]
         if (measured.get("id"), measured.get("family"), measured.get("quant")) != ("probe", args.family, args.quant):
-            raise ValueError("bench-suite entry identity mismatch")
+            raise ValueError("bench-entry entry identity mismatch")
         if not isinstance(measured.get("elapsed_ms"), (int, float)) or isinstance(measured["elapsed_ms"], bool):
-            raise ValueError("bench-suite elapsed_ms missing or invalid")
+            raise ValueError("bench-entry elapsed_ms missing or invalid")
         metrics = {key: measured[key] for key in FIELDS if measured.get(key) is not None}
         output = {"metrics": metrics, "requested_backend": args.backend}
         if profile:
             output['stages'] = timings.stages(result.stderr.splitlines())
-        # Core omits the transcript field for empty text; text_chars proves it.
         text = measured.get("transcription_text")
-        if text is None and measured.get("text_chars") == 0:
-            text = ""
         if not isinstance(text, str):
-            raise ValueError("bench-suite transcript unavailable")
+            raise ValueError("bench-entry transcript unavailable")
         output["output_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
         return output
 

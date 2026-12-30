@@ -1,7 +1,7 @@
 # Core probe
 
 `core_probe.py` is a Python 3.11+ standard-library adapter for a local OpenASR
-CLI binary's internal `bench-suite --run-single-entry` interface. Import
+CLI binary's internal `bench-entry` interface. Import
 `make_job(job_id, binary, family, quant, pack, audio, backend, runs=3,
 reference=None)` to construct a runner job. Paths in `argv` and `inputs` are
 absolute; `reference` is an optional UTF-8 text file. All arguments are strings

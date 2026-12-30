@@ -41,22 +41,23 @@ class ProbeTests(unittest.TestCase):
         self.assertTrue(all(Path(p).is_absolute() for p in job['inputs']))
         with patch.dict(os.environ, OPENASR_HOME=str(self.root / 'real'), REAL_HOME=str(self.root / 'real')):
             output = self.invoke('''
-import json, os, pathlib, sys, tomllib
+import json, os, pathlib, sys
 args = sys.argv[1:]
-assert args[0] == "bench-suite" and args[-2:] == ["--run-single-entry", "probe"]
+assert args[0] == "bench-entry"
+flags = dict(zip(args[1::2], args[2::2]))
+assert (flags["--id"], flags["--family"], flags["--quant"], flags["--runs"]) == ("probe", "f😀", "q", "3")
 assert os.environ["OPENASR_HOME"] != os.environ.get("REAL_HOME")
 assert pathlib.Path(os.environ["OPENASR_HOME"]).is_dir()
 assert os.environ["OPENASR_GGML_BACKEND"] == "cpu"
-assert os.environ["OPENASR_BENCH_SUITE_CAPTURE_TRANSCRIPT"] == "1"
-c = tomllib.loads(pathlib.Path(args[args.index("--config")+1]).read_text(encoding="utf-8"))
-e = c["entries"][0]
-assert e["optional"] is False and e["reference_text_path"].endswith("reference.txt")
+assert pathlib.Path(args[args.index("--pack")+1]).is_file()
+assert pathlib.Path(args[args.index("--audio")+1]).is_file()
+assert args[args.index("--reference")+1].endswith("reference.txt")
 assert args[args.index("--runs")+1] == "3"
-m = {"id":"probe", "family":e["family"], "quant":e["quant"], "elapsed_ms":12,
+m = {"id":"probe", "family":flags["--family"], "quant":flags["--quant"], "elapsed_ms":12,
      "rtf":0.2, "load_ms":3, "compute_ms":9, "peak_rss_bytes":100,
      "wer":0.1, "text_chars":2, "segment_count":1, "transcription_text":"你好"}
 print("noise", flush=True)
-sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":1, "metrics":m}, ensure_ascii=False)+'\\n').encode('utf-8'))
+sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":2, "metrics":m}, ensure_ascii=False)+'\\n').encode('utf-8'))
 ''')
         self.assertEqual(output['output_sha256'], hashlib.sha256('你好'.encode('utf-8')).hexdigest())
         self.assertEqual(output['metrics']['load_ms'], 3)
@@ -87,7 +88,7 @@ assert not any(k in os.environ for k in {other!r})
 print('openasr cohere timing: stage=encoder elapsed_ms=12.34 frames=50 hidden=8', file=sys.stderr)
 print('openasr cohere decoded text: PRIVATE', file=sys.stderr)
 m = dict(id='probe', family={self.args.family!r}, quant='q', elapsed_ms=50, transcription_text='PRIVATE')
-print('__OASR_BENCH_ENTRY__', json.dumps(dict(schema_version=1, metrics=m)))
+print('__OASR_BENCH_ENTRY__', json.dumps(dict(schema_version=2, metrics=m)))
 ''')
                     self.assertNotIn('PRIVATE', json.dumps(output))
                     if enabled:
@@ -107,7 +108,7 @@ print('__OASR_BENCH_ENTRY__', json.dumps(dict(schema_version=1, metrics=m)))
                 self.invoke(f'print("__OASR_BENCH_ENTRY__ ", {json.dumps(payload)!r})')
 
     def test_child_failure_and_no_envelope_fail(self):
-        with self.assertRaisesRegex(RuntimeError, '^bench-suite exited 4$'):
+        with self.assertRaisesRegex(RuntimeError, '^bench-entry exited 4$'):
             self.invoke('import sys; print("PRIVATE", file=sys.stderr); raise SystemExit(4)')
         with self.assertRaises(ValueError):
             self.invoke('print("no-envelope")')

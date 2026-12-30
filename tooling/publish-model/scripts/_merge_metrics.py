@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
-"""Merge the CPU and Metal bench-suite baselines into one metrics.json.
+"""Merge CPU and Metal bench-entry IPC into the model card's metrics.json.
 
-  _merge_metrics.py <model-id> <cpu_baseline.json> <metal_baseline.json>
-
-Reads two SuiteBaseline JSON files (each: {entries:[{quant, rtf, peak_rss_bytes,
-wer, transcription_text, ...}]}), keyed by the internal quant id, and emits a
-compact per-quant metrics object the card renderer consumes. Pack byte size
-comes from the on-disk .oasr (the authoritative artifact), not from any subagent
-text. JFK ΔWER is measured against this model's fp16 transcript, not an external
-human reference.
+Usage: _merge_metrics.py <model-id> <cpu-output> <metal-output>
+Pack byte size and digest come from the measured .oasr. JFK delta WER uses
+this model's FP16 transcript as its reference.
 """
 from __future__ import annotations
 
@@ -33,11 +28,19 @@ def load_entries(path: str) -> dict[str, dict]:
     p = Path(path)
     if not p.exists():
         return {}
-    try:
-        data = json.loads(p.read_text())
-    except json.JSONDecodeError:
-        return {}
-    return {e["quant"]: e for e in data.get("entries", [])}
+    entries = {}
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if not line.startswith("__OASR_BENCH_ENTRY__ "):
+            continue
+        envelope = json.loads(line.split(" ", 1)[1])
+        if envelope["schema_version"] != 2:
+            raise ValueError("unsupported bench-entry IPC schema")
+        metrics = envelope["metrics"]
+        quant = metrics["quant"]
+        if quant in entries:
+            raise ValueError(f"duplicate bench-entry quant {quant}")
+        entries[quant] = metrics
+    return entries
 
 
 def pack_path(model: str, quant: str) -> Path:
@@ -116,6 +119,8 @@ def main(argv: list[str]) -> int:
     model, cpu_path, metal_path = argv[0], argv[1], argv[2]
     cpu = load_entries(cpu_path)
     metal = load_entries(metal_path)
+    if not cpu:
+        raise ValueError("no CPU bench-entry measurements")
     quants_order = list(cpu) or list(metal)
     fp16_text = transcript_for_quant("fp16", cpu, metal)
 

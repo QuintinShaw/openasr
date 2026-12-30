@@ -33,8 +33,8 @@ use openasr_core::{
 
 mod archive_cli;
 mod backend_plugin_cli;
+mod bench_entry_cli;
 mod bench_receipt_cli;
-mod bench_suite_cli;
 mod catalog_cli;
 mod cli_args;
 mod consent;
@@ -196,7 +196,7 @@ fn command_needs_cli_store_migration(command: &Command) -> bool {
             | Command::ModelPack { .. }
             | Command::Transcribe { .. }
             | Command::Align(_)
-            | Command::BenchSuite { .. }
+            | Command::BenchEntry(_)
             | Command::BenchReceipt { .. }
             | Command::Live { .. }
     )
@@ -570,28 +570,7 @@ async fn run() -> Result<()> {
         .await
         .context("openasr align worker task failed")?,
         Command::Apikey { command } => apikey_command(command),
-        Command::BenchSuite {
-            config,
-            baseline,
-            write_baseline,
-            format,
-            family,
-            runs,
-            ffmpeg_bin,
-            run_single_entry,
-        } => bench_suite_cli::bench_suite(
-            &native_execution_services,
-            BenchSuiteCommandOptions {
-                config: &config,
-                baseline: baseline.as_deref(),
-                write_baseline: write_baseline.as_deref(),
-                format,
-                family: family.as_deref(),
-                runs,
-                run_single_entry: run_single_entry.as_deref(),
-                runtime_paths: RuntimePathOverrides { ffmpeg_bin },
-            },
-        ),
+        Command::BenchEntry(args) => bench_entry_cli::bench_entry(&native_execution_services, args),
         Command::BenchReceipt { command } => match command {
             BenchReceiptCommand::ShortAudio {
                 model,

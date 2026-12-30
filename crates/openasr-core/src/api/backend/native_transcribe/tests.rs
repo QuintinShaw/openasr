@@ -3318,7 +3318,7 @@ fn cohere_v2_official_file_policy_keeps_live_speaker_and_explicit_paths_shared()
         crate::RequestSource::CliLive,
         crate::RequestSource::ServerRealtime,
         crate::RequestSource::ServerTranslate,
-        crate::RequestSource::CliBenchSuite,
+        crate::RequestSource::CliBenchEntry,
         crate::RequestSource::Ffi,
         crate::RequestSource::Unspecified,
     ] {

@@ -180,10 +180,7 @@ pub use batch::{
     discover_batch_inputs, render_batch_summary, response_format_extension,
 };
 pub use benchmark::{
-    BenchmarkFormat, BenchmarkResult, RegressionFinding, RegressionKind, SuiteBaseline,
-    SuiteConfig, SuiteEntry, SuiteEntryMetrics, Tolerances, check_quant_ordering, check_vs_cpp,
-    compare_to_baseline, probe_audio_duration_seconds, quant_rank, render_benchmark,
-    render_suite_json, render_suite_markdown,
+    BenchmarkFormat, BenchmarkResult, probe_audio_duration_seconds, render_benchmark,
 };
 pub use capability_approval::{
     ApprovedExecutionCandidate, AttestedCapabilityApprovalSnapshot, CapabilityActivationMode,

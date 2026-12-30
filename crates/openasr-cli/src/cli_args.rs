@@ -6,14 +6,11 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use openasr_core::{
-    BackendKind, BenchmarkFormat, MAX_PHRASE_BIAS_ENTRIES, MAX_PHRASE_BIAS_PHRASE_CHARS,
+    BackendKind, MAX_PHRASE_BIAS_ENTRIES, MAX_PHRASE_BIAS_PHRASE_CHARS,
     MAX_PHRASE_BIAS_TOTAL_CHARS, ResponseFormat, TranscriptionTask,
 };
 
-use crate::{
-    live, parse_backend_kind, parse_benchmark_format, parse_response_format,
-    parse_transcription_task,
-};
+use crate::{live, parse_backend_kind, parse_response_format, parse_transcription_task};
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RuntimePathOverrides {
@@ -125,16 +122,28 @@ pub(crate) struct TranscribeCommandOptions<'a> {
     pub(crate) consent: crate::consent::PullConsent,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BenchSuiteCommandOptions<'a> {
-    pub(crate) config: &'a Path,
-    pub(crate) baseline: Option<&'a Path>,
-    pub(crate) write_baseline: Option<&'a Path>,
-    pub(crate) format: BenchmarkFormat,
-    pub(crate) family: Option<&'a str>,
+#[derive(Debug, clap::Args)]
+pub(crate) struct BenchEntryArgs {
+    #[arg(long)]
+    pub(crate) id: String,
+    #[arg(long)]
+    pub(crate) family: String,
+    #[arg(long)]
+    pub(crate) quant: String,
+    #[arg(long)]
+    pub(crate) pack: PathBuf,
+    #[arg(long)]
+    pub(crate) audio: PathBuf,
+    #[arg(long)]
+    pub(crate) reference: Option<PathBuf>,
+    #[arg(long)]
+    pub(crate) language: Option<String>,
+    #[arg(long, value_parser = parse_transcription_task)]
+    pub(crate) task: Option<TranscriptionTask>,
+    #[arg(long, default_value_t = 3)]
     pub(crate) runs: usize,
-    pub(crate) run_single_entry: Option<&'a str>,
-    pub(crate) runtime_paths: RuntimePathOverrides,
+    #[arg(long)]
+    pub(crate) ffmpeg_bin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -588,38 +597,9 @@ pub(crate) enum Command {
     /// timed timeline (JSON / SRT / VTT). Requires the Qwen3-ForcedAligner
     /// pack. Confirm the download or install it separately before running offline.
     Align(AlignCliArgs),
-    /// Run the committed performance suite (RTF + peak RSS + WER) and gate
-    /// against a baseline.
-    BenchSuite {
-        /// Committed suite config (TOML).
-        #[arg(long, default_value = "perf/suite.toml")]
-        config: PathBuf,
-        /// Baseline JSON to gate against. Defaults to the suite's sibling
-        /// `perf/baselines/` when omitted at the call site.
-        #[arg(long)]
-        baseline: Option<PathBuf>,
-        /// Write measured metrics as a new baseline instead of gating.
-        #[arg(long)]
-        write_baseline: Option<PathBuf>,
-        /// Output format: text, json, markdown.
-        #[arg(long, default_value = "markdown", value_parser = parse_benchmark_format)]
-        format: BenchmarkFormat,
-        /// Only run entries for this family.
-        #[arg(long)]
-        family: Option<String>,
-        /// Runs per entry; the fastest wall-clock sample is kept (best-of-N).
-        #[arg(long, default_value_t = 3)]
-        runs: usize,
-        /// Path to an existing ffmpeg binary for non-WAV audio preparation.
-        #[arg(long)]
-        ffmpeg_bin: Option<PathBuf>,
-        /// Internal: run ONLY this entry id, in-process, and emit its metrics as
-        /// a JSON envelope on stdout. The parent spawns one such child per entry
-        /// so each entry's peak RSS (a process high-water mark) is uncontaminated
-        /// by earlier entries. Not for direct use.
-        #[arg(long, hide = true)]
-        run_single_entry: Option<String>,
-    },
+    /// Measure one local model/audio pair and emit a JSON metrics envelope.
+    #[command(hide = true)]
+    BenchEntry(BenchEntryArgs),
     /// Capture microphone or system audio and print final-per-utterance live captions.
     #[command(after_help = "Use --help for all options and advanced controls.")]
     Live {

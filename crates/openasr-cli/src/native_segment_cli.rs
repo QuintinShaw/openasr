@@ -515,8 +515,8 @@ fn benchmark_transcription_request(
 ) -> TranscriptionRequest {
     TranscriptionRequest::new(prepared.path(), prepared_run.model_source.model_id.clone())
         // `transcribe --benchmark` is a mode of the interactive `transcribe`
-        // command, not the separate `bench-suite` CI/perf gate (which logs
-        // `RequestSource::CliBenchSuite` instead) -- see that variant's doc
+        // command, not the separate `bench-entry` CI/perf gate (which logs
+        // `RequestSource::CliBenchEntry` instead) -- see that variant's doc
         // comment for the distinction.
         .with_source(openasr_core::RequestSource::CliTranscribe)
         .with_model_pack_path(prepared_run.model_source.model_pack_path.clone())
@@ -1916,10 +1916,6 @@ pub(super) fn parse_response_format(value: &str) -> Result<ResponseFormat, Strin
     ResponseFormat::from_str(value)
 }
 
-pub(super) fn parse_benchmark_format(value: &str) -> Result<BenchmarkFormat, String> {
-    BenchmarkFormat::from_str(value)
-}
-
 pub(super) fn parse_backend_kind(value: &str) -> Result<BackendKind, String> {
     BackendKind::from_str(value)
 }
@@ -2131,8 +2127,8 @@ mod tests {
     }
 
     // Regression guard for `transcribe --benchmark`: it must log
-    // `RequestSource::CliTranscribe`, not the separate `bench-suite` gate's
-    // `CliBenchSuite` -- the two must stay distinguishable in `daemon.log`.
+    // `RequestSource::CliTranscribe`, not the separate `bench-entry` gate's
+    // `CliBenchEntry` -- the two must stay distinguishable in `daemon.log`.
     #[test]
     fn benchmark_transcription_request_labels_source_as_cli_transcribe() {
         let prepared = sample_prepared_audio();
