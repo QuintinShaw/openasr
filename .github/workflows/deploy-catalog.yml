@@ -23,7 +23,7 @@ on:
   workflow_call:
     inputs:
       activation_transition:
-        description: "initial-publication, legacy published-inert, activated, revoked, recover-0493, or model-addition"
+        description: "initial-publication, legacy published-inert, activated, revoked, or model-addition"
         required: true
         type: string
       model_id:
@@ -62,8 +62,7 @@ concurrency:
   cancel-in-progress: false
 
 # Inherit the caller's explicit token permissions. Initial publication grants
-# contents: write for private draft reads. Post-publication transitions and
-# historical recovery use contents: read.
+# contents: write for private draft reads. Post-publication transitions use contents: read.
 
 jobs:
   gate-activation:
@@ -288,29 +287,6 @@ jobs:
             --candidate-activation-catalog model-registry/catalog.public.json \
             --backend-id "$BACKEND_ID"
 
-      - name: Verify exact #493 recovery against the previous signed revision
-        if: inputs.activation_transition == 'recover-0493'
-        env:
-          RELEASE_TAG: ${{ inputs.release_tag }}
-          BACKEND_ID: ${{ inputs.backend_id }}
-          RUN_IDS: ${{ inputs.qualification_run_ids }}
-          CALLER_WORKFLOW: ${{ github.workflow_ref }}
-          CALLER_STAGE: ${{ github.event.inputs.stage }}
-        run: |
-          set -euo pipefail
-          [ "$GITHUB_REF" = "refs/heads/main" ]
-          [ "$CALLER_WORKFLOW" = "$GITHUB_REPOSITORY/.github/workflows/release-core.yml@refs/heads/main" ]
-          [ "$CALLER_STAGE" = recover-0493 ]
-          [ "$RELEASE_TAG" = "v0.1.41" ]
-          [ -z "$BACKEND_ID$RUN_IDS" ]
-          # The follow-up dispatch fix must not change the reviewed catalog.
-          recovery=7d4eeab29e7247e2578129aadf71db52c9207fc5
-          git diff --exit-code "$recovery" HEAD -- model-registry
-          git diff --name-only "$recovery^" "$recovery" | LC_ALL=C sort > "$RUNNER_TEMP/recovery-files"
-          printf '%s\n' model-registry/catalog{.epoch,.json,.public.json,.public.signature.json,.signature.json} |
-            diff -u - "$RUNNER_TEMP/recovery-files"
-          bash scripts/gate-backend-catalog-compatibility.sh verify-recovery "$recovery^"
-
       - name: Verify a signed capability pack addition on main
         if: inputs.activation_transition == 'model-addition'
         env:
@@ -328,7 +304,7 @@ jobs:
           python3 tooling/release-manifest/model_addition.py --download "$MODEL"
 
       - name: Reject unknown activation transition
-        if: inputs.activation_transition != 'initial-publication' && inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked' && inputs.activation_transition != 'recover-0493' && inputs.activation_transition != 'model-addition'
+        if: inputs.activation_transition != 'initial-publication' && inputs.activation_transition != 'published-inert' && inputs.activation_transition != 'activated' && inputs.activation_transition != 'revoked' && inputs.activation_transition != 'model-addition'
         env:
           TRANSITION: ${{ inputs.activation_transition }}
         run: |

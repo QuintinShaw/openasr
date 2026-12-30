@@ -10,13 +10,15 @@ import subprocess
 import tempfile
 import tomllib
 import shutil
+import sys
 
 import backend_catalog as catalog
 import gh_release
 import qualification_manifest as qualification
 import release_completeness as release
 import release_metadata as metadata
-from preview_backend_catalog_0493 import _verified_catalog
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "publish-model" / "scripts"))
+from check_catalog_consistency import check_manifest_binding
 
 
 def require(condition, message):
@@ -202,7 +204,10 @@ def current_catalog(work):
     signature = work / "catalog.public.signature.json"
     for dest in (path, signature):
         shutil.copyfile(root / dest.name, dest)
-    document = _verified_catalog(path, signature)
+    check_manifest_binding(
+        label=str(path), catalog_path=path, manifest_path=signature, allow_dev_key=False,
+    )
+    document = json.loads(path.read_bytes())
     manifest = metadata._read(signature)
     require(manifest["catalog_epoch"] == int((root / "catalog.epoch").read_text()), "stale catalog epoch")
     for host in ("catalog.openasr.org", "catalog.openasr.cn"):
