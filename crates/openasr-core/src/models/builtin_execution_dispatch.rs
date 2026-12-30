@@ -47,9 +47,14 @@ pub(crate) enum BuiltinGgmlExecutionDispatchError {
     },
 }
 
-pub(crate) fn build_builtin_ggml_execution_dispatch(
+type ViewExecutors = std::collections::BTreeMap<
+    &'static str,
+    Arc<dyn super::ggml_asr_executor::GgmlAsrViewExecutor>,
+>;
+
+fn validated_builtin_executors(
     stateful_executors: &BuiltinStatefulExecutorScope,
-) -> Result<GgmlAsrExecutionDispatch, BuiltinGgmlExecutionDispatchError> {
+) -> Result<(OpenAsrArchitectureRegistry, ViewExecutors), BuiltinGgmlExecutionDispatchError> {
     let registry = OpenAsrArchitectureRegistry::with_builtins();
     registry.validate_references().map_err(|error| {
         BuiltinGgmlExecutionDispatchError::ArchitectureRegistryInvalid { error }
@@ -63,21 +68,21 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
         },
     )?;
 
+    let executors = materialize_builtin_executors_by_model_architecture(stateful_executors)
+        .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
+    Ok((registry, executors))
+}
+
+pub(crate) fn build_builtin_ggml_execution_dispatch(
+    stateful_executors: &BuiltinStatefulExecutorScope,
+) -> Result<GgmlAsrExecutionDispatch, BuiltinGgmlExecutionDispatchError> {
+    let (registry, executors) = validated_builtin_executors(stateful_executors)?;
     let mut dispatch = GgmlAsrExecutionDispatch::default();
-    let executors_by_model_architecture = materialize_builtin_executors_by_model_architecture(
-        stateful_executors,
-    )
-    .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
     for descriptor in registry.descriptors() {
-        let Some(executor) =
-            executors_by_model_architecture.get(descriptor.identity.model_architecture)
-        else {
-            return Err(
-                BuiltinGgmlExecutionDispatchError::MissingMaterializedExecutor {
-                    model_architecture: descriptor.identity.model_architecture,
-                },
-            );
-        };
+        let model_architecture = descriptor.identity.model_architecture;
+        let executor = executors.get(model_architecture).ok_or(
+            BuiltinGgmlExecutionDispatchError::MissingMaterializedExecutor { model_architecture },
+        )?;
         match descriptor.execution_contract.execution_capability {
             GgmlExecutionCapability::DedicatedRuntimeExecutorV1 => {
                 dispatch = dispatch.with_view_executor_for_adapter(
@@ -87,7 +92,7 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
             }
             capability @ GgmlExecutionCapability::NativeGraphLoweringV1 => {
                 dispatch = dispatch.with_view_executor_for_architecture_capability(
-                    descriptor.identity.model_architecture,
+                    model_architecture,
                     capability,
                     Arc::clone(executor),
                 );
@@ -101,30 +106,10 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
 pub(crate) fn build_builtin_ggml_streaming_execution_dispatch(
     stateful_executors: &BuiltinStatefulExecutorScope,
 ) -> Result<GgmlAsrExecutionDispatch, BuiltinGgmlExecutionDispatchError> {
-    let registry = OpenAsrArchitectureRegistry::with_builtins();
-    registry.validate_references().map_err(|error| {
-        BuiltinGgmlExecutionDispatchError::ArchitectureRegistryInvalid { error }
-    })?;
-    // Same in-memory gate as offline dispatch (force-link + registry wiring).
-    let _pack_imports = crate::models::pack_import_surface::linked_core_pack_import_symbols();
-    crate::models::family_integration_audit::validate_builtin_runtime_family_wiring().map_err(
-        |error| BuiltinGgmlExecutionDispatchError::FamilyWiringInvalid {
-            reason: error.to_string(),
-        },
-    )?;
-
-    // Streaming executors remain family-implemented, but partial-result
-    // granularity is derived from the architecture descriptor
-    // (single source) rather than hand-written a second time here.
+    // Offline executors only provide plans here. Streaming sessions route
+    // through the streaming maps with descriptor-owned partial granularity.
+    let (registry, planning_executors) = validated_builtin_executors(stateful_executors)?;
     let mut dispatch = GgmlAsrExecutionDispatch::default();
-    // Keep the same family-owned offline executor contracts alongside the
-    // streaming executors. They are planner providers only on this dispatch;
-    // `start_streaming_session` still routes exclusively through the
-    // streaming maps below.
-    let planning_executors = materialize_builtin_executors_by_model_architecture(
-        stateful_executors,
-    )
-    .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
     for architecture in registry.descriptors() {
         let model_architecture = architecture.identity.model_architecture;
         let Some(executor) = stateful_executors.streaming(model_architecture) else {

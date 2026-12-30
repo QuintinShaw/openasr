@@ -12,10 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::arch::{
     OpenAsrArchitectureDescriptor, OpenAsrArchitectureRegistry, OpenAsrBlockStackStrategy,
     OpenAsrDecodeDriverStrategy, OpenAsrDecoderStateTopology, OpenAsrDialectCapability,
-    OpenAsrEncoderAttentionSpan, SpeakerSegmentationSource, StreamingPartialGranularity,
+    OpenAsrEncoderAttentionSpan, OpenAsrPhraseBiasStrategy, SpeakerSegmentationSource,
+    StreamingPartialGranularity,
 };
 use crate::ggml_runtime::AutoGpuPolicy;
 use crate::models::ggml_family_adapter::{GgmlExecutionCapability, LanguageFamilyHint};
+use crate::models::pack_quant::{QuantizedAxis, TensorQuantizationContract};
 
 /// Version identifier for the generated inventory file.
 pub const MODEL_FAMILY_INVENTORY_SCHEMA_V1: &str = "openasr.model-family-inventory.v1";
@@ -180,8 +182,28 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
     let execution_contract = descriptor.execution_contract;
     let topology_contract = descriptor.topology_contract;
     let optimization_contract = descriptor.optimization_contract;
-    let quantization_contract = descriptor.quantization_contract;
     let conformance_contract = descriptor.conformance_contract;
+
+    let (phrase_bias_strategy, phrase_bias_required_tensor) = match execution_contract.phrase_bias {
+        OpenAsrPhraseBiasStrategy::Unsupported => ("unsupported", None),
+        OpenAsrPhraseBiasStrategy::Always => ("always", None),
+        OpenAsrPhraseBiasStrategy::PromptOnly => ("prompt-only", None),
+        OpenAsrPhraseBiasStrategy::RequiresTensor { tensor_name } => {
+            ("requires-tensor", Some(tensor_name.to_string()))
+        }
+    };
+    let (tensor_classification, quantized_axis) =
+        match descriptor.quantization_contract.tensor_classification {
+            TensorQuantizationContract::SemanticRolesV1 { quantized_axis, .. } => {
+                let axis = match quantized_axis {
+                    QuantizedAxis::First => "first",
+                    QuantizedAxis::Last => "last",
+                };
+                ("semantic-roles-v1", Some(axis.to_string()))
+            }
+            TensorQuantizationContract::EntireAcousticPack { .. } => ("entire-acoustic-pack", None),
+            TensorQuantizationContract::NotApplicable { .. } => ("not-applicable", None),
+        };
 
     let importer = match pack_contract.pack_import {
         crate::arch::OpenAsrPackImportSurface::CoreConvert { symbol, .. } => {
@@ -293,21 +315,8 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
             }),
             emits_punctuation: execution_contract.emits_punctuation,
             supports_phrase_bias: execution_contract.phrase_bias.is_structurally_supported(),
-            phrase_bias_strategy: match execution_contract.phrase_bias {
-                crate::arch::OpenAsrPhraseBiasStrategy::Unsupported => "unsupported",
-                crate::arch::OpenAsrPhraseBiasStrategy::Always => "always",
-                crate::arch::OpenAsrPhraseBiasStrategy::PromptOnly => "prompt-only",
-                crate::arch::OpenAsrPhraseBiasStrategy::RequiresTensor { .. } => "requires-tensor",
-            }
-            .to_string(),
-            phrase_bias_required_tensor: match execution_contract.phrase_bias {
-                crate::arch::OpenAsrPhraseBiasStrategy::RequiresTensor { tensor_name } => {
-                    Some(tensor_name.to_string())
-                }
-                crate::arch::OpenAsrPhraseBiasStrategy::Unsupported
-                | crate::arch::OpenAsrPhraseBiasStrategy::Always
-                | crate::arch::OpenAsrPhraseBiasStrategy::PromptOnly => None,
-            },
+            phrase_bias_strategy: phrase_bias_strategy.to_string(),
+            phrase_bias_required_tensor,
             supports_translation_task: execution_contract.supports_translation_task,
             supports_source_language_hint: execution_contract.supports_source_language_hint,
             adapter_binding: execution_contract.adapter_binding.label().to_string(),
@@ -367,36 +376,8 @@ fn project_descriptor(descriptor: OpenAsrArchitectureDescriptor) -> ModelFamilyI
             encoder_attention_max_safe_chunk_seconds,
         },
         quantization: QuantizationInventoryV1 {
-            tensor_classification: match quantization_contract.tensor_classification {
-                crate::models::pack_quant::TensorQuantizationContract::SemanticRolesV1 {
-                    ..
-                } => "semantic-roles-v1",
-                crate::models::pack_quant::TensorQuantizationContract::EntireAcousticPack {
-                    ..
-                } => "entire-acoustic-pack",
-                crate::models::pack_quant::TensorQuantizationContract::NotApplicable { .. } => {
-                    "not-applicable"
-                }
-            }
-            .to_string(),
-            quantized_axis: match quantization_contract.tensor_classification {
-                crate::models::pack_quant::TensorQuantizationContract::SemanticRolesV1 {
-                    quantized_axis,
-                    ..
-                } => Some(
-                    match quantized_axis {
-                        crate::models::pack_quant::QuantizedAxis::First => "first",
-                        crate::models::pack_quant::QuantizedAxis::Last => "last",
-                    }
-                    .to_string(),
-                ),
-                crate::models::pack_quant::TensorQuantizationContract::EntireAcousticPack {
-                    ..
-                }
-                | crate::models::pack_quant::TensorQuantizationContract::NotApplicable { .. } => {
-                    None
-                }
-            },
+            tensor_classification: tensor_classification.to_string(),
+            quantized_axis,
         },
         conformance: ConformanceInventoryV1 {
             profile_id: conformance_contract.profile_id.to_string(),

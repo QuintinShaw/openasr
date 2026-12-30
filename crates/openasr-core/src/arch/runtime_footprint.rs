@@ -876,52 +876,23 @@ const FIRERED_LLM_RESIDENT_COMPONENTS: &[ResidentComponentSpec] = &[
     FIRERED_LLM_UNIFIED_POOL,
 ];
 
-pub(crate) const COHERE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+// Descriptors select by actual retained state, not by decoder topology.
+pub(super) const DECODER_STATE_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-/// Cohere v2 releases its self/cross attention arena at the end of each view.
-pub(crate) const COHERE_V2_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+pub(super) const EXECUTION_STATE_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
-pub(crate) const WHISPER_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const QWEN_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const PARAKEET_CTC_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+pub(super) const TEXT_STATE_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
-pub(crate) const PARAKEET_TDT_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
-pub(crate) const WAV2VEC2_CTC_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
+pub(super) const STREAM_STATE_FOOTPRINT: ResidentFootprintFacet =
+    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, STREAM_STATE]);
+pub(crate) const FIRERED_LLM_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+    ResidentFootprintFacet::new(FIRERED_LLM_RESIDENT_COMPONENTS);
+
 /// Encoder-only test fixture footprint: model binding and execution state,
 /// with no decoder or text state.
 #[cfg(test)]
 pub(crate) const OMNILINGUAL_LLM_FIXTURE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
-pub(crate) const NEMOTRON_STREAMING_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, STREAM_STATE]);
-pub(crate) const XASR_ZIPFORMER_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, STREAM_STATE]);
-pub(crate) const MOONSHINE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const DOLPHIN_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const SENSEVOICE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
-pub(crate) const FIRERED_AED_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const FIRERED_LLM_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(FIRERED_LLM_RESIDENT_COMPONENTS);
-pub(crate) const FUNASR_NANO_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const MIMO_ASR_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const MOSS_TD_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const GRANITE_SPEECH_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const S2T_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
-pub(crate) const CANARY_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, DECODER_STATE]);
+    EXECUTION_STATE_FOOTPRINT;
 
 const STREAM_VAD_EMBEDDED: ResidentComponentSpec = ResidentComponentSpec::new(
     "embedded-model",
@@ -963,16 +934,6 @@ pub(crate) const FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
         STREAM_VAD_HOST_SESSION,
         STREAM_VAD_ACCELERATED_ACTOR,
     ]);
-pub(crate) const REDIMNET_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
-pub(crate) const PYANNOTE_SEGMENT_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
-pub(crate) const NEMOTRON_DIARIZATION_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
-pub(crate) const DIARIZEN_SEGMENT_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
-pub(crate) const FIRERED_PUNC_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE]);
 
 const FORCED_ALIGNER_PREPARED_ASSETS: ResidentComponentSpec = ResidentComponentSpec::new(
     "prepared-assets",
@@ -1029,14 +990,14 @@ pub(crate) const QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT: ResidentFootprintFacet 
 
 pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)] = &[
     ("firered-stream-vad", FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT),
-    ("redimnet2", REDIMNET_RESIDENT_FOOTPRINT),
-    ("pyannote-segmentation", PYANNOTE_SEGMENT_RESIDENT_FOOTPRINT),
-    ("diarizen-segmentation", DIARIZEN_SEGMENT_RESIDENT_FOOTPRINT),
+    ("redimnet2", EXECUTION_STATE_FOOTPRINT),
+    ("pyannote-segmentation", EXECUTION_STATE_FOOTPRINT),
+    ("diarizen-segmentation", EXECUTION_STATE_FOOTPRINT),
     (
         crate::diarize::nemotron::pack::FAMILY,
-        NEMOTRON_DIARIZATION_RESIDENT_FOOTPRINT,
+        EXECUTION_STATE_FOOTPRINT,
     ),
-    ("firered-punc", FIRERED_PUNC_RESIDENT_FOOTPRINT),
+    ("firered-punc", EXECUTION_STATE_FOOTPRINT),
     (
         "qwen3-forced-aligner",
         QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT,
@@ -1063,6 +1024,13 @@ pub(crate) enum ResidentDecoderCapacity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cohere_footprint() -> ResidentFootprintFacet {
+        crate::arch::OpenAsrArchitectureRegistry::with_builtins()
+            .find_by_model_architecture(crate::arch::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID)
+            .expect("Cohere must be registered")
+            .resident_footprint
+    }
 
     #[test]
     fn proof_preflight_rejects_a_different_open_generation() {
@@ -1135,7 +1103,7 @@ mod tests {
         let intent = ExecutionIntent::AcceleratedOnly;
         let session = ResidentSessionEnvelope::test_cohere();
         let inputs = ResidentTopologyInputs::new(&verified, &candidate, &intent, &session, true);
-        let topology = COHERE_RESIDENT_FOOTPRINT
+        let topology = cohere_footprint()
             .build_topology(
                 ResidentArchitectureId::from_descriptor("whisper-encoder-decoder"),
                 &inputs,
@@ -1355,8 +1323,9 @@ mod tests {
 
     #[test]
     fn facet_declares_alternatives_dependencies_and_serve_batch_shape() {
-        assert!(COHERE_RESIDENT_FOOTPRINT.validate().is_ok());
-        let decoder = COHERE_RESIDENT_FOOTPRINT
+        let footprint = cohere_footprint();
+        assert!(footprint.validate().is_ok());
+        let decoder = footprint
             .components
             .iter()
             .find(|component| component.component == "decoder-state")
