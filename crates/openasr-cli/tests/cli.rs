@@ -2033,26 +2033,108 @@ fn install_default_cohere_pack(home: &Path) {
     );
 }
 
+#[derive(Debug)]
+enum RawHttpError {
+    BeforeRead(&'static str, std::io::Error),
+    Read {
+        received_bytes: usize,
+        source: std::io::Error,
+    },
+}
+
+impl std::fmt::Display for RawHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforeRead(operation, source) => {
+                write!(f, "{operation} (received 0 bytes): {source}")
+            }
+            Self::Read {
+                received_bytes,
+                source,
+            } => {
+                write!(
+                    f,
+                    "read response (received {received_bytes} bytes): {source}"
+                )
+            }
+        }
+    }
+}
+
+fn remaining_http_budget(deadline: std::time::Instant) -> std::io::Result<std::time::Duration> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(remaining)
+}
+
 fn raw_http_request(addr: &str, request: &[u8]) -> String {
-    try_raw_http_request(addr, request)
+    try_raw_http_request(addr, request, None)
         .expect("read daemon response")
         .0
 }
 
-fn try_raw_http_request(addr: &str, request: &[u8]) -> Result<(String, usize), String> {
+fn try_raw_http_request(
+    addr: &str,
+    request: &[u8],
+    deadline: Option<std::time::Instant>,
+) -> Result<(String, usize), RawHttpError> {
     use std::io::{Read, Write};
-    let stream = std::net::TcpStream::connect(addr)
-        .map_err(|error| format!("connect (received 0 bytes): {error}"))?;
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let connect_error = |error| RawHttpError::BeforeRead("connect", error);
+    let stream = if let Some(deadline) = deadline {
+        let addr = addr.parse::<SocketAddr>().map_err(|error| {
+            connect_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
+        })?;
+        TcpStream::connect_timeout(
+            &addr,
+            remaining_http_budget(deadline).map_err(connect_error)?,
+        )
+    } else {
+        TcpStream::connect(addr)
+    }
+    .map_err(connect_error)?;
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .map_err(|error| format!("set read timeout (received 0 bytes): {error}"))?;
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| RawHttpError::BeforeRead("set read timeout", error))?;
+    if let Some(deadline) = deadline {
+        let write_error = |error| RawHttpError::BeforeRead("set write timeout", error);
+        stream
+            .set_write_timeout(Some(remaining_http_budget(deadline).map_err(write_error)?))
+            .map_err(write_error)?;
+    }
     (&stream)
         .write_all(request)
-        .map_err(|error| format!("write request (received 0 bytes): {error}"))?;
+        .map_err(|error| RawHttpError::BeforeRead("write request", error))?;
     let mut response = Vec::new();
-    (&stream)
-        .read_to_end(&mut response)
-        .map_err(|error| format!("read response (received {} bytes): {error}", response.len()))?;
+    if let Some(deadline) = deadline {
+        let mut buffer = [0; 4096];
+        loop {
+            let read_error = |source| RawHttpError::Read {
+                received_bytes: response.len(),
+                source,
+            };
+            stream
+                .set_read_timeout(Some(remaining_http_budget(deadline).map_err(read_error)?))
+                .map_err(read_error)?;
+            match (&stream).read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => response.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(read_error(error)),
+            }
+        }
+    } else {
+        (&stream)
+            .read_to_end(&mut response)
+            .map_err(|source| RawHttpError::Read {
+                received_bytes: response.len(),
+                source,
+            })?;
+    }
     Ok((
         String::from_utf8_lossy(&response).into_owned(),
         response.len(),
@@ -2060,25 +2142,91 @@ fn try_raw_http_request(addr: &str, request: &[u8]) -> Result<(String, usize), S
 }
 
 fn wait_for_reactivated_health(addr: &str) -> Result<String, String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        let (response, received_bytes) = try_raw_http_request(
-            addr,
-            format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )?;
-        if response.starts_with("HTTP/1.1 200")
-            && response.contains("\"model_installed\":true")
-            && response.contains("\"model_resident\":true")
-        {
-            return Ok(response);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "received {received_bytes} bytes in last health response: {response}"
-            ));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let request = format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    poll_reactivated_health(deadline, |attempt_deadline| {
+        try_raw_http_request(addr, request.as_bytes(), Some(attempt_deadline))
+    })
+}
+
+fn poll_reactivated_health(
+    deadline: std::time::Instant,
+    mut request: impl FnMut(std::time::Instant) -> Result<(String, usize), RawHttpError>,
+) -> Result<String, String> {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    let mut last = "health budget expired (received 0 bytes)".to_string();
+    while Instant::now() < deadline {
+        let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        last = match request(attempt_deadline) {
+            Ok((response, _))
+                if response.starts_with("HTTP/1.1 200")
+                    && response.contains("\"model_installed\":true")
+                    && response.contains("\"model_resident\":true")
+                    && Instant::now() < deadline =>
+            {
+                return Ok(response);
+            }
+            Ok((response, bytes)) => {
+                format!("received {bytes} bytes in last health response: {response}")
+            }
+            Err(error)
+                if matches!(&error, RawHttpError::Read { source, .. }
+                    if matches!(source.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)) =>
+            {
+                error.to_string()
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        std::thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
+    Err(last)
+}
+
+#[test]
+fn reactivation_health_retries_only_read_timeouts_within_the_fixed_budget() {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let ready = "HTTP/1.1 200 OK\r\n\r\n{\"model_installed\":true,\"model_resident\":true}";
+    let mut attempts = 0;
+    let health = poll_reactivated_health(deadline, |attempt_deadline| {
+        assert_eq!(attempt_deadline, deadline);
+        attempts += 1;
+        if attempts == 1 {
+            return Err(RawHttpError::Read {
+                received_bytes: 0,
+                source: ErrorKind::WouldBlock.into(),
+            });
+        }
+        Ok((ready.to_string(), ready.len()))
+    })
+    .unwrap();
+    assert_eq!(health, ready);
+    assert_eq!(attempts, 2);
+
+    let mut attempts = 0;
+    let error = poll_reactivated_health(deadline, |_| {
+        attempts += 1;
+        Err(RawHttpError::BeforeRead(
+            "connect",
+            ErrorKind::ConnectionRefused.into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(error.starts_with("connect (received 0 bytes)"));
+    assert_eq!(attempts, 1);
+    assert!(
+        poll_reactivated_health(Instant::now(), |_| panic!(
+            "expired deadline must not retry"
+        ))
+        .is_err()
+    );
 }
 
 #[test]
