@@ -6,10 +6,12 @@
 use thiserror::Error;
 
 use crate::GgufTensorIndex;
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_string_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_bounded_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, required_string_scalar, validate_bounded_usize,
+    validate_positive_usize,
 };
+use crate::models::tensor_binding::validate_named_tensors;
 
 use super::encoder_weights::layer_prefix;
 use super::package_import::compact_xasr_name;
@@ -132,13 +134,7 @@ impl XasrZipformerExecutionMetadata {
 pub(crate) fn parse_xasr_zipformer_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<XasrZipformerExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
-
+    let usize_key = |key| required_usize_scalar(metadata, key);
     let num_stacks = usize_key(XASR_NUM_STACKS_KEY)?;
     validate_positive_usize(num_stacks, XASR_NUM_STACKS_KEY)?;
 
@@ -159,7 +155,7 @@ pub(crate) fn parse_xasr_zipformer_execution_metadata<M: ScalarMetadataView>(
     let joiner_dim = usize_key(XASR_JOINER_DIM_KEY)?;
     let decoder_context_size = usize_key(XASR_DECODER_CONTEXT_SIZE_KEY)?;
     let vocab_size = usize_key(XASR_VOCAB_SIZE_KEY)?;
-    let blank_id = u32_key(XASR_BLANK_ID_KEY)?;
+    let blank_id = required_u32_scalar(metadata, XASR_BLANK_ID_KEY)?;
 
     for (key, value) in [
         (XASR_FEATURE_DIM_KEY, feature_dim),
@@ -452,29 +448,30 @@ pub(crate) fn validate_xasr_zipformer_runtime_tensors_with_index(
     index: &GgufTensorIndex,
     metadata: &XasrZipformerExecutionMetadata,
 ) -> Result<(), XasrTensorContractError> {
-    for requirement in xasr_zipformer_runtime_tensor_requirements(metadata) {
-        check_requirement(index, &requirement)?;
-    }
-    Ok(())
-}
-
-fn check_requirement(
-    index: &GgufTensorIndex,
-    requirement: &XasrTensorRequirement,
-) -> Result<(), XasrTensorContractError> {
-    let name = compact_xasr_name(&requirement.upstream_name);
-    let tensor = index
-        .get(&name)
-        .ok_or(XasrTensorContractError::MissingRequiredTensor { name })?;
-    let dims: Vec<usize> = tensor.dims.iter().map(|&dim| dim as usize).collect();
-    if requirement.shape.matches(&dims) {
-        return Ok(());
-    }
-    Err(invalid_shape(
-        &tensor.name,
-        &tensor.dims,
-        requirement.shape.describe(),
-    ))
+    let bindings = xasr_zipformer_runtime_tensor_requirements(metadata)
+        .into_iter()
+        .map(|requirement| {
+            (
+                compact_xasr_name(&requirement.upstream_name),
+                requirement.shape,
+            )
+        });
+    validate_named_tensors(
+        index,
+        bindings,
+        |name| XasrTensorContractError::MissingRequiredTensor {
+            name: name.to_owned(),
+        },
+        |tensor, shape| {
+            // Unlike ExactDims, the X-ASR contract does not strip unit axes.
+            let dims: Vec<usize> = tensor.dims.iter().map(|&dim| dim as usize).collect();
+            if shape.matches(&dims) {
+                Ok(())
+            } else {
+                Err(invalid_shape(&tensor.name, &tensor.dims, shape.describe()))
+            }
+        },
+    )
 }
 
 /// The resolved per-pack-name view of the single runtime tensor contract
@@ -616,26 +613,27 @@ fn layer_requirements(
     let causal_kernel = kernel.div_ceil(2);
     let prefix = layer_prefix(stack, layer);
 
-    for name in ["feed_forward1", "feed_forward2", "feed_forward3"] {
-        // Hidden width is data-derived; the loader pins it from the bias at
-        // runtime. Here the input/output contract is the checkable surface.
-        out.push(requirement(
-            format!("{prefix}.{name}.in_proj.weight"),
-            XasrTensorShape::Rank2In { input_dim: dim },
-        ));
-        out.push(requirement(
-            format!("{prefix}.{name}.in_proj.bias"),
-            XasrTensorShape::Rank(1),
-        ));
-        out.push(requirement(
-            format!("{prefix}.{name}.out_proj.weight"),
-            XasrTensorShape::Rank2Out { output_dim: dim },
-        ));
-        out.push(requirement(
-            format!("{prefix}.{name}.out_proj.bias"),
-            XasrTensorShape::Vector(dim),
-        ));
-    }
+    // Intermediate widths are data-derived; only the outer extents are pinned.
+    let projection_pair = |name: &str| {
+        [
+            (
+                "in_proj.weight",
+                XasrTensorShape::Rank2In { input_dim: dim },
+            ),
+            ("in_proj.bias", XasrTensorShape::Rank(1)),
+            (
+                "out_proj.weight",
+                XasrTensorShape::Rank2Out { output_dim: dim },
+            ),
+            ("out_proj.bias", XasrTensorShape::Vector(dim)),
+        ]
+        .map(|(suffix, shape)| requirement(format!("{prefix}.{name}.{suffix}"), shape))
+    };
+    out.extend(
+        ["feed_forward1", "feed_forward2", "feed_forward3"]
+            .into_iter()
+            .flat_map(projection_pair),
+    );
 
     // Self-attention qkv projection output width depends on the data-derived
     // `linear_pos` width; rank-check it and exact-check its input.
@@ -652,41 +650,11 @@ fn layer_requirements(
         XasrTensorShape::Rank(2),
     ));
 
-    for name in ["self_attn1", "self_attn2"] {
-        out.push(requirement(
-            format!("{prefix}.{name}.in_proj.weight"),
-            XasrTensorShape::Rank2In { input_dim: dim },
-        ));
-        out.push(requirement(
-            format!("{prefix}.{name}.in_proj.bias"),
-            XasrTensorShape::Rank(1),
-        ));
-        out.push(requirement(
-            format!("{prefix}.{name}.out_proj.weight"),
-            XasrTensorShape::Rank2Out { output_dim: dim },
-        ));
-        out.push(requirement(
-            format!("{prefix}.{name}.out_proj.bias"),
-            XasrTensorShape::Vector(dim),
-        ));
-    }
-
-    out.push(requirement(
-        format!("{prefix}.nonlin_attention.in_proj.weight"),
-        XasrTensorShape::Rank2In { input_dim: dim },
-    ));
-    out.push(requirement(
-        format!("{prefix}.nonlin_attention.in_proj.bias"),
-        XasrTensorShape::Rank(1),
-    ));
-    out.push(requirement(
-        format!("{prefix}.nonlin_attention.out_proj.weight"),
-        XasrTensorShape::Rank2Out { output_dim: dim },
-    ));
-    out.push(requirement(
-        format!("{prefix}.nonlin_attention.out_proj.bias"),
-        XasrTensorShape::Vector(dim),
-    ));
+    out.extend(
+        ["self_attn1", "self_attn2", "nonlin_attention"]
+            .into_iter()
+            .flat_map(projection_pair),
+    );
 
     // GLU gate width; parsing caps `dim` well below overflow, so the
     // saturating product is defense in depth that stays fail-closed at
@@ -1112,27 +1080,27 @@ mod tests {
     }
 
     #[test]
-    fn tensor_contract_rejects_a_wrong_shape() {
+    fn tensor_contract_rejects_an_extra_unit_axis_before_a_later_missing_tensor() {
         let metadata = tensor_contract_metadata();
-        // `decoder.embedding.weight` is exact-checked ([decoder_dim, vocab]);
-        // corrupting its shape must fail closed.
         let target = compact_xasr_name("decoder.embedding.weight");
+        let missing = compact_xasr_name("joiner.output_linear.bias");
         let tensors = required_tensors(&metadata)
             .into_iter()
+            .filter(|tensor| tensor.name != missing)
             .map(|mut tensor| {
                 if tensor.name == target {
-                    tensor.dims = vec![1, 1];
+                    tensor.dims.insert(0, 1);
                 }
                 tensor
             })
             .collect();
         let index = tensor_index_from(tensors);
         let error = validate_xasr_zipformer_runtime_tensors_with_index(&index, &metadata)
-            .expect_err("a wrong tensor shape must fail closed");
-        assert!(matches!(
-            error,
-            XasrTensorContractError::InvalidTensorShape { .. }
-        ));
+            .expect_err("an extra unit axis must fail literal shape validation");
+        assert!(
+            matches!(error, XasrTensorContractError::InvalidTensorShape { name, .. }
+            if name == target)
+        );
     }
 
     /// Shape pins the incident review found loose: on the full production

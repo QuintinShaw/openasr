@@ -1,11 +1,13 @@
-use crate::models::tensor_binding::render_shape;
 use thiserror::Error;
 
-use crate::models::oasr_metadata::{TOKENIZER_GGML_TOKENS_KEY, required_metadata_string_array};
-use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_string_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_positive_usize,
+use crate::models::oasr_metadata::{
+    TOKENIZER_GGML_TOKENS_KEY, required_metadata_string_array, required_u32_scalar,
+    required_usize_scalar,
 };
+use crate::models::runtime_contract::{
+    MetadataContractError, ScalarMetadataView, required_string_scalar, validate_positive_usize,
+};
+use crate::models::tensor_binding::{self, render_shape};
 use crate::{GgufTensorIndex, GgufTensorMetadata};
 
 use super::tokenizer::MoonshineTokenizer;
@@ -85,19 +87,21 @@ pub(crate) fn parse_moonshine_execution_metadata<M: ScalarMetadataView>(
         });
     }
 
-    let vocab_size = required_usize(metadata, MOONSHINE_VOCAB_SIZE_KEY)?;
-    let d_model = required_usize(metadata, MOONSHINE_D_MODEL_KEY)?;
-    let encoder_layers = required_usize(metadata, MOONSHINE_ENCODER_LAYERS_KEY)?;
-    let decoder_layers = required_usize(metadata, MOONSHINE_DECODER_LAYERS_KEY)?;
-    let n_heads = required_usize(metadata, MOONSHINE_HEADS_KEY)?;
-    let head_dim = required_usize(metadata, MOONSHINE_HEAD_DIM_KEY)?;
-    let rotary_dim = required_usize(metadata, MOONSHINE_ROTARY_DIM_KEY)?;
-    let encoder_ffn_dim = required_usize(metadata, MOONSHINE_ENCODER_FFN_DIM_KEY)?;
-    let decoder_ffn_dim = required_usize(metadata, MOONSHINE_DECODER_FFN_DIM_KEY)?;
-    let decoder_max_context = required_usize(metadata, MOONSHINE_MAX_CONTEXT_KEY)?;
-    let bos_token_id = required_u32(metadata, MOONSHINE_BOS_TOKEN_ID_KEY)?;
-    let eos_token_id = required_u32(metadata, MOONSHINE_EOS_TOKEN_ID_KEY)?;
-    let sample_rate_hz = required_u32(metadata, MOONSHINE_SAMPLE_RATE_KEY)?;
+    let usize_key = |key| required_usize_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let u32_key = |key| required_u32_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let vocab_size = usize_key(MOONSHINE_VOCAB_SIZE_KEY)?;
+    let d_model = usize_key(MOONSHINE_D_MODEL_KEY)?;
+    let encoder_layers = usize_key(MOONSHINE_ENCODER_LAYERS_KEY)?;
+    let decoder_layers = usize_key(MOONSHINE_DECODER_LAYERS_KEY)?;
+    let n_heads = usize_key(MOONSHINE_HEADS_KEY)?;
+    let head_dim = usize_key(MOONSHINE_HEAD_DIM_KEY)?;
+    let rotary_dim = usize_key(MOONSHINE_ROTARY_DIM_KEY)?;
+    let encoder_ffn_dim = usize_key(MOONSHINE_ENCODER_FFN_DIM_KEY)?;
+    let decoder_ffn_dim = usize_key(MOONSHINE_DECODER_FFN_DIM_KEY)?;
+    let decoder_max_context = usize_key(MOONSHINE_MAX_CONTEXT_KEY)?;
+    let bos_token_id = u32_key(MOONSHINE_BOS_TOKEN_ID_KEY)?;
+    let eos_token_id = u32_key(MOONSHINE_EOS_TOKEN_ID_KEY)?;
+    let sample_rate_hz = u32_key(MOONSHINE_SAMPLE_RATE_KEY)?;
     let rope_theta = required_f32(metadata, MOONSHINE_ROPE_THETA_KEY)?;
 
     for (value, key) in [
@@ -360,22 +364,6 @@ fn validate_decoder_layer_tensors(
     Ok(())
 }
 
-fn required_usize<M: ScalarMetadataView>(
-    metadata: &M,
-    key: &'static str,
-) -> Result<usize, MoonshineRuntimeContractError> {
-    let value = required_u64_scalar(metadata, key).map_err(map_metadata_contract_error)?;
-    u64_to_usize(value, key).map_err(map_metadata_contract_error)
-}
-
-fn required_u32<M: ScalarMetadataView>(
-    metadata: &M,
-    key: &'static str,
-) -> Result<u32, MoonshineRuntimeContractError> {
-    let value = required_u64_scalar(metadata, key).map_err(map_metadata_contract_error)?;
-    u64_to_u32(value, key).map_err(map_metadata_contract_error)
-}
-
 fn required_f32<M: ScalarMetadataView>(
     metadata: &M,
     key: &'static str,
@@ -437,11 +425,11 @@ fn require_tensor<'a>(
     index: &'a GgufTensorIndex,
     name: &str,
 ) -> Result<&'a GgufTensorMetadata, MoonshineRuntimeContractError> {
-    index
-        .get(name)
-        .ok_or_else(|| MoonshineRuntimeContractError::MissingRequiredTensor {
-            name: name.to_string(),
-        })
+    tensor_binding::require_tensor(index, name, |name| {
+        MoonshineRuntimeContractError::MissingRequiredTensor {
+            name: name.to_owned(),
+        }
+    })
 }
 
 fn invalid_tensor_shape(

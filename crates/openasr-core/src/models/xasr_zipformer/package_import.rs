@@ -35,8 +35,18 @@ use crate::models::local_source_import::{
     decode_safetensors_payload_as_f32, encode_f16_bits_le, read_source_file_bytes,
     read_source_json_file, validate_error, validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY, float_tensor,
+};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
+
+use super::runtime_contract::{
+    XASR_BLANK_ID_KEY, XASR_CNN_MODULE_KERNELS_KEY, XASR_DECODE_CHUNK_LEN_KEY,
+    XASR_DECODER_CONTEXT_SIZE_KEY, XASR_DOWNSAMPLING_FACTORS_KEY, XASR_ENCODER_DIMS_KEY,
+    XASR_FEATURE_DIM_KEY, XASR_JOINER_DIM_KEY, XASR_LEFT_CONTEXT_LEN_KEY,
+    XASR_NUM_ENCODER_LAYERS_KEY, XASR_NUM_HEADS_KEY, XASR_NUM_STACKS_KEY, XASR_QUERY_HEAD_DIMS_KEY,
+    XASR_VALUE_HEAD_DIMS_KEY, XASR_VOCAB_SIZE_KEY,
+};
 
 const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_TOKENS_TXT: &str = "tokens.txt";
@@ -148,20 +158,13 @@ pub fn convert_local_xasr_zipformer_source_to_runtime_pack(
     let tensors = build_xasr_runtime_tensors(&safetensors, request.quantization)?;
     let metadata = xasr_runtime_gguf_metadata(&config, request, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(XASR_ZIPFORMER_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "xasr-zipformer GGUF writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "xasr-zipformer GGUF",
+    )?;
     Ok(XasrZipformerImportResult {
         output_path: request.output_root.clone(),
         verified_pack: verified,
@@ -303,16 +306,7 @@ fn build_xasr_runtime_tensors(
             }
             None if force_f32 => {
                 let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let mut bytes = Vec::with_capacity(values.len() * 4);
-                for value in values {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: GgufWriteTensorType::F32,
-                    data: bytes,
-                }
+                float_tensor(target_name, target_dims, &values, true)
             }
             None => {
                 let bits =
@@ -389,48 +383,39 @@ fn xasr_runtime_gguf_metadata(
     request: &XasrZipformerImportRequest,
     vocab_tokens: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-
     // Per-stack architecture arrays are comma-joined strings (matches the ONNX
     // metadata_props format); the executor splits on ',' at load.
-    put_str(
-        "xasr.num_encoder_layers",
-        &join_u32(&config.num_encoder_layers),
-    );
-    put_str("xasr.encoder_dims", &join_u32(&config.encoder_dims));
-    put_str("xasr.query_head_dims", &join_u32(&config.query_head_dims));
-    put_str("xasr.value_head_dims", &join_u32(&config.value_head_dims));
-    put_str("xasr.num_heads", &join_u32(&config.num_heads));
-    put_str(
-        "xasr.cnn_module_kernels",
-        &join_u32(&config.cnn_module_kernels),
-    );
-    put_str("xasr.left_context_len", &join_u32(&config.left_context_len));
-    put_str(
-        "xasr.downsampling_factors",
-        &join_u32(&config.downsampling_factors),
-    );
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32("xasr.num_stacks", config.num_encoder_layers.len() as u32);
-    put_u32("xasr.feature_dim", config.feature_dim);
-    put_u32("xasr.decode_chunk_len", config.decode_chunk_len);
-    put_u32("xasr.joiner_dim", config.joiner_dim);
-    put_u32("xasr.decoder_context_size", config.decoder_context_size);
-    put_u32("xasr.vocab_size", config.vocab_size);
-    put_u32("xasr.blank_id", config.blank_id);
-
-    metadata.insert(
-        "tokenizer.ggml.tokens".to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .str(
+            XASR_NUM_ENCODER_LAYERS_KEY,
+            join_u32(&config.num_encoder_layers),
+        )
+        .str(XASR_ENCODER_DIMS_KEY, join_u32(&config.encoder_dims))
+        .str(XASR_QUERY_HEAD_DIMS_KEY, join_u32(&config.query_head_dims))
+        .str(XASR_VALUE_HEAD_DIMS_KEY, join_u32(&config.value_head_dims))
+        .str(XASR_NUM_HEADS_KEY, join_u32(&config.num_heads))
+        .str(
+            XASR_CNN_MODULE_KERNELS_KEY,
+            join_u32(&config.cnn_module_kernels),
+        )
+        .str(
+            XASR_LEFT_CONTEXT_LEN_KEY,
+            join_u32(&config.left_context_len),
+        )
+        .str(
+            XASR_DOWNSAMPLING_FACTORS_KEY,
+            join_u32(&config.downsampling_factors),
+        )
+        .u32(XASR_NUM_STACKS_KEY, config.num_encoder_layers.len() as u32)
+        .u32(XASR_FEATURE_DIM_KEY, config.feature_dim)
+        .u32(XASR_DECODE_CHUNK_LEN_KEY, config.decode_chunk_len)
+        .u32(XASR_JOINER_DIM_KEY, config.joiner_dim)
+        .u32(XASR_DECODER_CONTEXT_SIZE_KEY, config.decoder_context_size)
+        .u32(XASR_VOCAB_SIZE_KEY, config.vocab_size)
+        .u32(XASR_BLANK_ID_KEY, config.blank_id)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata()
 }
 
 #[cfg(test)]

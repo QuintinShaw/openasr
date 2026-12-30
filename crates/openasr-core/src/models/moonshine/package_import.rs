@@ -5,9 +5,7 @@ use serde::Deserialize;
 
 use crate::VerifiedPack;
 use crate::arch::MOONSHINE_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, compose_model_id, decode_safetensors_payload_as_f32,
     read_source_json_file, split_layer_index, tensor_element_count, validate_error,
@@ -15,17 +13,15 @@ use crate::models::local_source_import::{
 };
 use crate::models::moonshine::runtime_contract;
 use crate::models::oasr_metadata::{
-    OasrPackWriter, PackEnvelope, insert_metadata,
-    insert_metadata_string_array as insert_string_array, insert_metadata_u32 as insert_u32,
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MODEL_KEY,
+    TOKENIZER_GGML_TOKENS_KEY, encode_import_tensor,
 };
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_TOKENIZER_JSON: &str = "tokenizer.json";
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
-const TOKENIZER_GGML_MODEL_KEY: &str = "tokenizer.ggml.model";
 const TOKENIZER_GGML_MODEL_VALUE_LLAMA: &str = "llama";
-const TOKENIZER_GGML_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
 const OPENASR_MODEL_ID_KEY: &str = "openasr.model.id";
 
 pub type MoonshineLocalSourceError = LocalSourceImportError;
@@ -103,20 +99,13 @@ pub fn convert_local_moonshine_source_to_runtime_pack(
     let model_id = compose_model_id(&request.package_id, request.package_variant.as_deref());
     let metadata = moonshine_runtime_gguf_metadata(&fields, request, &model_id, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(MOONSHINE_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "Moonshine local-source GGUF writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "Moonshine local-source GGUF",
+    )?;
     Ok(MoonshineLocalSourceImportRuntimeResult {
         output_path: request.output_root.clone(),
         verified_pack: verified,
@@ -161,35 +150,15 @@ fn build_moonshine_runtime_tensors(
             force_f32,
             quantization,
         );
-        let write_tensor = match tensor_type {
-            Some(qtype) => {
-                let quantized = quantize_f32_to_ggml_tensor_data(qtype, &target_dims, &values)
-                    .map_err(|error| {
-                        validate_error(format!(
-                            "Moonshine quantization failed for '{target_name}' ({qtype:?}): {error}"
-                        ))
-                    })?;
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: qtype,
-                    data: quantized,
-                }
-            }
-            None => {
-                let mut bytes = Vec::with_capacity(values.len() * 4);
-                for value in values {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                GgufWriteTensor {
-                    name: target_name,
-                    dims: target_dims,
-                    tensor_type: GgufWriteTensorType::F32,
-                    data: bytes,
-                }
-            }
-        };
-        out.push(write_tensor);
+        // Unquantized Moonshine tensors are always written as F32.
+        out.push(encode_import_tensor(
+            "Moonshine",
+            target_name,
+            target_dims,
+            &values,
+            tensor_type,
+            true,
+        )?);
     }
 
     if !names.contains("dec.emb.weight") {
@@ -450,100 +419,37 @@ fn moonshine_runtime_gguf_metadata(
     model_id: &str,
     vocab_tokens: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    insert_metadata(&mut metadata, OPENASR_MODEL_ID_KEY, model_id);
+    use runtime_contract::{
+        MOONSHINE_BOS_TOKEN_ID_KEY, MOONSHINE_D_MODEL_KEY, MOONSHINE_DECODER_FFN_DIM_KEY,
+        MOONSHINE_DECODER_LAYERS_KEY, MOONSHINE_ENCODER_FFN_DIM_KEY, MOONSHINE_ENCODER_LAYERS_KEY,
+        MOONSHINE_EOS_TOKEN_ID_KEY, MOONSHINE_HEAD_DIM_KEY, MOONSHINE_HEADS_KEY,
+        MOONSHINE_MAX_CONTEXT_KEY, MOONSHINE_ROPE_THETA_KEY, MOONSHINE_ROTARY_DIM_KEY,
+        MOONSHINE_SAMPLE_RATE_KEY, MOONSHINE_VOCAB_SIZE_KEY,
+    };
 
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_VOCAB_SIZE_KEY,
-        fields.vocab_size as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_D_MODEL_KEY,
-        fields.d_model as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_ENCODER_LAYERS_KEY,
-        fields.encoder_layers as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_DECODER_LAYERS_KEY,
-        fields.decoder_layers as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_HEADS_KEY,
-        fields.n_heads as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_HEAD_DIM_KEY,
-        fields.head_dim as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_ROTARY_DIM_KEY,
-        fields.rotary_dim as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_ENCODER_FFN_DIM_KEY,
-        fields.encoder_ffn_dim as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_DECODER_FFN_DIM_KEY,
-        fields.decoder_ffn_dim as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_MAX_CONTEXT_KEY,
-        fields.decoder_max_context as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_BOS_TOKEN_ID_KEY,
-        fields.bos_token_id as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_EOS_TOKEN_ID_KEY,
-        fields.eos_token_id as u32,
-    );
-    insert_u32(
-        &mut metadata,
-        runtime_contract::MOONSHINE_SAMPLE_RATE_KEY,
-        16_000,
-    );
-    insert_metadata(
-        &mut metadata,
-        runtime_contract::MOONSHINE_ROPE_THETA_KEY,
-        format!("{}", fields.rope_theta),
-    );
-
-    insert_metadata(
-        &mut metadata,
-        TOKENIZER_GGML_MODEL_KEY,
-        TOKENIZER_GGML_MODEL_VALUE_LLAMA,
-    );
-    insert_string_array(&mut metadata, TOKENIZER_GGML_TOKENS_KEY, vocab_tokens);
-
-    insert_metadata(&mut metadata, "openasr.source.name", &request.source_name);
-    insert_metadata(
-        &mut metadata,
-        "openasr.source.revision",
-        &request.source_revision,
-    );
-    insert_metadata(&mut metadata, "openasr.license.name", &request.license_name);
-    insert_metadata(
-        &mut metadata,
-        "openasr.license.source",
-        &request.license_source,
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str(OPENASR_MODEL_ID_KEY, model_id)
+        .u32(MOONSHINE_VOCAB_SIZE_KEY, fields.vocab_size as u32)
+        .u32(MOONSHINE_D_MODEL_KEY, fields.d_model as u32)
+        .u32(MOONSHINE_ENCODER_LAYERS_KEY, fields.encoder_layers as u32)
+        .u32(MOONSHINE_DECODER_LAYERS_KEY, fields.decoder_layers as u32)
+        .u32(MOONSHINE_HEADS_KEY, fields.n_heads as u32)
+        .u32(MOONSHINE_HEAD_DIM_KEY, fields.head_dim as u32)
+        .u32(MOONSHINE_ROTARY_DIM_KEY, fields.rotary_dim as u32)
+        .u32(MOONSHINE_ENCODER_FFN_DIM_KEY, fields.encoder_ffn_dim as u32)
+        .u32(MOONSHINE_DECODER_FFN_DIM_KEY, fields.decoder_ffn_dim as u32)
+        .u32(MOONSHINE_MAX_CONTEXT_KEY, fields.decoder_max_context as u32)
+        .u32(MOONSHINE_BOS_TOKEN_ID_KEY, fields.bos_token_id as u32)
+        .u32(MOONSHINE_EOS_TOKEN_ID_KEY, fields.eos_token_id as u32)
+        .u32(MOONSHINE_SAMPLE_RATE_KEY, 16_000)
+        .str(MOONSHINE_ROPE_THETA_KEY, fields.rope_theta)
+        .str(TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_MODEL_VALUE_LLAMA)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .str("openasr.source.name", &request.source_name)
+        .str("openasr.source.revision", &request.source_revision)
+        .str("openasr.license.name", &request.license_name)
+        .str("openasr.license.source", &request.license_source)
+        .build_family_metadata()
 }
 
 fn build_vocab_tokens(
@@ -630,6 +536,25 @@ mod tests {
             bos_token_id: 1,
             eos_token_id: 2,
             rope_theta: 10_000.0,
+        }
+    }
+
+    #[test]
+    fn tensor_import_rejects_non_finite_f16_before_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SOURCE_MODEL_SAFETENSORS);
+        let header = br#"{"model.decoder.embed_tokens.weight":{"dtype":"F16","shape":[1,1],"data_offsets":[0,2]}}"#;
+        for bits in [0x7e00u16, 0x7c00, 0xfc00] {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header);
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let source = SafetensorsFile::open(&path).unwrap();
+            let result = build_moonshine_runtime_tensors(&source, PackQuant::Fp16);
+            assert!(
+                matches!(result, Err(LocalSourceImportError::Validate(message))
+                if message == "safetensors tensor 'model.decoder.embed_tokens.weight' contains non-finite F16 value")
+            );
         }
     }
 
