@@ -83,14 +83,14 @@ fn incremental_new_token(
     }
 }
 
-/// Incremental-KV greedy step executor for a text-token prompt. Builds a
-/// persistent [`GraniteSpeechDecodeSession`] on the first call (prefilling the
-/// prompt), then advances it one token per step -- eliminating the historical
-/// per-step full-prefix recompute (`O(n^2)` decode).
+/// Fresh f32-arena session for text or audio-spliced prompts. Audio embeddings
+/// must match `initial_prompt_tokens`: the driver still uses the original IDs
+/// for phrase bias and stopping, but only generated tokens use text lookup.
 pub(crate) struct GraniteSpeechDecodeStepExecutor<'p> {
     config: GraniteSpeechDecoderConfig,
     provider: &'p HashMap<String, Vec<f32>>,
     backend: GgmlCpuGraphBackend,
+    initial_prompt_embeddings: Option<Vec<f32>>,
     session: Option<GraniteSpeechDecodeSession>,
     prompt_len: usize,
     capacity: GraniteSpeechKvCacheCapacity,
@@ -101,98 +101,7 @@ impl<'p> GraniteSpeechDecodeStepExecutor<'p> {
         config: GraniteSpeechDecoderConfig,
         provider: &'p HashMap<String, Vec<f32>>,
         backend: GgmlCpuGraphBackend,
-        capacity: GraniteSpeechKvCacheCapacity,
-    ) -> Self {
-        Self {
-            config,
-            provider,
-            backend,
-            session: None,
-            prompt_len: 0,
-            capacity,
-        }
-    }
-}
-
-impl Seq2SeqGreedyDecodeStepExecutor for GraniteSpeechDecodeStepExecutor<'_> {
-    fn decode_step_logits(
-        &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        // Steps after the first advance the existing session by one token.
-        if let Some(session) = self.session.as_mut() {
-            let new_token = incremental_new_token(session, self.prompt_len, &input)?;
-            let logits = session
-                .decode_step(new_token, self.provider)
-                .map_err(map_step_error(input.step_index, "text"))?;
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits,
-                greedy_token_hint: None,
-            });
-        }
-
-        // First call: prefill the text-token prompt into a fresh session.
-        let hidden = self.config.hidden_size;
-        let mut embeddings = Vec::with_capacity(input.initial_prompt_tokens.len() * hidden);
-        for &token_id in input.initial_prompt_tokens {
-            let row = embed_token_row(&self.config, self.provider, token_id)
-                .map_err(map_step_error(input.step_index, "text"))?;
-            embeddings.extend_from_slice(row);
-        }
-        let mut session = GraniteSpeechDecodeSession::new(self.config, self.provider, self.backend)
-            .map_err(map_step_error(input.step_index, "text"))?;
-        let logits = session
-            .prefill(
-                &embeddings,
-                input.initial_prompt_tokens.len(),
-                self.capacity,
-            )
-            .map_err(map_step_error(input.step_index, "text"))?;
-        self.prompt_len = input.initial_prompt_tokens.len();
-        self.session = Some(session);
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-            logits,
-            greedy_token_hint: None,
-        })
-    }
-
-    fn take_compute_evidence(&mut self) -> Option<GgmlSelectionEvidenceRef> {
-        self.session
-            .as_mut()
-            .and_then(GraniteSpeechDecodeSession::take_compute_evidence)
-    }
-}
-
-/// Same incremental-KV session as [`GraniteSpeechDecodeStepExecutor`], but for a
-/// prompt containing a spliced-in audio embedding sequence (see
-/// `prompt::build_audio_prompt_embeddings`): the fixed prompt prefix's
-/// embeddings (audio + text) are prefilled once; each subsequent step embeds
-/// only the single newly generated (always plain-text) token and advances the
-/// cache. `input.initial_prompt_tokens` must be the exact token-id sequence
-/// `initial_prompt_embeddings` was built from (used for its length, and so the
-/// shared driver's phrase-bias/stop-token bookkeeping still sees real token
-/// ids) -- this executor never re-derives the prompt embeddings from it.
-pub(crate) struct GraniteSpeechAudioDecodeStepExecutor<'p> {
-    config: GraniteSpeechDecoderConfig,
-    provider: &'p HashMap<String, Vec<f32>>,
-    backend: GgmlCpuGraphBackend,
-    initial_prompt_embeddings: Vec<f32>,
-    session: Option<GraniteSpeechDecodeSession>,
-    prompt_len: usize,
-    capacity: GraniteSpeechKvCacheCapacity,
-}
-
-impl<'p> GraniteSpeechAudioDecodeStepExecutor<'p> {
-    /// f32-arena audio-prompt step executor: builds a fresh session from
-    /// `provider` (the safetensors/`HashMap` test path) on the first step. The
-    /// runtime keep-quantized path is served by
-    /// [`GraniteSpeechResidentAudioDecodeStepExecutor`] against a cross-request
-    /// resident session instead.
-    pub(crate) fn new(
-        config: GraniteSpeechDecoderConfig,
-        provider: &'p HashMap<String, Vec<f32>>,
-        backend: GgmlCpuGraphBackend,
-        initial_prompt_embeddings: Vec<f32>,
+        initial_prompt_embeddings: Option<Vec<f32>>,
         capacity: GraniteSpeechKvCacheCapacity,
     ) -> Self {
         Self {
@@ -207,36 +116,45 @@ impl<'p> GraniteSpeechAudioDecodeStepExecutor<'p> {
     }
 }
 
-impl Seq2SeqGreedyDecodeStepExecutor for GraniteSpeechAudioDecodeStepExecutor<'_> {
+impl Seq2SeqGreedyDecodeStepExecutor for GraniteSpeechDecodeStepExecutor<'_> {
     fn decode_step_logits(
         &mut self,
         input: Seq2SeqGreedyDecodeStepInput<'_>,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        // Steps after the first advance the existing session by one token.
-        if let Some(session) = self.session.as_mut() {
+        let label = if self.initial_prompt_embeddings.is_some() {
+            "audio"
+        } else {
+            "text"
+        };
+        let logits = if let Some(session) = self.session.as_mut() {
             let new_token = incremental_new_token(session, self.prompt_len, &input)?;
-            let logits = session
+            session
                 .decode_step(new_token, self.provider)
-                .map_err(map_step_error(input.step_index, "audio"))?;
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits,
-                greedy_token_hint: None,
-            });
-        }
-
-        // First call: prefill the audio-spliced prompt embeddings into a fresh
-        // session (never re-derived from the token ids -- see the struct doc).
-        let mut session = GraniteSpeechDecodeSession::new(self.config, self.provider, self.backend)
-            .map_err(map_step_error(input.step_index, "audio"))?;
-        let logits = session
-            .prefill(
-                &self.initial_prompt_embeddings,
-                input.initial_prompt_tokens.len(),
-                self.capacity,
-            )
-            .map_err(map_step_error(input.step_index, "audio"))?;
-        self.prompt_len = input.initial_prompt_tokens.len();
-        self.session = Some(session);
+                .map_err(map_step_error(input.step_index, label))?
+        } else {
+            let prompt_len = input.initial_prompt_tokens.len();
+            let mut text;
+            let embeddings = if let Some(audio) = &self.initial_prompt_embeddings {
+                audio
+            } else {
+                text = Vec::with_capacity(prompt_len * self.config.hidden_size);
+                for &token_id in input.initial_prompt_tokens {
+                    let row = embed_token_row(&self.config, self.provider, token_id)
+                        .map_err(map_step_error(input.step_index, label))?;
+                    text.extend_from_slice(row);
+                }
+                &text
+            };
+            let mut session =
+                GraniteSpeechDecodeSession::new(self.config, self.provider, self.backend)
+                    .map_err(map_step_error(input.step_index, label))?;
+            let logits = session
+                .prefill(embeddings, prompt_len, self.capacity)
+                .map_err(map_step_error(input.step_index, label))?;
+            self.prompt_len = prompt_len;
+            self.session = Some(session);
+            logits
+        };
         Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
             logits,
             greedy_token_hint: None,
@@ -526,6 +444,7 @@ mod tests {
             config,
             &weights,
             GgmlCpuGraphBackend::Cpu,
+            None,
             kv_capacity,
         );
 
@@ -669,11 +588,11 @@ mod tests {
             phrase_biases: vec![],
         };
 
-        let mut executor = GraniteSpeechAudioDecodeStepExecutor::new(
+        let mut executor = GraniteSpeechDecodeStepExecutor::new(
             decoder_config,
             &decoder_weights,
             GgmlCpuGraphBackend::Cpu,
-            prompt_embeddings,
+            Some(prompt_embeddings),
             kv_capacity,
         );
 

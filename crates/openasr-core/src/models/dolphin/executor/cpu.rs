@@ -1,9 +1,8 @@
 use super::super::decoder_graph::dolphin_decoder_runner_config;
 use super::*;
-use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::{GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgufRuntimeSourcePreflight};
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
+    CpuSessionDemand, Session, SessionPool, SessionRequest,
 };
 use crate::models::native_execution_services::session::{
     SealedModelCache, acquire_sealed_pack_weight_residency, is_sealed_store_source,
@@ -14,9 +13,12 @@ use crate::models::native_execution_services::{
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
+use crate::models::runtime_memory::{
+    SealedPackBinding, bind_resident_pack, cpu_quote_context, retained_binding_bytes,
+};
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 
-pub(super) type Model = LoadedModel<PackWeightResidencyHandle>;
+pub(super) type Model = SealedPackBinding;
 type Key = (
     DolphinPreparedRuntimeCacheKey,
     crate::StrongFileIdentity,
@@ -53,13 +55,9 @@ impl SystemMemoryMaterialization for DolphinRuntimeWeights {
         let proof = self
             .cpu_preflight()
             .ok_or("missing dolphin model binding")?;
-        Model::binding_bytes(
-            &proof.metadata,
-            &proof.tensor_index,
-            proof.runtime_source.content_id(),
-        )?
-        .checked_add(self.retained_system_memory_bytes()?)
-        .ok_or_else(|| "dolphin model retained bytes overflowed".into())
+        retained_binding_bytes(proof)?
+            .checked_add(self.retained_system_memory_bytes()?)
+            .ok_or_else(|| "dolphin model retained bytes overflowed".into())
     }
 }
 
@@ -68,14 +66,7 @@ fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<DolphinRuntimeWeights,
         acquire_sealed_pack_weight_residency(preflight.runtime_source(), "dolphin_residency")?;
     let reader =
         build_runtime_tensor_reader_from_preflight(preflight).map_err(|e| e.to_string())?;
-    load_table(
-        &reader,
-        Some(LoadedModel {
-            preflight: preflight.clone(),
-            weights,
-        }),
-    )
-    .map_err(|e| e.to_string())
+    load_table(&reader, Some(bind_resident_pack(preflight, weights))).map_err(|e| e.to_string())
 }
 
 fn qualified_content_id(id: &str) -> bool {
@@ -148,12 +139,7 @@ impl CpuCache {
         let weights = self.models.get_or_try_insert_with(
             &ticket,
             || request.execution_context.control.is_canceled(),
-            PreparedRuntimeQuoteContext {
-                model_architecture: request.selected_family.model_architecture,
-                metadata: &proof.metadata,
-                tensor_index: &proof.tensor_index,
-                backend,
-            },
+            cpu_quote_context(request.selected_family.model_architecture, proof),
             || load(proof),
             |e| e.to_string(),
             |e| e.to_string(),

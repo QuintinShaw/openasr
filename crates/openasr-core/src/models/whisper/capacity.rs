@@ -2,7 +2,7 @@
 
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
-    PositionBoundProof, StateBytes, StateDemand, StateKind, TopologyError,
+    PositionBoundProof, StateDemand, StateKind, TopologyError,
     causal_prefix_positions_with_context_cap,
 };
 
@@ -10,6 +10,7 @@ use super::mel::{WHISPER_HOP_LENGTH, WHISPER_SAMPLE_RATE_HZ};
 use super::runtime_contract::WhisperGgmlExecutionMetadata;
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+    GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqStateIds;
 
@@ -20,17 +21,8 @@ pub(crate) const WHISPER_DECODER_STATE_IDS: Seq2SeqStateIds = Seq2SeqStateIds {
     self_attention: SELF_KV_STATE_ID,
     cross_attention: CROSS_KV_STATE_ID,
 };
-pub(crate) const WHISPER_DECODER_STATE_STREAMS:
-    &[crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract] = &[
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        SELF_KV_STATE_ID,
-        StateKind::SelfAttentionKv,
-    ),
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        CROSS_KV_STATE_ID,
-        StateKind::CrossAttentionKv,
-    ),
-];
+pub(crate) const WHISPER_DECODER_STATE_STREAMS: &[Stream] =
+    &Stream::seq2seq(WHISPER_DECODER_STATE_IDS);
 
 pub(crate) fn plan_whisper_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
@@ -39,20 +31,10 @@ pub(crate) fn plan_whisper_decoder_state(
     let metadata = super::runtime_contract::validate_whisper_execution_metadata(
         input.preflight.metadata.as_ref(),
     )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family,
-            reason: error.to_string(),
-        },
-    )?;
+    .map_err(planning::metadata_error(family))?;
     let tokenizer =
         super::tokenizer::WhisperTokenizer::from_gguf_metadata(input.preflight.metadata.as_ref())
-            .map_err(
-            |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            },
-        )?;
+            .map_err(planning::prompt_error(family))?;
     plan_whisper_decoder_state_with_components(input, metadata, &tokenizer)
 }
 
@@ -79,18 +61,11 @@ fn plan_whisper_decoder_state_with_components(
         input.request_options,
         input.envelope.max_prompt_tokens(),
     )
-    .map_err(
-        |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: error.to_string(),
-        },
-    )?;
-    crate::capacity::topology::DecoderStatePlan::build(
+    .map_err(planning::prompt_error(family))?;
+    input.build_plan(
+        family,
         &WhisperDecoderStateTopology::new(metadata, prompt_bounds.logical, prompt_bounds.stable),
-        input.invocation,
-        input.envelope,
     )
-    .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
 }
 
 const CROSS_FRAME_ALIGNMENT: usize = 256;
@@ -105,25 +80,6 @@ fn aligned_cross_frames(frames: usize) -> Result<usize, TopologyError> {
         .ok_or(TopologyError::ArithmeticOverflow {
             operation: "whisper cross-KV frame alignment",
         })
-}
-
-fn resident_kv_bytes(
-    metadata: &WhisperGgmlExecutionMetadata,
-    positions: usize,
-    sequences: usize,
-) -> Result<StateBytes, TopologyError> {
-    let resident = metadata
-        .decoder_layers
-        .checked_mul(2)
-        .and_then(|value| value.checked_mul(metadata.decoder_hidden_size))
-        .and_then(|value| value.checked_mul(positions))
-        .and_then(|value| value.checked_mul(sequences))
-        .and_then(|value| value.checked_mul(std::mem::size_of::<u16>()))
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or(TopologyError::ArithmeticOverflow {
-            operation: "whisper resident KV bytes",
-        })?;
-    Ok(StateBytes { host: 0, resident })
 }
 
 #[derive(Debug, Clone)]
@@ -183,12 +139,7 @@ impl DecoderStateTopology for WhisperDecoderStateTopology {
                 Some(envelope),
             ),
         };
-        if invocation.sample_rate_hz().get() != WHISPER_SAMPLE_RATE_HZ {
-            return Err(TopologyError::UnsupportedSampleRate {
-                expected_hz: WHISPER_SAMPLE_RATE_HZ,
-                actual_hz: invocation.sample_rate_hz().get(),
-            });
-        }
+        planning::check_rate(invocation.sample_rate_hz().get(), WHISPER_SAMPLE_RATE_HZ)?;
         let max_samples = self
             .metadata
             .encoder_context_length
@@ -197,54 +148,44 @@ impl DecoderStateTopology for WhisperDecoderStateTopology {
             .ok_or(TopologyError::ArithmeticOverflow {
                 operation: "whisper fixed frontend sample window",
             })?;
-        if invocation.samples() > max_samples {
-            return Err(TopologyError::InvocationSampleLimitExceeded {
-                required_samples: invocation.samples(),
-                max_samples,
-            });
-        }
+        planning::check_samples(invocation.samples(), max_samples)?;
+        let kv_bytes = planning::resident_kv_bytes(
+            self.metadata.decoder_layers,
+            self.metadata.decoder_hidden_size,
+            "whisper resident KV bytes",
+        );
         let sequences = invocation.sequences().get() as usize;
         let cross_frames = self.metadata.encoder_context_length;
         let cross_position_cap = aligned_cross_frames(cross_frames)?;
         let self_kv_positions = self.self_kv_positions(prompt_positions)?;
-        let mut demands = vec![
-            StateDemand::new(
-                SELF_KV_STATE_ID,
-                StateKind::SelfAttentionKv,
-                self_kv_positions,
-                self.metadata.max_target_positions,
-                resident_kv_bytes(&self.metadata, self_kv_positions, sequences)?,
-                PositionBoundProof::Exact,
-            )?,
-            StateDemand::new(
-                CROSS_KV_STATE_ID,
-                StateKind::CrossAttentionKv,
-                cross_frames,
-                cross_position_cap,
-                resident_kv_bytes(&self.metadata, cross_frames, sequences)?,
-                PositionBoundProof::Exact,
-            )?,
-        ];
+        let self_kv = StateDemand::new(
+            SELF_KV_STATE_ID,
+            StateKind::SelfAttentionKv,
+            self_kv_positions,
+            self.metadata.max_target_positions,
+            kv_bytes(self_kv_positions, sequences, size_of::<u16>())?,
+            PositionBoundProof::Exact,
+        )?;
+        let mut cross = StateDemand::new(
+            CROSS_KV_STATE_ID,
+            StateKind::CrossAttentionKv,
+            cross_frames,
+            cross_position_cap,
+            kv_bytes(cross_frames, sequences, size_of::<u16>())?,
+            PositionBoundProof::Exact,
+        )?;
         if let Some(envelope) = stable_envelope {
-            let cross = demands
-                .iter_mut()
-                .find(|demand| demand.id == CROSS_KV_STATE_ID)
-                .ok_or(TopologyError::StateIdSetMismatch {
-                    id: CROSS_KV_STATE_ID,
-                })?;
-            let aligned = aligned_cross_frames(cross.positions)?;
-            cross.positions = aligned;
-            cross.hard_position_cap = aligned;
-            cross.bytes = resident_kv_bytes(
-                &self.metadata,
-                aligned,
+            cross.positions = cross_position_cap;
+            cross.bytes = kv_bytes(
+                cross_position_cap,
                 envelope.max_sequences().get() as usize,
+                size_of::<u16>(),
             )?;
             cross.proof = PositionBoundProof::Conservative {
                 basis: "persistent cross-KV layer stride rounded to 256 frames",
             };
         }
-        Ok(demands)
+        Ok(vec![self_kv, cross])
     }
 }
 

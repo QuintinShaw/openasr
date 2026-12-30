@@ -34,10 +34,11 @@ use crate::models::native_execution_services::session::{
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::checked_sum;
+use crate::models::runtime_memory::transaction_error;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryOwner, SystemMemoryOwnerError,
+    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
+    SystemMemoryOwnerError,
 };
 use crate::{NativeAsrSession, WAV2VEC2_CTC_GGML_ADAPTER_ID};
 
@@ -235,7 +236,7 @@ fn checkout_wav2vec2_prepared_runtime(
         },
         move |(preflight, reader, metadata, quote, backend)| {
             let measured_peak = quote.peak_bytes;
-            match SystemMemoryOwner::try_allocate_transaction(quote, || {
+            SystemMemoryOwner::try_allocate_transaction(quote, || {
                 let tokenizer = Wav2Vec2Tokenizer::from_metadata(&preflight.metadata)?;
                 let weights = load_wav2vec2_ctc_encoder_weights(&reader, &metadata)
                     .map_err(|error| error.to_string())?;
@@ -259,13 +260,8 @@ fn checkout_wav2vec2_prepared_runtime(
                     measured_peak,
                     retained,
                 ))
-            }) {
-                Ok(owner) => Ok(owner),
-                Err(SystemMemoryAllocationTransactionError::Allocation(reason)) => Err(reason),
-                Err(SystemMemoryAllocationTransactionError::Capacity(error)) => {
-                    Err(error.to_string())
-                }
-            }
+            })
+            .map_err(transaction_error(std::convert::identity))
         },
         |error| error.to_string(),
     )

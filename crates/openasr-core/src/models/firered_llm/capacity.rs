@@ -17,8 +17,7 @@
 use crate::capacity::KvGeometry;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
-    PositionBoundProof, StateDemand, StateKind, TopologyError,
-    causal_prefix_positions_with_context_cap,
+    StateDemand, TopologyError,
 };
 use crate::models::firered_aed::encoder_graph::predicted_encoder_time_frames;
 use crate::models::firered_aed::frontend::{
@@ -26,6 +25,7 @@ use crate::models::firered_aed::frontend::{
 };
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+    GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::nn::decoder::LlmKvCacheSpec;
 
@@ -33,65 +33,29 @@ use super::executor::FIRERED_LLM_MAX_GENERATED_TOKENS;
 use super::runtime_contract::{FireRedLlmAdapterMetadata, FireRedLlmDecoderMetadata};
 
 pub(crate) const FIRERED_LLM_SELF_KV_STATE_ID: &str = "firered-llm.decoder.self_kv";
-pub(crate) const FIRERED_LLM_DECODER_STATE_STREAMS:
-    &[crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract] = &[
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        FIRERED_LLM_SELF_KV_STATE_ID,
-        StateKind::SelfAttentionKv,
-    ),
-];
+pub(crate) const FIRERED_LLM_DECODER_STATE_STREAMS: &[Stream] =
+    &[Stream::self_kv(FIRERED_LLM_SELF_KV_STATE_ID)];
 
 pub(crate) fn plan_firered_llm_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "firered-llm";
     let metadata = input.preflight.metadata.as_ref();
-    let decoder =
-        super::runtime_contract::parse_firered_llm_decoder_metadata(metadata).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let adapter =
-        super::runtime_contract::parse_firered_llm_adapter_metadata(metadata).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let tokenizer =
-        super::tokenizer::FireRedLlmTokenizer::from_gguf_metadata(metadata).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let prompt =
-        super::decode_prompt::build_firered_llm_decode_prompt(&tokenizer, 1).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let fixed_prompt_tokens = prompt.token_ids.len().checked_sub(1).ok_or_else(|| {
-        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: "dummy speech span was absent from the tokenized prompt".to_string(),
-        }
-    })?;
-    let geometry = firered_llm_kv_geometry(&decoder);
-    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
-        input.backend,
-        geometry.head_dim,
-    )
-    .to_spec();
-    crate::capacity::topology::DecoderStatePlan::build(
+    let decoder = super::runtime_contract::parse_firered_llm_decoder_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let adapter = super::runtime_contract::parse_firered_llm_adapter_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let tokenizer = super::tokenizer::FireRedLlmTokenizer::from_gguf_metadata(metadata)
+        .map_err(planning::prompt_error(family))?;
+    let prompt = super::decode_prompt::build_firered_llm_decode_prompt(&tokenizer, 1)
+        .map_err(planning::prompt_error(family))?;
+    let fixed_prompt_tokens =
+        planning::fixed_prompt_tokens(family, prompt.token_ids.len(), "speech")?;
+    let spec = input.qwen_kv_spec(firered_llm_kv_geometry(&decoder));
+    input.build_plan(
+        family,
         &FireRedLlmDecoderStateTopology::new(decoder, adapter, fixed_prompt_tokens, spec),
-        input.invocation,
-        input.envelope,
     )
-    .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
 }
 
 const FIRERED_LLM_MAX_INPUT_SAMPLES: usize = SAMPLE_RATE_HZ as usize * 40;
@@ -157,22 +121,9 @@ impl DecoderStateTopology for FireRedLlmDecoderStateTopology {
         &self,
         scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let invocation = match scope {
-            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
-            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
-        };
-        if invocation.sample_rate_hz().get() != SAMPLE_RATE_HZ {
-            return Err(TopologyError::UnsupportedSampleRate {
-                expected_hz: SAMPLE_RATE_HZ,
-                actual_hz: invocation.sample_rate_hz().get(),
-            });
-        }
-        if invocation.samples() > FIRERED_LLM_MAX_INPUT_SAMPLES {
-            return Err(TopologyError::InvocationSampleLimitExceeded {
-                required_samples: invocation.samples(),
-                max_samples: FIRERED_LLM_MAX_INPUT_SAMPLES,
-            });
-        }
+        let invocation = planning::invocation(scope);
+        planning::check_rate(invocation.sample_rate_hz().get(), SAMPLE_RATE_HZ)?;
+        planning::check_samples(invocation.samples(), FIRERED_LLM_MAX_INPUT_SAMPLES)?;
         let speech_tokens =
             firered_llm_speech_token_count_for_samples(&self.adapter, invocation.samples())?;
         let prompt_positions = self.fixed_prompt_tokens.checked_add(speech_tokens).ok_or(
@@ -180,22 +131,15 @@ impl DecoderStateTopology for FireRedLlmDecoderStateTopology {
                 operation: "firered-llm prompt positions",
             },
         )?;
-        let positions = causal_prefix_positions_with_context_cap(
+        planning::causal_self_kv(
             FIRERED_LLM_SELF_KV_STATE_ID,
             prompt_positions,
             FIRERED_LLM_MAX_GENERATED_TOKENS,
             self.decoder.max_positions,
-        )?;
-        Ok(vec![StateDemand::from_llm_kv_geometry(
-            FIRERED_LLM_SELF_KV_STATE_ID,
-            StateKind::SelfAttentionKv,
-            positions,
-            self.decoder.max_positions,
             firered_llm_kv_geometry(&self.decoder),
             self.kv_spec,
-            invocation.sequences().get() as usize,
-            PositionBoundProof::Exact,
-        )?])
+            invocation,
+        )
     }
 }
 

@@ -1,13 +1,73 @@
-//! Count-only helpers for Rust-owned model runtime memory.
+//! Quote and admission helpers for Rust-owned model runtime memory.
 //!
 //! These functions mirror the capacity of the containers that family
 //! materializers actually build. They deliberately do not price ggml/native
 //! allocations: those are quoted by the selected backend and admitted in the
 //! corresponding physical memory domain.
 
-use crate::ggml_runtime::{GgufMetadata, GgufTensorIndex};
+use crate::device::pack_weight_residency::PackWeightResidencyHandle;
+use crate::ggml_runtime::{
+    GgmlCpuGraphBackend, GgufMetadata, GgufRuntimeSourcePreflight, GgufTensorIndex,
+};
 
-use super::system_memory_owner::SystemMemoryOwnerError;
+use super::native_execution_services::session::LoadedModel;
+use super::prepared_runtime_cache::PreparedRuntimeQuoteContext;
+use super::system_memory_owner::{
+    SystemMemoryAllocationQuote, SystemMemoryAllocationTransactionError, SystemMemoryOwnerError,
+};
+
+pub(crate) type SealedPackBinding = LoadedModel<PackWeightResidencyHandle>;
+
+/// The caller acquires residency before loading any dependent components.
+pub(crate) fn bind_resident_pack(
+    preflight: &GgufRuntimeSourcePreflight,
+    weights: PackWeightResidencyHandle,
+) -> SealedPackBinding {
+    LoadedModel {
+        preflight: preflight.clone(),
+        weights,
+    }
+}
+
+pub(crate) fn retained_binding_bytes(proof: &GgufRuntimeSourcePreflight) -> Result<u64, String> {
+    SealedPackBinding::binding_bytes(
+        proof.metadata(),
+        proof.tensor_index(),
+        proof.runtime_source().content_id(),
+    )
+}
+
+pub(crate) fn cpu_quote_context<'a>(
+    model_architecture: &'a str,
+    proof: &'a GgufRuntimeSourcePreflight,
+) -> PreparedRuntimeQuoteContext<'a> {
+    PreparedRuntimeQuoteContext {
+        model_architecture,
+        metadata: proof.metadata(),
+        tensor_index: proof.tensor_index(),
+        backend: GgmlCpuGraphBackend::Cpu,
+    }
+}
+
+/// Pool accounting uses retained bytes; admission still sees the construction peak.
+pub(crate) fn pool_quote(
+    label: String,
+    (peak, retained): (u64, u64),
+) -> Result<(u64, SystemMemoryAllocationQuote), String> {
+    let quote = SystemMemoryAllocationQuote::new(label, peak, retained)
+        .map_err(|error| error.to_string())?;
+    Ok((retained, quote))
+}
+
+/// Keep typed build failures intact; only broker failures need family mapping.
+pub(crate) fn transaction_error<E>(
+    capacity: impl FnOnce(String) -> E,
+) -> impl FnOnce(SystemMemoryAllocationTransactionError<E>) -> E {
+    move |error| match error {
+        SystemMemoryAllocationTransactionError::Allocation(error) => error,
+        SystemMemoryAllocationTransactionError::Capacity(error) => capacity(error.to_string()),
+    }
+}
 
 /// Checked count-only simulation of a materializer's Rust-owned heap lifetime.
 ///
@@ -185,10 +245,17 @@ pub(crate) fn checked_sum(
     family: &str,
     label: &str,
 ) -> Result<u64, SystemMemoryOwnerError> {
+    checked_bytes(values, label).map_err(|reason| capacity_error(family, reason))
+}
+
+pub(crate) fn checked_bytes(
+    values: impl IntoIterator<Item = u64>,
+    label: &str,
+) -> Result<u64, String> {
     values.into_iter().try_fold(0_u64, |total, value| {
         total
             .checked_add(value)
-            .ok_or_else(|| capacity_error(family, format!("{label} overflowed")))
+            .ok_or_else(|| format!("{label} overflowed"))
     })
 }
 
@@ -206,6 +273,26 @@ mod tests {
     use crate::ggml_runtime::{GgufMetadata, GgufMetadataValue};
 
     use super::*;
+
+    #[test]
+    fn pool_charges_retained_bytes_without_lowering_the_admission_peak() {
+        let (charge, quote) = pool_quote("fixture".into(), (64, 16)).unwrap();
+        assert_eq!(charge, 16);
+        assert_eq!(quote.resource_id, "fixture");
+        assert_eq!((quote.peak_bytes, quote.retained_bytes), (64, 16));
+        assert!(pool_quote("fixture".into(), (16, 17)).is_err());
+    }
+
+    #[test]
+    fn transaction_maps_only_capacity_errors() {
+        use SystemMemoryAllocationTransactionError::{Allocation, Capacity};
+        let capacity = |reason: String| format!("capacity: {reason}");
+        let canceled = Allocation("canceled".to_owned());
+        assert_eq!(transaction_error(capacity)(canceled), "canceled");
+        let error = SystemMemoryAllocationQuote::new("fixture", 1, 2).unwrap_err();
+        let expected = format!("capacity: {error}");
+        assert_eq!(transaction_error(capacity)(Capacity(error)), expected);
+    }
 
     #[test]
     fn tokenizer_quote_matches_declared_container_capacities() {

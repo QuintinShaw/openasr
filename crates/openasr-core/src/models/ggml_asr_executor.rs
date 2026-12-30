@@ -537,6 +537,155 @@ impl GgmlAsrDecoderStateStreamContract {
     }
 }
 
+/// Shared mechanics for family planners. Each family still supplies the shape
+/// oracle, prompt template, generation budget and hard context limit.
+pub(crate) mod decoder_planning {
+    use super::{
+        GgmlAsrDecoderStatePlanningError as Error, GgmlAsrDecoderStatePlanningInput as Input,
+        GgmlAsrDecoderStateStreamContract as Stream,
+    };
+    use crate::capacity::KvGeometry;
+    use crate::capacity::topology::{
+        DecoderStateDemandScope, DecoderStatePlan, DecoderStateTopology, InvocationEnvelope,
+        InvocationShapeInput, PositionBoundProof, StateBytes, StateDemand, StateKind,
+        TopologyError, causal_prefix_positions_with_context_cap,
+    };
+    use crate::models::seq2seq_decoder_state::Seq2SeqStateIds;
+    use crate::nn::decoder::LlmKvCacheSpec;
+
+    impl Stream {
+        pub(crate) const fn self_kv(id: &'static str) -> Self {
+            Self::new(id, StateKind::SelfAttentionKv)
+        }
+
+        pub(crate) const fn seq2seq(ids: Seq2SeqStateIds) -> [Self; 2] {
+            [
+                Self::self_kv(ids.self_attention),
+                Self::new(ids.cross_attention, StateKind::CrossAttentionKv),
+            ]
+        }
+    }
+
+    pub(crate) fn metadata_error<E: ToString>(family: &'static str) -> impl Fn(E) -> Error {
+        move |error| Error::MetadataUnavailable {
+            family,
+            reason: error.to_string(),
+        }
+    }
+
+    pub(crate) fn prompt_error<E: ToString>(family: &'static str) -> impl Fn(E) -> Error {
+        move |error| Error::PromptTokenCountUnavailable {
+            family,
+            reason: error.to_string(),
+        }
+    }
+
+    /// The template was tokenized with a single placeholder position.
+    pub(crate) fn fixed_prompt_tokens(
+        family: &'static str,
+        count: usize,
+        span: &str,
+    ) -> Result<usize, Error> {
+        count
+            .checked_sub(1)
+            .ok_or_else(|| Error::PromptTokenCountUnavailable {
+                family,
+                reason: format!("dummy {span} span was absent from the tokenized prompt"),
+            })
+    }
+
+    impl Input<'_> {
+        pub(crate) fn qwen_kv_spec(&self, geometry: KvGeometry) -> LlmKvCacheSpec {
+            crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
+                self.backend,
+                geometry.head_dim,
+            )
+            .to_spec()
+        }
+
+        pub(crate) fn build_plan(
+            &self,
+            family: &'static str,
+            topology: &impl DecoderStateTopology,
+        ) -> Result<DecoderStatePlan, Error> {
+            DecoderStatePlan::build(topology, self.invocation, self.envelope)
+                .map_err(|source| Error::Topology { family, source })
+        }
+    }
+
+    /// Only for families whose maximum invocation also bounds their reserve.
+    pub(crate) fn invocation(
+        scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
+    ) -> InvocationShapeInput {
+        match scope {
+            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
+            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
+        }
+    }
+
+    pub(crate) fn check_rate(actual_hz: u32, expected_hz: u32) -> Result<(), TopologyError> {
+        if actual_hz != expected_hz {
+            return Err(TopologyError::UnsupportedSampleRate {
+                expected_hz,
+                actual_hz,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_samples(
+        required_samples: usize,
+        max_samples: usize,
+    ) -> Result<(), TopologyError> {
+        if required_samples > max_samples {
+            return Err(TopologyError::InvocationSampleLimitExceeded {
+                required_samples,
+                max_samples,
+            });
+        }
+        Ok(())
+    }
+
+    /// Dense K and V arrays; the two attention axes may use different element sizes.
+    pub(crate) fn resident_kv_bytes(
+        layers: usize,
+        width: usize,
+        operation: &'static str,
+    ) -> impl Fn(usize, usize, usize) -> Result<StateBytes, TopologyError> {
+        move |positions, sequences, bytes_per_value| {
+            let resident = [layers, 2, width, positions, sequences, bytes_per_value]
+                .into_iter()
+                .try_fold(1usize, usize::checked_mul)
+                .and_then(|value| u64::try_from(value).ok())
+                .ok_or(TopologyError::ArithmeticOverflow { operation })?;
+            Ok(StateBytes { host: 0, resident })
+        }
+    }
+
+    pub(crate) fn causal_self_kv(
+        id: &'static str,
+        prompt_positions: usize,
+        generated: usize,
+        cap: usize,
+        geometry: KvGeometry,
+        spec: LlmKvCacheSpec,
+        invocation: InvocationShapeInput,
+    ) -> Result<Vec<StateDemand>, TopologyError> {
+        let positions =
+            causal_prefix_positions_with_context_cap(id, prompt_positions, generated, cap)?;
+        Ok(vec![StateDemand::from_llm_kv_geometry(
+            id,
+            StateKind::SelfAttentionKv,
+            positions,
+            cap,
+            geometry,
+            spec,
+            invocation.sequences().get() as usize,
+            PositionBoundProof::Exact,
+        )?])
+    }
+}
+
 /// Compile-time-required topology declaration returned by every executor.
 /// Planner function pointers keep the derivation family-owned while allowing
 /// model-agnostic dispatch to invoke it without an architecture switch.
@@ -958,6 +1107,16 @@ impl GgmlAsrExecutionRequest {
 impl GgmlAsrExecutionViewRequest<'_> {
     pub(crate) fn runtime_source_preflight(&self) -> &GgufRuntimeSourcePreflight {
         self.verified_pack.preflight()
+    }
+
+    pub(crate) fn executor_error<E: ToString>(
+        &self,
+        executor_id: &'static str,
+    ) -> impl Fn(E) -> GgmlAsrExecutionError {
+        let adapter_id = self.selected_family.adapter_id;
+        move |error| {
+            GgmlAsrExecutionError::executor_failed(executor_id, adapter_id, error.to_string())
+        }
     }
 
     fn to_owned_request(&self) -> GgmlAsrExecutionRequest {

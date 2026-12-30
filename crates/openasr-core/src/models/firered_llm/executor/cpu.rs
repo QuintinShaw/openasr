@@ -1,9 +1,8 @@
 use super::*;
-use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::models::firered_aed::graph_config::firered_encoder_graph_config;
 use crate::models::native_execution_services::selection_evidence_requested;
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
+    CpuSessionDemand, Session, SessionPool, SessionRequest,
 };
 use crate::models::native_execution_services::session::{
     SealedModelCache, SealedModelCacheError, SealedModelTicket,
@@ -13,13 +12,16 @@ use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteBuilder,
     PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
+use crate::models::runtime_memory::{
+    SealedPackBinding, bind_resident_pack, cpu_quote_context, retained_binding_bytes,
+};
 use crate::models::system_memory_owner::SystemMemoryOwnerError;
 use crate::nn::causal_lm::qwen_decoder_graph_config;
 
 // Keep the BPE table under the same admission as the immutable source proof.
 // The broker accounts mapped tensor pages separately from these owned bytes.
 pub(super) struct Model {
-    binding: LoadedModel<PackWeightResidencyHandle>,
+    binding: SealedPackBinding,
     pub(super) tokenizer: Arc<FireRedLlmTokenizer>,
 }
 
@@ -32,12 +34,8 @@ impl HostNeutralPreparedRuntime for Model {
     ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
         let mut quote = PreparedRuntimeQuoteBuilder::new::<Self>(id);
         quote.add_owned_bytes(
-            LoadedModel::<PackWeightResidencyHandle>::binding_bytes(
-                context.metadata,
-                context.tensor_index,
-                id,
-            )
-            .map_err(|e| SystemMemoryOwnerError::capacity_failure("model binding", e))?,
+            SealedPackBinding::binding_bytes(context.metadata, context.tensor_index, id)
+                .map_err(|e| SystemMemoryOwnerError::capacity_failure("model binding", e))?,
             "model binding",
         )?;
         quote.add_tokenizer_metadata(context.metadata, true)?;
@@ -47,14 +45,9 @@ impl HostNeutralPreparedRuntime for Model {
 
 impl SystemMemoryMaterialization for Model {
     fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        let preflight = &self.binding.preflight;
-        LoadedModel::<PackWeightResidencyHandle>::binding_bytes(
-            &preflight.metadata,
-            &preflight.tensor_index,
-            preflight.runtime_source.content_id(),
-        )?
-        .checked_add(self.tokenizer.retained_system_memory_bytes()?)
-        .ok_or_else(|| "model binding and tokenizer capacity overflow".into())
+        retained_binding_bytes(&self.binding.preflight)?
+            .checked_add(self.tokenizer.retained_system_memory_bytes()?)
+            .ok_or_else(|| "model binding and tokenizer capacity overflow".into())
     }
 }
 
@@ -86,10 +79,7 @@ fn load(preflight: &crate::GgufRuntimeSourcePreflight) -> Result<Model, FireRedL
         acquire_sealed_pack_weight_residency(preflight.runtime_source(), "firered_llm_residency")
             .map_err(ownership)?;
     Ok(Model {
-        binding: LoadedModel {
-            preflight: preflight.clone(),
-            weights,
-        },
+        binding: bind_resident_pack(preflight, weights),
         tokenizer: tokenizer(preflight)?,
     })
 }
@@ -195,12 +185,7 @@ impl Cache {
         self.models.get_or_try_insert_with(
             ticket,
             || control.is_canceled(),
-            PreparedRuntimeQuoteContext {
-                model_architecture: crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID,
-                metadata: &preflight.metadata,
-                tensor_index: &preflight.tensor_index,
-                backend: GgmlCpuGraphBackend::Cpu,
-            },
+            cpu_quote_context(crate::arch::FIRERED_LLM_GGML_ARCHITECTURE_ID, preflight),
             || load(preflight),
             cache_error,
             |e| ownership(e.to_string()),
@@ -434,12 +419,8 @@ mod tests {
                 &executor.cpu.model(&p, &ticket, &control).unwrap()
             ));
             let measured = model.retained_system_memory_bytes().unwrap();
-            let binding = LoadedModel::<PackWeightResidencyHandle>::binding_bytes(
-                p.metadata(),
-                p.tensor_index(),
-                id,
-            )
-            .unwrap();
+            let binding =
+                SealedPackBinding::binding_bytes(p.metadata(), p.tensor_index(), id).unwrap();
             assert!(quote.retained_bytes > binding && measured > binding);
             assert_eq!(
                 model.committed_requested_bytes(),

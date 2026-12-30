@@ -1,7 +1,8 @@
 use super::*;
 use crate::models::native_execution_services::session::{
-    LoadedModel, acquire_sealed_pack_weight_residency, is_sealed_store_source,
+    acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
+use crate::models::runtime_memory::bind_resident_pack;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 // Only the qualified Tiny and Base FP16 and Q8_0 objects may back
@@ -58,10 +59,7 @@ impl HostNeutralPreparedRuntime for Model {
 pub(in super::super) fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<CpuSource, String> {
     let weights =
         acquire_sealed_pack_weight_residency(&preflight.runtime_source, "moonshine_residency")?;
-    Ok(CpuSource::Shared(LoadedModel {
-        preflight: preflight.clone(),
-        weights,
-    }))
+    Ok(CpuSource::Shared(bind_resident_pack(preflight, weights)))
 }
 
 // The graph runners and static arenas admit their own storage. Charge the

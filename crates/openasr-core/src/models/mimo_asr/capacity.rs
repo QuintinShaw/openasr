@@ -15,12 +15,12 @@
 use crate::capacity::KvGeometry;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStateTopology, InvocationEnvelope, InvocationShapeInput,
-    PositionBoundProof, StateDemand, StateKind, TopologyError,
-    causal_prefix_positions_with_context_cap,
+    StateDemand, TopologyError,
 };
 use crate::models::audio_frontend::{PadMode, StftFramer};
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+    GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
 use crate::nn::decoder::LlmKvCacheSpec;
 
@@ -31,65 +31,35 @@ use super::runtime_contract::{
 };
 
 pub(crate) const MIMO_ASR_SELF_KV_STATE_ID: &str = "mimo-asr.decoder.self_kv";
-pub(crate) const MIMO_ASR_DECODER_STATE_STREAMS:
-    &[crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract] = &[
-    crate::models::ggml_asr_executor::GgmlAsrDecoderStateStreamContract::new(
-        MIMO_ASR_SELF_KV_STATE_ID,
-        StateKind::SelfAttentionKv,
-    ),
-];
+pub(crate) const MIMO_ASR_DECODER_STATE_STREAMS: &[Stream] =
+    &[Stream::self_kv(MIMO_ASR_SELF_KV_STATE_ID)];
 
 pub(crate) fn plan_mimo_asr_decoder_state(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
 ) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
     let family = "mimo-asr";
     let metadata = input.preflight.metadata.as_ref();
-    let map_metadata = |error: super::runtime_contract::MimoMetadataError| {
-        GgmlAsrDecoderStatePlanningError::MetadataUnavailable {
-            family,
-            reason: error.to_string(),
-        }
-    };
-    let llm = super::runtime_contract::parse_mimo_llm_metadata(metadata).map_err(map_metadata)?;
-    let mel = super::runtime_contract::parse_mimo_mel_metadata(metadata).map_err(map_metadata)?;
-    let audiotok =
-        super::runtime_contract::parse_mimo_audiotok_metadata(metadata).map_err(map_metadata)?;
-    let inlocal =
-        super::runtime_contract::parse_mimo_inlocal_metadata(metadata).map_err(map_metadata)?;
-    let special =
-        super::runtime_contract::parse_mimo_special_tokens(metadata).map_err(map_metadata)?;
+    let llm = super::runtime_contract::parse_mimo_llm_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let mel = super::runtime_contract::parse_mimo_mel_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let audiotok = super::runtime_contract::parse_mimo_audiotok_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let inlocal = super::runtime_contract::parse_mimo_inlocal_metadata(metadata)
+        .map_err(planning::metadata_error(family))?;
+    let special = super::runtime_contract::parse_mimo_special_tokens(metadata)
+        .map_err(planning::metadata_error(family))?;
     let tokenizer = super::tokenizer::MimoAsrTokenizer::from_gguf_metadata(metadata, special)
-        .map_err(
-            |error| GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            },
-        )?;
-    let prompt =
-        super::decode_prompt::build_mimo_asr_decode_prompt(&tokenizer, 1).map_err(|error| {
-            GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-                family,
-                reason: error.to_string(),
-            }
-        })?;
-    let fixed_prompt_tokens = prompt.token_ids.len().checked_sub(1).ok_or_else(|| {
-        GgmlAsrDecoderStatePlanningError::PromptTokenCountUnavailable {
-            family,
-            reason: "dummy audio span was absent from the tokenized prompt".to_string(),
-        }
-    })?;
-    let geometry = mimo_asr_kv_geometry(&llm);
-    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
-        input.backend,
-        geometry.head_dim,
-    )
-    .to_spec();
-    crate::capacity::topology::DecoderStatePlan::build(
+        .map_err(planning::prompt_error(family))?;
+    let prompt = super::decode_prompt::build_mimo_asr_decode_prompt(&tokenizer, 1)
+        .map_err(planning::prompt_error(family))?;
+    let fixed_prompt_tokens =
+        planning::fixed_prompt_tokens(family, prompt.token_ids.len(), "audio")?;
+    let spec = input.qwen_kv_spec(mimo_asr_kv_geometry(&llm));
+    input.build_plan(
+        family,
         &MimoAsrDecoderStateTopology::new(llm, mel, audiotok, inlocal, fixed_prompt_tokens, spec),
-        input.invocation,
-        input.envelope,
     )
-    .map_err(|source| GgmlAsrDecoderStatePlanningError::Topology { family, source })
 }
 
 /// The backbone KV geometry the loaded pack advertises.
@@ -221,10 +191,7 @@ impl DecoderStateTopology for MimoAsrDecoderStateTopology {
         &self,
         scope: DecoderStateDemandScope<InvocationShapeInput, InvocationEnvelope>,
     ) -> Result<Vec<StateDemand>, TopologyError> {
-        let invocation = match scope {
-            DecoderStateDemandScope::ExactInvocation(invocation) => invocation,
-            DecoderStateDemandScope::StableEnvelope(envelope) => envelope.maximum_invocation(),
-        };
+        let invocation = planning::invocation(scope);
         let duration_numerator = u128::try_from(invocation.samples())
             .ok()
             .and_then(|samples| samples.checked_mul(1_000))
@@ -259,22 +226,15 @@ impl DecoderStateTopology for MimoAsrDecoderStateTopology {
                 operation: "mimo-asr prompt positions",
             },
         )?;
-        let positions = causal_prefix_positions_with_context_cap(
+        planning::causal_self_kv(
             MIMO_ASR_SELF_KV_STATE_ID,
             prompt_positions,
             MIMO_ASR_MAX_GENERATED_TOKENS,
             self.llm.max_positions,
-        )?;
-        Ok(vec![StateDemand::from_llm_kv_geometry(
-            MIMO_ASR_SELF_KV_STATE_ID,
-            StateKind::SelfAttentionKv,
-            positions,
-            self.llm.max_positions,
             mimo_asr_kv_geometry(&self.llm),
             self.kv_spec,
-            invocation.sequences().get() as usize,
-            PositionBoundProof::Exact,
-        )?])
+            invocation,
+        )
     }
 }
 
