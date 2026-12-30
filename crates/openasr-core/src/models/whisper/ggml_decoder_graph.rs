@@ -28,14 +28,11 @@ use crate::nn::decoder::{
 };
 use crate::nn::half::f32_to_f16_bits;
 
+#[cfg(test)]
+use super::execution_policy::whisper_decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env as decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env;
 use super::execution_policy::{
     whisper_decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled as decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled,
     whisper_decoder_persistent_cross_cache_f16_upload_enabled as decoder_persistent_cross_cache_f16_upload_enabled,
-};
-#[cfg(test)]
-use super::execution_policy::{
-    whisper_decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env as decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env,
-    whisper_decoder_persistent_cross_cache_f16_upload_enabled_with_env as decoder_persistent_cross_cache_f16_upload_enabled_with_env,
 };
 use super::graph_config::whisper_runtime_graph_config;
 
@@ -5825,39 +5822,6 @@ mod tests {
     fn default_cpu_f32_rhs_policy_disables_for_off_modes() {
         for value in [Some("off"), Some("none"), Some("0"), Some(" OFF ")] {
             assert!(!decoder_persistent_cross_cache_default_f32_rhs_on_cpu_enabled_with_env(value));
-        }
-    }
-
-    #[test]
-    fn persistent_cross_cache_f16_upload_default_enables_cpu_and_pure_f16_metal() {
-        assert!(decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-            None, None, true
-        ));
-        assert!(decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-            None, None, true
-        ));
-        assert!(!decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-            None, None, false
-        ));
-    }
-
-    #[test]
-    fn persistent_cross_cache_f16_upload_env_overrides_default() {
-        for value in [
-            Some("1"),
-            Some("true"),
-            Some("TRUE"),
-            Some("yes"),
-            Some("on"),
-        ] {
-            assert!(decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-                None, value, false
-            ));
-            assert!(!decoder_persistent_cross_cache_f16_upload_enabled_with_env(
-                value,
-                Some("1"),
-                true
-            ));
         }
     }
 

@@ -36,8 +36,6 @@ const S2T_CONV_STRIDE: usize = 2;
 const S2T_CONV_PADDING: usize = 2;
 const S2T_ENCODER_GRAPH_NODES_PER_LAYER: usize = 128;
 const S2T_ENCODER_GRAPH_FIXED_NODES: usize = 512;
-const S2T_DISABLE_ENCODER_FLASH_ATTN_ENV: &str = "OPENASR_S2T_GGML_DISABLE_ENCODER_FLASH_ATTN";
-
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum S2tEncoderError {
     #[error("s2t encoder error: {reason}")]
@@ -117,10 +115,6 @@ pub(crate) fn s2t_encoder_frame_count(n_mel_frames: usize, kernel: usize) -> Opt
     }
     let t2 = s2t_conv1d_output_len(t1, kernel, S2T_CONV_STRIDE, S2T_CONV_PADDING)?;
     (t2 > 0).then_some(t2)
-}
-
-fn s2t_encoder_flash_attention_enabled() -> bool {
-    std::env::var_os(S2T_DISABLE_ENCODER_FLASH_ATTN_ENV).is_none()
 }
 
 impl S2tEncoderGraphRuntime {
@@ -360,14 +354,13 @@ impl S2tEncoderGraphRuntime {
             .add(scaled, position_embeddings)
             .map_err(build_err("add(position_embeddings)"))?;
 
-        let use_flash_attention = s2t_encoder_flash_attention_enabled();
         let transformer_config = TransformerEncoderConfig {
             head_dim: metadata.head_dim,
             attention_heads: metadata.encoder_n_heads,
             token_count: t2,
             layer_norm_epsilon: S2T_LAYER_NORM_EPSILON,
             ffn_activation: FeedForwardActivation::Relu,
-            use_flash_attention,
+            use_flash_attention: true,
         };
         let mut layer0_tap = None;
         let mut layer11_tap = None;

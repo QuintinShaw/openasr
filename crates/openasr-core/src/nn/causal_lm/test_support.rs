@@ -3,10 +3,7 @@ use super::compile::{
     allocate_fused_logits_head_tensors, projection_values_for_ggml,
     qwen_llm_weight_arena_context_bytes, upload_fused_logits_head_weights,
 };
-use super::config::{
-    qwen_llm_native_gqa_default_for_backend, qwen_llm_native_gqa_enabled,
-    qwen_llm_resolve_use_native_gqa,
-};
+use super::config::qwen_llm_resolve_use_native_gqa;
 use super::kv_seed::{
     qwen_batched_seed_written_prefix_lengths, seed_qwen_batched_resident_kv_arena,
     seed_qwen_batched_resident_kv_slot,
@@ -26,16 +23,14 @@ use super::{
     QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
     QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
     even_prefill_chunk_len, quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
-    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
-    qwen_llm_graph_context_bytes, qwen_llm_stack_config, qwen_llm_uses_resident_kv_graph,
-    resolve_qwen_family_production_kv_cache_policy,
+    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_graph_context_bytes, qwen_llm_stack_config,
+    qwen_llm_uses_resident_kv_graph, resolve_qwen_family_production_kv_cache_policy,
 };
 use crate::GgmlRuntimeSource;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlDecodeOutputPlan,
-    GgmlFlashAttentionPrecision, GgmlNativeGqaCapability, GgmlRopeExtParams, GgmlStaticTensor,
-    GgmlStaticTensorArena, GgufTensorDataReadError, GgufTensorDataReader,
-    ResolvedFamilyRuntimeInput,
+    GgmlFlashAttentionPrecision, GgmlRopeExtParams, GgmlStaticTensor, GgmlStaticTensorArena,
+    GgufTensorDataReadError, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
 };
 use crate::models::tensor_binding::render_shape;
 use crate::nn::decoder::{
@@ -845,7 +840,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         };
         // Shared production policy for every family that builds this executor
         // (qwen/mimo/firered2/moss/serve-batch). Discrete GPU and the
-        // OPENASR_QWEN_KV_CACHE_F32 opt-out stay on Default.
+        // unsupported geometries stay on Default.
         let policy = resolve_qwen_family_production_kv_cache_policy(
             executor.runner.backend_kind(),
             executor.dims.head_dim,

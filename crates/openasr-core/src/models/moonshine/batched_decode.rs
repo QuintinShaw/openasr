@@ -820,7 +820,7 @@ mod tests {
             ),
             runtime_preflight,
             backend,
-            graph_config: super::super::graph_config::moonshine_decoder_graph_config(backend, None),
+            graph_config: super::super::graph_config::moonshine_decoder_graph_config(backend),
             lane: crate::models::native_execution_services::ExecutionLaneKey::unscoped_for_backend(
                 backend,
             ),
@@ -865,7 +865,6 @@ mod tests {
         let encoder_output_1 = sample_encoder_output(metadata, 0.25, 32);
         let runtime_config = super::super::graph_config::moonshine_decoder_graph_config(
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            None,
         );
         assert!(
             runtime_config.backend == GgmlCpuGraphBackend::Cpu || !runtime_config.use_scheduler,
@@ -934,7 +933,6 @@ mod tests {
         let metadata = prepared_runtime.metadata;
         let runtime_config = super::super::graph_config::moonshine_decoder_graph_config(
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            None,
         );
         assert!(
             runtime_config.backend == GgmlCpuGraphBackend::Cpu || !runtime_config.use_scheduler,
@@ -1091,7 +1089,6 @@ mod tests {
         let metadata = prepared_runtime.metadata;
         let runtime_config = super::super::graph_config::moonshine_decoder_graph_config(
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            None,
         );
         assert!(
             runtime_config.backend == GgmlCpuGraphBackend::Cpu || !runtime_config.use_scheduler,
@@ -1203,7 +1200,6 @@ mod tests {
         let metadata = prepared_runtime.metadata;
         let runtime_config = super::super::graph_config::moonshine_decoder_graph_config(
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            None,
         );
         assert!(
             runtime_config.backend == GgmlCpuGraphBackend::Cpu || !runtime_config.use_scheduler,
@@ -1303,7 +1299,6 @@ mod tests {
         let metadata = prepared_runtime.metadata;
         let runtime_config = super::super::graph_config::moonshine_decoder_graph_config(
             crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-            None,
         );
         assert!(
             runtime_config.backend == GgmlCpuGraphBackend::Cpu || !runtime_config.use_scheduler,

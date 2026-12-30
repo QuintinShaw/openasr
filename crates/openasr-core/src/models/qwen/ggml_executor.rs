@@ -35,8 +35,8 @@ use crate::device::execution_policy::ExecutionPlacement;
 use crate::device::execution_route::ExecutionProvider;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
-    GgmlNativeGqaCapability, RequestBackendPreference, ResolvedFamilyRuntimeInput,
-    env_toggle_with_raw, env_var_truthy, request_backend_override,
+    GgmlNativeGqaCapability, RequestBackendPreference, ResolvedFamilyRuntimeInput, env_var_truthy,
+    request_backend_override,
 };
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, build_builtin_seq2seq_decode_policy_config,
@@ -72,8 +72,7 @@ use crate::nn::causal_lm::{
     Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor,
     Qwen3AsrPromptTokenInput, QwenQkvExecutionMode,
     build_qwen3_prompt_embeddings_with_audio_positions, qwen_decoder_graph_config,
-    qwen_host_kv_mode_for_resolved_runtime, qwen_llm_effective_native_gqa_capability,
-    qwen_runtime_graph_config,
+    qwen_host_kv_mode_for_resolved_runtime, qwen_runtime_graph_config,
 };
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -92,8 +91,6 @@ const QWEN3_STREAMING_EXECUTOR_ID: &str = "qwen3-asr-ggml-snapshot-streaming-exe
 const QWEN3_RUNTIME_ACTOR_MAX_IDLE_ENTRIES: usize = 4;
 const QWEN3_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
 const QWEN3_DECODE_PROFILE_ENV: &str = "OPENASR_QWEN_DECODE_PROFILE";
-const QWEN3_GPU_SPLIT_LOADED_QKV_ENV: &str = "OPENASR_QWEN_GPU_SPLIT_LOADED_QKV";
-
 type Qwen3AsrAudioEncoderRuntimeCacheKey = (PackContentKey, ExecutionLaneKey);
 type Qwen3AsrDecoderRuntimeCacheKey = (
     PackContentKey,
@@ -364,8 +361,6 @@ pub(crate) fn qwen_serial_decoder_runtime(
     batch: ServeBatchPolicy,
     tensor_types: impl Iterator<Item = i32>,
 ) -> ResolvedFamilyRuntimeInput {
-    // Preserve the host-F32 opt-out: the legacy resident fallback is F16,
-    // not an equivalent representation of the requested prefix.
     let eligible = match family {
         QWEN3_ASR_GGML_ADAPTER_ID => qwen_cpu_session(runtime.backend(), model_id),
         crate::arch::FUNASR_NANO_GGML_ADAPTER_ID => {
@@ -376,11 +371,7 @@ pub(crate) fn qwen_serial_decoder_runtime(
         }
         _ => false,
     };
-    if eligible
-        && !batch.enabled()
-        && qwen_llm_effective_native_gqa_capability(runtime.native_gqa_capability()).is_validated()
-        && !env_var_truthy(crate::nn::decoder::OPENASR_QWEN_KV_CACHE_F32_ENV)
-    {
+    if eligible && !batch.enabled() && runtime.native_gqa_capability().is_validated() {
         runtime.for_serial_cpu_resident_kv()
     } else {
         runtime
@@ -408,21 +399,16 @@ fn qwen_cpu_prefill_width(split_loaded: bool, default: usize) -> usize {
 
 fn qwen_qkv_execution_mode(
     split_eligible: bool,
-    split_loaded_requested: bool,
     native_gqa: GgmlNativeGqaCapability,
 ) -> QwenQkvExecutionMode {
     // Split-loaded QKV requires native GQA. HIP's native GQA
     // broadcast is fail-closed, so a unified HIP owner must keep the unfused
     // arena path rather than inherit the CUDA packing.
-    if split_eligible && split_loaded_requested && native_gqa.is_validated() {
+    if split_eligible && native_gqa.is_validated() {
         QwenQkvExecutionMode::SplitLoaded
     } else {
         QwenQkvExecutionMode::FusedArena
     }
-}
-
-fn qwen_split_loaded_qkv_enabled_with_env(raw: Option<&str>) -> bool {
-    env_toggle_with_raw(None, raw, true)
 }
 
 fn validate_unified_runtime_owner_state(
@@ -889,9 +875,7 @@ impl Qwen3AsrGgmlExecutor {
         // thread-local override + env.
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
-        let native_gqa = qwen_llm_effective_native_gqa_capability(
-            request.resolved_runtime.native_gqa_capability(),
-        );
+        let native_gqa = request.resolved_runtime.native_gqa_capability();
         // Batch collection must not mix distinct runtime paths.
         let runtime_cache_path = canonical_runtime_cache_path(runtime_source.path());
         let native_logits_runtime = prepared_runtime.logits_head.supports_native_runtime();
@@ -925,11 +909,6 @@ impl Qwen3AsrGgmlExecutor {
             );
         let qkv_execution_mode = qwen_qkv_execution_mode(
             (unified_runtime_enabled && !cpu_session) || split_rumble || split_cpu,
-            qwen_split_loaded_qkv_enabled_with_env(
-                std::env::var(QWEN3_GPU_SPLIT_LOADED_QKV_ENV)
-                    .ok()
-                    .as_deref(),
-            ),
             native_gqa,
         );
         let unified_runtime = if unified_runtime_enabled {
@@ -2671,19 +2650,15 @@ mod tests {
             );
             assert!(!enabled);
             assert_eq!(
-                qwen_qkv_execution_mode(enabled, true, GgmlNativeGqaCapability::Validated),
+                qwen_qkv_execution_mode(enabled, GgmlNativeGqaCapability::Validated),
                 QwenQkvExecutionMode::FusedArena
             );
             assert_eq!(
-                qwen_qkv_execution_mode(true, false, GgmlNativeGqaCapability::Validated),
-                QwenQkvExecutionMode::FusedArena
-            );
-            assert_eq!(
-                qwen_qkv_execution_mode(true, true, GgmlNativeGqaCapability::Validated),
+                qwen_qkv_execution_mode(true, GgmlNativeGqaCapability::Validated),
                 QwenQkvExecutionMode::SplitLoaded
             );
             assert_eq!(
-                qwen_qkv_execution_mode(true, true, GgmlNativeGqaCapability::Unsupported),
+                qwen_qkv_execution_mode(true, GgmlNativeGqaCapability::Unsupported),
                 QwenQkvExecutionMode::FusedArena
             );
         }
@@ -2708,7 +2683,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            qwen_qkv_execution_mode(false, true, GgmlNativeGqaCapability::Validated),
+            qwen_qkv_execution_mode(false, GgmlNativeGqaCapability::Validated),
             QwenQkvExecutionMode::FusedArena
         );
     }
@@ -2831,18 +2806,6 @@ mod tests {
             reuse_mode: GgmlDecodeReuseMode::FreshGraph,
         };
         assert_ne!(fused, split);
-    }
-
-    #[test]
-    fn split_loaded_qkv_defaults_on_and_allows_explicit_opt_out() {
-        assert!(qwen_split_loaded_qkv_enabled_with_env(None));
-        for raw in ["1", "true", "yes", "on"] {
-            assert!(qwen_split_loaded_qkv_enabled_with_env(Some(raw)));
-        }
-        for raw in ["0", "false", "no", "off"] {
-            assert!(!qwen_split_loaded_qkv_enabled_with_env(Some(raw)));
-        }
-        assert!(qwen_split_loaded_qkv_enabled_with_env(Some("invalid")));
     }
 
     #[test]
@@ -3024,32 +2987,6 @@ mod tests {
                 cpu
             );
         }
-    }
-
-    #[test]
-    fn cpu_host_precision_opt_out_preserves_the_provider_plan() {
-        let cpu = ResolvedFamilyRuntimeInput::resolve(
-            Some(RequestBackendPreference::CpuOnly),
-            crate::ggml_runtime::AutoGpuPolicy::AllBackends,
-        );
-        crate::test_process_env::with_test_process_env(
-            [(
-                crate::nn::decoder::OPENASR_QWEN_KV_CACHE_F32_ENV,
-                Some("1".into()),
-            )],
-            || {
-                assert_eq!(
-                    qwen_serial_decoder_runtime(
-                        cpu,
-                        QWEN3_ASR_GGML_ADAPTER_ID,
-                        Some("qwen3-asr-0.6b"),
-                        ServeBatchPolicy::serial(),
-                        std::iter::empty()
-                    ),
-                    cpu
-                )
-            },
-        );
     }
 
     #[test]

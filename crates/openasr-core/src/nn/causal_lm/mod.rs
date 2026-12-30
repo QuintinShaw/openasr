@@ -32,8 +32,8 @@ pub(crate) use compile::{
 };
 pub(crate) use config::{
     qwen_decoder_graph_config, qwen_host_kv_mode_for_resolved_runtime,
-    qwen_llm_effective_native_gqa_capability, qwen_llm_uses_resident_kv_graph,
-    qwen_runtime_graph_config, resolve_qwen_family_production_kv_cache_policy,
+    qwen_llm_uses_resident_kv_graph, qwen_runtime_graph_config,
+    resolve_qwen_family_production_kv_cache_policy,
 };
 pub(crate) use contract::{
     QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,

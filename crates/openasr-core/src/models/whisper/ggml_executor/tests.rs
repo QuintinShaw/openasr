@@ -219,7 +219,7 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
         tensor_storage_bytes: Some(2 * 1024 * 1024 * 1024),
     };
     let vulkan = exactly_addressable_preference(ExecutionProvider::Vulkan);
-    assert!(whisper_unified_runtime_enabled_with_override(
+    assert!(whisper_unified_runtime_policy(
         GgmlCpuGraphBackend::Gpu,
         Some(&vulkan),
         Some(ExecutionPlacement::FullDevice),
@@ -227,13 +227,11 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
         direct_gpu,
         medium_geometry,
         false,
-        None,
-        None,
     ));
     let cuda = exactly_addressable_preference(ExecutionProvider::Cuda);
     let hip = exactly_addressable_preference(ExecutionProvider::Hip);
     for capture_gpu in [&cuda, &hip] {
-        assert!(!whisper_unified_runtime_enabled_with_override(
+        assert!(!whisper_unified_runtime_policy(
             GgmlCpuGraphBackend::Gpu,
             Some(capture_gpu),
             Some(ExecutionPlacement::FullDevice),
@@ -241,10 +239,8 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
             direct_gpu,
             medium_geometry,
             false,
-            None,
-            None,
         ));
-        assert!(whisper_unified_runtime_enabled_with_override(
+        assert!(whisper_unified_runtime_policy(
             GgmlCpuGraphBackend::Gpu,
             Some(capture_gpu),
             Some(ExecutionPlacement::FullDevice),
@@ -252,10 +248,8 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
             direct_gpu,
             medium_geometry,
             true,
-            None,
-            None,
         ));
-        assert!(whisper_unified_runtime_enabled_with_override(
+        assert!(whisper_unified_runtime_policy(
             GgmlCpuGraphBackend::Gpu,
             Some(capture_gpu),
             Some(ExecutionPlacement::FullDevice),
@@ -263,32 +257,8 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
             direct_gpu,
             large_geometry,
             false,
-            None,
-            None,
-        ));
-        assert!(whisper_unified_runtime_enabled_with_override(
-            GgmlCpuGraphBackend::Gpu,
-            Some(capture_gpu),
-            Some(ExecutionPlacement::FullDevice),
-            direct_gpu,
-            direct_gpu,
-            medium_geometry,
-            false,
-            None,
-            Some("1"),
         ));
     }
-    assert!(!whisper_unified_runtime_enabled_with_override(
-        GgmlCpuGraphBackend::Gpu,
-        Some(&vulkan),
-        Some(ExecutionPlacement::FullDevice),
-        direct_gpu,
-        direct_gpu,
-        medium_geometry,
-        false,
-        Some("1"),
-        None,
-    ));
     for provider in [
         ExecutionProvider::Cpu,
         ExecutionProvider::Metal,
@@ -296,7 +266,7 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
         ExecutionProvider::Unknown,
     ] {
         let preference = exactly_addressable_preference(provider);
-        assert!(!whisper_unified_runtime_enabled_with_override(
+        assert!(!whisper_unified_runtime_policy(
             GgmlCpuGraphBackend::Gpu,
             Some(&preference),
             Some(ExecutionPlacement::FullDevice),
@@ -304,15 +274,13 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
             direct_gpu,
             large_geometry,
             true,
-            None,
-            None,
         ));
     }
     let scheduled_gpu = GgmlCpuGraphConfig {
         use_scheduler: true,
         ..direct_gpu
     };
-    assert!(!whisper_unified_runtime_enabled_with_override(
+    assert!(!whisper_unified_runtime_policy(
         GgmlCpuGraphBackend::Gpu,
         Some(&exactly_addressable_preference(ExecutionProvider::Cuda)),
         Some(ExecutionPlacement::FullDevice),
@@ -320,8 +288,6 @@ fn unified_gpu_owner_is_limited_to_exact_direct_cuda_hip_vulkan_full_device() {
         scheduled_gpu,
         large_geometry,
         true,
-        None,
-        None,
     ));
 }
 
@@ -346,7 +312,7 @@ fn loaded_f16_views_require_a_matching_cpu_or_direct_metal_route_and_float_pack(
         (cpu, &cpu_pref, ExecutionPlacement::CpuOnly),
         (metal, &metal_pref, ExecutionPlacement::FullDevice),
     ] {
-        let mode = |pref, place, enc, dec, types: &[i32], disable| {
+        let mode = |pref, place, enc, dec, types: &[i32]| {
             whisper_loaded_f16_weight_mode(
                 config.backend,
                 pref,
@@ -354,36 +320,34 @@ fn loaded_f16_views_require_a_matching_cpu_or_direct_metal_route_and_float_pack(
                 enc,
                 dec,
                 types.iter().copied(),
-                disable,
             )
         };
         let pref = Some(preference);
         let place = Some(placement);
-        assert_eq!(mode(pref, place, config, config, &float, None), LoadedView);
+        assert_eq!(mode(pref, place, config, config, &float), LoadedView);
         for types in [
             &[][..],
             &[GGML_TYPE_F32],
             &[GGML_TYPE_F16, GGML_TYPE_Q8_0],
             &[GGML_TYPE_F16, -1],
         ] {
-            assert_eq!(mode(pref, place, config, config, types, None), ArenaCopy);
+            assert_eq!(mode(pref, place, config, config, types), ArenaCopy);
         }
         let other = if config.backend == cpu.backend {
             metal
         } else {
             cpu
         };
-        assert_eq!(mode(pref, place, other, config, &float, None), ArenaCopy);
-        assert_eq!(mode(pref, place, config, other, &float, None), ArenaCopy);
-        assert_eq!(mode(None, place, config, config, &float, None), ArenaCopy);
+        assert_eq!(mode(pref, place, other, config, &float), ArenaCopy);
+        assert_eq!(mode(pref, place, config, other, &float), ArenaCopy);
+        assert_eq!(mode(None, place, config, config, &float), ArenaCopy);
         assert_eq!(
             mode(
                 pref,
                 Some(ExecutionPlacement::Hybrid),
                 config,
                 config,
-                &float,
-                None
+                &float
             ),
             ArenaCopy
         );
@@ -392,20 +356,13 @@ fn loaded_f16_views_require_a_matching_cpu_or_direct_metal_route_and_float_pack(
         } else {
             &cpu_pref
         };
-        assert_eq!(
-            mode(Some(wrong), place, config, config, &float, None),
-            ArenaCopy
-        );
+        assert_eq!(mode(Some(wrong), place, config, config, &float), ArenaCopy);
     }
     let scheduled = GgmlCpuGraphConfig {
         use_scheduler: true,
         ..metal
     };
-    for (encoder, decoder, disable) in [
-        (scheduled, metal, None),
-        (metal, scheduled, None),
-        (metal, metal, Some("1")),
-    ] {
+    for (encoder, decoder) in [(scheduled, metal), (metal, scheduled)] {
         assert_eq!(
             whisper_loaded_f16_weight_mode(
                 metal.backend,
@@ -414,7 +371,6 @@ fn loaded_f16_views_require_a_matching_cpu_or_direct_metal_route_and_float_pack(
                 encoder,
                 decoder,
                 float.into_iter(),
-                disable,
             ),
             ArenaCopy
         );
@@ -442,21 +398,8 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
                 direct_gpu,
                 direct_gpu,
                 std::iter::empty(),
-                None,
             ),
             WhisperLoadedF16WeightMode::LoadedView
-        );
-        assert_eq!(
-            whisper_loaded_f16_weight_mode(
-                GgmlCpuGraphBackend::Gpu,
-                Some(&preference),
-                Some(ExecutionPlacement::FullDevice),
-                direct_gpu,
-                direct_gpu,
-                std::iter::empty(),
-                Some("1"),
-            ),
-            WhisperLoadedF16WeightMode::ArenaCopy
         );
     }
     for provider in [
@@ -474,7 +417,6 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
                 direct_gpu,
                 direct_gpu,
                 std::iter::empty(),
-                None,
             ),
             WhisperLoadedF16WeightMode::ArenaCopy
         );
@@ -491,7 +433,6 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
             scheduled_gpu,
             direct_gpu,
             std::iter::empty(),
-            None,
         ),
         WhisperLoadedF16WeightMode::ArenaCopy
     );
@@ -503,7 +444,6 @@ fn gpu_loaded_f16_views_require_exact_direct_cuda_hip_vulkan_full_device() {
             direct_gpu,
             direct_gpu,
             std::iter::empty(),
-            None,
         ),
         WhisperLoadedF16WeightMode::ArenaCopy
     );
@@ -1878,20 +1818,16 @@ fn diarization_forced_word_anchors_keep_whisper_decode_path_identical() {
         WhisperWordTimestampMode::CrossAttention
     );
 
-    for cross_flash_enabled in [false, true] {
-        // Diarize-forced anchors: decoder flags byte-identical to a plain run.
-        assert_eq!(
-            whisper_decoder_cross_attention_flags(cross_flash_enabled, &diarize_forced),
-            whisper_decoder_cross_attention_flags(cross_flash_enabled, &plain),
-            "diarize-forced word anchors must not alter the decode path (cross_flash_enabled={cross_flash_enabled})"
-        );
-        // User-requested word timestamps keep the higher-fidelity
-        // cross-attention behavior: collection on, cross flash attention off.
-        assert_eq!(
-            whisper_decoder_cross_attention_flags(cross_flash_enabled, &user_requested),
-            (false, true)
-        );
-    }
+    // Diarization-forced anchors share the plain path. Explicit word timestamps
+    // collect cross-attention and therefore disable cross flash attention.
+    assert_eq!(
+        whisper_decoder_cross_attention_flags(&diarize_forced),
+        whisper_decoder_cross_attention_flags(&plain)
+    );
+    assert_eq!(
+        whisper_decoder_cross_attention_flags(&user_requested),
+        (false, true)
+    );
 }
 
 #[test]

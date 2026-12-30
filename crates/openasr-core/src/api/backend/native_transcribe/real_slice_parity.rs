@@ -1,73 +1,26 @@
-//! Real-pack checks for offline file windows and the concurrent long-audio slice
-//! pipeline (P1): decoding the SAME recording with the pipeline width forced to
-//! 1 (serial), forced to 4 (concurrent), and left to the carry-gated default
-//! (env unset, serial) must produce a
-//! byte-identical transcript.
-//!
-//! Isolating the concurrency variable: the production serial path threads a
-//! cross-slice prompt carry between slices, while the concurrent path is
-//! carry-light (it drops that carry). Comparing "serial + carry" against
-//! "concurrent + no carry" would confound concurrency with the carry
-//! difference. This test therefore disables prompt carry on BOTH runs (via
-//! request-level [`LongFormOptions::carry_prompt_across_slices`] = false), so
-//! the ONLY thing that differs between the width-1 and width-4 runs is
-//! concurrency. Byte-identical output is then evidence that concurrent ggml
-//! decoding does not change the transcript.
-//!
-//! Backend: CPU (deterministic greedy decode) so a run-to-run diff cannot come
-//! from GPU nondeterminism. Model: the real moonshine-tiny q8_0 pack -- a
-//! `SharedWindow` family, so a ~69s recording genuinely slices into several
-//! chunks and the width-4 path engages.
-//!
-//! Loud-fail prerequisites (never a silent skip; `#[ignore]` is the opt-in):
-//! - moonshine-tiny q8_0 pack at `~/.openasr/models/moonshine-tiny/q8_0/...`
-//!   or pointed to by `OPENASR_SLICE_PIPELINE_REAL_PACK`;
-//! - `fixtures/longform_en_zh.wav` checked in (a ~69s recording).
+//! Real-pack parity for typed serial and concurrent slice widths, plus file windows.
+//! Carry is disabled on both slice runs so concurrency is the sole variable.
+//! Set OPENASR_SLICE_PIPELINE_REAL_PACK to an isolated Moonshine Tiny Q8_0 pack.
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use openasr_core::{
+use crate::{
     BackendError, ExecutionTarget, LongFormMode, LongFormOptions, NativeBackend,
     NativeBackendBatch, NativeExecutionServices, RequestSource, TranscriptionBackend,
     TranscriptionRequest,
 };
 
-/// The pipeline width is read from a process-global env var, so the two runs
-/// must not race each other or any other test mutating it.
-static PIPELINE_WIDTH_ENV_LOCK: Mutex<()> = Mutex::new(());
-
 const MODEL_ID: &str = "moonshine-tiny";
 const REAL_PACK_ENV: &str = "OPENASR_SLICE_PIPELINE_REAL_PACK";
-const PACK_HOME_RELATIVE_PATH: &str =
-    ".openasr/models/moonshine-tiny/q8_0/moonshine-tiny-q8_0.oasr";
-const SLICE_PIPELINE_WIDTH_ENV: &str = "OPENASR_SLICE_PIPELINE_WIDTH";
-
 fn resolve_real_pack() -> PathBuf {
-    if let Some(value) = std::env::var_os(REAL_PACK_ENV) {
-        let path = PathBuf::from(value);
-        assert!(
-            path.is_file(),
-            "{REAL_PACK_ENV} must point to an existing moonshine .oasr pack: {}",
-            path.display()
-        );
-        return path;
-    }
-    let home = std::env::var_os("HOME")
+    let path = std::env::var_os(REAL_PACK_ENV)
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            panic!(
-                "slice-pipeline real-pack prerequisites missing: neither HOME nor {REAL_PACK_ENV} \
-             is set; #[ignore] is the opt-in, so this test must not silently skip"
-            )
+            panic!("{REAL_PACK_ENV} must point to an isolated Moonshine Tiny Q8_0 pack")
         });
-    let path = home.join(PACK_HOME_RELATIVE_PATH);
-    assert!(
-        path.is_file(),
-        "slice-pipeline real-pack prerequisites missing; install moonshine-tiny q8_0 (searched \
-         {}) or set {REAL_PACK_ENV}",
-        path.display()
-    );
+    assert!(path.is_file(), "no real pack at {}", path.display());
     path
 }
 
@@ -98,26 +51,18 @@ fn carry_light_multi_slice_options() -> LongFormOptions {
     }
 }
 
-/// `width` `Some(n)` pins `OPENASR_SLICE_PIPELINE_WIDTH=n`; `None` leaves the
-/// variable unset to exercise the default serial pipeline.
 fn transcribe_with_width(
     backend: &NativeBackend,
     pack: &Path,
     audio: &Path,
-    width: Option<usize>,
+    width: Option<NonZeroUsize>,
 ) -> String {
-    let _lock = PIPELINE_WIDTH_ENV_LOCK.lock().expect("pipeline width lock");
-    match width {
-        Some(width) => unsafe { std::env::set_var(SLICE_PIPELINE_WIDTH_ENV, width.to_string()) },
-        None => unsafe { std::env::remove_var(SLICE_PIPELINE_WIDTH_ENV) },
-    }
-    let result = backend.transcribe(
-        TranscriptionRequest::new(audio, MODEL_ID)
-            .with_model_pack_path(Some(pack.to_path_buf()))
-            .with_execution_target(Some(ExecutionTarget::Cpu))
-            .with_longform(Some(carry_light_multi_slice_options())),
-    );
-    unsafe { std::env::remove_var(SLICE_PIPELINE_WIDTH_ENV) };
+    let mut request = TranscriptionRequest::new(audio, MODEL_ID)
+        .with_model_pack_path(Some(pack.to_path_buf()))
+        .with_execution_target(Some(ExecutionTarget::Cpu))
+        .with_longform(Some(carry_light_multi_slice_options()));
+    request.test_slice_pipeline_width = width;
+    let result = backend.transcribe(request);
     result
         .unwrap_or_else(|error| {
             panic!("real native transcription failed at width {width:?}: {error}")
@@ -126,8 +71,7 @@ fn transcribe_with_width(
 }
 
 #[test]
-#[ignore = "real-pack P1 pipeline: needs moonshine-tiny q8_0 installed (~/.openasr) or \
-            OPENASR_SLICE_PIPELINE_REAL_PACK; runs the real ggml decode three times on \
+#[ignore = "real-pack P1 pipeline: needs OPENASR_SLICE_PIPELINE_REAL_PACK (Moonshine Tiny Q8_0); runs the real ggml decode three times on \
             fixtures/longform_en_zh.wav"]
 fn concurrent_width_matches_serial_width_byte_for_byte() {
     let pack = resolve_real_pack();
@@ -137,14 +81,14 @@ fn concurrent_width_matches_serial_width_byte_for_byte() {
     ));
 
     // Width 1: serial path, carry disabled -> carry-light serial reference.
-    let serial = transcribe_with_width(&backend, &pack, &audio, Some(1));
+    let serial = transcribe_with_width(&backend, &pack, &audio, NonZeroUsize::new(1));
     assert!(
         !serial.trim().is_empty(),
         "the ~69s recording must produce a non-empty transcript"
     );
 
     // Width 4: concurrent carry-light path over the SAME plan.
-    let concurrent = transcribe_with_width(&backend, &pack, &audio, Some(4));
+    let concurrent = transcribe_with_width(&backend, &pack, &audio, NonZeroUsize::new(4));
 
     assert_eq!(
         serial, concurrent,
@@ -164,8 +108,6 @@ fn concurrent_width_matches_serial_width_byte_for_byte() {
 #[test]
 #[ignore = "requires OPENASR_SLICE_PIPELINE_REAL_PACK (Moonshine Tiny Q8_0) and RAM for two lanes"]
 fn file_windows_preserve_order_and_tail_controls() {
-    let _lock = PIPELINE_WIDTH_ENV_LOCK.lock().expect("pipeline width lock");
-    assert!(std::env::var_os(SLICE_PIPELINE_WIDTH_ENV).is_none());
     let pack = resolve_real_pack();
     let backend = NativeBackend::new(Arc::new(
         NativeExecutionServices::for_local_process().expect("test execution services"),

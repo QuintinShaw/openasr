@@ -5115,73 +5115,6 @@ fn offline_windows_respect_the_ownership_budget() {
 }
 
 #[test]
-fn automatic_slice_concurrency_is_limited_to_discrete_gpu_providers() {
-    for provider in [
-        crate::ExecutionProvider::Cuda,
-        crate::ExecutionProvider::Hip,
-        crate::ExecutionProvider::Vulkan,
-    ] {
-        assert_eq!(slice_pipeline_default_provider_width(4, provider), 4);
-    }
-    for provider in [
-        crate::ExecutionProvider::Cpu,
-        crate::ExecutionProvider::Metal,
-        crate::ExecutionProvider::Accelerator,
-        crate::ExecutionProvider::Unknown,
-    ] {
-        assert_eq!(slice_pipeline_default_provider_width(4, provider), 1);
-    }
-}
-
-#[test]
-fn requested_width_default_is_gated_on_the_run_carry_state() {
-    // SAFETY: nextest runs each test in its own process, so mutating this
-    // process-global env var cannot race another test.
-    unsafe {
-        std::env::remove_var("OPENASR_SLICE_PIPELINE_WIDTH");
-    }
-    // Default is serial so longform peak RSS stays at one decoder+KV.
-    // Concurrent width is opt-in via OPENASR_SLICE_PIPELINE_WIDTH.
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-        1,
-        "carry-disabled run defaults to serial"
-    );
-    assert_eq!(
-        offline_capped_width(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-            8,
-            Some(64 << 30),
-            1 << 20,
-            0,
-        ),
-        1,
-    );
-    assert_eq!(
-        offline_capped_width(
-            slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-            8,
-            Some(1_200 << 20),
-            1 << 30,
-            512 << 20,
-        ),
-        1,
-    );
-    // Carry active: the concurrent path would drop the carry, so the
-    // default stays on the byte-identical serial + prompt-carry path.
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::Text, None),
-        1,
-        "text-carry run defaults to serial"
-    );
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
-        1,
-        "token-history-carry run defaults to serial"
-    );
-}
-
-#[test]
 fn file_worker_never_nests_a_slice_pipeline() {
     use crate::models::native_execution_services::{
         current_file_batch_width, install_activation_reservation_context,
@@ -5190,59 +5123,12 @@ fn file_worker_never_nests_a_slice_pipeline() {
     let guard =
         install_activation_reservation_context(Some(crate::ActivationReservationContext::files(8)));
     assert_eq!(current_file_batch_width(), Some(8));
-    for mode in [
-        LongformPromptCarryMode::Disabled,
-        LongformPromptCarryMode::Text,
-    ] {
-        assert_eq!(slice_pipeline_requested_width(mode, Some(8)), 1);
-    }
+    assert_eq!(
+        test_slice_pipeline_requested_width(std::num::NonZeroUsize::new(4), Some(8)),
+        1
+    );
     drop(guard);
     assert_eq!(current_file_batch_width(), None);
-}
-
-#[test]
-fn requested_width_env_overrides_both_directions_and_clamps() {
-    // Explicit widths override the carry-gated default in both directions:
-    // ">=2" forces the carry-light concurrent path onto a carry-active
-    // run, and "0"/"1" pin a carry-disabled run to serial.
-    for (value, expected) in [("0", 1), ("1", 1), ("2", 2), ("4", 2), ("9", 2)] {
-        // SAFETY: nextest runs each test in its own process, so mutating
-        // this process-global env var cannot race another test.
-        unsafe {
-            std::env::set_var("OPENASR_SLICE_PIPELINE_WIDTH", value);
-        }
-        for carry_mode in [
-            LongformPromptCarryMode::Disabled,
-            LongformPromptCarryMode::Text,
-            LongformPromptCarryMode::TokenHistory,
-        ] {
-            assert_eq!(
-                slice_pipeline_requested_width(carry_mode, Some(8)),
-                value.parse::<usize>().unwrap().clamp(1, 8),
-            );
-            assert_eq!(
-                slice_pipeline_requested_width(carry_mode, None),
-                expected,
-                "OPENASR_SLICE_PIPELINE_WIDTH={value} carry={carry_mode:?}"
-            );
-        }
-    }
-    // An unparseable value is not an explicit choice: fall back to the
-    // carry-gated default rather than guessing a width.
-    unsafe {
-        std::env::set_var("OPENASR_SLICE_PIPELINE_WIDTH", "junk");
-    }
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::Disabled, None),
-        1,
-    );
-    assert_eq!(
-        slice_pipeline_requested_width(LongformPromptCarryMode::TokenHistory, None),
-        1,
-    );
-    unsafe {
-        std::env::remove_var("OPENASR_SLICE_PIPELINE_WIDTH");
-    }
 }
 
 /// Deterministic executor for the concurrent-pipeline tests: echoes the

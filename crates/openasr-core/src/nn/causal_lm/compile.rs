@@ -1,4 +1,3 @@
-use super::config::qwen_llm_resolve_use_native_gqa_for_capability;
 use super::logits::Qwen3AsrLlmFusedLogitsHeadSpec;
 use super::plan::{
     ProjectionWeightPlan, QwenWholeDecoderLayerPlan, VectorWeightPlan, required_tensor_metadata,
@@ -795,9 +794,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let mut config = graph_config;
         config.graph_size = QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE;
         config.context_bytes = qwen_llm_graph_context_bytes();
-        let use_native_gqa = qwen_llm_resolve_use_native_gqa_for_capability(
-            resolved_runtime.native_gqa_capability(),
-        );
+        let use_native_gqa = resolved_runtime.native_gqa_capability().is_validated();
         let runner = GgmlCpuGraphRunner::new(config)?;
         let loaded = Some(runner.load_gguf_weight_context_from_preflight(preflight)?);
         let mut arena = runner

@@ -157,6 +157,21 @@ impl MossTdDecoderRuntime {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_kv_cache_policy(
+        mut self,
+        policy: Option<crate::nn::decoder::LlmKvCachePolicy>,
+    ) -> Result<Self, MossTdDecoderError> {
+        if let Some(policy) = policy {
+            self.whole_decoder
+                .set_kv_cache_policy(policy)
+                .map_err(|error| MossTdDecoderError::GraphFailed {
+                    reason: error.to_string(),
+                })?;
+        }
+        Ok(self)
+    }
+
     pub(crate) fn backend_label(&self) -> String {
         self.whole_decoder.backend_label()
     }

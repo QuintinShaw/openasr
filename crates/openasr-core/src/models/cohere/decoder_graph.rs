@@ -48,8 +48,6 @@ const COHERE_DECODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 /// (`cohere_encoder_graph_config_with_overrides`) -- comfortably above the
 /// realistic weight+KV tensor count for any decoder layer depth.
 const COHERE_DECODER_GRAPH_SIZE_FLOOR: usize = 16_384;
-const COHERE_DISABLE_INCREMENTAL_SELF_KV_ENV: &str = "OPENASR_COHERE_DISABLE_INCREMENTAL_SELF_KV";
-
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereCrossAttentionLayerCache {
@@ -1402,13 +1400,7 @@ impl CohereDecoderGraphRuntime {
                 ),
             });
         }
-        let use_incremental_self_kv =
-            std::env::var_os(COHERE_DISABLE_INCREMENTAL_SELF_KV_ENV).is_none();
-        let position_offset = if use_incremental_self_kv {
-            self.cached_positions
-        } else {
-            0
-        };
+        let position_offset = self.cached_positions;
         let single_token;
         let decode_tokens: &[u32] = if position_offset == 0 {
             decoder_tokens
@@ -1689,11 +1681,7 @@ impl CohereDecoderGraphRuntime {
             total_token_count,
             &output.logits,
         );
-        self.cached_positions = if use_incremental_self_kv {
-            total_token_count
-        } else {
-            0
-        };
+        self.cached_positions = total_token_count;
         Ok(output)
     }
 

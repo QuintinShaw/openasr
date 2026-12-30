@@ -388,6 +388,8 @@ pub(crate) struct MossTdGgmlExecutor {
     decoder_runtimes: Arc<MossTdDecoderRuntimePool>,
     unified_runtimes: Arc<MossTdUnifiedRuntimePool>,
     cpu: Arc<cpu::Cache>,
+    #[cfg(test)]
+    test_kv_cache_policy: Option<crate::nn::decoder::LlmKvCachePolicy>,
 }
 
 impl std::fmt::Debug for MossTdGgmlExecutor {
@@ -406,6 +408,8 @@ impl Default for MossTdGgmlExecutor {
             MOSS_TD_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY,
         );
         Self {
+            #[cfg(test)]
+            test_kv_cache_policy: None,
             cpu: Arc::new(cpu::Cache::new(limits)),
             prepared_runtimes: Arc::new(PreparedRuntimeCache::default()),
             encoder_runtimes: Arc::new(SessionPool::new("openasr-moss-td-encoder-owner", limits)),
@@ -1158,6 +1162,8 @@ impl MossTdGgmlExecutor {
         prepared: PreparedRuntimeHandle<MossTdPreparedRuntime>,
         resolved_runtime: ResolvedFamilyRuntimeInput,
     ) -> Result<MossTdDecoderRuntimeActor, MossTdExecutorError> {
+        #[cfg(test)]
+        let test_kv_cache_policy = self.test_kv_cache_policy;
         let backend = resolved_runtime.backend();
         let native_gqa = resolved_runtime.native_gqa_capability();
         let graph_config = moss_td_runtime_graph_config(backend);
@@ -1203,8 +1209,12 @@ impl MossTdGgmlExecutor {
                         Arc::clone(&prepared.token_embedding),
                         graph_config,
                         resolved_runtime,
-                    )
-                    .map_err(|error| MossTdExecutorError::DecoderFailed {
+                    );
+                    #[cfg(test)]
+                    let runtime = runtime.and_then(|runtime| {
+                        runtime.with_test_kv_cache_policy(test_kv_cache_policy)
+                    });
+                    let runtime = runtime.map_err(|error| MossTdExecutorError::DecoderFailed {
                         reason: error.to_string(),
                     })?;
                     let retained = runtime.resident_system_memory_bytes().map_err(|reason| {
@@ -1773,7 +1783,7 @@ mod tests {
     use crate::models::ggml_asr_executor::{GgmlAsrBackendPreference, GgmlAsrPreparedAudioView};
 
     use crate::api::backend::Segment;
-    use crate::nn::decoder::{LlmKvCachePolicy, OPENASR_QWEN_KV_CACHE_F32_ENV};
+    use crate::nn::decoder::LlmKvCachePolicy;
 
     use super::super::speaker_segments::parse_moss_td_speaker_segments;
     use super::*;
@@ -2205,6 +2215,7 @@ mod tests {
     /// executor) into the same structure the golden `[Sxx]`/`[t]` tags encode.
     fn transcribe_with_dev_pack_segments(
         wav_path: PathBuf,
+        reference_kv_policy: Option<LlmKvCachePolicy>,
         check_weights: impl FnOnce(&[crate::ggml_runtime::GgufTensorMetadata]),
     ) -> Option<Vec<Segment>> {
         let pack_path = dev_pack_path()?;
@@ -2257,9 +2268,14 @@ mod tests {
                 "test fixture",
             )),
         };
-        let executor = MossTdGgmlExecutor::default();
+        let executor = MossTdGgmlExecutor {
+            test_kv_cache_policy: reference_kv_policy,
+            ..MossTdGgmlExecutor::default()
+        };
         plan_test_request_decoder_state(&executor, &mut request);
-        let result = executor.execute_view(&request).expect("moss-td transcribe");
+        let result = executor
+            .execute_inner_with_runtime_mode(&request, reference_kv_policy.is_none())
+            .expect("moss-td transcribe");
         Some(result.transcription.segments)
     }
 
@@ -2467,56 +2483,33 @@ mod tests {
         assert!(!jfk_has_fp16_weights([(1, GGML_TYPE_F32)]));
     }
 
-    // The FP16 pack does not select KV precision. The original CPU reference
-    // predates Q8_0 KV. Set the process-wide switch before planning AND actor
-    // construction, without changing the environment of other tests.
-    fn jfk_segments_with_cpu_kv(policy: LlmKvCachePolicy) -> Option<Vec<Segment>> {
-        let force_f32 = policy == LlmKvCachePolicy::Default;
-        let setting = std::env::var_os(OPENASR_QWEN_KV_CACHE_F32_ENV);
-        if setting.as_deref() != force_f32.then(|| std::ffi::OsStr::new("1")) {
-            let thread = std::thread::current();
-            let name = thread.name().expect("named libtest case");
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--ignored", "--exact", name, "--nocapture"]);
-            if force_f32 {
-                child.env(OPENASR_QWEN_KV_CACHE_F32_ENV, "1");
-            } else {
-                child.env_remove(OPENASR_QWEN_KV_CACHE_F32_ENV);
-            }
-            let output = child.output().expect("run isolated MOSS CPU golden");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-            assert!(
-                output.status.success() && stdout.contains("test result: ok. 1 passed;"),
-                "{name} with {policy:?} KV did not pass: {stdout}"
+    // The F32 golden predates Q8 KV; choose its typed reference policy in the
+    // split decoder owner. The Q8 contrast runs the unchanged production policy.
+    fn jfk_segments_with_cpu_kv(policy: LlmKvCachePolicy) -> Vec<Segment> {
+        let reference_policy = (policy == LlmKvCachePolicy::Default).then_some(policy);
+        if reference_policy.is_none() {
+            assert_eq!(
+                crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
+                    GgmlCpuGraphBackend::Cpu,
+                    super::super::capacity::shipped_pack_decoder_fixture().head_dim,
+                ),
+                policy
             );
-            return None;
         }
-        assert_eq!(
-            crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
-                GgmlCpuGraphBackend::Cpu,
-                super::super::capacity::shipped_pack_decoder_fixture().head_dim,
-            ),
-            policy
-        );
-        Some(
-            transcribe_with_dev_pack_segments(dev_sample_path("jfk.wav"), |tensors| {
-                assert!(
-                    jfk_has_fp16_weights(tensors.iter().map(|t| (t.rank(), t.ggml_type))),
-                    "the MOSS JFK golden requires FP16 weights regardless of KV precision"
-                );
-            })
-            .expect("the MOSS CPU golden requires the FP16 pack and JFK fixture"),
-        )
+        transcribe_with_dev_pack_segments(dev_sample_path("jfk.wav"), reference_policy, |tensors| {
+            assert!(
+                jfk_has_fp16_weights(tensors.iter().map(|t| (t.rank(), t.ggml_type))),
+                "the MOSS JFK golden requires FP16 weights regardless of KV precision"
+            );
+        })
+        .expect("the MOSS CPU golden requires the FP16 pack and JFK fixture")
     }
 
     #[test]
     #[ignore = "requires a local real moss-transcribe-diarize-fp16.oasr pack and \
                 jfk.wav; runs the CPU reference baseline with F32 host KV"]
     fn golden_diff_end_to_end_transcribe_jfk_wav_speaker_segments() {
-        let Some(segments) = jfk_segments_with_cpu_kv(LlmKvCachePolicy::Default) else {
-            return;
-        };
+        let segments = jfk_segments_with_cpu_kv(LlmKvCachePolicy::Default);
         // Same three speaker turns the flat-text golden's `[Sxx]`/`[t]` tags
         // encode (see `golden_diff_end_to_end_transcribe_jfk_wav` and
         // `GOLDEN_JFK_TEXT`) -- this asserts the executor's real-pack
@@ -2532,9 +2525,7 @@ mod tests {
     #[test]
     #[ignore = "requires the public MOSS FP16 pack and jfk.wav; Linux x86_64 CPU production KV"]
     fn production_cpu_q8_kv_jfk_wav_speaker_segments() {
-        let Some(segments) = jfk_segments_with_cpu_kv(LlmKvCachePolicy::Q8_0) else {
-            return;
-        };
+        let segments = jfk_segments_with_cpu_kv(LlmKvCachePolicy::Q8_0);
         // Independent pre-change Linux CPU baseline, not a tolerance or an
         // adjustment to the F32 golden. Only two generated digits differ.
         let edges = [(0.28, 2.36), (3.22, 7.75), (8.12, 10.59)];
@@ -2555,7 +2546,7 @@ mod tests {
                 tmp/moss-td/samples/*.wav; runs the CPU reference baseline outside weight-free CI"]
     fn golden_diff_end_to_end_transcribe_en_zh_mixed_wav_speaker_segments() {
         let Some(segments) =
-            transcribe_with_dev_pack_segments(dev_sample_path("en_zh_mixed.wav"), |_| {})
+            transcribe_with_dev_pack_segments(dev_sample_path("en_zh_mixed.wav"), None, |_| {})
         else {
             return;
         };

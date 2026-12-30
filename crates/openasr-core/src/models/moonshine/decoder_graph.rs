@@ -514,7 +514,7 @@ impl MoonshineDecoderGraphRuntime {
             metadata,
             decoder_state,
             backend,
-            moonshine_decoder_graph_config(backend, None),
+            moonshine_decoder_graph_config(backend),
             GgmlDecodeReuseMode::ReusableGraph,
             runtime_preflight,
             n_seq,
@@ -2731,7 +2731,7 @@ mod tests {
                     metadata,
                     decoder_state: state,
                     backend,
-                    graph_config: moonshine_decoder_graph_config(backend, None),
+                    graph_config: moonshine_decoder_graph_config(backend),
                     reuse_mode,
                 },
                 &preflight,
@@ -2875,7 +2875,6 @@ mod tests {
                 backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
                 graph_config: moonshine_decoder_graph_config(
                     crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                    None,
                 ),
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
@@ -2897,7 +2896,6 @@ mod tests {
                 backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
                 graph_config: moonshine_decoder_graph_config(
                     crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                    None,
                 ),
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
@@ -3006,7 +3004,6 @@ mod tests {
                 backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
                 graph_config: moonshine_decoder_graph_config(
                     crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                    None,
                 ),
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },
@@ -3033,7 +3030,6 @@ mod tests {
                 backend: crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
                 graph_config: moonshine_decoder_graph_config(
                     crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
-                    None,
                 ),
                 reuse_mode: GgmlDecodeReuseMode::ReusableGraph,
             },

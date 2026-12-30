@@ -9,7 +9,6 @@ use crate::ggml_runtime::{
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlGraphRebuildReason, GgmlPersistentGraphSession,
     GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena,
     GgufOwnedWeightTensorPayload, GgufTensorDataReadError, GgufTensorDataReader,
-    env_toggle_with_raw,
 };
 
 use super::LlmWeightHandle;
@@ -23,7 +22,6 @@ pub(crate) const DEFAULT_RMS_NORM_EPSILON: f32 = 1e-6;
 // coupling this helper to the whole decoder's much larger graph budget.
 const QWEN3_LLM_LOGITS_GRAPH_NODE_CAPACITY: usize = 64;
 const QWEN3_LLM_LOGITS_STATIC_TENSOR_COUNT: usize = 2;
-const OPENASR_QWEN3_LLM_LOGITS_GGML_ENV: &str = "OPENASR_QWEN3_LLM_LOGITS_GGML";
 static NEXT_LOGITS_HEAD_RUNTIME_IDENTITY: AtomicU64 = AtomicU64::new(1);
 
 fn next_logits_head_runtime_identity() -> u64 {
@@ -868,15 +866,6 @@ fn map_tensor_read_error(error: GgufTensorDataReadError) -> Qwen3AsrLlmLogitsHea
 }
 
 pub(crate) fn logits_head_ggml_enabled(backend: GgmlCpuGraphBackend) -> bool {
-    parse_env_flag(
-        std::env::var(OPENASR_QWEN3_LLM_LOGITS_GGML_ENV)
-            .ok()
-            .as_deref(),
-        logits_head_ggml_default_enabled(backend),
-    )
-}
-
-fn logits_head_ggml_default_enabled(backend: GgmlCpuGraphBackend) -> bool {
     logits_head_ggml_default_enabled_for_backend(qwen_runtime_graph_config(backend).backend)
 }
 
@@ -889,10 +878,6 @@ fn logits_head_ggml_default_enabled_for_backend(backend: GgmlCpuGraphBackend) ->
         backend,
         GgmlCpuGraphBackend::Cpu | GgmlCpuGraphBackend::Metal | GgmlCpuGraphBackend::Gpu
     )
-}
-
-fn parse_env_flag(raw: Option<&str>, default: bool) -> bool {
-    env_toggle_with_raw(None, raw, default)
 }
 
 fn resolve_output_weight_layout(

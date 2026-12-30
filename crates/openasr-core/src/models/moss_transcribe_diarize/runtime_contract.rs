@@ -130,7 +130,7 @@ pub(crate) const MOSS_TD_ADAPTOR_NORM_EPSILON: f32 = 1e-6;
 /// per position is not even a pack constant: the runtime may resolve the
 /// `Q8_0` policy (both copies q8_0, 136 B per 128-value row, 119 KiB/position
 /// total) or fall back to `DEFAULT` (discrete GPU, no native GQA, no flash
-/// attention, wrong head_dim, or `OPENASR_QWEN_KV_CACHE_F32=1`), so static
+/// attention or wrong head_dim), so static
 /// reasoning must take the worst-case DEFAULT figure -- `crate::capacity`
 /// pins both policies' numbers.
 ///

@@ -72,14 +72,6 @@ pub(crate) fn last_token_hidden_view<'a>(
     graph.view_2d(hidden, hidden_size, 1, row_bytes, offset)
 }
 
-/// Opt-out for production Q8 KV on Qwen-shaped whole-decoder stacks.
-///
-/// When truthy (`1`/`true`/`yes`/`on`), keep host-F32 / resident-F16 even on
-/// CPU/Metal with native-GQA + flash. Intended for golden/parity pins and
-/// short-audio quality A/B before the default is left unconditional. Not a
-/// pack/catalog quant tag.
-pub(crate) const OPENASR_QWEN_KV_CACHE_F32_ENV: &str = "OPENASR_QWEN_KV_CACHE_F32";
-
 /// Internal execution policy for Qwen-family LLM KV caches.
 ///
 /// Not a pack/catalog quant tag. `Default` is host-F32 / resident-F16.
@@ -115,27 +107,13 @@ impl LlmKvCachePolicy {
 ///
 /// Returns [`LlmKvCachePolicy::Q8_0`] only when phase-1 execution validation
 /// accepts the geometry (CPU/Metal + native-GQA + flash + head_dim) and the
-/// F32 opt-out raw value is not truthy. Discrete GPU and incomplete geometry
-/// stay on [`LlmKvCachePolicy::Default`] (fail closed, no silent broken Q8).
-///
-/// `force_f32_kv_raw` is the raw value of [`OPENASR_QWEN_KV_CACHE_F32_ENV`]
-/// (or an injected test string). Pass `None` when the env is unset.
+/// remaining layouts stay on [`LlmKvCachePolicy::Default`].
 pub(crate) fn resolve_production_llm_kv_cache_policy(
     backend: GgmlCpuGraphBackend,
     head_dim: usize,
     use_native_gqa: bool,
     use_flash_attention: bool,
-    force_f32_kv_raw: Option<&str>,
 ) -> LlmKvCachePolicy {
-    if matches!(
-        force_f32_kv_raw
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("1" | "true" | "yes" | "on")
-    ) {
-        return LlmKvCachePolicy::Default;
-    }
     let candidate = LlmKvCachePolicy::Q8_0;
     match candidate.to_spec().validate_execution(
         backend,
@@ -146,23 +124,6 @@ pub(crate) fn resolve_production_llm_kv_cache_policy(
         Ok(()) => candidate,
         Err(_) => LlmKvCachePolicy::Default,
     }
-}
-
-/// Process-env wrapper around [`resolve_production_llm_kv_cache_policy`].
-pub(crate) fn resolve_production_llm_kv_cache_policy_from_env(
-    backend: GgmlCpuGraphBackend,
-    head_dim: usize,
-    use_native_gqa: bool,
-    use_flash_attention: bool,
-) -> LlmKvCachePolicy {
-    let force_f32 = std::env::var(OPENASR_QWEN_KV_CACHE_F32_ENV).ok();
-    resolve_production_llm_kv_cache_policy(
-        backend,
-        head_dim,
-        use_native_gqa,
-        use_flash_attention,
-        force_f32.as_deref(),
-    )
 }
 
 /// Shared host + resident KV element-type pair for all Qwen-shaped decoders.
@@ -4343,82 +4304,35 @@ mod tests {
     fn resolve_production_llm_kv_cache_policy_matrix() {
         // CPU/Metal + native-GQA + flash + valid head_dim => Q8.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 128, true, true, None,),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 128, true, true,),
             LlmKvCachePolicy::Q8_0
         );
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(
-                GgmlCpuGraphBackend::Metal,
-                64,
-                true,
-                true,
-                None,
-            ),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Metal, 64, true, true,),
             LlmKvCachePolicy::Q8_0
         );
 
         // Discrete GPU stays Default even with native-GQA + flash.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Gpu, 128, true, true, None,),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Gpu, 128, true, true,),
             LlmKvCachePolicy::Default
         );
 
         // Missing native-GQA or flash => Default.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(
-                GgmlCpuGraphBackend::Cpu,
-                128,
-                false,
-                true,
-                None,
-            ),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 128, false, true,),
             LlmKvCachePolicy::Default
         );
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(
-                GgmlCpuGraphBackend::Metal,
-                128,
-                true,
-                false,
-                None,
-            ),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Metal, 128, true, false,),
             LlmKvCachePolicy::Default
         );
 
         // head_dim not divisible by q8_0 block size => Default.
         assert_eq!(
-            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 40, true, true, None,),
+            resolve_production_llm_kv_cache_policy(GgmlCpuGraphBackend::Cpu, 40, true, true,),
             LlmKvCachePolicy::Default
         );
-
-        // F32 opt-out env (truthy forms) wins over an otherwise-eligible path.
-        for raw in ["1", "true", "TRUE", "yes", "on", " On "] {
-            assert_eq!(
-                resolve_production_llm_kv_cache_policy(
-                    GgmlCpuGraphBackend::Cpu,
-                    128,
-                    true,
-                    true,
-                    Some(raw),
-                ),
-                LlmKvCachePolicy::Default,
-                "force_f32 raw={raw:?}"
-            );
-        }
-        // Non-truthy / empty raw does not force F32.
-        for raw in [None, Some("0"), Some("false"), Some("off"), Some("maybe")] {
-            assert_eq!(
-                resolve_production_llm_kv_cache_policy(
-                    GgmlCpuGraphBackend::Cpu,
-                    128,
-                    true,
-                    true,
-                    raw,
-                ),
-                LlmKvCachePolicy::Q8_0,
-                "force_f32 raw={raw:?}"
-            );
-        }
     }
 
     #[test]

@@ -134,7 +134,6 @@ impl Cache {
             || options.serve_batch.enabled()
             || options.word_timestamps
             || selection_evidence_requested()
-            || super::super::execution_policy::parallel_static_overridden()
             || crate::models::native_execution_services::session::SessionRequest::cpu_stages(
                 backend,
                 whisper_encoder_graph_config(backend),

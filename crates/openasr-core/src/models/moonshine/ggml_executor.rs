@@ -24,8 +24,8 @@ use super::decoder_graph::{
 use super::encoder_graph::{MoonshineEncoderGraphRuntime, MoonshineEncoderOutput};
 use super::frontend::{MoonshineFrontendError, moonshine_waveform_from_prepared_audio};
 use super::graph_config::{
-    MoonshineGraphConfigIdentity, moonshine_decoder_graph_config_with_placement,
-    moonshine_encoder_graph_config, moonshine_graph_config_identity,
+    MoonshineGraphConfigIdentity, moonshine_decoder_graph_config, moonshine_encoder_graph_config,
+    moonshine_graph_config_identity,
 };
 use super::prepared_runtime::{MoonshinePreparedRuntime, MoonshinePreparedRuntimeError, prepare};
 use crate::MOONSHINE_GGML_ADAPTER_ID;
@@ -354,11 +354,7 @@ impl MoonshineGgmlExecutor {
                 reason: "candidate-resolved execution lane is missing".to_string(),
             })?;
         let encoder_config = moonshine_encoder_graph_config(backend);
-        let decoder_config = moonshine_decoder_graph_config_with_placement(
-            backend,
-            Some(request_lane.provider()),
-            Some(request_lane.placement()),
-        );
+        let decoder_config = moonshine_decoder_graph_config(backend);
         let encoder_execution_lane = request_lane.for_stage(
             encoder_config.backend,
             if encoder_config.backend == GgmlCpuGraphBackend::Cpu {
@@ -1453,10 +1449,7 @@ mod tests {
                     crate::models::graph_runtime_config::install_request_inference_threads_override(
                         Some(2),
                     );
-                super::super::graph_config::moonshine_decoder_graph_config(
-                    GgmlCpuGraphBackend::Cpu,
-                    None,
-                )
+                super::super::graph_config::moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu)
             },
         );
         let captured_identity = moonshine_graph_config_identity(captured_config);

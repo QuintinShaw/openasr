@@ -20,8 +20,6 @@ use crate::models::graph_runtime_config::{
 use crate::nn::causal_lm::qwen_decoder_graph_config;
 
 const MOSS_TD_ENCODER_GRAPH_SIZE: usize = 16_384;
-const MOSS_TD_ENABLE_DECODER_GPU: &str = "OPENASR_MOSS_TD_ENABLE_DECODER_GPU";
-
 fn moss_td_base_runtime_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {
     configure_model_runtime_graph_config_from_env(
         GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
@@ -53,7 +51,6 @@ pub(crate) fn moss_td_runtime_graph_config(backend: GgmlCpuGraphBackend) -> Ggml
         config,
         crate::models::native_execution_services::current_execution_placement(),
         current_exact_provider(),
-        std::env::var(MOSS_TD_ENABLE_DECODER_GPU).ok().as_deref(),
         scheduler_override_from_env(),
     )
 }
@@ -87,29 +84,23 @@ fn apply_moss_td_hybrid_encoder_policy(
 /// the qualified RTX 3060 Vulkan route. Keep the encoder on Vulkan, but default
 /// decoder/logits graphs to direct CPU; the request remains Hybrid and retains
 /// its exact Vulkan encoder observation. CUDA keeps the fully direct GPU path.
-/// The MOSS-specific env knob is an operator diagnostic override and is read
-/// only while constructing the request-scoped decoder runtime.
 fn apply_moss_td_hybrid_decoder_policy(
     mut config: GgmlCpuGraphConfig,
     placement: Option<ExecutionPlacement>,
     provider: Option<ExecutionProvider>,
-    decoder_gpu_raw: Option<&str>,
     scheduler_override: Option<bool>,
 ) -> GgmlCpuGraphConfig {
     if !config.backend.is_gpu_class() || placement != Some(ExecutionPlacement::Hybrid) {
         return config;
     }
-    let default_gpu = match provider {
-        Some(ExecutionProvider::Cuda) => true,
-        Some(ExecutionProvider::Vulkan) => false,
-        _ => return config,
-    };
-    if !crate::ggml_runtime::env_toggle_with_raw(None, decoder_gpu_raw, default_gpu) {
-        config.backend = GgmlCpuGraphBackend::Cpu;
-        config.use_scheduler = false;
-        return config;
+    match provider {
+        Some(ExecutionProvider::Cuda) => config.use_scheduler = scheduler_override.unwrap_or(false),
+        Some(ExecutionProvider::Vulkan) => {
+            config.backend = GgmlCpuGraphBackend::Cpu;
+            config.use_scheduler = false;
+        }
+        _ => {}
     }
-    config.use_scheduler = scheduler_override.unwrap_or(false);
     config
 }
 
@@ -246,7 +237,6 @@ mod tests {
             Some(ExecutionPlacement::Hybrid),
             Some(ExecutionProvider::Cuda),
             None,
-            None,
         );
         assert_eq!(cuda.backend, GgmlCpuGraphBackend::Gpu);
         assert!(!cuda.use_scheduler);
@@ -256,32 +246,8 @@ mod tests {
             Some(ExecutionPlacement::Hybrid),
             Some(ExecutionProvider::Vulkan),
             None,
-            None,
         );
         assert_eq!(vulkan.backend, GgmlCpuGraphBackend::Cpu);
         assert!(!vulkan.use_scheduler);
-    }
-
-    #[test]
-    fn decoder_gpu_and_scheduler_diagnostics_override_provider_defaults() {
-        let vulkan_gpu = apply_moss_td_hybrid_decoder_policy(
-            scheduled_gpu_config(),
-            Some(ExecutionPlacement::Hybrid),
-            Some(ExecutionProvider::Vulkan),
-            Some("1"),
-            Some(true),
-        );
-        assert_eq!(vulkan_gpu.backend, GgmlCpuGraphBackend::Gpu);
-        assert!(vulkan_gpu.use_scheduler);
-
-        let cuda_cpu = apply_moss_td_hybrid_decoder_policy(
-            scheduled_gpu_config(),
-            Some(ExecutionPlacement::Hybrid),
-            Some(ExecutionProvider::Cuda),
-            Some("0"),
-            Some(true),
-        );
-        assert_eq!(cuda_cpu.backend, GgmlCpuGraphBackend::Cpu);
-        assert!(!cuda_cpu.use_scheduler);
     }
 }

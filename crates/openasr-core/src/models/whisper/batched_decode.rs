@@ -4,9 +4,6 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use super::WHISPER_LONGFORM_PROMPT_TOKEN_TAIL_LIMIT;
-use super::execution_policy::{
-    whisper_decoder_cross_flash_attention_enabled, whisper_decoder_self_flash_attention_enabled,
-};
 use super::ggml_decoder_graph::{
     WhisperDecoderExecutionTensorCache, WhisperDecoderGraphExecutionConfig,
     WhisperDecoderGraphExecutionError, WhisperDecoderGraphInputShape, WhisperDecoderGraphMetadata,
@@ -759,9 +756,8 @@ fn whisper_serve_batch_decoder_graph_execution_config(
         // HIP real-server N=2 validation showed dim-3 decoder flash attention
         // can drift to comma-only text; keep batched serve decode on the
         // conservative matmul path until backend parity proves flash safe.
-        use_self_flash_attention: !batched_slots && whisper_decoder_self_flash_attention_enabled(),
-        use_cross_flash_attention: !batched_slots
-            && whisper_decoder_cross_flash_attention_enabled(),
+        use_self_flash_attention: !batched_slots,
+        use_cross_flash_attention: !batched_slots,
         collect_cross_attention: false,
         layer_norm_epsilon: 1.0e-5_f32,
     }
@@ -1075,38 +1071,19 @@ mod tests {
         read_gguf_metadata_from_runtime_source, read_gguf_tensor_index_from_runtime_source,
         validate_ggml_runtime_source_path,
     };
-    use std::ffi::OsString;
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
 
     const WHISPER_SERVE_BATCH_REAL_PACK_ENV: &str = "OPENASR_WHISPER_SERVE_BATCH_REAL_PACK";
 
-    /// Test-only serial decode driver: runs the family serial path against a
-    /// caller-owned lazily-built serial runtime (mirrors the previous
-    /// `WhisperOwnerThreadState::decode_serial_job`, which is now the generic
-    /// owner's private hook).
-    fn decode_serial_job(
-        serial_runtime: &mut Option<WhisperServeDecoderRuntime>,
+    fn decode_serial_without_flash(
         job: WhisperServeBatchJob,
     ) -> Result<WhisperExecutionOutput, WhisperServeBatchError> {
-        WhisperFamily::decode_serial(serial_runtime, job)
-    }
-
-    fn with_whisper_decoder_flash_disabled_for_test<T>(run: impl FnOnce() -> T) -> T {
-        crate::test_process_env::with_test_process_env(
-            [
-                (
-                    "OPENASR_WHISPER_GGML_DISABLE_DECODER_SELF_FLASH_ATTN",
-                    Some(OsString::from("1")),
-                ),
-                (
-                    "OPENASR_WHISPER_GGML_DISABLE_DECODER_CROSS_FLASH_ATTN",
-                    Some(OsString::from("1")),
-                ),
-            ],
-            run,
-        )
+        let mut runtime = WhisperServeDecoderRuntime::new(&job, 1)?;
+        runtime.config.use_self_flash_attention = false;
+        runtime.config.use_cross_flash_attention = false;
+        WhisperFamily::decode_serial(&mut Some(runtime), job)
     }
 
     fn read_runtime_source_preflight(runtime_path: &Path) -> GgufRuntimeSourcePreflight {
@@ -1428,14 +1405,8 @@ mod tests {
         let config = whisper_serve_batch_decoder_graph_execution_config(2, 1);
 
         assert_eq!(config.attention_heads, 2);
-        assert_eq!(
-            config.use_self_flash_attention,
-            whisper_decoder_self_flash_attention_enabled()
-        );
-        assert_eq!(
-            config.use_cross_flash_attention,
-            whisper_decoder_cross_flash_attention_enabled()
-        );
+        assert!(config.use_self_flash_attention);
+        assert!(config.use_cross_flash_attention);
         assert!(!config.collect_cross_attention);
     }
 
@@ -1744,13 +1715,13 @@ mod tests {
         let mut state = OwnerThreadState::<WhisperFamily>::new();
         // Reuse both owner paths across windows in the same resident bucket.
         for logical in [259, 292, 259] {
-            let expected_texts = with_whisper_decoder_flash_disabled_for_test(|| {
+            let expected_texts = {
                 phases.map(|phase| {
-                    decode_serial_job(&mut None, job_for(phase, logical))
+                    decode_serial_without_flash(job_for(phase, logical))
                         .expect("serial decode output")
                         .text
                 })
-            });
+            };
             for width in [3, 1] {
                 let (batch, replies): (Vec<_>, Vec<_>) = phases[..width]
                     .iter()

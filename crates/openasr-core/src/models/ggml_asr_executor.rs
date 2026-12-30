@@ -1336,6 +1336,7 @@ impl OfflineBatching {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn shared_slice_limit(self) -> Option<usize> {
         match self {
             Self::SharedDecoder { .. } => Some(self.file_limit()),

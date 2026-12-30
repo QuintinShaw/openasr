@@ -30,18 +30,6 @@ use super::runtime_contract::{
 /// confirm whether the longform encoder bottleneck is upload/setup or compute.
 const QWEN3_ENCODER_PROFILE_ENV: &str = "OPENASR_QWEN_ENCODER_PROFILE";
 
-/// Opt-out escape hatch for `transformer_layer`'s flash-attention branch in
-/// the qwen audio encoder self-attention, mirrored from the Whisper encoder's
-/// `OPENASR_WHISPER_GGML_DISABLE_ENCODER_FLASH_ATTN` convention
-/// (`models/whisper/execution_policy.rs`): fused softmax/scale on a trusted
-/// backend (Metal/CPU), no materialized `[seq, seq]` scores tensor, default
-/// on.
-const OPENASR_QWEN_GGML_DISABLE_AUDIO_ENCODER_FLASH_ATTN: &str =
-    "OPENASR_QWEN_GGML_DISABLE_AUDIO_ENCODER_FLASH_ATTN";
-
-fn qwen_audio_encoder_flash_attention_enabled() -> bool {
-    std::env::var_os(OPENASR_QWEN_GGML_DISABLE_AUDIO_ENCODER_FLASH_ATTN).is_none()
-}
 use super::tensor_names::{
     AUDIO_CONV_OUT_BIAS, AUDIO_CONV_OUT_WEIGHT, AUDIO_CONV1_BIAS, AUDIO_CONV1_WEIGHT,
     AUDIO_CONV2_BIAS, AUDIO_CONV2_WEIGHT, AUDIO_CONV3_BIAS, AUDIO_CONV3_WEIGHT, AUDIO_LN_POST_BIAS,
@@ -56,8 +44,7 @@ const QWEN3_AUDIO_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 /// right-size the runner's `no_alloc` metadata context (via
 /// [`GgmlCpuGraphConfig::metadata_context_bytes`]) instead of the historical flat
 /// 256 MB. The graph topology is architecture-bound, not sequence-length-bound:
-/// 18 layers x ~30 ops (flash) / ~39 ops (the naive fallback under
-/// `OPENASR_QWEN_GGML_DISABLE_AUDIO_ENCODER_FLASH_ATTN`) plus ~17 conv-front and
+/// 18 layers x ~30 ops (flash) / ~39 ops (unfused) plus ~17 conv-front and
 /// ~8 post-processing nodes ~= 565-727 nodes regardless of audio length -- longer
 /// audio grows tensor DIMENSIONS, not the op count. 2048 keeps >2x headroom over
 /// the naive worst case. `ggml_init` always mallocs the full `mem_size` even with
@@ -269,12 +256,7 @@ impl Qwen3AsrAudioEncoderRuntime {
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, Qwen3AsrAudioEncoderError> {
-        Self::new_from_preflight_with_flash_attention(
-            preflight,
-            backend,
-            qwen_audio_encoder_flash_attention_enabled(),
-            false,
-        )
+        Self::new_from_preflight_with_flash_attention(preflight, backend, true, false)
     }
 
     pub(crate) fn new_from_preflight_with_flash_attention(

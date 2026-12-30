@@ -759,289 +759,282 @@ pub(super) fn run_native_transcription_impl(
             // de-duplication, so final identity matching never guesses a slice
             // from its timestamp.
             let mut speaker_scope_count = 0usize;
-            // Keep the serial default, including cross-slice prompt carry.
-            // Only an explicit width can opt into independent slices. The
-            // executor and available memory bound that request.
-            let pipeline_width = if plan.slices.len() > 1 {
-                let batching = offline_batching(
-                    execution_services,
-                    &selected_family,
-                    runtime_preflight,
-                    &execution_plan,
-                );
-                effective_slice_pipeline_width(
-                    slice_pipeline_requested_width(
-                        carry_prompt_mode,
-                        batching.shared_slice_limit(),
-                    ),
-                    &plan.slices,
-                    runtime_preflight,
-                    &execution_plan,
-                    batching,
-                )
-            } else {
-                1
-            };
-            if pipeline_width > 1 {
-                let carry_note = if carry_prompt_mode == LongformPromptCarryMode::Disabled {
-                    "carry=disabled"
-                } else {
-                    // Explicit escape hatch on a carry-active run: the
-                    // concurrent path is carry-light, so the cross-slice
-                    // prompt carry this run would otherwise thread is dropped
-                    // -- an accepted quality cost, recorded for diagnosis.
-                    "carry=dropped-by-explicit-width"
-                };
-                longform_provenance.push(format!(
-                    "core.native.longform.slice-pipeline:width={pipeline_width},{carry_note}"
-                ));
-                run_concurrent_slice_pipeline(ConcurrentSlicePipeline {
-                    width: pipeline_width,
-                    slices: plan.slices,
-                    source_timeline: &plan.timeline,
-                    plan_audio: &plan_audio,
-                    dispatch,
-                    execution_services,
-                    verified_pack: verified_pack.as_ref(),
-                    selected_family: &selected_family,
-                    request_options: &request_options,
-                    execution_plan: &execution_plan,
-                    auto_gpu_policy,
-                    execution_context: &execution_context,
-                    longform_options: &longform_options,
-                    speaker_plan,
-                    decode_progress: &decode_progress,
-                    assembler: &mut assembler,
-                    ran_any_slice: &mut ran_any_slice,
-                    suppressed_slice_count: &mut suppressed_slice_count,
-                    degraded_slice_fallbacks: &mut degraded_slice_fallbacks,
-                    truncated_slices: &mut truncated_slices,
-                    truncated_decodes: &mut truncated_decodes,
-                    speaker_scope_count: &mut speaker_scope_count,
-                })?;
-            } else {
-                let mut retry_budget = 12usize;
-                for slice in plan.slices {
-                    if execution_context.control.wait_at_slice_boundary()
-                        == super::super::transcription_control::SliceBoundaryControl::Canceled
-                    {
-                        return Err(BackendError::TranscriptionCanceled);
-                    }
-                    let slice_samples = slice.duration_samples() as u64;
-                    let relative_start = slice
-                        .content_start_sample
-                        .saturating_sub(slice.start_sample);
-                    let relative_end = slice
-                        .content_end_sample
-                        .saturating_sub(slice.start_sample)
-                        .min(slice.duration_samples());
-                    let chunk = plan_audio.slice(slice.start_sample..slice.end_sample);
-                    if longform_options.suppress_silent_slices
-                        && is_effectively_silent(
-                            &chunk[relative_start..relative_end],
-                            longform_options.energy_silence_threshold_db,
-                        )
-                    {
-                        suppressed_slice_count += 1;
-                        assembler.push_slice_result(SliceTranscript {
-                            slice,
-                            text: String::new(),
-                            segments: Vec::new(),
-                            time_domain: SegmentTimeDomain::AbsoluteOriginal,
-                        });
-                        decode_progress.complete_slice(slice_samples);
-                        continue;
-                    }
-                    let mut slice_options = request_options.clone();
-                    match carry_prompt_mode {
-                        LongformPromptCarryMode::Disabled => {}
-                        LongformPromptCarryMode::Text => {
-                            let trimmed = rolling_prompt.trim();
-                            if !trimmed.is_empty() {
-                                slice_options.prompt = Some(trimmed.to_string());
-                            }
-                        }
-                        LongformPromptCarryMode::TokenHistory => {
-                            if !rolling_prompt_token_ids.is_empty() {
-                                slice_options.prompt = None;
-                                slice_options.prompt_token_ids =
-                                    Some(rolling_prompt_token_ids.clone());
-                            }
-                        }
-                    }
-                    slice_index += 1;
-                    let slice_decode_started = Instant::now();
-                    let (result, slice_execution_fallback) =
-                        run_dispatch_once_with_progress_and_policy(
-                            dispatch,
-                            execution_services,
-                            verified_pack.as_ref(),
-                            &selected_family,
-                            chunk,
-                            slice_options,
-                            &execution_plan,
-                            auto_gpu_policy,
-                            &execution_context,
-                            &decode_progress,
-                            slice_samples,
-                            &format!("index={slice_index}"),
-                        )?;
-                    if let Some(fallback) = slice_execution_fallback {
-                        degraded_slice_fallbacks.push((slice_index, fallback));
-                    }
-                    // OPENASR_TIMING=1 detail: per-longform-slice decode time.
-                    // Coarse by default (only the whole-request `inference` stage
-                    // is logged unconditionally) since a long recording can chunk
-                    // into many slices -- one line per slice would be noisy for
-                    // the always-on tier.
-                    crate::stage_timing::log_detail_event(
-                        "native_transcribe",
-                        format_args!(
-                            "stage=longform_slice_decode index={slice_index} samples={slice_samples} duration_ms={:.3} input_start_sample={} input_end_sample={} content_start_sample={} content_end_sample={}",
-                            slice_decode_started.elapsed().as_secs_f64() * 1000.0,
-                            slice.start_sample,
-                            slice.end_sample,
-                            slice.content_start_sample,
-                            slice.content_end_sample
-                        ),
+            // Production always runs serially, preserving cross-slice carry.
+            #[cfg(test)]
+            let pipeline_width =
+                if plan.slices.len() > 1 && request.test_slice_pipeline_width.is_some() {
+                    let batching = offline_batching(
+                        execution_services,
+                        &selected_family,
+                        runtime_preflight,
+                        &execution_plan,
                     );
-                    // Retry only serial, independent speech decodes. In-decoder
-                    // speaker IDs and token histories cannot cross retry scopes.
-                    let recovered = if speaker_plan != SpeakerPlan::InDecoder
-                        && carry_prompt_mode != LongformPromptCarryMode::TokenHistory
-                        && let Some(truncation) = &result.decode_truncation
-                    {
-                        try_recover_degenerate_repeat_slice(
-                            &plan_audio,
-                            &slice,
-                            &result.transcription.text,
-                            truncation,
-                            &mut retry_budget,
-                            |sub| {
-                                if execution_context.control.wait_at_slice_boundary()
+                    effective_slice_pipeline_width(
+                        test_slice_pipeline_requested_width(
+                            request.test_slice_pipeline_width,
+                            batching.shared_slice_limit(),
+                        ),
+                        &plan.slices,
+                        runtime_preflight,
+                        &execution_plan,
+                        batching,
+                    )
+                } else {
+                    1
+                };
+            match plan.slices {
+                #[cfg(test)]
+                slices if pipeline_width > 1 => {
+                    run_concurrent_slice_pipeline(ConcurrentSlicePipeline {
+                        width: pipeline_width,
+                        slices,
+                        source_timeline: &plan.timeline,
+                        plan_audio: &plan_audio,
+                        dispatch,
+                        execution_services,
+                        verified_pack: verified_pack.as_ref(),
+                        selected_family: &selected_family,
+                        request_options: &request_options,
+                        execution_plan: &execution_plan,
+                        auto_gpu_policy,
+                        execution_context: &execution_context,
+                        longform_options: &longform_options,
+                        speaker_plan,
+                        decode_progress: &decode_progress,
+                        assembler: &mut assembler,
+                        ran_any_slice: &mut ran_any_slice,
+                        suppressed_slice_count: &mut suppressed_slice_count,
+                        degraded_slice_fallbacks: &mut degraded_slice_fallbacks,
+                        truncated_slices: &mut truncated_slices,
+                        truncated_decodes: &mut truncated_decodes,
+                        speaker_scope_count: &mut speaker_scope_count,
+                    })?;
+                }
+                slices => {
+                    let mut retry_budget = 12usize;
+                    for slice in slices {
+                        if execution_context.control.wait_at_slice_boundary()
+                            == super::super::transcription_control::SliceBoundaryControl::Canceled
+                        {
+                            return Err(BackendError::TranscriptionCanceled);
+                        }
+                        let slice_samples = slice.duration_samples() as u64;
+                        let relative_start = slice
+                            .content_start_sample
+                            .saturating_sub(slice.start_sample);
+                        let relative_end = slice
+                            .content_end_sample
+                            .saturating_sub(slice.start_sample)
+                            .min(slice.duration_samples());
+                        let chunk = plan_audio.slice(slice.start_sample..slice.end_sample);
+                        if longform_options.suppress_silent_slices
+                            && is_effectively_silent(
+                                &chunk[relative_start..relative_end],
+                                longform_options.energy_silence_threshold_db,
+                            )
+                        {
+                            suppressed_slice_count += 1;
+                            assembler.push_slice_result(SliceTranscript {
+                                slice,
+                                text: String::new(),
+                                segments: Vec::new(),
+                                time_domain: SegmentTimeDomain::AbsoluteOriginal,
+                            });
+                            decode_progress.complete_slice(slice_samples);
+                            continue;
+                        }
+                        let mut slice_options = request_options.clone();
+                        match carry_prompt_mode {
+                            LongformPromptCarryMode::Disabled => {}
+                            LongformPromptCarryMode::Text => {
+                                let trimmed = rolling_prompt.trim();
+                                if !trimmed.is_empty() {
+                                    slice_options.prompt = Some(trimmed.to_string());
+                                }
+                            }
+                            LongformPromptCarryMode::TokenHistory => {
+                                if !rolling_prompt_token_ids.is_empty() {
+                                    slice_options.prompt = None;
+                                    slice_options.prompt_token_ids =
+                                        Some(rolling_prompt_token_ids.clone());
+                                }
+                            }
+                        }
+                        slice_index += 1;
+                        let slice_decode_started = Instant::now();
+                        let (result, slice_execution_fallback) =
+                            run_dispatch_once_with_progress_and_policy(
+                                dispatch,
+                                execution_services,
+                                verified_pack.as_ref(),
+                                &selected_family,
+                                chunk,
+                                slice_options,
+                                &execution_plan,
+                                auto_gpu_policy,
+                                &execution_context,
+                                &decode_progress,
+                                slice_samples,
+                                &format!("index={slice_index}"),
+                            )?;
+                        if let Some(fallback) = slice_execution_fallback {
+                            degraded_slice_fallbacks.push((slice_index, fallback));
+                        }
+                        // OPENASR_TIMING=1 detail: per-longform-slice decode time.
+                        // Coarse by default (only the whole-request `inference` stage
+                        // is logged unconditionally) since a long recording can chunk
+                        // into many slices -- one line per slice would be noisy for
+                        // the always-on tier.
+                        crate::stage_timing::log_detail_event(
+                            "native_transcribe",
+                            format_args!(
+                                "stage=longform_slice_decode index={slice_index} samples={slice_samples} duration_ms={:.3} input_start_sample={} input_end_sample={} content_start_sample={} content_end_sample={}",
+                                slice_decode_started.elapsed().as_secs_f64() * 1000.0,
+                                slice.start_sample,
+                                slice.end_sample,
+                                slice.content_start_sample,
+                                slice.content_end_sample
+                            ),
+                        );
+                        // Retry only serial, independent speech decodes. In-decoder
+                        // speaker IDs and token histories cannot cross retry scopes.
+                        let recovered = if speaker_plan != SpeakerPlan::InDecoder
+                            && carry_prompt_mode != LongformPromptCarryMode::TokenHistory
+                            && let Some(truncation) = &result.decode_truncation
+                        {
+                            try_recover_degenerate_repeat_slice(
+                                &plan_audio,
+                                &slice,
+                                &result.transcription.text,
+                                truncation,
+                                &mut retry_budget,
+                                |sub| {
+                                    if execution_context.control.wait_at_slice_boundary()
                                     == super::super::transcription_control::SliceBoundaryControl::Canceled
                                 {
                                     return Err(BackendError::TranscriptionCanceled);
                                 }
-                                let (retry, fallback) = run_dispatch_once_with_progress_and_policy(
-                                    dispatch,
-                                    execution_services,
-                                    verified_pack.as_ref(),
-                                    &selected_family,
-                                    plan_audio.slice(sub.start_sample..sub.end_sample),
-                                    request_options.clone(),
-                                    &execution_plan,
-                                    auto_gpu_policy,
-                                    &execution_context,
-                                    &decode_progress,
-                                    0, // Parent already paid for these samples.
-                                    &format!("index={slice_index}.r{}", sub.index),
-                                )?;
-                                if let Some(fallback) = fallback {
-                                    degraded_slice_fallbacks.push((slice_index, fallback));
+                                    let (retry, fallback) =
+                                        run_dispatch_once_with_progress_and_policy(
+                                            dispatch,
+                                            execution_services,
+                                            verified_pack.as_ref(),
+                                            &selected_family,
+                                            plan_audio.slice(sub.start_sample..sub.end_sample),
+                                            request_options.clone(),
+                                            &execution_plan,
+                                            auto_gpu_policy,
+                                            &execution_context,
+                                            &decode_progress,
+                                            0, // Parent already paid for these samples.
+                                            &format!("index={slice_index}.r{}", sub.index),
+                                        )?;
+                                    if let Some(fallback) = fallback {
+                                        degraded_slice_fallbacks.push((slice_index, fallback));
+                                    }
+                                    Ok(retry)
+                                },
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(RepeatRecovery { parts, gap }) = recovered {
+                            if let Some(missing) = gap {
+                                // The guarded sub-decode was discarded in full. Never
+                                // reuse its local anchor as a parent-relative offset.
+                                let truncation = DecodeTruncation {
+                                    reason: DecodeTruncationReason::DegenerateRepeatGuard,
+                                    transcript_covers_up_to_seconds: None,
+                                };
+                                truncated_slices.push(format_truncated_slice_provenance(
+                                    slice_index,
+                                    &truncation,
+                                    source_audio_range_for_slice(&missing, &plan.timeline),
+                                ));
+                                truncated_decodes.push(TruncatedDecode {
+                                    slice_index: Some(slice_index),
+                                    truncation,
+                                });
+                            }
+                            longform_provenance.push(format!(
+                                "core.native.decode.repeat-recovery:slice={slice_index},parts={}",
+                                parts.len()
+                            ));
+                            for part in parts {
+                                if carry_prompt_mode == LongformPromptCarryMode::Text {
+                                    rolling_prompt = append_context_tail(
+                                        &rolling_prompt,
+                                        &part.text,
+                                        longform_options.max_context_chars,
+                                    );
                                 }
-                                Ok(retry)
-                            },
-                        )?
-                    } else {
-                        None
-                    };
-                    if let Some(RepeatRecovery { parts, gap }) = recovered {
-                        if let Some(missing) = gap {
-                            // The guarded sub-decode was discarded in full. Never
-                            // reuse its local anchor as a parent-relative offset.
-                            let truncation = DecodeTruncation {
-                                reason: DecodeTruncationReason::DegenerateRepeatGuard,
-                                transcript_covers_up_to_seconds: None,
-                            };
+                                assembler.push_slice_result(part);
+                            }
+                            ran_any_slice = true;
+                            continue;
+                        }
+                        // Destructure instead of `result.clone().into_transcription()`:
+                        // the fields are consumed below and nothing needs `result`
+                        // as a whole afterwards, so there is nothing left to clone.
+                        let GgmlAsrExecutionResult {
+                            transcription,
+                            carry_context,
+                            decode_truncation,
+                        } = result;
+                        if let Some(truncation) = decode_truncation {
+                            // A slice whose decode gave up partway is a degraded
+                            // result, not a normal one: the audio after this point is
+                            // absent from the transcript. Carried structurally on the
+                            // returned transcript (so every output format can see it)
+                            // AND summarized in the same provenance channel as the
+                            // other "this run did not behave like the naive default"
+                            // facts, rather than left as a log line the caller never
+                            // sees.
+                            let source_audio_range =
+                                source_audio_range_for_slice(&slice, &plan.timeline);
                             truncated_slices.push(format_truncated_slice_provenance(
                                 slice_index,
                                 &truncation,
-                                source_audio_range_for_slice(&missing, &plan.timeline),
+                                source_audio_range,
                             ));
                             truncated_decodes.push(TruncatedDecode {
                                 slice_index: Some(slice_index),
                                 truncation,
                             });
                         }
-                        longform_provenance.push(format!(
-                            "core.native.decode.repeat-recovery:slice={slice_index},parts={}",
-                            parts.len()
-                        ));
-                        for part in parts {
-                            if carry_prompt_mode == LongformPromptCarryMode::Text {
-                                rolling_prompt = append_context_tail(
-                                    &rolling_prompt,
-                                    &part.text,
-                                    longform_options.max_context_chars,
-                                );
-                            }
-                            assembler.push_slice_result(part);
-                        }
                         ran_any_slice = true;
-                        continue;
-                    }
-                    // Destructure instead of `result.clone().into_transcription()`:
-                    // the fields are consumed below and nothing needs `result`
-                    // as a whole afterwards, so there is nothing left to clone.
-                    let GgmlAsrExecutionResult {
-                        transcription,
-                        carry_context,
-                        decode_truncation,
-                    } = result;
-                    if let Some(truncation) = decode_truncation {
-                        // A slice whose decode gave up partway is a degraded
-                        // result, not a normal one: the audio after this point is
-                        // absent from the transcript. Carried structurally on the
-                        // returned transcript (so every output format can see it)
-                        // AND summarized in the same provenance channel as the
-                        // other "this run did not behave like the naive default"
-                        // facts, rather than left as a log line the caller never
-                        // sees.
-                        let source_audio_range =
-                            source_audio_range_for_slice(&slice, &plan.timeline);
-                        truncated_slices.push(format_truncated_slice_provenance(
-                            slice_index,
-                            &truncation,
-                            source_audio_range,
-                        ));
-                        truncated_decodes.push(TruncatedDecode {
-                            slice_index: Some(slice_index),
-                            truncation,
-                        });
-                    }
-                    ran_any_slice = true;
-                    match carry_prompt_mode {
-                        LongformPromptCarryMode::Disabled => {}
-                        LongformPromptCarryMode::Text => {
-                            if !transcription.text.trim().is_empty() {
-                                rolling_prompt = append_context_tail(
-                                    &rolling_prompt,
-                                    &transcription.text,
-                                    longform_options.max_context_chars,
-                                );
+                        match carry_prompt_mode {
+                            LongformPromptCarryMode::Disabled => {}
+                            LongformPromptCarryMode::Text => {
+                                if !transcription.text.trim().is_empty() {
+                                    rolling_prompt = append_context_tail(
+                                        &rolling_prompt,
+                                        &transcription.text,
+                                        longform_options.max_context_chars,
+                                    );
+                                }
+                            }
+                            LongformPromptCarryMode::TokenHistory => {
+                                if let Some(prompt_token_ids) =
+                                    carry_context.and_then(|context| context.prompt_token_ids)
+                                {
+                                    rolling_prompt_token_ids = prompt_token_ids;
+                                }
                             }
                         }
-                        LongformPromptCarryMode::TokenHistory => {
-                            if let Some(prompt_token_ids) =
-                                carry_context.and_then(|context| context.prompt_token_ids)
-                            {
-                                rolling_prompt_token_ids = prompt_token_ids;
-                            }
+                        let transcript = SliceTranscript {
+                            slice,
+                            text: transcription.text,
+                            segments: transcription.segments,
+                            time_domain: SegmentTimeDomain::RelativeToSliceInput,
+                        };
+                        if speaker_plan == SpeakerPlan::InDecoder {
+                            let scope = speaker_scope_count;
+                            speaker_scope_count += 1;
+                            assembler.push_slice_result_with_speaker_scope(transcript, scope);
+                        } else {
+                            assembler.push_slice_result(transcript);
                         }
-                    }
-                    let transcript = SliceTranscript {
-                        slice,
-                        text: transcription.text,
-                        segments: transcription.segments,
-                        time_domain: SegmentTimeDomain::RelativeToSliceInput,
-                    };
-                    if speaker_plan == SpeakerPlan::InDecoder {
-                        let scope = speaker_scope_count;
-                        speaker_scope_count += 1;
-                        assembler.push_slice_result_with_speaker_scope(transcript, scope);
-                    } else {
-                        assembler.push_slice_result(transcript);
                     }
                 }
             }

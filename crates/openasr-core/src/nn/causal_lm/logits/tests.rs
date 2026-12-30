@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 
 use crate::models::mapped_token_embedding::load_mapped_token_embedding_table_from_reader;
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
@@ -89,55 +88,49 @@ fn tied_embedding_and_logits_share_one_mmap_payload_range() {
         crate::validate_ggml_runtime_source_path(&runtime_path).expect("validate tied fixture");
     let reader = GgufTensorDataReader::from_runtime_source(&runtime_source).expect("reader");
 
-    crate::test_process_env::with_test_process_env(
-        [(OPENASR_QWEN3_LLM_LOGITS_GGML_ENV, Some(OsString::from("1")))],
-        || {
-            let embedding =
-                load_mapped_token_embedding_table_from_reader(&reader, tied_weight_name, 2, 3)
-                    .expect("mapped embedding");
-            let logits = load_llm_logits_head_from_reader_with_tensor_names(
-                &reader,
-                2,
-                3,
-                output_norm_name,
-                tied_weight_name,
-                DEFAULT_RMS_NORM_EPSILON,
-                GgmlCpuGraphBackend::Cpu,
-            )
-            .expect("mapped tied logits");
-            assert_eq!(
-                logits.fused_top1_spec().unwrap().output_weight_tensor_name,
-                tied_weight_name
-            );
-            let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
-            let loaded = runner.load_gguf_weight_context(&runtime_source).unwrap();
-            let mut tied = logits
-                .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded), false)
-                .unwrap();
-            assert!(matches!(
-                tied.executor.as_ref().unwrap().output_weight,
-                LlmWeightHandle::Loaded(_)
-            ));
-            drop(loaded);
-            let mut standalone = logits.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
-            for hidden in [[1.0, 2.0], [-1.0, 0.25]] {
-                assert_eq!(
-                    tied.compute_logits_for_last_hidden(&logits, &hidden)
-                        .unwrap(),
-                    standalone
-                        .compute_logits_for_last_hidden(&logits, &hidden)
-                        .unwrap()
-                );
-            }
-            let embedding_payload = embedding.mapped_payload().expect("mapped embedding view");
-            let logits_payload = logits
-                .mapped_output_weight_payload()
-                .expect("mapped logits view");
-            assert!(
-                embedding_payload.shares_backing_range(logits_payload),
-                "tied consumers must retain views into one physical mmap range"
-            );
-        },
+    let embedding = load_mapped_token_embedding_table_from_reader(&reader, tied_weight_name, 2, 3)
+        .expect("mapped embedding");
+    let logits = load_llm_logits_head_from_reader_with_tensor_names(
+        &reader,
+        2,
+        3,
+        output_norm_name,
+        tied_weight_name,
+        DEFAULT_RMS_NORM_EPSILON,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .expect("mapped tied logits");
+    assert_eq!(
+        logits.fused_top1_spec().unwrap().output_weight_tensor_name,
+        tied_weight_name
+    );
+    let runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+    let loaded = runner.load_gguf_weight_context(&runtime_source).unwrap();
+    let mut tied = logits
+        .new_decoder_runtime(GgmlCpuGraphBackend::Cpu, Some(&loaded), false)
+        .unwrap();
+    assert!(matches!(
+        tied.executor.as_ref().unwrap().output_weight,
+        LlmWeightHandle::Loaded(_)
+    ));
+    drop(loaded);
+    let mut standalone = logits.new_runtime(GgmlCpuGraphBackend::Cpu).unwrap();
+    for hidden in [[1.0, 2.0], [-1.0, 0.25]] {
+        assert_eq!(
+            tied.compute_logits_for_last_hidden(&logits, &hidden)
+                .unwrap(),
+            standalone
+                .compute_logits_for_last_hidden(&logits, &hidden)
+                .unwrap()
+        );
+    }
+    let embedding_payload = embedding.mapped_payload().expect("mapped embedding view");
+    let logits_payload = logits
+        .mapped_output_weight_payload()
+        .expect("mapped logits view");
+    assert!(
+        embedding_payload.shares_backing_range(logits_payload),
+        "tied consumers must retain views into one physical mmap range"
     );
 }
 
@@ -277,34 +270,6 @@ fn logits_head_layout_resolves_vocab_hidden_for_transposed_dims() {
     let layout = resolve_output_weight_layout(&[151936, 1024], 1024, 151936)
         .expect("transposed dims should resolve");
     assert_eq!(layout, OutputWeightLayout::HiddenVocab);
-}
-
-#[test]
-fn logits_head_env_flag_defaults_when_unset() {
-    assert!(parse_env_flag(None, true));
-    assert!(!parse_env_flag(None, false));
-}
-
-#[test]
-fn logits_head_env_flag_accepts_common_true_false_values() {
-    for value in ["1", "true", "yes", "on", " TRUE "] {
-        assert!(
-            parse_env_flag(Some(value), false),
-            "expected true for value {value}"
-        );
-    }
-    for value in ["0", "false", "no", "off", " Off "] {
-        assert!(
-            !parse_env_flag(Some(value), true),
-            "expected false for value {value}"
-        );
-    }
-}
-
-#[test]
-fn logits_head_env_flag_falls_back_to_default_for_unknown_values() {
-    assert!(parse_env_flag(Some("maybe"), true));
-    assert!(!parse_env_flag(Some("maybe"), false));
 }
 
 #[test]

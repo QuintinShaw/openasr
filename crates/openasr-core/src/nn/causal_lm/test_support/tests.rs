@@ -1,4 +1,3 @@
-use super::super::config::QWEN3_LLM_NATIVE_GQA_ENV;
 use super::super::prefill::{
     QWEN3_LLM_DISCRETE_GPU_NONFLASH_PREFILL_QUERY_TOKENS,
     QWEN3_LLM_DISCRETE_GPU_SHORT_PREFILL_QUERY_TOKENS, QWEN3_LLM_GPU_SAFE_PREFILL_QUERY_TOKENS,
@@ -362,37 +361,11 @@ fn resident_prefill_chunk_preserves_each_sequence_token_span() {
 
 #[test]
 fn qwen_llm_native_gqa_default_is_on_for_cpu_metal_off_for_gpu() {
-    assert!(qwen_llm_native_gqa_default_for_backend(
-        GgmlCpuGraphBackend::Cpu
-    ));
-    assert!(qwen_llm_native_gqa_default_for_backend(
-        GgmlCpuGraphBackend::Metal
-    ));
+    assert!(qwen_llm_resolve_use_native_gqa(GgmlCpuGraphBackend::Cpu));
+    assert!(qwen_llm_resolve_use_native_gqa(GgmlCpuGraphBackend::Metal));
     // The discrete-GPU lane (HIP/CUDA/Vulkan) mis-computes native GQA on
     // RDNA4 (gfx1200), so it must default off.
-    assert!(!qwen_llm_native_gqa_default_for_backend(
-        GgmlCpuGraphBackend::Gpu
-    ));
-}
-
-#[test]
-fn qwen_llm_native_gqa_uses_backend_default_when_env_unset() {
-    assert!(qwen_llm_native_gqa_enabled(
-        None,
-        GgmlNativeGqaCapability::Validated
-    ));
-    assert!(qwen_llm_native_gqa_enabled(
-        Some("native"),
-        GgmlNativeGqaCapability::Validated
-    ));
-    assert!(!qwen_llm_native_gqa_enabled(
-        None,
-        GgmlNativeGqaCapability::Unsupported
-    ));
-    assert!(!qwen_llm_native_gqa_enabled(
-        Some("maybe"),
-        GgmlNativeGqaCapability::Unsupported
-    ));
+    assert!(!qwen_llm_resolve_use_native_gqa(GgmlCpuGraphBackend::Gpu));
 }
 
 #[test]
@@ -496,36 +469,6 @@ fn even_prefill_chunk_len_trims_odd_multi_token_widths() {
     // The cap applies before the evenness trim.
     assert_eq!(even_prefill_chunk_len(65, 8), 8);
     assert_eq!(even_prefill_chunk_len(9, 7), 6);
-}
-
-#[test]
-fn qwen_llm_native_gqa_env_can_disable_but_not_promote() {
-    assert!(!qwen_llm_native_gqa_enabled(
-        Some("0"),
-        GgmlNativeGqaCapability::Validated
-    ));
-    assert!(!qwen_llm_native_gqa_enabled(
-        Some("false"),
-        GgmlNativeGqaCapability::Validated
-    ));
-    for raw in [Some("1"), Some("true"), None] {
-        assert!(!qwen_llm_native_gqa_enabled(
-            raw,
-            GgmlNativeGqaCapability::Unsupported
-        ));
-    }
-    crate::test_process_env::with_test_process_env(
-        [(
-            QWEN3_LLM_NATIVE_GQA_ENV,
-            Some(std::ffi::OsString::from("0")),
-        )],
-        || {
-            assert_eq!(
-                qwen_llm_effective_native_gqa_capability(GgmlNativeGqaCapability::Validated),
-                GgmlNativeGqaCapability::Unsupported
-            );
-        },
-    );
 }
 
 #[test]

@@ -438,6 +438,8 @@ pub enum SpeakerEmbeddingPolicy {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionRequest {
+    #[cfg(test)]
+    pub(crate) test_slice_pipeline_width: Option<std::num::NonZeroUsize>,
     pub input_path: std::path::PathBuf,
     pub model_id: String,
     pub model_pack_path: Option<std::path::PathBuf>,
@@ -558,6 +560,8 @@ pub struct TranscriptionRequest {
 impl TranscriptionRequest {
     pub fn new(input_path: impl Into<std::path::PathBuf>, model_id: impl Into<String>) -> Self {
         Self {
+            #[cfg(test)]
+            test_slice_pipeline_width: None,
             input_path: input_path.into(),
             model_id: model_id.into(),
             model_pack_path: None,

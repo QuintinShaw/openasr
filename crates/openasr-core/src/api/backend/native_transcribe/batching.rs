@@ -1,6 +1,7 @@
 use super::*;
 
 /// Only executors with a shared decoder accept wider longform slice batches.
+#[cfg(test)]
 const SLICE_PIPELINE_MAX_WIDTH: usize = 2;
 
 /// Leave headroom for the OS and other work when sizing files or slices.
@@ -9,29 +10,18 @@ pub(super) const OFFLINE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 /// Minimum per-lane budget for activations and private state.
 const OFFLINE_MIN_LANE_BYTES: u64 = 256 * 1024 * 1024;
 
-fn slice_pipeline_explicit_width() -> Option<usize> {
-    std::env::var("OPENASR_SLICE_PIPELINE_WIDTH")
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-}
-
-/// Serial decoding preserves request-level carry. As before, forcing width
-/// above one explicitly accepts independent slices and records dropped carry.
-pub(super) fn slice_pipeline_requested_width(
-    carry_prompt_mode: LongformPromptCarryMode,
+/// The production path is serial. Parity exercises wider slices only in tests.
+#[cfg(test)]
+pub(super) fn test_slice_pipeline_requested_width(
+    width: Option<std::num::NonZeroUsize>,
     shared_limit: Option<usize>,
 ) -> usize {
     if crate::models::native_execution_services::current_file_batch_width().is_some() {
         return 1;
     }
-    if let Some(explicit) = slice_pipeline_explicit_width() {
-        return explicit.clamp(1, shared_limit.unwrap_or(SLICE_PIPELINE_MAX_WIDTH).max(1));
-    }
-    match carry_prompt_mode {
-        LongformPromptCarryMode::Disabled
-        | LongformPromptCarryMode::Text
-        | LongformPromptCarryMode::TokenHistory => 1,
-    }
+    width
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(shared_limit.unwrap_or(SLICE_PIPELINE_MAX_WIDTH).max(1))
 }
 
 /// Bound an offline window by its owner contract and the live memory
@@ -54,25 +44,8 @@ pub(super) fn offline_capped_width(
     (fits.min(ceiling as u64) as usize).max(1)
 }
 
-/// CPU and Metal share host resources. Only discrete devices can use a
-/// wider default if the carry policy permits one. Explicit widths remain
-/// subject to the same memory and ownership limits on every provider.
-pub(super) fn slice_pipeline_default_provider_width(
-    requested_width: usize,
-    provider: crate::ExecutionProvider,
-) -> usize {
-    match provider {
-        crate::ExecutionProvider::Cuda
-        | crate::ExecutionProvider::Hip
-        | crate::ExecutionProvider::Vulkan => requested_width,
-        crate::ExecutionProvider::Cpu
-        | crate::ExecutionProvider::Metal
-        | crate::ExecutionProvider::Accelerator
-        | crate::ExecutionProvider::Unknown => 1,
-    }
-}
-
 /// A silent slice may be suppressed later. The plan length is an upper bound.
+#[cfg(test)]
 pub(super) fn effective_slice_pipeline_width(
     requested_width: usize,
     slices: &[crate::longform::AudioSlice],
@@ -80,20 +53,6 @@ pub(super) fn effective_slice_pipeline_width(
     execution_plan: &ExecutionPlan,
     batching: OfflineBatching,
 ) -> usize {
-    let requested_width = if slice_pipeline_explicit_width().is_some() {
-        requested_width
-    } else {
-        execution_plan
-            .candidates()
-            .first()
-            .map(|candidate| {
-                slice_pipeline_default_provider_width(
-                    requested_width,
-                    candidate.device.route.provider,
-                )
-            })
-            .unwrap_or(1)
-    };
     if requested_width <= 1 || slices.len() <= 1 {
         return 1;
     }
@@ -127,7 +86,7 @@ pub(in super::super) fn file_batch_width(
     pack: &VerifiedPack,
     requested: usize,
 ) -> Result<usize, BackendError> {
-    if requested <= 1 || slice_pipeline_explicit_width().is_some_and(|n| n > 1) {
+    if requested <= 1 {
         return Ok(1);
     }
     let preflight = pack.preflight();
@@ -204,7 +163,7 @@ impl NativeExecutionServices {
         let Some(family) = Self::preview_file_family(model) else {
             return 1;
         };
-        if pack_bytes == 0 || slice_pipeline_explicit_width().is_some_and(|n| n > 1) {
+        if pack_bytes == 0 {
             return 1;
         }
         let batching = self.offline_dispatch().offline_batching(&family, None);

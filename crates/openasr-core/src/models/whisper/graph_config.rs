@@ -8,11 +8,6 @@ use crate::models::graph_runtime_config::{
     has_explicit_thread_override,
 };
 
-const OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU: &str =
-    "OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU";
-const OPENASR_WHISPER_ENABLE_DECODER_GPU: &str = "OPENASR_WHISPER_ENABLE_DECODER_GPU";
-const OPENASR_WHISPER_USE_DECODER_SCHEDULER: &str = "OPENASR_WHISPER_GGML_USE_DECODER_SCHEDULER";
-
 /// Typed request-route snapshot that selects the CUDA/Vulkan Exact-mode default.
 ///
 /// The constructor reads only the already-resolved request route. This avoids
@@ -82,9 +77,8 @@ fn whisper_encoder_graph_config_with_policy(
 pub(crate) fn whisper_encoder_prelude_graph_config(
     backend: GgmlCpuGraphBackend,
 ) -> GgmlCpuGraphConfig {
-    whisper_encoder_prelude_graph_config_with_overrides(
+    whisper_encoder_prelude_graph_config_with_threads(
         whisper_runtime_graph_config(backend),
-        whisper_encoder_prelude_gpu_enabled,
         has_explicit_thread_override(),
     )
 }
@@ -93,68 +87,20 @@ pub(crate) fn whisper_decoder_graph_config(
     backend: GgmlCpuGraphBackend,
     placement_policy: WhisperDecoderPlacementPolicy,
 ) -> GgmlCpuGraphConfig {
-    let decoder_gpu_raw = std::env::var(OPENASR_WHISPER_ENABLE_DECODER_GPU).ok();
-    let decoder_scheduler_raw = std::env::var(OPENASR_WHISPER_USE_DECODER_SCHEDULER).ok();
-    whisper_decoder_graph_config_with_overrides(
+    whisper_decoder_graph_config_for_policy(
         whisper_runtime_graph_config(backend),
         placement_policy,
-        decoder_gpu_raw.as_deref(),
-        decoder_scheduler_raw.as_deref(),
         has_explicit_thread_override(),
     )
 }
 
-fn whisper_decoder_gpu_enabled(
-    backend: GgmlCpuGraphBackend,
-    placement_policy: WhisperDecoderPlacementPolicy,
-    decoder_gpu_raw: Option<&str>,
-) -> bool {
-    if placement_policy.uses_exact_cuda_or_vulkan_default(backend) {
-        // Current CUDA/Vulkan measurements favor the direct reusable decoder
-        // across published Whisper geometries. The stage knob remains an
-        // explicit diagnostic opt-out; production FullDevice attestation will
-        // reject that CPU override instead of silently weakening placement.
-        return crate::ggml_runtime::env_toggle_with_raw(None, decoder_gpu_raw, true);
-    }
-
-    // CPU, Metal, HIP, and all non-Exact requests retain their existing
-    // resolution behavior exactly.
-    backend == GgmlCpuGraphBackend::Cpu
-        || crate::ggml_runtime::env_toggle_with_raw(None, decoder_gpu_raw, true)
-}
-
-fn whisper_decoder_graph_config_with_overrides(
+fn whisper_decoder_graph_config_for_policy(
     mut config: GgmlCpuGraphConfig,
     placement_policy: WhisperDecoderPlacementPolicy,
-    decoder_gpu_raw: Option<&str>,
-    decoder_scheduler_raw: Option<&str>,
     has_explicit_thread_override: bool,
 ) -> GgmlCpuGraphConfig {
-    if config.backend.is_gpu_class()
-        && !whisper_decoder_gpu_enabled(config.backend, placement_policy, decoder_gpu_raw)
-    {
-        // A production FullDevice candidate rejects this CPU graph at the
-        // runner boundary. This remains useful for direct benchmarking and
-        // for future descriptors that explicitly declare a split topology;
-        // it cannot silently weaken the current production candidate.
-        config.backend = GgmlCpuGraphBackend::Cpu;
+    if placement_policy.uses_exact_cuda_or_vulkan_default(config.backend) {
         config.use_scheduler = false;
-    } else if config.backend.is_gpu_class() {
-        // CUDA/Vulkan Exact decoder execution defaults to the reusable direct
-        // graph. The scheduler knob is considered only after final placement
-        // remains GPU, so an explicit scheduler value can never revive a
-        // scheduler after the diagnostic CPU opt-out.
-        let scheduler_default =
-            if placement_policy.uses_exact_cuda_or_vulkan_default(config.backend) {
-                false
-            } else {
-                config.use_scheduler
-            };
-        config.use_scheduler = crate::ggml_runtime::env_toggle_with_raw(
-            None,
-            decoder_scheduler_raw,
-            scheduler_default,
-        );
     }
     if !has_explicit_thread_override {
         config.n_threads = GgmlCpuGraphConfig::resolve_runtime_thread_count_for(
@@ -165,25 +111,10 @@ fn whisper_decoder_graph_config_with_overrides(
     config
 }
 
-fn whisper_encoder_prelude_gpu_enabled(backend: GgmlCpuGraphBackend) -> bool {
-    if backend == GgmlCpuGraphBackend::Cpu {
-        return true;
-    }
-    let gpu_raw = std::env::var(OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU).ok();
-    crate::ggml_runtime::env_toggle_with_raw(None, gpu_raw.as_deref(), true)
-}
-
-fn whisper_encoder_prelude_graph_config_with_overrides(
+fn whisper_encoder_prelude_graph_config_with_threads(
     mut base: GgmlCpuGraphConfig,
-    prelude_gpu_enabled: impl FnOnce(GgmlCpuGraphBackend) -> bool,
     has_explicit_thread_override: bool,
 ) -> GgmlCpuGraphConfig {
-    if base.backend.is_gpu_class() && !prelude_gpu_enabled(base.backend) {
-        // As with decoder tuning, a production FullDevice candidate rejects
-        // this direct-diagnostic CPU graph rather than silently relabeling it.
-        base.backend = GgmlCpuGraphBackend::Cpu;
-        base.use_scheduler = false;
-    }
     if !has_explicit_thread_override {
         base.n_threads = GgmlCpuGraphConfig::resolve_runtime_thread_count_for(
             base.backend,
@@ -280,52 +211,13 @@ mod tests {
     }
 
     #[test]
-    fn prelude_uses_only_the_gpu_toggle_on_metal() {
-        let gpu = OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU;
-        let retired = "OPENASR_WHISPER_GGML_ENABLE_ENCODER_PRELUDE_METAL";
-        for (value, old, expected) in [
-            (None, None, true),
-            (None, Some("0"), true),
-            (Some("0"), Some("1"), false),
-            (Some("1"), Some("0"), true),
-        ] {
-            crate::test_process_env::with_test_process_env(
-                [(gpu, value.map(Into::into)), (retired, old.map(Into::into))],
-                || {
-                    assert_eq!(
-                        whisper_encoder_prelude_gpu_enabled(GgmlCpuGraphBackend::Metal),
-                        expected
-                    );
-                },
-            );
-        }
-    }
-
-    #[test]
-    fn prelude_disable_routes_metal_to_cpu() {
-        let config = whisper_encoder_prelude_graph_config_with_overrides(
+    fn prelude_keeps_metal_backend() {
+        let config = whisper_encoder_prelude_graph_config_with_threads(
             GgmlCpuGraphConfig {
                 backend: GgmlCpuGraphBackend::Metal,
                 use_scheduler: true,
                 ..GgmlCpuGraphConfig::conservative_default()
             },
-            |_| false,
-            false,
-        );
-
-        assert!(matches!(config.backend, GgmlCpuGraphBackend::Cpu));
-        assert!(!config.use_scheduler);
-    }
-
-    #[test]
-    fn prelude_can_explicitly_keep_metal_backend() {
-        let config = whisper_encoder_prelude_graph_config_with_overrides(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Metal,
-                use_scheduler: true,
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            |_| true,
             false,
         );
 
@@ -333,30 +225,13 @@ mod tests {
     }
 
     #[test]
-    fn prelude_disable_routes_gpu_to_cpu() {
-        let config = whisper_encoder_prelude_graph_config_with_overrides(
+    fn prelude_keeps_gpu_backend() {
+        let config = whisper_encoder_prelude_graph_config_with_threads(
             GgmlCpuGraphConfig {
                 backend: GgmlCpuGraphBackend::Gpu,
                 use_scheduler: true,
                 ..GgmlCpuGraphConfig::conservative_default()
             },
-            |_| false,
-            false,
-        );
-
-        assert!(matches!(config.backend, GgmlCpuGraphBackend::Cpu));
-        assert!(!config.use_scheduler);
-    }
-
-    #[test]
-    fn prelude_can_explicitly_keep_gpu_backend() {
-        let config = whisper_encoder_prelude_graph_config_with_overrides(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Gpu,
-                use_scheduler: true,
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            |_| true,
             false,
         );
 
@@ -364,53 +239,15 @@ mod tests {
     }
 
     #[test]
-    fn decoder_can_disable_scheduler_without_changing_gpu_backend() {
-        let config = whisper_decoder_graph_config_with_overrides(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Gpu,
-                use_scheduler: true,
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            WhisperDecoderPlacementPolicy::for_test(true),
-            None,
-            Some("0"),
-            false,
-        );
-
-        assert_eq!(config.backend, GgmlCpuGraphBackend::Gpu);
-        assert!(!config.use_scheduler);
-    }
-
-    #[test]
-    fn decoder_explicit_opt_out_can_move_to_cpu_without_changing_other_stages() {
-        let config = whisper_decoder_graph_config_with_overrides(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Gpu,
-                use_scheduler: true,
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            WhisperDecoderPlacementPolicy::for_test(true),
-            Some("0"),
-            None,
-            false,
-        );
-
-        assert_eq!(config.backend, GgmlCpuGraphBackend::Cpu);
-        assert!(!config.use_scheduler);
-    }
-
-    #[test]
-    fn decoder_preserves_resolved_scheduler_for_non_exact_requests_when_stage_knob_is_unset() {
+    fn decoder_preserves_resolved_scheduler_for_non_exact_requests() {
         for use_scheduler in [false, true] {
-            let config = whisper_decoder_graph_config_with_overrides(
+            let config = whisper_decoder_graph_config_for_policy(
                 GgmlCpuGraphConfig {
                     backend: GgmlCpuGraphBackend::Gpu,
                     use_scheduler,
                     ..GgmlCpuGraphConfig::conservative_default()
                 },
                 WhisperDecoderPlacementPolicy::for_test(false),
-                None,
-                None,
                 false,
             );
 
@@ -432,59 +269,18 @@ mod tests {
 
     #[test]
     fn exact_cuda_vulkan_direct_gpu_default_starts_without_scheduler() {
-        let config = whisper_decoder_graph_config_with_overrides(
+        let config = whisper_decoder_graph_config_for_policy(
             GgmlCpuGraphConfig {
                 backend: GgmlCpuGraphBackend::Gpu,
                 use_scheduler: true,
                 ..GgmlCpuGraphConfig::conservative_default()
             },
             WhisperDecoderPlacementPolicy::for_test(true),
-            None,
-            None,
             false,
         );
 
         assert_eq!(config.backend, GgmlCpuGraphBackend::Gpu);
         assert!(!config.use_scheduler);
-    }
-
-    #[test]
-    fn exact_cuda_vulkan_env_decoder_enable_keeps_gpu_and_can_enable_scheduler() {
-        let config = whisper_decoder_graph_config_with_overrides(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Gpu,
-                use_scheduler: true,
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            WhisperDecoderPlacementPolicy::for_test(true),
-            Some("1"),
-            Some("1"),
-            false,
-        );
-
-        assert_eq!(config.backend, GgmlCpuGraphBackend::Gpu);
-        assert!(config.use_scheduler);
-    }
-
-    #[test]
-    fn exact_cuda_vulkan_env_decoder_disable_overrides_direct_gpu_default() {
-        let config = whisper_decoder_graph_config_with_overrides(
-            GgmlCpuGraphConfig {
-                backend: GgmlCpuGraphBackend::Gpu,
-                use_scheduler: false,
-                ..GgmlCpuGraphConfig::conservative_default()
-            },
-            WhisperDecoderPlacementPolicy::for_test(true),
-            Some("0"),
-            Some("1"),
-            false,
-        );
-
-        assert_eq!(config.backend, GgmlCpuGraphBackend::Cpu);
-        assert!(
-            !config.use_scheduler,
-            "scheduler env must not apply after an explicit CPU decoder override"
-        );
     }
 
     #[test]

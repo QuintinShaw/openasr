@@ -60,7 +60,7 @@ use crate::models::system_memory_owner::{
 };
 use crate::nn::causal_lm::{
     Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput, qwen_llm_effective_native_gqa_capability,
+    Qwen3AsrPromptTokenInput,
 };
 use crate::nn::firered_encoder_support::FireRedEncoderMetadata;
 use crate::nn::firered_encoder_support::frontend::{FireRedFbankFrontend, apply_cmvn};
@@ -359,16 +359,6 @@ fn validate_firered_llm_unified_runtime(
     )
     .map_err(|source| FireRedLlmExecutorError::UnifiedBindingCoalescing { source })?;
     Ok(())
-}
-
-fn firered_llm_native_gqa_capability(
-    backend: GgmlCpuGraphBackend,
-    preference: Option<&RequestBackendPreference>,
-    resolved: GgmlNativeGqaCapability,
-) -> GgmlNativeGqaCapability {
-    qwen_llm_effective_native_gqa_capability(firered_llm_native_gqa_candidate(
-        backend, preference, resolved,
-    ))
 }
 
 fn firered_llm_native_gqa_candidate(

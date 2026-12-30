@@ -71,9 +71,6 @@ on the exact provider, device and supported driver. Ordinary product use,
 including Auto, requires activation; local import alone is not activation.
 Isolated qualification and verified local trials have separate gates.
 
-For Whisper diagnostics on Metal, replace `OPENASR_WHISPER_GGML_ENABLE_ENCODER_PRELUDE_METAL`
-with `OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU` (enabled by default).
-
 ## Cutting a release
 
 1. On `main`, run:

@@ -87,10 +87,7 @@ use super::batched_decode::{
 };
 #[cfg(test)]
 use super::capacity::WHISPER_MAX_GENERATED_TOKENS as WHISPER_DEFAULT_DECODE_MAX_GENERATED_TOKENS_CAP;
-use super::execution_policy::{
-    whisper_decoder_cross_flash_attention_enabled, whisper_decoder_self_flash_attention_enabled,
-    whisper_encoder_flash_attention_enabled, whisper_parallel_encoder_and_decoder_static_enabled,
-};
+use super::execution_policy::whisper_parallel_encoder_and_decoder_static_enabled;
 use super::execution_trace::{
     OPENASR_WHISPER_GGML_TRACE_ENV, WHISPER_GGML_TRACE_DECODE_STEP_INTERVAL, WhisperGgmlTrace,
 };
@@ -181,12 +178,6 @@ const WHISPER_RUNTIME_ACTOR_MAX_IDLE_ENTRIES: usize = 8;
 const WHISPER_ENCODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
 const WHISPER_DECODER_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize =
     WHISPER_DECODER_PERSISTENT_SESSION_POOL_CAPACITY;
-const OPENASR_WHISPER_DISABLE_UNIFIED_GPU_RUNTIME: &str =
-    "OPENASR_WHISPER_DISABLE_UNIFIED_GPU_RUNTIME";
-const OPENASR_WHISPER_ENABLE_UNIFIED_GPU_RUNTIME: &str =
-    "OPENASR_WHISPER_ENABLE_UNIFIED_GPU_RUNTIME";
-const OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS: &str =
-    "OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS";
 const WHISPER_ENCODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 
 fn whisper_can_use_serve_batch(
@@ -437,7 +428,7 @@ pub(super) struct WhisperExecutionOutput {
 struct WhisperEncoderPersistentStaticSession {
     // Field order is load-bearing: resident arenas and loaded bindings must
     // release their backend buffers before the runner releases the backend.
-    resident_weights: Option<WhisperEncoderResidentWeightCache>,
+    resident_weights: WhisperEncoderResidentWeightCache,
     runner: GgmlCpuGraphRunner,
     graph_config: GgmlCpuGraphConfig,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
@@ -457,12 +448,10 @@ impl WhisperEncoderPersistentStaticSession {
     }
 
     fn loaded_weight_binding_identity(&self) -> Option<GgmlLoadedWeightBindingIdentity> {
-        self.resident_weights.as_ref().and_then(|weights| {
-            weights
-                ._loaded
-                .as_ref()
-                .map(|loaded| self.runner.loaded_weight_binding_identity(loaded))
-        })
+        self.resident_weights
+            ._loaded
+            .as_ref()
+            .map(|loaded| self.runner.loaded_weight_binding_identity(loaded))
     }
 }
 
@@ -1232,7 +1221,7 @@ impl WhisperEncoderGraphRunner for WhisperCpuEncoderGraphComputeRunnerV0 {
             input.plan,
             input.encoder_hidden_input_f32,
             &mut session.runner,
-            session.resident_weights.as_ref(),
+            Some(&session.resident_weights),
         )
     }
 }
@@ -1385,8 +1374,7 @@ fn run_encoder_graph_with_runner(
 
         let head_dim = plan.output_hidden_size / execution.encoder_attention_heads;
         let attention_scale = 1.0f32 / (head_dim as f32).sqrt();
-        let use_flash_attention = whisper_encoder_flash_attention_enabled()
-            && graph.supports_flash_attn_ext_head_dim(head_dim);
+        let use_flash_attention = graph.supports_flash_attn_ext_head_dim(head_dim);
         let attn_context = if use_flash_attention {
             let use_strided_views = graph_config.backend.is_gpu_class();
             let q = reshape_encoder_projection_to_heads_for_flash(
@@ -2757,18 +2745,6 @@ fn emit_encoder_resident_weight_cache_reuse_trace() {
     );
 }
 
-fn whisper_encoder_resident_weights_enabled() -> bool {
-    // Keep the opt-out as a correctness/perf escape hatch while resident
-    // encoder weights are the default fast path.
-    !matches!(
-        std::env::var("OPENASR_WHISPER_GGML_RESIDENT_ENCODER_WEIGHTS")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("off")
-    )
-}
-
 fn apply_encoder_affine_layer_norm<'a>(
     graph: &mut GgmlCpuGraphBuilder<'a>,
     uploads: &mut Vec<WhisperEncoderGraphUpload<'a>>,
@@ -3335,14 +3311,11 @@ fn whisper_loaded_f16_weight_mode(
     encoder: GgmlCpuGraphConfig,
     decoder: GgmlCpuGraphConfig,
     tensor_types: impl Iterator<Item = i32>,
-    disable_gpu_raw: Option<&str>,
 ) -> WhisperLoadedF16WeightMode {
     use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32};
     use WhisperLoadedF16WeightMode::{ArenaCopy, LoadedView};
 
-    let direct_device = placement == Some(ExecutionPlacement::FullDevice)
-        && !encoder.use_scheduler
-        && crate::ggml_runtime::env_toggle_with_raw(disable_gpu_raw, None, true);
+    let direct_device = placement == Some(ExecutionPlacement::FullDevice) && !encoder.use_scheduler;
     if backend != encoder.backend {
         return ArenaCopy;
     }
@@ -3385,7 +3358,7 @@ fn whisper_loaded_f16_weight_mode(
     if has_f16 { LoadedView } else { ArenaCopy }
 }
 
-fn whisper_unified_runtime_enabled_with_override(
+fn whisper_unified_runtime_policy(
     backend: GgmlCpuGraphBackend,
     backend_preference: Option<&RequestBackendPreference>,
     placement: Option<ExecutionPlacement>,
@@ -3393,17 +3366,13 @@ fn whisper_unified_runtime_enabled_with_override(
     decoder_config: GgmlCpuGraphConfig,
     geometry: WhisperUnifiedRuntimeGeometry,
     allow_persistent_session_reuse: bool,
-    disable_raw: Option<&str>,
-    enable_raw: Option<&str>,
 ) -> bool {
     let exact_provider = crate::ggml_runtime::proven_discrete_gpu_provider(backend_preference);
-    let default_enabled = matches!(exact_provider, Some(ExecutionProvider::Vulkan))
+    let enabled = matches!(exact_provider, Some(ExecutionProvider::Vulkan))
         || (matches!(
             exact_provider,
             Some(ExecutionProvider::Cuda | ExecutionProvider::Hip)
         ) && (allow_persistent_session_reuse || geometry.favors_cuda_unified_runtime()));
-    let enabled =
-        crate::ggml_runtime::env_toggle_with_raw(disable_raw, enable_raw, default_enabled);
     enabled
         && backend == GgmlCpuGraphBackend::Gpu
         && encoder_config.backend == GgmlCpuGraphBackend::Gpu
@@ -3420,7 +3389,7 @@ fn whisper_unified_runtime_enabled(
     runtime: &WhisperPreparedRuntime,
     allow_persistent_session_reuse: bool,
 ) -> bool {
-    whisper_unified_runtime_enabled_with_override(
+    whisper_unified_runtime_policy(
         backend,
         request_backend_override().as_ref(),
         current_execution_placement(),
@@ -3428,12 +3397,6 @@ fn whisper_unified_runtime_enabled(
         whisper_decoder_graph_config(backend, decoder_placement_policy),
         WhisperUnifiedRuntimeGeometry::from_runtime(runtime),
         allow_persistent_session_reuse,
-        std::env::var(OPENASR_WHISPER_DISABLE_UNIFIED_GPU_RUNTIME)
-            .ok()
-            .as_deref(),
-        std::env::var(OPENASR_WHISPER_ENABLE_UNIFIED_GPU_RUNTIME)
-            .ok()
-            .as_deref(),
     )
 }
 
@@ -4141,26 +4104,21 @@ fn build_whisper_encoder_persistent_static_session(
             reason: format!("could not initialize ggml cpu graph runner: {error}"),
         }
     })?;
-    let resident_weights = if whisper_encoder_resident_weights_enabled() {
-        let resident_start = Instant::now();
-        let encoder_tensor_index = build_encoder_tensor_index(encoder_weights);
-        let cache = build_encoder_resident_weight_cache(
-            &runner,
-            &encoder_tensor_index,
-            encoder_weights,
-            plan,
-            runtime_preflight,
-            loaded_f16_weight_mode,
-        )?;
-        emit_encoder_resident_weight_trace(
-            cache.upload_stats.count,
-            cache.upload_stats.bytes,
-            resident_start.elapsed().as_millis(),
-        );
-        Some(cache)
-    } else {
-        None
-    };
+    let resident_start = Instant::now();
+    let encoder_tensor_index = build_encoder_tensor_index(encoder_weights);
+    let resident_weights = build_encoder_resident_weight_cache(
+        &runner,
+        &encoder_tensor_index,
+        encoder_weights,
+        plan,
+        runtime_preflight,
+        loaded_f16_weight_mode,
+    )?;
+    emit_encoder_resident_weight_trace(
+        resident_weights.upload_stats.count,
+        resident_weights.upload_stats.bytes,
+        resident_start.elapsed().as_millis(),
+    );
     Ok(WhisperEncoderPersistentStaticSession {
         runner,
         resident_weights,
@@ -4416,9 +4374,6 @@ fn execute_whisper_with_prepared_runtime(
             .tensors()
             .iter()
             .map(|t| t.ggml_type),
-        std::env::var(OPENASR_WHISPER_DISABLE_GPU_LOADED_F16_WEIGHTS)
-            .ok()
-            .as_deref(),
     );
     let unified_enabled = whisper_unified_runtime_enabled(
         resolved_backend,
@@ -4458,8 +4413,7 @@ fn execute_whisper_with_prepared_runtime(
             decoder_graph_config,
             reuse_mode,
         )
-        .is_some()
-        && !super::execution_policy::parallel_static_overridden();
+        .is_some();
     let use_unified_owner = whisper_should_checkout_unified_owner(
         skip_serve_batch,
         will_use_serve_batch,
@@ -5523,15 +5477,11 @@ fn whisper_word_timestamp_mode(
 /// alter the decode path; diarization-forced anchors must leave both flags
 /// exactly as a request without word timestamps would.
 fn whisper_decoder_cross_attention_flags(
-    cross_flash_attention_enabled: bool,
     request_options: &GgmlAsrExecutionOptions,
 ) -> (bool, bool) {
     let collect_cross_attention =
         whisper_word_timestamp_mode(request_options) == WhisperWordTimestampMode::CrossAttention;
-    (
-        cross_flash_attention_enabled && !collect_cross_attention,
-        collect_cross_attention,
-    )
+    (!collect_cross_attention, collect_cross_attention)
 }
 
 fn whisper_cross_attention_word_timestamps(
@@ -6039,10 +5989,7 @@ fn run_whisper_decode_loop(
         !decoder_persistent_weights.supports_cross_attention_for_plan(persistent_weight_plan);
     let word_timestamp_mode = whisper_word_timestamp_mode(request_options);
     let (decoder_cross_flash_attention, decoder_collect_cross_attention) =
-        whisper_decoder_cross_attention_flags(
-            whisper_decoder_cross_flash_attention_enabled(),
-            request_options,
-        );
+        whisper_decoder_cross_attention_flags(request_options);
     // Whisper language auto-detection (LID): only when the request language is
     // auto (unset) and the pack is multilingual. Runs one decoder step over
     // `[<sot>]`, reusing the encoder + the cross-attention cache populated above
@@ -6057,7 +6004,7 @@ fn run_whisper_decode_loop(
     {
         let detect_config = WhisperDecoderGraphExecutionConfig {
             attention_heads: execution.decoder_attention_heads,
-            use_self_flash_attention: whisper_decoder_self_flash_attention_enabled(),
+            use_self_flash_attention: true,
             use_cross_flash_attention: decoder_cross_flash_attention,
             collect_cross_attention: false,
             layer_norm_epsilon: 1.0e-5_f32,
@@ -6109,7 +6056,7 @@ fn run_whisper_decode_loop(
     };
     let decoder_graph_config = WhisperDecoderGraphExecutionConfig {
         attention_heads: execution.decoder_attention_heads,
-        use_self_flash_attention: whisper_decoder_self_flash_attention_enabled(),
+        use_self_flash_attention: true,
         use_cross_flash_attention: decoder_cross_flash_attention,
         collect_cross_attention: decoder_collect_cross_attention,
         layer_norm_epsilon: 1.0e-5_f32,

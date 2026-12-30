@@ -283,9 +283,7 @@ pub(crate) fn load_cohere_transcribe_encoder_weights_from_reader(
             out_norm_weight: vector(&names.out_norm_weight, enc_d_model)?,
             out_norm_bias: vector(&names.out_norm_bias, enc_d_model)?,
         };
-        if std::env::var_os("OPENASR_COHERE_DISABLE_BN_FOLD").is_none() {
-            fold_conformer_conv_batchnorm_into_depthwise(&mut layer, enc_d_model)?;
-        }
+        fold_conformer_conv_batchnorm_into_depthwise(&mut layer, enc_d_model)?;
         if layer_idx == 0 && std::env::var_os("OPENASR_COHERE_DEBUG_CONV_DIMS").is_some() {
             eprintln!(
                 "openasr cohere conv dims: pw1={:?} dw={:?} pw2={:?}",
