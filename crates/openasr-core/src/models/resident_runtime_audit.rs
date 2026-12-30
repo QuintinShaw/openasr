@@ -232,7 +232,7 @@ const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
     (
         ResidentSurface::Auxiliary,
         "models/seq2seq_serve_batch.rs",
-        "ServeBatchOwner",
+        "ServeBatchWorker",
         ResidentSiteStatus::Active,
     ),
 ];
