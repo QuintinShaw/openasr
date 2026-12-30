@@ -26,6 +26,9 @@ use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReade
 use crate::models::ctc_greedy_decode::CtcGreedyDecodeResult;
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
 use crate::models::decode_policy_component_registry::run_builtin_ctc_decode_policy;
+use crate::models::fastconformer::parakeet::Parakeet;
+use crate::models::fastconformer::parakeet_frontend::ParakeetFrontend;
+use crate::models::fastconformer::parakeet_tokenizer::ParakeetTokenizer;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionViewRequest, GgmlAsrStreamingExecutor,
     GgmlAsrStreamingSessionRequest, GgmlAsrViewExecutor,
@@ -37,8 +40,8 @@ use crate::models::native_execution_services::session::{
 };
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::parakeet_runtime_memory::{
-    FastConformerMemoryTopology, FastConformerSystemMemoryPlan, checked_sum,
-    plan_fastconformer_system_memory, tokenizer_quote_bytes,
+    FastConformerSystemMemoryPlan, checked_sum, plan_fastconformer_system_memory,
+    tokenizer_quote_bytes,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
@@ -50,11 +53,9 @@ use crate::{NativeAsrSession, PARAKEET_CTC_GGML_ADAPTER_ID};
 
 use super::encoder_graph::ParakeetCtcEncoderGraph;
 use super::encoder_weights::{ParakeetEncoderWeights, load_parakeet_ctc_encoder_weights};
-use super::frontend::ParakeetFrontend;
 use super::runtime_contract::{
     ParakeetCtcExecutionMetadata, parse_parakeet_ctc_execution_metadata,
 };
-use super::tokenizer::ParakeetTokenizer;
 
 const PARAKEET_CTC_RUNTIME_MAX_IDLE_ENTRIES: usize = 4;
 const PARAKEET_CTC_RUNTIME_MAX_INSTANCES_PER_KEY: usize = 4;
@@ -107,8 +108,8 @@ pub(crate) fn transcribe_parakeet_ctc_pcm(
 ) -> Result<ParakeetCtcTranscription, String> {
     let metadata =
         parse_parakeet_ctc_execution_metadata(gguf_metadata).map_err(|e| e.to_string())?;
-    let tokenizer = ParakeetTokenizer::from_metadata(gguf_metadata)?;
-    let frontend = ParakeetFrontend::new(&metadata);
+    let tokenizer = ParakeetTokenizer::from_metadata(gguf_metadata, Parakeet::Ctc)?;
+    let frontend = ParakeetFrontend::with_n_mels(metadata.n_mels);
     let features = frontend
         .features_from_samples(samples)
         .map_err(|e| e.to_string())?;
@@ -243,7 +244,7 @@ fn build_runtime(
     backend: GgmlCpuGraphBackend,
     plan: FastConformerSystemMemoryPlan,
 ) -> Result<(ParakeetCtcPreparedRuntime, u64, u64), String> {
-    let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
+    let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata, Parakeet::Ctc)?;
     let tokenizer_bytes = tokenizer.retained_system_memory_bytes()?;
     let weights =
         load_parakeet_ctc_encoder_weights(reader, &metadata).map_err(|error| error.to_string())?;
@@ -287,13 +288,7 @@ fn parakeet_ctc_runtime_system_memory_quote(
     let tokenizer_bytes = tokenizer_quote_bytes(gguf_metadata, "parakeet-ctc")?;
     let plan = plan_fastconformer_system_memory(
         tensor_index,
-        FastConformerMemoryTopology {
-            n_layers: metadata.n_layers,
-            hidden_size: metadata.hidden_size,
-            checkpoint_has_projection_biases: true,
-            bound_tail_weight: "ctc.head.weight",
-            retained_tail_bias: "ctc.head.bias",
-        },
+        Parakeet::Ctc.topology(metadata.n_layers, metadata.hidden_size),
     )?;
     let retained_bytes = checked_sum(
         [tokenizer_bytes, plan.graph_retained_bytes],
@@ -338,7 +333,7 @@ impl ParakeetCtcPreparedRuntime {
         phrase_bias: Option<&PhraseBiasConfig>,
         decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     ) -> Result<CtcGreedyDecodeResult, String> {
-        let frontend = ParakeetFrontend::new(&self.metadata);
+        let frontend = ParakeetFrontend::with_n_mels(self.metadata.n_mels);
         let features = frontend
             .features_from_samples(samples)
             .map_err(|e| e.to_string())?;

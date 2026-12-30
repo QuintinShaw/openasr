@@ -9,15 +9,13 @@
 //! The v3 checkpoint has NO attention/conv/FFN biases (`attention_bias` /
 //! `convolution_bias` false), so the shared graph skips their additions.
 
-use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
-use crate::models::fastconformer::{self, FastConformerLayerWeights, FastConformerWeightsError};
-// Re-exported (not just imported) so `parakeet_tdt::greedy`/`predictor` --
-// which construct `NamedTensor` values directly in their own tests -- can
-// keep referring to it as `encoder_weights::NamedTensor`, unchanged by the
-// type's move into the shared `fastconformer` module.
-pub(crate) use crate::models::fastconformer::NamedTensor;
-
 use super::runtime_contract::ParakeetTdtExecutionMetadata;
+use crate::ggml_runtime::{GgufTensorDataReadError, GgufTensorDataReader};
+use crate::models::fastconformer;
+use crate::models::fastconformer::FastConformerWeightsError;
+pub(crate) use crate::models::fastconformer::NamedTensor;
+use crate::models::fastconformer::parakeet::Parakeet;
+pub(crate) use crate::models::fastconformer::parakeet::ParakeetEncoderWeights as ParakeetTdtEncoderWeights;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetTdtWeightsError {
@@ -44,21 +42,6 @@ impl FastConformerWeightsError for ParakeetTdtWeightsError {
     fn not_in_contract(name: String) -> Self {
         Self::NotInContract { name }
     }
-}
-
-/// The v3 checkpoint omits projection biases.
-pub(crate) type ParakeetTdtEncoderLayerWeights = FastConformerLayerWeights;
-
-#[derive(Debug, Clone)]
-pub(crate) struct ParakeetTdtEncoderWeights {
-    /// dw-striding subsampling conv2d/linear tensors (`enc.sub.*`).
-    pub subsampling: Vec<NamedTensor>,
-    pub layers: Vec<ParakeetTdtEncoderLayerWeights>,
-    /// Joint encoder projection `enc.proj.{weight,bias}` (d_model -> joint
-    /// hidden), applied in-graph after the conformer stack. The weight is
-    /// bound zero-copy (values dropped); the bias stays host f32.
-    pub enc_proj_weight: NamedTensor,
-    pub enc_proj_bias: NamedTensor,
 }
 
 /// CPU-oracle prediction network weights. Accelerated execution never builds
@@ -91,16 +74,6 @@ pub(crate) struct ParakeetTdtJointWeights {
     /// rows over the ReLU'd joint hidden.
     pub out_weight: NamedTensor,
     pub out_bias: NamedTensor,
-}
-
-impl ParakeetTdtEncoderWeights {
-    pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-        crate::models::parakeet_runtime_memory::fastconformer_weights_retained_bytes(
-            &self.subsampling,
-            &self.layers,
-            &[&self.enc_proj_weight, &self.enc_proj_bias],
-        )
-    }
 }
 
 impl ParakeetTdtPredictorWeights {
@@ -191,49 +164,35 @@ pub(crate) fn load_parakeet_tdt_encoder_weights(
     metadata: &ParakeetTdtExecutionMetadata,
 ) -> Result<ParakeetTdtEncoderWeights, ParakeetTdtWeightsError> {
     let guard = parakeet_tdt_read_guard(metadata);
-    let subsampling =
-        fastconformer::load_fastconformer_subsampling::<ParakeetTdtWeightsError>(reader, &guard)?;
-
-    let mut layers = Vec::with_capacity(metadata.n_layers);
-    for layer in 0..metadata.n_layers {
-        layers.push(fastconformer::load_fastconformer_layer::<
-            ParakeetTdtWeightsError,
-        >(
-            reader, &guard, layer, metadata.hidden_size, false
-        )?);
-    }
-
-    let mut enc_proj_weight: NamedTensor =
-        fastconformer::load_named::<ParakeetTdtWeightsError>(reader, &guard, "enc.proj.weight")?;
-    let enc_proj_bias: NamedTensor =
-        fastconformer::load_named::<ParakeetTdtWeightsError>(reader, &guard, "enc.proj.bias")?;
+    let mut weights = ParakeetTdtEncoderWeights::load::<ParakeetTdtWeightsError>(
+        reader,
+        &guard,
+        metadata.n_layers,
+        metadata.hidden_size,
+        Parakeet::Tdt,
+    )?;
     let expected_proj = checked_expectation(
-        &enc_proj_weight.name,
+        &weights.weight.name,
         metadata.joint_hidden.checked_mul(metadata.hidden_size),
         "joint_hidden * hidden_size overflows",
     )?;
-    if enc_proj_weight.element_count() != expected_proj {
+    if weights.weight.element_count() != expected_proj {
         return Err(ParakeetTdtWeightsError::ElementCount {
-            name: enc_proj_weight.name.clone(),
-            got: enc_proj_weight.element_count(),
+            name: weights.weight.name.clone(),
+            got: weights.weight.element_count(),
             expected: expected_proj,
         });
     }
-    if enc_proj_bias.element_count() != metadata.joint_hidden {
+    if weights.bias.element_count() != metadata.joint_hidden {
         return Err(ParakeetTdtWeightsError::ElementCount {
-            name: enc_proj_bias.name.clone(),
-            got: enc_proj_bias.element_count(),
+            name: weights.bias.name.clone(),
+            got: weights.bias.element_count(),
             expected: metadata.joint_hidden,
         });
     }
-    enc_proj_weight.drop_bound_payload();
+    weights.weight.drop_bound_payload();
 
-    Ok(ParakeetTdtEncoderWeights {
-        subsampling,
-        layers,
-        enc_proj_weight,
-        enc_proj_bias,
-    })
+    Ok(weights)
 }
 
 pub(crate) fn load_parakeet_tdt_predictor_weights(
@@ -380,12 +339,9 @@ mod tests {
         assert!(l0.ff1_up_weight.values.is_empty());
         assert_eq!(l0.ff1_up_weight.dims.iter().product::<usize>(), 4096 * 1024);
         // Joint encoder projection present + bound.
-        assert!(weights.enc_proj_weight.values.is_empty());
-        assert_eq!(
-            weights.enc_proj_weight.dims.iter().product::<usize>(),
-            1024 * 640
-        );
-        assert_eq!(weights.enc_proj_bias.element_count(), 640);
+        assert!(weights.weight.values.is_empty());
+        assert_eq!(weights.weight.dims.iter().product::<usize>(), 1024 * 640);
+        assert_eq!(weights.bias.element_count(), 640);
 
         let predictor = load_parakeet_tdt_predictor_weights(&reader, &metadata).expect("pred");
         assert_eq!(predictor.embedding.element_count(), 8193 * 640);

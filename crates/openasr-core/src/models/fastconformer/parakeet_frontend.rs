@@ -1,11 +1,8 @@
-//! parakeet-ctc log-mel frontend (goal-1 S4): reproduces NeMo's
-//! `AudioToMelSpectrogramPreprocessor` / HF `ParakeetFeatureExtractor` for the
-//! 0.6b model. parakeet embeds NO mel filterbank, so we COMPUTE a librosa
-//! slaney-norm 80-mel filterbank here.
+//! Shared NeMo log-mel frontend for Parakeet CTC and TDT.
 //!
 //! Pipeline (inference; dither off): preemphasis 0.97 → reflect center-pad
 //! n_fft/2 → framed Hann STFT (n_fft 512, win 400, hop 160) → power |.|² →
-//! 80-mel (slaney, fmin 0, fmax 8000) → log(x + 2⁻²⁴) → per-feature
+//! Slaney mel (fmin 0, fmax 8000) → log(x + 2⁻²⁴) → per-feature
 //! (per-mel-bin) mean/std normalization over the utterance. Output is the
 //! `[n_mels, n_frames]` (mel-fastest) layout the encoder's mel input expects.
 //!
@@ -15,10 +12,13 @@
 //! preemphasis and the NeMo `log_zero_guard_type="add"` log-guard style stay
 //! here since they differ per family.
 
-#![allow(dead_code)]
+#[derive(Debug, Clone)]
+pub(crate) struct ParakeetMelFeatures {
+    pub data: Vec<f32>,
+    pub n_frames: usize,
+    pub n_mels: usize,
+}
 
-use super::encoder_graph::ParakeetMelFeatures;
-use super::runtime_contract::ParakeetCtcExecutionMetadata;
 use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale};
 use crate::models::audio_frontend::{
     PadMode, StftError, StftFramer, hann_window_centered, per_feature_normalize,
@@ -38,6 +38,7 @@ const NORM_EPS: f32 = 1.0e-5;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ParakeetFrontendError {
+    #[allow(dead_code)]
     #[error(
         "parakeet-ctc frontend requires 16 kHz mono f32 audio (got {channels}ch {sample_rate}Hz)"
     )]
@@ -74,10 +75,6 @@ pub(crate) struct ParakeetFrontend {
 }
 
 impl ParakeetFrontend {
-    pub(crate) fn new(metadata: &ParakeetCtcExecutionMetadata) -> Self {
-        Self::with_n_mels(metadata.n_mels)
-    }
-
     /// Same NeMo/HF `ParakeetFeatureExtractor` pipeline for a caller-chosen
     /// mel-bin count (parakeet-tdt uses 128 mels; everything else — window,
     /// hop, preemphasis, slaney filterbank, log guard, per-feature norm — is
@@ -148,25 +145,9 @@ impl ParakeetFrontend {
 mod tests {
     use super::*;
 
-    fn metadata() -> ParakeetCtcExecutionMetadata {
-        ParakeetCtcExecutionMetadata {
-            n_layers: 24,
-            hidden_size: 1024,
-            n_heads: 8,
-            head_dim: 128,
-            ffn_dim: 4096,
-            conv_kernel: 9,
-            n_mels: 80,
-            subsampling_factor: 8,
-            subsampling_channels: 256,
-            vocab_size: 1025,
-            blank_token_id: 1024,
-        }
-    }
-
     #[test]
     fn produces_finite_80_mel_features() {
-        let frontend = ParakeetFrontend::new(&metadata());
+        let frontend = ParakeetFrontend::with_n_mels(80);
         // 1 s of a 440 Hz tone @ 16 kHz.
         let samples: Vec<f32> = (0..16_000)
             .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / SAMPLE_RATE).sin() * 0.1)
@@ -208,7 +189,7 @@ mod tests {
         // (n_fft/2 both sides) means `TooShort` never actually triggers for
         // nonempty input at this frontend's fixed n_fft; what must hold is
         // that short-but-nonempty audio still produces finite features.
-        let frontend = ParakeetFrontend::new(&metadata());
+        let frontend = ParakeetFrontend::with_n_mels(80);
         let samples = vec![0.01f32; 4];
         let feats = frontend.features_from_samples(&samples).expect("features");
         assert_eq!(feats.n_frames, 1);

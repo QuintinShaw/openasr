@@ -8,29 +8,17 @@
 use crate::GgufTensorIndex;
 use crate::ggml_runtime::GgufMetadata;
 use crate::models::fastconformer::{
-    FastConformerContractGeometry, fastconformer_encoder_descriptor_count,
-    fastconformer_encoder_tensor_descriptors,
+    FastConformerContractGeometry, fastconformer_encoder_tensor_descriptors,
+    parakeet::Parakeet,
+    parakeet_contract::{EncoderKeys, TensorContractError},
 };
 use crate::models::runtime_contract::{
-    MetadataContractError, required_u64_scalar, u64_to_u32, u64_to_usize, validate_bounded_usize,
-    validate_positive_usize,
+    MetadataContractError, required_u64_scalar, u64_to_u32, u64_to_usize,
 };
-use crate::models::tensor_binding::{
-    TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
-    validate_tensor_binding_descriptors,
-};
+use crate::models::tensor_binding::{TensorBindingDescriptor, TensorBindingDescriptorRequirement};
 
-pub(crate) const PARAKEET_TDT_N_LAYERS_KEY: &str = "parakeet-tdt.n_layers";
-pub(crate) const PARAKEET_TDT_HIDDEN_SIZE_KEY: &str = "parakeet-tdt.hidden_size";
-pub(crate) const PARAKEET_TDT_N_HEADS_KEY: &str = "parakeet-tdt.n_heads";
-pub(crate) const PARAKEET_TDT_HEAD_DIM_KEY: &str = "parakeet-tdt.head_dim";
-pub(crate) const PARAKEET_TDT_FFN_DIM_KEY: &str = "parakeet-tdt.ffn_dim";
-pub(crate) const PARAKEET_TDT_CONV_KERNEL_KEY: &str = "parakeet-tdt.conv_kernel";
-pub(crate) const PARAKEET_TDT_N_MELS_KEY: &str = "parakeet-tdt.n_mels";
 pub(crate) const PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY: &str = "parakeet-tdt.subsampling_factor";
-pub(crate) const PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY: &str = "parakeet-tdt.subsampling_channels";
 pub(crate) const PARAKEET_TDT_SCALE_INPUT_KEY: &str = "parakeet-tdt.scale_input";
-pub(crate) const PARAKEET_TDT_VOCAB_SIZE_KEY: &str = "parakeet-tdt.vocab_size";
 pub(crate) const PARAKEET_TDT_BLANK_TOKEN_ID_KEY: &str = "parakeet-tdt.blank_token_id";
 pub(crate) const PARAKEET_TDT_PRED_HIDDEN_KEY: &str = "parakeet-tdt.pred_hidden";
 pub(crate) const PARAKEET_TDT_PRED_LAYERS_KEY: &str = "parakeet-tdt.pred_layers";
@@ -39,34 +27,23 @@ pub(crate) const PARAKEET_TDT_N_DURATIONS_KEY: &str = "parakeet-tdt.n_durations"
 pub(crate) const PARAKEET_TDT_DURATIONS_KEY: &str = "parakeet-tdt.durations";
 pub(crate) const PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY: &str = "parakeet-tdt.max_symbols_per_step";
 
-/// The dw-striding subsampling prelude + the frontend/frame bookkeeping the
-/// shared graph hardcodes amount to exactly three stride-2 stages; the
-/// contract admits no other factor (see `parakeet_ctc` for the same pin).
-pub(crate) const PARAKEET_TDT_SUBSAMPLING_FACTOR: usize = 8;
+pub(super) const KEYS: EncoderKeys = EncoderKeys {
+    n_layers: "parakeet-tdt.n_layers",
+    hidden_size: "parakeet-tdt.hidden_size",
+    n_heads: "parakeet-tdt.n_heads",
+    head_dim: "parakeet-tdt.head_dim",
+    ffn_dim: "parakeet-tdt.ffn_dim",
+    conv_kernel: "parakeet-tdt.conv_kernel",
+    n_mels: "parakeet-tdt.n_mels",
+    subsampling_factor: PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY,
+    subsampling_channels: "parakeet-tdt.subsampling_channels",
+    vocab_size: "parakeet-tdt.vocab_size",
+};
 
-/// Architecture ceilings for pack-supplied geometry, with generous headroom
-/// over the production checkpoint (24 layers, hidden 1024, ffn 4096, pred /
-/// joint 640, vocab 8193). They bound every contract-derived arithmetic
-/// expression and the tensor-obligation count a malicious metadata set can
-/// construct, so contract building stays allocation-bounded and overflow-free
-/// on untrusted input; parse fails closed above them.
-pub(crate) const PARAKEET_TDT_MAX_N_LAYERS: usize = 512;
-pub(crate) const PARAKEET_TDT_MAX_HIDDEN_SIZE: usize = 65_536;
-pub(crate) const PARAKEET_TDT_MAX_FFN_DIM: usize = 262_144;
-pub(crate) const PARAKEET_TDT_MAX_N_HEADS: usize = 1_024;
-pub(crate) const PARAKEET_TDT_MAX_HEAD_DIM: usize = 65_536;
-pub(crate) const PARAKEET_TDT_MAX_CONV_KERNEL: usize = 4_096;
-pub(crate) const PARAKEET_TDT_MAX_N_MELS: usize = 4_096;
-pub(crate) const PARAKEET_TDT_MAX_SUBSAMPLING_CHANNELS: usize = 65_536;
-pub(crate) const PARAKEET_TDT_MAX_VOCAB_SIZE: usize = 1_000_000;
 pub(crate) const PARAKEET_TDT_MAX_PRED_HIDDEN: usize = 65_536;
 pub(crate) const PARAKEET_TDT_MAX_JOINT_HIDDEN: usize = 65_536;
 pub(crate) const PARAKEET_TDT_MAX_N_DURATIONS: usize = 1_024;
 pub(crate) const PARAKEET_TDT_MAX_SYMBOLS_PER_STEP: usize = 1_024;
-/// Global ceiling on the tensor obligations one pack's contract may
-/// construct; far above the production 699, far below anything that could
-/// exhaust the verifier.
-pub(crate) const PARAKEET_TDT_MAX_TENSOR_OBLIGATIONS: usize = 1_000_000;
 /// The TDT tail tensors outside the shared FastConformer encoder: 2
 /// `enc.proj`, 1 `dec.embed`, 4 LSTM tensors per predictor layer, 4 joint.
 fn parakeet_tdt_tail_descriptor_count(pred_layers: usize) -> usize {
@@ -110,116 +87,68 @@ pub(crate) fn parse_parakeet_tdt_execution_metadata(
     let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
         u64_to_usize(required_u64_scalar(metadata, key)?, key)
     };
-    let n_layers = usize_key(PARAKEET_TDT_N_LAYERS_KEY)?;
-    let hidden_size = usize_key(PARAKEET_TDT_HIDDEN_SIZE_KEY)?;
-    let n_heads = usize_key(PARAKEET_TDT_N_HEADS_KEY)?;
-    let head_dim = usize_key(PARAKEET_TDT_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(PARAKEET_TDT_FFN_DIM_KEY)?;
-    let conv_kernel = usize_key(PARAKEET_TDT_CONV_KERNEL_KEY)?;
-    let n_mels = usize_key(PARAKEET_TDT_N_MELS_KEY)?;
-    let subsampling_factor = usize_key(PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY)?;
-    let subsampling_channels = usize_key(PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY)?;
-    let scale_input = required_u64_scalar(metadata, PARAKEET_TDT_SCALE_INPUT_KEY)? != 0;
-    let vocab_size = usize_key(PARAKEET_TDT_VOCAB_SIZE_KEY)?;
-    let blank_token_id = u64_to_u32(
-        required_u64_scalar(metadata, PARAKEET_TDT_BLANK_TOKEN_ID_KEY)?,
-        PARAKEET_TDT_BLANK_TOKEN_ID_KEY,
-    )?;
-    let pred_hidden = usize_key(PARAKEET_TDT_PRED_HIDDEN_KEY)?;
-    let pred_layers = usize_key(PARAKEET_TDT_PRED_LAYERS_KEY)?;
-    let joint_hidden = usize_key(PARAKEET_TDT_JOINT_HIDDEN_KEY)?;
-    let n_durations = usize_key(PARAKEET_TDT_N_DURATIONS_KEY)?;
-    let max_symbols_per_step = usize_key(PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY)?;
-
-    for (key, value) in [
-        (PARAKEET_TDT_N_LAYERS_KEY, n_layers),
-        (PARAKEET_TDT_HIDDEN_SIZE_KEY, hidden_size),
-        (PARAKEET_TDT_N_HEADS_KEY, n_heads),
-        (PARAKEET_TDT_HEAD_DIM_KEY, head_dim),
-        (PARAKEET_TDT_FFN_DIM_KEY, ffn_dim),
-        (PARAKEET_TDT_CONV_KERNEL_KEY, conv_kernel),
-        (PARAKEET_TDT_N_MELS_KEY, n_mels),
-        (PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY, subsampling_factor),
-        (PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY, subsampling_channels),
-        (PARAKEET_TDT_VOCAB_SIZE_KEY, vocab_size),
-        (PARAKEET_TDT_PRED_HIDDEN_KEY, pred_hidden),
-        (PARAKEET_TDT_PRED_LAYERS_KEY, pred_layers),
-        (PARAKEET_TDT_JOINT_HIDDEN_KEY, joint_hidden),
-        (PARAKEET_TDT_N_DURATIONS_KEY, n_durations),
-        (PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY, max_symbols_per_step),
-    ] {
-        validate_positive_usize(value, key)?;
-    }
-    // Architecture ceilings: keep contract construction bounded and
-    // overflow-free on untrusted metadata (fail closed above them).
-    for (key, value, max) in [
-        (
-            PARAKEET_TDT_N_LAYERS_KEY,
-            n_layers,
-            PARAKEET_TDT_MAX_N_LAYERS,
-        ),
-        (
-            PARAKEET_TDT_HIDDEN_SIZE_KEY,
-            hidden_size,
-            PARAKEET_TDT_MAX_HIDDEN_SIZE,
-        ),
-        (PARAKEET_TDT_N_HEADS_KEY, n_heads, PARAKEET_TDT_MAX_N_HEADS),
-        (
-            PARAKEET_TDT_HEAD_DIM_KEY,
-            head_dim,
-            PARAKEET_TDT_MAX_HEAD_DIM,
-        ),
-        (PARAKEET_TDT_FFN_DIM_KEY, ffn_dim, PARAKEET_TDT_MAX_FFN_DIM),
-        (
-            PARAKEET_TDT_CONV_KERNEL_KEY,
-            conv_kernel,
-            PARAKEET_TDT_MAX_CONV_KERNEL,
-        ),
-        (PARAKEET_TDT_N_MELS_KEY, n_mels, PARAKEET_TDT_MAX_N_MELS),
-        (
-            PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY,
-            subsampling_channels,
-            PARAKEET_TDT_MAX_SUBSAMPLING_CHANNELS,
-        ),
-        (
-            PARAKEET_TDT_VOCAB_SIZE_KEY,
-            vocab_size,
-            PARAKEET_TDT_MAX_VOCAB_SIZE,
-        ),
-        (
-            PARAKEET_TDT_PRED_HIDDEN_KEY,
-            pred_hidden,
-            PARAKEET_TDT_MAX_PRED_HIDDEN,
-        ),
-        (
-            PARAKEET_TDT_JOINT_HIDDEN_KEY,
-            joint_hidden,
-            PARAKEET_TDT_MAX_JOINT_HIDDEN,
-        ),
-        (
-            PARAKEET_TDT_N_DURATIONS_KEY,
-            n_durations,
-            PARAKEET_TDT_MAX_N_DURATIONS,
-        ),
-        (
-            PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY,
-            max_symbols_per_step,
-            PARAKEET_TDT_MAX_SYMBOLS_PER_STEP,
-        ),
-    ] {
-        validate_bounded_usize(value, key, max)?;
-    }
-    // The shared subsampling prelude and the frontend frame bookkeeping
-    // hardcode three stride-2 stages; admit no other factor.
-    if subsampling_factor != PARAKEET_TDT_SUBSAMPLING_FACTOR {
-        return Err(MetadataContractError::InvalidValue {
-            key: PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY,
-            reason: format!(
-                "the shared graph fixes three stride-2 subsampling stages (factor \
-                 {PARAKEET_TDT_SUBSAMPLING_FACTOR}), got {subsampling_factor}"
+    let parsed = ParakeetTdtExecutionMetadata {
+        n_layers: usize_key(KEYS.n_layers)?,
+        hidden_size: usize_key(KEYS.hidden_size)?,
+        n_heads: usize_key(KEYS.n_heads)?,
+        head_dim: usize_key(KEYS.head_dim)?,
+        ffn_dim: usize_key(KEYS.ffn_dim)?,
+        conv_kernel: usize_key(KEYS.conv_kernel)?,
+        n_mels: usize_key(KEYS.n_mels)?,
+        subsampling_factor: usize_key(KEYS.subsampling_factor)?,
+        subsampling_channels: usize_key(KEYS.subsampling_channels)?,
+        scale_input: required_u64_scalar(metadata, PARAKEET_TDT_SCALE_INPUT_KEY)? != 0,
+        vocab_size: usize_key(KEYS.vocab_size)?,
+        blank_token_id: u64_to_u32(
+            required_u64_scalar(metadata, PARAKEET_TDT_BLANK_TOKEN_ID_KEY)?,
+            PARAKEET_TDT_BLANK_TOKEN_ID_KEY,
+        )?,
+        pred_hidden: usize_key(PARAKEET_TDT_PRED_HIDDEN_KEY)?,
+        pred_layers: usize_key(PARAKEET_TDT_PRED_LAYERS_KEY)?,
+        joint_hidden: usize_key(PARAKEET_TDT_JOINT_HIDDEN_KEY)?,
+        n_durations: usize_key(PARAKEET_TDT_N_DURATIONS_KEY)?,
+        max_symbols_per_step: usize_key(PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY)?,
+    };
+    let ParakeetTdtExecutionMetadata {
+        subsampling_factor,
+        vocab_size,
+        blank_token_id,
+        pred_hidden,
+        pred_layers,
+        joint_hidden,
+        n_durations,
+        max_symbols_per_step,
+        ..
+    } = parsed;
+    let geometry = parakeet_tdt_contract_geometry(&parsed);
+    KEYS.validate_dimensions(
+        &geometry,
+        subsampling_factor,
+        vocab_size,
+        &[
+            (
+                PARAKEET_TDT_PRED_HIDDEN_KEY,
+                pred_hidden,
+                Some(PARAKEET_TDT_MAX_PRED_HIDDEN),
             ),
-        });
-    }
+            (PARAKEET_TDT_PRED_LAYERS_KEY, pred_layers, None),
+            (
+                PARAKEET_TDT_JOINT_HIDDEN_KEY,
+                joint_hidden,
+                Some(PARAKEET_TDT_MAX_JOINT_HIDDEN),
+            ),
+            (
+                PARAKEET_TDT_N_DURATIONS_KEY,
+                n_durations,
+                Some(PARAKEET_TDT_MAX_N_DURATIONS),
+            ),
+            (
+                PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY,
+                max_symbols_per_step,
+                Some(PARAKEET_TDT_MAX_SYMBOLS_PER_STEP),
+            ),
+        ],
+    )?;
     // The blank must be the last vocab slot (NeMo RNNT/TDT convention; the
     // vocab_size here already includes it).
     if (blank_token_id as usize).checked_add(1) != Some(vocab_size) {
@@ -230,12 +159,7 @@ pub(crate) fn parse_parakeet_tdt_execution_metadata(
             ),
         });
     }
-    if head_dim.checked_mul(n_heads) != Some(hidden_size) {
-        return Err(MetadataContractError::InvalidValue {
-            key: PARAKEET_TDT_HEAD_DIM_KEY,
-            reason: format!("head_dim {head_dim} * n_heads {n_heads} != hidden_size {hidden_size}"),
-        });
-    }
+    KEYS.validate_heads(&geometry)?;
     // TDT decode requires a 2-layer LSTM predictor (v3's shape); fail closed on
     // anything else rather than run a structurally different prediction net.
     if pred_layers != 2 {
@@ -267,51 +191,8 @@ pub(crate) fn parse_parakeet_tdt_execution_metadata(
         });
     }
 
-    // Bound the tensor obligations this geometry's contract will construct,
-    // fail-closed, before any descriptor allocation happens. The count is
-    // derived from the same builders the contract uses, so it cannot drift.
-    let encoder_obligations =
-        fastconformer_encoder_descriptor_count(&parakeet_tdt_contract_geometry_fields(
-            n_layers,
-            hidden_size,
-            ffn_dim,
-            conv_kernel,
-            n_heads,
-            head_dim,
-            n_mels,
-            subsampling_channels,
-        ));
-    let total_obligations =
-        encoder_obligations.saturating_add(parakeet_tdt_tail_descriptor_count(pred_layers));
-    if total_obligations > PARAKEET_TDT_MAX_TENSOR_OBLIGATIONS {
-        return Err(MetadataContractError::InvalidValue {
-            key: PARAKEET_TDT_N_LAYERS_KEY,
-            reason: format!(
-                "geometry constructs {total_obligations} tensor obligations, exceeding the \
-                 ceiling {PARAKEET_TDT_MAX_TENSOR_OBLIGATIONS}"
-            ),
-        });
-    }
-
-    Ok(ParakeetTdtExecutionMetadata {
-        n_layers,
-        hidden_size,
-        n_heads,
-        head_dim,
-        ffn_dim,
-        conv_kernel,
-        n_mels,
-        subsampling_factor,
-        subsampling_channels,
-        scale_input,
-        vocab_size,
-        blank_token_id,
-        pred_hidden,
-        pred_layers,
-        joint_hidden,
-        n_durations,
-        max_symbols_per_step,
-    })
+    KEYS.validate_obligations(&geometry, parakeet_tdt_tail_descriptor_count(pred_layers))?;
+    Ok(parsed)
 }
 
 pub(crate) fn validate_runtime_pack_contract(
@@ -325,72 +206,18 @@ pub(crate) fn validate_runtime_pack_contract(
         .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
 }
 
-/// Fail-closed tensor-contract errors, surfaced by the pack verifier before a
-/// parakeet-tdt pack can be admitted.
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-pub(crate) enum ParakeetTdtTensorContractError {
-    #[error("parakeet-tdt runtime tensor contract is missing required tensor '{name}'")]
-    MissingRequiredTensor { name: String },
-    #[error("parakeet-tdt runtime tensor '{name}' has shape {shape}: {reason}")]
-    InvalidTensorShape {
-        name: String,
-        shape: String,
-        reason: String,
-    },
-}
-
-fn missing_required_tensor(name: &str) -> ParakeetTdtTensorContractError {
-    ParakeetTdtTensorContractError::MissingRequiredTensor {
-        name: name.to_string(),
-    }
-}
-
-fn invalid_tensor_shape(
-    name: &str,
-    shape: &[u64],
-    reason: String,
-) -> ParakeetTdtTensorContractError {
-    ParakeetTdtTensorContractError::InvalidTensorShape {
-        name: name.to_string(),
-        shape: render_shape(shape),
-        reason,
-    }
-}
-
 fn parakeet_tdt_contract_geometry(
     metadata: &ParakeetTdtExecutionMetadata,
 ) -> FastConformerContractGeometry {
-    parakeet_tdt_contract_geometry_fields(
-        metadata.n_layers,
-        metadata.hidden_size,
-        metadata.ffn_dim,
-        metadata.conv_kernel,
-        metadata.n_heads,
-        metadata.head_dim,
-        metadata.n_mels,
-        metadata.subsampling_channels,
-    )
-}
-
-fn parakeet_tdt_contract_geometry_fields(
-    n_layers: usize,
-    hidden_size: usize,
-    ffn_dim: usize,
-    conv_kernel: usize,
-    n_heads: usize,
-    head_dim: usize,
-    n_mels: usize,
-    subsampling_channels: usize,
-) -> FastConformerContractGeometry {
     FastConformerContractGeometry {
-        n_layers,
-        hidden_size,
-        ffn_dim,
-        conv_kernel,
-        n_heads,
-        head_dim,
-        n_mels,
-        subsampling_channels,
+        n_layers: metadata.n_layers,
+        hidden_size: metadata.hidden_size,
+        ffn_dim: metadata.ffn_dim,
+        conv_kernel: metadata.conv_kernel,
+        n_heads: metadata.n_heads,
+        head_dim: metadata.head_dim,
+        n_mels: metadata.n_mels,
+        subsampling_channels: metadata.subsampling_channels,
         // v3 ships no attn/conv/FFN bias tensors.
         bias_present: false,
     }
@@ -483,14 +310,9 @@ pub(crate) fn parakeet_tdt_runtime_tensor_binding_descriptors(
 pub(crate) fn validate_parakeet_tdt_runtime_tensors_with_index(
     index: &GgufTensorIndex,
     metadata: &ParakeetTdtExecutionMetadata,
-) -> Result<(), ParakeetTdtTensorContractError> {
+) -> Result<(), TensorContractError> {
     let descriptors = parakeet_tdt_runtime_tensor_binding_descriptors(metadata);
-    validate_tensor_binding_descriptors(
-        index,
-        &descriptors,
-        missing_required_tensor,
-        invalid_tensor_shape,
-    )
+    Parakeet::Tdt.validate_tensors(index, &descriptors)
 }
 
 /// Projects the single tensor contract into a runtime-ready fixture tensor set
@@ -509,6 +331,7 @@ pub(crate) fn parakeet_tdt_runtime_tensors(
 mod tests {
     use super::*;
     use crate::ggml_runtime::{GgufMetadata, GgufMetadataValue};
+    use crate::models::fastconformer::parakeet_contract as limits;
     use std::collections::BTreeMap;
 
     fn tdt_metadata() -> GgufMetadata {
@@ -516,17 +339,17 @@ mod tests {
         let mut put = |key: &str, value: u64| {
             values.insert(key.to_string(), GgufMetadataValue::U64(value));
         };
-        put(PARAKEET_TDT_N_LAYERS_KEY, 24);
-        put(PARAKEET_TDT_HIDDEN_SIZE_KEY, 1024);
-        put(PARAKEET_TDT_N_HEADS_KEY, 8);
-        put(PARAKEET_TDT_HEAD_DIM_KEY, 128);
-        put(PARAKEET_TDT_FFN_DIM_KEY, 4096);
-        put(PARAKEET_TDT_CONV_KERNEL_KEY, 9);
-        put(PARAKEET_TDT_N_MELS_KEY, 128);
+        put(KEYS.n_layers, 24);
+        put(KEYS.hidden_size, 1024);
+        put(KEYS.n_heads, 8);
+        put(KEYS.head_dim, 128);
+        put(KEYS.ffn_dim, 4096);
+        put(KEYS.conv_kernel, 9);
+        put(KEYS.n_mels, 128);
         put(PARAKEET_TDT_SUBSAMPLING_FACTOR_KEY, 8);
-        put(PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY, 256);
+        put(KEYS.subsampling_channels, 256);
         put(PARAKEET_TDT_SCALE_INPUT_KEY, 0);
-        put(PARAKEET_TDT_VOCAB_SIZE_KEY, 8193);
+        put(KEYS.vocab_size, 8193);
         put(PARAKEET_TDT_BLANK_TOKEN_ID_KEY, 8192);
         put(PARAKEET_TDT_PRED_HIDDEN_KEY, 640);
         put(PARAKEET_TDT_PRED_LAYERS_KEY, 2);
@@ -638,7 +461,7 @@ mod tests {
     #[test]
     fn descriptor_set_stays_pinned_on_production_geometry() {
         let parsed = parse_parakeet_tdt_execution_metadata(&tdt_metadata()).expect("parse");
-        assert_eq!(parsed.subsampling_factor, PARAKEET_TDT_SUBSAMPLING_FACTOR);
+        assert_eq!(parsed.subsampling_factor, limits::SUBSAMPLING_FACTOR);
         let descriptors = parakeet_tdt_runtime_tensor_binding_descriptors(&parsed);
         assert_eq!(descriptors.len(), 12 + 24 * 28 + 15);
         let names: std::collections::BTreeSet<&str> = descriptors
@@ -678,22 +501,13 @@ mod tests {
     #[test]
     fn rejects_geometry_above_architecture_ceilings() {
         for (key, value) in [
+            (KEYS.n_layers, limits::MAX_N_LAYERS as u64 + 1),
+            (KEYS.ffn_dim, limits::MAX_FFN_DIM as u64 + 1),
+            (KEYS.conv_kernel, limits::MAX_CONV_KERNEL as u64 + 1),
+            (KEYS.n_mels, limits::MAX_N_MELS as u64 + 1),
             (
-                PARAKEET_TDT_N_LAYERS_KEY,
-                PARAKEET_TDT_MAX_N_LAYERS as u64 + 1,
-            ),
-            (
-                PARAKEET_TDT_FFN_DIM_KEY,
-                PARAKEET_TDT_MAX_FFN_DIM as u64 + 1,
-            ),
-            (
-                PARAKEET_TDT_CONV_KERNEL_KEY,
-                PARAKEET_TDT_MAX_CONV_KERNEL as u64 + 1,
-            ),
-            (PARAKEET_TDT_N_MELS_KEY, PARAKEET_TDT_MAX_N_MELS as u64 + 1),
-            (
-                PARAKEET_TDT_SUBSAMPLING_CHANNELS_KEY,
-                PARAKEET_TDT_MAX_SUBSAMPLING_CHANNELS as u64 + 1,
+                KEYS.subsampling_channels,
+                limits::MAX_SUBSAMPLING_CHANNELS as u64 + 1,
             ),
             (
                 PARAKEET_TDT_PRED_HIDDEN_KEY,
@@ -715,8 +529,8 @@ mod tests {
             );
         }
         // vocab ceiling keeps the blank-last-slot invariant consistent.
-        let vocab = PARAKEET_TDT_MAX_VOCAB_SIZE as u64 + 1;
-        let mut metadata = with_u64(tdt_metadata(), PARAKEET_TDT_VOCAB_SIZE_KEY, vocab);
+        let vocab = limits::MAX_VOCAB_SIZE as u64 + 1;
+        let mut metadata = with_u64(tdt_metadata(), KEYS.vocab_size, vocab);
         metadata = with_u64(metadata, PARAKEET_TDT_BLANK_TOKEN_ID_KEY, vocab - 1);
         assert!(parse_parakeet_tdt_execution_metadata(&metadata).is_err());
     }
@@ -725,16 +539,8 @@ mod tests {
     /// ceilings bound, they do not shrink the production envelope).
     #[test]
     fn accepts_geometry_at_the_architecture_ceilings() {
-        let mut metadata = with_u64(
-            tdt_metadata(),
-            PARAKEET_TDT_N_LAYERS_KEY,
-            PARAKEET_TDT_MAX_N_LAYERS as u64,
-        );
-        metadata = with_u64(
-            metadata,
-            PARAKEET_TDT_FFN_DIM_KEY,
-            PARAKEET_TDT_MAX_FFN_DIM as u64,
-        );
+        let mut metadata = with_u64(tdt_metadata(), KEYS.n_layers, limits::MAX_N_LAYERS as u64);
+        metadata = with_u64(metadata, KEYS.ffn_dim, limits::MAX_FFN_DIM as u64);
         assert!(parse_parakeet_tdt_execution_metadata(&metadata).is_ok());
     }
 
@@ -742,8 +548,8 @@ mod tests {
     /// instead of wrapping into an accidentally satisfying product.
     #[test]
     fn rejects_overflowing_head_geometry_without_wrapping() {
-        let mut metadata = with_u64(tdt_metadata(), PARAKEET_TDT_HEAD_DIM_KEY, u64::MAX);
-        metadata = with_u64(metadata, PARAKEET_TDT_N_HEADS_KEY, u64::MAX);
+        let mut metadata = with_u64(tdt_metadata(), KEYS.head_dim, u64::MAX);
+        metadata = with_u64(metadata, KEYS.n_heads, u64::MAX);
         // The head_dim ceiling fires first; either way parse fails closed
         // without panicking or wrapping the product.
         assert!(parse_parakeet_tdt_execution_metadata(&metadata).is_err());
@@ -767,7 +573,7 @@ mod tests {
         let error = validate_parakeet_tdt_runtime_tensors_with_index(&index, &metadata)
             .expect_err("missing joint head must fail closed");
         assert!(
-            matches!(error, ParakeetTdtTensorContractError::MissingRequiredTensor { ref name } if name == "joint.out.weight"),
+            matches!(error, TensorContractError::MissingRequiredTensor { ref name, .. } if name == "joint.out.weight"),
             "unexpected error: {error}"
         );
     }
@@ -785,7 +591,7 @@ mod tests {
         let error = validate_parakeet_tdt_runtime_tensors_with_index(&index, &metadata)
             .expect_err("corrupted LSTM gate weight must fail closed");
         assert!(
-            matches!(error, ParakeetTdtTensorContractError::InvalidTensorShape { ref name, .. } if name == "dec.lstm.0.w_ih"),
+            matches!(error, TensorContractError::InvalidTensorShape { ref name, .. } if name == "dec.lstm.0.w_ih"),
             "unexpected error: {error}"
         );
     }
@@ -833,7 +639,7 @@ mod tests {
             assert!(
                 matches!(
                     error,
-                    ParakeetTdtTensorContractError::InvalidTensorShape { ref name, .. }
+                    TensorContractError::InvalidTensorShape { ref name, .. }
                         if name == tensor_name
                 ),
                 "unexpected error for {tensor_name}: {error}"
