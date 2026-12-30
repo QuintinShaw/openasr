@@ -2,6 +2,7 @@
 
 use super::decoder::XasrDecoder;
 use super::joiner::{XasrJoiner, XasrJoinerScratch};
+#[cfg(test)]
 use super::tokenizer::XasrZipformerTokenizer;
 
 pub(crate) const DEFAULT_MAX_SYMBOLS_PER_FRAME: usize = 8;
@@ -150,6 +151,7 @@ pub(crate) struct XasrGreedyDecodeResult {
     pub text: String,
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn greedy_decode_frames_with_limit(
     encoder_frames: &[f32],

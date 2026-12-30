@@ -701,10 +701,6 @@ impl GraniteSpeechDecodeSession {
         self.last_step_compute_evidence.take()
     }
 
-    pub(crate) fn is_prefilled(&self) -> bool {
-        self.prefilled
-    }
-
     pub(crate) fn config(&self) -> &GraniteSpeechDecoderConfig {
         &self.config
     }

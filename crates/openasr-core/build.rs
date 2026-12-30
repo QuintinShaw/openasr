@@ -114,14 +114,6 @@ fn main() {
     // optional-provider release leg; the neutral host must not register GPU
     // code that can bypass signed activation.
     let build_vulkan = feat_vulkan;
-    println!(
-        "cargo:rustc-env=OPENASR_WINDOWS_GGML_TOPOLOGY={}",
-        if use_backend_dl {
-            "neutral-backend-dl"
-        } else {
-            "platform-static"
-        }
-    );
     let (backend_host_abi_fingerprint, backend_host_abi_json) =
         emit_backend_host_abi(&manifest_dir, &source_dir, &target, use_backend_dl);
     // GGML_CPU_ALL_VARIANTS compiles the multi-ISA CPU dispatch set (sse42/avx/
@@ -999,14 +991,6 @@ fn main() {
             "disabled".to_string()
         }
     );
-    println!(
-        "cargo:rustc-env=OPENASR_CUDA_TUNING={}",
-        if feat_cuda {
-            cuda_tuning.summary()
-        } else {
-            "disabled".to_string()
-        }
-    );
 }
 
 fn cmake_flag(name: &str, enabled: bool) -> String {
@@ -1522,7 +1506,6 @@ fn stage_windows_backend_dl_artifacts(
         )
     };
     let bundled_cpu_contract_sha256 = provider_contract("cpu");
-    println!("cargo:rustc-env=OPENASR_BUNDLED_BACKEND_CONTRACT_SHA256={bundled_contract_sha256}");
     println!("cargo:rustc-env=OPENASR_BUNDLED_CPU_CONTRACT_SHA256={bundled_cpu_contract_sha256}");
     let mut bundled_manifest = serde_json::to_vec(&serde_json::json!({
         "schema_version": 4,

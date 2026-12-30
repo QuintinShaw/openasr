@@ -49,9 +49,11 @@ use crate::models::system_memory_owner::{
 };
 
 use super::decoder_graph::{DolphinDecoderConfig, DolphinDecoderRescoreRuntime};
+#[cfg(test)]
+use super::encoder_graph::DolphinEncoderOutput;
 use super::encoder_graph::{
-    DolphinEncoderConfig, DolphinEncoderOutput, DolphinEncoderRuntime, DolphinNativeWeight,
-    DolphinWeightProvider, encode, minimum_subsample_input_frames,
+    DolphinEncoderConfig, DolphinEncoderRuntime, DolphinNativeWeight, DolphinWeightProvider,
+    encode, minimum_subsample_input_frames,
 };
 use super::frontend::{
     DolphinEspnetFrontend, DolphinFbankFrontend, apply_global_cmvn, espnet_min_samples_for_frames,
@@ -184,6 +186,7 @@ pub(crate) fn load_dolphin_encoder_weights_from_pack(
 /// `features` is the CMVN'd `[frames_in, feature_dim]` log-mel input (frame-major,
 /// mel bin innermost), matching the golden `logmel_feats_cmvn` fixture the raw
 /// safetensors parity harness uses.
+#[cfg(test)]
 pub(crate) fn encode_dolphin_encoder_from_pack(
     reader: &GgufTensorDataReader,
     features: &[f32],
@@ -542,6 +545,7 @@ pub(crate) fn build_dolphin_prepared_runtime(
 /// each call (the uncached path the parity harness drives); the executor keeps
 /// admitted weights and owner-thread [`DolphinPreparedRuntime`] actors to reuse
 /// both across requests.
+#[cfg(test)]
 pub(crate) fn transcribe_dolphin_pcm(
     reader: &GgufTensorDataReader,
     metadata: &GgufMetadata,
@@ -582,9 +586,8 @@ fn parse_dolphin_language_scheme(metadata: &GgufMetadata) -> Result<DolphinLangu
 }
 
 /// Run the fbank+CMVN -> encoder -> joint-decode -> detokenize pipeline over
-/// already-loaded `weights` and already-`prepared` graph runtimes. Split out
-/// from [`transcribe_dolphin_pcm`] so the executor can reuse both across
-/// requests without re-dequantizing or re-uploading. `is_canceled` is the shared
+/// already-loaded `weights` and `prepared` graph runtimes so the executor can
+/// reuse both across requests without re-dequantizing or re-uploading. `is_canceled` is the shared
 /// request-control fence the CPU-side joint-decode loops poll (the ggml graphs
 /// cancel through the shared runner).
 pub(crate) fn run_dolphin_pipeline(

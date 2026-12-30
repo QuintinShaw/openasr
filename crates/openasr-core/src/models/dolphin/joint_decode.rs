@@ -8,7 +8,7 @@
 //! greedy.
 //!
 //! Everything family-specific stays here on top of the shared decoder graph
-//! ([`decode_prompt_logits`]) and the encoder's [`DolphinWeightProvider`]. The CTC
+//! (`DolphinDecoderRescoreRuntime`) and the encoder's [`DolphinWeightProvider`]. The CTC
 //! projection reuses the same CPU ggml graph runner as the encoder/decoder so the
 //! head stays fast in debug builds.
 

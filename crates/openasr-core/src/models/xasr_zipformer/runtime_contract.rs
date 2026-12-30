@@ -818,6 +818,7 @@ pub(crate) fn xasr_zipformer_minimal_runtime_tensors(
 /// full-load access-trace equivalence test stamps a synthetic pack with
 /// exactly this set, runs the real loaders, and proves their read set equals
 /// the requirement set name for name and shape for shape.
+#[cfg(test)]
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn xasr_zipformer_loader_ready_runtime_tensors(
     metadata: &XasrZipformerExecutionMetadata,

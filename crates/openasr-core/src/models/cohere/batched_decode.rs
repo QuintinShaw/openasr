@@ -80,13 +80,6 @@ pub(crate) struct CohereServeBatchJob {
 
 #[derive(Debug, Error)]
 pub(crate) enum CohereServeBatchError {
-    #[cfg(test)]
-    #[error("cohere serve batch test env {env} must be an integer in 0..={max}, got '{raw}'")]
-    InvalidEnv {
-        env: &'static str,
-        raw: String,
-        max: usize,
-    },
     #[error("cohere serve batch requires max batch >= 2 when enabled, got {max_batch}")]
     InvalidEnabledBatch { max_batch: usize },
     #[error("cohere serve batch supports only gpu-class direct ggml backends, got {backend:?}")]
@@ -399,11 +392,6 @@ impl Seq2SeqServeBatchFamily for CohereFamily {
         &job.execution_context
     }
 
-    #[cfg(test)]
-    fn invalid_test_env(env: &'static str, raw: String, max: usize) -> Self::Error {
-        CohereServeBatchError::InvalidEnv { env, raw, max }
-    }
-
     fn invalid_enabled_batch(max_batch: usize) -> Self::Error {
         CohereServeBatchError::InvalidEnabledBatch { max_batch }
     }
@@ -585,7 +573,6 @@ mod tests {
             None
         );
     }
-    use crate::models::serve_batch_env::OPENASR_SERVE_BATCH_ENV;
     use crate::testing::{
         TinyGgufFixtureSpec, with_forced_cpu_backend_for_test, write_tiny_gguf_runtime_source,
     };
@@ -593,7 +580,6 @@ mod tests {
         GgufRuntimeSourcePreflight, read_gguf_metadata_from_runtime_source,
         read_gguf_tensor_index_from_runtime_source, validate_ggml_runtime_source_path,
     };
-    use std::ffi::OsString;
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -734,13 +720,6 @@ mod tests {
             slot.select_next_token_from_logits(slot_logits.to_vec())?;
         }
         Ok(())
-    }
-
-    fn with_serve_batch_env<T>(value: Option<&str>, run: impl FnOnce() -> T) -> T {
-        crate::test_process_env::with_test_process_env(
-            [(OPENASR_SERVE_BATCH_ENV, value.map(OsString::from))],
-            run,
-        )
     }
 
     fn read_runtime_source_preflight(runtime_path: &Path) -> GgufRuntimeSourcePreflight {
@@ -1693,17 +1672,6 @@ mod tests {
     }
 
     #[test]
-    fn cohere_serve_batch_env_defaults_off() {
-        with_serve_batch_env(None, || {
-            assert!(
-                ServeBatchConfig::from_test_env::<CohereFamily>()
-                    .unwrap()
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
     fn cohere_policy_derives_width_and_queue_from_admission_limit() {
         assert!(
             ServeBatchConfig::from_policy::<CohereFamily>(ServeBatchPolicy::serial()).is_none()
@@ -1825,37 +1793,6 @@ mod tests {
             key_b, cpu_lane_variant,
             "a resolved GPU lane must not reuse a CPU lane owner"
         );
-    }
-
-    #[test]
-    fn cohere_serve_batch_env_one_keeps_default_path() {
-        with_serve_batch_env(Some("1"), || {
-            assert!(
-                ServeBatchConfig::from_test_env::<CohereFamily>()
-                    .unwrap()
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
-    fn cohere_serve_batch_env_accepts_two_to_eight() {
-        with_serve_batch_env(Some("4"), || {
-            let config = ServeBatchConfig::from_test_env::<CohereFamily>()
-                .unwrap()
-                .expect("enabled");
-            assert_eq!(config.max_batch, 4);
-        });
-    }
-
-    #[test]
-    fn cohere_serve_batch_env_rejects_out_of_range() {
-        with_serve_batch_env(Some("9"), || {
-            assert!(matches!(
-                ServeBatchConfig::from_test_env::<CohereFamily>(),
-                Err(CohereServeBatchError::InvalidEnv { .. })
-            ));
-        });
     }
 
     #[test]

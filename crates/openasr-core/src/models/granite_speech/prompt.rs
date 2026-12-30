@@ -20,12 +20,15 @@
 
 #![allow(dead_code)]
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 
+use super::decoder_graph::GraniteSpeechDecoderConfig;
 use super::decoder_graph::GraniteSpeechDecoderError;
-use super::decoder_graph::{GraniteSpeechDecoderConfig, embed_token_row};
+#[cfg(test)]
+use super::decoder_graph::embed_token_row;
 use super::tokenizer::{GraniteSpeechTokenizer, GraniteSpeechTokenizerError};
 
 pub(crate) const GRANITE_SPEECH_AUDIO_TOKEN: &str = "<|audio|>";
@@ -124,6 +127,7 @@ pub(crate) fn build_audio_prompt_token_ids(
 /// `decoder_graph::prefill_logits_from_embeddings`. `audio_embeddings` is the
 /// Q-Former projector's `[audio_token_count, hidden_size]` output (already
 /// projected to the LLM's `hidden_size`, see `qformer::project`).
+#[cfg(test)]
 pub(crate) fn build_audio_prompt_embeddings(
     config: &GraniteSpeechDecoderConfig,
     provider: &HashMap<String, Vec<f32>>,
@@ -144,30 +148,6 @@ pub(crate) fn build_audio_prompt_embeddings(
                 rows.extend_from_slice(embed_token_row(config, provider, token_id)?);
             }
             Ok(rows)
-        },
-    )
-}
-
-pub(crate) fn build_audio_prompt_embeddings_from_mapped_table(
-    config: &GraniteSpeechDecoderConfig,
-    table: &MappedTokenEmbeddingTable,
-    tokenizer: &GraniteSpeechTokenizer,
-    prompt_text: &str,
-    audio_embeddings: &[f32],
-    audio_token_count: usize,
-) -> Result<(Vec<u32>, Vec<f32>), GraniteSpeechPromptError> {
-    build_audio_prompt_embeddings_with(
-        config,
-        tokenizer,
-        prompt_text,
-        audio_embeddings,
-        audio_token_count,
-        |token_ids| {
-            table.gather_rows(token_ids).map_err(|error| {
-                GraniteSpeechPromptError::MappedTokenEmbedding {
-                    reason: error.to_string(),
-                }
-            })
         },
     )
 }

@@ -913,6 +913,7 @@ impl DolphinDecoderRescoreRuntime {
 /// harness). Attention-rescoring reuses the executor-cached runtime and
 /// scores its whole CTC n-best in one fused call (see
 /// `joint_decode::attention_rescore`) instead of calling this per hypothesis.
+#[cfg(test)]
 pub(crate) fn decode_prompt_logits(
     config: &DolphinDecoderConfig,
     provider: &dyn DolphinWeightProvider,

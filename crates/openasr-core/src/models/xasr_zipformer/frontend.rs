@@ -154,6 +154,7 @@ impl XasrFbankFrontend {
     /// all real (no right-edge reflection), its value is independent of any
     /// audio appended later, so streaming callers can cache rows and only pay
     /// for newly clean frames per push. Callers validate sample finiteness.
+    #[cfg(test)]
     pub(crate) fn features_for_frame_range(
         &self,
         samples: &[f32],
@@ -163,7 +164,7 @@ impl XasrFbankFrontend {
         self.features_for_frame_range_from(samples, 0, start_frame, end_frame)
     }
 
-    /// Like [`Self::features_for_frame_range`], but `samples` is the tail of a
+    /// Computes fbank rows when `samples` is the tail of a
     /// longer stream whose first `sample_offset` samples were already drained.
     /// Frame indices stay absolute (against the full stream), which lets
     /// streaming callers drop consumed audio while keeping O(1) memory.

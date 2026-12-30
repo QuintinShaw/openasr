@@ -109,6 +109,7 @@ pub(crate) fn s2t_conv1d_output_len(
 }
 
 /// Exact encoder frame count after the two S2T strided Conv1d layers.
+#[cfg(test)]
 pub(crate) fn s2t_encoder_frame_count(n_mel_frames: usize, kernel: usize) -> Option<usize> {
     let t1 = s2t_conv1d_output_len(n_mel_frames, kernel, S2T_CONV_STRIDE, S2T_CONV_PADDING)?;
     if t1 == 0 {

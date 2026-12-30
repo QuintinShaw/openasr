@@ -159,8 +159,6 @@ pub(crate) trait Seq2SeqServeBatchFamily: Sized + 'static {
 
     // Engine/registry/config error constructors (Wave B). Each family binds these
     // to its existing `*ServeBatchError` variant constructors; no new error enum.
-    #[cfg(test)]
-    fn invalid_test_env(env: &'static str, raw: String, max: usize) -> Self::Error;
     fn invalid_enabled_batch(max_batch: usize) -> Self::Error;
     fn unsupported_backend(backend: GgmlCpuGraphBackend) -> Self::Error;
     fn registry_poisoned() -> Self::Error;
@@ -1343,30 +1341,6 @@ impl ServeBatchConfig {
             reply_timeout: SERVE_BATCH_REPLY_TIMEOUT,
             trace_batches: serve_batch_trace_enabled(),
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_test_env<F: Seq2SeqServeBatchFamily>() -> Result<Option<Self>, F::Error> {
-        Self::for_test_limit(F::MAX_BATCH_LIMIT)
-            .map_err(|error| F::invalid_test_env(error.env, error.raw, error.max))
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_test_limit(
-        max_batch_limit: usize,
-    ) -> Result<Option<Self>, crate::models::serve_batch_env::ServeBatchEnvError> {
-        Ok(
-            crate::models::serve_batch_env::serve_batch_max_from_env(max_batch_limit)?.map(
-                |max_batch| Self {
-                    max_batch,
-                    queue_capacity: max_batch,
-                    collect_window: SERVE_BATCH_COLLECT_WINDOW,
-                    send_timeout: SERVE_BATCH_SEND_TIMEOUT,
-                    reply_timeout: SERVE_BATCH_REPLY_TIMEOUT,
-                    trace_batches: false,
-                },
-            ),
-        )
     }
 
     /// Validates the config against a concrete job and resolves the effective
@@ -2684,11 +2658,6 @@ mod slot_isolation_tests {
 
         fn job_execution_context(job: &Self::Job) -> &Arc<RequestExecutionContext> {
             &job.execution_context
-        }
-
-        #[cfg(test)]
-        fn invalid_test_env(_env: &'static str, _raw: String, _max: usize) -> Self::Error {
-            FakeError::InvalidEnabledBatch(0)
         }
 
         fn invalid_enabled_batch(max_batch: usize) -> Self::Error {

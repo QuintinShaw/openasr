@@ -153,17 +153,17 @@ impl IncrementalCtcGreedyDecoder {
         Ok(())
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn committed_token_ids(&self) -> &[u32] {
         &self.token_ids
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn committed_token_spans(&self) -> &[CtcTokenFrameSpan] {
         &self.token_spans
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn processed_frame_count(&self) -> usize {
         self.processed_frames
     }

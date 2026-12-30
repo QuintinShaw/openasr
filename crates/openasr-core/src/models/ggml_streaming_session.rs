@@ -292,6 +292,7 @@ where
 
     /// Test constructor: injectable clock, punctuation stage off (no probing
     /// of the environment for an installed FireRedPunc pack).
+    #[cfg(test)]
     pub(crate) fn new_with_clock(
         executor_id: &'static str,
         request: &GgmlAsrStreamingSessionRequest,

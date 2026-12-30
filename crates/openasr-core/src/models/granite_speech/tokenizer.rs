@@ -16,6 +16,7 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 
 use crate::NativeAsrError;
@@ -120,6 +121,7 @@ impl GraniteSpeechTokenizer {
     /// (BPE merge rules, `#version: ...` header line skipped) directly from
     /// an HF source checkout. See module doc for why this is not yet the
     /// GGUF-backed path every other builtin tokenizer uses.
+    #[cfg(test)]
     pub(crate) fn from_source_files(
         source_root: &Path,
     ) -> Result<Self, GraniteSpeechTokenizerError> {

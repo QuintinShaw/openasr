@@ -98,13 +98,6 @@ pub(crate) struct WhisperServeBatchJob {
 
 #[derive(Debug, Error)]
 pub(crate) enum WhisperServeBatchError {
-    #[cfg(test)]
-    #[error("whisper serve batch test env {env} must be an integer in 0..={max}, got '{raw}'")]
-    InvalidEnv {
-        env: &'static str,
-        raw: String,
-        max: usize,
-    },
     #[error("whisper serve batch requires max batch >= 2 when enabled, got {max_batch}")]
     InvalidEnabledBatch { max_batch: usize },
     #[error("whisper serve batch supports only gpu-class direct ggml backends, got {backend:?}")]
@@ -697,11 +690,6 @@ impl Seq2SeqServeBatchFamily for WhisperFamily {
         &job.execution_context
     }
 
-    #[cfg(test)]
-    fn invalid_test_env(env: &'static str, raw: String, max: usize) -> Self::Error {
-        WhisperServeBatchError::InvalidEnv { env, raw, max }
-    }
-
     fn invalid_enabled_batch(max_batch: usize) -> Self::Error {
         WhisperServeBatchError::InvalidEnabledBatch { max_batch }
     }
@@ -1075,7 +1063,6 @@ mod tests {
         );
     }
     use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
-    use crate::models::serve_batch_env::OPENASR_SERVE_BATCH_ENV;
     use crate::models::whisper::runtime_contract::validate_whisper_execution_metadata;
     use crate::models::whisper::tokenizer::{
         TOKENIZER_GGML_EOT_TOKEN_ID_KEY, TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY,
@@ -1094,13 +1081,6 @@ mod tests {
     use std::time::Duration;
 
     const WHISPER_SERVE_BATCH_REAL_PACK_ENV: &str = "OPENASR_WHISPER_SERVE_BATCH_REAL_PACK";
-
-    fn with_serve_batch_env<T>(value: Option<&str>, run: impl FnOnce() -> T) -> T {
-        crate::test_process_env::with_test_process_env(
-            [(OPENASR_SERVE_BATCH_ENV, value.map(OsString::from))],
-            run,
-        )
-    }
 
     /// Test-only serial decode driver: runs the family serial path against a
     /// caller-owned lazily-built serial runtime (mirrors the previous
@@ -1423,36 +1403,6 @@ mod tests {
             validate_whisper_execution_metadata(&metadata).expect("validate whisper metadata");
         let tokenizer = WhisperTokenizer::from_gguf_metadata(&metadata).expect("load tokenizer");
         (execution, tokenizer)
-    }
-
-    #[test]
-    fn whisper_serve_batch_env_defaults_off() {
-        with_serve_batch_env(None, || {
-            assert!(
-                ServeBatchConfig::from_test_env::<WhisperFamily>()
-                    .unwrap()
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
-    fn whisper_serve_batch_env_one_keeps_default_path() {
-        with_serve_batch_env(Some("1"), || {
-            assert!(
-                ServeBatchConfig::from_test_env::<WhisperFamily>()
-                    .unwrap()
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
-    fn whisper_serve_batch_env_rejects_above_limit() {
-        with_serve_batch_env(Some("9"), || {
-            let error = ServeBatchConfig::from_test_env::<WhisperFamily>().unwrap_err();
-            assert!(error.to_string().contains("0..=8"));
-        });
     }
 
     #[test]

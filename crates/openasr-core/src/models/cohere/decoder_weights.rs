@@ -118,7 +118,7 @@ impl CohereTranscribeDecoderWeights {
 
 pub(crate) type CohereDecoderWeightsError = CohereWeightLoadError;
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn load_cohere_transcribe_decoder_weights_from_reader(
     reader: &GgufTensorDataReader,
     metadata: CohereTranscribeExecutionMetadata,

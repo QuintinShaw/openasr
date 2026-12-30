@@ -7,8 +7,10 @@ use std::path::Path;
 use crate::NativeAsrSession;
 use crate::PhraseBiasConfig;
 use crate::api::backend::{Transcription, WordTimestamp};
+use crate::ggml_runtime::GgmlCpuGraphBackend;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
-use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReader};
+#[cfg(test)]
+use crate::ggml_runtime::{GgufMetadata, GgufTensorDataReader};
 use crate::models::frame_sync_streaming_driver::FrameSyncStreamingTranscriptDriver;
 use crate::models::ggml_asr_executor::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -68,6 +70,7 @@ pub(super) fn transcription_from_decode(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn transcribe_xasr_zipformer_pcm(
     reader: &GgufTensorDataReader,
     gguf_metadata: &GgufMetadata,

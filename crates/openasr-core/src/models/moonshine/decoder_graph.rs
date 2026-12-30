@@ -1328,7 +1328,7 @@ impl MoonshineDecoderGraphRuntime {
         Ok(())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn compute_full_prefix_step_logits(
         &mut self,
         tokens: &[u32],

@@ -48,106 +48,6 @@ pub(crate) const SERVE_BATCH_COLLECT_WINDOW: Duration = Duration::from_millis(2)
 const SERVE_BATCH_VRAM_RESERVE_MB: usize = 1024;
 const MIB_BYTES: usize = 1024 * 1024;
 
-#[cfg(test)]
-pub(crate) const OPENASR_SERVE_BATCH_ENV: &str = "OPENASR_SERVE_BATCH";
-#[cfg(test)]
-const OPENASR_SERVE_BATCH_COLLECT_MS_ENV: &str = "OPENASR_SERVE_BATCH_COLLECT_MS";
-#[cfg(test)]
-const OPENASR_SERVE_BATCH_TRACE_ENV: &str = "OPENASR_SERVE_BATCH_TRACE";
-#[cfg(test)]
-const OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_ENV: &str = "OPENASR_SERVE_BATCH_VRAM_RESERVE_MB";
-#[cfg(test)]
-const OPENASR_SERVE_BATCH_COLLECT_MS_LIMIT: usize = 100;
-#[cfg(test)]
-const OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_DEFAULT: usize = 1024;
-#[cfg(test)]
-const OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_LIMIT: usize = 1024 * 1024;
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ServeBatchEnvError {
-    pub env: &'static str,
-    pub raw: String,
-    pub max: usize,
-}
-
-#[cfg(test)]
-pub(crate) fn serve_batch_max_from_env(
-    max_limit: usize,
-) -> Result<Option<usize>, ServeBatchEnvError> {
-    let Some(raw) = std::env::var_os(OPENASR_SERVE_BATCH_ENV) else {
-        return Ok(None);
-    };
-    let raw = raw.to_string_lossy().trim().to_string();
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    let max_batch = raw.parse::<usize>().map_err(|_| ServeBatchEnvError {
-        env: OPENASR_SERVE_BATCH_ENV,
-        raw: raw.clone(),
-        max: max_limit,
-    })?;
-    if max_batch <= 1 {
-        return Ok(None);
-    }
-    if max_batch > max_limit {
-        return Err(ServeBatchEnvError {
-            env: OPENASR_SERVE_BATCH_ENV,
-            raw,
-            max: max_limit,
-        });
-    }
-    Ok(Some(max_batch))
-}
-
-#[cfg(test)]
-fn serve_batch_collect_window_from_env(default: Duration) -> Result<Duration, ServeBatchEnvError> {
-    let Some(raw) = std::env::var_os(OPENASR_SERVE_BATCH_COLLECT_MS_ENV) else {
-        return Ok(default);
-    };
-    let raw = raw.to_string_lossy().trim().to_string();
-    if raw.is_empty() {
-        return Ok(default);
-    }
-    let value = raw.parse::<usize>().map_err(|_| ServeBatchEnvError {
-        env: OPENASR_SERVE_BATCH_COLLECT_MS_ENV,
-        raw: raw.clone(),
-        max: OPENASR_SERVE_BATCH_COLLECT_MS_LIMIT,
-    })?;
-    if value > OPENASR_SERVE_BATCH_COLLECT_MS_LIMIT {
-        return Err(ServeBatchEnvError {
-            env: OPENASR_SERVE_BATCH_COLLECT_MS_ENV,
-            raw,
-            max: OPENASR_SERVE_BATCH_COLLECT_MS_LIMIT,
-        });
-    }
-    Ok(Duration::from_millis(value as u64))
-}
-
-#[cfg(test)]
-fn serve_batch_vram_reserve_mb_from_env() -> Result<usize, ServeBatchEnvError> {
-    let Some(raw) = std::env::var_os(OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_ENV) else {
-        return Ok(OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_DEFAULT);
-    };
-    let raw = raw.to_string_lossy().trim().to_string();
-    if raw.is_empty() {
-        return Ok(OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_DEFAULT);
-    }
-    let value = raw.parse::<usize>().map_err(|_| ServeBatchEnvError {
-        env: OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_ENV,
-        raw: raw.clone(),
-        max: OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_LIMIT,
-    })?;
-    if value > OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_LIMIT {
-        return Err(ServeBatchEnvError {
-            env: OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_ENV,
-            raw,
-            max: OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_LIMIT,
-        });
-    }
-    Ok(value)
-}
-
 /// Liveness flag for a serve-batch owner thread. Each engine keeps a clone of
 /// the returned `Arc<AtomicBool>` and the owner thread holds the paired
 /// `OwnerAliveGuard`; the guard flips the flag to `false` on ANY owner-thread
@@ -702,139 +602,20 @@ mod tests {
         assert!(!serve_batch_owner_alive(&alive));
     }
 
-    fn with_env<T>(
-        batch: Option<&str>,
-        collect_ms: Option<&str>,
-        trace: Option<&str>,
-        vram_reserve_mb: Option<&str>,
-        run: impl FnOnce() -> T,
-    ) -> T {
-        crate::test_process_env::with_test_process_env(
-            [
-                (OPENASR_SERVE_BATCH_ENV, batch.map(OsString::from)),
-                (
-                    OPENASR_SERVE_BATCH_COLLECT_MS_ENV,
-                    collect_ms.map(OsString::from),
-                ),
-                (OPENASR_SERVE_BATCH_TRACE_ENV, trace.map(OsString::from)),
-                (
-                    OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_ENV,
-                    vram_reserve_mb.map(OsString::from),
-                ),
-            ],
-            run,
-        )
-    }
-
-    #[test]
-    fn serve_batch_max_defaults_off() {
-        with_env(None, None, None, None, || {
-            assert_eq!(serve_batch_max_from_env(8).unwrap(), None);
-        });
-    }
-
-    #[test]
-    fn serve_batch_max_one_keeps_default_path() {
-        with_env(Some("1"), None, None, None, || {
-            assert_eq!(serve_batch_max_from_env(8).unwrap(), None);
-        });
-    }
-
-    #[test]
-    fn serve_batch_max_accepts_within_limit() {
-        with_env(Some("4"), None, None, None, || {
-            assert_eq!(serve_batch_max_from_env(8).unwrap(), Some(4));
-        });
-    }
-
-    #[test]
-    fn serve_batch_max_rejects_out_of_range() {
-        with_env(Some("9"), None, None, None, || {
-            let error = serve_batch_max_from_env(8).unwrap_err();
-            assert_eq!(error.env, OPENASR_SERVE_BATCH_ENV);
-            assert_eq!(error.max, 8);
-        });
-    }
-
-    #[test]
-    fn serve_batch_collect_window_defaults_when_unset_or_empty() {
-        with_env(Some("2"), None, None, None, || {
-            assert_eq!(
-                serve_batch_collect_window_from_env(Duration::from_millis(2)).unwrap(),
-                Duration::from_millis(2)
-            );
-        });
-        with_env(Some("2"), Some(""), None, None, || {
-            assert_eq!(
-                serve_batch_collect_window_from_env(Duration::from_millis(2)).unwrap(),
-                Duration::from_millis(2)
-            );
-        });
-    }
-
-    #[test]
-    fn serve_batch_collect_window_accepts_zero_to_limit() {
-        with_env(Some("2"), Some("0"), None, None, || {
-            assert_eq!(
-                serve_batch_collect_window_from_env(Duration::from_millis(2)).unwrap(),
-                Duration::ZERO
-            );
-        });
-        with_env(Some("2"), Some("100"), None, None, || {
-            assert_eq!(
-                serve_batch_collect_window_from_env(Duration::from_millis(2)).unwrap(),
-                Duration::from_millis(100)
-            );
-        });
-    }
-
-    #[test]
-    fn serve_batch_collect_window_rejects_out_of_range() {
-        with_env(Some("2"), Some("101"), None, None, || {
-            let error = serve_batch_collect_window_from_env(Duration::from_millis(2)).unwrap_err();
-            assert_eq!(error.env, OPENASR_SERVE_BATCH_COLLECT_MS_ENV);
-            assert_eq!(error.max, OPENASR_SERVE_BATCH_COLLECT_MS_LIMIT);
-        });
-    }
-
     #[test]
     fn serve_batch_trace_is_falsey_only_for_empty_zero_or_false() {
-        with_env(None, None, None, None, || {
-            assert!(!serve_batch_trace_enabled())
-        });
-        with_env(None, None, Some("0"), None, || {
-            assert!(!serve_batch_trace_enabled())
-        });
-        with_env(None, None, Some("false"), None, || {
-            assert!(!serve_batch_trace_enabled())
-        });
-        with_env(None, None, Some("1"), None, || {
-            assert!(serve_batch_trace_enabled())
-        });
-    }
-
-    #[test]
-    fn serve_batch_vram_reserve_defaults_and_rejects_out_of_range() {
-        with_env(None, None, None, None, || {
-            assert_eq!(
-                serve_batch_vram_reserve_mb_from_env().unwrap(),
-                OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_DEFAULT
+        for (value, expected) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("1"), true),
+        ] {
+            crate::test_process_env::with_test_process_env(
+                [("OPENASR_SERVE_BATCH_TRACE", value.map(OsString::from))],
+                || assert_eq!(serve_batch_trace_enabled(), expected),
             );
-        });
-        with_env(None, None, None, Some(""), || {
-            assert_eq!(
-                serve_batch_vram_reserve_mb_from_env().unwrap(),
-                OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_DEFAULT
-            );
-        });
-        with_env(None, None, None, Some("2048"), || {
-            assert_eq!(serve_batch_vram_reserve_mb_from_env().unwrap(), 2048);
-        });
-        with_env(None, None, None, Some("1048577"), || {
-            let error = serve_batch_vram_reserve_mb_from_env().unwrap_err();
-            assert_eq!(error.env, OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_ENV);
-            assert_eq!(error.max, OPENASR_SERVE_BATCH_VRAM_RESERVE_MB_LIMIT);
-        });
+        }
     }
 
     #[test]

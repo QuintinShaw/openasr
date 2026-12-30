@@ -1655,7 +1655,6 @@ mod tests {
         RouteDeviceKind,
     };
     use crate::ggml_runtime::RequestBackendPreference;
-    use crate::models::serve_batch_env::OPENASR_SERVE_BATCH_ENV;
     use crate::testing::{
         TinyGgufFixtureSpec, with_forced_cpu_backend_for_test, write_tiny_gguf_runtime_source,
     };
@@ -2498,16 +2497,9 @@ mod tests {
     }
 
     #[test]
-    fn cohere_executor_serve_batch_env_keeps_cpu_path_available() {
-        // Flattened into one multi-key override rather than nesting
-        // `with_forced_cpu_backend_for_test` inside `with_serve_batch_env`:
-        // the process env lock is not reentrant, so two nested guards on the
-        // same thread would self-deadlock on the second `lock()` call.
+    fn cohere_executor_serve_batch_policy_keeps_cpu_path_available() {
         crate::test_process_env::with_test_process_env(
-            [
-                ("OPENASR_GGML_BACKEND", Some(OsString::from("cpu"))),
-                (OPENASR_SERVE_BATCH_ENV, Some(OsString::from("2"))),
-            ],
+            [("OPENASR_GGML_BACKEND", Some(OsString::from("cpu")))],
             || {
                 let temp = tempfile::tempdir().expect("tempdir");
                 let runtime_path = temp.path().join("cohere-runtime.gguf");
@@ -2516,8 +2508,13 @@ mod tests {
                 write_tiny_gguf_runtime_source(&runtime_path, &spec).expect("write fixture");
 
                 let executor = CohereTranscribeGgmlExecutor::default();
+                let mut request = runtime_ready_request(runtime_path);
+                request.request_options.serve_batch =
+                    crate::models::serve_batch_env::ServeBatchPolicy {
+                        max_native_sessions: 2,
+                    };
                 let result = executor
-                    .execute_view(&runtime_ready_request(runtime_path))
+                    .execute_view(&request)
                     .expect("CPU path should remain available when serve batch is enabled");
                 assert!(
                     result.transcription.text.is_ascii() || !result.transcription.text.is_empty()

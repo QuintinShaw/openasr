@@ -17,8 +17,11 @@ use crate::arch::shape_orchestrator::{
 use crate::arch::{
     OpenAsrArchitectureRegistry, OpenAsrBlockStackStrategy, WAV2VEC2_CTC_GGML_ARCHITECTURE_ID,
 };
+use crate::ggml_runtime::GgmlCpuGraphBackend;
+#[cfg(test)]
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
-use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufMetadata, GgufTensorDataReader};
+#[cfg(test)]
+use crate::ggml_runtime::{GgufMetadata, GgufTensorDataReader};
 use crate::models::ctc_greedy_decode::CtcGreedyDecodeResult;
 use crate::models::ctc_streaming_driver::build_ctc_streaming_driver;
 use crate::models::decode_policy_component_registry::run_builtin_ctc_decode_policy;
@@ -109,6 +112,7 @@ pub(crate) struct Wav2Vec2CtcTranscription {
 /// Transcribe 16 kHz mono f32 PCM through the wav2vec2-ctc pipeline.
 /// `runtime_source` is the same already-open pack `reader` was built from;
 /// the encoder binds 2-D linears zero-copy from its mapping.
+#[cfg(test)]
 pub(crate) fn transcribe_wav2vec2_ctc_pcm(
     reader: &GgufTensorDataReader,
     gguf_metadata: &GgufMetadata,

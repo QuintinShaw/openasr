@@ -46,7 +46,7 @@ const MOONSHINE_SERVE_BATCH_REPLY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 
 /// Field-identical alias onto the generic `ServeBatchConfig`. Preserved so
-/// `ggml_executor`'s `MoonshineServeBatchConfig::from_env()` and the tests'
+/// `ggml_executor`'s typed serve-batch policy and the tests'
 /// struct-literal construction keep compiling unchanged.
 pub(super) type MoonshineServeBatchConfig = ServeBatchConfig;
 
@@ -84,13 +84,6 @@ pub(crate) struct MoonshineServeBatchJob {
 
 #[derive(Debug, Error)]
 pub(crate) enum MoonshineServeBatchError {
-    #[cfg(test)]
-    #[error("moonshine serve batch test env {env} must be an integer in 0..={max}, got '{raw}'")]
-    InvalidEnv {
-        env: &'static str,
-        raw: String,
-        max: usize,
-    },
     #[error("moonshine serve batch requires max batch >= 2 when enabled, got {max_batch}")]
     InvalidEnabledBatch { max_batch: usize },
     #[error("moonshine serve batch supports only gpu-class direct ggml backends, got {backend:?}")]
@@ -375,11 +368,6 @@ impl Seq2SeqServeBatchFamily for MoonshineFamily {
         &job.execution_context
     }
 
-    #[cfg(test)]
-    fn invalid_test_env(env: &'static str, raw: String, max: usize) -> Self::Error {
-        MoonshineServeBatchError::InvalidEnv { env, raw, max }
-    }
-
     fn invalid_enabled_batch(max_batch: usize) -> Self::Error {
         MoonshineServeBatchError::InvalidEnabledBatch { max_batch }
     }
@@ -524,12 +512,10 @@ pub(super) fn moonshine_serve_batch_decode_config(
 mod tests {
     use super::*;
     use crate::ggml_runtime::GgmlCpuGraphBackend;
-    use crate::models::serve_batch_env::OPENASR_SERVE_BATCH_ENV;
     use crate::{
         GgufRuntimeSourcePreflight, read_gguf_metadata_from_runtime_source,
         read_gguf_tensor_index_from_runtime_source, validate_ggml_runtime_source_path,
     };
-    use std::ffi::OsString;
     use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -717,13 +703,6 @@ mod tests {
         MoonshineFamily::decode_serial(serial_runtime, job)
     }
 
-    fn with_serve_batch_env<T>(value: Option<&str>, run: impl FnOnce() -> T) -> T {
-        crate::test_process_env::with_test_process_env(
-            [(OPENASR_SERVE_BATCH_ENV, value.map(OsString::from))],
-            run,
-        )
-    }
-
     fn read_runtime_source_preflight(runtime_path: &Path) -> GgufRuntimeSourcePreflight {
         let runtime_source =
             validate_ggml_runtime_source_path(runtime_path).expect("valid runtime source path");
@@ -864,48 +843,6 @@ mod tests {
                 "test fixture",
             )),
         }
-    }
-
-    #[test]
-    fn moonshine_serve_batch_env_defaults_off() {
-        with_serve_batch_env(None, || {
-            assert!(
-                MoonshineServeBatchConfig::from_test_env::<MoonshineFamily>()
-                    .unwrap()
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
-    fn moonshine_serve_batch_env_one_keeps_default_path() {
-        with_serve_batch_env(Some("1"), || {
-            assert!(
-                MoonshineServeBatchConfig::from_test_env::<MoonshineFamily>()
-                    .unwrap()
-                    .is_none()
-            );
-        });
-    }
-
-    #[test]
-    fn moonshine_serve_batch_env_accepts_two_to_eight() {
-        with_serve_batch_env(Some("4"), || {
-            let config = MoonshineServeBatchConfig::from_test_env::<MoonshineFamily>()
-                .unwrap()
-                .expect("enabled");
-            assert_eq!(config.max_batch, 4);
-        });
-    }
-
-    #[test]
-    fn moonshine_serve_batch_env_rejects_out_of_range() {
-        with_serve_batch_env(Some("9"), || {
-            assert!(matches!(
-                MoonshineServeBatchConfig::from_test_env::<MoonshineFamily>(),
-                Err(MoonshineServeBatchError::InvalidEnv { .. })
-            ));
-        });
     }
 
     #[test]

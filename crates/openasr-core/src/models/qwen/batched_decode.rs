@@ -200,13 +200,6 @@ impl Qwen3AsrServeBatchJob {
 
 #[derive(Debug, Error)]
 pub(super) enum Qwen3AsrServeBatchError {
-    #[cfg(test)]
-    #[error("qwen serve batch test env {env} must be an integer in 0..={max}, got '{raw}'")]
-    InvalidEnv {
-        env: &'static str,
-        raw: String,
-        max: usize,
-    },
     #[error("qwen serve batch requires max batch >= 2 when enabled, got {max_batch}")]
     InvalidEnabledBatch { max_batch: usize },
     #[error("qwen serve batch supports only gpu-class direct ggml backends, got {backend:?}")]
@@ -336,17 +329,6 @@ struct Qwen3AsrBatchSlot {
 impl Qwen3AsrServeBatchConfig {
     pub(super) fn from_policy(policy: ServeBatchPolicy) -> Option<Self> {
         ServeBatchConfig::for_policy(policy, QWEN_SERVE_BATCH_MAX_BATCH_LIMIT).map(Self)
-    }
-
-    #[cfg(test)]
-    pub(super) fn from_env() -> Result<Option<Self>, Qwen3AsrServeBatchError> {
-        ServeBatchConfig::for_test_limit(QWEN_SERVE_BATCH_MAX_BATCH_LIMIT)
-            .map(|config| config.map(Self))
-            .map_err(|error| Qwen3AsrServeBatchError::InvalidEnv {
-                env: error.env,
-                raw: error.raw,
-                max: error.max,
-            })
     }
 
     fn validate_for_job(
@@ -2382,7 +2364,6 @@ mod tests {
         load_qwen3_llm_attention_projections_from_reader, load_qwen3_llm_logits_head_from_reader,
         load_qwen3_token_embedding_table_from_reader,
     };
-    use crate::models::serve_batch_env::OPENASR_SERVE_BATCH_ENV;
     use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
     use crate::validate_ggml_runtime_source_path;
     use std::{collections::BTreeMap, ffi::OsString, sync::mpsc};
@@ -2561,13 +2542,6 @@ mod tests {
         decoder_plan: Arc<QwenWholeDecoderPlan>,
         layer_attention_projections: Arc<Vec<Qwen3AsrLlmLayerAttentionProjection>>,
         prompt_tokens: Vec<u32>,
-    }
-
-    fn with_serve_batch_env<T>(value: Option<&str>, run: impl FnOnce() -> T) -> T {
-        crate::test_process_env::with_test_process_env(
-            [(OPENASR_SERVE_BATCH_ENV, value.map(OsString::from))],
-            run,
-        )
     }
 
     fn tiny_metadata() -> Qwen3AsrExecutionMetadata {
@@ -3427,33 +3401,6 @@ mod tests {
     }
 
     #[test]
-    fn qwen_serve_batch_env_defaults_off() {
-        with_serve_batch_env(None, || {
-            assert!(Qwen3AsrServeBatchConfig::from_env().unwrap().is_none());
-        });
-    }
-
-    #[test]
-    fn qwen_serve_batch_env_one_keeps_default_path() {
-        with_serve_batch_env(Some("1"), || {
-            assert!(Qwen3AsrServeBatchConfig::from_env().unwrap().is_none());
-        });
-    }
-
-    #[test]
-    fn qwen_serve_batch_env_accepts_two_to_eight() {
-        with_serve_batch_env(Some("4"), || {
-            let Qwen3AsrServeBatchConfig(config) = Qwen3AsrServeBatchConfig::from_env()
-                .unwrap()
-                .expect("enabled");
-            assert_eq!(config.max_batch, 4);
-            // Queue capacity tracks the admission/policy source (here the env
-            // width), not a separate fixed valve.
-            assert_eq!(config.queue_capacity, 4);
-        });
-    }
-
-    #[test]
     fn qwen_policy_derives_width_and_queue_from_admission_limit() {
         assert!(Qwen3AsrServeBatchConfig::from_policy(ServeBatchPolicy::serial()).is_none());
         let Qwen3AsrServeBatchConfig(cfg) =
@@ -3467,14 +3414,6 @@ mod tests {
             cfg.collect_window,
             crate::models::serve_batch_env::SERVE_BATCH_COLLECT_WINDOW
         );
-    }
-
-    #[test]
-    fn qwen_serve_batch_env_rejects_oversized_batch() {
-        with_serve_batch_env(Some("9"), || {
-            let error = Qwen3AsrServeBatchConfig::from_env().expect_err("oversized");
-            assert!(matches!(error, Qwen3AsrServeBatchError::InvalidEnv { .. }));
-        });
     }
 
     #[test]

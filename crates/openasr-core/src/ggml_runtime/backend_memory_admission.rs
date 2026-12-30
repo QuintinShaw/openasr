@@ -108,10 +108,6 @@ impl NativeQuotedBackendGroup {
         &self.group_id
     }
 
-    pub(crate) fn quote_value(&self) -> &BackendMemoryQuote {
-        &self.quote
-    }
-
     /// Allocates backend-private resources against the original quote token.
     /// The caller must already own the broker's pending reservation.
     ///
@@ -685,18 +681,6 @@ impl NativeMemoryAllocationTransaction {
         &self.reservation
     }
 
-    pub(crate) fn reservation_mut(&mut self) -> &mut DeviceMemoryReservationBatch {
-        &mut self.reservation
-    }
-
-    /// Detaches the broker batch so a candidate-activation reservation can
-    /// hold known-domain peak/retained without immediately allocating native
-    /// owners. Quote tokens are dropped; later declared components still JIT
-    /// against this pending batch's cohort.
-    pub(crate) fn into_reservation(self) -> DeviceMemoryReservationBatch {
-        self.reservation
-    }
-
     pub(crate) fn requires_reconciliation(&self) -> bool {
         self.reservation.requires_reconciliation()
     }
@@ -770,14 +754,6 @@ impl NativeMemoryAllocationTransaction {
         }
         self.reconciliation_baseline.observations = observations;
         Ok(())
-    }
-
-    /// Fetches live post-allocation stats from every original backend group
-    /// and produces one reconciliation row per merged broker domain.
-    pub(crate) fn build_post_allocation_reconciliations(
-        &self,
-    ) -> Result<Vec<DomainMemoryReconciliation>, NativeMemoryAdmissionError> {
-        build_live_reconciliations(&self.groups, &self.reconciliation_baseline, &self.requests)
     }
 
     /// Executes an engine-owned allocation transaction in the only valid
@@ -1053,19 +1029,6 @@ impl NativeMemoryAllocationTransaction {
         Ok(NativeOwnerAttachedMemoryLease {
             reservation: Some(self.reservation),
         })
-    }
-
-    /// Commits backend-owned GRAPH_PRIVATE allocations. Once any group's
-    /// reserve succeeds, later failure cannot prove that shared/cached backend
-    /// high-water memory was released. Such failure quarantines the broker
-    /// reservation; this layer never calls broad `trim` on a shared backend.
-    pub(crate) fn commit_backend_private(
-        self,
-        identity: BackendTerminalIdentity,
-    ) -> Result<NativeBackendPrivateMemoryLease, NativeBackendPrivateMemoryError> {
-        let lease = self.reserve_backend_private_deferred(identity)?;
-        lease.finalize_pending()?;
-        Ok(lease)
     }
 
     /// Validates/reserves GRAPH_PRIVATE requests while intentionally retaining

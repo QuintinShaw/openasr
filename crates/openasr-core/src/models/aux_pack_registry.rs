@@ -410,7 +410,7 @@ pub(crate) fn auxiliary_quantization_classification(
 /// coverage test) enumerate it without depending on `AuxPackKind` or
 /// `validate_aux_runtime_pack_contract`'s metadata-driven dispatch.
 /// Test-only today (no non-test caller needs the full list yet).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn aux_pack_architecture_ids() -> impl Iterator<Item = &'static str> {
     AUX_PACK_DESCRIPTORS
         .iter()

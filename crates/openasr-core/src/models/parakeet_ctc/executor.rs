@@ -97,6 +97,7 @@ pub(crate) struct ParakeetCtcTranscription {
 /// Transcribe 16 kHz mono f32 PCM through the parakeet-ctc pipeline.
 /// `runtime_source` is the same already-open pack `reader` was built from: the encoder graph
 /// memory-maps it to bind the 2-D linears zero-copy (goals 7+8).
+#[cfg(test)]
 pub(crate) fn transcribe_parakeet_ctc_pcm(
     reader: &GgufTensorDataReader,
     gguf_metadata: &GgufMetadata,

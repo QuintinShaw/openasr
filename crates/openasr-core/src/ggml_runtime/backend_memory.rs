@@ -594,10 +594,6 @@ impl BackendMemoryQuote {
     pub(crate) fn claims(&self) -> &[ffi::GgmlBackendMemoryClaimV1] {
         &self.claims
     }
-
-    pub(crate) fn is_provisional(&self) -> bool {
-        self.raw.flags & ffi::GGML_BACKEND_MEMORY_QUOTE_PROVISIONAL != 0
-    }
 }
 
 #[derive(Debug)]

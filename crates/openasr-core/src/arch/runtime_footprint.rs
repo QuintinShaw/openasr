@@ -604,6 +604,7 @@ impl ResidentFootprintFacet {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) const fn component_count(self) -> usize {
         self.components.len()
     }
@@ -988,6 +989,7 @@ pub(crate) const QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT: ResidentFootprintFacet 
         FORCED_ALIGNER_LOGITS_RUNTIME,
     ]);
 
+#[cfg(test)]
 pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)] = &[
     ("firered-stream-vad", FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT),
     ("redimnet2", EXECUTION_STATE_FOOTPRINT),

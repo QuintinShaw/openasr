@@ -438,48 +438,6 @@ fn atomic_temp_path(path: &Path) -> PathBuf {
     ))
 }
 
-fn is_private_staging_name(name: &str) -> bool {
-    let Some(body) = name
-        .strip_prefix(".openasr-")
-        .and_then(|value| value.strip_suffix(".tmp"))
-    else {
-        return false;
-    };
-    let parts = body.split('-').collect::<Vec<_>>();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-/// must hold the process/file writer boundary before invoking this explicit
-/// recovery operation; ordinary writes ignore orphans rather than racing them.
-#[allow(dead_code)]
-pub(crate) fn cleanup_orphan_staging_files(parent: &Path) -> io::Result<usize> {
-    let mut removed = 0;
-    let entries = match fs::read_dir(parent) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if !is_private_staging_name(name) {
-            continue;
-        }
-        let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_file() && !metadata.file_type().is_symlink() {
-            fs::remove_file(&path)?;
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
 pub(crate) fn sync_parent_dir_best_effort(path: &Path) {
     let Some(parent) = path.parent() else {
         return;
@@ -927,15 +885,20 @@ mod tests {
     }
 
     #[test]
-    fn orphan_cleanup_only_removes_matching_regular_files() {
+    fn ordinary_write_leaves_staging_siblings_untouched() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(".openasr-a-b-c.tmp"), b"stale").unwrap();
         fs::write(dir.path().join(".openasr-user-export.tmp"), b"keep").unwrap();
         fs::write(dir.path().join("keep.tmp"), b"keep").unwrap();
         fs::create_dir(dir.path().join(".openasr-dir.tmp")).unwrap();
 
-        assert_eq!(cleanup_orphan_staging_files(dir.path()).unwrap(), 1);
-        assert!(!dir.path().join(".openasr-a-b-c.tmp").exists());
+        let target = dir.path().join("config.json");
+        write_file_atomically(&target, b"new").unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"new");
+        assert_eq!(
+            fs::read(dir.path().join(".openasr-a-b-c.tmp")).unwrap(),
+            b"stale"
+        );
         assert!(dir.path().join(".openasr-user-export.tmp").exists());
         assert!(dir.path().join("keep.tmp").exists());
         assert!(dir.path().join(".openasr-dir.tmp").exists());
