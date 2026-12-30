@@ -5,19 +5,16 @@
 //! `start_graph`/`set_input`/`compute_output(s)_f32`), fed from the f32 `.oasr`
 //! pack through the proof-carrying preflight path.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::ggml_runtime::GgmlCpuGraphRunner;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuTensor,
-    GgmlPersistentGraphSession, GgmlStaticTensor, GgmlStaticTensorArena,
-};
-#[cfg(test)]
-use crate::models::{
-    aux_pack_registry::AuxPackKind,
-    pack_verifier::{PackCandidate, PackRoute, PackVerifier, VerifiedPack},
+    GgmlPersistentGraphSession, GgmlStaticTensorArena,
 };
 
+use super::super::common::{Pending, WeightBuilder};
 use super::super::weights::{Weights, WeightsError};
 use super::config::{self, StageConfig};
 use super::ops;
@@ -54,67 +51,22 @@ fn shape_err(reason: impl Into<String>) -> RedimNetBackboneError {
     }
 }
 
-/// Data waiting to be uploaded into the per-forward ggml arena.
-///
-/// Pack tensors already have a session-resident owner in [`Weights`]. Keeping
-/// another `Vec<f32>` for every one of them until the arena freezes used to
-/// create an almost model-sized, unaccounted host-memory copy on every
-/// embedding. Borrow those buffers through upload instead. Only values which
-/// do not exist in the pack (BatchNorm eval affines, static softmax weights,
-/// and graph constants) need an owned buffer.
-enum PendingData<'p> {
-    Borrowed(&'p [f32]),
-    Owned(Vec<f32>),
-}
-
-impl PendingData<'_> {
-    fn as_slice(&self) -> &[f32] {
-        match self {
-            Self::Borrowed(data) => data,
-            Self::Owned(data) => data,
-        }
-    }
-}
-
-struct Pending<'p> {
-    handle: GgmlStaticTensor,
-    data: PendingData<'p>,
-}
-
-/// Loads every backbone weight into the arena, on demand, by GGUF tensor name
-/// (verbatim `backbone.*`/`pool.*`/`bn.*`/`linear.*`, matching
-/// `tooling/redimnet2/convert_redimnet2.py`'s `remap_tensor`). Two allocation
-/// phases like `dolphin::encoder_graph::WeightBuilder`: every tensor is
-/// allocated first (arena freezes after its first upload), then everything is
-/// uploaded once.
-struct WBuilder<'p> {
-    weights: &'p Weights,
-    pending: Vec<Pending<'p>>,
-}
+type WBuilder<'p> = WeightBuilder<'p, RedimNetBackboneError>;
 
 impl<'p> WBuilder<'p> {
     fn new(weights: &'p Weights) -> Self {
         Self {
             weights,
             pending: Vec::new(),
+            shape_error: shape_err,
+            weight: "redimnet_weight",
+            bn_scale: "redimnet_bn_scale",
+            bn_shift: "redimnet_bn_shift",
+            scalar_name: "redimnet_scalar",
         }
     }
 
-    /// Fetch a tensor's flat f32 data and assert its pack shape (ne-order)
-    /// against the caller's expectation before it is ever bound to a
-    /// graph-tensor shape -- a mismatch here is a converter/name-formula bug,
-    /// and must fail closed instead of silently reinterpreting bytes.
-    fn fetch(&self, name: &str, expect_ne: &[usize]) -> Result<&'p [f32], RedimNetBackboneError> {
-        let shape = self.weights.shape(name)?;
-        if shape != expect_ne {
-            return Err(shape_err(format!(
-                "tensor '{name}' has pack shape {shape:?}, expected ne {expect_ne:?}"
-            )));
-        }
-        Ok(self.weights.get(name)?)
-    }
-
-    /// Like [`Self::fetch`] but only checks the flat element count, not the
+    /// Unlike `fetch`, only check the flat element count, not the
     /// exact `ne` rank: the GGUF writer trims *trailing* (highest-index, in
     /// `ne` order) size-1 dims, so `weigth1d`'s `(1,N,CF,1)` param reads back
     /// as rank-2 `[1,CF]` when `N==1` (both trailing dims collapse) or rank-3
@@ -136,37 +88,6 @@ impl<'p> WBuilder<'p> {
         Ok(data)
     }
 
-    fn tensor_1d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        len: usize,
-    ) -> Result<GgmlCpuTensor<'a>, RedimNetBackboneError> {
-        let data = self.fetch(name, &[len])?;
-        let handle = arena.new_tensor_1d_f32(len, "redimnet_weight")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Borrowed(data),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn tensor_2d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-    ) -> Result<GgmlCpuTensor<'a>, RedimNetBackboneError> {
-        let data = self.fetch(name, &[ne0, ne1])?;
-        let handle = arena.new_tensor_2d_f32(ne0, ne1, "redimnet_weight")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Borrowed(data),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
     fn tensor_3d<'a>(
         &mut self,
         arena: &GgmlStaticTensorArena,
@@ -176,28 +97,10 @@ impl<'p> WBuilder<'p> {
         ne2: usize,
     ) -> Result<GgmlCpuTensor<'a>, RedimNetBackboneError> {
         let data = self.fetch(name, &[ne0, ne1, ne2])?;
-        let handle = arena.new_tensor_3d_f32(ne0, ne1, ne2, "redimnet_weight")?;
+        let handle = arena.new_tensor_3d_f32(ne0, ne1, ne2, self.weight)?;
         self.pending.push(Pending {
             handle,
-            data: PendingData::Borrowed(data),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn tensor_4d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-        ne2: usize,
-        ne3: usize,
-    ) -> Result<GgmlCpuTensor<'a>, RedimNetBackboneError> {
-        let data = self.fetch(name, &[ne0, ne1, ne2, ne3])?;
-        let handle = arena.new_tensor_4d_f32(ne0, ne1, ne2, ne3, "redimnet_weight")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Borrowed(data),
+            data: Cow::Borrowed(data),
         });
         Ok(arena.graph_tensor(handle))
     }
@@ -222,74 +125,20 @@ impl<'p> WBuilder<'p> {
         }
         let dims = [shape[0], shape[1], shape[2], shape[3]];
         let data = weights.get(name)?;
-        let handle =
-            arena.new_tensor_4d_f32(dims[0], dims[1], dims[2], dims[3], "redimnet_weight")?;
+        let handle = arena.new_tensor_4d_f32(dims[0], dims[1], dims[2], dims[3], self.weight)?;
         self.pending.push(Pending {
             handle,
-            data: PendingData::Borrowed(data),
+            data: Cow::Borrowed(data),
         });
         Ok((arena.graph_tensor(handle), dims))
-    }
-
-    /// Precomputes a BatchNorm's eval-mode affine on the host from the four
-    /// pack tensors (`{prefix}.weight/.bias/.running_mean/.running_var`) and
-    /// uploads the two resulting `ne=[channels]` (`scale`,`shift`) tensors.
-    fn batchnorm_affine<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        prefix: &str,
-        channels: usize,
-        eps: f32,
-    ) -> Result<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>), RedimNetBackboneError> {
-        let gamma = self.fetch(&format!("{prefix}.weight"), &[channels])?;
-        let beta = self.fetch(&format!("{prefix}.bias"), &[channels])?;
-        let mean = self.fetch(&format!("{prefix}.running_mean"), &[channels])?;
-        let var = self.fetch(&format!("{prefix}.running_var"), &[channels])?;
-        let (scale, shift) = ops::batchnorm_affine(gamma, beta, mean, var, eps);
-        let scale_handle = arena.new_tensor_1d_f32(channels, "redimnet_bn_scale")?;
-        let shift_handle = arena.new_tensor_1d_f32(channels, "redimnet_bn_shift")?;
-        self.pending.push(Pending {
-            handle: scale_handle,
-            data: PendingData::Owned(scale),
-        });
-        self.pending.push(Pending {
-            handle: shift_handle,
-            data: PendingData::Owned(shift),
-        });
-        Ok((
-            arena.graph_tensor(scale_handle),
-            arena.graph_tensor(shift_handle),
-        ))
-    }
-
-    /// A single f32 scalar leaf, broadcastable against anything (used for the
-    /// ASTP epsilon/clamp constant -- see `ops::astp_pool`).
-    fn scalar<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        value: f32,
-    ) -> Result<GgmlCpuTensor<'a>, RedimNetBackboneError> {
-        let handle = arena.new_tensor_2d_f32(1, 1, "redimnet_scalar")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Owned(vec![value]),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn upload(&self, arena: &mut GgmlStaticTensorArena) -> Result<(), RedimNetBackboneError> {
-        for p in &self.pending {
-            arena.set_f32_slice(p.handle, p.data.as_slice(), "redimnet_weight")?;
-        }
-        Ok(())
     }
 
     fn owned_upload_elements(&self) -> usize {
         self.pending
             .iter()
             .map(|pending| match &pending.data {
-                PendingData::Borrowed(_) => 0,
-                PendingData::Owned(data) => data.len(),
+                Cow::Borrowed(_) => 0,
+                Cow::Owned(data) => data.len(),
             })
             .sum()
     }
@@ -599,7 +448,7 @@ fn load_stage<'a>(
         let handle = arena.new_tensor_2d_f32(1, cf, "redimnet_agg_w")?;
         b.pending.push(Pending {
             handle,
-            data: PendingData::Owned(w),
+            data: Cow::Owned(w),
         });
         agg_w.push(arena.graph_tensor(handle));
         let _ = i;
@@ -800,7 +649,7 @@ fn load_weights<'a>(
         let handle = arena.new_tensor_2d_f32(1, cf, "redimnet_fin_w")?;
         b.pending.push(Pending {
             handle,
-            data: PendingData::Owned(w),
+            data: Cow::Owned(w),
         });
         fin_wght1d_w.push(arena.graph_tensor(handle));
     }
@@ -1172,10 +1021,7 @@ pub(crate) struct RedimNet2Model {
 impl RedimNet2Model {
     #[cfg(test)]
     pub(crate) fn from_oasr(path: &std::path::Path) -> Result<Self, RedimNetBackboneError> {
-        let verified_pack = PackVerifier
-            .verify_candidate(PackCandidate::new(path))
-            .map_err(|error| WeightsError::Gguf(error.to_string()))?;
-        ensure_diarization_pack_route(&verified_pack)?;
+        let verified_pack = super::super::weights::verify_diarization_pack(path, "ReDimNet")?;
         Self::from_preflight(verified_pack.preflight())
     }
 
@@ -1215,26 +1061,6 @@ impl RedimNet2Model {
 }
 
 #[cfg(test)]
-fn ensure_diarization_pack_route(
-    verified_pack: &VerifiedPack,
-) -> Result<(), RedimNetBackboneError> {
-    if matches!(
-        verified_pack.route(),
-        PackRoute::Aux {
-            kind: AuxPackKind::Diarization,
-            ..
-        }
-    ) {
-        return Ok(());
-    }
-    Err(WeightsError::Gguf(format!(
-        "ReDimNet pack route is not auxiliary diarization: {:?}",
-        verified_pack.route()
-    ))
-    .into())
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
@@ -1264,6 +1090,18 @@ mod tests {
     }
 
     #[test]
+    fn pack_tensor_rejects_swapped_axes_before_upload() {
+        let weights = one_tensor_weights("test.weight", &[2, 3], &[0.0; 6]);
+        let (_runner, arena) = tiny_static_arena();
+        let mut builder = WBuilder::new(&weights);
+        assert!(matches!(
+            builder.tensor_2d(&arena, "test.weight", 3, 2),
+            Err(RedimNetBackboneError::Shape { .. })
+        ));
+        assert!(builder.pending.is_empty());
+    }
+
+    #[test]
     fn pack_tensor_pending_upload_borrows_the_retained_weight_buffer() {
         let values = [1.25_f32, -2.5, 7.0];
         let weights = one_tensor_weights("test.weight", &[values.len()], &values);
@@ -1277,7 +1115,7 @@ mod tests {
             .expect("declare borrowed tensor");
 
         assert_eq!(builder.pending.len(), 1);
-        let PendingData::Borrowed(pending) = &builder.pending[0].data else {
+        let Cow::Borrowed(pending) = &builder.pending[0].data else {
             panic!("pack tensor must not allocate an owned upload copy");
         };
         assert_eq!(pending.as_ptr(), retained_ptr);
@@ -1330,7 +1168,7 @@ mod tests {
         let mut builder = WBuilder::new(&weights);
         builder.pending.push(Pending {
             handle,
-            data: PendingData::Borrowed(weights.get("test.weight").expect("retained tensor")),
+            data: Cow::Borrowed(weights.get("test.weight").expect("retained tensor")),
         });
         let mut arena = arena;
 
@@ -1346,7 +1184,7 @@ mod tests {
                 ..
             })
         ));
-        assert_eq!(builder.pending[0].data.as_slice().as_ptr(), retained_ptr);
+        assert_eq!(builder.pending[0].data.as_ptr(), retained_ptr);
     }
 
     #[test]

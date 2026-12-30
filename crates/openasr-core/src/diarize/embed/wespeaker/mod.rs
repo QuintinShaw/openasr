@@ -115,18 +115,12 @@ impl WeSpeakerEmbedder {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::cosine;
     use super::*;
     use crate::device::execution_policy::ExecutionPlacement;
     use crate::diarize::contract::SpeakerEmbedding;
     use crate::ggml_runtime::GgmlCpuGraphBackend;
     use std::path::{Path, PathBuf};
-
-    fn cosine(a: &[f32], b: &[f32]) -> f32 {
-        let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-        let na: f32 = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let nb: f32 = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-        dot / (na * nb)
-    }
 
     fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         a.iter()
