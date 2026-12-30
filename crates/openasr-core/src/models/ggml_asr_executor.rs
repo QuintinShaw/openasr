@@ -212,13 +212,6 @@ impl GgmlAsrSamplesView<'_> {
 
 #[cfg(test)]
 impl GgmlAsrSamplesView<'_> {
-    pub(crate) fn range(&self) -> std::ops::Range<usize> {
-        match self {
-            Self::Borrowed(samples) => 0..samples.len(),
-            Self::Shared(samples) => samples.range(),
-        }
-    }
-
     pub(crate) fn backing_identity(&self) -> usize {
         match self {
             Self::Borrowed(samples) => samples.as_ptr() as usize,
@@ -1335,14 +1328,6 @@ impl OfflineBatching {
             Self::CapacityKeyed | Self::SharedDecoder { .. } => files.min(self.file_limit()),
         }
     }
-
-    #[cfg(test)]
-    pub(crate) fn shared_slice_limit(self) -> Option<usize> {
-        match self {
-            Self::SharedDecoder { .. } => Some(self.file_limit()),
-            Self::Serial | Self::Pooled | Self::CapacityKeyed => None,
-        }
-    }
 }
 
 /// Required zero-copy contract for executors owned by the built-in runtime.
@@ -2000,8 +1985,6 @@ mod tests {
             OfflineBatching::Pooled.file_limit(),
             crate::NativeBackendBatch::MAX_FILES
         );
-        assert_eq!(OfflineBatching::Pooled.shared_slice_limit(), None);
-        assert_eq!(OfflineBatching::CapacityKeyed.shared_slice_limit(), None);
         assert_eq!(OfflineBatching::Serial.file_decoder_width(8), 0);
         assert_eq!(OfflineBatching::Pooled.file_decoder_width(8), 0);
         assert_eq!(OfflineBatching::CapacityKeyed.file_decoder_width(4), 4);
@@ -2010,7 +1993,6 @@ mod tests {
             resident: false,
         };
         assert_eq!(joint(0).file_limit(), 1);
-        assert_eq!(joint(4).shared_slice_limit(), Some(4));
         assert_eq!(joint(4).file_decoder_width(8), 4);
         assert_eq!(joint(4).file_decoder_width(1), 0);
         assert_eq!(OfflineBatching::CapacityKeyed.file_decoder_width(1), 1);

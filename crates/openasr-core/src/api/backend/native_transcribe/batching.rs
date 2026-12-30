@@ -1,28 +1,10 @@
 use super::*;
 
-/// Only executors with a shared decoder accept wider longform slice batches.
-#[cfg(test)]
-const SLICE_PIPELINE_MAX_WIDTH: usize = 2;
-
 /// Leave headroom for the OS and other work when sizing files or slices.
 pub(super) const OFFLINE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Minimum per-lane budget for activations and private state.
 const OFFLINE_MIN_LANE_BYTES: u64 = 256 * 1024 * 1024;
-
-/// The production path is serial. Parity exercises wider slices only in tests.
-#[cfg(test)]
-pub(super) fn test_slice_pipeline_requested_width(
-    width: Option<std::num::NonZeroUsize>,
-    shared_limit: Option<usize>,
-) -> usize {
-    if crate::models::native_execution_services::current_file_batch_width().is_some() {
-        return 1;
-    }
-    width
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(shared_limit.unwrap_or(SLICE_PIPELINE_MAX_WIDTH).max(1))
-}
 
 /// Bound an offline window by its owner contract and the live memory
 /// estimate. One job still goes through normal allocation and admission.
@@ -42,26 +24,6 @@ pub(super) fn offline_capped_width(
         .checked_div(per_worker_bytes)
         .unwrap_or(0);
     (fits.min(ceiling as u64) as usize).max(1)
-}
-
-/// A silent slice may be suppressed later. The plan length is an upper bound.
-#[cfg(test)]
-pub(super) fn effective_slice_pipeline_width(
-    requested_width: usize,
-    slices: &[crate::longform::AudioSlice],
-    runtime_preflight: &GgufRuntimeSourcePreflight,
-    execution_plan: &ExecutionPlan,
-    batching: OfflineBatching,
-) -> usize {
-    if requested_width <= 1 || slices.len() <= 1 {
-        return 1;
-    }
-    offline_capacity(
-        requested_width.min(slices.len()),
-        runtime_preflight,
-        execution_plan,
-        batching,
-    )
 }
 
 pub(super) fn accepts_file_calibration(

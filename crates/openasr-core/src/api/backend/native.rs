@@ -1910,8 +1910,6 @@ fn native_offline_request_to_transcription_request(
         execution_target: _,
     } = request;
     TranscriptionRequest {
-        #[cfg(test)]
-        test_slice_pipeline_width: None,
         input_path,
         model_id: model_pack.id.clone(),
         model_pack_path: Some(model_pack.root.clone()),

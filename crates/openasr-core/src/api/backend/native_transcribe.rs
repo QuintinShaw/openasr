@@ -1,8 +1,5 @@
 #[cfg(test)]
-use std::sync::{
-    atomic::{AtomicBool, AtomicUsize},
-    mpsc,
-};
+use std::sync::mpsc;
 
 use std::{
     collections::BTreeMap,
@@ -229,16 +226,10 @@ mod finalize;
 mod longform;
 #[path = "native_transcribe/model_identity.rs"]
 mod model_identity;
-#[path = "native_transcribe/pipeline.rs"]
-#[cfg(test)]
-mod pipeline;
 #[path = "native_transcribe/progress.rs"]
 mod progress;
 #[path = "native_transcribe/punctuation.rs"]
 mod punctuation;
-#[cfg(test)]
-#[path = "native_transcribe/real_slice_parity.rs"]
-mod real_slice_parity;
 #[path = "native_transcribe/recovery.rs"]
 mod recovery;
 #[path = "native_transcribe/request.rs"]
@@ -263,8 +254,6 @@ use execution::*;
 use finalize::*;
 use longform::*;
 use model_identity::*;
-#[cfg(test)]
-use pipeline::*;
 use progress::*;
 use punctuation::*;
 use recovery::*;

@@ -107,16 +107,6 @@ pub(crate) fn s2t_conv1d_output_len(
 }
 
 /// Exact encoder frame count after the two S2T strided Conv1d layers.
-#[cfg(test)]
-pub(crate) fn s2t_encoder_frame_count(n_mel_frames: usize, kernel: usize) -> Option<usize> {
-    let t1 = s2t_conv1d_output_len(n_mel_frames, kernel, S2T_CONV_STRIDE, S2T_CONV_PADDING)?;
-    if t1 == 0 {
-        return None;
-    }
-    let t2 = s2t_conv1d_output_len(t1, kernel, S2T_CONV_STRIDE, S2T_CONV_PADDING)?;
-    (t2 > 0).then_some(t2)
-}
-
 impl S2tEncoderGraphRuntime {
     pub(super) fn retains_source_mapping(&self) -> bool {
         self.loaded_weights
@@ -638,12 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_count_math_matches_two_strided_convs() {
-        assert_eq!(s2t_encoder_frame_count(584, 5), Some(146));
-        assert_eq!(s2t_encoder_frame_count(585, 5), Some(147));
-        assert_eq!(s2t_encoder_frame_count(1, 5), Some(1));
-        assert_eq!(s2t_encoder_frame_count(2, 5), Some(1));
-        assert_eq!(s2t_encoder_frame_count(0, 5), None);
+    fn conv_output_len_rejects_invalid_geometry() {
         assert_eq!(s2t_conv1d_output_len(0, 5, 2, 2), None);
         assert_eq!(s2t_conv1d_output_len(584, 5, 0, 2), None);
     }

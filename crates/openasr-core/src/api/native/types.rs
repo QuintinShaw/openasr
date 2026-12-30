@@ -612,8 +612,6 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
         // Exhaustive transfer: adding a request field must force a decision at
         // this boundary instead of silently restoring a constructor default.
         let crate::TranscriptionRequest {
-            #[cfg(test)]
-                test_slice_pipeline_width: _,
             input_path,
             model_id: _,
             model_pack_path: _,
