@@ -24,11 +24,6 @@ allow-wildcard-paths = true
 [licenses]
 version = 2
 confidence-threshold = 0.8
-# Note: the pyannote PLDA speaker-diarization parameters bundled in NOTICE are
-# CC-BY-4.0 *data assets* (numeric weights, not source code). They do not appear
-# in the Cargo dependency graph and are therefore not checked by cargo-deny.
-# Future maintainers: do not add CC-BY-4.0 to the allow list below for this
-# reason -- it would open the door to CC-BY-4.0 *code* dependencies unintentionally.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
