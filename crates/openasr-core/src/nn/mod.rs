@@ -1,4 +1,5 @@
 pub(crate) mod attn;
+pub(crate) mod causal_lm;
 pub(crate) mod conv;
 pub(crate) mod decoder;
 pub(crate) mod encoder;

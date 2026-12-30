@@ -1,7 +1,7 @@
 //! Splice adaptor output rows into the token embedding sequence at the exact
 //! (possibly non-contiguous) `<|audio_pad|>` positions
 //! `decode_prompt::build_moss_td_decode_prompt` records. Cannot reuse
-//! `qwen::build_qwen3_prompt_embeddings_with_audio_splice` (that function
+//! `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice` (that function
 //! assumes one contiguous pad run; MOSS's audio span is interrupted by
 //! digit-marker tokens -- see `decode_prompt`'s module doc), so this is the
 //! sparse-position generalization of the same "replace embedding rows at

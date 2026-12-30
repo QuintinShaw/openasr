@@ -374,7 +374,7 @@ pub(crate) fn parse_decoder_metadata<M: ScalarMetadataView>(
     ] {
         validate_positive_usize(value, key)?;
     }
-    use crate::models::qwen::{
+    use crate::nn::causal_lm::{
         QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,
         QWEN_DECODER_MAX_LAYERS, QWEN_DECODER_MAX_N_HEADS, QWEN_DECODER_MAX_VOCAB_SIZE,
     };
@@ -489,8 +489,8 @@ pub(crate) fn parse_moss_td_execution_metadata<M: ScalarMetadataView>(
 /// geometry.
 pub(crate) fn moss_td_qwen_decoder_geometry(
     decoder: &MossTdDecoderMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: decoder.n_layers,
         d_model: decoder.d_model,
         n_heads: decoder.n_heads,
@@ -505,9 +505,9 @@ pub(crate) fn moss_td_qwen_decoder_geometry(
 /// Qwen whole-decoder plan path.
 pub(crate) fn moss_td_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     let names = moss_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -528,9 +528,9 @@ pub(crate) fn moss_td_qwen_family_layer_names(
 /// Adapter-local Qwen3 profile for MOSS-Transcribe-Diarize: closed variant,
 /// layer names, and tied tail. It is immediately geometry-bound into one
 /// contract consumed by admission, planning, tail load, and host quote.
-pub(crate) fn moss_td_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen3,
+pub(crate) fn moss_td_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen3,
         moss_td_qwen_family_layer_names,
         moss_td_qwen_decoder_tail_names(),
     )
@@ -543,8 +543,8 @@ pub(crate) fn moss_td_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyD
 /// FireRed2-LLM.
 pub(crate) fn moss_td_qwen_decoder_contract(
     decoder: &MossTdDecoderMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, MossTdRuntimeContractError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, MossTdRuntimeContractError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         moss_td_qwen_decoder_geometry(decoder),
         moss_td_qwen_decoder_profile(),
     )
@@ -554,8 +554,8 @@ pub(crate) fn moss_td_qwen_decoder_contract(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. `output_weight = None` encodes MOSS tied embeddings.
 pub(crate) fn moss_td_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
-    crate::models::qwen::QwenDecoderTailTensorNames {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: LLM_OUTPUT_NORM_WEIGHT,
         // MOSS ties the logits head to the token embedding table.
         output_weight: None,

@@ -10,7 +10,6 @@ use super::executor_component_registry::{
     BuiltinExecutorComponentRegistryError, BuiltinStatefulExecutorScope,
     materialize_builtin_executors_by_model_architecture,
 };
-use super::ggml_composed_executor::ComposedGgmlAsrExecutor;
 use super::ggml_family_adapter::GgmlExecutionCapability;
 
 #[derive(Debug, Error, Clone, PartialEq)]
@@ -69,8 +68,6 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
         stateful_executors,
     )
     .map_err(|source| BuiltinGgmlExecutionDispatchError::ExecutorMaterialization { source })?;
-    let mut native_graph_lowering_executors = Vec::new();
-
     for descriptor in registry.descriptors() {
         let Some(executor) =
             executors_by_model_architecture.get(descriptor.identity.model_architecture)
@@ -88,21 +85,14 @@ pub(crate) fn build_builtin_ggml_execution_dispatch(
                     Arc::clone(executor),
                 );
             }
-            GgmlExecutionCapability::NativeGraphLoweringV1 => {
-                native_graph_lowering_executors
-                    .push((descriptor.identity.model_architecture, Arc::clone(executor)));
+            capability @ GgmlExecutionCapability::NativeGraphLoweringV1 => {
+                dispatch = dispatch.with_view_executor_for_architecture_capability(
+                    descriptor.identity.model_architecture,
+                    capability,
+                    Arc::clone(executor),
+                );
             }
         }
-    }
-
-    if !native_graph_lowering_executors.is_empty() {
-        dispatch = dispatch.with_view_executor_for_capability(
-            GgmlExecutionCapability::NativeGraphLoweringV1,
-            Arc::new(
-                ComposedGgmlAsrExecutor::default()
-                    .with_architecture_executors(native_graph_lowering_executors),
-            ),
-        );
     }
 
     Ok(dispatch)
@@ -412,6 +402,46 @@ mod tests {
     }
 
     #[test]
+    fn builtin_native_graph_lowering_routes_only_the_registered_architecture() {
+        use crate::models::ggml_asr_executor::OfflineBatching;
+
+        let dispatch = build_test_offline_dispatch().expect("builtin dispatch");
+        let mut qwen =
+            crate::arch::builtin_adapter_descriptor(crate::QWEN3_ASR_GGML_ARCHITECTURE_ID);
+        assert_eq!(
+            qwen.execution_capability,
+            GgmlExecutionCapability::NativeGraphLoweringV1
+        );
+        assert_eq!(
+            dispatch.offline_batching(&qwen, None),
+            OfflineBatching::Pooled
+        );
+
+        qwen.model_architecture = "not-a-builtin-arch";
+        assert_eq!(
+            dispatch.offline_batching(&qwen, None),
+            OfflineBatching::Serial
+        );
+    }
+
+    #[test]
+    fn builtin_dispatch_rejects_a_pack_for_another_architecture_before_qwen_execution() {
+        let mut request =
+            unplanned_runtime_request_for_architecture(crate::arch::WHISPER_GGML_ARCHITECTURE_ID);
+        request.selected_family =
+            crate::arch::builtin_adapter_descriptor(crate::QWEN3_ASR_GGML_ARCHITECTURE_ID);
+        let dispatch = build_test_offline_dispatch().expect("builtin dispatch");
+
+        assert!(matches!(
+            dispatch.execute_view(&request),
+            Err(GgmlAsrExecutionError::VerifiedPackRouteMismatch {
+                model_family: crate::models::qwen::QWEN3_ASR_MODEL_FAMILY,
+                model_architecture: crate::QWEN3_ASR_GGML_ARCHITECTURE_ID,
+            })
+        ));
+    }
+
+    #[test]
     fn builtin_dispatch_rejects_unplanned_qwen_request_before_executor() {
         let dispatch = build_test_offline_dispatch().expect("builtin dispatch");
         let error = dispatch
@@ -422,7 +452,7 @@ mod tests {
         assert!(matches!(
             error,
             GgmlAsrExecutionError::DecoderStateContractMismatch {
-                executor_id: "openasr-ggml-composed-executor-v1",
+                executor_id: crate::arch::QWEN3_ASR_EXECUTOR_COMPONENT_ID,
                 adapter_id: crate::QWEN3_ASR_GGML_ADAPTER_ID,
             }
         ));

@@ -8,18 +8,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-#[cfg(test)]
-use super::graph_config::qwen_runtime_graph_config;
-use super::kv_cache::{Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity};
 use super::llm_prefill::Qwen3AsrLlmPrefillInput;
-#[cfg(test)]
-use super::llm_transformer::Qwen3AsrLlmLayerAttentionProjection;
-use super::llm_transformer::{
-    Qwen3AsrLlmWholeDecoderGraphExecutor, QwenQkvExecutionMode, QwenWholeDecoderPlan,
-    resolve_qwen_family_production_kv_cache_policy,
-};
-use super::logits_head::{Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime};
-use super::prompt_embedding::Qwen3AsrPromptTokenInput;
 use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tokenizer::Qwen3AsrTokenizer;
 use crate::ggml_runtime::{
@@ -51,6 +40,16 @@ use crate::models::serve_batch_env::{
     serve_batch_compact_active_slots, serve_batch_estimate_llm_kv_slot_bytes,
     serve_batch_owner_alive, serve_batch_select_and_apply_greedy_step,
     serve_batch_submit_with_timeout, serve_batch_trace_enabled, serve_batch_vram_capped_max_batch,
+};
+#[cfg(test)]
+use crate::nn::causal_lm::Qwen3AsrLlmLayerAttentionProjection;
+use crate::nn::causal_lm::Qwen3AsrPromptTokenInput;
+#[cfg(test)]
+use crate::nn::causal_lm::qwen_runtime_graph_config;
+use crate::nn::causal_lm::{
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead,
+    Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor, QwenQkvExecutionMode,
+    QwenWholeDecoderPlan, resolve_qwen_family_production_kv_cache_policy,
 };
 use crate::{GgmlAsrExecutionResult, Segment, Transcription};
 
@@ -1333,7 +1332,7 @@ impl Qwen3AsrOwnerThreadState {
             }
             let remaining = token_count - position_offset;
             let chunk_len = if require_even_chunks {
-                super::even_prefill_chunk_len(remaining, chunk_size)
+                crate::nn::causal_lm::even_prefill_chunk_len(remaining, chunk_size)
             } else {
                 remaining.min(chunk_size)
             };
@@ -2179,7 +2178,7 @@ impl Qwen3AsrBatchSlot {
             ensure_serve_batch_prefill_not_canceled(&self.job.execution_context)?;
             let remaining = token_count - position_offset;
             let chunk_len = if require_even_chunks {
-                super::even_prefill_chunk_len(remaining, chunk_size)
+                crate::nn::causal_lm::even_prefill_chunk_len(remaining, chunk_size)
             } else {
                 remaining.min(chunk_size)
             };
@@ -2275,7 +2274,7 @@ impl Qwen3AsrBatchSlot {
     fn write_prefill_step_outputs(
         &mut self,
         token_count: usize,
-        step: super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
         logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         let final_hidden = self.write_prefill_chunk_outputs(0, token_count, step)?;
@@ -2294,7 +2293,7 @@ impl Qwen3AsrBatchSlot {
         &mut self,
         position_offset: usize,
         token_count: usize,
-        step: super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
     ) -> Result<Vec<f32>, Qwen3AsrServeBatchError> {
         self.write_batched_prefill_chunk_outputs(0, 1, position_offset, token_count, &step)
     }
@@ -2305,7 +2304,7 @@ impl Qwen3AsrBatchSlot {
         n_seq: usize,
         position_offset: usize,
         token_count: usize,
-        step: &super::llm_transformer::Qwen3AsrLlmWholeStepOutput,
+        step: &crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
     ) -> Result<Vec<f32>, Qwen3AsrServeBatchError> {
         if sequence_index >= n_seq {
             return Err(Qwen3AsrServeBatchError::DecodeFailed {
@@ -3140,15 +3139,14 @@ mod tests {
             .token_embedding_table
             .gather_rows(&fixture.prompt_tokens)
             .expect("host prompt rows");
-        let expected =
-            super::super::prompt_embedding::build_qwen3_prompt_embeddings_with_audio_positions(
-                fixture.prompt_tokens.len(),
-                &audio_positions,
-                d_model,
-                host_rows,
-                &audio_rows,
-            )
-            .expect("host sparse splice");
+        let expected = crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_positions(
+            fixture.prompt_tokens.len(),
+            &audio_positions,
+            d_model,
+            host_rows,
+            &audio_rows,
+        )
+        .expect("host sparse splice");
         let mut decoder = qwen_tiny_device_token_decoder(&fixture);
         let actual = decoder
             .materialize_token_prompt_on_device(

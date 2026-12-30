@@ -2,9 +2,7 @@
 //!
 //! The generic resolver, fail-closed validation, and per-(adapter, base) cache
 //! live in [`crate::models::lora_adapter`]; this module keeps only the
-//! Qwen-specific pieces: the per-layer slot bundle threaded into the LLM decoder
-//! graph (`QwenLayerLoraSlots`), the LoRA-target predicate, and the thin
-//! model-named entry points.
+//! Qwen-specific target selection and adapter resolution.
 //!
 //! B is pre-scaled by `alpha/rank` at load time (same as Moonshine) so the
 //! in-graph side branch is exactly `y = W@x + B_scaled@(A@x)` with two `mul_mat`
@@ -19,9 +17,6 @@ use crate::models::lora_adapter::{
 };
 use std::path::Path;
 
-pub(crate) use crate::models::lora_adapter::{
-    LoraSlot as QwenLoraSlot, new_lora_slot_tensors as new_qwen_lora_slot,
-};
 // Only the LoRA-target type is named outside this module in tests; the inference
 // path flows `lora_adapter::LoraTarget` directly via `ResolvedLoraAdapter::target`.
 #[cfg(test)]
@@ -33,18 +28,6 @@ pub(crate) type QwenLoraError = LoraResolveError;
 
 const QWEN_LORA_ALLOWED_TARGETS: &str =
     "blk.<n>.{attn_q,attn_k,attn_v,attn_output,ffn_gate,ffn_up,ffn_down}.weight";
-
-/// Optional LoRA slots for one LLM decoder layer. All `None` = no adapter.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct QwenLayerLoraSlots {
-    pub attn_q: Option<QwenLoraSlot>,
-    pub attn_k: Option<QwenLoraSlot>,
-    pub attn_v: Option<QwenLoraSlot>,
-    pub attn_output: Option<QwenLoraSlot>,
-    pub ffn_gate: Option<QwenLoraSlot>,
-    pub ffn_up: Option<QwenLoraSlot>,
-    pub ffn_down: Option<QwenLoraSlot>,
-}
 
 /// Cache-key component: empty string when no adapter is active.
 pub(crate) fn qwen_adapter_cache_fingerprint(adapter: Option<&QwenLoraAdapter>) -> String {

@@ -4,7 +4,7 @@
 //! byte-for-byte from `firered_aed` -- architecturally identical, see
 //! `package_import`'s module doc) -> the 2x frame-stacking [`adapter_graph`]
 //! -> ChatML+`<speech>` splice ([`decode_prompt`] +
-//! `qwen::build_qwen3_prompt_embeddings_with_audio_splice`) -> Qwen2
+//! `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`) -> Qwen2
 //! [`llm_transformer`] prefill/decode, driven through the ONE shared greedy
 //! decode loop (`models::decode_policy_component_registry::
 //! run_builtin_seq2seq_decode_policy`) via a
@@ -57,16 +57,16 @@ use crate::models::native_execution_services::session::{
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
-use crate::models::qwen::{
-    Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput, qwen_llm_effective_native_gqa_capability,
-};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
+};
+use crate::nn::causal_lm::{
+    Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrPromptTokenInput, qwen_llm_effective_native_gqa_capability,
 };
 
 use super::adapter_graph::FireRedLlmAdapterGraphRuntime;

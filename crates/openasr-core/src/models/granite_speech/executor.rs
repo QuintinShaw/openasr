@@ -4,15 +4,9 @@
 //! against a real `.oasr` pack through typed, already-open runtime views.
 //!
 //! Registry status: wired into `arch::mod`'s `OpenAsrArchitectureRegistry`
-//! (architecture descriptor + component descriptors), `executor_component_registry`,
-//! `decode_policy_component_registry`, and `runtime_tensor_contract_registry`
-//! (see `runtime_contract.rs` for the metadata parsers those two validate
-//! against). No dedicated `frontend_component_registry`/
-//! `tokenizer_component_registry` entry exists in this codebase shape --
-//! frontend/tokenizer selection for a dedicated (non-composed) executor
-//! family is the executor's own job (this file constructs
-//! `GraniteSpeechMelFrontend`/`GraniteSpeechTokenizer` directly), the same
-//! precedent `firered_llm`/`mimo_asr`/`moss_transcribe_diarize` follow.
+//! (architecture descriptor, executor factory and family runtime validator)
+//! and uses the shared decode-policy components. The executor constructs
+//! `GraniteSpeechMelFrontend` and `GraniteSpeechTokenizer` directly.
 //!
 //! Streaming: this pass was scoped "file-transcribe only, no streaming", but
 //! `builtin_execution_dispatch::build_builtin_ggml_streaming_execution_dispatch`

@@ -359,20 +359,47 @@ mod tests {
     }
 
     #[test]
-    fn shared_registry_rejects_family_owned_prepared_runtime() {
-        let (_runtime_path, preflight) = write_cohere_preflight();
+    fn shared_prepared_runtime_rejects_family_owned_builds_and_quotes() {
+        let preflight = crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight();
+        let mut family_owned = OpenAsrArchitectureRegistry::with_builtins()
+            .descriptors()
+            .iter()
+            .filter(|descriptor| {
+                descriptor.execution_contract.prepared_runtime
+                    == OpenAsrPreparedRuntimeStrategy::FamilyOwned
+            })
+            .peekable();
+        assert!(family_owned.peek().is_some());
+        for descriptor in family_owned {
+            let architecture = descriptor.identity.model_architecture;
+            let backend = GgmlCpuGraphBackend::Cpu;
+            let error = build_builtin_prepared_runtime(PreparedRuntimeLookup {
+                model_architecture: architecture,
+                preflight: &preflight,
+                backend,
+            })
+            .expect_err("family-owned runtime must not enter the shared registry");
+            assert!(matches!(
+                error,
+                BuiltinPreparedRuntimeRegistryError::FamilyOwnedArchitecture { model_architecture }
+                if model_architecture == architecture
+            ));
 
-        let error = build_builtin_prepared_runtime(PreparedRuntimeLookup {
-            model_architecture: crate::WHISPER_GGML_ARCHITECTURE_ID,
-            preflight: &preflight,
-            backend: GgmlCpuGraphBackend::Cpu,
-        })
-        .expect_err("family-owned runtime must not enter the shared registry");
-        assert!(matches!(
-            error,
-            BuiltinPreparedRuntimeRegistryError::FamilyOwnedArchitecture { model_architecture }
-            if model_architecture == crate::WHISPER_GGML_ARCHITECTURE_ID
-        ));
+            let error = BuiltinPreparedRuntime::system_memory_quote(
+                PreparedRuntimeQuoteContext {
+                    model_architecture: architecture,
+                    metadata: preflight.metadata(),
+                    tensor_index: preflight.tensor_index(),
+                    backend,
+                },
+                "family-owned-runtime",
+            )
+            .expect_err("family-owned runtime cannot be quoted by the shared registry");
+            assert!(
+                error.to_string().contains("owns its prepared runtime"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

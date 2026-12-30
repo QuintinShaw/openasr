@@ -79,7 +79,7 @@ pub(crate) fn plan_mimo_asr_decoder_state(
         }
     })?;
     let geometry = mimo_asr_kv_geometry(&llm);
-    let spec = crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
+    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
         input.backend,
         geometry.head_dim,
     )

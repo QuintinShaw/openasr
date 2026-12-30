@@ -17,7 +17,7 @@ use crate::ggml_runtime::{RequestBackendPreference, request_backend_override};
 use crate::models::graph_runtime_config::{
     ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
 };
-use crate::models::qwen::qwen_decoder_graph_config;
+use crate::nn::causal_lm::qwen_decoder_graph_config;
 
 const MOSS_TD_ENCODER_GRAPH_SIZE: usize = 16_384;
 const MOSS_TD_ENABLE_DECODER_GPU: &str = "OPENASR_MOSS_TD_ENABLE_DECODER_GPU";

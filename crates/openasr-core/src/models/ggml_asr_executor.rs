@@ -1254,11 +1254,6 @@ pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
         GgmlAdapterBindingStrategy::Unsupported
     }
     /// Resolve adapter binding after architecture selection.
-    ///
-    /// Most executors own exactly one architecture and inherit the default.
-    /// A composed capability executor must override this method and delegate
-    /// to the selected child; one wrapper-wide strategy cannot truthfully
-    /// represent children such as Qwen and Moonshine.
     fn adapter_binding_strategy_for(
         &self,
         _selected_family: &GgmlFamilyAdapterDescriptor,
@@ -1416,7 +1411,9 @@ pub use crate::arch::StreamingPartialGranularity;
 #[derive(Default)]
 pub struct GgmlAsrExecutionDispatch {
     executors_by_adapter_id: BTreeMap<&'static str, GgmlAsrExecutorSlot>,
-    executors_by_capability: BTreeMap<&'static str, GgmlAsrExecutorSlot>,
+    // Builtin capability executors bind one architecture. Public extension
+    // executors can handle a capability without an architecture restriction.
+    executors_by_capability: BTreeMap<(&'static str, Option<&'static str>), GgmlAsrExecutorSlot>,
     streaming_executors_by_adapter_id: BTreeMap<&'static str, Arc<dyn GgmlAsrStreamingExecutor>>,
     streaming_executors_by_capability: BTreeMap<&'static str, Arc<dyn GgmlAsrStreamingExecutor>>,
     streaming_partial_granularity_by_adapter_id:
@@ -1453,20 +1450,26 @@ impl GgmlAsrExecutionDispatch {
         capability: GgmlExecutionCapability,
         executor: Arc<dyn GgmlAsrExecutor>,
     ) -> Self {
+        // A public capability override replaces the entire builtin route,
+        // including its lifecycle hooks, just as it replaces another extension.
+        let label = capability_label(capability);
+        self.executors_by_capability
+            .retain(|(registered, _), _| *registered != label);
         self.executors_by_capability.insert(
-            capability_label(capability),
+            (label, None),
             GgmlAsrExecutorSlot::OwnedCompatibility(executor),
         );
         self
     }
 
-    pub(crate) fn with_view_executor_for_capability(
+    pub(crate) fn with_view_executor_for_architecture_capability(
         mut self,
+        model_architecture: &'static str,
         capability: GgmlExecutionCapability,
         executor: Arc<dyn GgmlAsrViewExecutor>,
     ) -> Self {
         self.executors_by_capability.insert(
-            capability_label(capability),
+            (capability_label(capability), Some(model_architecture)),
             GgmlAsrExecutorSlot::SharedView(executor),
         );
         self
@@ -1655,12 +1658,14 @@ impl GgmlAsrExecutionDispatch {
         &self,
         descriptor: &GgmlFamilyAdapterDescriptor,
     ) -> Option<&GgmlAsrExecutorSlot> {
+        let capability = capability_label(descriptor.execution_capability);
         self.executors_by_adapter_id
             .get(descriptor.adapter_id)
             .or_else(|| {
                 self.executors_by_capability
-                    .get(capability_label(descriptor.execution_capability))
+                    .get(&(capability, Some(descriptor.model_architecture)))
             })
+            .or_else(|| self.executors_by_capability.get(&(capability, None)))
     }
 
     pub(crate) fn offline_batching(
@@ -2878,11 +2883,15 @@ mod tests {
             GgmlAsrBackendPreference::CpuOnly,
         );
         request.request_options.adapter_path = Some(PathBuf::from("/tmp/fixture.oadp"));
-        let dispatch = GgmlAsrExecutionDispatch::default().with_native_graph_lowering_v1(Arc::new(
-            StubExecutor {
+        let dispatch = GgmlAsrExecutionDispatch::default()
+            .with_view_executor_for_architecture_capability(
+                request.selected_family.model_architecture,
+                request.selected_family.execution_capability,
+                Arc::new(crate::models::qwen::Qwen3AsrGgmlExecutor::default()),
+            )
+            .with_native_graph_lowering_v1(Arc::new(StubExecutor {
                 adapter_binding: GgmlAdapterBindingStrategy::Qwen3AsrLoraV1,
-            },
-        ));
+            }));
 
         let result = dispatch
             .execute(&request)

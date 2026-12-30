@@ -19,7 +19,7 @@
 //! with a numeric time anchor (the seconds elapsed, one BPE token per digit)
 //! spliced in every `time_marker_every_seconds` seconds -- NOT a contiguous
 //! run, so the audio-row splice (see `executor.rs`) must scatter by an
-//! explicit sparse position list, unlike `qwen::build_qwen3_prompt_embeddings_with_audio_splice`'s
+//! explicit sparse position list, unlike `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`'s
 //! contiguous-range assumption (qwen3-asr's own `<|audio_pad|>` span has no
 //! markers interrupting it).
 //!

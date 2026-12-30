@@ -1,6 +1,11 @@
 use thiserror::Error;
 
-use super::decode_prompt::Qwen3AsrDecodePrompt;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Qwen3AsrDecodePrompt {
+    pub token_ids: Vec<u32>,
+    pub audio_pad_start_index: usize,
+    pub audio_pad_count: usize,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Qwen3AsrPromptEmbeddings {
@@ -254,7 +259,6 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_splice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::qwen::decode_prompt::Qwen3AsrDecodePrompt;
 
     #[test]
     fn prompt_embedding_splice_replaces_audio_pad_rows_only() {

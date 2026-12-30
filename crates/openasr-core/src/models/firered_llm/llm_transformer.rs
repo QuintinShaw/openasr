@@ -1,17 +1,17 @@
 //! The Qwen2-parameterized decoder-only LLM stage: loads the LoRA-merged
 //! Qwen2-7B-Instruct decoder's projections (`llm.blk.N.*`, has attention
 //! bias, no QK-norm -- see `tensor_names`' module doc) through
-//! `qwen::load_qwen_family_llm_layer_attention_projection_generic` (T3's
+//! `crate::nn::causal_lm::load_qwen_family_llm_layer_attention_projection_generic` (T3's
 //! shared, family-agnostic loader) and drives them through
-//! `qwen::Qwen3AsrLlmWholeDecoderGraphExecutor` (T3's shared whole-decoder
+//! `crate::nn::causal_lm::Qwen3AsrLlmWholeDecoderGraphExecutor` (T3's shared whole-decoder
 //! ggml graph executor, also family-agnostic once QK-norm/bias are
 //! parameterized) for prefill + single-token decode, seeding/growing the
-//! host-side per-layer GQA KV cache (`qwen::Qwen3AsrLayerKvCacheState`,
+//! host-side per-layer GQA KV cache (`crate::nn::causal_lm::Qwen3AsrLayerKvCacheState`,
 //! dimension-driven, not Qwen2/3-specific) exactly the way
 //! `qwen::ggml_executor`'s own prefill/decode loop does.
 //!
 //! Deliberately does NOT replicate qwen's HIP/discrete-GPU prefill-chunk
-//! tuning (`qwen::llm_transformer`'s `safe_*_prefill_chunk_size_for`): that
+//! tuning (`nn::causal_lm`'s `safe_*_prefill_chunk_size_for`): that
 //! exists to squeeze ROCm/CUDA prefill latency for a shipped, GPU-tuned
 //! family, and FireRedASR2-LLM's stage-4 goal is a correct, single-shot
 //! CPU/Metal transcription path (the upstream 40s hard cap keeps prompts
@@ -30,17 +30,17 @@
 //! eligibility rule).
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
-use crate::models::qwen::audio_decoder::{
+use crate::nn::causal_lm::audio_decoder::{
     AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
-use crate::models::qwen::{
+use crate::nn::causal_lm::{
     QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
     QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
     load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
 };
 
 #[cfg(test)]
-use crate::models::qwen::{
+use crate::nn::causal_lm::{
     Qwen3AsrLlmLayerAttentionProjection, Qwen3AsrLlmWholeDecoderGraphExecutor,
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config,
     load_qwen_family_llm_layer_attention_projection_generic, qwen_decoder_graph_config,

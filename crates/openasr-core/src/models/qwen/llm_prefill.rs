@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use super::prompt_embedding::Qwen3AsrPromptEmbeddings;
+use crate::nn::causal_lm::Qwen3AsrPromptEmbeddings;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Qwen3AsrLlmPrefillInput {

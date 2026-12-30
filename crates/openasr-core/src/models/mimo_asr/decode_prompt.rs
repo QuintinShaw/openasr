@@ -10,7 +10,7 @@
 //! text token, with zero speech-embedding contribution. That means this
 //! family's audio splice has the SAME shape as qwen3-asr's
 //! `<|audio_start|>...<|audio_pad|>...<|audio_end|>` prompt and reuses
-//! `qwen::Qwen3AsrDecodePrompt`/`build_qwen3_prompt_embeddings_with_audio_splice`
+//! `crate::nn::causal_lm::Qwen3AsrDecodePrompt`/`build_qwen3_prompt_embeddings_with_audio_splice`
 //! directly (see `firered_llm::decode_prompt`'s identical reasoning) -- the
 //! only per-frame audio-channel-specific work (8-codebook sum, input-local
 //! transformer, group downcast) happens upstream in
@@ -18,7 +18,7 @@
 
 use thiserror::Error;
 
-use crate::models::qwen::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
 
 use super::tokenizer::MimoAsrTokenizer;
 

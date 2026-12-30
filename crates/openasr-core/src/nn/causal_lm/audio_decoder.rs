@@ -13,16 +13,12 @@ use super::{
 };
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlSelectionEvidenceRef};
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
-use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
-    Seq2SeqGreedyDecodeStepLogitsOutput,
-};
 use std::sync::Arc;
 use thiserror::Error;
 
 /// Only resident graphs can bind quantized projections without changing the
 /// host prefill policy. Reject other mixed formats as a unit.
-pub(super) fn cpu_split_weights(resident: bool, tensor_types: impl Iterator<Item = i32>) -> bool {
+pub(crate) fn cpu_split_weights(resident: bool, tensor_types: impl Iterator<Item = i32>) -> bool {
     use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
     let mut has_weight = false;
     for dtype in tensor_types {
@@ -286,7 +282,7 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
         capacity: Qwen3AsrKvCacheCapacity,
         control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, AudioDecoderError> {
+    ) -> Result<AudioStepOutput, AudioDecoderError> {
         let token_count = prompt_embeddings.token_count;
         if let Some(final_hidden) = self
             .whole_decoder
@@ -317,13 +313,13 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
     fn auto_prefill_output(
         &mut self,
         hidden: &[f32],
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, AudioDecoderError> {
+    ) -> Result<AudioStepOutput, AudioDecoderError> {
         if let Some(token_id) = self
             .whole_decoder
             .fused_logits_top1_from_hidden(hidden)
             .map_err(|error| AudioDecoderError::GraphFailed(M::COMPONENT, error.to_string()))?
         {
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
+            return Ok(AudioStepOutput {
                 logits: Vec::new(),
                 greedy_token_hint: Some(token_id),
             });
@@ -331,11 +327,8 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         self.prefill_logits(hidden)
     }
 
-    fn prefill_logits(
-        &mut self,
-        hidden: &[f32],
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, AudioDecoderError> {
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
+    fn prefill_logits(&mut self, hidden: &[f32]) -> Result<AudioStepOutput, AudioDecoderError> {
+        Ok(AudioStepOutput {
             logits: self.compute_logits(hidden)?,
             greedy_token_hint: None,
         })
@@ -350,7 +343,7 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
         capacity: Qwen3AsrKvCacheCapacity,
         control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, AudioDecoderError> {
+    ) -> Result<AudioStepOutput, AudioDecoderError> {
         let Qwen3AsrPromptTokenInput {
             token_ids,
             audio_rows,
@@ -483,7 +476,7 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         &self,
         position_offset: usize,
         token_count: usize,
-        step: &crate::models::qwen::Qwen3AsrLlmWholeStepOutput,
+        step: &super::Qwen3AsrLlmWholeStepOutput,
         layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
     ) -> Result<Vec<f32>, AudioDecoderError> {
         let geometry = self.metadata.geometry();
@@ -567,11 +560,11 @@ pub(crate) struct AudioGreedySteps<'a, M> {
     control: Arc<crate::api::backend::TranscriptionControl>,
 }
 
-impl<M: AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor for AudioGreedySteps<'_, M> {
-    fn decode_step_logits(
+impl<M: AudioDecoderMetadata> AudioGreedySteps<'_, M> {
+    pub(crate) fn next_logits(
         &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
+        generated_tokens: &[u32],
+    ) -> Result<AudioStepOutput, String> {
         if let Some(prompt_input) = self.prompt_input.take() {
             return self
                 .decoder
@@ -581,23 +574,19 @@ impl<M: AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor for AudioGreedySte
                     self.kv_capacity,
                     &self.control,
                 )
-                .map_err(decoder_step_error);
+                .map_err(|error| error.to_string());
         }
-        let last_token = input.generated_tokens.last().copied().ok_or_else(|| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: format!(
-                    "{} generated token history is unexpectedly empty",
-                    M::FAMILY
-                ),
-            }
+        let last_token = generated_tokens.last().copied().ok_or_else(|| {
+            format!(
+                "{} generated token history is unexpectedly empty",
+                M::FAMILY
+            )
         })?;
         let cache_position = self
             .cache_prompt_tokens
-            .checked_add(input.generated_tokens.len())
+            .checked_add(generated_tokens.len())
             .and_then(|total| total.checked_sub(1))
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: format!("{} decode cache position underflowed", M::FAMILY),
-            })?;
+            .ok_or_else(|| format!("{} decode cache position underflowed", M::FAMILY))?;
         if let Some(token_id) = self
             .decoder
             .decode_step_reused_top1(
@@ -606,9 +595,9 @@ impl<M: AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor for AudioGreedySte
                 &self.layer_kv_caches,
                 self.kv_capacity,
             )
-            .map_err(decoder_step_error)?
+            .map_err(|error| error.to_string())?
         {
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
+            return Ok(AudioStepOutput {
                 logits: Vec::new(),
                 greedy_token_hint: Some(token_id),
             });
@@ -621,20 +610,21 @@ impl<M: AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor for AudioGreedySte
                 &mut self.layer_kv_caches,
                 self.kv_capacity,
             )
-            .map_err(decoder_step_error)?;
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
+            .map_err(|error| error.to_string())?;
+        Ok(AudioStepOutput {
             logits,
             greedy_token_hint: None,
         })
     }
 
-    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
+    pub(crate) fn take_compute_evidence(
+        &mut self,
+    ) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
         self.decoder.take_compute_evidence()
     }
 }
 
-fn decoder_step_error(error: AudioDecoderError) -> Seq2SeqGreedyDecodeError {
-    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-        reason: error.to_string(),
-    }
+pub(crate) struct AudioStepOutput {
+    pub(crate) logits: Vec<f32>,
+    pub(crate) greedy_token_hint: Option<u32>,
 }

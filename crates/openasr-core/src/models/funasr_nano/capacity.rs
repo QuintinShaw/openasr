@@ -72,7 +72,7 @@ pub(crate) fn plan_funasr_nano_decoder_state(
         }
     })?;
     let geometry = funasr_nano_kv_geometry(&decoder);
-    let spec = crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
+    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
         input.backend,
         geometry.head_dim,
     )

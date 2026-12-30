@@ -570,11 +570,7 @@ const PRIVATE_FAMILY_EDGES: &[(&str, &str)] = &[
     ("canary", "cohere"),
     ("cohere_v2", "cohere"),
     ("firered_llm", "firered_aed"),
-    ("firered_llm", "qwen"),
-    ("funasr_nano", "qwen"),
     ("funasr_nano", "sensevoice"),
-    ("mimo_asr", "qwen"),
-    ("moss_transcribe_diarize", "qwen"),
     ("moss_transcribe_diarize", "whisper"),
     ("parakeet_tdt", "parakeet_ctc"),
 ];
@@ -597,6 +593,12 @@ fn production_family_imports_do_not_gain_private_peers() {
             .then_some(name)
         })
         .collect();
+    let decoder = root.parent().unwrap().join("nn/causal_lm");
+    let imports = FamilyImports::collect(decoder.clone(), &parse_source(&decoder.join("mod.rs")));
+    assert!(
+        !imports.contains("*") && imports.is_disjoint(&families),
+        "the shared causal decoder must not depend on a model family: {imports:?}"
+    );
     let mut actual = BTreeSet::new();
     for family in &families {
         let dir = root.join(family);
@@ -797,6 +799,13 @@ fn removed_family_architecture_apis_cannot_return() {
         "BUILTIN_COMPONENT_DESCRIPTORS",
         "_runtime_descriptor_v1",
         "materialize_builtin_executor_component",
+        "frontend_component_registry",
+        "runtime_tensor_contract_registry",
+        "runtime_weight_component_registry",
+        "runtime_asset_bootstrap",
+        "runtime_component_bootstrap",
+        "ggml_composed_executor",
+        "ComposedGgmlAsrExecutor",
         "shared_decode_driver",
         "OpenAsrExecutorOwnership",
         "OpenAsrPreparedRuntimeEviction",
@@ -834,10 +843,11 @@ fn removed_family_architecture_apis_cannot_return() {
             let found = if symbol == "block_stack: None" {
                 syntax.block_stack_none
             } else {
-                syntax
-                    .identifiers
-                    .iter()
-                    .any(|identifier| identifier == symbol || identifier.ends_with(symbol))
+                path.file_stem().is_some_and(|stem| stem == symbol)
+                    || syntax
+                        .identifiers
+                        .iter()
+                        .any(|identifier| identifier == symbol || identifier.ends_with(symbol))
             };
             if found {
                 violations.push(format!(
@@ -884,34 +894,18 @@ fn retired_family_apis_cannot_return_to_agent_guidance() {
 }
 
 #[test]
-fn shared_runtime_registries_do_not_reintroduce_family_architecture_matches() {
-    let root = models_root();
-    for relative in [
-        "runtime_prepared_registry.rs",
-        "runtime_weight_component_registry.rs",
-    ] {
-        assert_production_does_not_reference(&root.join(relative), "_GGML_ARCHITECTURE_ID");
-    }
+fn shared_prepared_runtime_registry_does_not_match_family_architecture_ids() {
     assert_production_does_not_reference(
-        &root.join("runtime_weight_component_registry.rs"),
-        "OpenAsrArchitectureRegistry",
+        &models_root().join("runtime_prepared_registry.rs"),
+        "_GGML_ARCHITECTURE_ID",
     );
 }
 
 #[test]
-fn cohere_runtime_components_stay_in_the_family_module() {
-    let root = models_root();
-    for relative in [
-        "frontend_component_registry.rs",
-        "tokenizer_component_registry.rs",
-        "runtime_tensor_contract_registry.rs",
-        "runtime_weight_component_registry.rs",
-        "runtime_component_bootstrap.rs",
-    ] {
-        let path = root.join(relative);
-        for forbidden in ["CohereTranscribe", "COHERE_TRANSCRIBE", "cohere-transcribe"] {
-            assert_production_does_not_reference(&path, forbidden);
-        }
+fn cohere_tokenizer_stays_in_the_family_module() {
+    let path = models_root().join("tokenizer_component_registry.rs");
+    for forbidden in ["CohereTranscribe", "COHERE_TRANSCRIBE", "cohere-transcribe"] {
+        assert_production_does_not_reference(&path, forbidden);
     }
 }
 
@@ -920,20 +914,21 @@ fn production_family_policy_does_not_parse_backend_provider_names() {
     use crate::arch::OpenAsrArchitectureRegistry;
 
     let root = models_root();
-    let mut violations = Vec::new();
+    let src = root.parent().unwrap();
+    let mut files = Vec::new();
     for descriptor in OpenAsrArchitectureRegistry::with_builtins().descriptors() {
-        let family_root = root.join(descriptor.identity.module_slug);
-        let mut files = Vec::new();
-        rust_files_below(&family_root, &mut files);
-        for path in files {
-            let syntax = ProductionSyntax::collect(&path);
-            if syntax.parses_provider_names() {
-                violations.push(format!(
-                    "{} parses {:?}",
-                    path.strip_prefix(&root).unwrap_or(&path).display(),
-                    syntax.provider_name_parses
-                ));
-            }
+        rust_files_below(&root.join(descriptor.identity.module_slug), &mut files);
+    }
+    rust_files_below(&src.join("nn/causal_lm"), &mut files);
+    let mut violations = Vec::new();
+    for path in files {
+        let syntax = ProductionSyntax::collect(&path);
+        if syntax.parses_provider_names() {
+            violations.push(format!(
+                "{} parses {:?}",
+                path.strip_prefix(src).unwrap_or(&path).display(),
+                syntax.provider_name_parses
+            ));
         }
     }
     assert!(
@@ -1001,7 +996,7 @@ fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
     );
     for (relative, binder) in [
         (
-            "qwen/audio_decoder.rs",
+            "../nn/causal_lm/audio_decoder.rs",
             "build_runtime_tensor_reader_from_preflight",
         ),
         (

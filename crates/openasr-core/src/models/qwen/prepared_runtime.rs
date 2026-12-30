@@ -1,25 +1,22 @@
 use std::sync::Arc;
 use thiserror::Error;
 
-use super::audio_encoder::Qwen3AsrAudioEncoderWeights;
-use super::frontend::Qwen3AsrMelFrontendPlan;
-use super::llm_transformer::QwenWholeDecoderPlan;
-use super::logits_head::Qwen3AsrLlmLogitsHead;
-use super::runtime_contract::Qwen3AsrExecutionMetadata;
+use super::audio_encoder::{
+    Qwen3AsrAudioEncoderWeights, load_qwen3_audio_encoder_weights_from_reader,
+};
+use super::frontend::{Qwen3AsrMelFrontendPlan, load_qwen3_mel_frontend_plan_from_reader};
+use super::runtime_contract::{Qwen3AsrExecutionMetadata, validate_qwen3_runtime_preflight};
 use super::tokenizer::Qwen3AsrTokenizer;
 use crate::QWEN3_ASR_GGML_ARCHITECTURE_ID;
-use crate::arch::OpenAsrPreparedRuntimeStrategy;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
-use crate::models::runtime_component_bootstrap::{
-    BuiltinRuntimeComponentBootstrapError, BuiltinTokenizerMaterializationMode,
-    build_builtin_runtime_component_bootstrap,
-};
-use crate::models::runtime_weight_component_registry::{
-    BuiltinRuntimeWeightComponentRegistryError, materialize_builtin_runtime_weight_components,
-};
-
 use crate::models::native_execution_services::session::LoadedModel;
+use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
+use crate::models::tokenizer_component_registry::materialize_builtin_tokenizer_for_architecture;
+use crate::nn::causal_lm::{
+    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError,
+    QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract,
+};
 
 pub(crate) type Qwen3AsrPreparedRuntime = LoadedModel<Qwen3AsrWeights>;
 
@@ -86,7 +83,11 @@ impl Qwen3AsrPreparedRuntime {
             quote.add_tensor_f32_or_raw_upper_bound(context.tensor_index, &tensor.name)?;
             quote.add_tensor_metadata(context.tensor_index, &tensor.name)?;
         }
-        super::add_qwen_decoder_prepared_runtime_quote(&mut quote, context, &decoder_contract)?;
+        crate::nn::causal_lm::add_qwen_decoder_prepared_runtime_quote(
+            &mut quote,
+            context,
+            &decoder_contract,
+        )?;
         quote.finish()
     }
 
@@ -152,36 +153,50 @@ pub(crate) fn build_qwen_prepared_runtime(
     preflight: &GgufRuntimeSourcePreflight,
     backend: crate::ggml_runtime::GgmlCpuGraphBackend,
 ) -> Result<Qwen3AsrPreparedRuntime, Qwen3AsrPreparedRuntimeError> {
-    let components = build_builtin_runtime_component_bootstrap(
+    let (metadata, decoder_contract) =
+        validate_qwen3_runtime_preflight(preflight).map_err(|error| {
+            Qwen3AsrPreparedRuntimeError::RuntimeContractViolation {
+                reason: error.to_string(),
+            }
+        })?;
+    let tensor_reader = build_runtime_tensor_reader_from_preflight(preflight).map_err(|error| {
+        Qwen3AsrPreparedRuntimeError::RuntimeMetadataReadFailed {
+            reason: error.to_string(),
+        }
+    })?;
+    let tokenizer = materialize_builtin_tokenizer_for_architecture(
         QWEN3_ASR_GGML_ARCHITECTURE_ID,
-        preflight,
-        BuiltinTokenizerMaterializationMode::Optional,
+        preflight.metadata(),
     )
-    .map_err(map_runtime_component_bootstrap_error)?;
-    let runtime_source = &preflight.runtime_source;
-    let runtime_metadata = components.metadata;
-    let metadata = runtime_metadata
-        .into_qwen3_asr()
-        .expect("qwen component bootstrap must carry qwen metadata");
-    let tokenizer = components
-        .tokenizer
-        .and_then(|tokenizer| tokenizer.into_qwen3_asr());
-    let tensor_reader = components.tensor_reader;
-    let mel_frontend_plan = components
-        .audio_frontend
-        .into_qwen3_asr()
-        .expect("qwen component bootstrap must return qwen frontend plan");
-    let (audio_encoder_weights, token_embedding_table, logits_head, decoder_plan) =
-        materialize_builtin_runtime_weight_components(
-            OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1,
-            &tensor_reader,
-            runtime_source,
-            runtime_metadata,
-            backend,
-        )
-        .map_err(map_runtime_weight_component_error)?
-        .into_qwen3_asr()
-        .expect("qwen weight registry must return qwen weights");
+    .ok()
+    .and_then(|tokenizer| tokenizer.into_qwen3_asr());
+    let mel_frontend_plan = load_qwen3_mel_frontend_plan_from_reader(&tensor_reader, metadata)
+        .map_err(|error| Qwen3AsrPreparedRuntimeError::MelFrontendFailed {
+            reason: error.to_string(),
+        })?;
+    let audio_encoder_weights =
+        load_qwen3_audio_encoder_weights_from_reader(&tensor_reader, metadata).map_err(
+            |error| Qwen3AsrPreparedRuntimeError::AudioEncoderFailed {
+                reason: error.to_string(),
+            },
+        )?;
+    // The first request to populate this cache slot supplies its resolved backend.
+    let QwenDecoderTail {
+        logits_head,
+        token_embedding: token_embedding_table,
+    } = load_qwen_decoder_tail_from_contract(
+        &tensor_reader,
+        &decoder_contract,
+        DEFAULT_RMS_NORM_EPSILON,
+        backend,
+    )
+    .map_err(map_decoder_tail_error)?;
+    let decoder_plan = QwenWholeDecoderPlan::for_qwen_family(&tensor_reader, &decoder_contract)
+        .map_err(
+            |error| Qwen3AsrPreparedRuntimeError::LlmTransformerDecodeStepFailed {
+                reason: error.to_string(),
+            },
+        )?;
     if decoder_plan.layer_count() == 0 {
         return Err(Qwen3AsrPreparedRuntimeError::RuntimeContractViolation {
             reason: "qwen3-asr runtime exposes zero llm layers; at least 1 is required".to_string(),
@@ -201,60 +216,17 @@ pub(crate) fn build_qwen_prepared_runtime(
     })
 }
 
-fn map_runtime_weight_component_error(
-    error: BuiltinRuntimeWeightComponentRegistryError,
-) -> Qwen3AsrPreparedRuntimeError {
+fn map_decoder_tail_error(error: QwenDecoderTailLoadError) -> Qwen3AsrPreparedRuntimeError {
+    let reason = error.to_string();
     match error {
-        BuiltinRuntimeWeightComponentRegistryError::MaterializationFailed {
-            component: "qwen3-asr.audio-encoder-weights",
-            reason,
-        } => Qwen3AsrPreparedRuntimeError::AudioEncoderFailed { reason },
-        BuiltinRuntimeWeightComponentRegistryError::MaterializationFailed {
-            component: "qwen3-asr.token-embedding",
-            reason,
-        } => Qwen3AsrPreparedRuntimeError::TokenEmbeddingPrefillFailed { reason },
-        BuiltinRuntimeWeightComponentRegistryError::MaterializationFailed {
-            component: "qwen3-asr.logits-head",
-            reason,
-        } => Qwen3AsrPreparedRuntimeError::LlmLogitsHeadFailed { reason },
-        BuiltinRuntimeWeightComponentRegistryError::MaterializationFailed {
-            component: "qwen3-asr.decoder-tail",
-            reason,
-        } => Qwen3AsrPreparedRuntimeError::RuntimeContractViolation { reason },
-        BuiltinRuntimeWeightComponentRegistryError::MaterializationFailed { reason, .. } => {
-            Qwen3AsrPreparedRuntimeError::LlmTransformerDecodeStepFailed { reason }
+        QwenDecoderTailLoadError::TokenEmbedding(_) => {
+            Qwen3AsrPreparedRuntimeError::TokenEmbeddingPrefillFailed { reason }
         }
-        other => Qwen3AsrPreparedRuntimeError::RuntimeContractViolation {
-            reason: other.to_string(),
-        },
-    }
-}
-
-fn map_runtime_component_bootstrap_error(
-    error: BuiltinRuntimeComponentBootstrapError,
-) -> Qwen3AsrPreparedRuntimeError {
-    match error {
-        BuiltinRuntimeComponentBootstrapError::RuntimeAssetBootstrap { source } => match source {
-            crate::models::runtime_asset_bootstrap::BuiltinRuntimeAssetBootstrapError::RuntimeContractPreflight { source } => {
-                Qwen3AsrPreparedRuntimeError::RuntimeContractViolation {
-                    reason: source.to_string(),
-                }
-            }
-            crate::models::runtime_asset_bootstrap::BuiltinRuntimeAssetBootstrapError::TensorReaderBuild { source } => {
-                Qwen3AsrPreparedRuntimeError::RuntimeMetadataReadFailed {
-                    reason: source.to_string(),
-                }
-            }
-        },
-        BuiltinRuntimeComponentBootstrapError::TokenizerMaterialization { source } => {
-            Qwen3AsrPreparedRuntimeError::RuntimeMetadataReadFailed {
-                reason: source.to_string(),
-            }
+        QwenDecoderTailLoadError::LogitsHead(_) => {
+            Qwen3AsrPreparedRuntimeError::LlmLogitsHeadFailed { reason }
         }
-        BuiltinRuntimeComponentBootstrapError::AudioFrontendMaterialization { source } => {
-            Qwen3AsrPreparedRuntimeError::MelFrontendFailed {
-                reason: source.to_string(),
-            }
+        QwenDecoderTailLoadError::Contract { .. } => {
+            Qwen3AsrPreparedRuntimeError::RuntimeContractViolation { reason }
         }
     }
 }
@@ -262,6 +234,46 @@ fn map_runtime_component_bootstrap_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qwen_descriptor_selects_the_typed_pack_and_runtime_contracts() {
+        use crate::arch::{OpenAsrArchitectureRegistry, OpenAsrPreparedRuntimeStrategy};
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        let descriptor = registry
+            .find_by_model_architecture(QWEN3_ASR_GGML_ARCHITECTURE_ID)
+            .unwrap();
+        assert_eq!(
+            descriptor.pack_contract.audio_frontend_id,
+            crate::QWEN3_ASR_AUDIO_FRONTEND_ID
+        );
+        assert_eq!(
+            descriptor.pack_contract.runtime_tensor_contract_id,
+            crate::arch::QWEN3_ASR_RUNTIME_TENSOR_CONTRACT_ID
+        );
+        assert_eq!(
+            descriptor.pack_contract.tokenizer_id,
+            crate::arch::QWEN3_ASR_TOKENIZER_ID
+        );
+        assert_eq!(
+            descriptor.execution_contract.prepared_runtime,
+            OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1
+        );
+        assert_eq!(
+            descriptor.execution_contract.executor_component_id,
+            crate::arch::QWEN3_ASR_EXECUTOR_COMPONENT_ID
+        );
+        for other in registry.descriptors() {
+            if other.identity.model_architecture != QWEN3_ASR_GGML_ARCHITECTURE_ID {
+                assert_ne!(
+                    other.execution_contract.prepared_runtime,
+                    OpenAsrPreparedRuntimeStrategy::SharedQwen3AsrV1
+                );
+                assert_ne!(
+                    other.pack_contract.runtime_tensor_contract_id,
+                    descriptor.pack_contract.runtime_tensor_contract_id
+                );
+            }
+        }
+    }
 
     #[test]
     fn qwen_prepared_runtime_is_send_sync() {

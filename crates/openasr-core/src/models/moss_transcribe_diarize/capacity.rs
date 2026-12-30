@@ -89,7 +89,7 @@ pub(super) fn plan_with_prompt_count(
         })?
     };
     let geometry = moss_td_kv_geometry(&decoder);
-    let spec = crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
+    let spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
         input.backend,
         geometry.head_dim,
     )

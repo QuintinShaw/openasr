@@ -95,7 +95,7 @@ pub(crate) const FIRERED_LLM_SPEECH_TOKEN_ID_KEY: &str = "firered_llm.llm.speech
 /// Qwen2-7B-Instruct architecture (`config.json`'s `rope_theta` /
 /// `rms_norm_eps`, verified in `scratchpad/fr2/T1-findings.md`), not derived
 /// from the checkpoint -- the same "family constant, not a metadata key"
-/// convention `qwen::llm_transformer`'s `DEFAULT_RMS_NORM_EPSILON` /
+/// convention `nn::causal_lm`'s `DEFAULT_RMS_NORM_EPSILON` /
 /// `rope_theta: 1_000_000.0` already use for qwen3-asr.
 pub(crate) const FIRERED_LLM_ROPE_THETA: f32 = 1_000_000.0;
 pub(crate) const FIRERED_LLM_RMS_NORM_EPSILON: f32 = 1e-6;
@@ -368,7 +368,7 @@ pub(crate) fn parse_firered_llm_decoder_metadata<M: ScalarMetadataView>(
     ] {
         validate_positive_usize(value, key)?;
     }
-    use crate::models::qwen::{
+    use crate::nn::causal_lm::{
         QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,
         QWEN_DECODER_MAX_LAYERS, QWEN_DECODER_MAX_N_HEADS, QWEN_DECODER_MAX_VOCAB_SIZE,
     };
@@ -481,8 +481,8 @@ pub(crate) enum FireRedLlmRuntimeTensorContractError {
 /// Map firered-llm decoder metadata onto the shared Qwen-shaped geometry.
 pub(crate) fn firered_llm_qwen_decoder_geometry(
     decoder: &FireRedLlmDecoderMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: decoder.n_layers,
         d_model: decoder.d_model,
         n_heads: decoder.n_heads,
@@ -499,9 +499,9 @@ pub(crate) fn firered_llm_qwen_decoder_geometry(
 /// shared contract field is `attn_output_name`.
 pub(crate) fn firered_llm_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     let names = qwen2_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -522,9 +522,9 @@ pub(crate) fn firered_llm_qwen_family_layer_names(
 /// Adapter-local Qwen2 profile for FireRedASR2-LLM: closed variant, layer
 /// names, and tail. It is immediately geometry-bound into the contract
 /// consumed by admission, planning, tail load, host quote, and compilation.
-pub(crate) fn firered_llm_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen2,
+pub(crate) fn firered_llm_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen2,
         firered_llm_qwen_family_layer_names,
         firered_llm_qwen_decoder_tail_names(),
     )
@@ -536,8 +536,8 @@ pub(crate) fn firered_llm_qwen_decoder_profile() -> crate::models::qwen::QwenFam
 /// 3 = 12) cannot drift from FunASR-Nano / MOSS / MiMo.
 pub(crate) fn firered_llm_qwen_decoder_contract(
     decoder: &FireRedLlmDecoderMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, FireRedLlmRuntimeTensorContractError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, FireRedLlmRuntimeTensorContractError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         firered_llm_qwen_decoder_geometry(decoder),
         firered_llm_qwen_decoder_profile(),
     )
@@ -555,8 +555,8 @@ pub(crate) fn firered_llm_decoder_tensor_descriptors(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. Keep this the single spelling source for FireRed2-LLM.
 pub(crate) fn firered_llm_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
-    crate::models::qwen::QwenDecoderTailTensorNames {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: LLM_OUTPUT_NORM_WEIGHT,
         output_weight: Some(LLM_OUTPUT_WEIGHT),
         token_embd: LLM_TOKEN_EMBD_WEIGHT,

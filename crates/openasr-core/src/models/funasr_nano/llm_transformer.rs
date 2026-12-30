@@ -1,12 +1,12 @@
 //! Bind FunASR's Qwen3 decoder metadata to the shared audio decoder.
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
-use crate::models::qwen::audio_decoder::{
+use crate::nn::causal_lm::audio_decoder::{
     AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
-use crate::models::qwen::{QwenDecoderContractGeometry, quoted_qwen_decoder_system_memory_bytes};
+use crate::nn::causal_lm::{QwenDecoderContractGeometry, quoted_qwen_decoder_system_memory_bytes};
 #[cfg(test)]
-use crate::models::qwen::{QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract};
+use crate::nn::causal_lm::{QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract};
 
 use super::runtime_contract::{
     FUNASR_NANO_RMS_NORM_EPSILON, FUNASR_NANO_ROPE_THETA, FunasrNanoDecoderMetadata,

@@ -1,10 +1,8 @@
+pub(crate) use crate::ggml_runtime::build_runtime_tensor_reader_from_preflight;
 #[cfg(test)]
 pub(crate) use crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index;
 #[cfg(test)]
 pub(crate) use crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index_from_source;
-pub(crate) use crate::ggml_runtime::{
-    RuntimeSourceTensorReaderError, build_runtime_tensor_reader_from_preflight,
-};
 
 /// Builds an explicit, valid proof for request-only tests that exercise a
 /// dispatch/session seam without needing a family-specific tensor fixture.

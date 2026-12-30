@@ -58,7 +58,7 @@ pub(crate) const FUNASR_NANO_MAX_N_HEADS: usize = 1_024;
 pub(crate) const FUNASR_NANO_MAX_ENC_HEAD_DIM: usize = 8_192;
 /// Decoder head_dim ceiling mirrors the shared Qwen decoder contract.
 pub(crate) const FUNASR_NANO_MAX_LLM_HEAD_DIM: usize =
-    crate::models::qwen::QWEN_DECODER_MAX_HEAD_DIM;
+    crate::nn::causal_lm::QWEN_DECODER_MAX_HEAD_DIM;
 pub(crate) const FUNASR_NANO_MAX_FFN_DIM: usize = 262_144;
 pub(crate) const FUNASR_NANO_MAX_FSMN_KERNEL: usize = 4_096;
 pub(crate) const FUNASR_NANO_MAX_FEATURE_DIM: usize = 4_096;
@@ -759,8 +759,8 @@ pub(crate) fn funasr_nano_adapter_tensor_descriptors(
 /// Map funasr-nano decoder metadata onto the shared Qwen-shaped geometry.
 pub(crate) fn funasr_nano_qwen_decoder_geometry(
     decoder: &FunasrNanoDecoderMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: decoder.n_layers,
         d_model: decoder.d_model,
         n_heads: decoder.n_heads,
@@ -774,10 +774,10 @@ pub(crate) fn funasr_nano_qwen_decoder_geometry(
 /// Layer name provider shared with the FunASR-Nano Qwen decoder profile.
 pub(crate) fn funasr_nano_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     use super::tensor_names::funasr_nano_llm_layer_tensor_names;
     let names = funasr_nano_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -798,9 +798,9 @@ pub(crate) fn funasr_nano_qwen_family_layer_names(
 /// Adapter-local Qwen3 profile for FunASR-Nano: closed variant, layer names,
 /// and tail. It is immediately geometry-bound into the contract consumed by
 /// admission, planning, tail load, host quote, and backend compilation.
-pub(crate) fn funasr_nano_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen3,
+pub(crate) fn funasr_nano_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen3,
         funasr_nano_qwen_family_layer_names,
         funasr_nano_qwen_decoder_tail_names(),
     )
@@ -809,8 +809,8 @@ pub(crate) fn funasr_nano_qwen_decoder_profile() -> crate::models::qwen::QwenFam
 /// Bind pack geometry to the family profile into one contract value.
 pub(crate) fn funasr_nano_qwen_decoder_contract(
     decoder: &FunasrNanoDecoderMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, FunasrNanoTensorContractError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, FunasrNanoTensorContractError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         funasr_nano_qwen_decoder_geometry(decoder),
         funasr_nano_qwen_decoder_profile(),
     )
@@ -833,9 +833,9 @@ pub(crate) fn funasr_nano_decoder_tensor_descriptors(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. Keep this the single spelling source for FunASR-Nano.
 pub(crate) fn funasr_nano_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
     use super::tensor_names::{LLM_OUTPUT_NORM_WEIGHT, LLM_OUTPUT_WEIGHT, LLM_TOKEN_EMBD_WEIGHT};
-    crate::models::qwen::QwenDecoderTailTensorNames {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: LLM_OUTPUT_NORM_WEIGHT,
         output_weight: Some(LLM_OUTPUT_WEIGHT),
         token_embd: LLM_TOKEN_EMBD_WEIGHT,

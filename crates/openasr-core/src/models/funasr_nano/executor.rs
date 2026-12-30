@@ -2,7 +2,7 @@
 //! NO CMVN -- Fun-ASR-Nano runs directly on fbank+LFR) -> the SAN-M
 //! [`encoder_graph`] (eps 1e-5, hidden-state output) -> the 2-layer transformer
 //! [`adapter_graph`] -> low-frame-rate audio-token truncation -> ChatML+audio
-//! splice ([`decode_prompt`] + `qwen::build_qwen3_prompt_embeddings_with_audio_splice`)
+//! splice ([`decode_prompt`] + `crate::nn::causal_lm::build_qwen3_prompt_embeddings_with_audio_splice`)
 //! -> Qwen3-0.6B [`llm_transformer`] prefill/decode, driven through the ONE
 //! shared greedy decode loop (`models::decode_policy_component_registry::
 //! run_builtin_seq2seq_decode_policy`) via a `Seq2SeqGreedyDecodeStepExecutor`
@@ -43,10 +43,6 @@ use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane_key, current_execution_placement,
 };
 use crate::models::prepared_runtime_cache::{PreparedRuntimeHandle, PreparedRuntimeQuoteContext};
-use crate::models::qwen::qwen_decoder_graph_config;
-use crate::models::qwen::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::sensevoice::encoder_graph::build_sensevoice_encoder_input;
 use crate::models::sensevoice::frontend::{SenseVoiceFbankFrontend, apply_lfr};
@@ -55,6 +51,10 @@ use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGree
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+};
+use crate::nn::causal_lm::qwen_decoder_graph_config;
+use crate::nn::causal_lm::{
+    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
 };
 
 use super::adapter_graph::FunasrNanoAdapterGraph;
@@ -916,7 +916,7 @@ impl FunasrNanoGgmlExecutor {
 fn decode_with_decoder(
     decoder: &mut FunasrNanoDecoderRuntime,
     decoder_metadata: &FunasrNanoDecoderMetadata,
-    decode_prompt: &crate::models::qwen::Qwen3AsrDecodePrompt,
+    decode_prompt: &crate::nn::causal_lm::Qwen3AsrDecodePrompt,
     speech_rows: &[f32],
     tokenizer: &FunasrNanoTokenizer,
     kv_capacity: Qwen3AsrKvCacheCapacity,

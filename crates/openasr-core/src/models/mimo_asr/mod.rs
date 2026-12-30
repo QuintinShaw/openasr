@@ -3,7 +3,7 @@
 //! -> 8-level RVQ encode (first 8 codebooks only) -> 8-codebook embedding sum
 //! -> 6L bidirectional input-local transformer (per 4-frame group) -> group
 //! downcast -> ChatML + `<|sosp|>`/`<|eosp|>` prompt splice -> 36L Qwen2
-//! backbone (qkv-bias, no QK-norm, reusing `qwen::llm_transformer`'s
+//! backbone (qkv-bias, no QK-norm, reusing `nn::causal_lm`'s
 //! shared machinery) driven through the ONE shared greedy decode loop. MIT.
 //!
 //! Pack import surface: this family is the inventory's

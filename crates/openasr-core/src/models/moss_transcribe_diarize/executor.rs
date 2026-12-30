@@ -48,10 +48,6 @@ use crate::models::native_execution_services::{ExecutionLaneKey, current_executi
 use crate::models::prepared_runtime_cache::{
     PreparedRuntimeCache, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
 };
-use crate::models::qwen::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput,
-};
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
@@ -63,6 +59,10 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
 use crate::models::whisper::whisper_log_mel_spectrogram_16khz_mono_v0;
+use crate::nn::causal_lm::{
+    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
+    Qwen3AsrPromptTokenInput,
+};
 
 pub(super) mod cpu;
 use super::adaptor_graph::MossAdaptorWeights;
@@ -2494,7 +2494,7 @@ mod tests {
             return None;
         }
         assert_eq!(
-            crate::models::qwen::resolve_qwen_family_production_kv_cache_policy(
+            crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
                 GgmlCpuGraphBackend::Cpu,
                 super::super::capacity::shipped_pack_decoder_fixture().head_dim,
             ),

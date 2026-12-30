@@ -1,7 +1,7 @@
 //! The 36L Qwen2 backbone stage: loads `blk.N.*` projections (qkv bias on, no
 //! QK-norm -- the same shape `firered_llm::llm_transformer` already
-//! parameterizes `qwen::load_qwen_family_llm_layer_attention_projection_generic`
-//! for) and drives them through `qwen::Qwen3AsrLlmWholeDecoderGraphExecutor`
+//! parameterizes `crate::nn::causal_lm::load_qwen_family_llm_layer_attention_projection_generic`
+//! for) and drives them through `crate::nn::causal_lm::Qwen3AsrLlmWholeDecoderGraphExecutor`
 //! for prefill + single-token decode, exactly mirroring
 //! `firered_llm::llm_transformer`'s shape (see that module's doc comment for
 //! why GPU/HIP prefill-chunk tuning is deliberately not replicated here, and
@@ -10,10 +10,10 @@
 //! bound decode profile as firered2-llm).
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
-use crate::models::qwen::audio_decoder::{
+use crate::nn::causal_lm::audio_decoder::{
     AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
-use crate::models::qwen::{
+use crate::nn::causal_lm::{
     QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
     QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa,
     load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,

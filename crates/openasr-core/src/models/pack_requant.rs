@@ -493,8 +493,8 @@ mod tests {
         let metadata =
             crate::models::qwen::runtime_contract::parse_qwen3_execution_metadata(&spec.metadata)
                 .expect("qwen requant fixture metadata");
-        let decoder_contract = crate::models::qwen::QwenDecoderContract::bind(
-            crate::models::qwen::QwenDecoderContractGeometry {
+        let decoder_contract = crate::nn::causal_lm::QwenDecoderContract::bind(
+            crate::nn::causal_lm::QwenDecoderContractGeometry {
                 n_layers: metadata.llm_layers,
                 d_model: metadata.llm_d_model,
                 n_heads: metadata.llm_heads,

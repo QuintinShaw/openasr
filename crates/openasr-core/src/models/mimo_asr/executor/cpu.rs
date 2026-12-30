@@ -99,7 +99,7 @@ fn configs(request: &GgmlAsrExecutionViewRequest) -> Option<[GgmlCpuGraphConfig;
     let encoder = crate::models::graph_runtime_config::apply_request_execution_placement(
         GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
     );
-    let decoder = crate::models::qwen::qwen_decoder_graph_config(backend);
+    let decoder = crate::nn::causal_lm::qwen_decoder_graph_config(backend);
     crate::models::native_execution_services::session::SessionRequest::cpu_stages(
         backend,
         encoder,

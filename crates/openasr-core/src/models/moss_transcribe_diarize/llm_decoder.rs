@@ -1,10 +1,10 @@
 //! The Qwen3-0.6B decoder-only LLM stage, reusing `qwen`'s family-agnostic
-//! decoder machinery byte-for-byte: `qwen::load_qwen_family_llm_layer_attention_projection_generic`
+//! decoder machinery byte-for-byte: `crate::nn::causal_lm::load_qwen_family_llm_layer_attention_projection_generic`
 //! for layer projections (QK-norm present, no attention bias -- the inverse
 //! of `firered_llm`'s Qwen2 parameterization, but the SAME shared loader,
-//! just with the `Option` fields flipped), `qwen::Qwen3AsrLlmWholeDecoderGraphExecutor`
-//! for the whole-decoder ggml graph, `qwen::Qwen3AsrLayerKvCacheState` for the
-//! host-side per-layer GQA KV cache, and `qwen::Qwen3AsrLlmLogitsHead` /
+//! just with the `Option` fields flipped), `crate::nn::causal_lm::Qwen3AsrLlmWholeDecoderGraphExecutor`
+//! for the whole-decoder ggml graph, `crate::nn::causal_lm::Qwen3AsrLayerKvCacheState` for the
+//! host-side per-layer GQA KV cache, and `crate::nn::causal_lm::Qwen3AsrLlmLogitsHead` /
 //! `qwen::MappedTokenEmbeddingTable` for the output/embedding stage.
 //! Mirrors `firered_llm::llm_transformer`'s exact shape (see that module's
 //! doc comment for why this crate does not replicate qwen's GPU-tuned
@@ -17,7 +17,7 @@ use thiserror::Error;
 
 use crate::ggml_runtime::ResolvedFamilyRuntimeInput;
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
-use crate::models::qwen::{
+use crate::nn::causal_lm::{
     Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
     Qwen3AsrLayerKvCacheState, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime,
     Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptEmbeddings,
@@ -542,7 +542,7 @@ impl MossTdDecoderRuntime {
         &self,
         position_offset: usize,
         token_count: usize,
-        step: &crate::models::qwen::Qwen3AsrLlmWholeStepOutput,
+        step: &crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
         layer_kv_caches: &mut [Qwen3AsrLayerKvCacheState],
     ) -> Result<Vec<f32>, MossTdDecoderError> {
         let kv_row_width = self.metadata.n_kv_heads * self.metadata.head_dim;

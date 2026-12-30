@@ -120,7 +120,7 @@ const MIMO_AUDIOTOK_TENSORS_PER_LAYER: usize = 12;
 
 /// The 36L Qwen2 backbone: qkv bias on, no QK-norm (the same shape
 /// `firered_llm`'s LLM branch already parameterizes into
-/// `qwen::llm_transformer`).
+/// `nn::causal_lm`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct MimoLlmMetadata {
     pub n_layers: usize,
@@ -182,7 +182,7 @@ pub(crate) fn parse_mimo_llm_metadata(
             ),
         });
     }
-    use crate::models::qwen::{
+    use crate::nn::causal_lm::{
         QWEN_DECODER_MAX_D_MODEL, QWEN_DECODER_MAX_FFN_DIM, QWEN_DECODER_MAX_HEAD_DIM,
         QWEN_DECODER_MAX_LAYERS, QWEN_DECODER_MAX_N_HEADS, QWEN_DECODER_MAX_VOCAB_SIZE,
     };
@@ -722,8 +722,8 @@ fn validate_speech_channel_consistency(
 /// Map mimo-asr backbone LLM metadata onto the shared Qwen-shaped geometry.
 pub(crate) fn mimo_asr_qwen_decoder_geometry(
     llm: &MimoLlmMetadata,
-) -> crate::models::qwen::QwenDecoderContractGeometry {
-    crate::models::qwen::QwenDecoderContractGeometry {
+) -> crate::nn::causal_lm::QwenDecoderContractGeometry {
+    crate::nn::causal_lm::QwenDecoderContractGeometry {
         n_layers: llm.n_layers,
         d_model: llm.d_model,
         n_heads: llm.n_heads,
@@ -737,9 +737,9 @@ pub(crate) fn mimo_asr_qwen_decoder_geometry(
 /// Layer name provider for the Qwen2 backbone (`blk.{i}.*`).
 pub(crate) fn mimo_asr_qwen_family_layer_names(
     layer: usize,
-) -> crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+) -> crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
     let names = mimo_llm_layer_tensor_names(layer);
-    crate::models::qwen::QwenFamilyLlmLayerTensorNames {
+    crate::nn::causal_lm::QwenFamilyLlmLayerTensorNames {
         attn_norm_name: names.attn_norm_weight,
         attn_q_name: names.attn_q_weight,
         attn_k_name: names.attn_k_weight,
@@ -760,9 +760,9 @@ pub(crate) fn mimo_asr_qwen_family_layer_names(
 /// Adapter-local Qwen2 backbone profile for MiMo-ASR: closed variant, layer
 /// names, and tail. It is immediately geometry-bound into the contract
 /// consumed by admission, planning, tail load, host quote, and compilation.
-pub(crate) fn mimo_asr_qwen_decoder_profile() -> crate::models::qwen::QwenFamilyDecoderProfile {
-    crate::models::qwen::QwenFamilyDecoderProfile::new(
-        crate::models::qwen::QwenDecoderVariant::Qwen2,
+pub(crate) fn mimo_asr_qwen_decoder_profile() -> crate::nn::causal_lm::QwenFamilyDecoderProfile {
+    crate::nn::causal_lm::QwenFamilyDecoderProfile::new(
+        crate::nn::causal_lm::QwenDecoderVariant::Qwen2,
         mimo_asr_qwen_family_layer_names,
         mimo_asr_qwen_decoder_tail_names(),
     )
@@ -775,8 +775,8 @@ pub(crate) fn mimo_asr_qwen_decoder_profile() -> crate::models::qwen::QwenFamily
 /// speech embd tensors.
 pub(crate) fn mimo_asr_qwen_decoder_contract(
     llm: &MimoLlmMetadata,
-) -> Result<crate::models::qwen::QwenDecoderContract, MimoRuntimeTensorError> {
-    crate::models::qwen::QwenDecoderContract::bind(
+) -> Result<crate::nn::causal_lm::QwenDecoderContract, MimoRuntimeTensorError> {
+    crate::nn::causal_lm::QwenDecoderContract::bind(
         mimo_asr_qwen_decoder_geometry(llm),
         mimo_asr_qwen_decoder_profile(),
     )
@@ -786,8 +786,8 @@ pub(crate) fn mimo_asr_qwen_decoder_contract(
 /// Static tail tensor names shared by admission descriptors and the contract-
 /// projected tail loader. Keep this the single spelling source for MiMo-ASR.
 pub(crate) fn mimo_asr_qwen_decoder_tail_names()
--> crate::models::qwen::QwenDecoderTailTensorNames<'static> {
-    crate::models::qwen::QwenDecoderTailTensorNames {
+-> crate::nn::causal_lm::QwenDecoderTailTensorNames<'static> {
+    crate::nn::causal_lm::QwenDecoderTailTensorNames {
         output_norm: OUTPUT_NORM_WEIGHT,
         output_weight: Some(OUTPUT_WEIGHT),
         token_embd: TOKEN_EMBD_WEIGHT,
