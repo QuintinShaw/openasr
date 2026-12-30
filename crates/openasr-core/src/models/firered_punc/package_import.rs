@@ -23,14 +23,12 @@ use crate::ggml_runtime::{
 };
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, SafetensorsTensorHeader,
-    decode_safetensors_payload_as_f32, encode_f16_bits_le, validate_error,
-    validate_output_pack_extension,
+    decode_safetensors_payload_as_f32, validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
-    OASR_METADATA_KEY_MODEL_ARCHITECTURE, OASR_METADATA_KEY_MODEL_FAMILY, OasrPackWriter,
-    PackEnvelope,
+    OASR_METADATA_KEY_MODEL_ARCHITECTURE, OASR_METADATA_KEY_MODEL_FAMILY, OasrMetadataBuilder,
+    OasrPackWriter, PackEnvelope, float_tensor,
 };
-use crate::nn::half::f32_to_f16_bits;
 
 use super::config::{
     FIRERED_PUNC_ARCHITECTURE_VALUE, FIRERED_PUNC_ATTENTION_HEAD_COUNT_KEY,
@@ -271,22 +269,17 @@ fn build_tensor(
         _ => None,
     };
 
-    let (tensor_type, tensor_data) = match quant_type {
-        Some(qtype) => {
-            let quantized = quantize_f32_to_ggml_tensor_data(qtype, &dims, &values)
-                .map_err(|error| validate_error(format!("FireRedPunc quantize failed: {error}")))?;
-            (qtype, quantized)
-        }
-        None => (
-            GgufWriteTensorType::F16,
-            encode_f16_bits_le(values.into_iter().map(f32_to_f16_bits).collect()),
-        ),
+    let name = map.target.clone();
+    let Some(tensor_type) = quant_type else {
+        return Ok(float_tensor(name, dims, &values, false));
     };
+    let data = quantize_f32_to_ggml_tensor_data(tensor_type, &dims, &values)
+        .map_err(|error| validate_error(format!("FireRedPunc quantize failed: {error}")))?;
     Ok(GgufWriteTensor {
-        name: map.target.clone(),
+        name,
         dims,
         tensor_type,
-        data: tensor_data,
+        data,
     })
 }
 
@@ -312,58 +305,47 @@ fn runtime_metadata(
     request: &FireRedPuncImportRequest,
     tokens: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    let mut put = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put(OASR_METADATA_KEY_MODEL_FAMILY, FIRERED_PUNC_MODEL_FAMILY);
-    put(
-        OASR_METADATA_KEY_MODEL_ARCHITECTURE,
-        FIRERED_PUNC_ARCHITECTURE_VALUE,
-    );
-    put("openasr.model.id", &request.model_id);
-    put("openasr.source.name", &request.source_name);
-    put("openasr.source.revision", &request.source_revision);
-    put("openasr.license.name", &request.license_name);
-    put("openasr.license.source", &request.license_source);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32(
-        FIRERED_PUNC_BLOCK_COUNT_KEY,
-        FIRERED_PUNC_EXPECTED_LAYERS as u32,
-    );
-    put_u32(
-        FIRERED_PUNC_EMBEDDING_LENGTH_KEY,
-        FIRERED_PUNC_EXPECTED_D_MODEL as u32,
-    );
-    put_u32(
-        FIRERED_PUNC_FEED_FORWARD_LENGTH_KEY,
-        FIRERED_PUNC_EXPECTED_FFN_DIM as u32,
-    );
-    put_u32(
-        FIRERED_PUNC_ATTENTION_HEAD_COUNT_KEY,
-        FIRERED_PUNC_EXPECTED_HEADS as u32,
-    );
-    put_u32(
-        FIRERED_PUNC_CONTEXT_LENGTH_KEY,
-        FIRERED_PUNC_EXPECTED_MAX_POSITIONS as u32,
-    );
-    put_u32(
-        FIRERED_PUNC_VOCAB_SIZE_KEY,
-        FIRERED_PUNC_EXPECTED_VOCAB_SIZE as u32,
-    );
-    put_u32(
-        FIRERED_PUNC_LABEL_COUNT_KEY,
-        FIRERED_PUNC_LABEL_COUNT as u32,
-    );
-
-    metadata.insert(
-        TOKENIZER_GGML_TOKENS_KEY.to_string(),
-        GgufWriteValue::StringArray(tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str(OASR_METADATA_KEY_MODEL_FAMILY, FIRERED_PUNC_MODEL_FAMILY)
+        .str(
+            OASR_METADATA_KEY_MODEL_ARCHITECTURE,
+            FIRERED_PUNC_ARCHITECTURE_VALUE,
+        )
+        .str("openasr.model.id", &request.model_id)
+        .str("openasr.source.name", &request.source_name)
+        .str("openasr.source.revision", &request.source_revision)
+        .str("openasr.license.name", &request.license_name)
+        .str("openasr.license.source", &request.license_source)
+        .u32(
+            FIRERED_PUNC_BLOCK_COUNT_KEY,
+            FIRERED_PUNC_EXPECTED_LAYERS as u32,
+        )
+        .u32(
+            FIRERED_PUNC_EMBEDDING_LENGTH_KEY,
+            FIRERED_PUNC_EXPECTED_D_MODEL as u32,
+        )
+        .u32(
+            FIRERED_PUNC_FEED_FORWARD_LENGTH_KEY,
+            FIRERED_PUNC_EXPECTED_FFN_DIM as u32,
+        )
+        .u32(
+            FIRERED_PUNC_ATTENTION_HEAD_COUNT_KEY,
+            FIRERED_PUNC_EXPECTED_HEADS as u32,
+        )
+        .u32(
+            FIRERED_PUNC_CONTEXT_LENGTH_KEY,
+            FIRERED_PUNC_EXPECTED_MAX_POSITIONS as u32,
+        )
+        .u32(
+            FIRERED_PUNC_VOCAB_SIZE_KEY,
+            FIRERED_PUNC_EXPECTED_VOCAB_SIZE as u32,
+        )
+        .u32(
+            FIRERED_PUNC_LABEL_COUNT_KEY,
+            FIRERED_PUNC_LABEL_COUNT as u32,
+        )
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, tokens)
+        .build_family_metadata()
 }
 
 /// Convert a local FireRedPunc safetensors + vocab source into a punctuation
@@ -395,19 +377,13 @@ pub fn convert_local_firered_punc_source_to_runtime_pack(
     }
 
     let metadata = runtime_metadata(request, &tokens);
-    let verified = OasrPackWriter::write(
+    let (verified, tensor_count) = OasrPackWriter::write_import(
         &request.output_pack,
         PackEnvelope::aux(FIRERED_PUNC_ARCHITECTURE_VALUE),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "FireRedPunc GGUF writer failed for '{}': {error}",
-            request.output_pack.display()
-        ))
-    })?;
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "FireRedPunc GGUF",
+    )?;
     Ok(FireRedPuncImportResult {
         output_path: request.output_pack.clone(),
         verified_pack: verified,
@@ -430,6 +406,26 @@ mod tests {
         let count = targets.len();
         targets.dedup();
         assert_eq!(targets.len(), count, "target tensor names must be unique");
+    }
+
+    #[test]
+    fn tensor_import_rejects_non_finite_f16_before_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        let header = br#"{"source.bias":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+        let map = mapping("target.bias", "source.bias", false);
+        for bits in [0x7e00u16, 0x7c00, 0xfc00] {
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(header);
+            bytes.extend_from_slice(&bits.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let source = SafetensorsFile::open(&path).unwrap();
+            let result = build_tensor(&source, &map, FireRedPuncQuantizationMode::Fp16);
+            assert!(
+                matches!(result, Err(LocalSourceImportError::Validate(message))
+                if message == "safetensors tensor 'source.bias' contains non-finite F16 value")
+            );
+        }
     }
 
     #[test]

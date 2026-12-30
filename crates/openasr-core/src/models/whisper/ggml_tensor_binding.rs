@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use thiserror::Error;
 
+use crate::models::tensor_binding::require_tensor;
 use crate::{GgufTensorIndex, GgufTensorMetadata};
 
 const GGML_TYPE_F32: i32 = 0;
@@ -390,7 +391,12 @@ pub(crate) fn bind_whisper_gguf_tensors(
 
     let mut by_slot = BTreeMap::new();
     for descriptor in whisper_tensor_slot_descriptors(context) {
-        let Some((resolved_name, metadata)) = resolve_alias(index, &descriptor.aliases) else {
+        // Validate the first present alias, not the first alias that passes validation.
+        let Some(metadata) = descriptor
+            .aliases
+            .iter()
+            .find_map(|name| require_tensor(index, name, |_| ()).ok())
+        else {
             return Err(WhisperGgufTensorBindingError::MissingRequiredTensor {
                 slot: descriptor.slot.label(),
                 aliases: descriptor.aliases,
@@ -402,7 +408,7 @@ pub(crate) fn bind_whisper_gguf_tensors(
             descriptor.slot.clone(),
             WhisperGgufTensorBinding {
                 slot: descriptor.slot,
-                resolved_name,
+                resolved_name: metadata.name.clone(),
                 metadata: metadata.clone(),
             },
         );
@@ -502,15 +508,15 @@ fn build_encoder_tensor_bindings(
     context: &WhisperGgufTensorBindingContext,
     by_slot: &BTreeMap<WhisperGgufTensorSlot, WhisperGgufTensorBinding>,
 ) -> Result<WhisperGgufEncoderTensorBindings, WhisperGgufTensorBindingError> {
+    use WhisperGgufTensorSlot as Slot;
+
+    let required = |slot| required_slot(by_slot, &slot);
     let prelude = WhisperGgufEncoderPreludeTensorBindings {
-        conv1_weight: required_slot(by_slot, &WhisperGgufTensorSlot::EncoderConv1Weight)?,
-        conv1_bias: required_slot(by_slot, &WhisperGgufTensorSlot::EncoderConv1Bias)?,
-        conv2_weight: required_slot(by_slot, &WhisperGgufTensorSlot::EncoderConv2Weight)?,
-        conv2_bias: required_slot(by_slot, &WhisperGgufTensorSlot::EncoderConv2Bias)?,
-        positional_embedding: required_slot(
-            by_slot,
-            &WhisperGgufTensorSlot::EncoderPositionalEmbedding,
-        )?,
+        conv1_weight: required(Slot::EncoderConv1Weight)?,
+        conv1_bias: required(Slot::EncoderConv1Bias)?,
+        conv2_weight: required(Slot::EncoderConv2Weight)?,
+        conv2_bias: required(Slot::EncoderConv2Bias)?,
+        positional_embedding: required(Slot::EncoderPositionalEmbedding)?,
     };
 
     let mut ffn_dim = None;
@@ -518,66 +524,23 @@ fn build_encoder_tensor_bindings(
     for layer_idx in 0..context.n_audio_layer {
         let layer = WhisperGgufEncoderLayerTensorBindings {
             layer_idx,
-            self_attn_layer_norm_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnNormWeight { layer_idx },
-            )?,
-            self_attn_layer_norm_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnNormBias { layer_idx },
-            )?,
-            self_attn_q_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnQWeight { layer_idx },
-            )?,
-            self_attn_q_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnQBias { layer_idx },
-            )?,
-            self_attn_k_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnKWeight { layer_idx },
-            )?,
-            self_attn_v_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnVWeight { layer_idx },
-            )?,
-            self_attn_v_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnVBias { layer_idx },
-            )?,
-            self_attn_out_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnOutWeight { layer_idx },
-            )?,
-            self_attn_out_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerSelfAttnOutBias { layer_idx },
-            )?,
-            mlp_norm_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerMlpNormWeight { layer_idx },
-            )?,
-            mlp_norm_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerMlpNormBias { layer_idx },
-            )?,
-            fc1_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerMlpFc1Weight { layer_idx },
-            )?,
-            fc1_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerMlpFc1Bias { layer_idx },
-            )?,
-            fc2_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerMlpFc2Weight { layer_idx },
-            )?,
-            fc2_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::EncoderLayerMlpFc2Bias { layer_idx },
-            )?,
+            self_attn_layer_norm_weight: required(Slot::EncoderLayerSelfAttnNormWeight {
+                layer_idx,
+            })?,
+            self_attn_layer_norm_bias: required(Slot::EncoderLayerSelfAttnNormBias { layer_idx })?,
+            self_attn_q_weight: required(Slot::EncoderLayerSelfAttnQWeight { layer_idx })?,
+            self_attn_q_bias: required(Slot::EncoderLayerSelfAttnQBias { layer_idx })?,
+            self_attn_k_weight: required(Slot::EncoderLayerSelfAttnKWeight { layer_idx })?,
+            self_attn_v_weight: required(Slot::EncoderLayerSelfAttnVWeight { layer_idx })?,
+            self_attn_v_bias: required(Slot::EncoderLayerSelfAttnVBias { layer_idx })?,
+            self_attn_out_weight: required(Slot::EncoderLayerSelfAttnOutWeight { layer_idx })?,
+            self_attn_out_bias: required(Slot::EncoderLayerSelfAttnOutBias { layer_idx })?,
+            mlp_norm_weight: required(Slot::EncoderLayerMlpNormWeight { layer_idx })?,
+            mlp_norm_bias: required(Slot::EncoderLayerMlpNormBias { layer_idx })?,
+            fc1_weight: required(Slot::EncoderLayerMlpFc1Weight { layer_idx })?,
+            fc1_bias: required(Slot::EncoderLayerMlpFc1Bias { layer_idx })?,
+            fc2_weight: required(Slot::EncoderLayerMlpFc2Weight { layer_idx })?,
+            fc2_bias: required(Slot::EncoderLayerMlpFc2Bias { layer_idx })?,
         };
 
         let layer_ffn_dim = infer_and_validate_encoder_layer_ffn_dim(context, &layer)?;
@@ -597,10 +560,8 @@ fn build_encoder_tensor_bindings(
         layers.push(layer);
     }
 
-    let final_layer_norm_weight =
-        required_slot(by_slot, &WhisperGgufTensorSlot::EncoderFinalLayerNormWeight)?;
-    let final_layer_norm_bias =
-        required_slot(by_slot, &WhisperGgufTensorSlot::EncoderFinalLayerNormBias)?;
+    let final_layer_norm_weight = required(Slot::EncoderFinalLayerNormWeight)?;
+    let final_layer_norm_bias = required(Slot::EncoderFinalLayerNormBias)?;
 
     Ok(WhisperGgufEncoderTensorBindings {
         n_audio_layer: context.n_audio_layer,
@@ -727,119 +688,50 @@ fn build_decoder_tensor_bindings(
     context: &WhisperGgufTensorBindingContext,
     by_slot: &BTreeMap<WhisperGgufTensorSlot, WhisperGgufTensorBinding>,
 ) -> Result<WhisperGgufDecoderTensorBindings, WhisperGgufTensorBindingError> {
-    let token_embedding = required_slot(by_slot, &WhisperGgufTensorSlot::DecoderTokenEmbedding)?;
-    let positional_embedding =
-        required_slot(by_slot, &WhisperGgufTensorSlot::DecoderPositionalEmbedding)?;
-    let output_projection_weight = required_slot(
-        by_slot,
-        &WhisperGgufTensorSlot::DecoderOutputProjectionWeight,
-    )?;
-    let final_layer_norm_weight =
-        required_slot(by_slot, &WhisperGgufTensorSlot::DecoderFinalLayerNormWeight)?;
-    let final_layer_norm_bias =
-        required_slot(by_slot, &WhisperGgufTensorSlot::DecoderFinalLayerNormBias)?;
+    use WhisperGgufTensorSlot as Slot;
+
+    let required = |slot| required_slot(by_slot, &slot);
+    let token_embedding = required(Slot::DecoderTokenEmbedding)?;
+    let positional_embedding = required(Slot::DecoderPositionalEmbedding)?;
+    let output_projection_weight = required(Slot::DecoderOutputProjectionWeight)?;
+    let final_layer_norm_weight = required(Slot::DecoderFinalLayerNormWeight)?;
+    let final_layer_norm_bias = required(Slot::DecoderFinalLayerNormBias)?;
 
     let mut ffn_dim = None;
     let mut layers = Vec::with_capacity(context.n_text_layer);
     for layer_idx in 0..context.n_text_layer {
         let layer = WhisperGgufDecoderLayerTensorBindings {
             layer_idx,
-            self_attn_layer_norm_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnNormWeight { layer_idx },
-            )?,
-            self_attn_layer_norm_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnNormBias { layer_idx },
-            )?,
-            self_attn_q_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnQWeight { layer_idx },
-            )?,
-            self_attn_q_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnQBias { layer_idx },
-            )?,
-            self_attn_k_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnKWeight { layer_idx },
-            )?,
-            self_attn_v_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnVWeight { layer_idx },
-            )?,
-            self_attn_v_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnVBias { layer_idx },
-            )?,
-            self_attn_out_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnOutWeight { layer_idx },
-            )?,
-            self_attn_out_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerSelfAttnOutBias { layer_idx },
-            )?,
-            cross_attn_layer_norm_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnNormWeight { layer_idx },
-            )?,
-            cross_attn_layer_norm_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnNormBias { layer_idx },
-            )?,
-            cross_attn_q_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnQWeight { layer_idx },
-            )?,
-            cross_attn_q_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnQBias { layer_idx },
-            )?,
-            cross_attn_k_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnKWeight { layer_idx },
-            )?,
-            cross_attn_v_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnVWeight { layer_idx },
-            )?,
-            cross_attn_v_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnVBias { layer_idx },
-            )?,
-            cross_attn_out_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnOutWeight { layer_idx },
-            )?,
-            cross_attn_out_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerCrossAttnOutBias { layer_idx },
-            )?,
-            mlp_norm_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerMlpNormWeight { layer_idx },
-            )?,
-            mlp_norm_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerMlpNormBias { layer_idx },
-            )?,
-            fc1_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerMlpFc1Weight { layer_idx },
-            )?,
-            fc1_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerMlpFc1Bias { layer_idx },
-            )?,
-            fc2_weight: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerMlpFc2Weight { layer_idx },
-            )?,
-            fc2_bias: required_slot(
-                by_slot,
-                &WhisperGgufTensorSlot::DecoderLayerMlpFc2Bias { layer_idx },
-            )?,
+            self_attn_layer_norm_weight: required(Slot::DecoderLayerSelfAttnNormWeight {
+                layer_idx,
+            })?,
+            self_attn_layer_norm_bias: required(Slot::DecoderLayerSelfAttnNormBias { layer_idx })?,
+            self_attn_q_weight: required(Slot::DecoderLayerSelfAttnQWeight { layer_idx })?,
+            self_attn_q_bias: required(Slot::DecoderLayerSelfAttnQBias { layer_idx })?,
+            self_attn_k_weight: required(Slot::DecoderLayerSelfAttnKWeight { layer_idx })?,
+            self_attn_v_weight: required(Slot::DecoderLayerSelfAttnVWeight { layer_idx })?,
+            self_attn_v_bias: required(Slot::DecoderLayerSelfAttnVBias { layer_idx })?,
+            self_attn_out_weight: required(Slot::DecoderLayerSelfAttnOutWeight { layer_idx })?,
+            self_attn_out_bias: required(Slot::DecoderLayerSelfAttnOutBias { layer_idx })?,
+            cross_attn_layer_norm_weight: required(Slot::DecoderLayerCrossAttnNormWeight {
+                layer_idx,
+            })?,
+            cross_attn_layer_norm_bias: required(Slot::DecoderLayerCrossAttnNormBias {
+                layer_idx,
+            })?,
+            cross_attn_q_weight: required(Slot::DecoderLayerCrossAttnQWeight { layer_idx })?,
+            cross_attn_q_bias: required(Slot::DecoderLayerCrossAttnQBias { layer_idx })?,
+            cross_attn_k_weight: required(Slot::DecoderLayerCrossAttnKWeight { layer_idx })?,
+            cross_attn_v_weight: required(Slot::DecoderLayerCrossAttnVWeight { layer_idx })?,
+            cross_attn_v_bias: required(Slot::DecoderLayerCrossAttnVBias { layer_idx })?,
+            cross_attn_out_weight: required(Slot::DecoderLayerCrossAttnOutWeight { layer_idx })?,
+            cross_attn_out_bias: required(Slot::DecoderLayerCrossAttnOutBias { layer_idx })?,
+            mlp_norm_weight: required(Slot::DecoderLayerMlpNormWeight { layer_idx })?,
+            mlp_norm_bias: required(Slot::DecoderLayerMlpNormBias { layer_idx })?,
+            fc1_weight: required(Slot::DecoderLayerMlpFc1Weight { layer_idx })?,
+            fc1_bias: required(Slot::DecoderLayerMlpFc1Bias { layer_idx })?,
+            fc2_weight: required(Slot::DecoderLayerMlpFc2Weight { layer_idx })?,
+            fc2_bias: required(Slot::DecoderLayerMlpFc2Bias { layer_idx })?,
         };
 
         let layer_ffn_dim = infer_and_validate_decoder_layer_ffn_dim(context, &layer)?;
@@ -932,15 +824,6 @@ fn required_slot(
             slot: slot.label(),
             aliases: vec![],
         })
-}
-
-fn resolve_alias<'a>(
-    index: &'a GgufTensorIndex,
-    aliases: &[String],
-) -> Option<(String, &'a GgufTensorMetadata)> {
-    aliases
-        .iter()
-        .find_map(|name| index.get(name).map(|metadata| (name.clone(), metadata)))
 }
 
 fn validate_tensor_type(
@@ -1606,6 +1489,26 @@ mod tests {
             error,
             WhisperGgufTensorBindingError::MissingRequiredTensor { .. }
         ));
+    }
+
+    #[test]
+    fn invalid_preferred_alias_is_not_masked_by_a_valid_fallback() {
+        let file = NamedTempFile::new().expect("temp file");
+        let mut tensors = base_openasr_tensors();
+        let preferred = tensors
+            .iter_mut()
+            .find(|tensor| tensor.name == "model.encoder.conv1.weight")
+            .unwrap();
+        preferred.dims = vec![3, 2, 5];
+        tensors.push(tensor("encoder.conv1.weight", GGML_TYPE_F32, &[3, 2, 4]));
+        write_gguf_fixture(file.path(), &tensors);
+        let index = read_gguf_tensor_index(file.path()).expect("read index");
+
+        let error = bind_whisper_gguf_tensors(&test_context(), &index).expect_err("must fail");
+        assert!(
+            matches!(error, WhisperGgufTensorBindingError::TensorShapeMismatch { tensor_name, .. }
+            if tensor_name == "model.encoder.conv1.weight")
+        );
     }
 
     #[test]
