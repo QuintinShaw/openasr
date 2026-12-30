@@ -160,4 +160,4 @@ its licenses live in the workspace `Cargo.toml` files and are gated by
 ## And you
 
 If you are reading this — trying OpenASR, filing an issue, or sending a patch —
-thank you. See [CONTRIBUTING.md](CONTRIBUTING.md) to get involved.
+thank you. See [CONTRIBUTING.md](.github/CONTRIBUTING.md) to get involved.

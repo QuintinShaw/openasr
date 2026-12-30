@@ -20,4 +20,4 @@ openasr transcribe recording.wav --model whisper-small --offline
 
 ## 开发
 
-[构建与贡献](CONTRIBUTING.md) · [架构](ARCHITECTURE.md) · [安全](SECURITY.md) · [Apache-2.0 许可](LICENSE) · [致谢](ACKNOWLEDGMENTS.md)
+[构建与贡献](.github/CONTRIBUTING.md) · [架构](docs/ARCHITECTURE.md) · [安全](.github/SECURITY.md) · [Apache-2.0 许可](LICENSE) · [致谢](ACKNOWLEDGMENTS.md)

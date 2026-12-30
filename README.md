@@ -20,4 +20,4 @@ The engine implements 16 model families. See the [catalog](https://openasr.org/m
 
 ## Development
 
-[Build and contribute](CONTRIBUTING.md) · [Architecture](ARCHITECTURE.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE) · [Acknowledgments](ACKNOWLEDGMENTS.md)
+[Build and contribute](.github/CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Security](.github/SECURITY.md) · [Apache-2.0](LICENSE) · [Acknowledgments](ACKNOWLEDGMENTS.md)
