@@ -66,8 +66,8 @@ pub(super) fn detect_whisper_language_sot_step(
     let mut tensor_cache = WhisperDecoderExecutionTensorCache::default();
     let output = run_whisper_decoder_greedy_step_with_cache_and_runner_ggml_v0(
         runner,
-        Some(persistent_weights),
-        Some(&self_kv),
+        persistent_weights,
+        &self_kv,
         0,
         plan,
         &input,

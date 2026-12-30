@@ -22,6 +22,7 @@
 //! of where it lives.
 
 pub(crate) mod mel;
+pub(crate) mod whisper_log_mel;
 
 use std::sync::Arc;
 
