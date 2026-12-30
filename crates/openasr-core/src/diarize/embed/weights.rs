@@ -207,10 +207,7 @@ impl Weights {
     /// f32 order.
     #[cfg(test)]
     pub(crate) fn from_oasr(path: &Path) -> Result<Self, WeightsError> {
-        let verified_pack = PackVerifier
-            .verify_candidate(PackCandidate::new(path))
-            .map_err(|error| WeightsError::Gguf(error.to_string()))?;
-        ensure_diarization_pack_route(&verified_pack)?;
+        let verified_pack = verify_diarization_pack(path, "ReDimNet")?;
         Self::from_preflight(verified_pack.preflight())
     }
 
@@ -287,9 +284,13 @@ impl Weights {
 }
 
 #[cfg(test)]
-fn ensure_diarization_pack_route(
-    verified_pack: &crate::models::pack_verifier::VerifiedPack,
-) -> Result<(), WeightsError> {
+pub(super) fn verify_diarization_pack(
+    path: &Path,
+    model: &str,
+) -> Result<crate::models::pack_verifier::VerifiedPack, WeightsError> {
+    let verified_pack = PackVerifier
+        .verify_candidate(PackCandidate::new(path))
+        .map_err(|error| WeightsError::Gguf(error.to_string()))?;
     if matches!(
         verified_pack.route(),
         PackRoute::Aux {
@@ -297,10 +298,10 @@ fn ensure_diarization_pack_route(
             ..
         }
     ) {
-        return Ok(());
+        return Ok(verified_pack);
     }
     Err(WeightsError::Gguf(format!(
-        "ReDimNet pack route is not auxiliary diarization: {:?}",
+        "{model} pack route is not auxiliary diarization: {:?}",
         verified_pack.route()
     )))
 }

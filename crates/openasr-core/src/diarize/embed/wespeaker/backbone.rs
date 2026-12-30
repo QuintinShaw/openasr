@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
-    GgmlPersistentGraphSession, GgmlStaticTensor, GgmlStaticTensorArena,
+    GgmlPersistentGraphSession, GgmlStaticTensorArena,
 };
 
+use super::super::common::WeightBuilder;
 use super::super::weights::{Weights, WeightsError};
 use super::config::{
     self, BN_EPS, BlockKind, EMBED_DIM, N_MELS, ResNetConfig, STAGE_STRIDES, TSTP_EPS,
@@ -49,142 +50,19 @@ fn shape_err(reason: impl Into<String>) -> WeSpeakerBackboneError {
     }
 }
 
-enum PendingData<'p> {
-    Borrowed(&'p [f32]),
-    Owned(Vec<f32>),
-}
-
-impl PendingData<'_> {
-    fn as_slice(&self) -> &[f32] {
-        match self {
-            Self::Borrowed(data) => data,
-            Self::Owned(data) => data,
-        }
-    }
-}
-
-struct Pending<'p> {
-    handle: GgmlStaticTensor,
-    data: PendingData<'p>,
-}
-
-struct WBuilder<'p> {
-    weights: &'p Weights,
-    pending: Vec<Pending<'p>>,
-}
+type WBuilder<'p> = WeightBuilder<'p, WeSpeakerBackboneError>;
 
 impl<'p> WBuilder<'p> {
     fn new(weights: &'p Weights) -> Self {
         Self {
             weights,
             pending: Vec::new(),
+            shape_error: shape_err,
+            weight: "wespeaker_weight",
+            bn_scale: "wespeaker_bn_scale",
+            bn_shift: "wespeaker_bn_shift",
+            scalar_name: "wespeaker_scalar",
         }
-    }
-
-    fn fetch(&self, name: &str, expect_ne: &[usize]) -> Result<&'p [f32], WeSpeakerBackboneError> {
-        let shape = self.weights.shape(name)?;
-        if shape != expect_ne {
-            return Err(shape_err(format!(
-                "tensor '{name}' has pack shape {shape:?}, expected ne {expect_ne:?}"
-            )));
-        }
-        Ok(self.weights.get(name)?)
-    }
-
-    fn tensor_1d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        len: usize,
-    ) -> Result<GgmlCpuTensor<'a>, WeSpeakerBackboneError> {
-        let data = self.fetch(name, &[len])?;
-        let handle = arena.new_tensor_1d_f32(len, "wespeaker_weight")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Borrowed(data),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn tensor_2d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-    ) -> Result<GgmlCpuTensor<'a>, WeSpeakerBackboneError> {
-        let data = self.fetch(name, &[ne0, ne1])?;
-        let handle = arena.new_tensor_2d_f32(ne0, ne1, "wespeaker_weight")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Borrowed(data),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn tensor_4d<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        name: &str,
-        ne0: usize,
-        ne1: usize,
-        ne2: usize,
-        ne3: usize,
-    ) -> Result<GgmlCpuTensor<'a>, WeSpeakerBackboneError> {
-        let data = self.fetch(name, &[ne0, ne1, ne2, ne3])?;
-        let handle = arena.new_tensor_4d_f32(ne0, ne1, ne2, ne3, "wespeaker_weight")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Borrowed(data),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn batchnorm_affine<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        prefix: &str,
-        channels: usize,
-    ) -> Result<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>), WeSpeakerBackboneError> {
-        let gamma = self.fetch(&format!("{prefix}.weight"), &[channels])?;
-        let beta = self.fetch(&format!("{prefix}.bias"), &[channels])?;
-        let mean = self.fetch(&format!("{prefix}.running_mean"), &[channels])?;
-        let var = self.fetch(&format!("{prefix}.running_var"), &[channels])?;
-        let (scale, shift) = ops::batchnorm_affine(gamma, beta, mean, var, BN_EPS);
-        let scale_handle = arena.new_tensor_1d_f32(channels, "wespeaker_bn_scale")?;
-        let shift_handle = arena.new_tensor_1d_f32(channels, "wespeaker_bn_shift")?;
-        self.pending.push(Pending {
-            handle: scale_handle,
-            data: PendingData::Owned(scale),
-        });
-        self.pending.push(Pending {
-            handle: shift_handle,
-            data: PendingData::Owned(shift),
-        });
-        Ok((
-            arena.graph_tensor(scale_handle),
-            arena.graph_tensor(shift_handle),
-        ))
-    }
-
-    fn scalar<'a>(
-        &mut self,
-        arena: &GgmlStaticTensorArena,
-        value: f32,
-    ) -> Result<GgmlCpuTensor<'a>, WeSpeakerBackboneError> {
-        let handle = arena.new_tensor_2d_f32(1, 1, "wespeaker_scalar")?;
-        self.pending.push(Pending {
-            handle,
-            data: PendingData::Owned(vec![value]),
-        });
-        Ok(arena.graph_tensor(handle))
-    }
-
-    fn upload(&self, arena: &mut GgmlStaticTensorArena) -> Result<(), WeSpeakerBackboneError> {
-        for pending in &self.pending {
-            arena.set_f32_slice(pending.handle, pending.data.as_slice(), "wespeaker_weight")?;
-        }
-        Ok(())
     }
 }
 
@@ -214,9 +92,11 @@ fn load_basic_block<'a>(
     shortcut: bool,
 ) -> Result<ops::BasicBlockWeights<'a>, WeSpeakerBackboneError> {
     let conv1 = b.tensor_4d(arena, &format!("{prefix}.conv1.weight"), 3, 3, c_in, c_out)?;
-    let (bn1_scale, bn1_shift) = b.batchnorm_affine(arena, &format!("{prefix}.bn1"), c_out)?;
+    let (bn1_scale, bn1_shift) =
+        b.batchnorm_affine(arena, &format!("{prefix}.bn1"), c_out, BN_EPS)?;
     let conv2 = b.tensor_4d(arena, &format!("{prefix}.conv2.weight"), 3, 3, c_out, c_out)?;
-    let (bn2_scale, bn2_shift) = b.batchnorm_affine(arena, &format!("{prefix}.bn2"), c_out)?;
+    let (bn2_scale, bn2_shift) =
+        b.batchnorm_affine(arena, &format!("{prefix}.bn2"), c_out, BN_EPS)?;
     let (shortcut_conv, shortcut_scale, shortcut_shift) = if shortcut {
         let conv = b.tensor_4d(
             arena,
@@ -226,7 +106,8 @@ fn load_basic_block<'a>(
             c_in,
             c_out,
         )?;
-        let (scale, shift) = b.batchnorm_affine(arena, &format!("{prefix}.shortcut.1"), c_out)?;
+        let (scale, shift) =
+            b.batchnorm_affine(arena, &format!("{prefix}.shortcut.1"), c_out, BN_EPS)?;
         (Some(conv), Some(scale), Some(shift))
     } else {
         let _ = stride;
@@ -256,7 +137,8 @@ fn load_bottleneck_block<'a>(
     shortcut: bool,
 ) -> Result<ops::BottleneckWeights<'a>, WeSpeakerBackboneError> {
     let conv1 = b.tensor_4d(arena, &format!("{prefix}.conv1.weight"), 1, 1, c_in, planes)?;
-    let (bn1_scale, bn1_shift) = b.batchnorm_affine(arena, &format!("{prefix}.bn1"), planes)?;
+    let (bn1_scale, bn1_shift) =
+        b.batchnorm_affine(arena, &format!("{prefix}.bn1"), planes, BN_EPS)?;
     let conv2 = b.tensor_4d(
         arena,
         &format!("{prefix}.conv2.weight"),
@@ -265,7 +147,8 @@ fn load_bottleneck_block<'a>(
         planes,
         planes,
     )?;
-    let (bn2_scale, bn2_shift) = b.batchnorm_affine(arena, &format!("{prefix}.bn2"), planes)?;
+    let (bn2_scale, bn2_shift) =
+        b.batchnorm_affine(arena, &format!("{prefix}.bn2"), planes, BN_EPS)?;
     let conv3 = b.tensor_4d(
         arena,
         &format!("{prefix}.conv3.weight"),
@@ -274,7 +157,8 @@ fn load_bottleneck_block<'a>(
         planes,
         c_out,
     )?;
-    let (bn3_scale, bn3_shift) = b.batchnorm_affine(arena, &format!("{prefix}.bn3"), c_out)?;
+    let (bn3_scale, bn3_shift) =
+        b.batchnorm_affine(arena, &format!("{prefix}.bn3"), c_out, BN_EPS)?;
     let (shortcut_conv, shortcut_scale, shortcut_shift) = if shortcut {
         let conv = b.tensor_4d(
             arena,
@@ -284,7 +168,8 @@ fn load_bottleneck_block<'a>(
             c_in,
             c_out,
         )?;
-        let (scale, shift) = b.batchnorm_affine(arena, &format!("{prefix}.shortcut.1"), c_out)?;
+        let (scale, shift) =
+            b.batchnorm_affine(arena, &format!("{prefix}.shortcut.1"), c_out, BN_EPS)?;
         (Some(conv), Some(scale), Some(shift))
     } else {
         let _ = stride;
@@ -315,7 +200,7 @@ fn load_weights<'a>(
 ) -> Result<WeSpeakerBackboneWeights<'a>, WeSpeakerBackboneError> {
     let stem_c = config.stem_channels();
     let stem_conv = b.tensor_4d(arena, "conv1.weight", 3, 3, 1, stem_c)?;
-    let (stem_bn_scale, stem_bn_shift) = b.batchnorm_affine(arena, "bn1", stem_c)?;
+    let (stem_bn_scale, stem_bn_shift) = b.batchnorm_affine(arena, "bn1", stem_c, BN_EPS)?;
     let mut blocks = Vec::new();
     let mut in_channels = stem_c;
     for (stage, &n_blocks) in config.num_blocks.iter().enumerate() {
@@ -628,26 +513,7 @@ impl WeSpeakerResNetModel {
 
     #[cfg(test)]
     pub(crate) fn from_oasr(path: &std::path::Path) -> Result<Self, WeSpeakerBackboneError> {
-        use crate::models::{
-            aux_pack_registry::AuxPackKind,
-            pack_verifier::{PackCandidate, PackRoute, PackVerifier},
-        };
-        let verified_pack = PackVerifier
-            .verify_candidate(PackCandidate::new(path))
-            .map_err(|error| WeightsError::Gguf(error.to_string()))?;
-        if !matches!(
-            verified_pack.route(),
-            PackRoute::Aux {
-                kind: AuxPackKind::Diarization,
-                ..
-            }
-        ) {
-            return Err(WeightsError::Gguf(format!(
-                "WeSpeaker pack route is not auxiliary diarization: {:?}",
-                verified_pack.route()
-            ))
-            .into());
-        }
+        let verified_pack = super::super::weights::verify_diarization_pack(path, "WeSpeaker")?;
         Self::from_preflight(verified_pack.preflight())
     }
 

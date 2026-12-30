@@ -31,14 +31,6 @@ use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
 
 pub(super) type OpResult<'a> = Result<GgmlCpuTensor<'a>, GgmlCpuGraphError>;
 
-/// Identity error mapper kept only so every op below reads uniformly with the
-/// other families' `ggml_err(stage)` call-site pattern (`.map_err(m)`);
-/// `GgmlCpuGraphError` (this crate's shared ggml error type, unlike the
-/// per-family wrapper enums) needs no stage tagging of its own.
-fn map_err(_stage: &'static str) -> impl Fn(GgmlCpuGraphError) -> GgmlCpuGraphError + Copy {
-    |source| source
-}
-
 /// `to1d`: `(bs,c,f,t) -> permute(0,2,1,3) -> reshape(bs,c*f,t)` (torch), i.e. a
 /// frequency-major flatten (`cf = f*C + c`). Input ggml `ne=[T,F,C,1]`, output
 /// `ne=[T, C*F]`.
@@ -57,7 +49,6 @@ pub(super) fn to1d<'a>(
     f: usize,
     t: usize,
 ) -> OpResult<'a> {
-    let m = map_err("to1d");
     // Defensively `cont()` the input before taking any view of it (`permute`
     // is itself a view op): if the caller's `x2d` is *also* independently
     // marked `set_output` (e.g. a parity tap read back later, like
@@ -68,17 +59,17 @@ pub(super) fn to1d<'a>(
     // via `debug_stem_conv_channel_norms`/`fin_and_head_parity_jfk`: the
     // divergence only ever showed up on tensors that were both (a) marked as
     // an output and (b) fed as a *view* source into further computation.
-    let x2d = graph.cont(x2d).map_err(m)?;
-    let permuted = graph.permute(x2d, 0, 2, 1, 3).map_err(m)?;
-    let cont = graph.cont(permuted).map_err(m)?;
-    let reshaped = graph.reshape_2d(cont, t, c * f).map_err(m)?;
+    let x2d = graph.cont(x2d)?;
+    let permuted = graph.permute(x2d, 0, 2, 1, 3)?;
+    let cont = graph.cont(permuted)?;
+    let reshaped = graph.reshape_2d(cont, t, c * f)?;
     // `reshape_2d` is a view (shares `cont`'s buffer); `to1d`'s output is
     // often a long-lived value (an `outputs_1d` entry, or `pre_pool_flat`,
     // read back much later), and the backend scheduler's gallocr does not
     // protect a view's underlying buffer purely from the view being marked
     // `set_output` -- see `group_norm_1d`'s identical fix for the full
     // root-cause writeup. `cont` here materializes an independent buffer.
-    graph.cont(reshaped).map_err(m)
+    graph.cont(reshaped)
 }
 
 /// `to2d`: inverse of [`to1d`]. Input `ne=[T,C*F]`, output `ne=[T,F,C,1]`.
@@ -89,15 +80,14 @@ pub(super) fn to2d<'a>(
     f: usize,
     t: usize,
 ) -> OpResult<'a> {
-    let m = map_err("to2d");
     // See `to1d`'s identical defensive `cont()`: `x1d` may itself be an
     // independently `set_output`-marked tap (e.g. `fin_wght1d`), and
     // `reshape_4d` is a view op.
-    let x1d = graph.cont(x1d).map_err(m)?;
+    let x1d = graph.cont(x1d)?;
     // Split `cf` into `(c fast/inner, f slow/outer)`, matching to1d's merge.
-    let split = graph.reshape_4d(x1d, t, c, f, 1).map_err(m)?;
-    let permuted = graph.permute(split, 0, 2, 1, 3).map_err(m)?;
-    graph.cont(permuted).map_err(m)
+    let split = graph.reshape_4d(x1d, t, c, f, 1)?;
+    let permuted = graph.permute(split, 0, 2, 1, 3)?;
+    graph.cont(permuted)
 }
 
 /// The backbone's *final* pre-pool flatten (`ReDimNet2Wrap.forward`: `bs, C,
@@ -120,14 +110,13 @@ pub(super) fn flatten_backbone_output<'a>(
     f: usize,
     t: usize,
 ) -> OpResult<'a> {
-    let m = map_err("flatten_backbone_output");
     // Defensive `cont()` for the same reason as `to1d`/`to2d`: `x2d` here is
     // `head_out`, itself an independently `set_output`-marked tap
     // (`backbone_2d`).
-    let x2d = graph.cont(x2d).map_err(m)?;
-    let merged = graph.reshape_3d(x2d, t, f * c, 1).map_err(m)?;
-    let flat = graph.reshape_2d(merged, t, f * c).map_err(m)?;
-    graph.cont(flat).map_err(m)
+    let x2d = graph.cont(x2d)?;
+    let merged = graph.reshape_3d(x2d, t, f * c, 1)?;
+    let flat = graph.reshape_2d(merged, t, f * c)?;
+    graph.cont(flat)
 }
 
 /// Channels-first LayerNorm on a 2D tensor (`ne=[T,F,C,N]`, normalize per
@@ -141,10 +130,9 @@ pub(super) fn layernorm_channels_first_2d<'a>(
     bias: GgmlCpuTensor<'a>,
     eps: f32,
 ) -> OpResult<'a> {
-    let m = map_err("ln_channels_first_2d");
     // [T,F,C,N] -> [C,T,F,N]: source axis0(T)->1, axis1(F)->2, axis2(C)->0.
-    let permuted = graph.permute(x2d, 1, 2, 0, 3).map_err(m)?;
-    let cfirst = graph.cont(permuted).map_err(m)?;
+    let permuted = graph.permute(x2d, 1, 2, 0, 3)?;
+    let cfirst = graph.cont(permuted)?;
     let normed = apply_affine_layer_norm(
         graph,
         cfirst,
@@ -159,8 +147,8 @@ pub(super) fn layernorm_channels_first_2d<'a>(
         |_s, source| source,
     )?;
     // [C,T,F,N] -> [T,F,C,N]: source axis0(C)->2, axis1(T)->0, axis2(F)->1.
-    let back = graph.permute(normed, 2, 0, 1, 3).map_err(m)?;
-    graph.cont(back).map_err(m)
+    let back = graph.permute(normed, 2, 0, 1, 3)?;
+    graph.cont(back)
 }
 
 /// GroupNorm over the 1D interchange tensor (`ne=[T,CF]`, channel axis is `CF`,
@@ -180,14 +168,13 @@ pub(super) fn group_norm_1d<'a>(
     n_groups: usize,
     eps: f32,
 ) -> OpResult<'a> {
-    let m = map_err("group_norm_1d");
-    let x4d = graph.reshape_4d(x_tc, 1, t, cf, 1).map_err(m)?;
-    let normed = graph.group_norm(x4d, n_groups, eps).map_err(m)?;
-    let weight4d = graph.reshape_4d(weight, 1, 1, cf, 1).map_err(m)?;
-    let bias4d = graph.reshape_4d(bias, 1, 1, cf, 1).map_err(m)?;
-    let scaled = graph.mul(normed, weight4d).map_err(m)?;
-    let biased = graph.add(scaled, bias4d).map_err(m)?;
-    let reshaped = graph.reshape_2d(biased, t, cf).map_err(m)?;
+    let x4d = graph.reshape_4d(x_tc, 1, t, cf, 1)?;
+    let normed = graph.group_norm(x4d, n_groups, eps)?;
+    let weight4d = graph.reshape_4d(weight, 1, 1, cf, 1)?;
+    let bias4d = graph.reshape_4d(bias, 1, 1, cf, 1)?;
+    let scaled = graph.mul(normed, weight4d)?;
+    let biased = graph.add(scaled, bias4d)?;
+    let reshaped = graph.reshape_2d(biased, t, cf)?;
     // `reshape_2d` returns a *view* (no independent allocation, shares
     // `biased`'s buffer). This tensor becomes a long-lived `outputs_1d` entry
     // (read back much later by `weigth1d`/`fin_wght1d`, and as a parity tap),
@@ -200,10 +187,10 @@ pub(super) fn group_norm_1d<'a>(
     // reading the same tensor back after the graph grew past it did not).
     // `cont` materializes a genuinely independent buffer, which is safe to
     // keep alive for the rest of the graph's lifetime.
-    graph.cont(reshaped).map_err(m)
+    graph.cont(reshaped)
 }
 
-pub(super) use super::super::ggml_affine::{apply_channel_affine_2d, batchnorm_affine};
+pub(super) use super::super::ggml_affine::apply_channel_affine_2d;
 
 /// Apply a precomputed per-channel affine to a channel-inner 1D tensor
 /// (`ne=[C,T]`); `scale`/`shift` are `ne=[C]` and broadcast directly (no
@@ -214,9 +201,8 @@ pub(super) fn apply_channel_affine_ct<'a>(
     scale: GgmlCpuTensor<'a>,
     shift: GgmlCpuTensor<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("channel_affine_ct");
-    let scaled = graph.mul(x_ct, scale).map_err(m)?;
-    graph.add(scaled, shift).map_err(m)
+    let scaled = graph.mul(x_ct, scale)?;
+    graph.add(scaled, shift)
 }
 
 /// A 1x1 `Conv2d` (groups=1): a per-`(t,f)` linear map over the channel axis
@@ -229,10 +215,9 @@ pub(super) fn conv1x1_2d<'a>(
     x2d: GgmlCpuTensor<'a>,
     c_out: usize,
 ) -> OpResult<'a> {
-    let m = map_err("conv1x1_2d");
-    let conv = graph.conv_2d(kernel, x2d, 1, 1, 0, 0, 1, 1).map_err(m)?;
-    let bias4d = graph.reshape_4d(bias, 1, 1, c_out, 1).map_err(m)?;
-    graph.add(conv, bias4d).map_err(m)
+    let conv = graph.conv_2d(kernel, x2d, 1, 1, 0, 0, 1, 1)?;
+    let bias4d = graph.reshape_4d(bias, 1, 1, c_out, 1)?;
+    graph.add(conv, bias4d)
 }
 
 /// A depthwise 3x3 `Conv2d` (`padding='same'`=1, `stride=1`, `groups=C`).
@@ -242,9 +227,7 @@ pub(super) fn depthwise_conv3x3_2d<'a>(
     kernel: GgmlCpuTensor<'a>,
     x2d: GgmlCpuTensor<'a>,
 ) -> OpResult<'a> {
-    graph
-        .depthwise_conv_2d(kernel, x2d, 1, 1, 1, 1, 1, 1)
-        .map_err(map_err("dwconv3x3_2d"))
+    graph.depthwise_conv_2d(kernel, x2d, 1, 1, 1, 1, 1, 1)
 }
 
 /// A `ResBasicBlock` (`ConvBlock2d`, `block_type="basic_resnet"`, `Gdiv=1`
@@ -272,16 +255,15 @@ pub(super) fn resbasic_block_2d<'a>(
     c: usize,
     w: &ResBasicBlockWeights<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("resbasic_block_2d");
     let out = depthwise_conv3x3_2d(graph, w.conv1, x2d)?;
     let out = conv1x1_2d(graph, w.conv1pw_w, w.conv1pw_b, out, c)?;
-    let out = graph.relu(out).map_err(m)?;
+    let out = graph.relu(out)?;
     let out = apply_channel_affine_2d(graph, out, c, w.bn1_scale, w.bn1_shift)?;
     let out = depthwise_conv3x3_2d(graph, w.conv2, out)?;
     let out = conv1x1_2d(graph, w.conv2pw_w, w.conv2pw_b, out, c)?;
     let out = apply_channel_affine_2d(graph, out, c, w.bn2_scale, w.bn2_shift)?;
-    let out = graph.add(out, x2d).map_err(m)?;
-    graph.relu(out).map_err(m)
+    let out = graph.add(out, x2d)?;
+    graph.relu(out)
 }
 
 /// A grouped `Conv2d` with an arbitrary `groups` divisor (`compress_tconvs`
@@ -316,7 +298,6 @@ pub(super) fn grouped_conv2d<'a>(
     stride0: usize,
     stride1: usize,
 ) -> OpResult<'a> {
-    let m = map_err("grouped_conv2d");
     let cin_per_group = cin_total / groups;
     let cout_per_group = cout_total / groups;
     let elem = std::mem::size_of::<f32>();
@@ -328,43 +309,37 @@ pub(super) fn grouped_conv2d<'a>(
 
     let mut acc: Option<GgmlCpuTensor<'a>> = None;
     for g in 0..groups {
-        let data_slice = graph
-            .view_4d(
-                x2d,
-                t,
-                f,
-                cin_per_group,
-                1,
-                t * elem,
-                data_group_nb2,
-                data_group_nb2 * cin_per_group,
-                g * cin_per_group * data_plane_bytes,
-            )
-            .map_err(m)?;
-        let kernel_slice = graph
-            .view_4d(
-                kernel,
-                kw,
-                kh,
-                cin_per_group,
-                cout_per_group,
-                kw * elem,
-                kw * kh * elem,
-                kernel_group_bytes,
-                g * cout_per_group * kernel_group_bytes,
-            )
-            .map_err(m)?;
-        let out = graph
-            .conv_2d(kernel_slice, data_slice, stride0, stride1, 0, 0, 1, 1)
-            .map_err(m)?;
+        let data_slice = graph.view_4d(
+            x2d,
+            t,
+            f,
+            cin_per_group,
+            1,
+            t * elem,
+            data_group_nb2,
+            data_group_nb2 * cin_per_group,
+            g * cin_per_group * data_plane_bytes,
+        )?;
+        let kernel_slice = graph.view_4d(
+            kernel,
+            kw,
+            kh,
+            cin_per_group,
+            cout_per_group,
+            kw * elem,
+            kw * kh * elem,
+            kernel_group_bytes,
+            g * cout_per_group * kernel_group_bytes,
+        )?;
+        let out = graph.conv_2d(kernel_slice, data_slice, stride0, stride1, 0, 0, 1, 1)?;
         acc = Some(match acc {
             None => out,
-            Some(prev) => graph.concat(prev, out, 2).map_err(m)?,
+            Some(prev) => graph.concat(prev, out, 2)?,
         });
     }
     let conv = acc.expect("groups >= 1");
-    let bias4d = graph.reshape_4d(bias, 1, 1, cout_total, 1).map_err(m)?;
-    graph.add(conv, bias4d).map_err(m)
+    let bias4d = graph.reshape_4d(bias, 1, 1, cout_total, 1)?;
+    graph.add(conv, bias4d)
 }
 
 /// A depthwise `Conv1d` over the channel-inner internal convention (`ne=
@@ -384,21 +359,18 @@ pub(super) fn depthwise_conv1d_ct<'a>(
     k: usize,
     padding: usize,
 ) -> OpResult<'a> {
-    let m = map_err("dwconv1d_ct");
     // `kernel` is the pack's native `nn.Conv1d(C,C,k,groups=C)` weight, torch
     // `(C,1,k)` -> ggml `ne=[k,1,C]` (rank-3, no redundant leading `1` axis
     // like the 2D depthwise kernels have); insert it before the fused
     // `conv_2d_dw_direct` op, which wants `[k,1,1,C]`.
-    let kernel4d = graph.reshape_4d(kernel, k, 1, 1, channels).map_err(m)?;
-    let transposed = graph.transpose(x_ct).map_err(m)?;
-    let transposed = graph.cont(transposed).map_err(m)?;
-    let as_4d = graph.reshape_4d(transposed, t, 1, channels, 1).map_err(m)?;
-    let conv = graph
-        .depthwise_conv_2d(kernel4d, as_4d, 1, 1, padding, 0, 1, 1)
-        .map_err(m)?;
-    let conv = graph.permute(conv, 1, 2, 0, 3).map_err(m)?;
-    let conv = graph.cont(conv).map_err(m)?;
-    graph.add(conv, bias).map_err(m)
+    let kernel4d = graph.reshape_4d(kernel, k, 1, 1, channels)?;
+    let transposed = graph.transpose(x_ct)?;
+    let transposed = graph.cont(transposed)?;
+    let as_4d = graph.reshape_4d(transposed, t, 1, channels, 1)?;
+    let conv = graph.depthwise_conv_2d(kernel4d, as_4d, 1, 1, padding, 0, 1, 1)?;
+    let conv = graph.permute(conv, 1, 2, 0, 3)?;
+    let conv = graph.cont(conv)?;
+    graph.add(conv, bias)
 }
 
 /// A 1x1 `Conv1d` (`= Linear`) over the channel-inner convention (`ne=[C,T]`):
@@ -410,9 +382,8 @@ pub(super) fn linear_ct<'a>(
     bias: GgmlCpuTensor<'a>,
     x_ct: GgmlCpuTensor<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("linear_ct");
-    let projected = graph.mul_mat(weight, x_ct).map_err(m)?;
-    graph.add(projected, bias).map_err(m)
+    let projected = graph.mul_mat(weight, x_ct)?;
+    graph.add(projected, bias)
 }
 
 /// Channels-first LayerNorm on the channel-inner convention (`ne=[C,T]`): `C`
@@ -459,7 +430,6 @@ pub(super) fn convnext_dw_block_ct<'a>(
     t: usize,
     kernel_size: usize,
 ) -> OpResult<'a> {
-    let m = map_err("convnext_dw_block_ct");
     let padding = kernel_size / 2;
     let out = depthwise_conv1d_ct(
         graph,
@@ -472,9 +442,9 @@ pub(super) fn convnext_dw_block_ct<'a>(
         padding,
     )?;
     let out = apply_channel_affine_ct(graph, out, bn_scale, bn_shift)?;
-    let out = graph.gelu_erf(out).map_err(m)?;
+    let out = graph.gelu_erf(out)?;
     let out = linear_ct(graph, pwconv_w, pwconv_b, out)?;
-    graph.add(out, x_ct).map_err(m)
+    graph.add(out, x_ct)
 }
 
 /// Weight handles for one `TransformerEncoderLayer` (`MultiHeadAttention` +
@@ -518,7 +488,6 @@ pub(super) fn transformer_encoder_layer_ct<'a>(
     eps: f32,
     w: &TransformerEncoderLayerWeights<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("transformer_encoder_layer_ct");
     let head_dim = hidden / heads;
 
     let q = linear_ct(graph, w.q_w, w.q_b, x_ct)?;
@@ -564,12 +533,10 @@ pub(super) fn transformer_encoder_layer_ct<'a>(
         map_e,
     )?;
 
-    let k_h_cont = graph.cont(k_h).map_err(m)?;
-    let scores = graph.mul_mat(k_h_cont, q_h).map_err(m)?;
-    let scores = graph
-        .scale(scores, 1.0 / (head_dim as f32).sqrt())
-        .map_err(m)?;
-    let scores = graph.soft_max(scores).map_err(m)?;
+    let k_h_cont = graph.cont(k_h)?;
+    let scores = graph.mul_mat(k_h_cont, q_h)?;
+    let scores = graph.scale(scores, 1.0 / (head_dim as f32).sqrt())?;
+    let scores = graph.soft_max(scores)?;
 
     let context = attention_context_from_probs(
         graph,
@@ -588,7 +555,7 @@ pub(super) fn transformer_encoder_layer_ct<'a>(
     )?;
     let attn_out = linear_ct(graph, w.out_w, w.out_b, context)?;
 
-    let x1 = graph.add(x_ct, attn_out).map_err(m)?;
+    let x1 = graph.add(x_ct, attn_out)?;
     let x1n = apply_affine_layer_norm(
         graph,
         x1,
@@ -647,14 +614,13 @@ pub(super) fn nearest_upsample_time<'a>(
     t_reduced: usize,
     cf: usize,
 ) -> OpResult<'a> {
-    let m = map_err("nearest_upsample_time");
     if stt == 1 {
         return Ok(x_tc);
     }
-    let x4d = graph.reshape_4d(x_tc, 1, t_reduced, cf, 1).map_err(m)?;
-    let rep = graph.repeat_4d(x4d, stt, t_reduced, cf, 1).map_err(m)?;
-    let reshaped = graph.reshape_2d(rep, stt * t_reduced, cf).map_err(m)?;
-    graph.cont(reshaped).map_err(m)
+    let x4d = graph.reshape_4d(x_tc, 1, t_reduced, cf, 1)?;
+    let rep = graph.repeat_4d(x4d, stt, t_reduced, cf, 1)?;
+    let reshaped = graph.reshape_2d(rep, stt * t_reduced, cf)?;
+    graph.cont(reshaped)
 }
 
 /// `weigth1d(N,C=AGG_CHANNELS)`: a learned softmax-weighted sum of `N`
@@ -695,14 +661,13 @@ pub(super) fn weigth1d_apply<'a>(
     xs: &[GgmlCpuTensor<'a>],
     weights: &[GgmlCpuTensor<'a>],
 ) -> OpResult<'a> {
-    let m = map_err("weigth1d_apply");
     assert_eq!(xs.len(), weights.len());
     let mut acc: Option<GgmlCpuTensor<'a>> = None;
     for (x, w) in xs.iter().zip(weights.iter()) {
-        let weighted = graph.mul(*x, *w).map_err(m)?;
+        let weighted = graph.mul(*x, *w)?;
         acc = Some(match acc {
             None => weighted,
-            Some(prev) => graph.add(prev, weighted).map_err(m)?,
+            Some(prev) => graph.add(prev, weighted)?,
         });
     }
     Ok(acc.expect("weigth1d_apply needs at least one input"))
@@ -740,77 +705,62 @@ pub(super) fn astp_pool<'a>(
     linear2_w: GgmlCpuTensor<'a>,
     linear2_b: GgmlCpuTensor<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("astp_pool");
     // See `to1d`'s identical defensive `cont()`: `x_tc` (`pre_pool_flat`) may
     // itself be an independently `set_output`-marked tap, and `transpose` is
     // a view op.
-    let x_tc = graph.cont(x_tc).map_err(m)?;
-    let x_ct = graph.cont(graph.transpose(x_tc).map_err(m)?).map_err(m)?; // [CF,T]
+    let x_tc = graph.cont(x_tc)?;
+    let x_ct = graph.cont(graph.transpose(x_tc)?)?; // [CF,T]
 
     // Per-channel mean/std over T: transpose to bring T to ne0 so
     // sum_rows/mean_rows (which reduce ne0) act over time.
-    let x_time_major = graph.cont(graph.transpose(x_ct).map_err(m)?).map_err(m)?; // [T,CF]
-    let mean_row = graph.mean_rows(x_time_major).map_err(m)?; // [1,CF]
-    let sq = graph.sqr(x_time_major).map_err(m)?;
-    let mean_sq_row = graph.mean_rows(sq).map_err(m)?; // [1,CF]
-    let mean_ct = graph
-        .cont(graph.transpose(mean_row).map_err(m)?)
-        .map_err(m)?; // [CF,1]
-    let mean_sq_ct = graph
-        .cont(graph.transpose(mean_sq_row).map_err(m)?)
-        .map_err(m)?; // [CF,1]
-    let mean_sq_of_mean = graph.sqr(mean_ct).map_err(m)?;
-    let var_ct = graph.sub(mean_sq_ct, mean_sq_of_mean).map_err(m)?;
-    let var_eps_ct = graph.add(var_ct, eps_1e7).map_err(m)?; // context_std: +eps (no clamp).
-    let std_ct = graph.sqrt(var_eps_ct).map_err(m)?;
+    let x_time_major = graph.cont(graph.transpose(x_ct)?)?; // [T,CF]
+    let mean_row = graph.mean_rows(x_time_major)?; // [1,CF]
+    let sq = graph.sqr(x_time_major)?;
+    let mean_sq_row = graph.mean_rows(sq)?; // [1,CF]
+    let mean_ct = graph.cont(graph.transpose(mean_row)?)?; // [CF,1]
+    let mean_sq_ct = graph.cont(graph.transpose(mean_sq_row)?)?; // [CF,1]
+    let mean_sq_of_mean = graph.sqr(mean_ct)?;
+    let var_ct = graph.sub(mean_sq_ct, mean_sq_of_mean)?;
+    let var_eps_ct = graph.add(var_ct, eps_1e7)?; // context_std: +eps (no clamp).
+    let std_ct = graph.sqrt(var_eps_ct)?;
 
     // Broadcast [CF,1] over T via repeat to [CF,T].
-    let mean_bc = graph.repeat_4d(mean_ct, cf, t, 1, 1).map_err(m)?;
-    let std_bc = graph.repeat_4d(std_ct, cf, t, 1, 1).map_err(m)?;
+    let mean_bc = graph.repeat_4d(mean_ct, cf, t, 1, 1)?;
+    let std_bc = graph.repeat_4d(std_ct, cf, t, 1, 1)?;
 
-    let cat1 = graph.concat(x_ct, mean_bc, 0).map_err(m)?;
-    let x_in = graph.concat(cat1, std_bc, 0).map_err(m)?; // [3*CF, T]
+    let cat1 = graph.concat(x_ct, mean_bc, 0)?;
+    let x_in = graph.concat(cat1, std_bc, 0)?; // [3*CF, T]
 
     let hidden = linear_ct(graph, linear1_w, linear1_b, x_in)?;
-    let hidden = graph.tanh(hidden).map_err(m)?;
+    let hidden = graph.tanh(hidden)?;
     let scores = linear_ct(graph, linear2_w, linear2_b, hidden)?; // [CF,T]
 
     // softmax over T (dim=2 in torch, i.e. per-channel softmax across time):
     // transpose so T is ne0, softmax (reduces ne0), transpose back.
-    let scores_tmajor = graph.cont(graph.transpose(scores).map_err(m)?).map_err(m)?; // [T,CF]
-    let alpha_tmajor = graph.soft_max(scores_tmajor).map_err(m)?;
-    let alpha = graph
-        .cont(graph.transpose(alpha_tmajor).map_err(m)?)
-        .map_err(m)?; // [CF,T]
+    let scores_tmajor = graph.cont(graph.transpose(scores)?)?; // [T,CF]
+    let alpha_tmajor = graph.soft_max(scores_tmajor)?;
+    let alpha = graph.cont(graph.transpose(alpha_tmajor)?)?; // [CF,T]
 
-    let weighted = graph.mul(alpha, x_ct).map_err(m)?;
-    let weighted_tmajor = graph
-        .cont(graph.transpose(weighted).map_err(m)?)
-        .map_err(m)?;
-    let mean_pooled_row = graph.sum_rows(weighted_tmajor).map_err(m)?; // [1,CF]
-    let mean_pooled = graph
-        .cont(graph.transpose(mean_pooled_row).map_err(m)?)
-        .map_err(m)?; // [CF,1]
+    let weighted = graph.mul(alpha, x_ct)?;
+    let weighted_tmajor = graph.cont(graph.transpose(weighted)?)?;
+    let mean_pooled_row = graph.sum_rows(weighted_tmajor)?; // [1,CF]
+    let mean_pooled = graph.cont(graph.transpose(mean_pooled_row)?)?; // [CF,1]
 
-    let x_sq = graph.sqr(x_ct).map_err(m)?;
-    let weighted_sq = graph.mul(alpha, x_sq).map_err(m)?;
-    let weighted_sq_tmajor = graph
-        .cont(graph.transpose(weighted_sq).map_err(m)?)
-        .map_err(m)?;
-    let mean_sq_pooled_row = graph.sum_rows(weighted_sq_tmajor).map_err(m)?;
-    let mean_sq_pooled = graph
-        .cont(graph.transpose(mean_sq_pooled_row).map_err(m)?)
-        .map_err(m)?; // [CF,1]
+    let x_sq = graph.sqr(x_ct)?;
+    let weighted_sq = graph.mul(alpha, x_sq)?;
+    let weighted_sq_tmajor = graph.cont(graph.transpose(weighted_sq)?)?;
+    let mean_sq_pooled_row = graph.sum_rows(weighted_sq_tmajor)?;
+    let mean_sq_pooled = graph.cont(graph.transpose(mean_sq_pooled_row)?)?; // [CF,1]
 
-    let mean_pooled_sq = graph.sqr(mean_pooled).map_err(m)?;
-    let var_pooled = graph.sub(mean_sq_pooled, mean_pooled_sq).map_err(m)?;
+    let mean_pooled_sq = graph.sqr(mean_pooled)?;
+    let var_pooled = graph.sub(mean_sq_pooled, mean_pooled_sq)?;
     // torch: `var.clamp(min=1e-7)` == `relu(var - eps) + eps`.
-    let var_shifted = graph.sub(var_pooled, eps_1e7).map_err(m)?;
-    let var_shifted = graph.relu(var_shifted).map_err(m)?;
-    let var_clamped = graph.add(var_shifted, eps_1e7).map_err(m)?;
-    let std_pooled = graph.sqrt(var_clamped).map_err(m)?; // [CF,1]
+    let var_shifted = graph.sub(var_pooled, eps_1e7)?;
+    let var_shifted = graph.relu(var_shifted)?;
+    let var_clamped = graph.add(var_shifted, eps_1e7)?;
+    let std_pooled = graph.sqrt(var_clamped)?; // [CF,1]
 
-    let mean_flat = graph.reshape_1d(mean_pooled, cf).map_err(m)?;
-    let std_flat = graph.reshape_1d(std_pooled, cf).map_err(m)?;
-    graph.concat(mean_flat, std_flat, 0).map_err(m)
+    let mean_flat = graph.reshape_1d(mean_pooled, cf)?;
+    let std_flat = graph.reshape_1d(std_pooled, cf)?;
+    graph.concat(mean_flat, std_flat, 0)
 }

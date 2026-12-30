@@ -8,11 +8,7 @@ use crate::ggml_runtime::{GgmlCpuGraphBuilder, GgmlCpuGraphError, GgmlCpuTensor}
 
 pub(super) type OpResult<'a> = Result<GgmlCpuTensor<'a>, GgmlCpuGraphError>;
 
-fn map_err(_stage: &'static str) -> impl Fn(GgmlCpuGraphError) -> GgmlCpuGraphError + Copy {
-    |source| source
-}
-
-pub(super) use super::super::ggml_affine::{apply_channel_affine_2d, batchnorm_affine};
+pub(super) use super::super::ggml_affine::apply_channel_affine_2d;
 
 pub(super) fn conv2d<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
@@ -21,9 +17,7 @@ pub(super) fn conv2d<'a>(
     stride: usize,
     padding: usize,
 ) -> OpResult<'a> {
-    graph
-        .conv_2d(kernel, x2d, stride, stride, padding, padding, 1, 1)
-        .map_err(map_err("conv2d"))
+    graph.conv_2d(kernel, x2d, stride, stride, padding, padding, 1, 1)
 }
 
 pub(super) fn conv_bn<'a>(
@@ -37,14 +31,9 @@ pub(super) fn conv_bn<'a>(
     shift: GgmlCpuTensor<'a>,
     relu: bool,
 ) -> OpResult<'a> {
-    let m = map_err("conv_bn");
     let conv = conv2d(graph, kernel, x2d, stride, padding)?;
     let out = apply_channel_affine_2d(graph, conv, c_out, scale, shift)?;
-    if relu {
-        graph.relu(out).map_err(m)
-    } else {
-        Ok(out)
-    }
+    if relu { graph.relu(out) } else { Ok(out) }
 }
 
 pub(super) struct BasicBlockWeights<'a> {
@@ -66,7 +55,6 @@ pub(super) fn basic_block<'a>(
     stride: usize,
     w: &BasicBlockWeights<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("basic_block");
     let out = conv_bn(
         graph,
         w.conv1,
@@ -95,8 +83,8 @@ pub(super) fn basic_block<'a>(
         }
         _ => x2d,
     };
-    let added = graph.add(out, shortcut).map_err(m)?;
-    graph.relu(added).map_err(m)
+    let added = graph.add(out, shortcut)?;
+    graph.relu(added)
 }
 
 pub(super) struct BottleneckWeights<'a> {
@@ -122,7 +110,6 @@ pub(super) fn bottleneck_block<'a>(
     stride: usize,
     w: &BottleneckWeights<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("bottleneck_block");
     let out = conv_bn(
         graph,
         w.conv1,
@@ -162,8 +149,8 @@ pub(super) fn bottleneck_block<'a>(
         }
         _ => x2d,
     };
-    let added = graph.add(out, shortcut).map_err(m)?;
-    graph.relu(added).map_err(m)
+    let added = graph.add(out, shortcut)?;
+    graph.relu(added)
 }
 
 /// Flatten `[C, F, T']` as torch `reshape(C*F, T')`: ggml `ne=[T, F, C, 1]`
@@ -175,11 +162,10 @@ pub(super) fn flatten_cft<'a>(
     f: usize,
     t: usize,
 ) -> OpResult<'a> {
-    let m = map_err("flatten_cft");
-    let x2d = graph.cont(x2d).map_err(m)?;
-    let merged = graph.reshape_3d(x2d, t, f * c, 1).map_err(m)?;
-    let flat = graph.reshape_2d(merged, t, f * c).map_err(m)?;
-    graph.cont(flat).map_err(m)
+    let x2d = graph.cont(x2d)?;
+    let merged = graph.reshape_3d(x2d, t, f * c, 1)?;
+    let flat = graph.reshape_2d(merged, t, f * c)?;
+    graph.cont(flat)
 }
 
 /// Official TSTP: `cat(mean, sqrt(unbiased_var + 1e-7))` over time (`ne0`).
@@ -190,22 +176,19 @@ pub(super) fn tstp<'a>(
     cf: usize,
     eps_1e7: GgmlCpuTensor<'a>,
 ) -> OpResult<'a> {
-    let m = map_err("tstp");
-    let x_tc = graph.cont(x_tc).map_err(m)?;
-    let mean_row = graph.mean_rows(x_tc).map_err(m)?;
-    let mean_bc = graph.repeat_4d(mean_row, t, cf, 1, 1).map_err(m)?;
-    let mean_bc = graph
-        .reshape_2d(graph.cont(mean_bc).map_err(m)?, t, cf)
-        .map_err(m)?;
-    let centered = graph.sub(x_tc, mean_bc).map_err(m)?;
-    let sq = graph.sqr(centered).map_err(m)?;
-    let sum_sq = graph.sum_rows(sq).map_err(m)?;
-    let var = graph.scale(sum_sq, 1.0 / ((t - 1) as f32)).map_err(m)?;
-    let var_eps = graph.add(var, eps_1e7).map_err(m)?;
-    let std_row = graph.sqrt(var_eps).map_err(m)?;
-    let mean_flat = graph.reshape_1d(mean_row, cf).map_err(m)?;
-    let std_flat = graph.reshape_1d(std_row, cf).map_err(m)?;
-    graph.concat(mean_flat, std_flat, 0).map_err(m)
+    let x_tc = graph.cont(x_tc)?;
+    let mean_row = graph.mean_rows(x_tc)?;
+    let mean_bc = graph.repeat_4d(mean_row, t, cf, 1, 1)?;
+    let mean_bc = graph.reshape_2d(graph.cont(mean_bc)?, t, cf)?;
+    let centered = graph.sub(x_tc, mean_bc)?;
+    let sq = graph.sqr(centered)?;
+    let sum_sq = graph.sum_rows(sq)?;
+    let var = graph.scale(sum_sq, 1.0 / ((t - 1) as f32))?;
+    let var_eps = graph.add(var, eps_1e7)?;
+    let std_row = graph.sqrt(var_eps)?;
+    let mean_flat = graph.reshape_1d(mean_row, cf)?;
+    let std_flat = graph.reshape_1d(std_row, cf)?;
+    graph.concat(mean_flat, std_flat, 0)
 }
 
 pub(super) fn linear_1d<'a>(
@@ -216,11 +199,10 @@ pub(super) fn linear_1d<'a>(
     in_dim: usize,
     out_dim: usize,
 ) -> OpResult<'a> {
-    let m = map_err("linear_1d");
-    let x2 = graph.reshape_2d(x, in_dim, 1).map_err(m)?;
-    let projected = graph.mul_mat(weight, x2).map_err(m)?;
-    let biased = graph.add(projected, bias).map_err(m)?;
-    graph.reshape_1d(biased, out_dim).map_err(m)
+    let x2 = graph.reshape_2d(x, in_dim, 1)?;
+    let projected = graph.mul_mat(weight, x2)?;
+    let biased = graph.add(projected, bias)?;
+    graph.reshape_1d(biased, out_dim)
 }
 
 #[cfg(test)]

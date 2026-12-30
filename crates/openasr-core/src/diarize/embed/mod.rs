@@ -6,6 +6,7 @@
 //! `.oasr` pack and are not vendored. When the selected pack is missing,
 //! diarization and Voice ID fail closed.
 
+mod common;
 mod ggml_affine;
 mod pack;
 mod policy_family;
