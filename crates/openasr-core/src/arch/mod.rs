@@ -9,10 +9,7 @@ use crate::device::{
     execution_policy::{AcceleratedPlacementCapabilities, ExecutionCapabilities},
     execution_route::ExecutionProvider,
 };
-use crate::ggml_runtime::{
-    AutoGpuPolicy, GgmlCpuGraphBackend, RequestBackendPreference,
-    exact_discrete_gpu_unified_owner_is_proven,
-};
+use crate::ggml_runtime::AutoGpuPolicy;
 use crate::models::decode_policy_component_registry::{
     self as decode_policy, BuiltinDecodePolicyComponentDescriptor,
 };
@@ -104,18 +101,6 @@ const DOLPHIN_EXECUTION_CAPABILITIES: ExecutionCapabilities = ExecutionCapabilit
     );
 
 const FIRERED_LLM_EXECUTION_CAPABILITIES: ExecutionCapabilities = CPU_AND_FULL_DEVICE_EXECUTION;
-
-pub(crate) fn firered_llm_unified_runtime_enabled(
-    allow_unified_runtime: bool,
-    backend: GgmlCpuGraphBackend,
-    backend_preference: Option<&RequestBackendPreference>,
-    placement: Option<crate::device::execution_policy::ExecutionPlacement>,
-) -> bool {
-    allow_unified_runtime
-        && backend == GgmlCpuGraphBackend::Gpu
-        && placement == Some(crate::device::execution_policy::ExecutionPlacement::FullDevice)
-        && exact_discrete_gpu_unified_owner_is_proven(backend_preference)
-}
 
 pub const COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID: &str = "cohere-transcribe-conformer-transformer";
 pub const COHERE_TRANSCRIBE_GGML_ADAPTER_ID: &str = "ggml-family-cohere-transcribe-runtime-v1";

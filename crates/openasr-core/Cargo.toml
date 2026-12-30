@@ -31,9 +31,6 @@ testing = []
 ## Local-only backend-pack override. Production artifacts never enable this;
 ## release CI rejects it and runtime otherwise does not read override env vars.
 backend-plugin-development = []
-## One-cycle R1 rollback artifact only. Neutral Desktop/CLI release jobs must
-## reject this feature; it exists solely in the dedicated legacy sidecar leg.
-legacy-windows-static-sidecar = []
 ## Cross-crate ts-rs TS-binding codegen switch for the HTTP capability/device
 ## types this crate shares with openasr-server's `/v1/capabilities` and
 ## `/v1/devices` responses (`BackendKind`, `LanguageCapability`,

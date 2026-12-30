@@ -33,4 +33,4 @@ Verify the [pack](docs/format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The 
 
 The frontend converts audio into features. Families compose [shared neural blocks](crates/openasr-core/src/nn/) for attention, convolution, normalization and feed-forward layers. The ggml runtime schedules the graph on the selected device. Shared decode drivers turn its outputs into tokens and handle cancellation. A failed stage returns a typed error, never a fabricated transcript or an implicit remote retry.
 
-For changes, start with [model onboarding](docs/MODEL_ONBOARDING.md), [GPU plugins](docs/GPU_PLUGIN_BUILD.md) or [contributor checks](CONTRIBUTING.md).
+For changes, start with [model onboarding](docs/MODEL_ONBOARDING.md), [GPU plugins](RELEASING.md#windows-gpu-plugins) or [contributor checks](CONTRIBUTING.md).

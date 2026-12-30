@@ -10,8 +10,6 @@ use crate::models::graph_runtime_config::{
 
 const OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU: &str =
     "OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU";
-const OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_METAL: &str =
-    "OPENASR_WHISPER_GGML_ENABLE_ENCODER_PRELUDE_METAL";
 const OPENASR_WHISPER_ENABLE_DECODER_GPU: &str = "OPENASR_WHISPER_ENABLE_DECODER_GPU";
 const OPENASR_WHISPER_USE_DECODER_SCHEDULER: &str = "OPENASR_WHISPER_GGML_USE_DECODER_SCHEDULER";
 
@@ -172,12 +170,6 @@ fn whisper_encoder_prelude_gpu_enabled(backend: GgmlCpuGraphBackend) -> bool {
         return true;
     }
     let gpu_raw = std::env::var(OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU).ok();
-    if backend == GgmlCpuGraphBackend::Metal {
-        let legacy = std::env::var(OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_METAL).ok();
-        if legacy.is_some() {
-            return crate::ggml_runtime::env_toggle_with_raw(None, legacy.as_deref(), false);
-        }
-    }
     crate::ggml_runtime::env_toggle_with_raw(None, gpu_raw.as_deref(), true)
 }
 
@@ -288,7 +280,29 @@ mod tests {
     }
 
     #[test]
-    fn prelude_defaults_metal_runtime_to_cpu_backend() {
+    fn prelude_uses_only_the_gpu_toggle_on_metal() {
+        let gpu = OPENASR_WHISPER_ENABLE_ENCODER_PRELUDE_GPU;
+        let retired = "OPENASR_WHISPER_GGML_ENABLE_ENCODER_PRELUDE_METAL";
+        for (value, old, expected) in [
+            (None, None, true),
+            (None, Some("0"), true),
+            (Some("0"), Some("1"), false),
+            (Some("1"), Some("0"), true),
+        ] {
+            crate::test_process_env::with_test_process_env(
+                [(gpu, value.map(Into::into)), (retired, old.map(Into::into))],
+                || {
+                    assert_eq!(
+                        whisper_encoder_prelude_gpu_enabled(GgmlCpuGraphBackend::Metal),
+                        expected
+                    );
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn prelude_disable_routes_metal_to_cpu() {
         let config = whisper_encoder_prelude_graph_config_with_overrides(
             GgmlCpuGraphConfig {
                 backend: GgmlCpuGraphBackend::Metal,
@@ -319,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn prelude_defaults_gpu_runtime_to_cpu_backend() {
+    fn prelude_disable_routes_gpu_to_cpu() {
         let config = whisper_encoder_prelude_graph_config_with_overrides(
             GgmlCpuGraphConfig {
                 backend: GgmlCpuGraphBackend::Gpu,

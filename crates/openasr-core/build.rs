@@ -103,30 +103,21 @@ fn main() {
     // GPU exe) — it dlopens a second copy of ggml core into the process and
     // `ggml.cpp:22 GGML_ASSERT(prev != ggml_uncaught_exception)` fastfails
     // (0xc0000409). Non-Windows GPU-feature builds remain platform-static;
-    // Windows GPU features stage optional modules unless the explicit legacy
-    // sidecar feature is selected.
+    // Windows x64 GPU features stage optional modules for the neutral host.
     // GGML_CPU_ALL_VARIANTS requires GGML_NATIVE=OFF (CMake FATAL_ERROR otherwise),
     // and a portable base must not bake the build host's ISA anyway.
-    // Windows defaults to one neutral ggml host. During the single published
-    // migration cycle only, a dedicated release leg may compile the old
-    // whole-sidecar topology through an auditable Cargo feature. An ambient
-    // environment variable can never change a production host's topology.
-    let legacy_static_windows =
-        is_windows && env::var_os("CARGO_FEATURE_LEGACY_WINDOWS_STATIC_SIDECAR").is_some();
     // The published Windows arm64 leg is CPU-only. There is no arm64 Vulkan
     // rescue module or optional-GPU pack contract yet, so building the x64
     // neutral plugin topology for that cross target would both require the
     // wrong SDK import library and misstate the released capability.
-    let use_backend_dl = is_windows && !is_windows_arm64 && !legacy_static_windows;
+    let use_backend_dl = is_windows && !is_windows_arm64;
     // CPU is the only installer-owned LKG. Vulkan is compiled only by its
     // optional-provider release leg; the neutral host must not register GPU
     // code that can bypass signed activation.
     let build_vulkan = feat_vulkan;
     println!(
         "cargo:rustc-env=OPENASR_WINDOWS_GGML_TOPOLOGY={}",
-        if legacy_static_windows {
-            "legacy-static-sidecar"
-        } else if is_windows && !is_windows_arm64 {
+        if use_backend_dl {
             "neutral-backend-dl"
         } else {
             "platform-static"
