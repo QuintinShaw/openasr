@@ -6,9 +6,11 @@
 //! decoder) before it can be admitted.
 
 use crate::GgufTensorIndex;
+use crate::models::oasr_metadata::{
+    required_u32_scalar as u32_key, required_usize_scalar as usize_key,
+};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
-    validate_bounded_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, validate_bounded_usize, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, TensorReadGuard, render_shape,
@@ -131,17 +133,14 @@ pub(crate) struct FunasrNanoDecoderMetadata {
 pub(crate) fn parse_funasr_nano_encoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FunasrNanoEncoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(ENC_N_LAYERS_KEY)?;
-    let tp_blocks = usize_key(ENC_TP_BLOCKS_KEY)?;
-    let d_model = usize_key(ENC_D_MODEL_KEY)?;
-    let n_heads = usize_key(ENC_N_HEADS_KEY)?;
-    let head_dim = usize_key(ENC_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(ENC_FFN_DIM_KEY)?;
-    let fsmn_kernel = usize_key(ENC_FSMN_KERNEL_KEY)?;
-    let feature_dim = usize_key(ENC_FEATURE_DIM_KEY)?;
+    let n_layers = usize_key(metadata, ENC_N_LAYERS_KEY)?;
+    let tp_blocks = usize_key(metadata, ENC_TP_BLOCKS_KEY)?;
+    let d_model = usize_key(metadata, ENC_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, ENC_N_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, ENC_HEAD_DIM_KEY)?;
+    let ffn_dim = usize_key(metadata, ENC_FFN_DIM_KEY)?;
+    let fsmn_kernel = usize_key(metadata, ENC_FSMN_KERNEL_KEY)?;
+    let feature_dim = usize_key(metadata, ENC_FEATURE_DIM_KEY)?;
     for (key, value) in [
         (ENC_N_LAYERS_KEY, n_layers),
         (ENC_TP_BLOCKS_KEY, tp_blocks),
@@ -201,13 +200,10 @@ pub(crate) fn parse_funasr_nano_encoder_metadata<M: ScalarMetadataView>(
 pub(crate) fn parse_funasr_nano_adapter_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FunasrNanoAdapterMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(ADP_N_LAYERS_KEY)?;
-    let n_heads = usize_key(ADP_N_HEADS_KEY)?;
-    let encoder_dim = usize_key(ADP_ENCODER_DIM_KEY)?;
-    let llm_dim = usize_key(ADP_LLM_DIM_KEY)?;
+    let n_layers = usize_key(metadata, ADP_N_LAYERS_KEY)?;
+    let n_heads = usize_key(metadata, ADP_N_HEADS_KEY)?;
+    let encoder_dim = usize_key(metadata, ADP_ENCODER_DIM_KEY)?;
+    let llm_dim = usize_key(metadata, ADP_LLM_DIM_KEY)?;
     for (key, value) in [
         (ADP_N_LAYERS_KEY, n_layers),
         (ADP_N_HEADS_KEY, n_heads),
@@ -280,23 +276,17 @@ pub(crate) fn funasr_nano_adaptor_ffn_intermediate(llm_dim: usize) -> Option<usi
 pub(crate) fn parse_funasr_nano_decoder_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FunasrNanoDecoderMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
-    let n_layers = usize_key(LLM_N_LAYERS_KEY)?;
-    let d_model = usize_key(LLM_D_MODEL_KEY)?;
-    let n_heads = usize_key(LLM_N_HEADS_KEY)?;
-    let n_kv_heads = usize_key(LLM_N_KV_HEADS_KEY)?;
-    let head_dim = usize_key(LLM_HEAD_DIM_KEY)?;
-    let ffn_dim = usize_key(LLM_FFN_DIM_KEY)?;
-    let vocab_size = usize_key(LLM_VOCAB_SIZE_KEY)?;
-    let max_positions = usize_key(LLM_MAX_POSITIONS_KEY)?;
-    let chatml_im_start_token_id = u32_key(LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
-    let chatml_im_end_token_id = u32_key(LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
-    let endoftext_token_id = u32_key(LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
+    let n_layers = usize_key(metadata, LLM_N_LAYERS_KEY)?;
+    let d_model = usize_key(metadata, LLM_D_MODEL_KEY)?;
+    let n_heads = usize_key(metadata, LLM_N_HEADS_KEY)?;
+    let n_kv_heads = usize_key(metadata, LLM_N_KV_HEADS_KEY)?;
+    let head_dim = usize_key(metadata, LLM_HEAD_DIM_KEY)?;
+    let ffn_dim = usize_key(metadata, LLM_FFN_DIM_KEY)?;
+    let vocab_size = usize_key(metadata, LLM_VOCAB_SIZE_KEY)?;
+    let max_positions = usize_key(metadata, LLM_MAX_POSITIONS_KEY)?;
+    let chatml_im_start_token_id = u32_key(metadata, LLM_CHATML_IM_START_TOKEN_ID_KEY)?;
+    let chatml_im_end_token_id = u32_key(metadata, LLM_CHATML_IM_END_TOKEN_ID_KEY)?;
+    let endoftext_token_id = u32_key(metadata, LLM_ENDOFTEXT_TOKEN_ID_KEY)?;
 
     for (key, value) in [
         (LLM_N_LAYERS_KEY, n_layers),

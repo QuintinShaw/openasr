@@ -34,18 +34,16 @@ use serde::Deserialize;
 
 use crate::VerifiedPack;
 use crate::arch::FUNASR_NANO_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, decode_safetensors_payload_as_f16_bits,
-    decode_safetensors_payload_as_f32, encode_f16_bits_le, load_gpt2_bpe_merges,
+    decode_safetensors_payload_as_f32, encode_f16_bits_le, f32_tensor, load_gpt2_bpe_merges,
     load_gpt2_bpe_vocab_tokens, pad_gpt2_bpe_vocab_tokens, read_source_json_file, validate_error,
     validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
-    OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY,
-    TOKENIZER_GGML_TOKENS_KEY,
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY,
+    TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY, encode_import_tensor,
 };
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
@@ -167,20 +165,13 @@ pub fn convert_local_funasr_nano_source_to_runtime_pack(
     let tensors = build_funasr_nano_runtime_tensors(&safetensors, request.quantization)?;
     let metadata = funasr_nano_runtime_gguf_metadata(&meta, request, &tokens, &merges);
 
-    let verified = OasrPackWriter::write(
+    let (verified, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(FUNASR_NANO_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "funasr-nano OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "funasr-nano OASR",
+    )?;
     Ok(FunasrNanoImportResult {
         output_path: request.output_root.clone(),
         verified_pack: verified,
@@ -509,16 +500,7 @@ fn build_funasr_nano_runtime_tensors(
         let write_tensor = match storage {
             FunasrNanoTensorStorage::F32 => {
                 let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let mut bytes = Vec::with_capacity(values.len() * 4);
-                for value in values {
-                    bytes.extend_from_slice(&value.to_le_bytes());
-                }
-                GgufWriteTensor {
-                    name: tensor.name.clone(),
-                    dims,
-                    tensor_type: GgufWriteTensorType::F32,
-                    data: bytes,
-                }
+                f32_tensor(&tensor.name, dims, &values)
             }
             FunasrNanoTensorStorage::F16 => {
                 let bits =
@@ -532,19 +514,14 @@ fn build_funasr_nano_runtime_tensors(
             }
             FunasrNanoTensorStorage::Quantized(qtype) => {
                 let values = decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                let quantized =
-                    quantize_f32_to_ggml_tensor_data(qtype, &dims, &values).map_err(|error| {
-                        validate_error(format!(
-                            "funasr-nano quantization failed for '{}' ({qtype:?}): {error}",
-                            tensor.name
-                        ))
-                    })?;
-                GgufWriteTensor {
-                    name: tensor.name.clone(),
+                encode_import_tensor(
+                    "funasr-nano",
+                    tensor.name.clone(),
                     dims,
-                    tensor_type: qtype,
-                    data: quantized,
-                }
+                    &values,
+                    Some(qtype),
+                    false,
+                )?
             }
         };
         out.push(write_tensor);
@@ -558,13 +535,7 @@ fn build_funasr_nano_runtime_tensors(
 /// `[D, 1, K]` -> `[K, 1, D]`) reverse their extents the same way, matching
 /// the encoder graph's `reshape_4d(K, 1, 1, D)` read. 1-D tensors keep theirs.
 fn ggml_dims_for_pack(shape: &[u64]) -> Vec<u64> {
-    if shape.len() >= 2 {
-        let mut dims = shape.to_vec();
-        dims.reverse();
-        dims
-    } else {
-        shape.to_vec()
-    }
+    shape.iter().rev().copied().collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,58 +577,41 @@ fn funasr_nano_runtime_gguf_metadata(
     let enc = &meta.enc;
     let adp = &meta.adp;
     let llm = &meta.llm;
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-
-    put_str(OPENASR_MODEL_ID_KEY, &request.model_id);
-    put_str(TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_MODEL_VALUE_GPT2);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-
-    put_u32("funasr.enc.n_layers", enc.n_layers as u32);
-    put_u32("funasr.enc.tp_blocks", enc.tp_blocks as u32);
-    put_u32("funasr.enc.d_model", enc.d_model as u32);
-    put_u32("funasr.enc.n_heads", enc.n_heads as u32);
-    put_u32("funasr.enc.head_dim", enc.head_dim as u32);
-    put_u32("funasr.enc.ffn_dim", enc.ffn_dim as u32);
-    put_u32("funasr.enc.fsmn_kernel", enc.fsmn_kernel as u32);
-    put_u32("funasr.enc.feature_dim", enc.feature_dim as u32);
-    put_u32("funasr.adp.n_layers", adp.n_layers as u32);
-    put_u32("funasr.adp.n_heads", adp.n_heads as u32);
-    put_u32("funasr.adp.encoder_dim", adp.encoder_dim as u32);
-    put_u32("funasr.adp.llm_dim", adp.llm_dim as u32);
-    put_u32("funasr.llm.n_layers", llm.n_layers as u32);
-    put_u32("funasr.llm.d_model", llm.d_model as u32);
-    put_u32("funasr.llm.n_heads", llm.n_heads as u32);
-    put_u32("funasr.llm.n_kv_heads", llm.n_kv_heads as u32);
-    put_u32("funasr.llm.head_dim", llm.head_dim as u32);
-    put_u32("funasr.llm.ffn_dim", llm.ffn_dim as u32);
-    put_u32("funasr.llm.vocab_size", llm.vocab_size as u32);
-    put_u32("funasr.llm.max_positions", llm.max_positions as u32);
-    put_u32(
-        "funasr.llm.chatml_im_start_token_id",
-        llm.chatml_im_start_token_id,
-    );
-    put_u32(
-        "funasr.llm.chatml_im_end_token_id",
-        llm.chatml_im_end_token_id,
-    );
-    put_u32("funasr.llm.endoftext_token_id", llm.endoftext_token_id);
-
-    metadata.insert(
-        TOKENIZER_GGML_TOKENS_KEY.to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata.insert(
-        TOKENIZER_GGML_MERGES_KEY.to_string(),
-        GgufWriteValue::StringArray(merges.to_vec()),
-    );
-
-    metadata
+    OasrMetadataBuilder::new()
+        .str(OPENASR_MODEL_ID_KEY, &request.model_id)
+        .str(TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_MODEL_VALUE_GPT2)
+        .u32("funasr.enc.n_layers", enc.n_layers as u32)
+        .u32("funasr.enc.tp_blocks", enc.tp_blocks as u32)
+        .u32("funasr.enc.d_model", enc.d_model as u32)
+        .u32("funasr.enc.n_heads", enc.n_heads as u32)
+        .u32("funasr.enc.head_dim", enc.head_dim as u32)
+        .u32("funasr.enc.ffn_dim", enc.ffn_dim as u32)
+        .u32("funasr.enc.fsmn_kernel", enc.fsmn_kernel as u32)
+        .u32("funasr.enc.feature_dim", enc.feature_dim as u32)
+        .u32("funasr.adp.n_layers", adp.n_layers as u32)
+        .u32("funasr.adp.n_heads", adp.n_heads as u32)
+        .u32("funasr.adp.encoder_dim", adp.encoder_dim as u32)
+        .u32("funasr.adp.llm_dim", adp.llm_dim as u32)
+        .u32("funasr.llm.n_layers", llm.n_layers as u32)
+        .u32("funasr.llm.d_model", llm.d_model as u32)
+        .u32("funasr.llm.n_heads", llm.n_heads as u32)
+        .u32("funasr.llm.n_kv_heads", llm.n_kv_heads as u32)
+        .u32("funasr.llm.head_dim", llm.head_dim as u32)
+        .u32("funasr.llm.ffn_dim", llm.ffn_dim as u32)
+        .u32("funasr.llm.vocab_size", llm.vocab_size as u32)
+        .u32("funasr.llm.max_positions", llm.max_positions as u32)
+        .u32(
+            "funasr.llm.chatml_im_start_token_id",
+            llm.chatml_im_start_token_id,
+        )
+        .u32(
+            "funasr.llm.chatml_im_end_token_id",
+            llm.chatml_im_end_token_id,
+        )
+        .u32("funasr.llm.endoftext_token_id", llm.endoftext_token_id)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .string_array(TOKENIZER_GGML_MERGES_KEY, merges)
+        .build_family_metadata()
 }
 
 #[cfg(test)]

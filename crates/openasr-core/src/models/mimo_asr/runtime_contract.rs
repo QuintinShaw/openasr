@@ -64,7 +64,11 @@ fn required_bool(metadata: &GgufMetadata, key: &'static str) -> Result<bool, Mim
         .ok_or(MimoMetadataError::MissingKey { key })
 }
 
-fn positive(value: usize, key: &'static str) -> Result<usize, MimoMetadataError> {
+fn required_positive_usize(
+    metadata: &GgufMetadata,
+    key: &'static str,
+) -> Result<usize, MimoMetadataError> {
+    let value = required_usize(metadata, key)?;
     if value == 0 {
         return Err(MimoMetadataError::InvalidValue {
             key,
@@ -138,38 +142,14 @@ pub(crate) struct MimoLlmMetadata {
 pub(crate) fn parse_mimo_llm_metadata(
     metadata: &GgufMetadata,
 ) -> Result<MimoLlmMetadata, MimoMetadataError> {
-    let n_layers = positive(
-        required_usize(metadata, "mimo.llm.block_count")?,
-        "mimo.llm.block_count",
-    )?;
-    let d_model = positive(
-        required_usize(metadata, "mimo.llm.embedding_length")?,
-        "mimo.llm.embedding_length",
-    )?;
-    let n_heads = positive(
-        required_usize(metadata, "mimo.llm.attention.head_count")?,
-        "mimo.llm.attention.head_count",
-    )?;
-    let n_kv_heads = positive(
-        required_usize(metadata, "mimo.llm.attention.head_count_kv")?,
-        "mimo.llm.attention.head_count_kv",
-    )?;
-    let head_dim = positive(
-        required_usize(metadata, "mimo.llm.attention.key_length")?,
-        "mimo.llm.attention.key_length",
-    )?;
-    let ffn_dim = positive(
-        required_usize(metadata, "mimo.llm.feed_forward_length")?,
-        "mimo.llm.feed_forward_length",
-    )?;
-    let vocab_size = positive(
-        required_usize(metadata, "mimo.llm.vocab_size")?,
-        "mimo.llm.vocab_size",
-    )?;
-    let max_positions = positive(
-        required_usize(metadata, "mimo.llm.context_length")?,
-        "mimo.llm.context_length",
-    )?;
+    let n_layers = required_positive_usize(metadata, "mimo.llm.block_count")?;
+    let d_model = required_positive_usize(metadata, "mimo.llm.embedding_length")?;
+    let n_heads = required_positive_usize(metadata, "mimo.llm.attention.head_count")?;
+    let n_kv_heads = required_positive_usize(metadata, "mimo.llm.attention.head_count_kv")?;
+    let head_dim = required_positive_usize(metadata, "mimo.llm.attention.key_length")?;
+    let ffn_dim = required_positive_usize(metadata, "mimo.llm.feed_forward_length")?;
+    let vocab_size = required_positive_usize(metadata, "mimo.llm.vocab_size")?;
+    let max_positions = required_positive_usize(metadata, "mimo.llm.context_length")?;
     let rms_norm_epsilon = required_f32(metadata, "mimo.llm.attention.layer_norm_rms_epsilon")?;
     let rope_theta = required_f32(metadata, "mimo.llm.rope.freq_base")?;
     let qkv_bias = required_bool(metadata, "mimo.llm.attention.qkv_bias")?;
@@ -265,26 +245,11 @@ pub(crate) struct MimoInlocalMetadata {
 pub(crate) fn parse_mimo_inlocal_metadata(
     metadata: &GgufMetadata,
 ) -> Result<MimoInlocalMetadata, MimoMetadataError> {
-    let n_layers = positive(
-        required_usize(metadata, "mimo.inlocal.block_count")?,
-        "mimo.inlocal.block_count",
-    )?;
-    let d_model = positive(
-        required_usize(metadata, "mimo.inlocal.embedding_length")?,
-        "mimo.inlocal.embedding_length",
-    )?;
-    let n_heads = positive(
-        required_usize(metadata, "mimo.inlocal.attention.head_count")?,
-        "mimo.inlocal.attention.head_count",
-    )?;
-    let head_dim = positive(
-        required_usize(metadata, "mimo.inlocal.attention.head_dim")?,
-        "mimo.inlocal.attention.head_dim",
-    )?;
-    let ffn_dim = positive(
-        required_usize(metadata, "mimo.inlocal.feed_forward_length")?,
-        "mimo.inlocal.feed_forward_length",
-    )?;
+    let n_layers = required_positive_usize(metadata, "mimo.inlocal.block_count")?;
+    let d_model = required_positive_usize(metadata, "mimo.inlocal.embedding_length")?;
+    let n_heads = required_positive_usize(metadata, "mimo.inlocal.attention.head_count")?;
+    let head_dim = required_positive_usize(metadata, "mimo.inlocal.attention.head_dim")?;
+    let ffn_dim = required_positive_usize(metadata, "mimo.inlocal.feed_forward_length")?;
     let rope_theta = required_f32(metadata, "mimo.inlocal.rope.freq_base")?;
     let full_attention = required_bool(metadata, "mimo.inlocal.full_attention")?;
     if !full_attention {
@@ -294,14 +259,8 @@ pub(crate) fn parse_mimo_inlocal_metadata(
                 .to_string(),
         });
     }
-    let group_size = positive(
-        required_usize(metadata, "mimo.audio.group_size")?,
-        "mimo.audio.group_size",
-    )?;
-    let audio_channels = positive(
-        required_usize(metadata, "mimo.audio.channels")?,
-        "mimo.audio.channels",
-    )?;
+    let group_size = required_positive_usize(metadata, "mimo.audio.group_size")?;
+    let audio_channels = required_positive_usize(metadata, "mimo.audio.channels")?;
     bounded(n_layers, "mimo.inlocal.block_count", MIMO_MAX_LAYERS)?;
     bounded(d_model, "mimo.inlocal.embedding_length", MIMO_MAX_D_MODEL)?;
     bounded(
@@ -377,18 +336,9 @@ impl MimoAudiotokMetadata {
 pub(crate) fn parse_mimo_audiotok_metadata(
     metadata: &GgufMetadata,
 ) -> Result<MimoAudiotokMetadata, MimoMetadataError> {
-    let n_layers = positive(
-        required_usize(metadata, "mimo.tok.block_count")?,
-        "mimo.tok.block_count",
-    )?;
-    let d_model = positive(
-        required_usize(metadata, "mimo.tok.embedding_length")?,
-        "mimo.tok.embedding_length",
-    )?;
-    let n_heads = positive(
-        required_usize(metadata, "mimo.tok.attention.head_count")?,
-        "mimo.tok.attention.head_count",
-    )?;
+    let n_layers = required_positive_usize(metadata, "mimo.tok.block_count")?;
+    let d_model = required_positive_usize(metadata, "mimo.tok.embedding_length")?;
+    let n_heads = required_positive_usize(metadata, "mimo.tok.attention.head_count")?;
     bounded(n_layers, "mimo.tok.block_count", MIMO_MAX_LAYERS)?;
     bounded(d_model, "mimo.tok.embedding_length", MIMO_MAX_D_MODEL)?;
     bounded(n_heads, "mimo.tok.attention.head_count", MIMO_MAX_N_HEADS)?;
@@ -400,10 +350,7 @@ pub(crate) fn parse_mimo_audiotok_metadata(
     }
     let head_dim = d_model / n_heads;
     bounded(head_dim, "mimo.tok.attention.head_dim", MIMO_MAX_HEAD_DIM)?;
-    let ffn_dim = positive(
-        required_usize(metadata, "mimo.tok.feed_forward_length")?,
-        "mimo.tok.feed_forward_length",
-    )?;
+    let ffn_dim = required_positive_usize(metadata, "mimo.tok.feed_forward_length")?;
     bounded(ffn_dim, "mimo.tok.feed_forward_length", MIMO_MAX_FFN_DIM)?;
     let skip_layer_id = required_usize(metadata, "mimo.tok.encoder.skip_layer_id")?;
     if skip_layer_id == 0 || skip_layer_id > n_layers {
@@ -412,22 +359,10 @@ pub(crate) fn parse_mimo_audiotok_metadata(
             reason: format!("skip_layer_id {skip_layer_id} out of range for {n_layers} layers"),
         });
     }
-    let conv_kernel_size = positive(
-        required_usize(metadata, "mimo.tok.conv.kernel_size")?,
-        "mimo.tok.conv.kernel_size",
-    )?;
-    let conv1_stride = positive(
-        required_usize(metadata, "mimo.tok.conv1.stride")?,
-        "mimo.tok.conv1.stride",
-    )?;
-    let conv2_stride = positive(
-        required_usize(metadata, "mimo.tok.conv2.stride")?,
-        "mimo.tok.conv2.stride",
-    )?;
-    let down_sample_stride = positive(
-        required_usize(metadata, "mimo.tok.down_sample.stride")?,
-        "mimo.tok.down_sample.stride",
-    )?;
+    let conv_kernel_size = required_positive_usize(metadata, "mimo.tok.conv.kernel_size")?;
+    let conv1_stride = required_positive_usize(metadata, "mimo.tok.conv1.stride")?;
+    let conv2_stride = required_positive_usize(metadata, "mimo.tok.conv2.stride")?;
+    let down_sample_stride = required_positive_usize(metadata, "mimo.tok.down_sample.stride")?;
     bounded(
         conv_kernel_size,
         "mimo.tok.conv.kernel_size",
@@ -441,10 +376,7 @@ pub(crate) fn parse_mimo_audiotok_metadata(
         MIMO_MAX_CONV_STRIDE,
     )?;
     let rope_theta = required_f32(metadata, "mimo.tok.rope.freq_base")?;
-    let rvq_packed = positive(
-        required_usize(metadata, "mimo.tok.rvq.num_quantizers_packed")?,
-        "mimo.tok.rvq.num_quantizers_packed",
-    )?;
+    let rvq_packed = required_positive_usize(metadata, "mimo.tok.rvq.num_quantizers_packed")?;
     bounded(
         rvq_packed,
         "mimo.tok.rvq.num_quantizers_packed",
@@ -508,26 +440,11 @@ pub(crate) struct MimoMelMetadata {
 pub(crate) fn parse_mimo_mel_metadata(
     metadata: &GgufMetadata,
 ) -> Result<MimoMelMetadata, MimoMetadataError> {
-    let sample_rate_hz = positive(
-        required_usize(metadata, "mimo.mel.sample_rate")?,
-        "mimo.mel.sample_rate",
-    )?;
-    let n_fft = positive(
-        required_usize(metadata, "mimo.mel.n_fft")?,
-        "mimo.mel.n_fft",
-    )?;
-    let hop_length = positive(
-        required_usize(metadata, "mimo.mel.hop_length")?,
-        "mimo.mel.hop_length",
-    )?;
-    let win_length = positive(
-        required_usize(metadata, "mimo.mel.win_length")?,
-        "mimo.mel.win_length",
-    )?;
-    let n_mels = positive(
-        required_usize(metadata, "mimo.mel.n_mels")?,
-        "mimo.mel.n_mels",
-    )?;
+    let sample_rate_hz = required_positive_usize(metadata, "mimo.mel.sample_rate")?;
+    let n_fft = required_positive_usize(metadata, "mimo.mel.n_fft")?;
+    let hop_length = required_positive_usize(metadata, "mimo.mel.hop_length")?;
+    let win_length = required_positive_usize(metadata, "mimo.mel.win_length")?;
+    let n_mels = required_positive_usize(metadata, "mimo.mel.n_mels")?;
     bounded(
         sample_rate_hz,
         "mimo.mel.sample_rate",
