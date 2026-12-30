@@ -34,9 +34,6 @@ Local engineering scripts for validation and iteration.
     Do not invoke it from `finalize-core-release.sh`. Desktop packaging may
     still pass extra local files that are not GitHub assets. See
     `RELEASING.md`'s "China mirror (CNB)" section.
-- `generate_longform_pause_probe.py`
-  - Generate a deterministic longform pause probe from a local speech WAV — a
-    test-data generator for longform planner validation.
 - `generate-ffi-header.sh`
   - Regenerate `crates/openasr-ffi/include/openasr.h` from the `openasr-ffi`
     Rust source via `cbindgen` (`--check` verifies the committed header is
