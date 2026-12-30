@@ -3,8 +3,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::local_source_import::{
+    LocalSourceImportError, encode_f16_bits_le, f32_tensor, validate_error,
+};
+use super::runtime_contract::{
+    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
+};
 use crate::NativeAsrError;
-use crate::ggml_runtime::{GgufMetadata, GgufWriteTensor, GgufWriteValue};
+use crate::ggml_runtime::{
+    GgufMetadata, GgufWriteTensor, GgufWriteTensorType, GgufWriteValue,
+    quantize_f32_to_ggml_tensor_data,
+};
 use thiserror::Error;
 
 // Build provenance lives at the single GGUF write choke point (ggml_runtime::
@@ -342,6 +351,24 @@ impl OasrPackWriter {
         })
     }
 
+    /// Keep the verified generation, not the input slice, authoritative for the count.
+    pub(crate) fn write_import(
+        output_path: &Path,
+        envelope: PackEnvelope,
+        metadata: BTreeMap<String, GgufWriteValue>,
+        tensors: &[GgufWriteTensor],
+        writer_label: &str,
+    ) -> Result<(super::pack_verifier::VerifiedPack, usize), LocalSourceImportError> {
+        let verified = Self::write(output_path, envelope, metadata, tensors).map_err(|error| {
+            validate_error(format!(
+                "{writer_label} writer failed for '{}': {error}",
+                output_path.display()
+            ))
+        })?;
+        let count = verified.preflight().tensor_index().tensors().len();
+        Ok((verified, count))
+    }
+
     pub(crate) fn write(
         output_path: &Path,
         envelope: PackEnvelope,
@@ -485,6 +512,80 @@ fn staging_path_for(output_path: &Path) -> Result<PathBuf, OasrPackWriteError> {
     )))
 }
 
+/// Encode already decoded values, including synthesized or folded weights.
+/// The importer supplies the final GGUF extents; never transpose the payload.
+pub(crate) fn float_tensor(
+    name: String,
+    dims: Vec<u64>,
+    values: &[f32],
+    force_f32: bool,
+) -> GgufWriteTensor {
+    if force_f32 {
+        return f32_tensor(name, dims, values);
+    }
+    let bits = values
+        .iter()
+        .copied()
+        .map(crate::nn::half::f32_to_f16_bits)
+        .collect();
+    GgufWriteTensor {
+        name,
+        dims,
+        tensor_type: GgufWriteTensorType::F16,
+        data: encode_f16_bits_le(bits),
+    }
+}
+
+/// Importers that validate every source as f32 must not bypass that check
+/// via a raw F16 copy (even an F16 source can contain NaN or infinity).
+pub(crate) fn encode_import_tensor(
+    family: &str,
+    name: String,
+    dims: Vec<u64>,
+    values: &[f32],
+    quantized: Option<GgufWriteTensorType>,
+    force_f32: bool,
+) -> Result<GgufWriteTensor, LocalSourceImportError> {
+    let Some(tensor_type) = quantized else {
+        return Ok(float_tensor(name, dims, values, force_f32));
+    };
+    let data = quantize_f32_to_ggml_tensor_data(tensor_type, &dims, values).map_err(|error| {
+        validate_error(format!(
+            "{family} quantization failed for '{name}' ({tensor_type:?}): {error}"
+        ))
+    })?;
+    Ok(GgufWriteTensor {
+        name,
+        dims,
+        tensor_type,
+        data,
+    })
+}
+
+/// Later entries override earlier ids. Ignore out-of-vocabulary entries, but
+/// unlike padded vocabularies, every declared slot must have a real token.
+pub(crate) fn dense_vocab_tokens(
+    family: &str,
+    vocab_size: usize,
+    entries: impl IntoIterator<Item = (String, u32)>,
+) -> Result<Vec<String>, LocalSourceImportError> {
+    let mut tokens = vec![None; vocab_size];
+    for (token, id) in entries {
+        if let Some(slot) = tokens.get_mut(id as usize) {
+            *slot = Some(token);
+        }
+    }
+    tokens
+        .into_iter()
+        .enumerate()
+        .map(|(id, token)| {
+            token.ok_or_else(|| {
+                validate_error(format!("{family} tokenizer is missing token for id {id}"))
+            })
+        })
+        .collect()
+}
+
 /// Shared `tokenizer.ggml.*` GGUF key names. Every builtin tokenizer family
 /// (cohere, moonshine, whisper, qwen) reads/writes the same three keys
 /// under these exact names; only the accepted `tokenizer.ggml.model` *value*
@@ -579,6 +680,20 @@ impl OasrMetadataBuilder {
 // spliced into the error text. Centralizing them here (mirroring the
 // write-side `insert_metadata*` helpers above) means a metadata-parsing fix
 // lands once instead of five times.
+
+pub(crate) fn required_usize_scalar(
+    metadata: &impl ScalarMetadataView,
+    key: &'static str,
+) -> Result<usize, MetadataContractError> {
+    u64_to_usize(required_u64_scalar(metadata, key)?, key)
+}
+
+pub(crate) fn required_u32_scalar(
+    metadata: &impl ScalarMetadataView,
+    key: &'static str,
+) -> Result<u32, MetadataContractError> {
+    u64_to_u32(required_u64_scalar(metadata, key)?, key)
+}
 
 /// Read a required string-valued GGUF metadata key, trimmed and rejected if
 /// empty after trimming.
@@ -688,6 +803,38 @@ mod envelope_tests {
             Some(GgufWriteValue::String(value)) => Some(value),
             _ => None,
         }
+    }
+
+    #[test]
+    fn dense_vocab_respects_overlays_and_rejects_holes() {
+        let entries: [(String, u32); 4] = [
+            ("old".into(), 1),
+            ("a".into(), 0),
+            ("b".into(), 1),
+            ("extra".into(), 3),
+        ];
+        assert_eq!(
+            dense_vocab_tokens("test", 2, entries.clone()).unwrap(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            dense_vocab_tokens("test", 3, entries)
+                .unwrap_err()
+                .to_string(),
+            "test tokenizer is missing token for id 2"
+        );
+    }
+
+    #[test]
+    fn required_token_id_rejects_overflow_without_truncation() {
+        let metadata = BTreeMap::from([("token".to_string(), "4294967296".to_string())]);
+        assert_eq!(
+            required_u32_scalar(&metadata, "token"),
+            Err(MetadataContractError::InvalidValue {
+                key: "token",
+                reason: "value does not fit target u32".into(),
+            })
+        );
     }
 
     #[test]

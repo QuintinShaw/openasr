@@ -48,26 +48,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use super::runtime_contract as keys;
 use crate::VerifiedPack;
 use crate::arch::DOLPHIN_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
-use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale, filterbank};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
 use crate::models::dolphin::language::{
     DOLPHIN_CN_DIALECT_CODES, DOLPHIN_DEFAULT_LANGUAGE_CODE,
     DOLPHIN_MULTILINGUAL_CATALOG_LANGUAGES, build_dolphin_decode_prefix,
-    build_dolphin_multilingual_decode_prefix,
+    build_dolphin_multilingual_decode_prefix, token_id_for_content,
 };
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    validate_error, validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, build_kaldi_mel_filterbank_tensor,
+    decode_safetensors_payload_as_f32, validate_error, validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
-use crate::models::pack_quant::{
-    PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole, classify_quant_tensor_role,
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, encode_import_tensor, float_tensor,
 };
-use crate::nn::half::f32_to_f16_bits;
+use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 // --- E-Branchformer / Transformer configuration -------------------------------
 // Every structural hparam (layer counts, d_model, head count/dim, FFN/cgMLP
@@ -210,23 +207,16 @@ pub fn convert_local_dolphin_wenet_source_to_runtime_pack(
     }
 
     let metadata = dolphin_runtime_gguf_metadata(request, &vocab_tokens, &architecture);
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_path,
         PackEnvelope::asr(DOLPHIN_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "dolphin GGUF writer failed for '{}': {error}",
-            request.output_path.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "dolphin GGUF",
+    )?;
     Ok(DolphinImportResult {
         output_path: request.output_path.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         vocab_size,
         blank_token_id: architecture.blank_token_id,
@@ -370,7 +360,8 @@ fn derive_dolphin_architecture(
             .map(|tensor| tensor.shape.clone())
             .ok_or_else(|| validate_error(format!("dolphin checkpoint missing tensor '{name}'")))
     };
-    let expect = |name: &str, actual: &[u64], want: &[u64]| -> Result<(), LocalSourceImportError> {
+    let expect = |name: &str, want: &[u64]| -> Result<(), LocalSourceImportError> {
+        let actual = shape(name)?;
         if actual == want {
             Ok(())
         } else {
@@ -413,16 +404,10 @@ fn derive_dolphin_architecture(
             "dolphin checkpoint CMVN vector has {cmvn_len} elements, expected the {FEATURE_DIM}-mel frontend"
         )));
     }
-    expect(
-        "ctc.ctc_lo.weight",
-        &shape("ctc.ctc_lo.weight")?,
-        &[vocab_size as u64, encoder_d_model as u64],
-    )?;
-    expect(
-        "decoder.output_layer.weight",
-        &shape("decoder.output_layer.weight")?,
-        &[vocab_size as u64, encoder_d_model as u64],
-    )?;
+    let d = encoder_d_model as u64;
+    let output_shape = [vocab_size as u64, d];
+    expect("ctc.ctc_lo.weight", &output_shape)?;
+    expect("decoder.output_layer.weight", &output_shape)?;
     let decoder_d_model = rank1("decoder.after_norm.weight")?;
     if decoder_d_model != encoder_d_model {
         return Err(validate_error(format!(
@@ -500,29 +485,18 @@ fn derive_dolphin_architecture(
     {
         expect(
             "context_module.context_extractor.word_embedding.weight",
-            &shape("context_module.context_extractor.word_embedding.weight")?,
-            &[vocab_size as u64, encoder_d_model as u64],
+            &output_shape,
         )?;
         expect(
             "context_module.context_extractor.sen_rnn.weight_ih_l0",
-            &shape("context_module.context_extractor.sen_rnn.weight_ih_l0")?,
-            &[4 * encoder_d_model as u64, encoder_d_model as u64],
+            &[4 * d, d],
         )?;
         expect(
             "context_module.context_extractor.sen_rnn.weight_ih_l1",
-            &shape("context_module.context_extractor.sen_rnn.weight_ih_l1")?,
-            &[4 * encoder_d_model as u64, 2 * encoder_d_model as u64],
+            &[4 * d, 2 * d],
         )?;
-        expect(
-            "context_module.biasing_layer.linear_q.weight",
-            &shape("context_module.biasing_layer.linear_q.weight")?,
-            &[encoder_d_model as u64, encoder_d_model as u64],
-        )?;
-        expect(
-            "context_module.combiner.weight",
-            &shape("context_module.combiner.weight")?,
-            &[encoder_d_model as u64, encoder_d_model as u64],
-        )?;
+        expect("context_module.biasing_layer.linear_q.weight", &[d, d])?;
+        expect("context_module.combiner.weight", &[d, d])?;
     }
 
     let blank_token_id = required_special_token_id(vocab_tokens, "<blank>")?;
@@ -620,13 +594,12 @@ fn synthesized_position_table_tensor(
     max_positions: usize,
 ) -> GgufWriteTensor {
     let table = build_sinusoidal_position_table(d_model, max_positions);
-    let bits: Vec<u16> = table.iter().copied().map(f32_to_f16_bits).collect();
-    GgufWriteTensor {
-        name: name.to_string(),
-        dims: vec![1, max_positions as u64, d_model as u64],
-        tensor_type: GgufWriteTensorType::F16,
-        data: encode_f16_bits_le(bits),
-    }
+    float_tensor(
+        name.into(),
+        vec![1, max_positions as u64, d_model as u64],
+        &table,
+        false,
+    )
 }
 
 /// The id of a required control token (`<blank>`/`<sos>`/`<eos>`). WeNet vocabs
@@ -640,16 +613,6 @@ fn required_special_token_id(
 ) -> Result<u32, LocalSourceImportError> {
     token_id_for_content(vocab_tokens, token)
         .ok_or_else(|| validate_error(format!("dolphin checkpoint vocab has no '{token}' token")))
-}
-
-/// First vocab id whose token content is exactly `content` (mirrors
-/// `language::token_id_for_content`; duplicated here to keep the importer free
-/// of a dependency on the dialect-only prefix builder's private helper).
-fn token_id_for_content(vocab: &[String], content: &str) -> Option<u32> {
-    vocab
-        .iter()
-        .position(|token| token == content)
-        .map(|index| index as u32)
 }
 
 /// Emit every `encoder.*` / `decoder.*` / `ctc.*` tensor under its exact WeNet
@@ -715,43 +678,15 @@ fn dolphin_quant_type_for_tensor(
     shape: &[u64],
     quantization: DolphinQuantizationMode,
 ) -> Option<GgufWriteTensorType> {
-    if quantization == DolphinQuantizationMode::Fp16 {
-        return None;
-    }
-    if !name.ends_with(".weight") || shape.len() != 2 {
-        return None;
-    }
-    classify_quant_tensor_role(
-        shape,
-        quantization,
-        dolphin_tensor_role(name),
-        DOLPHIN_QUANTIZED_AXIS,
-    )
+    TENSOR_QUANTIZATION_CONTRACT.target_write_type(name, shape, quantization)
 }
-
-/// Dolphin preserves WeNet matrix order, so ggml's contiguous quantized axis
-/// is the final stored dimension. The descriptor and writer share this
-/// constant to keep that mathematical layout fact authoritative.
-pub(crate) const DOLPHIN_QUANTIZED_AXIS: QuantizedAxis = QuantizedAxis::Last;
 
 pub(crate) const TENSOR_QUANTIZATION_CONTRACT: TensorQuantizationContract =
     TensorQuantizationContract::SemanticRolesV1 {
         model_architecture: DOLPHIN_GGML_ARCHITECTURE_ID,
-        classify: dolphin_tensor_role,
-        quantized_axis: DOLPHIN_QUANTIZED_AXIS,
+        classify: |name| TensorRole::weight_by_encoder_prefix(name, &["encoder."]),
+        quantized_axis: QuantizedAxis::Last,
     };
-
-/// Map Dolphin's preserved WeNet names into mathematical quantization roles.
-/// The writer and post-build audit both call this exact function.
-pub(crate) fn dolphin_tensor_role(name: &str) -> TensorRole {
-    if name.starts_with("encoder.") && name.ends_with(".weight") {
-        TensorRole::AcousticEncoderMatrix
-    } else if name.ends_with(".weight") {
-        TensorRole::TextDecoderMatrix
-    } else {
-        TensorRole::NonQuantizable
-    }
-}
 
 /// Build one runtime tensor. Quantizable rank-2 `.weight` matrices are block-
 /// quantized with **reversed dims** (ne0 = the contiguous `in` axis); the runtime
@@ -761,46 +696,16 @@ pub(crate) fn dolphin_tensor_role(name: &str) -> TensorRole {
 /// mean/istd, the rel-pos bias), name-preserving raw element order in both cases.
 fn make_runtime_tensor(
     name: String,
-    dims: Vec<u64>,
+    mut dims: Vec<u64>,
     values: Vec<f32>,
     quantization: DolphinQuantizationMode,
 ) -> Result<GgufWriteTensor, LocalSourceImportError> {
-    if let Some(qtype) = dolphin_quant_type_for_tensor(&name, &dims, quantization) {
-        let mut reversed = dims.clone();
-        reversed.reverse();
-        let data =
-            quantize_f32_to_ggml_tensor_data(qtype, &reversed, &values).map_err(|error| {
-                validate_error(format!(
-                    "dolphin quantization failed for '{name}' ({qtype:?}): {error}"
-                ))
-            })?;
-        return Ok(GgufWriteTensor {
-            name,
-            dims: reversed,
-            tensor_type: qtype,
-            data,
-        });
+    let quantized = dolphin_quant_type_for_tensor(&name, &dims, quantization);
+    if quantized.is_some() {
+        dims.reverse();
     }
-    if dims.len() >= 2 {
-        let bits: Vec<u16> = values.iter().copied().map(f32_to_f16_bits).collect();
-        Ok(GgufWriteTensor {
-            name,
-            dims,
-            tensor_type: GgufWriteTensorType::F16,
-            data: encode_f16_bits_le(bits),
-        })
-    } else {
-        let mut bytes = Vec::with_capacity(values.len() * 4);
-        for value in values {
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        Ok(GgufWriteTensor {
-            name,
-            dims,
-            tensor_type: GgufWriteTensorType::F32,
-            data: bytes,
-        })
-    }
+    let force_f32 = dims.len() < 2;
+    encode_import_tensor("dolphin", name, dims, &values, quantized, force_f32)
 }
 
 /// Kaldi/HTK mel filterbank `[n_mels, fft_bins]` (peak-normalized triangles, no
@@ -811,121 +716,91 @@ fn make_runtime_tensor(
 /// load path (which is fed the CMVN'd golden features directly), so it is not
 /// yet parity verified against a golden fbank.
 fn build_mel_filterbank_tensor() -> GgufWriteTensor {
-    let fft_bins = FFT_SIZE / 2 + 1;
-    let high_hz = (SAMPLE_RATE_HZ as f32) / 2.0;
-    let filters = filterbank(FilterbankConfig {
-        scale: MelScale::Kaldi,
-        sample_rate_hz: SAMPLE_RATE_HZ as f32,
-        n_fft: FFT_SIZE,
-        n_mels: FEATURE_DIM,
-        fmin: MEL_LOW_HZ,
-        fmax: high_hz,
-        // Not consulted by `MelScale::Kaldi` (mel-domain edges, no round-trip).
-        mel_point_order: MelPointOrder::SpanTimesIndexFirst,
-    });
-    let mut bytes = Vec::with_capacity(filters.len() * 4);
-    for value in &filters {
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-    GgufWriteTensor {
-        name: "dolphin.mel_filters".to_string(),
-        dims: vec![FEATURE_DIM as u64, fft_bins as u64],
-        tensor_type: GgufWriteTensorType::F32,
-        data: bytes,
-    }
+    build_kaldi_mel_filterbank_tensor(
+        "dolphin.mel_filters",
+        SAMPLE_RATE_HZ,
+        FFT_SIZE,
+        FEATURE_DIM,
+        MEL_LOW_HZ,
+    )
 }
 
 fn dolphin_runtime_gguf_metadata(
     request: &DolphinImportRequest,
     vocab_tokens: &[String],
-    architecture: &DolphinArchitecture,
+    arch: &DolphinArchitecture,
 ) -> BTreeMap<String, GgufWriteValue> {
-    let vocab_size = vocab_tokens.len();
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-    put_str("dolphin.tokenizer.model", "char");
-    // Selects the decode-prefix builder at runtime (executor.rs): the
-    // cn-dialect family's fixed-`<zh>` builder, or the multilingual family's
-    // per-code `<lang>` + `<region>` builder. Absent on a pack predating this
-    // key (none exist yet -- both currently-published dolphin packs are
-    // cn-dialect), the executor's reader defaults to `cn_dialect`.
-    put_str("dolphin.language.scheme", request.language_scheme.label());
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32(
-        "dolphin.encoder.n_layers",
-        architecture.encoder_n_layers as u32,
-    );
-    put_u32(
-        "dolphin.encoder.d_model",
-        architecture.encoder_d_model as u32,
-    );
-    put_u32(
-        "dolphin.encoder.n_heads",
-        architecture.encoder_n_heads as u32,
-    );
-    put_u32(
-        "dolphin.encoder.head_dim",
-        architecture.encoder_head_dim as u32,
-    );
-    put_u32(
-        "dolphin.encoder.ffn_dim",
-        architecture.encoder_ffn_dim as u32,
-    );
-    put_u32(
-        "dolphin.encoder.cgmlp_units",
-        architecture.encoder_cgmlp_units as u32,
-    );
-    put_u32(
-        "dolphin.encoder.cgmlp_kernel",
-        architecture.encoder_cgmlp_kernel as u32,
-    );
-    put_u32(
-        "dolphin.encoder.merge_kernel",
-        architecture.encoder_merge_kernel as u32,
-    );
-    put_u32("dolphin.encoder.feature_dim", FEATURE_DIM as u32);
-    put_u32(
-        "dolphin.encoder.max_ctx",
-        architecture.encoder_max_ctx as u32,
-    );
-    put_u32(
-        "dolphin.decoder.n_layers",
-        architecture.decoder_n_layers as u32,
-    );
-    put_u32(
-        "dolphin.decoder.n_heads",
-        architecture.decoder_n_heads as u32,
-    );
-    put_u32(
-        "dolphin.decoder.ffn_dim",
-        architecture.decoder_ffn_dim as u32,
-    );
-    put_u32(
-        "dolphin.decoder.max_ctx",
-        architecture.decoder_max_ctx as u32,
-    );
-    put_u32("dolphin.vocab_size", vocab_size as u32);
-    put_u32("dolphin.sos_token_id", architecture.sos_token_id);
-    put_u32("dolphin.eos_token_id", architecture.eos_token_id);
-    put_u32("ctc.blank_token_id", architecture.blank_token_id);
-    // fbank frontend config (the mel filterbank contract for the later phase).
-    put_u32("dolphin.audio.sample_rate", SAMPLE_RATE_HZ);
-    put_u32("dolphin.audio.n_fft", FFT_SIZE as u32);
-    put_u32("dolphin.audio.frame_length_ms", FRAME_LENGTH_MS);
-    put_u32("dolphin.audio.frame_shift_ms", FRAME_SHIFT_MS);
-    put_u32("dolphin.audio.n_mels", FEATURE_DIM as u32);
-
-    metadata.insert(
-        "tokenizer.ggml.tokens".to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .str("dolphin.tokenizer.model", "char")
+        .str(
+            keys::DOLPHIN_LANGUAGE_SCHEME_KEY,
+            request.language_scheme.label(),
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_N_LAYERS_KEY,
+            arch.encoder_n_layers as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_D_MODEL_KEY,
+            arch.encoder_d_model as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_N_HEADS_KEY,
+            arch.encoder_n_heads as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_HEAD_DIM_KEY,
+            arch.encoder_head_dim as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_FFN_DIM_KEY,
+            arch.encoder_ffn_dim as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_CGMLP_UNITS_KEY,
+            arch.encoder_cgmlp_units as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_CGMLP_KERNEL_KEY,
+            arch.encoder_cgmlp_kernel as u32,
+        )
+        .u32(
+            keys::DOLPHIN_ENCODER_MERGE_KERNEL_KEY,
+            arch.encoder_merge_kernel as u32,
+        )
+        .u32(keys::DOLPHIN_ENCODER_FEATURE_DIM_KEY, FEATURE_DIM as u32)
+        .u32(
+            keys::DOLPHIN_ENCODER_MAX_CTX_KEY,
+            arch.encoder_max_ctx as u32,
+        )
+        .u32(
+            keys::DOLPHIN_DECODER_N_LAYERS_KEY,
+            arch.decoder_n_layers as u32,
+        )
+        .u32(
+            keys::DOLPHIN_DECODER_N_HEADS_KEY,
+            arch.decoder_n_heads as u32,
+        )
+        .u32(
+            keys::DOLPHIN_DECODER_FFN_DIM_KEY,
+            arch.decoder_ffn_dim as u32,
+        )
+        .u32(
+            keys::DOLPHIN_DECODER_MAX_CTX_KEY,
+            arch.decoder_max_ctx as u32,
+        )
+        .u32(keys::DOLPHIN_VOCAB_SIZE_KEY, vocab_tokens.len() as u32)
+        .u32(keys::DOLPHIN_SOS_TOKEN_ID_KEY, arch.sos_token_id)
+        .u32(keys::DOLPHIN_EOS_TOKEN_ID_KEY, arch.eos_token_id)
+        .u32(keys::DOLPHIN_CTC_BLANK_TOKEN_ID_KEY, arch.blank_token_id)
+        .u32("dolphin.audio.sample_rate", SAMPLE_RATE_HZ)
+        .u32("dolphin.audio.n_fft", FFT_SIZE as u32)
+        .u32("dolphin.audio.frame_length_ms", FRAME_LENGTH_MS)
+        .u32("dolphin.audio.frame_shift_ms", FRAME_SHIFT_MS)
+        .u32("dolphin.audio.n_mels", FEATURE_DIM as u32)
+        .string_array(keys::DOLPHIN_TOKENIZER_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata()
 }
 
 #[cfg(test)]
@@ -982,6 +857,11 @@ mod tests {
         let tokens: Vec<String> = (0..18173).map(|i| format!("t{i}")).collect();
         let metadata =
             dolphin_runtime_gguf_metadata(&fixture_request(), &tokens, &small_cn_architecture());
+        assert_eq!(metadata.len(), 27);
+        assert_eq!(
+            metadata["tokenizer.ggml.tokens"],
+            GgufWriteValue::StringArray(tokens)
+        );
         for key in [
             crate::arch::GENERAL_ARCHITECTURE_KEY,
             crate::models::oasr_metadata::OASR_METADATA_KEY_PACKAGE_VERSION,

@@ -25,10 +25,15 @@ use thiserror::Error;
 
 use crate::GgufTensorIndex;
 use crate::arch::{GENERAL_ARCHITECTURE_KEY, GRANITE_SPEECH_GGML_ARCHITECTURE_ID};
+use crate::models::oasr_metadata::{
+    TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY, required_u32_scalar,
+    required_usize_scalar as usize_key,
+};
 use crate::models::runtime_contract::{
     MetadataContractError, ScalarMetadataView, required_f32_scalar, required_string_scalar,
-    required_u64_scalar, u64_to_u32, u64_to_usize, validate_positive_usize,
+    validate_positive_usize,
 };
+use crate::models::runtime_pack_contract::{metadata_validation_error, tensor_validation_error};
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
     validate_tensor_binding_descriptors,
@@ -131,20 +136,6 @@ impl From<MetadataContractError> for GraniteSpeechRuntimeContractError {
             }
         }
     }
-}
-
-fn usize_key<M: ScalarMetadataView>(
-    metadata: &M,
-    key: &'static str,
-) -> Result<usize, GraniteSpeechRuntimeContractError> {
-    u64_to_usize(required_u64_scalar(metadata, key)?, key).map_err(Into::into)
-}
-
-fn u32_key<M: ScalarMetadataView>(
-    metadata: &M,
-    key: &'static str,
-) -> Result<u32, GraniteSpeechRuntimeContractError> {
-    u64_to_u32(required_u64_scalar(metadata, key)?, key).map_err(Into::into)
 }
 
 /// The Conformer encoder stage. The two norm epsilons are fixed architectural
@@ -364,7 +355,7 @@ pub(crate) fn parse_granite_speech_execution_metadata<M: ScalarMetadataView>(
     let encoder = parse_encoder_metadata(metadata)?;
     let projector = parse_projector_metadata(metadata)?;
     let decoder = parse_decoder_metadata(metadata)?;
-    let audio_token_index = u32_key(metadata, AUDIO_TOKEN_INDEX_KEY)?;
+    let audio_token_index = required_u32_scalar(metadata, AUDIO_TOKEN_INDEX_KEY)?;
 
     // The Q-Former cross-attends to the encoder's final hidden state
     // (`encoder_out` carries `hidden_dim` rows into `project`), so its model
@@ -714,32 +705,16 @@ pub(crate) fn validate_granite_speech_runtime_tensors_with_index(
     index: &GgufTensorIndex,
     metadata: GraniteSpeechExecutionMetadata,
 ) -> Result<(), GraniteSpeechRuntimeContractError> {
-    let descriptors = granite_speech_runtime_tensor_descriptors(metadata)?;
     validate_tensor_binding_descriptors(
         index,
-        &descriptors,
-        missing_required_tensor,
-        invalid_tensor_shape,
-    )?;
-    Ok(())
-}
-
-fn missing_required_tensor(name: &str) -> GraniteSpeechRuntimeContractError {
-    GraniteSpeechRuntimeContractError::MissingRequiredTensor {
-        name: name.to_string(),
-    }
-}
-
-fn invalid_tensor_shape(
-    name: &str,
-    shape: &[u64],
-    reason: String,
-) -> GraniteSpeechRuntimeContractError {
-    GraniteSpeechRuntimeContractError::InvalidTensorShape {
-        name: name.to_string(),
-        shape: render_shape(shape),
-        reason,
-    }
+        &granite_speech_runtime_tensor_descriptors(metadata)?,
+        |name| GraniteSpeechRuntimeContractError::MissingRequiredTensor { name: name.into() },
+        |name, dims, reason| GraniteSpeechRuntimeContractError::InvalidTensorShape {
+            name: name.into(),
+            shape: render_shape(dims),
+            reason,
+        },
+    )
 }
 
 /// Validate the packed GPT-2 BPE tokenizer the executor materializes from
@@ -752,18 +727,17 @@ fn validate_granite_speech_packed_tokenizer(
     preflight: &crate::GgufRuntimeSourcePreflight,
     audio_token_index: u32,
 ) -> Result<(), GraniteSpeechRuntimeContractError> {
-    let tokens_key = super::package_import::TOKENIZER_GGML_TOKENS_KEY;
     let (tokens, _) =
         super::tokenizer::GraniteSpeechTokenizer::validated_gguf_tables(preflight.metadata())
             .map_err(
                 |error| GraniteSpeechRuntimeContractError::InvalidMetadataValue {
-                    key: super::package_import::TOKENIZER_GGML_MODEL_KEY,
+                    key: TOKENIZER_GGML_MODEL_KEY,
                     reason: error.to_string(),
                 },
             )?;
     if (GRANITE_SPEECH_EOT_TOKEN_ID as usize) >= tokens.len() {
         return Err(GraniteSpeechRuntimeContractError::InvalidMetadataValue {
-            key: tokens_key,
+            key: TOKENIZER_GGML_TOKENS_KEY,
             reason: format!(
                 "packed tokenizer carries {} tokens, too few to represent the decode stop token id {GRANITE_SPEECH_EOT_TOKEN_ID}",
                 tokens.len()
@@ -793,23 +767,12 @@ fn validate_granite_speech_packed_tokenizer(
 pub(crate) fn validate_runtime_pack_contract(
     preflight: &crate::GgufRuntimeSourcePreflight,
 ) -> Result<(), String> {
-    let metadata =
-        parse_granite_speech_execution_metadata(preflight.metadata()).map_err(|error| {
-            crate::models::runtime_pack_contract::metadata_validation_error(
-                GRANITE_SPEECH_CONTRACT_FAMILY,
-                error,
-            )
-        })?;
+    let metadata = parse_granite_speech_execution_metadata(preflight.metadata())
+        .map_err(|error| metadata_validation_error(GRANITE_SPEECH_CONTRACT_FAMILY, error))?;
     validate_granite_speech_runtime_tensors_with_index(preflight.tensor_index(), metadata)
-        .map_err(crate::models::runtime_pack_contract::tensor_validation_error)?;
-    validate_granite_speech_packed_tokenizer(preflight, metadata.audio_token_index).map_err(
-        |error| {
-            crate::models::runtime_pack_contract::metadata_validation_error(
-                "granite-speech tokenizer",
-                error,
-            )
-        },
-    )
+        .map_err(tensor_validation_error)?;
+    validate_granite_speech_packed_tokenizer(preflight, metadata.audio_token_index)
+        .map_err(|error| metadata_validation_error("granite-speech tokenizer", error))
 }
 
 #[cfg(test)]

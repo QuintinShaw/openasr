@@ -8,11 +8,12 @@
 use thiserror::Error;
 
 use crate::GgufTensorIndex;
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, optional_u64_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, optional_u64_scalar, u64_to_usize,
+    validate_positive_usize,
 };
-use crate::models::tensor_binding::render_shape;
+use crate::models::tensor_binding::{render_shape, validate_named_tensors};
 
 pub(crate) const WAV2VEC2_N_LAYERS_KEY: &str = "wav2vec2.n_layers";
 pub(crate) const WAV2VEC2_HIDDEN_SIZE_KEY: &str = "wav2vec2.hidden_size";
@@ -93,9 +94,7 @@ pub(crate) struct Wav2Vec2CtcExecutionMetadata {
 pub(crate) fn parse_wav2vec2_ctc_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<Wav2Vec2CtcExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key);
     let n_layers = usize_key(WAV2VEC2_N_LAYERS_KEY)?;
     let hidden_size = usize_key(WAV2VEC2_HIDDEN_SIZE_KEY)?;
     let n_heads = usize_key(WAV2VEC2_N_HEADS_KEY)?;
@@ -104,10 +103,7 @@ pub(crate) fn parse_wav2vec2_ctc_execution_metadata<M: ScalarMetadataView>(
     let vocab_size = usize_key(WAV2VEC2_VOCAB_SIZE_KEY)?;
     let num_conv_pos_embeddings = usize_key(WAV2VEC2_NUM_CONV_POS_EMBEDDINGS_KEY)?;
     let num_conv_pos_embedding_groups = usize_key(WAV2VEC2_NUM_CONV_POS_EMBEDDING_GROUPS_KEY)?;
-    let blank_token_id = u64_to_u32(
-        required_u64_scalar(metadata, WAV2VEC2_CTC_BLANK_TOKEN_ID_KEY)?,
-        WAV2VEC2_CTC_BLANK_TOKEN_ID_KEY,
-    )?;
+    let blank_token_id = required_u32_scalar(metadata, WAV2VEC2_CTC_BLANK_TOKEN_ID_KEY)?;
     // New config flags are OPTIONAL with base-960h defaults so legacy packs
     // (group norm, post-norm encoder, no conv bias) load unchanged.
     let feat_extract_norm = match metadata.get_string_scalar(WAV2VEC2_FEAT_EXTRACT_NORM_KEY) {
@@ -321,19 +317,21 @@ pub(crate) fn validate_wav2vec2_ctc_runtime_tensors_with_index(
     index: &GgufTensorIndex,
     metadata: &Wav2Vec2CtcExecutionMetadata,
 ) -> Result<(), Wav2Vec2CtcTensorContractError> {
-    for (name, expected_dims) in wav2vec2_ctc_runtime_tensors(metadata) {
-        let Some(tensor) = index.get(&name) else {
-            return Err(Wav2Vec2CtcTensorContractError::MissingRequiredTensor { name });
-        };
-        if tensor.dims != expected_dims {
-            return Err(Wav2Vec2CtcTensorContractError::InvalidTensorShape {
-                name,
-                shape: render_shape(&tensor.dims),
-                reason: format!("expected shape {:?}", expected_dims),
-            });
-        }
-    }
-    Ok(())
+    validate_named_tensors(
+        index,
+        wav2vec2_ctc_runtime_tensors(metadata),
+        |name| Wav2Vec2CtcTensorContractError::MissingRequiredTensor { name: name.into() },
+        |tensor, expected| {
+            if !tensor.has_shape(&expected) {
+                return Err(Wav2Vec2CtcTensorContractError::InvalidTensorShape {
+                    name: tensor.name.clone(),
+                    shape: render_shape(&tensor.dims),
+                    reason: format!("expected shape {expected:?}"),
+                });
+            }
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn validate_runtime_pack_contract(
@@ -547,6 +545,22 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn rejects_a_squeezed_feature_kernel_even_when_element_count_matches() {
+        let metadata = tiny_metadata();
+        let mut shapes = wav2vec2_ctc_runtime_tensors(&metadata);
+        shapes[0].1 = vec![10, 512];
+        let index = tensor_index_from_shapes(&shapes);
+        assert_eq!(
+            validate_wav2vec2_ctc_runtime_tensors_with_index(&index, &metadata),
+            Err(Wav2Vec2CtcTensorContractError::InvalidTensorShape {
+                name: "enc.fe.0.conv.weight".into(),
+                shape: "[10, 512]".into(),
+                reason: "expected shape [10, 1, 512]".into(),
+            })
+        );
     }
 
     #[test]
