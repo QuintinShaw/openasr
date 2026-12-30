@@ -23,9 +23,7 @@
 //! scalars (`attention_multiplier`, `embedding_multiplier`,
 //! `residual_multiplier`, `logits_scaling`) and every other
 //! decoder/encoder/projector shape hparam land in GGUF metadata as
-//! stringified numbers (this writer's `GgufWriteValue` has no native float
-//! variant; `insert_metadata` accepts any `ToString`, so this is the
-//! established convention other families already use for non-integer hparams).
+//! stringified numbers, including integer geometry, for pack compatibility.
 //!
 //! The converter writes through the shared `PackEnvelope`/`OasrPackWriter`
 //! seam and returns the writer's `VerifiedPack`; the runtime contract in
@@ -39,17 +37,19 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use super::runtime_contract as keys;
+use super::tokenizer::TOKENIZER_GGML_MODEL_VALUE_GPT2;
 use crate::VerifiedPack;
-use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteValue};
 use crate::models::local_source_import::{
-    LocalSourceImportError, ShardedSafetensorsSource, encode_f16_bits_le, load_gpt2_bpe_merges,
-    read_source_json_file, validate_error, validate_output_pack_extension,
+    LocalSourceImportError, ShardedSafetensorsSource, load_gpt2_bpe_merges, read_source_json_file,
+    validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
-    OasrPackWriter, PackEnvelope, insert_metadata, insert_metadata_string_array,
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY,
+    TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY, dense_vocab_tokens, float_tensor,
 };
 use crate::models::pack_quant::{QuantizedAxis, TensorQuantizationContract, TensorRole};
-use crate::nn::half::f32_to_f16_bits;
 
 use crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID;
 
@@ -58,13 +58,6 @@ const SOURCE_INDEX_JSON: &str = "model.safetensors.index.json";
 const SOURCE_VOCAB_JSON: &str = "vocab.json";
 const SOURCE_ADDED_TOKENS_JSON: &str = "added_tokens.json";
 const SOURCE_MERGES_TXT: &str = "merges.txt";
-
-/// `tokenizer.ggml.*` metadata keys (mirrors `qwen::package_import`'s
-/// constants of the same name -- both write the same stock GPT2-BPE shape).
-pub(crate) const TOKENIZER_GGML_MODEL_KEY: &str = "tokenizer.ggml.model";
-pub(crate) const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
-pub(crate) const TOKENIZER_GGML_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
-pub(crate) const TOKENIZER_GGML_MERGES_KEY: &str = "tokenizer.ggml.merges";
 
 pub(crate) const AUDIO_ENCODER_TENSOR_NAME_PREFIXES: &[&str] = &["encoder.", "projector."];
 
@@ -143,19 +136,6 @@ struct GraniteSpeechConfigJson {
     text_config: GraniteTextConfigJson,
 }
 
-/// `Conv1d`/`Linear` weight ranks (>=2) go F16; everything else (1-D norms,
-/// biases, BatchNorm running stats, the `projector.query` [1,3,1024] parameter
-/// treated as rank>=2 too since it is a genuine matmul-adjacent operand, not a
-/// bias) goes F32. Mirrors the force_f32-on-1-D convention every other
-/// converter in this crate uses.
-fn tensor_type_for_rank(shape: &[u64]) -> GgufWriteTensorType {
-    if shape.len() >= 2 {
-        GgufWriteTensorType::F16
-    } else {
-        GgufWriteTensorType::F32
-    }
-}
-
 /// `[out, in]` safetensors row-major -> ggml `[in, out]` on-disk dims: reverse
 /// the two extents, keep the flat byte layout. Same convention every other
 /// importer in this crate uses for 2-D `Linear` / embedding weights so the
@@ -165,34 +145,6 @@ fn ggml_dims_for_pack(shape: &[u64]) -> Vec<u64> {
         vec![shape[1], shape[0]]
     } else {
         shape.to_vec()
-    }
-}
-
-fn make_write_tensor(name: String, shape: Vec<u64>, values: Vec<f32>) -> GgufWriteTensor {
-    let dims = ggml_dims_for_pack(&shape);
-    let tensor_type = tensor_type_for_rank(&dims);
-    match tensor_type {
-        GgufWriteTensorType::F32 => {
-            let mut bytes = Vec::with_capacity(values.len() * 4);
-            for value in values {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            GgufWriteTensor {
-                name,
-                dims,
-                tensor_type: GgufWriteTensorType::F32,
-                data: bytes,
-            }
-        }
-        _ => {
-            let bits: Vec<u16> = values.iter().copied().map(f32_to_f16_bits).collect();
-            GgufWriteTensor {
-                name,
-                dims,
-                tensor_type: GgufWriteTensorType::F16,
-                data: encode_f16_bits_le(bits),
-            }
-        }
     }
 }
 
@@ -212,7 +164,7 @@ const CARRIED_PREFIXES: [&str; 3] = ["encoder.", "projector.", "language_model."
 /// naming choice, independent of the HF names the `parity` dev harness reads
 /// directly off the source safetensors (no ggml tensor-name limit applies
 /// there, so that harness keeps using the literal HF names).
-fn remap_tensor_name(name: &str) -> String {
+pub(super) fn remap_tensor_name(name: &str) -> String {
     const LONG_PREFIX: &str = "projector.qformer.encoder.layer.";
     match name.strip_prefix(LONG_PREFIX) {
         Some(rest) => format!("projector.qf.{rest}"),
@@ -243,11 +195,13 @@ fn build_runtime_tensors(
     names.sort();
     let mut out = Vec::with_capacity(names.len());
     for name in names {
-        let (shape, values) = source.read_f32(
-            name,
-            crate::models::granite_speech::runtime_contract::GRANITE_SPEECH_CONTRACT_FAMILY,
-        )?;
-        out.push(make_write_tensor(remap_tensor_name(name), shape, values));
+        let (shape, values) = source.read_f32(name, keys::GRANITE_SPEECH_CONTRACT_FAMILY)?;
+        out.push(float_tensor(
+            remap_tensor_name(name),
+            ggml_dims_for_pack(&shape),
+            &values,
+            shape.len() < 2,
+        ));
     }
     Ok(out)
 }
@@ -255,43 +209,21 @@ fn build_runtime_tensors(
 /// Dense `[0..vocab_size)` token array: `vocab.json` (token -> id) reversed
 /// into id order, with `added_tokens.json` (the `<|audio|>` placeholder and
 /// any other tokens outside the base BPE vocab) filling in the remaining
-/// slots up to `vocab_size`. Mirrors `tokenizer::GraniteSpeechTokenizer::
-/// from_source_files`'s loading logic exactly (that constructor stays the
-/// dev/test path reading these same two files directly; this is the
-/// production path baking the same array into the pack).
+/// slots up to `vocab_size`. Unlike the dev tokenizer, do not pad holes.
 fn load_granite_speech_vocab_tokens(
     source_root: &Path,
     vocab_size: usize,
 ) -> Result<Vec<String>, LocalSourceImportError> {
     let vocab: BTreeMap<String, u32> = read_source_json_file(source_root, SOURCE_VOCAB_JSON)?;
-    let mut tokens = vec![None::<String>; vocab_size];
-    for (token, id) in vocab {
-        if let Some(slot) = tokens.get_mut(id as usize) {
-            *slot = Some(token);
-        }
-    }
     let added_path = source_root.join(SOURCE_ADDED_TOKENS_JSON);
     let added_tokens: Option<BTreeMap<String, u32>> = std::fs::read(&added_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    if let Some(added) = added_tokens {
-        for (token, id) in added {
-            if let Some(slot) = tokens.get_mut(id as usize) {
-                *slot = Some(token);
-            }
-        }
-    }
-    tokens
-        .into_iter()
-        .enumerate()
-        .map(|(id, token)| {
-            token.ok_or_else(|| {
-                validate_error(format!(
-                    "granite-speech tokenizer is missing token for id {id}"
-                ))
-            })
-        })
-        .collect()
+    dense_vocab_tokens(
+        keys::GRANITE_SPEECH_CONTRACT_FAMILY,
+        vocab_size,
+        vocab.into_iter().chain(added_tokens.into_iter().flatten()),
+    )
 }
 
 /// Loads the GPT-2 BPE merge list through the shared local-source loader,
@@ -300,10 +232,7 @@ fn load_granite_speech_vocab_tokens(
 /// prompt encode/decode cannot build a tokenizer without its merge table, so
 /// an empty result rejects the source instead of writing a broken pack.
 fn load_granite_speech_merges(source_root: &Path) -> Result<Vec<String>, LocalSourceImportError> {
-    let merges = load_gpt2_bpe_merges(
-        source_root,
-        super::runtime_contract::GRANITE_SPEECH_CONTRACT_FAMILY,
-    )?;
+    let merges = load_gpt2_bpe_merges(source_root, keys::GRANITE_SPEECH_CONTRACT_FAMILY)?;
     if merges.is_empty() {
         return Err(validate_error(format!(
             "granite-speech source must carry a non-empty {SOURCE_MERGES_TXT}; the pack tokenizer cannot encode prompts without its BPE merge table"
@@ -318,199 +247,91 @@ fn granite_speech_runtime_gguf_metadata(
     vocab_tokens: &[String],
     merges: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    insert_metadata(&mut metadata, "openasr.model.id", request.model_id.as_str());
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.audio_token_index",
-        config.audio_token_index,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.downsample_rate",
-        config.downsample_rate as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.window_size",
-        config.window_size as u32,
-    );
-
     let e = &config.encoder_config;
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.input_dim",
-        e.input_dim as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.hidden_dim",
-        e.hidden_dim as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.num_layers",
-        e.num_layers as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.num_heads",
-        e.num_heads as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.dim_head",
-        e.dim_head as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.feedforward_mult",
-        e.feedforward_mult as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.conv_kernel_size",
-        e.conv_kernel_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.conv_expansion_factor",
-        e.conv_expansion_factor as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.context_size",
-        e.context_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.max_pos_emb",
-        e.max_pos_emb as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.encoder.output_dim",
-        e.output_dim as u32,
-    );
-
     let p = &config.projector_config;
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.projector.hidden_size",
-        p.hidden_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.projector.encoder_hidden_size",
-        p.encoder_hidden_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.projector.num_hidden_layers",
-        p.num_hidden_layers as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.projector.num_attention_heads",
-        p.num_attention_heads as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.projector.intermediate_size",
-        p.intermediate_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.projector.cross_attention_frequency",
-        p.cross_attention_frequency as u32,
-    );
-
     let t = &config.text_config;
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.hidden_size",
-        t.hidden_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.num_hidden_layers",
-        t.num_hidden_layers as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.num_attention_heads",
-        t.num_attention_heads as u32,
-    );
-    // HF's `GraniteAttention` reads an explicit `head_dim` config key when
-    // present, falling back to `hidden_size / num_attention_heads` only when
-    // absent (see `modeling_granite.py`); write the resolved value explicitly
-    // rather than have the runtime re-derive it, so a future checkpoint that
-    // *does* set `head_dim` separately from `hidden_size/num_heads` (the
-    // qwen3-in-moss precedent for this exact class of bug) is not silently
-    // computed wrong.
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.head_dim",
-        (t.hidden_size / t.num_attention_heads.max(1)) as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.num_key_value_heads",
-        t.num_key_value_heads as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.intermediate_size",
-        t.intermediate_size as u32,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.vocab_size",
-        t.vocab_size as u32,
-    );
-    // The four Granite scaling scalars + rms_norm_eps + rope_theta: stored as
-    // stringified floats (see module doc -- `GgufWriteValue` has no F32/F64
-    // variant, and `insert_metadata` is generic over `ToString`).
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.rms_norm_eps",
-        t.rms_norm_eps,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.rope_theta",
-        t.rope_theta,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.attention_multiplier",
-        t.attention_multiplier,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.embedding_multiplier",
-        t.embedding_multiplier,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.residual_multiplier",
-        t.residual_multiplier,
-    );
-    insert_metadata(
-        &mut metadata,
-        "granite_speech.decoder.logits_scaling",
-        t.logits_scaling,
-    );
-
-    insert_metadata(
-        &mut metadata,
-        TOKENIZER_GGML_MODEL_KEY,
-        TOKENIZER_GGML_MODEL_VALUE_GPT2,
-    );
-    insert_metadata_string_array(&mut metadata, TOKENIZER_GGML_TOKENS_KEY, vocab_tokens);
-    insert_metadata_string_array(&mut metadata, TOKENIZER_GGML_MERGES_KEY, merges);
-
-    metadata
+    let head_dim = t.hidden_size / t.num_attention_heads.max(1);
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .str(keys::AUDIO_TOKEN_INDEX_KEY, config.audio_token_index)
+        .str(keys::DOWNSAMPLE_RATE_KEY, config.downsample_rate as u32)
+        .str(keys::WINDOW_SIZE_KEY, config.window_size as u32)
+        .str(keys::ENCODER_INPUT_DIM_KEY, e.input_dim as u32)
+        .str(keys::ENCODER_HIDDEN_DIM_KEY, e.hidden_dim as u32)
+        .str(keys::ENCODER_NUM_LAYERS_KEY, e.num_layers as u32)
+        .str(keys::ENCODER_NUM_HEADS_KEY, e.num_heads as u32)
+        .str(keys::ENCODER_DIM_HEAD_KEY, e.dim_head as u32)
+        .str(
+            keys::ENCODER_FEEDFORWARD_MULT_KEY,
+            e.feedforward_mult as u32,
+        )
+        .str(
+            keys::ENCODER_CONV_KERNEL_SIZE_KEY,
+            e.conv_kernel_size as u32,
+        )
+        .str(
+            keys::ENCODER_CONV_EXPANSION_FACTOR_KEY,
+            e.conv_expansion_factor as u32,
+        )
+        .str(keys::ENCODER_CONTEXT_SIZE_KEY, e.context_size as u32)
+        .str(keys::ENCODER_MAX_POS_EMB_KEY, e.max_pos_emb as u32)
+        .str(keys::ENCODER_OUTPUT_DIM_KEY, e.output_dim as u32)
+        .str("granite_speech.projector.hidden_size", p.hidden_size as u32)
+        .str(
+            keys::PROJECTOR_ENCODER_HIDDEN_SIZE_KEY,
+            p.encoder_hidden_size as u32,
+        )
+        .str(
+            keys::PROJECTOR_NUM_HIDDEN_LAYERS_KEY,
+            p.num_hidden_layers as u32,
+        )
+        .str(
+            keys::PROJECTOR_NUM_ATTENTION_HEADS_KEY,
+            p.num_attention_heads as u32,
+        )
+        .str(
+            keys::PROJECTOR_INTERMEDIATE_SIZE_KEY,
+            p.intermediate_size as u32,
+        )
+        .str(
+            "granite_speech.projector.cross_attention_frequency",
+            p.cross_attention_frequency as u32,
+        )
+        .str(keys::DECODER_HIDDEN_SIZE_KEY, t.hidden_size as u32)
+        .str(
+            keys::DECODER_NUM_HIDDEN_LAYERS_KEY,
+            t.num_hidden_layers as u32,
+        )
+        .str(
+            keys::DECODER_NUM_ATTENTION_HEADS_KEY,
+            t.num_attention_heads as u32,
+        )
+        .str(keys::DECODER_HEAD_DIM_KEY, head_dim as u32)
+        .str(
+            keys::DECODER_NUM_KEY_VALUE_HEADS_KEY,
+            t.num_key_value_heads as u32,
+        )
+        .str(
+            keys::DECODER_INTERMEDIATE_SIZE_KEY,
+            t.intermediate_size as u32,
+        )
+        .str(keys::DECODER_VOCAB_SIZE_KEY, t.vocab_size as u32)
+        .str(keys::DECODER_RMS_NORM_EPS_KEY, t.rms_norm_eps)
+        .str(keys::DECODER_ROPE_THETA_KEY, t.rope_theta)
+        .str(
+            keys::DECODER_ATTENTION_MULTIPLIER_KEY,
+            t.attention_multiplier,
+        )
+        .str(
+            keys::DECODER_EMBEDDING_MULTIPLIER_KEY,
+            t.embedding_multiplier,
+        )
+        .str(keys::DECODER_RESIDUAL_MULTIPLIER_KEY, t.residual_multiplier)
+        .str(keys::DECODER_LOGITS_SCALING_KEY, t.logits_scaling)
+        .str(TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_MODEL_VALUE_GPT2)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .string_array(TOKENIZER_GGML_MERGES_KEY, merges)
+        .build_family_metadata()
 }
 
 pub fn convert_local_granite_speech_source_to_runtime_pack(
@@ -522,7 +343,7 @@ pub fn convert_local_granite_speech_source_to_runtime_pack(
     let source = ShardedSafetensorsSource::open(
         &request.source_root,
         SOURCE_INDEX_JSON,
-        super::runtime_contract::GRANITE_SPEECH_CONTRACT_FAMILY,
+        keys::GRANITE_SPEECH_CONTRACT_FAMILY,
     )?;
 
     let tensors = build_runtime_tensors(&source)?;
@@ -531,23 +352,16 @@ pub fn convert_local_granite_speech_source_to_runtime_pack(
     let merges = load_granite_speech_merges(&request.source_root)?;
     let metadata = granite_speech_runtime_gguf_metadata(&config, request, &vocab_tokens, &merges);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(GRANITE_SPEECH_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "granite-speech OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "granite-speech OASR",
+    )?;
     Ok(GraniteSpeechImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
     })
 }
@@ -562,6 +376,64 @@ mod tests {
     fn source_root() -> Option<PathBuf> {
         let path = PathBuf::from(std::env::var_os(SOURCE_ROOT_ENV)?);
         path.join(SOURCE_INDEX_JSON).exists().then_some(path)
+    }
+
+    #[test]
+    fn pack_preserves_string_scalars_and_shortens_only_qformer_layers() {
+        let config: GraniteSpeechConfigJson = serde_json::from_str(
+            r#"{
+            "audio_token_index": 1, "downsample_rate": 2, "window_size": 4,
+            "encoder_config": {
+                "input_dim": 8, "hidden_dim": 16, "num_layers": 1, "num_heads": 2,
+                "dim_head": 8, "feedforward_mult": 2, "conv_kernel_size": 3,
+                "conv_expansion_factor": 2, "context_size": 4, "max_pos_emb": 8, "output_dim": 12
+            },
+            "projector_config": {
+                "hidden_size": 16, "encoder_hidden_size": 16, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "intermediate_size": 32, "cross_attention_frequency": 1
+            },
+            "text_config": {
+                "hidden_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2,
+                "num_key_value_heads": 1, "intermediate_size": 32, "vocab_size": 100300,
+                "rms_norm_eps": 0.00001, "attention_multiplier": 1, "embedding_multiplier": 1,
+                "residual_multiplier": 0.22, "logits_scaling": 8, "rope_theta": 10000
+            }
+        }"#,
+        )
+        .unwrap();
+        let request = GraniteSpeechImportRequest {
+            source_root: PathBuf::new(),
+            output_root: PathBuf::new(),
+            model_id: "test".into(),
+        };
+        let metadata = granite_speech_runtime_gguf_metadata(&config, &request, &[], &[]);
+        assert_eq!(metadata.len(), 37);
+        let mut scalars = BTreeMap::new();
+        for (key, value) in metadata {
+            match value {
+                GgufWriteValue::String(value) => {
+                    scalars.insert(key, value);
+                }
+                GgufWriteValue::StringArray(_)
+                    if key == TOKENIZER_GGML_TOKENS_KEY || key == TOKENIZER_GGML_MERGES_KEY => {}
+                _ => panic!("unexpected wire type for {key}"),
+            }
+        }
+        scalars.insert(
+            crate::arch::GENERAL_ARCHITECTURE_KEY.into(),
+            GRANITE_SPEECH_GGML_ARCHITECTURE_ID.into(),
+        );
+        let parsed = keys::parse_granite_speech_execution_metadata(&scalars).unwrap();
+        assert_eq!(parsed.decoder.head_dim, 8);
+        assert_eq!(parsed.decoder.residual_multiplier, 0.22);
+        assert_eq!(
+            remap_tensor_name("projector.qformer.encoder.layer.0.output_query.LayerNorm.weight"),
+            "projector.qf.0.output_query.LayerNorm.weight"
+        );
+        assert_eq!(
+            remap_tensor_name("projector.qformer.layernorm.bias"),
+            "projector.qformer.layernorm.bias"
+        );
     }
 
     #[test]

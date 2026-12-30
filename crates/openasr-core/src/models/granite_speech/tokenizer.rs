@@ -23,13 +23,13 @@ use crate::ggml_runtime::GgufMetadata;
 use crate::models::gpt2_bpe::{
     build_merge_rank, build_token_to_id, encode_prompt_text, token_to_bytes,
 };
-use crate::models::oasr_metadata::{required_metadata_string, required_metadata_string_array};
+use crate::models::oasr_metadata::{
+    TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY,
+    required_metadata_string, required_metadata_string_array,
+};
 
 const GRANITE_SPEECH_TOKENIZER_FAMILY: &str = "granite-speech";
-const TOKENIZER_GGML_MODEL_KEY: &str = "tokenizer.ggml.model";
-const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
-const TOKENIZER_GGML_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
-const TOKENIZER_GGML_MERGES_KEY: &str = "tokenizer.ggml.merges";
+pub(super) const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GraniteSpeechTokenizerError {

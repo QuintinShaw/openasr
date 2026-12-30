@@ -149,9 +149,27 @@ pub(crate) fn validate_tensor_binding_descriptors<E>(
     missing: impl Fn(&str) -> E + Copy,
     invalid: impl Fn(&str, &[u64], String) -> E + Copy,
 ) -> Result<(), E> {
-    for binding in bindings {
-        let tensor = require_tensor(index, &binding.tensor_name, missing)?;
-        validate_tensor_binding(&tensor.dims, binding.as_spec(), invalid)?;
+    validate_named_tensors(
+        index,
+        bindings
+            .iter()
+            .map(|binding| (&binding.tensor_name, binding)),
+        missing,
+        |tensor, binding| validate_tensor_binding(&tensor.dims, binding.as_spec(), invalid),
+    )
+}
+
+/// Check in declaration order. Some pack contracts require literal stored
+/// dimensions or just an element count, not `ExactDims` unit-axis equivalence.
+pub(crate) fn validate_named_tensors<N: AsRef<str>, R, E>(
+    index: &GgufTensorIndex,
+    bindings: impl IntoIterator<Item = (N, R)>,
+    missing: impl Fn(&str) -> E,
+    validate: impl Fn(&GgufTensorMetadata, R) -> Result<(), E>,
+) -> Result<(), E> {
+    for (name, requirement) in bindings {
+        let tensor = require_tensor(index, name.as_ref(), &missing)?;
+        validate(tensor, requirement)?;
     }
     Ok(())
 }

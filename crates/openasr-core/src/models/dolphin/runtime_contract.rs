@@ -24,11 +24,14 @@
 
 use thiserror::Error;
 
+use crate::GgufTensorIndex;
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, optional_u64_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, optional_u64_scalar, u64_to_usize,
+    validate_positive_usize,
 };
-use crate::{GgufTensorIndex, GgufTensorMetadata};
+use crate::models::runtime_pack_contract::{metadata_validation_error, tensor_validation_error};
+use crate::models::tensor_binding::validate_named_tensors;
 
 use super::encoder_graph::subsample_width;
 use super::package_import::DolphinLanguageScheme;
@@ -61,7 +64,8 @@ pub(crate) const DOLPHIN_LANGUAGE_SCHEME_KEY: &str = "dolphin.language.scheme";
 /// The char/SentencePiece vocab, stamped by the importer as a string array. Its
 /// length must agree with `dolphin.vocab_size`; the runtime detokenizes through
 /// it and fails on a missing entry.
-pub(crate) const DOLPHIN_TOKENIZER_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
+pub(crate) const DOLPHIN_TOKENIZER_TOKENS_KEY: &str =
+    crate::models::oasr_metadata::TOKENIZER_GGML_TOKENS_KEY;
 
 /// Baked sinusoidal position-table tensor names (see
 /// `package_import::sinusoidal_pos_table_max_ctx`). When a pack bakes one of
@@ -135,12 +139,8 @@ where
     M: ScalarMetadataView,
     P: DolphinPositionTableSource,
 {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key);
+    let u32_key = |key| required_u32_scalar(metadata, key);
 
     let encoder_n_layers = usize_key(DOLPHIN_ENCODER_N_LAYERS_KEY)?;
     let encoder_d_model = usize_key(DOLPHIN_ENCODER_D_MODEL_KEY)?;
@@ -181,7 +181,6 @@ where
 
     for (key, value) in [
         (DOLPHIN_ENCODER_N_LAYERS_KEY, encoder_n_layers),
-        (DOLPHIN_ENCODER_D_MODEL_KEY, encoder_d_model),
         (DOLPHIN_ENCODER_N_HEADS_KEY, encoder_n_heads),
         (DOLPHIN_ENCODER_HEAD_DIM_KEY, encoder_head_dim),
         (DOLPHIN_ENCODER_FFN_DIM_KEY, encoder_ffn_dim),
@@ -504,70 +503,56 @@ pub(crate) fn validate_dolphin_runtime_tensors_with_index(
     metadata: &DolphinExecutionMetadata,
     language_scheme: DolphinLanguageScheme,
 ) -> Result<(), DolphinTensorContractError> {
-    for (name, expected) in dolphin_runtime_tensor_element_counts(metadata, language_scheme) {
-        let tensor: &GgufTensorMetadata = index
-            .get(&name)
-            .ok_or_else(|| DolphinTensorContractError::MissingTensor { name: name.clone() })?;
-        let actual = tensor.num_elements().ok_or_else(|| {
-            DolphinTensorContractError::TensorElementCount {
-                name: name.clone(),
-                expected,
-                actual: 0,
+    validate_named_tensors(
+        index,
+        dolphin_runtime_tensor_element_counts(metadata, language_scheme),
+        |name| DolphinTensorContractError::MissingTensor { name: name.into() },
+        |tensor, expected| {
+            let actual = tensor.num_elements();
+            if actual != Some(expected) {
+                return Err(DolphinTensorContractError::TensorElementCount {
+                    name: tensor.name.clone(),
+                    expected,
+                    actual: actual.unwrap_or(0),
+                });
             }
-        })?;
-        if actual != expected {
-            return Err(DolphinTensorContractError::TensorElementCount {
-                name,
-                expected,
-                actual,
-            });
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 pub(crate) fn validate_runtime_pack_contract(
     preflight: &crate::GgufRuntimeSourcePreflight,
 ) -> Result<(), String> {
     let metadata = parse_dolphin_execution_metadata(preflight.metadata(), preflight.tensor_index())
-        .map_err(|error| {
-            crate::models::runtime_pack_contract::metadata_validation_error("dolphin", error)
-        })?;
+        .map_err(|error| metadata_validation_error("dolphin", error))?;
     // The language scheme selects the frontend, attention scheme, and the
     // required tensor set; fail closed on an unrecognized value before any
     // tensor or decode work.
     let language_scheme = parse_dolphin_language_scheme_value(
         preflight.metadata().get_string(DOLPHIN_LANGUAGE_SCHEME_KEY),
     )
-    .map_err(|error| {
-        crate::models::runtime_pack_contract::metadata_validation_error("dolphin", error)
-    })?;
+    .map_err(|error| metadata_validation_error("dolphin", error))?;
     // The runtime detokenizes through the stamped vocab; its length must agree
     // with the metadata vocab_size.
     let tokens = preflight
         .metadata()
         .get_string_array(DOLPHIN_TOKENIZER_TOKENS_KEY)
-        .ok_or_else(|| {
-            crate::models::runtime_pack_contract::tensor_validation_error(
-                DolphinTensorContractError::MissingTokenizer,
-            )
-        })?;
+        .ok_or_else(|| tensor_validation_error(DolphinTensorContractError::MissingTokenizer))?;
     if tokens.len() != metadata.vocab_size {
-        return Err(
-            crate::models::runtime_pack_contract::tensor_validation_error(
-                DolphinTensorContractError::TokenizerVocabSize {
-                    expected: metadata.vocab_size,
-                    actual: tokens.len(),
-                },
-            ),
-        );
+        return Err(tensor_validation_error(
+            DolphinTensorContractError::TokenizerVocabSize {
+                expected: metadata.vocab_size,
+                actual: tokens.len(),
+            },
+        ));
     }
     validate_dolphin_runtime_tensors_with_index(
         preflight.tensor_index(),
         &metadata,
         language_scheme,
     )
-    .map_err(crate::models::runtime_pack_contract::tensor_validation_error)
+    .map_err(tensor_validation_error)
 }
 
 #[cfg(test)]

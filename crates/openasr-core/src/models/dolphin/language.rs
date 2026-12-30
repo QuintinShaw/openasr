@@ -343,7 +343,7 @@ pub(crate) const DOLPHIN_MULTILINGUAL_CATALOG_LANGUAGES: &[&str] = &[
 
 /// First vocab id whose token content is exactly `content`. Dolphin's special
 /// tokens are unique and front-loaded (ids < 110), so a linear scan is trivial.
-fn token_id_for_content(vocab: &[String], content: &str) -> Option<u32> {
+pub(super) fn token_id_for_content(vocab: &[String], content: &str) -> Option<u32> {
     vocab
         .iter()
         .position(|token| token == content)

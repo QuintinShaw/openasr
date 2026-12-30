@@ -15,17 +15,18 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use super::runtime_contract as keys;
 use crate::VerifiedPack;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteValue};
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, decode_safetensors_payload_as_f32, encode_f16_bits_le,
+    LocalSourceImportError, SafetensorsFile, decode_safetensors_payload_as_f32, f32_tensor,
     read_source_json_file, validate_error, validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
+    dense_vocab_tokens, encode_import_tensor, float_tensor,
+};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
-use crate::nn::half::f32_to_f16_bits;
 use crate::nn::wav2vec2::fold_pos_conv_weight_norm;
 
 use crate::arch::WAV2VEC2_CTC_GGML_ARCHITECTURE_ID;
@@ -131,55 +132,23 @@ pub fn convert_local_wav2vec2_ctc_source_to_runtime_pack(
     let safetensors = SafetensorsFile::open(&model_path)?;
 
     let blank_token_id = config.pad_token_id;
-    let vocab_tokens = build_vocab_tokens(&vocab, config.vocab_size)?;
+    let vocab_tokens = dense_vocab_tokens("wav2vec2-ctc", config.vocab_size, vocab)?;
     let tensors = build_wav2vec2_runtime_tensors(&safetensors, &config, request.quantization)?;
     let metadata = wav2vec2_runtime_gguf_metadata(&config, request, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(WAV2VEC2_CTC_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "wav2vec2-ctc GGUF writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "wav2vec2-ctc GGUF",
+    )?;
     Ok(Wav2Vec2CtcImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         blank_token_id,
     })
-}
-
-/// Build the ordered `tokenizer.ggml.tokens` list (ids 0..=vocab_size-1) from the
-/// char `vocab.json` (token -> id).
-fn build_vocab_tokens(
-    vocab: &BTreeMap<String, u32>,
-    vocab_size: usize,
-) -> Result<Vec<String>, LocalSourceImportError> {
-    let mut tokens = vec![None::<String>; vocab_size];
-    for (token, &id) in vocab {
-        if (id as usize) < vocab_size {
-            tokens[id as usize] = Some(token.clone());
-        }
-    }
-    tokens
-        .into_iter()
-        .enumerate()
-        .map(|(id, token)| {
-            token.ok_or_else(|| {
-                validate_error(format!(
-                    "wav2vec2-ctc tokenizer is missing token for id {id}"
-                ))
-            })
-        })
-        .collect()
 }
 
 fn build_wav2vec2_runtime_tensors(
@@ -202,7 +171,7 @@ fn build_wav2vec2_runtime_tensors(
         if is_data2vec && canonical.contains("encoder.pos_conv_embed.layers.") {
             continue;
         }
-        let Some((target_name, force_f32)) = remap_wav2vec2_tensor_name(canonical.as_ref()) else {
+        let Some(target_name) = remap_wav2vec2_tensor_name(canonical.as_ref()) else {
             continue;
         };
         if !seen.insert(target_name.clone()) {
@@ -216,8 +185,7 @@ fn build_wav2vec2_runtime_tensors(
         out.push(make_write_tensor(
             target_name,
             target_dims,
-            values,
-            force_f32,
+            &values,
             quantization,
         )?);
     }
@@ -289,29 +257,23 @@ fn emit_data2vec_pos_conv(
             &w_tensor.dtype,
             safetensors.tensor_data(w_tensor)?,
         )?;
-        let bits: Vec<u16> = w_values.iter().copied().map(f32_to_f16_bits).collect();
-        out.push(GgufWriteTensor {
-            name: format!("enc.posconv.{i}.weight"),
-            dims: vec![kernel as u64, in_per_group as u64, out_channels as u64],
-            tensor_type: GgufWriteTensorType::F16,
-            data: encode_f16_bits_le(bits),
-        });
+        out.push(float_tensor(
+            format!("enc.posconv.{i}.weight"),
+            vec![kernel as u64, in_per_group as u64, out_channels as u64],
+            &w_values,
+            false,
+        ));
         let b_tensor = find(&b_name)?;
         let b_values = decode_safetensors_payload_as_f32(
             &b_tensor.name,
             &b_tensor.dtype,
             safetensors.tensor_data(b_tensor)?,
         )?;
-        let mut b_bytes = Vec::with_capacity(b_values.len() * 4);
-        for value in b_values {
-            b_bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        out.push(GgufWriteTensor {
-            name: format!("enc.posconv.{i}.bias"),
-            dims: vec![out_channels as u64],
-            tensor_type: GgufWriteTensorType::F32,
-            data: b_bytes,
-        });
+        out.push(f32_tensor(
+            format!("enc.posconv.{i}.bias"),
+            vec![out_channels as u64],
+            &b_values,
+        ));
     }
     Ok(out)
 }
@@ -373,65 +335,38 @@ fn fold_positional_conv(
     // ggml flat index = out*(in_per_group*K) + in*K + k  ==  PyTorch flat index,
     // so the BUFFER ORDER IS IDENTICAL; only the declared dims reverse. Store the
     // f16 bits in the same element order with reversed dims.
-    let bits: Vec<u16> = folded.iter().copied().map(f32_to_f16_bits).collect();
-    Ok(GgufWriteTensor {
-        name: "enc.posconv.weight".to_string(),
-        dims: vec![kernel as u64, in_per_group as u64, out_channels as u64],
-        tensor_type: GgufWriteTensorType::F16,
-        data: encode_f16_bits_le(bits),
-    })
+    Ok(float_tensor(
+        "enc.posconv.weight".into(),
+        vec![kernel as u64, in_per_group as u64, out_channels as u64],
+        &folded,
+        false,
+    ))
 }
 
 fn make_write_tensor(
     target_name: String,
     target_dims: Vec<u64>,
-    values: Vec<f32>,
-    force_f32: bool,
+    values: &[f32],
     quantization: Wav2Vec2CtcQuantizationMode,
 ) -> Result<GgufWriteTensor, LocalSourceImportError> {
+    // The CTC weight is eligible for quantization, but its bias stays F32.
+    let force_f32 = target_name.ends_with(".bias")
+        || target_name.contains(".norm.")
+        || target_name.contains(".gn.");
     let tensor_type = TENSOR_QUANTIZATION_CONTRACT.import_write_type(
         &target_name,
         &target_dims,
         force_f32,
         quantization,
     );
-    Ok(match tensor_type {
-        Some(qtype) => {
-            let quantized = quantize_f32_to_ggml_tensor_data(qtype, &target_dims, &values)
-                .map_err(|error| {
-                    validate_error(format!(
-                        "wav2vec2-ctc quantization failed for '{target_name}' ({qtype:?}): {error}"
-                    ))
-                })?;
-            GgufWriteTensor {
-                name: target_name,
-                dims: target_dims,
-                tensor_type: qtype,
-                data: quantized,
-            }
-        }
-        None if force_f32 => {
-            let mut bytes = Vec::with_capacity(values.len() * 4);
-            for value in values {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            GgufWriteTensor {
-                name: target_name,
-                dims: target_dims,
-                tensor_type: GgufWriteTensorType::F32,
-                data: bytes,
-            }
-        }
-        None => {
-            let bits: Vec<u16> = values.iter().copied().map(f32_to_f16_bits).collect();
-            GgufWriteTensor {
-                name: target_name,
-                dims: target_dims,
-                tensor_type: GgufWriteTensorType::F16,
-                data: encode_f16_bits_le(bits),
-            }
-        }
-    })
+    encode_import_tensor(
+        "wav2vec2-ctc",
+        target_name,
+        target_dims,
+        values,
+        tensor_type,
+        force_f32,
+    )
 }
 
 /// `enc.blk.{i}.{suffix}` — the wav2vec2 post-norm encoder-layer convention.
@@ -439,36 +374,23 @@ fn enc_blk(layer: usize, suffix: &str) -> String {
     format!("enc.blk.{layer}.{suffix}")
 }
 
-/// Map a wav2vec2 HF tensor name to its `.oasr` target name + whether it must be
-/// stored f32. Returns `None` to drop a tensor (e.g. `masked_spec_embed`).
-fn remap_wav2vec2_tensor_name(source_name: &str) -> Option<(String, bool)> {
-    if source_name == "lm_head.weight" {
-        return Some(("ctc.head.weight".to_string(), false));
-    }
-    if source_name == "lm_head.bias" {
-        return Some(("ctc.head.bias".to_string(), true));
-    }
-    if source_name == POS_CONV_BIAS {
-        return Some(("enc.posconv.bias".to_string(), true));
-    }
-    if source_name == "wav2vec2.encoder.layer_norm.weight" {
-        return Some(("enc.norm.weight".to_string(), true));
-    }
-    if source_name == "wav2vec2.encoder.layer_norm.bias" {
-        return Some(("enc.norm.bias".to_string(), true));
-    }
-    // feature projection: layer_norm (over 512 channels) + Linear 512->768.
-    if source_name == "wav2vec2.feature_projection.layer_norm.weight" {
-        return Some(("enc.fp.norm.weight".to_string(), true));
-    }
-    if source_name == "wav2vec2.feature_projection.layer_norm.bias" {
-        return Some(("enc.fp.norm.bias".to_string(), true));
-    }
-    if source_name == "wav2vec2.feature_projection.projection.weight" {
-        return Some(("enc.fp.proj.weight".to_string(), false));
-    }
-    if source_name == "wav2vec2.feature_projection.projection.bias" {
-        return Some(("enc.fp.proj.bias".to_string(), true));
+/// Map a wav2vec2 HF tensor name to its `.oasr` name, dropping unused tensors.
+fn remap_wav2vec2_tensor_name(source_name: &str) -> Option<String> {
+    match source_name {
+        "lm_head.weight" => return Some("ctc.head.weight".into()),
+        "lm_head.bias" => return Some("ctc.head.bias".into()),
+        POS_CONV_BIAS => return Some("enc.posconv.bias".into()),
+        "wav2vec2.encoder.layer_norm.weight" => return Some("enc.norm.weight".into()),
+        "wav2vec2.encoder.layer_norm.bias" => return Some("enc.norm.bias".into()),
+        "wav2vec2.feature_projection.layer_norm.weight" => {
+            return Some("enc.fp.norm.weight".into());
+        }
+        "wav2vec2.feature_projection.layer_norm.bias" => return Some("enc.fp.norm.bias".into()),
+        "wav2vec2.feature_projection.projection.weight" => {
+            return Some("enc.fp.proj.weight".into());
+        }
+        "wav2vec2.feature_projection.projection.bias" => return Some("enc.fp.proj.bias".into()),
+        _ => {}
     }
     // feature extractor conv layers.
     if let Some(rest) = source_name.strip_prefix("wav2vec2.feature_extractor.conv_layers.") {
@@ -484,9 +406,7 @@ fn remap_wav2vec2_tensor_name(source_name: &str) -> Option<(String, bool)> {
             "layer_norm.bias" => "gn.bias",
             _ => return None,
         };
-        let target = format!("enc.fe.{layer}.{suffix}");
-        let force_f32 = wav2vec2_tensor_is_f32(&target);
-        return Some((target, force_f32));
+        return Some(format!("enc.fe.{layer}.{suffix}"));
     }
     // encoder transformer layers.
     let rest = source_name.strip_prefix("wav2vec2.encoder.layers.")?;
@@ -511,38 +431,17 @@ fn remap_wav2vec2_tensor_name(source_name: &str) -> Option<(String, bool)> {
         "final_layer_norm.bias" => "final.norm.bias",
         _ => return None,
     };
-    let target = enc_blk(layer, suffix);
-    let force_f32 = wav2vec2_tensor_is_f32(&target);
-    Some((target, force_f32))
-}
-
-/// f32-required tensors: norms, biases, feature-extractor convs (f16-handled
-/// elsewhere via the no-force path is fine, but conv kernels stay f16 not f32),
-/// and the CTC head. Only the 2-D linear projections may be quantized.
-fn wav2vec2_tensor_is_f32(target_name: &str) -> bool {
-    target_name.ends_with(".bias")
-        || target_name.contains(".norm.")
-        || target_name.contains(".gn.")
-        || target_name.starts_with("ctc.head")
+    Some(enc_blk(layer, suffix))
 }
 
 /// Reverse the dims of 2-D+ projection/conv weights (HF `[out, in]` → ggml
 /// `[in, out]` for `mul_mat`; HF conv `[OC, IC, K]` → ggml `[K, IC, OC]`).
 fn normalize_wav2vec2_weight_dims(target_name: &str, source_shape: &[u64]) -> Vec<u64> {
-    if should_reverse_wav2vec2_tensor_dims(target_name) && source_shape.len() >= 2 {
-        let mut dims = source_shape.to_vec();
+    let mut dims = source_shape.to_vec();
+    if target_name.ends_with(".weight") {
         dims.reverse();
-        dims
-    } else {
-        source_shape.to_vec()
     }
-}
-
-fn should_reverse_wav2vec2_tensor_dims(target_name: &str) -> bool {
-    // Every rank>=2 `.weight`: HF `[out,in]` linears -> ggml `[in,out]`, and HF
-    // conv kernels `[OC, IC, K]` -> ggml `[K, IC, OC]`. 1-D biases/norms are
-    // untouched (handled by the len < 2 guard in normalize).
-    target_name.ends_with(".weight")
+    dims
 }
 
 /// Runtime tensor name prefix for the wav2vec2-ctc backbone (`enc.*`). Shared
@@ -565,21 +464,6 @@ fn wav2vec2_runtime_gguf_metadata(
     vocab_tokens: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
     let head_dim = config.hidden_size / config.num_attention_heads.max(1);
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32("wav2vec2.n_layers", config.num_hidden_layers as u32);
-    put_u32("wav2vec2.hidden_size", config.hidden_size as u32);
-    put_u32("wav2vec2.n_heads", config.num_attention_heads as u32);
-    put_u32("wav2vec2.head_dim", head_dim as u32);
-    put_u32("wav2vec2.ffn_dim", config.intermediate_size as u32);
-    put_u32("wav2vec2.vocab_size", config.vocab_size as u32);
     // For wav2vec2/hubert, `num_conv_pos_embeddings` IS the pos-conv kernel size
     // (single conv). For data2vec it is the LAYER COUNT, and the kernel lives in
     // `conv_pos_kernel_size`. Normalize so the runtime always reads the KERNEL
@@ -591,34 +475,44 @@ fn wav2vec2_runtime_gguf_metadata(
     } else {
         (config.num_conv_pos_embeddings, 1)
     };
-    put_u32("wav2vec2.num_conv_pos_embeddings", pos_conv_kernel as u32);
-    put_u32("wav2vec2.pos_conv_depth", pos_conv_depth as u32);
-    put_u32(
-        "wav2vec2.num_conv_pos_embedding_groups",
-        config.num_conv_pos_embedding_groups as u32,
-    );
-    put_u32("ctc.blank_token_id", config.pad_token_id);
     // Resolved config flags that drive the runtime graph branches. data2vec-audio
     // ALWAYS uses a post-norm encoder (Data2VecAudioEncoderLayer norms AFTER attn/
     // FFN; the encoder applies layer_norm before the stack, no final norm) — its
     // config `do_stable_layer_norm` is an inherited field the model ignores, so
     // force post-norm here regardless of the config value.
     let do_stable_layer_norm = config.do_stable_layer_norm && !is_data2vec;
-    put_u32(
-        "wav2vec2.do_stable_layer_norm",
-        u32::from(do_stable_layer_norm),
-    );
-    put_u32("wav2vec2.conv_bias", u32::from(config.conv_bias));
-
-    metadata.insert(
-        "wav2vec2.feat_extract_norm".to_string(),
-        GgufWriteValue::String(config.feat_extract_norm.clone()),
-    );
-    metadata.insert(
-        "tokenizer.ggml.tokens".to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .u32(keys::WAV2VEC2_N_LAYERS_KEY, config.num_hidden_layers as u32)
+        .u32(keys::WAV2VEC2_HIDDEN_SIZE_KEY, config.hidden_size as u32)
+        .u32(
+            keys::WAV2VEC2_N_HEADS_KEY,
+            config.num_attention_heads as u32,
+        )
+        .u32(keys::WAV2VEC2_HEAD_DIM_KEY, head_dim as u32)
+        .u32(keys::WAV2VEC2_FFN_DIM_KEY, config.intermediate_size as u32)
+        .u32(keys::WAV2VEC2_VOCAB_SIZE_KEY, config.vocab_size as u32)
+        .u32(
+            keys::WAV2VEC2_NUM_CONV_POS_EMBEDDINGS_KEY,
+            pos_conv_kernel as u32,
+        )
+        .u32(keys::WAV2VEC2_POS_CONV_DEPTH_KEY, pos_conv_depth as u32)
+        .u32(
+            keys::WAV2VEC2_NUM_CONV_POS_EMBEDDING_GROUPS_KEY,
+            config.num_conv_pos_embedding_groups as u32,
+        )
+        .u32(keys::WAV2VEC2_CTC_BLANK_TOKEN_ID_KEY, config.pad_token_id)
+        .u32(
+            keys::WAV2VEC2_DO_STABLE_LAYER_NORM_KEY,
+            u32::from(do_stable_layer_norm),
+        )
+        .u32(keys::WAV2VEC2_CONV_BIAS_KEY, u32::from(config.conv_bias))
+        .str(
+            keys::WAV2VEC2_FEAT_EXTRACT_NORM_KEY,
+            &config.feat_extract_norm,
+        )
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata()
 }
 
 #[cfg(test)]
@@ -651,6 +545,60 @@ mod tests {
             conv_bias: false,
             model_type: "wav2vec2".to_string(),
             conv_pos_kernel_size: 0,
+        }
+    }
+
+    #[test]
+    fn mapped_storage_preserves_norms_biases_and_encoder_floor() {
+        use crate::ggml_runtime::GgufWriteTensorType::{F16, F32, Q4_K, Q8_0};
+        for (source, expected) in [
+            ("lm_head.weight", Q4_K),
+            ("lm_head.bias", F32),
+            ("wav2vec2.encoder.layer_norm.weight", F32),
+            ("wav2vec2.feature_projection.layer_norm.weight", F32),
+            (
+                "wav2vec2.feature_extractor.conv_layers.0.layer_norm.weight",
+                F32,
+            ),
+            ("wav2vec2.feature_projection.projection.weight", Q8_0),
+        ] {
+            let name = remap_wav2vec2_tensor_name(source).expect("mapped");
+            let dims = if expected == F32 {
+                vec![256]
+            } else {
+                vec![256, 1]
+            };
+            let tensor = make_write_tensor(name, dims, &[0.5; 256], PackQuant::Q4_K).unwrap();
+            assert_eq!(tensor.tensor_type, expected, "{source}");
+        }
+        let conv = make_write_tensor(
+            "enc.fe.0.conv.weight".into(),
+            vec![2, 1, 2],
+            &[1.0, -2.0, 0.0, 0.5],
+            PackQuant::Q4_K,
+        )
+        .unwrap();
+        assert_eq!(conv.tensor_type, F16);
+        assert_eq!(conv.data, [0, 60, 0, 192, 0, 0, 0, 56]);
+    }
+
+    #[test]
+    fn data2vec_writes_kernel_depth_and_post_norm_as_u32() {
+        let config = Wav2Vec2ConfigJson {
+            model_type: "data2vec-audio".into(),
+            num_conv_pos_embeddings: 3,
+            conv_pos_kernel_size: 19,
+            do_stable_layer_norm: true,
+            ..fixture_config()
+        };
+        let metadata = wav2vec2_runtime_gguf_metadata(&config, &fixture_request(), &[]);
+        assert_eq!(metadata.len(), 15);
+        for (key, value) in [
+            ("wav2vec2.num_conv_pos_embeddings", 19),
+            ("wav2vec2.pos_conv_depth", 3),
+            ("wav2vec2.do_stable_layer_norm", 0),
+        ] {
+            assert_eq!(metadata[key], GgufWriteValue::U32(value));
         }
     }
 

@@ -367,19 +367,11 @@ fn build_layer_weights<'a, 'p>(
     })
 }
 
-fn packed_projector_tensor_name(name: &str) -> String {
-    const LONG_PREFIX: &str = "projector.qformer.encoder.layer.";
-    match name.strip_prefix(LONG_PREFIX) {
-        Some(rest) => format!("projector.qf.{rest}"),
-        None => name.to_string(),
-    }
-}
-
 fn loaded_tensor<'a>(
     loaded: &GgmlLoadedWeightContext,
     name: &str,
 ) -> Result<GgmlCpuTensor<'a>, GraniteSpeechProjectorError> {
-    let packed_name = packed_projector_tensor_name(name);
+    let packed_name = super::package_import::remap_tensor_name(name);
     loaded
         .tensor(&packed_name)
         .map(GgmlLoadedTensor::as_graph_tensor)
