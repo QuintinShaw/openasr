@@ -12,131 +12,82 @@
 //! hparams; today every hparam is a required `u64`, so a key list is the
 //! honest representation.
 
+// When runtime parsers also need named keys, emit both views in schema order.
+macro_rules! required_hparams {
+    ($schema:ident, $($key:ident = $value:literal,)+) => {
+        $(pub(crate) const $key: &str = $value;)+
+        pub(crate) static $schema: &[&str] = &[$($key,)+];
+    };
+}
+
 // ── Whisper hparam keys ───────────────────────────────────────────────────────
 
-pub(crate) const WHISPER_ENCODER_BLOCK_COUNT_KEY: &str = "whisper.encoder.block_count";
-pub(crate) const WHISPER_DECODER_BLOCK_COUNT_KEY: &str = "whisper.decoder.block_count";
-pub(crate) const WHISPER_ENCODER_CONTEXT_LENGTH_KEY: &str = "whisper.encoder.context_length";
-pub(crate) const WHISPER_ENCODER_EMBEDDING_LENGTH_KEY: &str = "whisper.encoder.embedding_length";
-pub(crate) const WHISPER_ENCODER_HEAD_COUNT_KEY: &str = "whisper.encoder.attention.head_count";
-pub(crate) const WHISPER_DECODER_EMBEDDING_LENGTH_KEY: &str = "whisper.decoder.embedding_length";
-pub(crate) const WHISPER_DECODER_HEAD_COUNT_KEY: &str = "whisper.decoder.attention.head_count";
-pub(crate) const WHISPER_DECODER_CONTEXT_LENGTH_KEY: &str = "whisper.decoder.context_length";
-pub(crate) const WHISPER_ENCODER_MELS_COUNT_KEY: &str = "whisper.encoder.mels_count";
-pub(crate) const WHISPER_VOCAB_SIZE_KEY: &str = "whisper.vocab_size";
-
-pub(crate) static WHISPER_HPARAM_SCHEMA: &[&str] = &[
-    WHISPER_ENCODER_BLOCK_COUNT_KEY,
-    WHISPER_ENCODER_EMBEDDING_LENGTH_KEY,
-    WHISPER_ENCODER_HEAD_COUNT_KEY,
-    WHISPER_ENCODER_CONTEXT_LENGTH_KEY,
-    WHISPER_ENCODER_MELS_COUNT_KEY,
-    WHISPER_DECODER_BLOCK_COUNT_KEY,
-    WHISPER_DECODER_EMBEDDING_LENGTH_KEY,
-    WHISPER_DECODER_HEAD_COUNT_KEY,
-    WHISPER_DECODER_CONTEXT_LENGTH_KEY,
-    WHISPER_VOCAB_SIZE_KEY,
-];
+required_hparams! {
+    WHISPER_HPARAM_SCHEMA,
+    WHISPER_ENCODER_BLOCK_COUNT_KEY = "whisper.encoder.block_count",
+    WHISPER_ENCODER_EMBEDDING_LENGTH_KEY = "whisper.encoder.embedding_length",
+    WHISPER_ENCODER_HEAD_COUNT_KEY = "whisper.encoder.attention.head_count",
+    WHISPER_ENCODER_CONTEXT_LENGTH_KEY = "whisper.encoder.context_length",
+    WHISPER_ENCODER_MELS_COUNT_KEY = "whisper.encoder.mels_count",
+    WHISPER_DECODER_BLOCK_COUNT_KEY = "whisper.decoder.block_count",
+    WHISPER_DECODER_EMBEDDING_LENGTH_KEY = "whisper.decoder.embedding_length",
+    WHISPER_DECODER_HEAD_COUNT_KEY = "whisper.decoder.attention.head_count",
+    WHISPER_DECODER_CONTEXT_LENGTH_KEY = "whisper.decoder.context_length",
+    WHISPER_VOCAB_SIZE_KEY = "whisper.vocab_size",
+}
 
 // ── Qwen3-ASR hparam keys ────────────────────────────────────────────────────
 
 pub(crate) const QWEN3_ARCHITECTURE_VALUE: &str = "qwen3-asr";
-pub(crate) const QWEN3_SAMPLE_RATE_KEY: &str = "qwen3-asr.sample_rate";
-pub(crate) const QWEN3_MELS_COUNT_KEY: &str = "qwen3-asr.n_mels";
-pub(crate) const QWEN3_N_FFT_KEY: &str = "qwen3-asr.n_fft";
-pub(crate) const QWEN3_WIN_LENGTH_KEY: &str = "qwen3-asr.win_length";
-pub(crate) const QWEN3_HOP_LENGTH_KEY: &str = "qwen3-asr.hop_length";
-pub(crate) const QWEN3_AUDIO_LAYERS_KEY: &str = "qwen3-asr.audio.n_layers";
-pub(crate) const QWEN3_AUDIO_D_MODEL_KEY: &str = "qwen3-asr.audio.d_model";
-pub(crate) const QWEN3_AUDIO_HEADS_KEY: &str = "qwen3-asr.audio.n_heads";
-pub(crate) const QWEN3_LLM_LAYERS_KEY: &str = "qwen3-asr.llm.n_layers";
-pub(crate) const QWEN3_LLM_D_MODEL_KEY: &str = "qwen3-asr.llm.d_model";
-pub(crate) const QWEN3_LLM_HEADS_KEY: &str = "qwen3-asr.llm.n_heads";
-pub(crate) const QWEN3_LLM_KV_HEADS_KEY: &str = "qwen3-asr.llm.n_kv_heads";
-pub(crate) const QWEN3_LLM_HEAD_DIM_KEY: &str = "qwen3-asr.llm.head_dim";
-pub(crate) const QWEN3_LLM_VOCAB_SIZE_KEY: &str = "qwen3-asr.llm.vocab_size";
-pub(crate) const QWEN3_LLM_MAX_POSITIONS_KEY: &str = "qwen3-asr.llm.max_pos";
-pub(crate) const QWEN3_AUDIO_START_TOKEN_ID_KEY: &str = "qwen3-asr.audio_start_token_id";
-pub(crate) const QWEN3_AUDIO_END_TOKEN_ID_KEY: &str = "qwen3-asr.audio_end_token_id";
-pub(crate) const QWEN3_AUDIO_PAD_TOKEN_ID_KEY: &str = "qwen3-asr.audio_pad_token_id";
-pub(crate) const QWEN3_EOS_TOKEN_ID_KEY: &str = "qwen3-asr.eos_token_id";
-pub(crate) const QWEN3_PAD_TOKEN_ID_KEY: &str = "qwen3-asr.pad_token_id";
-
-pub(crate) static QWEN3_ASR_HPARAM_SCHEMA: &[&str] = &[
-    QWEN3_SAMPLE_RATE_KEY,
-    QWEN3_MELS_COUNT_KEY,
-    QWEN3_N_FFT_KEY,
-    QWEN3_WIN_LENGTH_KEY,
-    QWEN3_HOP_LENGTH_KEY,
-    QWEN3_AUDIO_LAYERS_KEY,
-    QWEN3_AUDIO_D_MODEL_KEY,
-    QWEN3_AUDIO_HEADS_KEY,
-    QWEN3_LLM_LAYERS_KEY,
-    QWEN3_LLM_D_MODEL_KEY,
-    QWEN3_LLM_HEADS_KEY,
-    QWEN3_LLM_KV_HEADS_KEY,
-    QWEN3_LLM_HEAD_DIM_KEY,
-    QWEN3_LLM_VOCAB_SIZE_KEY,
-    QWEN3_LLM_MAX_POSITIONS_KEY,
-    QWEN3_AUDIO_START_TOKEN_ID_KEY,
-    QWEN3_AUDIO_END_TOKEN_ID_KEY,
-    QWEN3_AUDIO_PAD_TOKEN_ID_KEY,
-    QWEN3_EOS_TOKEN_ID_KEY,
-    QWEN3_PAD_TOKEN_ID_KEY,
-];
+required_hparams! {
+    QWEN3_ASR_HPARAM_SCHEMA,
+    QWEN3_SAMPLE_RATE_KEY = "qwen3-asr.sample_rate",
+    QWEN3_MELS_COUNT_KEY = "qwen3-asr.n_mels",
+    QWEN3_N_FFT_KEY = "qwen3-asr.n_fft",
+    QWEN3_WIN_LENGTH_KEY = "qwen3-asr.win_length",
+    QWEN3_HOP_LENGTH_KEY = "qwen3-asr.hop_length",
+    QWEN3_AUDIO_LAYERS_KEY = "qwen3-asr.audio.n_layers",
+    QWEN3_AUDIO_D_MODEL_KEY = "qwen3-asr.audio.d_model",
+    QWEN3_AUDIO_HEADS_KEY = "qwen3-asr.audio.n_heads",
+    QWEN3_LLM_LAYERS_KEY = "qwen3-asr.llm.n_layers",
+    QWEN3_LLM_D_MODEL_KEY = "qwen3-asr.llm.d_model",
+    QWEN3_LLM_HEADS_KEY = "qwen3-asr.llm.n_heads",
+    QWEN3_LLM_KV_HEADS_KEY = "qwen3-asr.llm.n_kv_heads",
+    QWEN3_LLM_HEAD_DIM_KEY = "qwen3-asr.llm.head_dim",
+    QWEN3_LLM_VOCAB_SIZE_KEY = "qwen3-asr.llm.vocab_size",
+    QWEN3_LLM_MAX_POSITIONS_KEY = "qwen3-asr.llm.max_pos",
+    QWEN3_AUDIO_START_TOKEN_ID_KEY = "qwen3-asr.audio_start_token_id",
+    QWEN3_AUDIO_END_TOKEN_ID_KEY = "qwen3-asr.audio_end_token_id",
+    QWEN3_AUDIO_PAD_TOKEN_ID_KEY = "qwen3-asr.audio_pad_token_id",
+    QWEN3_EOS_TOKEN_ID_KEY = "qwen3-asr.eos_token_id",
+    QWEN3_PAD_TOKEN_ID_KEY = "qwen3-asr.pad_token_id",
+}
 
 // ── Cohere Transcribe hparam keys ────────────────────────────────────────────
 
 pub(crate) const COHERE_TRANSCRIBE_ARCHITECTURE_VALUE: &str = "cohere-transcribe";
-pub(crate) const COHERE_TRANSCRIBE_VOCAB_SIZE_KEY: &str = "cohere_transcribe.vocab_size";
-pub(crate) const COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY: &str = "cohere_transcribe.encoder.n_layers";
-pub(crate) const COHERE_TRANSCRIBE_ENCODER_D_MODEL_KEY: &str = "cohere_transcribe.encoder.d_model";
-pub(crate) const COHERE_TRANSCRIBE_ENCODER_HEADS_KEY: &str = "cohere_transcribe.encoder.n_heads";
-pub(crate) const COHERE_TRANSCRIBE_ENCODER_HEAD_DIM_KEY: &str =
-    "cohere_transcribe.encoder.head_dim";
-pub(crate) const COHERE_TRANSCRIBE_ENCODER_FFN_DIM_KEY: &str = "cohere_transcribe.encoder.ffn_dim";
-pub(crate) const COHERE_TRANSCRIBE_ENCODER_CONV_KERNEL_KEY: &str =
-    "cohere_transcribe.encoder.conv_kernel";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_LAYERS_KEY: &str = "cohere_transcribe.decoder.n_layers";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_D_MODEL_KEY: &str = "cohere_transcribe.decoder.d_model";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_HEADS_KEY: &str = "cohere_transcribe.decoder.n_heads";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_HEAD_DIM_KEY: &str =
-    "cohere_transcribe.decoder.head_dim";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_FFN_DIM_KEY: &str = "cohere_transcribe.decoder.ffn_dim";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_MAX_CONTEXT_KEY: &str =
-    "cohere_transcribe.decoder.max_ctx";
-pub(crate) const COHERE_TRANSCRIBE_DECODER_START_TOKEN_ID_KEY: &str =
-    "cohere_transcribe.decoder.start_token_id";
-pub(crate) const COHERE_TRANSCRIBE_AUDIO_SAMPLE_RATE_KEY: &str =
-    "cohere_transcribe.audio.sample_rate";
-pub(crate) const COHERE_TRANSCRIBE_AUDIO_MELS_COUNT_KEY: &str = "cohere_transcribe.audio.n_mels";
-pub(crate) const COHERE_TRANSCRIBE_AUDIO_N_FFT_KEY: &str = "cohere_transcribe.audio.n_fft";
-pub(crate) const COHERE_TRANSCRIBE_AUDIO_HOP_LENGTH_KEY: &str =
-    "cohere_transcribe.audio.hop_length";
-pub(crate) const COHERE_TRANSCRIBE_AUDIO_WIN_LENGTH_KEY: &str =
-    "cohere_transcribe.audio.win_length";
-
-pub(crate) static COHERE_TRANSCRIBE_HPARAM_SCHEMA: &[&str] = &[
-    COHERE_TRANSCRIBE_VOCAB_SIZE_KEY,
-    COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY,
-    COHERE_TRANSCRIBE_ENCODER_D_MODEL_KEY,
-    COHERE_TRANSCRIBE_ENCODER_HEADS_KEY,
-    COHERE_TRANSCRIBE_ENCODER_HEAD_DIM_KEY,
-    COHERE_TRANSCRIBE_ENCODER_FFN_DIM_KEY,
-    COHERE_TRANSCRIBE_ENCODER_CONV_KERNEL_KEY,
-    COHERE_TRANSCRIBE_DECODER_LAYERS_KEY,
-    COHERE_TRANSCRIBE_DECODER_D_MODEL_KEY,
-    COHERE_TRANSCRIBE_DECODER_HEADS_KEY,
-    COHERE_TRANSCRIBE_DECODER_HEAD_DIM_KEY,
-    COHERE_TRANSCRIBE_DECODER_FFN_DIM_KEY,
-    COHERE_TRANSCRIBE_DECODER_MAX_CONTEXT_KEY,
-    COHERE_TRANSCRIBE_DECODER_START_TOKEN_ID_KEY,
-    COHERE_TRANSCRIBE_AUDIO_SAMPLE_RATE_KEY,
-    COHERE_TRANSCRIBE_AUDIO_MELS_COUNT_KEY,
-    COHERE_TRANSCRIBE_AUDIO_N_FFT_KEY,
-    COHERE_TRANSCRIBE_AUDIO_HOP_LENGTH_KEY,
-    COHERE_TRANSCRIBE_AUDIO_WIN_LENGTH_KEY,
-];
+required_hparams! {
+    COHERE_TRANSCRIBE_HPARAM_SCHEMA,
+    COHERE_TRANSCRIBE_VOCAB_SIZE_KEY = "cohere_transcribe.vocab_size",
+    COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY = "cohere_transcribe.encoder.n_layers",
+    COHERE_TRANSCRIBE_ENCODER_D_MODEL_KEY = "cohere_transcribe.encoder.d_model",
+    COHERE_TRANSCRIBE_ENCODER_HEADS_KEY = "cohere_transcribe.encoder.n_heads",
+    COHERE_TRANSCRIBE_ENCODER_HEAD_DIM_KEY = "cohere_transcribe.encoder.head_dim",
+    COHERE_TRANSCRIBE_ENCODER_FFN_DIM_KEY = "cohere_transcribe.encoder.ffn_dim",
+    COHERE_TRANSCRIBE_ENCODER_CONV_KERNEL_KEY = "cohere_transcribe.encoder.conv_kernel",
+    COHERE_TRANSCRIBE_DECODER_LAYERS_KEY = "cohere_transcribe.decoder.n_layers",
+    COHERE_TRANSCRIBE_DECODER_D_MODEL_KEY = "cohere_transcribe.decoder.d_model",
+    COHERE_TRANSCRIBE_DECODER_HEADS_KEY = "cohere_transcribe.decoder.n_heads",
+    COHERE_TRANSCRIBE_DECODER_HEAD_DIM_KEY = "cohere_transcribe.decoder.head_dim",
+    COHERE_TRANSCRIBE_DECODER_FFN_DIM_KEY = "cohere_transcribe.decoder.ffn_dim",
+    COHERE_TRANSCRIBE_DECODER_MAX_CONTEXT_KEY = "cohere_transcribe.decoder.max_ctx",
+    COHERE_TRANSCRIBE_DECODER_START_TOKEN_ID_KEY = "cohere_transcribe.decoder.start_token_id",
+    COHERE_TRANSCRIBE_AUDIO_SAMPLE_RATE_KEY = "cohere_transcribe.audio.sample_rate",
+    COHERE_TRANSCRIBE_AUDIO_MELS_COUNT_KEY = "cohere_transcribe.audio.n_mels",
+    COHERE_TRANSCRIBE_AUDIO_N_FFT_KEY = "cohere_transcribe.audio.n_fft",
+    COHERE_TRANSCRIBE_AUDIO_HOP_LENGTH_KEY = "cohere_transcribe.audio.hop_length",
+    COHERE_TRANSCRIBE_AUDIO_WIN_LENGTH_KEY = "cohere_transcribe.audio.win_length",
+}
 
 // ── Cohere Transcribe 2 hparam keys ─────────────────────────────────────────
 
@@ -145,61 +96,34 @@ pub(crate) static COHERE_TRANSCRIBE_HPARAM_SCHEMA: &[&str] = &[
 /// Transcribe importer: the two checkpoints use different tensor layouts and
 /// decoder contracts even though both are multilingual Conformer ASR models.
 pub(crate) const COHERE_V2_ARCHITECTURE_VALUE: &str = "cohere_asr_v2";
-pub(crate) const COHERE_V2_VOCAB_SIZE_KEY: &str = "cohere_v2.vocab_size";
-pub(crate) const COHERE_V2_ENCODER_LAYERS_KEY: &str = "cohere_v2.encoder.n_layers";
-pub(crate) const COHERE_V2_ENCODER_D_MODEL_KEY: &str = "cohere_v2.encoder.d_model";
-pub(crate) const COHERE_V2_ENCODER_HEADS_KEY: &str = "cohere_v2.encoder.n_heads";
-pub(crate) const COHERE_V2_ENCODER_HEAD_DIM_KEY: &str = "cohere_v2.encoder.head_dim";
-pub(crate) const COHERE_V2_ENCODER_FFN_DIM_KEY: &str = "cohere_v2.encoder.ffn_dim";
-pub(crate) const COHERE_V2_ENCODER_CONV_KERNEL_KEY: &str = "cohere_v2.encoder.conv_kernel";
-pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY: &str =
-    "cohere_v2.encoder.subsampling_channels";
-pub(crate) const COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY: &str =
-    "cohere_v2.encoder.subsampling_factor";
-pub(crate) const COHERE_V2_DECODER_LAYERS_KEY: &str = "cohere_v2.decoder.n_layers";
-pub(crate) const COHERE_V2_DECODER_D_MODEL_KEY: &str = "cohere_v2.decoder.d_model";
-pub(crate) const COHERE_V2_DECODER_HEADS_KEY: &str = "cohere_v2.decoder.n_heads";
-pub(crate) const COHERE_V2_DECODER_KV_HEADS_KEY: &str = "cohere_v2.decoder.n_kv_heads";
-pub(crate) const COHERE_V2_DECODER_HEAD_DIM_KEY: &str = "cohere_v2.decoder.head_dim";
-pub(crate) const COHERE_V2_DECODER_FFN_DIM_KEY: &str = "cohere_v2.decoder.ffn_dim";
-pub(crate) const COHERE_V2_DECODER_MAX_CONTEXT_KEY: &str = "cohere_v2.decoder.max_ctx";
-pub(crate) const COHERE_V2_DECODER_START_TOKEN_ID_KEY: &str = "cohere_v2.decoder.start_token_id";
-pub(crate) const COHERE_V2_DECODER_BOS_TOKEN_ID_KEY: &str = "cohere_v2.decoder.bos_token_id";
-pub(crate) const COHERE_V2_DECODER_EOS_TOKEN_ID_KEY: &str = "cohere_v2.decoder.eos_token_id";
-pub(crate) const COHERE_V2_DECODER_PAD_TOKEN_ID_KEY: &str = "cohere_v2.decoder.pad_token_id";
-pub(crate) const COHERE_V2_AUDIO_SAMPLE_RATE_KEY: &str = "cohere_v2.audio.sample_rate";
-pub(crate) const COHERE_V2_AUDIO_MELS_COUNT_KEY: &str = "cohere_v2.audio.n_mels";
-pub(crate) const COHERE_V2_AUDIO_N_FFT_KEY: &str = "cohere_v2.audio.n_fft";
-pub(crate) const COHERE_V2_AUDIO_HOP_LENGTH_KEY: &str = "cohere_v2.audio.hop_length";
-pub(crate) const COHERE_V2_AUDIO_WIN_LENGTH_KEY: &str = "cohere_v2.audio.win_length";
-
-pub(crate) static COHERE_V2_HPARAM_SCHEMA: &[&str] = &[
-    COHERE_V2_VOCAB_SIZE_KEY,
-    COHERE_V2_ENCODER_LAYERS_KEY,
-    COHERE_V2_ENCODER_D_MODEL_KEY,
-    COHERE_V2_ENCODER_HEADS_KEY,
-    COHERE_V2_ENCODER_HEAD_DIM_KEY,
-    COHERE_V2_ENCODER_FFN_DIM_KEY,
-    COHERE_V2_ENCODER_CONV_KERNEL_KEY,
-    COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY,
-    COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY,
-    COHERE_V2_DECODER_LAYERS_KEY,
-    COHERE_V2_DECODER_D_MODEL_KEY,
-    COHERE_V2_DECODER_HEADS_KEY,
-    COHERE_V2_DECODER_KV_HEADS_KEY,
-    COHERE_V2_DECODER_HEAD_DIM_KEY,
-    COHERE_V2_DECODER_FFN_DIM_KEY,
-    COHERE_V2_DECODER_MAX_CONTEXT_KEY,
-    COHERE_V2_DECODER_START_TOKEN_ID_KEY,
-    COHERE_V2_DECODER_BOS_TOKEN_ID_KEY,
-    COHERE_V2_DECODER_EOS_TOKEN_ID_KEY,
-    COHERE_V2_DECODER_PAD_TOKEN_ID_KEY,
-    COHERE_V2_AUDIO_SAMPLE_RATE_KEY,
-    COHERE_V2_AUDIO_MELS_COUNT_KEY,
-    COHERE_V2_AUDIO_N_FFT_KEY,
-    COHERE_V2_AUDIO_HOP_LENGTH_KEY,
-    COHERE_V2_AUDIO_WIN_LENGTH_KEY,
-];
+required_hparams! {
+    COHERE_V2_HPARAM_SCHEMA,
+    COHERE_V2_VOCAB_SIZE_KEY = "cohere_v2.vocab_size",
+    COHERE_V2_ENCODER_LAYERS_KEY = "cohere_v2.encoder.n_layers",
+    COHERE_V2_ENCODER_D_MODEL_KEY = "cohere_v2.encoder.d_model",
+    COHERE_V2_ENCODER_HEADS_KEY = "cohere_v2.encoder.n_heads",
+    COHERE_V2_ENCODER_HEAD_DIM_KEY = "cohere_v2.encoder.head_dim",
+    COHERE_V2_ENCODER_FFN_DIM_KEY = "cohere_v2.encoder.ffn_dim",
+    COHERE_V2_ENCODER_CONV_KERNEL_KEY = "cohere_v2.encoder.conv_kernel",
+    COHERE_V2_ENCODER_SUBSAMPLING_CHANNELS_KEY = "cohere_v2.encoder.subsampling_channels",
+    COHERE_V2_ENCODER_SUBSAMPLING_FACTOR_KEY = "cohere_v2.encoder.subsampling_factor",
+    COHERE_V2_DECODER_LAYERS_KEY = "cohere_v2.decoder.n_layers",
+    COHERE_V2_DECODER_D_MODEL_KEY = "cohere_v2.decoder.d_model",
+    COHERE_V2_DECODER_HEADS_KEY = "cohere_v2.decoder.n_heads",
+    COHERE_V2_DECODER_KV_HEADS_KEY = "cohere_v2.decoder.n_kv_heads",
+    COHERE_V2_DECODER_HEAD_DIM_KEY = "cohere_v2.decoder.head_dim",
+    COHERE_V2_DECODER_FFN_DIM_KEY = "cohere_v2.decoder.ffn_dim",
+    COHERE_V2_DECODER_MAX_CONTEXT_KEY = "cohere_v2.decoder.max_ctx",
+    COHERE_V2_DECODER_START_TOKEN_ID_KEY = "cohere_v2.decoder.start_token_id",
+    COHERE_V2_DECODER_BOS_TOKEN_ID_KEY = "cohere_v2.decoder.bos_token_id",
+    COHERE_V2_DECODER_EOS_TOKEN_ID_KEY = "cohere_v2.decoder.eos_token_id",
+    COHERE_V2_DECODER_PAD_TOKEN_ID_KEY = "cohere_v2.decoder.pad_token_id",
+    COHERE_V2_AUDIO_SAMPLE_RATE_KEY = "cohere_v2.audio.sample_rate",
+    COHERE_V2_AUDIO_MELS_COUNT_KEY = "cohere_v2.audio.n_mels",
+    COHERE_V2_AUDIO_N_FFT_KEY = "cohere_v2.audio.n_fft",
+    COHERE_V2_AUDIO_HOP_LENGTH_KEY = "cohere_v2.audio.hop_length",
+    COHERE_V2_AUDIO_WIN_LENGTH_KEY = "cohere_v2.audio.win_length",
+}
 
 // ── parakeet-ctc (FastConformer-CTC) hparam schema (goal-1) ──────────────────
 pub(crate) static PARAKEET_CTC_HPARAM_SCHEMA: &[&str] = &[
