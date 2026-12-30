@@ -1,5 +1,5 @@
-//! Continuous batching for Whisper, Cohere and Moonshine. Qwen uses the
-//! active registry and reuse signal but has its own batch owner.
+//! Shared ServeBatch worker and queue, with the encoder-decoder batch driver.
+//! Qwen uses the same worker with its own causal decoder batch driver.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
@@ -18,7 +18,7 @@ use crate::models::native_execution_services::{
     current_native_execution_context, current_runtime_receipts, install_native_execution_context,
 };
 use crate::models::runtime_receipts::{
-    RuntimeOwnerGuard, RuntimeReceiptCollector, RuntimeResourceGuard,
+    RuntimeOwnerDescriptor, RuntimeReceiptCollector, RuntimeResourceGuard,
 };
 use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeConfig;
 use crate::models::serve_batch_env::{
@@ -89,14 +89,14 @@ pub(crate) trait Seq2SeqServeRuntime: Sized {
 /// Per-family identity/config/output seam. Bound once per family (a ZST).
 pub(crate) trait Seq2SeqServeBatchFamily: Sized + 'static {
     type Runtime: Seq2SeqServeRuntime<Job = Self::Job, Error = Self::Error>;
-    type Job;
+    type Job: 'static;
     type Slot;
-    type Output;
+    type Output: 'static;
     // `Display` lets the generic owner reproduce cohere's `error.to_string()`
     // re-wrapping (`fail_all_active_slots` / refill seed failure) where one
     // error is stringified and cloned into per-slot `DecodeFailed` replies.
     // All family error enums derive thiserror `Error` (hence `Display`).
-    type Error: std::fmt::Display;
+    type Error: std::fmt::Display + 'static;
     type EngineKey: Clone + Eq + std::hash::Hash;
 
     const THREAD_NAME_PREFIX: &'static str;
@@ -188,36 +188,103 @@ pub(crate) const SERVE_BATCH_CANCEL_REASON: &str =
 /// context (request id + cancel/pause/resume control -- never a
 /// thread-local), and the reply channel the owner thread sends the decode
 /// result back through.
-pub(crate) struct Envelope<F: Seq2SeqServeBatchFamily> {
-    pub job: F::Job,
-    pub context: Arc<crate::RequestExecutionContext>,
+pub(crate) type Envelope<F> = ServeBatchRequest<
+    <F as Seq2SeqServeBatchFamily>::Job,
+    <F as Seq2SeqServeBatchFamily>::Output,
+    <F as Seq2SeqServeBatchFamily>::Error,
+    Arc<crate::RequestExecutionContext>,
+>;
+
+pub(crate) struct ServeBatchRequest<J, O, E, C = ()> {
+    pub job: J,
+    pub context: C,
     pub native_execution_context: Option<NativeExecutionContext>,
-    pub reply: mpsc::Sender<Result<F::Output, F::Error>>,
+    pub reply: mpsc::Sender<Result<O, E>>,
 }
 
-impl<F: Seq2SeqServeBatchFamily> Envelope<F> {
-    // Defer otherwise valid requests that cannot share this graph operation.
-    // The owner still validates the complete lane before executing a batch.
-    fn can_join(&self, job: &F::Job, native: Option<&NativeExecutionContext>) -> bool {
-        F::can_batch_with(job, &self.job)
-            && NativeExecutionContext::can_share_graph(
-                native,
-                self.native_execution_context.as_ref(),
-            )
+impl<J, O, E, C> ServeBatchRequest<J, O, E, C> {
+    // Only check this pair; the batch driver still validates the full lane.
+    pub(super) fn can_join(&self, native: Option<&NativeExecutionContext>) -> bool {
+        NativeExecutionContext::can_share_graph(native, self.native_execution_context.as_ref())
     }
 
-    fn can_batch_with(&self, next: &Self) -> bool {
-        next.can_join(&self.job, self.native_execution_context.as_ref())
+    pub(super) fn prepare<S>(
+        self,
+        prepare: impl FnOnce(J) -> Result<S, E>,
+    ) -> Option<ServeBatchSlot<S, O, E, C>> {
+        match prepare(self.job) {
+            Ok(slot) => Some(ServeBatchSlot {
+                slot,
+                context: self.context,
+                native_execution_context: self.native_execution_context,
+                reply: self.reply,
+            }),
+            Err(error) => {
+                let _ = self.reply.send(Err(error));
+                None
+            }
+        }
     }
 }
 
-/// A slot currently occupying a batch lane, pairing the family slot state with
-/// its execution context and the reply channel that owns its result.
-struct ActiveBatchSlot<F: Seq2SeqServeBatchFamily> {
-    slot: F::Slot,
-    context: Arc<crate::RequestExecutionContext>,
-    native_execution_context: Option<NativeExecutionContext>,
-    reply: mpsc::Sender<Result<F::Output, F::Error>>,
+/// An occupied lane carrying the original request's context and reply.
+pub(super) struct ServeBatchSlot<S, O, E, C = ()> {
+    pub(super) slot: S,
+    pub(super) context: C,
+    pub(super) native_execution_context: Option<NativeExecutionContext>,
+    pub(super) reply: mpsc::Sender<Result<O, E>>,
+}
+
+type ActiveBatchSlot<F> = ServeBatchSlot<
+    <F as Seq2SeqServeBatchFamily>::Slot,
+    <F as Seq2SeqServeBatchFamily>::Output,
+    <F as Seq2SeqServeBatchFamily>::Error,
+    Arc<crate::RequestExecutionContext>,
+>;
+
+impl<S, O, E, C> ServeBatchSlot<S, O, E, C> {
+    pub(super) fn into_request<J>(
+        self,
+        into_job: impl FnOnce(S) -> J,
+    ) -> ServeBatchRequest<J, O, E, C> {
+        ServeBatchRequest {
+            job: into_job(self.slot),
+            context: self.context,
+            native_execution_context: self.native_execution_context,
+            reply: self.reply,
+        }
+    }
+
+    pub(super) fn finish(self, finish: impl FnOnce(S) -> Result<O, E>) {
+        let _ = self.reply.send(finish(self.slot));
+    }
+}
+
+pub(super) fn fail_serve_batch_slots<S, O, E: std::fmt::Display, C>(
+    slots: &mut [Option<ServeBatchSlot<S, O, E, C>>],
+    error: E,
+    wrap: impl Fn(String) -> E,
+) {
+    let reason = error.to_string();
+    for active in slots.iter_mut().filter_map(Option::take) {
+        // Keep the slot alive through delivery (it may hold an admission lease).
+        let _ = active.reply.send(Err(wrap(reason.clone())));
+    }
+}
+
+pub(super) fn for_canceled_serve_batch_slots<S>(
+    slots: &mut [Option<S>],
+    context: impl Fn(&S) -> &crate::RequestExecutionContext,
+    mut cancel: impl FnMut(usize, &mut Option<S>),
+) {
+    for (index, entry) in slots.iter_mut().enumerate() {
+        if entry
+            .as_ref()
+            .is_some_and(|slot| context(slot).is_canceled())
+        {
+            cancel(index, entry);
+        }
+    }
 }
 
 /// Transient state for a slot that has been seeded for refill but not yet
@@ -246,9 +313,16 @@ pub(crate) struct OwnerThreadState<F: Seq2SeqServeBatchFamily> {
 }
 
 #[derive(Clone)]
-struct ServeBatchReceiptContext {
+pub(super) struct ServeBatchReceiptContext {
     collector: RuntimeReceiptCollector,
     owner_id: crate::models::runtime_receipts::RuntimeOwnerId,
+}
+
+impl ServeBatchReceiptContext {
+    pub(super) fn acquire(&self, kind: &str) -> Option<RuntimeResourceGuard> {
+        let descriptor = self.collector.no_broker_resource_descriptor(kind)?;
+        self.collector.acquire_resource(self.owner_id, descriptor)
+    }
 }
 
 impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
@@ -268,11 +342,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
     }
 
     fn acquire_semantic_resource(&self, kind: String) -> Option<RuntimeResourceGuard> {
-        let receipt = self.receipt_context.as_ref()?;
-        let descriptor = receipt.collector.no_broker_resource_descriptor(&kind)?;
-        receipt
-            .collector
-            .acquire_resource(receipt.owner_id, descriptor)
+        self.receipt_context.as_ref()?.acquire(&kind)
     }
 
     fn record_serial_runtime_receipt(&mut self) {
@@ -323,7 +393,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         let _session_receipt = self.record_session_receipt(batch.len(), max_batch);
         if batch.len() <= 1 {
             for envelope in batch {
-                let Envelope {
+                let ServeBatchRequest {
                     job,
                     native_execution_context,
                     reply,
@@ -353,23 +423,9 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         }
 
         let mut slots = Vec::with_capacity(batch.len());
-        for Envelope {
-            job,
-            context,
-            native_execution_context,
-            reply,
-        } in batch
-        {
-            match F::slot_new(job) {
-                Ok(slot) => slots.push(Some(ActiveBatchSlot::<F> {
-                    slot,
-                    context,
-                    native_execution_context,
-                    reply,
-                })),
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
+        for envelope in batch {
+            if let Some(slot) = envelope.prepare(F::slot_new) {
+                slots.push(Some(slot));
             }
         }
         if slots.is_empty() {
@@ -385,7 +441,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         let active_count = slots.iter().filter(|slot| slot.is_some()).count();
         if active_count <= 1 {
             for active in slots.into_iter().flatten() {
-                let ActiveBatchSlot {
+                let ServeBatchSlot {
                     slot,
                     native_execution_context,
                     reply,
@@ -634,7 +690,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
             else {
                 break;
             };
-            let Envelope {
+            let ServeBatchRequest {
                 job,
                 context,
                 native_execution_context,
@@ -709,17 +765,14 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         prompt_len: usize,
         trace_batches: bool,
     ) -> Result<(), F::Error> {
-        let active_count = slots.iter().filter(|slot| slot.is_some()).count();
-        if active_count == 0 || active_count == slots.len() || prompt_len == 0 {
+        if prompt_len == 0 {
             return Ok(());
         }
-        let bucket_width = serve_batch_bucket_width(active_count.max(F::shrink_floor()), max_batch);
-        if bucket_width >= slots.len() {
+        let Some((previous_width, bucket_width)) =
+            compact_serve_batch_slots(slots, max_batch, F::shrink_floor())
+        else {
             return Ok(());
-        }
-
-        let previous_width = slots.len();
-        serve_batch_compact_active_slots(slots, bucket_width);
+        };
         self.reseed_rebucketed_slots(slots, prompt_len)?;
         if trace_batches {
             eprintln!(
@@ -862,7 +915,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
                 else {
                     break;
                 };
-                let Envelope {
+                let ServeBatchRequest {
                     job,
                     context,
                     native_execution_context,
@@ -969,10 +1022,8 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         template: &ActiveBatchSlot<F>,
     ) -> Option<Envelope<F>> {
         pop_fifo_refill(deferred, receiver, |candidate| {
-            candidate.can_join(
-                F::slot_job(&template.slot),
-                template.native_execution_context.as_ref(),
-            )
+            F::can_batch_with(F::slot_job(&template.slot), &candidate.job)
+                && candidate.can_join(template.native_execution_context.as_ref())
         })
     }
 
@@ -1125,8 +1176,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
         let Some(active) = slots[slot_index].take() else {
             return;
         };
-        let ActiveBatchSlot { slot, reply, .. } = active;
-        let _ = reply.send(F::slot_finish(slot));
+        active.finish(F::slot_finish);
     }
 
     /// Per-slot cancel check for the safe boundaries between batched graph
@@ -1137,18 +1187,17 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
     /// batched runtime is never aborted. Canceling one request must never
     /// fail the whole batch.
     fn finish_canceled_active_slots(slots: &mut [Option<ActiveBatchSlot<F>>]) {
-        for slot_index in 0..slots.len() {
-            let is_canceled = slots[slot_index]
-                .as_ref()
-                .is_some_and(|active| active.context.is_canceled());
-            if is_canceled {
-                Self::fail_active_slot(
-                    slots,
-                    slot_index,
-                    F::decode_failed(SERVE_BATCH_CANCEL_REASON.to_string()),
-                );
-            }
-        }
+        for_canceled_serve_batch_slots(
+            slots,
+            |active| &active.context,
+            |_, entry| {
+                if let Some(active) = entry.take() {
+                    let _ = active
+                        .reply
+                        .send(Err(F::decode_failed(SERVE_BATCH_CANCEL_REASON.to_string())));
+                }
+            },
+        );
     }
 
     fn fail_active_slot(
@@ -1163,10 +1212,7 @@ impl<F: Seq2SeqServeBatchFamily> OwnerThreadState<F> {
     }
 
     fn fail_all_active_slots(slots: &mut [Option<ActiveBatchSlot<F>>], error: F::Error) {
-        let reason = format_error::<F>(error);
-        for active in slots.iter_mut().filter_map(Option::take) {
-            let _ = active.reply.send(Err(F::decode_failed(reason.clone())));
-        }
+        fail_serve_batch_slots(slots, error, F::decode_failed);
     }
 
     fn first_active_job(slots: &[Option<ActiveBatchSlot<F>>]) -> Option<&F::Job> {
@@ -1285,8 +1331,12 @@ impl ServeBatchConfig {
     pub(crate) fn from_policy<F: Seq2SeqServeBatchFamily>(
         policy: ServeBatchPolicy,
     ) -> Option<Self> {
+        Self::for_policy(policy, F::MAX_BATCH_LIMIT)
+    }
+
+    pub(super) fn for_policy(policy: ServeBatchPolicy, max_batch_limit: usize) -> Option<Self> {
         policy.enabled().then_some(Self {
-            max_batch: policy.max_native_sessions.min(F::MAX_BATCH_LIMIT),
+            max_batch: policy.max_native_sessions.min(max_batch_limit),
             queue_capacity: policy.max_native_sessions,
             collect_window: SERVE_BATCH_COLLECT_WINDOW,
             send_timeout: SERVE_BATCH_SEND_TIMEOUT,
@@ -1297,20 +1347,26 @@ impl ServeBatchConfig {
 
     #[cfg(test)]
     pub(crate) fn from_test_env<F: Seq2SeqServeBatchFamily>() -> Result<Option<Self>, F::Error> {
-        let Some(max_batch) =
-            crate::models::serve_batch_env::serve_batch_max_from_env(F::MAX_BATCH_LIMIT)
-                .map_err(|error| F::invalid_test_env(error.env, error.raw, error.max))?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(Self {
-            max_batch,
-            queue_capacity: max_batch,
-            collect_window: SERVE_BATCH_COLLECT_WINDOW,
-            send_timeout: SERVE_BATCH_SEND_TIMEOUT,
-            reply_timeout: SERVE_BATCH_REPLY_TIMEOUT,
-            trace_batches: false,
-        }))
+        Self::for_test_limit(F::MAX_BATCH_LIMIT)
+            .map_err(|error| F::invalid_test_env(error.env, error.raw, error.max))
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test_limit(
+        max_batch_limit: usize,
+    ) -> Result<Option<Self>, crate::models::serve_batch_env::ServeBatchEnvError> {
+        Ok(
+            crate::models::serve_batch_env::serve_batch_max_from_env(max_batch_limit)?.map(
+                |max_batch| Self {
+                    max_batch,
+                    queue_capacity: max_batch,
+                    collect_window: SERVE_BATCH_COLLECT_WINDOW,
+                    send_timeout: SERVE_BATCH_SEND_TIMEOUT,
+                    reply_timeout: SERVE_BATCH_REPLY_TIMEOUT,
+                    trace_batches: false,
+                },
+            ),
+        )
     }
 
     /// Validates the config against a concrete job and resolves the effective
@@ -1370,13 +1426,6 @@ fn serve_batch_receipt_descriptor<F: Seq2SeqServeBatchFamily>(
     )
 }
 
-struct ServeBatchOwner<F: Seq2SeqServeBatchFamily> {
-    // Field order is load-bearing: native runtimes and their resource guards
-    // drop before the owner guard emits OwnerReleased.
-    state: OwnerThreadState<F>,
-    _receipt_owner: Option<RuntimeOwnerGuard>,
-}
-
 enum ServeBatchReuseState {
     Idle,
     Pending(Option<ExecutionCacheAttemptId>),
@@ -1385,20 +1434,20 @@ enum ServeBatchReuseState {
 
 /// At most one notification is pending per owner. Reuse without an attempt
 /// id is still a notification, and closing permanently stops delivery.
-pub(super) struct ServeBatchReuseSignal {
+struct ServeBatchReuseSignal {
     state: Mutex<ServeBatchReuseState>,
     collector: Option<RuntimeReceiptCollector>,
 }
 
 impl ServeBatchReuseSignal {
-    pub(super) fn new(collector: Option<RuntimeReceiptCollector>) -> Self {
+    fn new(collector: Option<RuntimeReceiptCollector>) -> Self {
         Self {
             state: Mutex::new(ServeBatchReuseState::Idle),
             collector,
         }
     }
 
-    pub(super) fn record(&self, attempt: Option<ExecutionCacheAttemptId>) {
+    fn record(&self, attempt: Option<ExecutionCacheAttemptId>) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -1412,7 +1461,7 @@ impl ServeBatchReuseSignal {
         }
     }
 
-    pub(super) fn consume(&self) -> Option<Option<ExecutionCacheAttemptId>> {
+    fn consume(&self) -> Option<Option<ExecutionCacheAttemptId>> {
         let mut state = self.state.lock().ok()?;
         let ServeBatchReuseState::Pending(attempt) = *state else {
             return None;
@@ -1421,7 +1470,7 @@ impl ServeBatchReuseSignal {
         Some(attempt)
     }
 
-    pub(super) fn close_and_drop(&self) {
+    fn close_and_drop(&self) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -1434,22 +1483,33 @@ impl ServeBatchReuseSignal {
     }
 }
 
-/// A single FIFO serialized actor for one serve-batch engine. The bounded
-/// request channel is unchanged; the actor wrapper makes owner-thread lifetime
-/// and deterministic shutdown explicit.
-pub(crate) struct ServeBatchEngine<F: Seq2SeqServeBatchFamily> {
-    sender: Mutex<Option<SyncSender<Envelope<F>>>>,
+pub(super) enum ServeBatchSubmitError {
+    QueueFull,
+    OwnerDisconnected,
+    ReplyTimedOut,
+}
+
+pub(super) type ServeBatchQueue<Q> = (Receiver<Q>, VecDeque<Q>);
+
+/// Owns the FIFO and its serialized worker, not the decoder policy. The driver
+/// owns the queue during a batch so Qwen can move it to the GPU owner to refill.
+pub(super) struct ServeBatchWorker<Q> {
+    sender: Mutex<Option<SyncSender<Q>>>,
     reuse: Arc<ServeBatchReuseSignal>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     worker_thread_id: thread::ThreadId,
     config: ServeBatchConfig,
     is_alive: Arc<AtomicBool>,
     #[cfg(test)]
-    owner_ready: Arc<AtomicBool>,
+    pub(super) owner_ready: Arc<AtomicBool>,
 }
 
-impl<F: Seq2SeqServeBatchFamily> ServeBatchEngine<F> {
-    fn shutdown_owner(&self) {
+impl<Q> ServeBatchWorker<Q> {
+    pub(super) fn is_alive(&self) -> bool {
+        serve_batch_owner_alive(&self.is_alive)
+    }
+
+    pub(super) fn shutdown_owner(&self) {
         // Closing the only request sender lets the owner drain accepted
         // requests and then leave its loop. Joining makes runtime/resource
         // release deterministic before a failed build wakes waiters.
@@ -1474,63 +1534,87 @@ impl<F: Seq2SeqServeBatchFamily> ServeBatchEngine<F> {
     }
 }
 
-impl<F: Seq2SeqServeBatchFamily> Drop for ServeBatchEngine<F> {
+impl<Q> Drop for ServeBatchWorker<Q> {
     fn drop(&mut self) {
         self.shutdown_owner();
     }
 }
 
-impl<F: Seq2SeqServeBatchFamily> ServeBatchEngine<F> {
-    fn spawn(key: F::EngineKey, config: ServeBatchConfig) -> Result<Self, F::Error>
-    where
-        // The `Envelope<F>` (job + reply sender for `Result<Output, Error>`) is
-        // moved into the spawned owner thread, so each crossing type must be
-        // `Send`. All concrete families satisfy this.
-        F::Job: Send,
-        F::Output: Send,
-        F::Error: Send,
-    {
+impl<Q: Send + 'static> ServeBatchWorker<Q> {
+    pub(super) fn spawn<S>(
+        thread_name: String,
+        family: &'static str,
+        config: ServeBatchConfig,
+        receipt_descriptor: Option<RuntimeOwnerDescriptor>,
+        build_state: impl FnOnce(Option<ServeBatchReceiptContext>) -> S + Send + 'static,
+        compatible: impl Fn(&Q, &Q) -> bool + Send + 'static,
+        mut run_batch: impl FnMut(
+            &mut S,
+            Vec<Q>,
+            ServeBatchQueue<Q>,
+            ServeBatchConfig,
+        ) -> Option<ServeBatchQueue<Q>>
+        + Send
+        + 'static,
+    ) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(config.queue_capacity);
         let (is_alive, alive_guard) = OwnerAliveGuard::new();
-        let thread_name = format!(
-            "openasr-{}-serve-batch-{:?}-{}",
-            F::THREAD_NAME_PREFIX,
-            F::engine_key_backend(&key),
-            config.max_batch
-        );
         let owner_context = current_native_execution_context();
         let receipt_collector = current_runtime_receipts();
-        let receipt_descriptor = serve_batch_receipt_descriptor::<F>(&key);
         let receipt_attempt_id =
             crate::models::native_execution_services::current_execution_cache_attempt_id();
         let reuse = Arc::new(ServeBatchReuseSignal::new(receipt_collector.clone()));
         let worker_reuse = Arc::clone(&reuse);
         let owner_ready = Arc::new(AtomicBool::new(false));
         let worker_ready = Arc::clone(&owner_ready);
-        let worker = thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || {
-                let _alive_guard = alive_guard;
-                let _context = owner_context.map(install_native_execution_context);
-                let receipt_owner = receipt_descriptor.and_then(|descriptor| {
-                    current_runtime_receipts()
-                        .map(|collector| collector.start_owner(descriptor, receipt_attempt_id))
-                });
-                let receipt_context = receipt_owner.as_ref().and_then(|owner| {
-                    owner.owner_id().and_then(|owner_id| {
-                        current_runtime_receipts().map(|collector| ServeBatchReceiptContext {
-                            collector,
-                            owner_id,
-                        })
+        let worker = thread::Builder::new().name(thread_name).spawn(move || {
+            let _alive_guard = alive_guard;
+            let _context = owner_context.map(install_native_execution_context);
+            let mut receiver = receiver;
+            let receipt_owner = receipt_descriptor.and_then(|descriptor| {
+                current_runtime_receipts()
+                    .map(|collector| collector.start_owner(descriptor, receipt_attempt_id))
+            });
+            let receipt_context = receipt_owner.as_ref().and_then(|owner| {
+                owner.owner_id().and_then(|owner_id| {
+                    current_runtime_receipts().map(|collector| ServeBatchReceiptContext {
+                        collector,
+                        owner_id,
                     })
-                });
-                let owner = ServeBatchOwner {
-                    state: OwnerThreadState::with_receipt_context(receipt_context),
-                    _receipt_owner: receipt_owner,
+                })
+            });
+            // Drop retained runtimes and resources before OwnerReleased.
+            let mut state = build_state(receipt_context);
+            worker_ready.store(true, Ordering::Release);
+            let mut deferred = VecDeque::new();
+            loop {
+                if let Some(attempt) = worker_reuse.consume()
+                    && let Some(owner) = receipt_owner.as_ref()
+                {
+                    owner.record_reuse(attempt);
+                }
+                let Some(batch) = drain_fifo_batch(
+                    &mut deferred,
+                    &receiver,
+                    config.max_batch,
+                    config.collect_window,
+                    &compatible,
+                ) else {
+                    break;
                 };
-                owner_thread_loop::<F>(receiver, config, worker_reuse, worker_ready, owner)
-            })
-            .map_err(|error| F::thread_spawn_failed(error.to_string()))?;
+                if config.trace_batches {
+                    eprintln!(
+                        "openasr {family} serve batch: drained {} request(s)",
+                        batch.len()
+                    );
+                }
+                let Some(queue) = run_batch(&mut state, batch, (receiver, deferred), config) else {
+                    break;
+                };
+                (receiver, deferred) = queue;
+            }
+            worker_reuse.close_and_drop();
+        })?;
         let worker_thread_id = worker.thread().id();
         Ok(Self {
             sender: Mutex::new(Some(sender)),
@@ -1543,49 +1627,108 @@ impl<F: Seq2SeqServeBatchFamily> ServeBatchEngine<F> {
             owner_ready,
         })
     }
+}
 
-    fn record_receipt_reuse(&self) {
+impl<Q> ServeBatchWorker<Q> {
+    pub(super) fn record_receipt_reuse(&self) {
         self.reuse
             .record(crate::models::native_execution_services::current_execution_cache_attempt_id());
     }
 
-    pub(crate) fn submit(&self, job: F::Job) -> Result<F::Output, F::Error> {
-        let context = Arc::clone(F::job_execution_context(&job));
+    pub(super) fn submit<O, E>(
+        &self,
+        make_request: impl FnOnce(Option<NativeExecutionContext>, mpsc::Sender<Result<O, E>>) -> Q,
+        map_error: impl Fn(ServeBatchSubmitError) -> E,
+    ) -> Result<O, E> {
+        use ServeBatchSubmitError::{OwnerDisconnected, QueueFull, ReplyTimedOut};
         let native_execution_context = current_native_execution_context();
         let (reply, reply_rx) = mpsc::channel();
         let sender = self
             .sender
             .lock()
-            .map_err(|_| F::owner_disconnected())?
+            .map_err(|_| map_error(OwnerDisconnected))?
             .as_ref()
             .cloned()
-            .ok_or_else(F::owner_disconnected)?;
+            .ok_or_else(|| map_error(OwnerDisconnected))?;
         serve_batch_submit_with_timeout(
             &sender,
-            Envelope {
+            make_request(native_execution_context, reply),
+            reply_rx,
+            self.config.send_timeout,
+            self.config.reply_timeout,
+            || map_error(QueueFull),
+            || map_error(OwnerDisconnected),
+            || map_error(ReplyTimedOut),
+        )
+    }
+}
+
+pub(crate) struct ServeBatchEngine<F: Seq2SeqServeBatchFamily> {
+    worker: ServeBatchWorker<Envelope<F>>,
+}
+
+impl<F: Seq2SeqServeBatchFamily> ServeBatchEngine<F> {
+    fn spawn(key: F::EngineKey, config: ServeBatchConfig) -> Result<Self, F::Error>
+    where
+        F::Job: Send,
+        F::Output: Send,
+        F::Error: Send,
+    {
+        let worker = ServeBatchWorker::spawn(
+            format!(
+                "openasr-{}-serve-batch-{:?}-{}",
+                F::THREAD_NAME_PREFIX,
+                F::engine_key_backend(&key),
+                config.max_batch
+            ),
+            F::THREAD_NAME_PREFIX,
+            config,
+            serve_batch_receipt_descriptor::<F>(&key),
+            OwnerThreadState::<F>::with_receipt_context,
+            Self::can_batch_with,
+            |state, batch, (receiver, deferred), config| {
+                let deferred = state.run_queued_batch(
+                    batch,
+                    &receiver,
+                    deferred,
+                    config.max_batch,
+                    config.trace_batches,
+                );
+                Some((receiver, deferred))
+            },
+        )
+        .map_err(|error| F::thread_spawn_failed(error.to_string()))?;
+        Ok(Self { worker })
+    }
+
+    fn can_batch_with(first: &Envelope<F>, next: &Envelope<F>) -> bool {
+        F::can_batch_with(&first.job, &next.job)
+            && next.can_join(first.native_execution_context.as_ref())
+    }
+
+    fn record_receipt_reuse(&self) {
+        self.worker.record_receipt_reuse();
+    }
+
+    fn shutdown_owner(&self) {
+        self.worker.shutdown_owner();
+    }
+
+    pub(crate) fn submit(&self, job: F::Job) -> Result<F::Output, F::Error> {
+        let context = Arc::clone(F::job_execution_context(&job));
+        self.worker.submit(
+            |native_execution_context, reply| Envelope::<F> {
                 job,
                 context,
                 native_execution_context,
                 reply,
             },
-            reply_rx,
-            self.config.send_timeout,
-            self.config.reply_timeout,
-            F::queue_full,
-            F::owner_disconnected,
-            F::reply_timed_out,
+            |error| match error {
+                ServeBatchSubmitError::QueueFull => F::queue_full(),
+                ServeBatchSubmitError::OwnerDisconnected => F::owner_disconnected(),
+                ServeBatchSubmitError::ReplyTimedOut => F::reply_timed_out(),
+            },
         )
-    }
-}
-
-impl<F: Seq2SeqServeBatchFamily> ServeBatchOwner<F> {
-    fn consume_receipt_reuse(&self, reuse: &ServeBatchReuseSignal) {
-        let Some(attempt) = reuse.consume() else {
-            return;
-        };
-        if let Some(receipt_owner) = self._receipt_owner.as_ref() {
-            receipt_owner.record_reuse(attempt);
-        }
     }
 }
 
@@ -1614,6 +1757,26 @@ pub(crate) fn drain_fifo_batch<T>(
     Some(batch)
 }
 
+/// Reassign physical lane indices only when the driver's bucket can shrink.
+/// The caller must reseed its graph before the next step at the new width.
+pub(super) fn compact_serve_batch_slots<T>(
+    slots: &mut Vec<Option<T>>,
+    max_batch: usize,
+    shrink_floor: usize,
+) -> Option<(usize, usize)> {
+    let previous_width = slots.len();
+    let active_count = slots.iter().filter(|slot| slot.is_some()).count();
+    if active_count == 0 || active_count == previous_width {
+        return None;
+    }
+    let bucket_width = serve_batch_bucket_width(active_count.max(shrink_floor), max_batch);
+    if bucket_width >= previous_width {
+        return None;
+    }
+    serve_batch_compact_active_slots(slots, bucket_width);
+    Some((previous_width, bucket_width))
+}
+
 pub(crate) fn pop_fifo_refill<T>(
     deferred: &mut VecDeque<T>,
     receiver: &Receiver<T>,
@@ -1625,45 +1788,6 @@ pub(crate) fn pop_fifo_refill<T>(
     } else {
         deferred.push_front(next);
         None
-    }
-}
-
-fn owner_thread_loop<F: Seq2SeqServeBatchFamily>(
-    receiver: Receiver<Envelope<F>>,
-    config: ServeBatchConfig,
-    reuse: Arc<ServeBatchReuseSignal>,
-    ready: Arc<AtomicBool>,
-    owner: ServeBatchOwner<F>,
-) {
-    ready.store(true, Ordering::Release);
-    let mut owner = owner;
-    let mut deferred = VecDeque::new();
-    loop {
-        owner.consume_receipt_reuse(&reuse);
-        let Some(batch) = drain_fifo_batch(
-            &mut deferred,
-            &receiver,
-            config.max_batch,
-            config.collect_window,
-            Envelope::can_batch_with,
-        ) else {
-            reuse.close_and_drop();
-            break;
-        };
-        if config.trace_batches {
-            eprintln!(
-                "openasr {} serve batch: drained {} request(s)",
-                F::THREAD_NAME_PREFIX,
-                batch.len()
-            );
-        }
-        deferred = owner.state.run_queued_batch(
-            batch,
-            &receiver,
-            deferred,
-            config.max_batch,
-            config.trace_batches,
-        );
     }
 }
 
@@ -1682,42 +1806,7 @@ pub(crate) struct ServeBatchEngineRegistry<F: Seq2SeqServeBatchFamily> {
     pending: Arc<Mutex<HashMap<F::EngineKey, Arc<PendingServeBatchEngine<F>>>>>,
 }
 
-struct PendingServeBatchEngine<F: Seq2SeqServeBatchFamily> {
-    result: Mutex<Option<Result<Arc<ServeBatchEngine<F>>, ()>>>,
-    wake: Condvar,
-}
-
-impl<F: Seq2SeqServeBatchFamily> PendingServeBatchEngine<F> {
-    fn new() -> Self {
-        Self {
-            result: Mutex::new(None),
-            wake: Condvar::new(),
-        }
-    }
-
-    fn complete(&self, result: Result<Arc<ServeBatchEngine<F>>, ()>) {
-        let mut state = self
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *state = Some(result);
-        self.wake.notify_all();
-    }
-
-    fn wait(&self) -> Result<Arc<ServeBatchEngine<F>>, ()> {
-        let mut state = self
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while state.is_none() {
-            state = self
-                .wake
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        state.as_ref().expect("pending result was set").clone()
-    }
-}
+type PendingServeBatchEngine<F> = PendingSingleFlight<ServeBatchEngine<F>>;
 
 /// A small executor-local LRU for heavyweight serve-batch owner threads.
 ///
@@ -2119,7 +2208,7 @@ where
             let pending = {
                 let mut engines = self.engines.lock().map_err(|_| F::registry_poisoned())?;
                 if let Some(engine) = engines.get(&key) {
-                    if serve_batch_owner_alive(&engine.is_alive) {
+                    if engine.worker.is_alive() {
                         engine.record_receipt_reuse();
                         let registry = self.clone();
                         let failed_key = key.clone();
@@ -2139,7 +2228,7 @@ where
                     active.retain(|_, weak| weak.strong_count() > 0);
                     if let Some(weak) = active.get(&key) {
                         if let Some(engine) = weak.upgrade()
-                            && serve_batch_owner_alive(&engine.is_alive)
+                            && engine.worker.is_alive()
                         {
                             engine.record_receipt_reuse();
                             let registry = self.clone();
@@ -2164,7 +2253,7 @@ where
             };
 
             match pending.wait() {
-                Ok(engine) if serve_batch_owner_alive(&engine.is_alive) => {
+                Ok(engine) if engine.worker.is_alive() => {
                     engine.record_receipt_reuse();
                     return Ok(engine);
                 }
@@ -2236,7 +2325,7 @@ where
                 return;
             }
             if let Some(existing) = engines.get(&key)
-                && serve_batch_owner_alive(&existing.is_alive)
+                && existing.worker.is_alive()
             {
                 if let Ok(mut active) = registry.active.lock() {
                     active.insert(key.clone(), Arc::downgrade(&existing));
@@ -2671,13 +2760,13 @@ mod slot_isolation_tests {
         let (reply_a, reply_a_rx) = mpsc::channel();
         let (reply_b, reply_b_rx) = mpsc::channel();
         let batch = vec![
-            Envelope {
+            Envelope::<FakeFamily> {
                 job: job_a,
                 context: context_a,
                 native_execution_context: None,
                 reply: reply_a,
             },
-            Envelope {
+            Envelope::<FakeFamily> {
                 job: job_b,
                 context: context_b,
                 native_execution_context: None,
@@ -2762,7 +2851,7 @@ mod slot_isolation_tests {
                     &receiver,
                     4,
                     Duration::ZERO,
-                    Envelope::<FakeFamily>::can_batch_with,
+                    ServeBatchEngine::<FakeFamily>::can_batch_with,
                 )
                 .unwrap()
             };
@@ -2807,7 +2896,7 @@ mod slot_isolation_tests {
         let (first_reply, first_rx) = mpsc::channel();
         let (second_reply, second_rx) = mpsc::channel();
         let batch = vec![
-            Envelope {
+            Envelope::<FakeFamily> {
                 job: FakeJob {
                     id: 1,
                     decode_config: fake_config(2),
@@ -2818,7 +2907,7 @@ mod slot_isolation_tests {
                 native_execution_context: Some(first_native),
                 reply: first_reply,
             },
-            Envelope {
+            Envelope::<FakeFamily> {
                 job: FakeJob {
                     id: 2,
                     decode_config: fake_config(2),
@@ -2837,7 +2926,7 @@ mod slot_isolation_tests {
             &mpsc::channel().1,
             2,
             Duration::ZERO,
-            Envelope::<FakeFamily>::can_batch_with,
+            ServeBatchEngine::<FakeFamily>::can_batch_with,
         )
         .expect("first request");
         assert_eq!(batch.len(), 1);
@@ -3024,6 +3113,55 @@ mod slot_isolation_tests {
     }
 
     #[test]
+    fn shared_worker_drains_accepted_requests_before_shutdown() {
+        let (start_tx, start_rx) = mpsc::channel();
+        let worker = ServeBatchWorker::spawn(
+            "serve-batch-shutdown-test".to_string(),
+            "test",
+            ServeBatchConfig {
+                max_batch: 2,
+                queue_capacity: 3,
+                collect_window: Duration::ZERO,
+                send_timeout: Duration::ZERO,
+                reply_timeout: Duration::ZERO,
+                trace_batches: false,
+            },
+            None,
+            move |_| {
+                let _ = start_rx.recv();
+            },
+            |_: &(usize, mpsc::Sender<Result<usize, ServeBatchSubmitError>>), _| false,
+            |(), batch, queue, _| {
+                for (id, reply) in batch {
+                    let _ = reply.send(Ok(id));
+                }
+                Some(queue)
+            },
+        )
+        .expect("spawn worker");
+        // Drop the gate first on unwind, before the worker joins in Drop.
+        let start_tx: mpsc::Sender<()> = start_tx;
+        let replies = {
+            let sender = worker.sender.lock().unwrap();
+            std::array::from_fn::<_, 3, _>(|id| {
+                let (reply, result) = mpsc::channel();
+                assert!(sender.as_ref().unwrap().try_send((id, reply)).is_ok());
+                result
+            })
+        };
+        drop(start_tx);
+        worker.shutdown_owner();
+        assert!(!worker.is_alive());
+        for (id, reply) in replies.into_iter().enumerate() {
+            assert!(matches!(reply.try_recv(), Ok(Ok(actual)) if actual == id));
+        }
+        assert!(matches!(
+            worker.submit(|_, reply| (3, reply), |error| error),
+            Err(ServeBatchSubmitError::OwnerDisconnected)
+        ));
+    }
+
+    #[test]
     fn generic_pending_reuse_shutdown_marks_dropped_and_incomplete() {
         let services = crate::models::native_execution_services::test_native_execution_services();
         let _guard = crate::models::native_execution_services::install_native_execution_services(
@@ -3038,7 +3176,7 @@ mod slot_isolation_tests {
             trace_batches: false,
         };
         let engine = ServeBatchEngine::<FakeFamily>::spawn(777, config).expect("generic owner");
-        while !engine.owner_ready.load(Ordering::Acquire) {
+        while !engine.worker.owner_ready.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
         engine.record_receipt_reuse();
@@ -3423,7 +3561,7 @@ mod slot_isolation_tests {
 
     #[allow(dead_code)]
     fn assert_envelope_requires_execution_context(envelope: Envelope<FakeFamily>) {
-        let Envelope { context, .. } = envelope;
+        let ServeBatchRequest { context, .. } = envelope;
         require_concrete_execution_context(context);
     }
 }
