@@ -17,7 +17,7 @@ class ScopeTests(unittest.TestCase):
         self.write("nn/causal_lm/mod.rs", "pub(crate) use self::driver::run as decode;")
         self.write("models/qwen/runtime/decode.rs", "use crate::{nn::{causal_lm::decode}};")
         self.write("models/fastconformer/graph.rs", "pub struct Graph;")
-        for family in ("canary", "parakeet_tdt"):
+        for family in ("sensevoice", "parakeet_tdt"):
             self.write(f"models/{family}/pack/load.rs", "use crate::models::fastconformer::Graph;")
         for family in ("mimo_asr", "funasr_nano", "moss_transcribe_diarize", "firered_llm"):
             self.write(f"models/{family}/mod.rs", "use super::{qwen::{Decoder as D}};")
@@ -39,10 +39,10 @@ class ScopeTests(unittest.TestCase):
     def test_helper_and_private_leaf(self):
         result = self.scope("models/fastconformer/graph.rs")
         self.assertEqual(result["cross_model_protection"]["models"], [
-            "canary", "parakeet-tdt-0.6b-v3",
+            "parakeet-tdt-0.6b-v3", "sensevoice",
         ])
-        leaf = self.scope("models/canary/pack/load.rs")
-        self.assertEqual(leaf["target_models"], ["canary"])
+        leaf = self.scope("models/sensevoice/pack/load.rs")
+        self.assertEqual(leaf["target_models"], ["sensevoice"])
         self.assertEqual(leaf["cross_model_protection"]["status"], "SKIPPED")
 
     def test_unresolved_or_global_callers_fail_closed(self):
@@ -56,18 +56,18 @@ class ScopeTests(unittest.TestCase):
 
     def test_relative_alias_and_models_facade_reach_additional_consumers(self):
         self.write("models.rs", "pub(crate) use qwen::Decoder as SharedDecoder;")
-        self.write("models/canary/runtime.rs", "use crate::nn as layers; use self::layers::causal_lm::decode;")
+        self.write("models/sensevoice/runtime.rs", "use crate::nn as layers; use self::layers::causal_lm::decode;")
         self.write("models/parakeet_tdt/runtime.rs", "use crate::models::SharedDecoder;")
         result = self.scope("nn/causal_lm/kv_seed.rs")
         models = result["cross_model_protection"]["models"]
-        self.assertIn("canary", models)
+        self.assertIn("sensevoice", models)
         self.assertIn("parakeet-tdt-0.6b-v3", models)
         self.assertEqual(len(models), 7)
 
     def test_second_consumer_cannot_hide_behind_nested_alias(self):
         # A direct Qwen caller alone would yield a plausible but incomplete scope.
         self.write("pack/cache.rs", "pub use crate::nn::causal_lm::kv_seed::Seed;")
-        self.write("models/canary/runtime/cache.rs", "use crate::{pack as packs}; use packs::cache::Seed;")
+        self.write("models/sensevoice/runtime/cache.rs", "use crate::{pack as packs}; use packs::cache::Seed;")
         result = self.scope("nn/causal_lm/kv_seed.rs")
-        self.assertIn("canary", result["cross_model_protection"]["models"])
+        self.assertIn("sensevoice", result["cross_model_protection"]["models"])
         self.assertEqual(len(result["cross_model_protection"]["models"]), 6)

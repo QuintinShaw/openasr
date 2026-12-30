@@ -58,7 +58,7 @@ fn check_step_graphs(snapshot: &NativeExecutionReceiptSnapshot) {
 }
 
 #[test]
-#[ignore = "set OPENASR_GPU_TEST_MODEL and OPENASR_GPU_TEST_PACK to a Qwen, Whisper or Canary pack on Metal"]
+#[ignore = "set OPENASR_GPU_TEST_MODEL and OPENASR_GPU_TEST_PACK to a Qwen or Whisper pack on Metal"]
 fn metal_decode_graphs_and_pack_owners_survive_warm_requests() {
     let model = std::env::var("OPENASR_GPU_TEST_MODEL").unwrap();
     let pack = PathBuf::from(std::env::var_os("OPENASR_GPU_TEST_PACK").unwrap());

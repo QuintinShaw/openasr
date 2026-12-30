@@ -685,7 +685,7 @@ fn production_shared_foundations_do_not_import_model_families() {
 fn production_import_gate_detects_private_paths_but_not_test_fixtures() {
     let file = syn::parse_file(
         r#"
-        use self::peers::canary::Encoder;
+        use self::peers::sensevoice::Encoder;
         use crate::{models::{self as peers, qwen::Decoder as D}};
         use super::{whisper as w, fastconformer::Encoder};
         #[cfg(test)] use crate::models::fake::Fixture;
@@ -705,7 +705,7 @@ fn production_import_gate_detects_private_paths_but_not_test_fixtures() {
     assert_eq!(
         imports,
         [
-            "canary",
+            "sensevoice",
             "cohere",
             "fastconformer",
             "mimo_asr",

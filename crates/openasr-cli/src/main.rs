@@ -2586,40 +2586,6 @@ mod tests {
     }
 
     #[test]
-    fn canary_import_cli_accepts_only_stage_one_quantization_tiers() {
-        let base = [
-            "openasr",
-            "model-pack",
-            "import",
-            "canary",
-            "source",
-            "canary.oasr",
-            "--package-id",
-            "canary-180m-flash",
-        ];
-        for (args, expected) in [
-            (&[][..], ImportCanaryQuantization::Fp16),
-            (
-                &["--quantization", "q8_0"][..],
-                ImportCanaryQuantization::Q8_0,
-            ),
-        ] {
-            let cli = parse_cli(base.into_iter().chain(args.iter().copied())).unwrap();
-            let Command::ModelPack {
-                command: ModelPackCommand::Import { command },
-            } = cli.command
-            else {
-                panic!("expected model-pack import command");
-            };
-            let ImportCommand::Canary { quantization, .. } = *command else {
-                panic!("expected Canary import command");
-            };
-            assert_eq!(quantization, expected);
-        }
-        assert!(parse_cli(base.into_iter().chain(["--quantization", "q4_k"])).is_err());
-    }
-
-    #[test]
     fn audit_quant_cli_accepts_the_policy_guarded_q4_k_tier() {
         let cli = parse_cli([
             "openasr",

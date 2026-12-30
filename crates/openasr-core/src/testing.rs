@@ -1681,95 +1681,6 @@ impl TinyGgufFixtureSpec {
             .with_metadata(OPENASR_MODEL_ID_KEY, model_id.into())
     }
 
-    /// Runtime-ready Canary fixture with a narrow FastConformer, a distinct
-    /// decoder width, the full mel frontend, and all nine-token prompt pieces.
-    pub fn canary_oasr_v1_runtime_ready(model_id: impl Into<String>) -> Self {
-        use crate::arch::{
-            CANARY_AUDIO_FRONTEND_ID, CANARY_DECODE_POLICY_ID, CANARY_GGML_ARCHITECTURE_ID,
-            CANARY_MODEL_FAMILY, CANARY_TOKENIZER_ID,
-        };
-        use crate::models::canary::runtime_contract::{
-            CANARY_N_MELS, CanaryExecutionMetadata, TOKENIZER_GGML_MODEL_VALUE_UNIGRAM,
-            canary_runtime_tensors, canary_tensor_type_allowed,
-        };
-
-        let shape = CanaryExecutionMetadata {
-            encoder_n_layers: 1,
-            encoder_d_model: 16,
-            encoder_n_heads: 2,
-            encoder_ffn_dim: 32,
-            conv_channels: 8,
-            conv_kernel_size: 9,
-            decoder_n_layers: 1,
-            d_model: 128,
-            decoder_n_heads: 1,
-            decoder_ffn_dim: 64,
-            vocab_size: 32,
-            bos_token_id: 4,
-            pad_token_id: 2,
-            eos_token_id: 3,
-            unk_token_id: 0,
-            max_source_positions: 32,
-            max_target_positions: 16,
-            max_generated_tokens: 4,
-            n_mels: CANARY_N_MELS,
-        };
-        let mut metadata = BTreeMap::from([(OPENASR_MODEL_ID_KEY.to_string(), model_id.into())]);
-        for (key, value) in [
-            (OASR_METADATA_KEY_PACKAGE_VERSION, OASR_PACKAGE_VERSION_V1),
-            (OASR_METADATA_KEY_MODEL_FAMILY, CANARY_MODEL_FAMILY),
-            (
-                OASR_METADATA_KEY_MODEL_ARCHITECTURE,
-                CANARY_GGML_ARCHITECTURE_ID,
-            ),
-            (OASR_METADATA_KEY_AUDIO_FRONTEND, CANARY_AUDIO_FRONTEND_ID),
-            (OASR_METADATA_KEY_DECODE_POLICY, CANARY_DECODE_POLICY_ID),
-            ("general.architecture", CANARY_GGML_ARCHITECTURE_ID),
-            ("openasr.tokenizer.id", CANARY_TOKENIZER_ID),
-            ("tokenizer.ggml.model", TOKENIZER_GGML_MODEL_VALUE_UNIGRAM),
-        ] {
-            metadata.insert(key.to_string(), value.to_string());
-        }
-        metadata.extend(
-            shape
-                .gguf_fields()
-                .map(|(key, value)| (key.to_string(), value.to_string())),
-        );
-        let controls = [
-            "<unk>",
-            "▁",
-            "<|pad|>",
-            "<|endoftext|>",
-            "<|startoftranscript|>",
-            "<|startofcontext|>",
-            "<|emo:undefined|>",
-            "<|en|>",
-            "<|de|>",
-            "<|es|>",
-            "<|fr|>",
-            "<|pnc|>",
-            "<|nopnc|>",
-            "<|noitn|>",
-            "<|notimestamp|>",
-            "<|nodiarize|>",
-        ];
-        let tokens = (0..shape.vocab_size).map(|index| {
-            controls
-                .get(index)
-                .map_or_else(|| format!("▁w{index}"), |piece| (*piece).to_string())
-        });
-        let mut spec =
-            Self::new(metadata).with_string_array_metadata("tokenizer.ggml.tokens", tokens);
-        for (name, dims) in canary_runtime_tensors(&shape) {
-            let f16 = canary_tensor_type_allowed(&name, &dims, GGML_TYPE_F16);
-            spec = spec.with_tensor_shape(&name, dims);
-            if f16 {
-                spec = spec.with_tensor_f16(name);
-            }
-        }
-        spec
-    }
-
     pub fn with_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
@@ -3524,9 +3435,6 @@ impl crate::arch::SkeletonFixtureKind {
             crate::arch::SkeletonFixtureKind::FireRed2Llm => {
                 TinyGgufFixtureSpec::firered_llm_oasr_v1_runtime_ready("firered-llm-fixture")
             }
-            crate::arch::SkeletonFixtureKind::Canary => {
-                TinyGgufFixtureSpec::canary_oasr_v1_runtime_ready("canary-fixture")
-            }
             crate::arch::SkeletonFixtureKind::FunasrNano => {
                 TinyGgufFixtureSpec::funasr_nano_oasr_v1_runtime_ready("funasr-nano-fixture")
             }
@@ -3573,49 +3481,6 @@ mod tests {
             error.to_string().contains("nemotron-streaming.lookahead"),
             "{error}"
         );
-    }
-
-    #[test]
-    fn canary_pack_rejects_unusable_attention_geometry() {
-        use crate::models::pack_verifier::PackVerificationError;
-
-        for (key, value, diagnostic) in [
-            ("canary.max_source_positions", "12", "minimum padded clip"),
-            ("canary.decoder.n_heads", "16", "decoder head width"),
-        ] {
-            let spec = TinyGgufFixtureSpec::canary_oasr_v1_runtime_ready("canary-fixture")
-                .with_metadata(key, value);
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("invalid-canary.oasr");
-            write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-            let error = PackVerifier
-                .verify_candidate(PackCandidate::new(&path))
-                .expect_err("invalid geometry must fail during admission");
-            assert!(matches!(
-                error,
-                PackVerificationError::RuntimeContract { reason, .. }
-                    if reason.contains(diagnostic)
-            ));
-        }
-    }
-
-    #[test]
-    fn canary_pack_rejects_positions_stored_in_f16() {
-        use crate::models::pack_verifier::PackVerificationError;
-
-        let spec = TinyGgufFixtureSpec::canary_oasr_v1_runtime_ready("canary-fixture")
-            .with_tensor_f16("dec.pos.weight");
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("canary-f16-positions.oasr");
-        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-        let error = PackVerifier
-            .verify_candidate(PackCandidate::new(&path))
-            .expect_err("Canary position tables must remain F32");
-        assert!(matches!(
-            error,
-            PackVerificationError::RuntimeContract { reason, .. }
-                if reason.contains("dec.pos.weight")
-        ));
     }
 
     #[test]

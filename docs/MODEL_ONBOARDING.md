@@ -6,7 +6,7 @@ handoffs. A scoped PR can land independently of the overall integration.
 Full onboarding includes technical readiness for publication unless explicitly
 scoped otherwise. Only the owner can reduce the agreed target.
 
-Start with the [architecture](../ARCHITECTURE.md) and the [Canary adapter](../crates/openasr-core/src/models/canary/).
+Start with the [architecture](../ARCHITECTURE.md) and the [Moonshine adapter](../crates/openasr-core/src/models/moonshine/).
 
 The architectural model is **one inventory row plus a narrow family adapter**:
 shared `nn/` blocks, decode/cancel drivers, runtime ownership, and backend
@@ -438,7 +438,7 @@ re-derive state that never changes between requests against the same pack — th
 is what mimo-asr did before its `MimoAsrPreparedRuntime` cache, and what granite
 did before it was caught.
 
-Follow [Canary's CPU session](../crates/openasr-core/src/models/canary/cpu_session.rs).
+Follow [Granite Speech's CPU session](../crates/openasr-core/src/models/granite_speech/cpu_session.rs).
 Use the injected `NativeExecutionServices` and `SealedModelCache` for immutable
 `LoadedModel` state. Key reuse by verified pack content, representation and
 execution lane, never a bare path. Keep mutable state on the owner thread

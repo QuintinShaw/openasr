@@ -22,7 +22,6 @@ SCHEMA_VERSION = "openasr.modelbench.verification_contract.v1"
 # Representative modelbench IDs for known internal `models/<family>` directories.
 # Unknown/unmapped families fall back to their directory name rather than being dropped.
 FAMILY_TO_MODEL_ID: dict[str, str] = {
-    "canary": "canary",
     "qwen": "qwen3-asr-0.6b",
     "funasr_nano": "funasr-nano",
     "parakeet_tdt": "parakeet-tdt-0.6b-v3",
@@ -318,7 +317,7 @@ def build_verification_contract(
             if stem == "parakeet_runtime_memory":
                 classifications[path] = "shared_model_helper:parakeet_runtime_memory"
                 triggering_files.append(path)
-                affected_cross_families.update({"parakeet_tdt", "canary"})
+                affected_cross_families.update({"parakeet_tdt"})
             else:
                 classifications[path] = f"shared_runtime:models/{stem}"
                 triggering_files.append(path)

@@ -351,10 +351,6 @@ pub use models::native_execution_services::{
 };
 pub use models::runtime_receipts;
 pub use models::{
-    canary::{
-        CanaryImportRequest, CanaryImportResult, CanaryQuantizationMode,
-        convert_local_canary_source_to_runtime_pack,
-    },
     cohere::COHERE_TRANSCRIBE_MODEL_FAMILY,
     cohere::{
         CohereLocalSourceError, CohereLocalSourceImportRequest,

@@ -16,7 +16,7 @@ openasr transcribe recording.wav --model whisper-small --offline
 
 `pull` downloads the model. Once installed, you can transcribe without a network connection. Add `-f srt` for subtitles.
 
-The engine implements 20 model families. See the [catalog](https://openasr.org/models/) for available packs and their licenses. For live captions, speaker labels and API examples, see the [documentation](https://openasr.org/docs/).
+The engine implements 16 model families. See the [catalog](https://openasr.org/models/) for available packs and their licenses. For live captions, speaker labels and API examples, see the [documentation](https://openasr.org/docs/).
 
 ## Development
 
