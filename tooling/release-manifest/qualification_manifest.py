@@ -34,7 +34,7 @@ import backend_catalog
 
 
 SCHEMA_VERSION = 2
-HOST_ABI_SCHEMA_VERSION = 3
+HOST_ABI_SCHEMA_VERSIONS = (3, 4)
 HOST_ABI_MEMBER = "openasr-backend-host-abi-v1.json"
 BINARY_MEMBER = "openasr.exe"
 ATTESTATION_PREDICATE_TYPE = "https://slsa.dev/provenance/v1"
@@ -352,14 +352,16 @@ def _host_archive_identity(path: Path) -> tuple[ZipTree, dict[str, Any], tuple[s
 
 
 def _validate_host_abi(host_abi: dict[str, Any]) -> None:
-    if set(host_abi) != HOST_ABI_FIELDS:
+    schema = host_abi.get("schema_version")
+    if type(schema) is not int or schema not in HOST_ABI_SCHEMA_VERSIONS:
+        raise QualificationManifestError("host ABI schema must be 3 or 4")
+    fields = HOST_ABI_FIELDS | ({"ggml_host_surface_sha256"} if schema == 4 else set())
+    if set(host_abi) != fields:
         raise QualificationManifestError(
-            f"host ABI fields differ from qualification schema v1: {sorted(host_abi)}"
+            f"host ABI fields differ from schema v{schema}: {sorted(host_abi)}"
         )
-    if host_abi.get("schema_version") != HOST_ABI_SCHEMA_VERSION:
-        raise QualificationManifestError(
-            f"host ABI schema must be {HOST_ABI_SCHEMA_VERSION}"
-        )
+    if schema == 4:
+        _require_hex(host_abi["ggml_host_surface_sha256"], 64, "host_abi.ggml_host_surface_sha256")
     for field in (
         "fingerprint",
         "compile_flags_sha256",
@@ -534,7 +536,7 @@ def _backend_artifacts(
     if not isinstance(entry_abi, dict):
         raise QualificationManifestError("backend entry has no host ABI object")
     _validate_host_abi(entry_abi)
-    if entry_abi != host_abi:
+    if not backend_catalog.host_abi_compatible(entry_abi, host_abi):
         raise QualificationManifestError("backend entry host ABI differs from neutral host archive")
     files = entry.get("files")
     if not isinstance(files, list) or not files:

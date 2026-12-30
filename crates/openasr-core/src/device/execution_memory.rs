@@ -771,7 +771,7 @@ impl DeviceMemoryBrokerSet {
         resource_id: String,
         receipt: Option<MappingReceipt<'_>>,
     ) -> Result<MappingEnvelopeHandle, MemoryPlanningError> {
-        let bytes = source.bytes;
+        let bytes = source.bytes();
         if bytes == 0 || resource_id.trim().is_empty() {
             return Err(MemoryPlanningError::EmptyResourceId);
         }

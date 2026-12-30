@@ -5096,10 +5096,19 @@ fn reusable_compact_for_request(
 ) -> bool {
     adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
         && candidate.placement == ExecutionPlacement::FullDevice
-        && candidate.device.route.provider == ExecutionProvider::Cuda
         && !options.serve_batch.enabled()
         && options.phrase_bias.is_none()
-        && !crate::models::native_execution_services::selection_evidence_requested()
+        && match candidate.device.route.provider {
+            ExecutionProvider::Cuda => {
+                !crate::models::native_execution_services::selection_evidence_requested()
+            }
+            // Metal scalar reads carry selection evidence, but cannot supply a logits dump.
+            ExecutionProvider::Metal => {
+                !crate::models::native_execution_services::current_execution_receipt_collector()
+                    .is_some_and(|receipt| receipt.captures_full_logits())
+            }
+            _ => false,
+        }
 }
 
 /// Builds the request's resolved runtime from the exact candidate route passed
@@ -10217,7 +10226,7 @@ mod tests {
     }
 
     #[test]
-    fn reusable_compact_is_isolated_to_serial_qwen_cuda_without_trace() {
+    fn reusable_compact_is_isolated_to_serial_qwen_cuda_and_metal() {
         use crate::models::native_execution_services::install_execution_receipt_collector;
         let mut options = GgmlAsrExecutionOptions::default();
         let qwen = crate::QWEN3_ASR_GGML_ADAPTER_ID;
@@ -10226,18 +10235,23 @@ mod tests {
             "CUDA0",
             ExecutionPlacement::FullDevice,
         );
+        let mut metal = policy_test_candidate(
+            ExecutionProvider::Metal,
+            "MTL0",
+            ExecutionPlacement::FullDevice,
+        );
         for descriptor in crate::arch::OpenAsrArchitectureRegistry::with_builtins().descriptors() {
             let id = descriptor.identity.adapter_id;
-            assert_eq!(
-                reusable_compact_for_request(id, &cuda, &options),
-                id == qwen,
-                "{id}"
-            );
+            for candidate in [&cuda, &metal] {
+                assert_eq!(
+                    reusable_compact_for_request(id, candidate, &options),
+                    id == qwen,
+                    "{id}"
+                );
+            }
         }
-        assert!(reusable_compact_for_request(qwen, &cuda, &options));
         for provider in [
             ExecutionProvider::Cpu,
-            ExecutionProvider::Metal,
             ExecutionProvider::Hip,
             ExecutionProvider::Vulkan,
         ] {
@@ -10245,16 +10259,22 @@ mod tests {
                 policy_test_candidate(provider, provider.as_str(), ExecutionPlacement::FullDevice);
             assert!(!reusable_compact_for_request(qwen, &other, &options));
         }
-        cuda.placement = ExecutionPlacement::Hybrid;
-        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
-        cuda.placement = ExecutionPlacement::FullDevice;
-        options.serve_batch.max_native_sessions = 2;
-        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
-        options.serve_batch.max_native_sessions = 1;
+        for candidate in [&mut cuda, &mut metal] {
+            candidate.placement = ExecutionPlacement::Hybrid;
+            assert!(!reusable_compact_for_request(qwen, candidate, &options));
+            candidate.placement = ExecutionPlacement::FullDevice;
+            options.serve_batch.max_native_sessions = 2;
+            assert!(!reusable_compact_for_request(qwen, candidate, &options));
+            options.serve_batch.max_native_sessions = 1;
+        }
         let receipt = crate::NativeExecutionReceiptCollector::new();
-        receipt.enable_full_logits_trace();
-        let _scope = install_execution_receipt_collector(Some(receipt));
+        receipt.enable_full_graph_trace();
+        let _scope = install_execution_receipt_collector(Some(receipt.clone()));
         assert!(!reusable_compact_for_request(qwen, &cuda, &options));
+        assert!(reusable_compact_for_request(qwen, &metal, &options));
+        receipt.enable_full_logits_trace();
+        assert!(!reusable_compact_for_request(qwen, &cuda, &options));
+        assert!(!reusable_compact_for_request(qwen, &metal, &options));
     }
 
     fn typed_fallback_test_plan() -> ExecutionPlan {

@@ -15,7 +15,7 @@ class ReferenceTests(unittest.TestCase):
                 ref.resolve(old, new, None)
 
     def test_fingerprint_changes_for_build_inputs_and_rejects_policy_drift(self):
-        def compute(version, *, native="a", sdk="b", policy="v2-rescue"):
+        def compute(version, *, native="a", sdk="b", policy="v2-rescue", pin="a" * 40, surface=None):
             def git(*args):
                 if args[0] == "ls-tree":
                     files = {
@@ -26,15 +26,23 @@ class ReferenceTests(unittest.TestCase):
                         "crates/openasr-core/build.rs": native,
                         ".github/workflows/release-binaries.yml": sdk,
                     }
-                    return b"".join(f"100644 blob {v}\t{k}\0".encode() for k, v in files.items())
+                    rows = b"".join(f"100644 blob {v}\t{k}\0".encode() for k, v in files.items())
+                    return rows + f"160000 commit {pin}\tcrates/openasr-core/third_party/openasr-ggml\0".encode()
                 if args[-1].endswith("Cargo.toml"):
                     return f'[workspace.package]\nversion="{version}"'.encode()
                 if args[-1].endswith("Cargo.lock"):
                     return f'[[package]]\nname="openasr-core"\nversion="{version}"'.encode()
                 return f'"local-trial-{policy}"'.encode()
             with mock.patch.object(ref, "git", side_effect=git):
-                return ref.inputs("HEAD", version)
+                return ref.inputs("HEAD", version, host_surface=surface)
         old = compute("0.2.3")
+        self.assertNotEqual(old, compute("0.2.4", pin="b" * 40))
+        v4 = compute("0.3.0", surface="c" * 64)
+        self.assertEqual(v4, compute("0.3.1", pin="b" * 40, surface="c" * 64))
+        self.assertNotEqual(v4, compute("0.3.1", surface="d" * 64))
+        self.assertNotEqual(v4, compute("0.3.1", native="b", surface="c" * 64))
+        with self.assertRaisesRegex(ValueError, "submodule"):
+            compute("0.3.1", pin="", surface="c" * 64)
         with self.assertRaisesRegex(ValueError, "activation"):
             compute("0.2.3", policy="v1")
         self.assertEqual(old, compute("0.2.4"))

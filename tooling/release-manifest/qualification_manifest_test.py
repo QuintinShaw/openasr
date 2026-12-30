@@ -347,6 +347,32 @@ class QualificationManifestCompilerTests(unittest.TestCase):
             },
         )
 
+    def test_v4_qualifies_a_pack_from_a_different_cpu_revision(self) -> None:
+        abi = dict(HOST_ABI, schema_version=4, ggml_host_surface_sha256="a" * 64)
+        write_zip(self.neutral, [
+            (f"{self.prefix}/openasr.exe", b"MZ-exact-neutral-host", stat.S_IFREG | 0o644),
+            (f"{self.prefix}/openasr-backend-host-abi-v1.json", json.dumps(abi).encode(), stat.S_IFREG | 0o644),
+        ])
+        self._write_attestation([self.neutral, self.plugin, self.vendor])
+        self.entry_data["host_abi"] = dict(abi, ggml_revision="b" * 40)
+        self._write_entry()
+        self.assertEqual(qualification_manifest.compile_manifest(self._args())["host_abi"], abi)
+        for changes in (
+            {"ggml_host_surface_sha256": "c" * 64}, {"ggml_host_surface_sha256": "A" * 64},
+            {"ggml_host_surface_sha256": "a" * 63}, {"ggml_revision": ""},
+            {"schema_version": 3}, {"fingerprint": "d" * 64}, {"schema_version": 5},
+        ):
+            self.entry_data["host_abi"] = {**abi, **changes}
+            self._write_entry()
+            with self.subTest(changes=changes), self.assertRaises(qualification_manifest.QualificationManifestError):
+                qualification_manifest.compile_manifest(self._args())
+
+    def test_v3_still_binds_revision(self) -> None:
+        self.entry_data["host_abi"] = dict(HOST_ABI, ggml_revision="e" * 40)
+        self._write_entry()
+        with self.assertRaisesRegex(qualification_manifest.QualificationManifestError, "host ABI differs"):
+            qualification_manifest.compile_manifest(self._args())
+
     def test_backend_host_abi_must_equal_neutral_archive(self) -> None:
         self.entry_data["host_abi"] = dict(HOST_ABI, fingerprint="8" * 64)
         self._write_entry()

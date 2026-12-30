@@ -113,6 +113,8 @@ class SharedPluginTest(unittest.TestCase):
                     {
                         "target": "x86_64-pc-windows-msvc",
                         "topology": "neutral-backend-dl",
+                        "host_abi": {"schema_version": 4, "ggml_revision": "a" * 40,
+                                     "ggml_host_surface_sha256": shared.SCREENED_SURFACE},
                         "providers": {"cuda": True},
                         "backend_targets": {"cuda": ["sm_" + a for a in arches]},
                     }
@@ -120,6 +122,8 @@ class SharedPluginTest(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(len(shared.verify_pack(pack, "cuda", arches)), 64)
+            with patch.object(shared, "SCREENED_SURFACE", "b" * 64), self.assertRaises(ValueError):
+                shared.verify_pack(pack, "cuda", arches)
             with self.assertRaises(ValueError):
                 shared.verify_pack(
                     pack, "cuda", shared.plan("cuda", self.rows, cuda_control="86")

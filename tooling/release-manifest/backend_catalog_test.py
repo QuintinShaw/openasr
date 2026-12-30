@@ -183,6 +183,39 @@ class BackendCatalogTest(unittest.TestCase):
         )
         return args
 
+    @staticmethod
+    def _v4_abi(revision):
+        return dict(
+            schema_version=4, fingerprint="a" * 64, ggml_host_surface_sha256="c" * 64,
+            ggml_revision=revision, ggml_headers_sha256="2" * 64,
+            compile_flags_sha256="3" * 64, openasr_ffi_sha256="4" * 64,
+            openasr_extension_sha256="5" * 64, ggml_backend_api_version=1,
+            target="x86_64-pc-windows-msvc", crt="msvc-md", toolchain="msvc-v143",
+        )
+
+    def test_compile_v4_requires_et_disabled_and_valid_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = self._compile_fixture(Path(tmp))
+            build = json.loads(args.build_manifest.read_bytes())
+            build["host_abi"] = self._v4_abi("f" * 40)
+            contract = build["cmake_contract"]
+            for value in (None, "ON", "OFF"):
+                if value is not None:
+                    contract["entries"]["GGML_ET"] = value
+                build["cmake_contract_sha256"] = hashlib.sha256(
+                    json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                args.build_manifest.write_text(json.dumps(build))
+                if value != "OFF":
+                    with self.assertRaisesRegex(backend_catalog.BackendCatalogError, "GGML_ET"):
+                        backend_catalog.compile_entry(args)
+                else:
+                    self.assertEqual(backend_catalog.compile_entry(args)["host_abi"], build["host_abi"])
+            del build["host_abi"]["ggml_revision"]
+            args.build_manifest.write_text(json.dumps(build))
+            with self.assertRaisesRegex(backend_catalog.BackendCatalogError, "ggml_revision"):
+                backend_catalog.compile_entry(args)
+
     def test_compile_binds_actual_plugin_vendor_tree_and_host_abi(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = self._compile_fixture(Path(tmp))
@@ -738,6 +771,23 @@ class BackendCatalogTest(unittest.TestCase):
             paths[-1].write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaises(backend_catalog.BackendCatalogError):
                 backend_catalog.compile_update_hints(paths, out)
+
+            for index, path in enumerate(paths):
+                row = json.loads(path.read_text(encoding="utf-8"))
+                row["host_abi"] = self._v4_abi(str(index) * 40)
+                path.write_text(json.dumps(row), encoding="utf-8")
+            backend_catalog.compile_update_hints(paths[::-1], out)
+            hints = json.loads(out.read_text(encoding="utf-8"))["windows-x86_64"]
+            self.assertEqual(hints["ggml_revision"], "0" * 40)
+            self.assertEqual(hints["ggml_host_surface_sha256"], "c" * 64)
+            original = paths[-1].read_text(encoding="utf-8")
+            for field, value in (("ggml_host_surface_sha256", "d" * 64), ("ggml_revision", "bad"),
+                                 ("ggml_headers_sha256", ""), ("schema_version", 3)):
+                bad = json.loads(original)
+                bad["host_abi"][field] = value
+                paths[-1].write_text(json.dumps(bad), encoding="utf-8")
+                with self.subTest(field=field), self.assertRaises(backend_catalog.BackendCatalogError):
+                    backend_catalog.compile_update_hints(paths, out)
 
     def test_update_hints_allow_content_addressed_cuda_vendor_families(self):
         with tempfile.TemporaryDirectory() as tmp:

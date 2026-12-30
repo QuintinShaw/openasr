@@ -1,10 +1,13 @@
 services:
+  # Before building from source, pass the actual checkout revision:
+  # export OPENASR_GGML_REVISION_OVERRIDE=$(git -C crates/openasr-core/third_party/openasr-ggml rev-parse HEAD)
   # Local source-build services. Published images are on Docker Hub:
   #   docker pull quintinshaw/openasr:latest
   #   docker pull quintinshaw/openasr:cuda-latest
   openasr:
     build:
       context: .
+      args: [OPENASR_GGML_REVISION_OVERRIDE]
     image: openasr:local
     ports:
       - "8080:8080"
@@ -37,6 +40,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.cuda
+      args: [OPENASR_GGML_REVISION_OVERRIDE]
     image: openasr:cuda-local
     ports:
       - "8080:8080"

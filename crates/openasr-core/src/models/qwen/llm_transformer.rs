@@ -3166,10 +3166,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         if self.test_native_output_enabled {
             return self.fused_logits_head.is_some();
         }
-        self.resolved_runtime.backend() == GgmlCpuGraphBackend::Gpu
+        self.resolved_runtime.backend().is_gpu_class()
             && self.resolved_runtime.output_plan() == GgmlDecodeOutputPlan::NativeFirstMaxToken
             && self.supports_device_token_embedding()
             && self.fused_logits_head.is_some()
+            && self
+                .runner
+                .backend_capabilities()
+                .supports_native_argmax_first_op()
     }
 
     pub(crate) fn supports_device_token_embedding(&self) -> bool {
@@ -3957,8 +3961,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             build_fused_logits_top1(&self.arena, fused_logits_head, &mut graph, hidden_tensor, 1)?;
         graph.set_output(top1)?;
         graph.set_f32_slice(hidden_tensor, hidden, "qwen_llm_fused_logits_hidden")?;
-        let token_id = graph
-            .compute_output_i32(top1, 1)?
+        let (ids, evidence) = graph
+            .compute_output_i32_with_evidence(top1, 1)?
+            .into_parts();
+        self.last_fused_compute_evidence = evidence;
+        let token_id = ids
             .first()
             .copied()
             .ok_or(GgmlCpuGraphError::OutputByteSizeMismatch {
@@ -5691,7 +5698,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
         #[cfg(test)]
         let compute_started_at = std::time::Instant::now();
-        let token_ids = graph.compute_output_i32(top1, 1)?;
+        let (token_ids, evidence) = graph
+            .compute_output_i32_with_evidence(top1, 1)?
+            .into_parts();
+        self.last_fused_compute_evidence = evidence;
         #[cfg(test)]
         let compute_micros = compute_started_at.elapsed().as_micros();
         let token_id = token_ids

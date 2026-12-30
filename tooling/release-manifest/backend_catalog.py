@@ -30,6 +30,37 @@ class BackendCatalogError(ValueError):
 RELEASE_INITIAL_STATES = {"published-inert", "local-trial"}
 
 
+def validate_v4_metadata(abi: dict[str, Any]) -> None:
+    """Check build/catalog metadata, including fields required by older readers."""
+    if "schema_version" in abi and type(abi["schema_version"]) is not int:
+        raise BackendCatalogError("invalid host ABI schema")
+    if abi.get("schema_version") != 4:
+        return
+    for field in (
+        "fingerprint", "compile_flags_sha256", "ggml_headers_sha256",
+        "ggml_host_surface_sha256", "openasr_ffi_sha256", "openasr_extension_sha256",
+        "ggml_revision",
+    ):
+        pattern = r"[0-9a-f]{40}" if field == "ggml_revision" else r"[0-9a-f]{64}"
+        if not isinstance(abi.get(field), str) or not re.fullmatch(pattern, abi[field]):
+            raise BackendCatalogError(f"invalid host ABI {field}")
+    api = abi.get("ggml_backend_api_version")
+    if (type(api) is not int or not 0 < api <= 0xffffffff
+            or any(not isinstance(abi.get(k), str) or not abi[k] for k in ("target", "crt", "toolchain"))):
+        raise BackendCatalogError("incomplete host ABI metadata")
+
+
+def host_abi_compatible(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """Compare validated identities without treating v4 provenance as an ABI input."""
+    if left.get("schema_version") == 4 and right.get("schema_version") == 4:
+        for field in ("fingerprint", "ggml_host_surface_sha256"):
+            if not isinstance(left.get(field), str) or not re.fullmatch(r"[0-9a-f]{64}", left[field]):
+                return False
+        provenance = {"ggml_revision": None, "ggml_headers_sha256": None}
+        return {**left, **provenance} == {**right, **provenance}
+    return left == right
+
+
 def release_activation(version: str) -> dict[str, str]:
     """The signed initial state expected in artifacts for this release."""
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
@@ -169,6 +200,7 @@ def compile_bundled_manifest(
     """
 
     host_abi = _read_json(host_abi_path)
+    validate_v4_metadata(host_abi)
     fingerprint = str(host_abi.get("fingerprint", "")).lower()
     if len(fingerprint) != 64 or any(ch not in "0123456789abcdef" for ch in fingerprint):
         raise BackendCatalogError("host ABI manifest has no lowercase SHA-256 fingerprint")
@@ -374,6 +406,9 @@ def compile_entry(args: argparse.Namespace, *, shared: bool = False) -> dict[str
     host_abi = build.get("host_abi")
     if not isinstance(host_abi, dict) or len(str(host_abi.get("fingerprint", ""))) != 64:
         raise BackendCatalogError("build manifest has no complete host ABI")
+    validate_v4_metadata(host_abi)
+    if host_abi.get("schema_version") == 4 and cmake_entries.get("GGML_ET") != "OFF":
+        raise BackendCatalogError("host ABI v4 requires GGML_ET=OFF")
     targets = build.get("backend_targets", {}).get(provider)
     if not isinstance(targets, list) or not all(isinstance(v, str) and v for v in targets):
         raise BackendCatalogError(f"build manifest has no '{provider}' targets")
@@ -544,6 +579,7 @@ def _backend_abi(entry: dict[str, Any]) -> tuple[int, str]:
         or not re.fullmatch(r"[0-9a-f]{64}", abi["fingerprint"])
     ):
         raise BackendCatalogError(f"'{entry['id']}' has an invalid host ABI")
+    validate_v4_metadata(abi)
     return abi["schema_version"], abi["fingerprint"]
 
 
@@ -635,7 +671,7 @@ def verify_release_assets(
     """
 
     providers: dict[str, list[str]] = {}
-    host_abi: str | None = None
+    host_abi: dict[str, Any] | None = None
     identities: set[tuple[str, str]] = set()
     verified: dict[str, tuple[str, int]] = {}
     for entry_path in entry_paths:
@@ -647,12 +683,13 @@ def verify_release_assets(
             raise BackendCatalogError(
                 f"backend '{provider}' version does not match release {expected_version}"
             )
-        fingerprint = str(entry.get("host_abi", {}).get("fingerprint", ""))
-        if len(fingerprint) != 64:
+        abi = entry.get("host_abi")
+        if not isinstance(abi, dict) or len(str(abi.get("fingerprint", ""))) != 64:
             raise BackendCatalogError(f"backend '{provider}' has no complete host ABI")
-        if host_abi is not None and host_abi != fingerprint:
+        validate_v4_metadata(abi)
+        if host_abi is not None and not host_abi_compatible(host_abi, abi):
             raise BackendCatalogError("GPU release entries do not share one host ABI")
-        host_abi = fingerprint
+        host_abi = abi
         targets = entry.get("targets")
         if not isinstance(targets, list) or (
             provider in {"cuda", "hip"}
@@ -736,7 +773,7 @@ def verify_release_assets(
     return {
         "schema_version": 1,
         "version": expected_version,
-        "host_abi_fingerprint": host_abi,
+        "host_abi_fingerprint": host_abi["fingerprint"],
         "providers": providers,
         "verified_files": len(verified),
         "verified_bytes": sum(size for _, size in verified.values()),
@@ -942,21 +979,22 @@ def compile_update_hints(entry_paths: list[Path], out: Path) -> None:
     entries = [_read_json(path) for path in entry_paths]
     providers: dict[str, dict[str, dict[str, Any]]] = {}
     vendor_identities: dict[str, dict[str, Any] | None] = {}
-    host_abi: str | None = None
+    host_abi: dict[str, Any] | None = None
     core_versions: set[str] = set()
-    ggml_revisions: set[str] = set()
-    for entry in entries:
+    # The first pack by ID supplies reproducible provenance, not an ABI constraint.
+    for entry in sorted(entries, key=lambda row: str(row.get("id", ""))):
         provider = str(entry.get("vendor", ""))
         if provider not in {"cuda", "hip", "vulkan"}:
             raise BackendCatalogError("update hints accept only GPU provider entries")
-        fingerprint = str(entry.get("host_abi", {}).get("fingerprint", ""))
-        if len(fingerprint) != 64:
+        abi = entry.get("host_abi")
+        if not isinstance(abi, dict) or len(str(abi.get("fingerprint", ""))) != 64:
             raise BackendCatalogError(f"backend '{provider}' has no complete host ABI")
-        if host_abi is not None and host_abi != fingerprint:
+        validate_v4_metadata(abi)
+        if host_abi is None:
+            host_abi = abi
+        elif not host_abi_compatible(host_abi, abi):
             raise BackendCatalogError("GPU update hints do not share one host ABI")
-        host_abi = fingerprint
         core_versions.add(str(entry.get("version", "")).split("+", 1)[0])
-        ggml_revisions.add(str(entry.get("host_abi", {}).get("ggml_revision", "")))
         targets = entry.get("targets")
         if not isinstance(targets, list) or (
             provider in {"cuda", "hip"}
@@ -998,8 +1036,8 @@ def compile_update_hints(entry_paths: list[Path], out: Path) -> None:
         raise BackendCatalogError("update hints require Vulkan, CUDA, and HIP packs")
     if len(core_versions) != 1 or "" in core_versions:
         raise BackendCatalogError("update hints do not share one core version")
-    if len(ggml_revisions) != 1 or "" in ggml_revisions:
-        raise BackendCatalogError("update hints do not share one ggml revision")
+    if not host_abi or not host_abi.get("ggml_revision"):
+        raise BackendCatalogError("update hints require ggml provenance")
     providers = {
         provider: {
             **(
@@ -1014,8 +1052,10 @@ def compile_update_hints(entry_paths: list[Path], out: Path) -> None:
     result = {
         "windows-x86_64": {
             "core_version": next(iter(core_versions)),
-            "host_abi_fingerprint": host_abi,
-            "ggml_revision": next(iter(ggml_revisions)),
+            "host_abi_fingerprint": host_abi["fingerprint"],
+            "ggml_revision": host_abi["ggml_revision"],
+            **({"ggml_host_surface_sha256": host_abi["ggml_host_surface_sha256"]}
+               if host_abi.get("schema_version") == 4 else {}),
             "catalog_entries_sha256": hashlib.sha256(
                 json.dumps(
                     sorted(entries, key=lambda entry: str(entry.get("id", ""))),

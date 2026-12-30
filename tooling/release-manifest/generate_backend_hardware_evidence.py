@@ -24,7 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import backend_hardware_evidence as gate
-from backend_catalog import release_activation
+from backend_catalog import host_abi_compatible, release_activation
 from backend_target_identity import is_vulkan_qualification_target
 
 
@@ -469,7 +469,8 @@ def _activation_matches(
             "backend status lacks an isolated qualification selector or also has active.json"
         )
     entry = _load_json(tested.path)
-    host_fingerprint = entry.get("host_abi", {}).get("fingerprint")
+    entry_abi = entry.get("host_abi", {})
+    host_fingerprint = entry_abi.get("fingerprint")
     expected = {
         "backend_id": tested.backend_id,
         "vendor": tested.provider,
@@ -479,7 +480,7 @@ def _activation_matches(
         "device_target": tested.target,
         "catalog_sha256": catalog_sha256,
     }
-    if host_abi.get("fingerprint") != host_fingerprint:
+    if not host_abi_compatible(host_abi, entry_abi):
         raise gate.EvidenceError("active host ABI does not match the tested release entry")
     for field, value in expected.items():
         if qualification.get(field) != value:

@@ -79,6 +79,31 @@ class HostedBackendTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "signed pack ABI or activation mismatch"):
             self.run_probe("0.3.1", abi, signed_packs("0.3.1", abi, "published-inert"), {})
 
+    def test_v4_probe_and_plan_bind_signed_surface_not_revision(self):
+        abi = dict(host_abi(), schema_version=4, ggml_host_surface_sha256="b" * 64,
+                   ggml_revision="1" * 40, ggml_headers_sha256="2" * 64,
+                   compile_flags_sha256="3" * 64, openasr_ffi_sha256="4" * 64,
+                   openasr_extension_sha256="5" * 64, ggml_backend_api_version=1,
+                   target="x86_64-pc-windows-msvc", crt="msvc-md", toolchain="msvc-v143")
+        packs = signed_packs("0.3.0", dict(abi, ggml_revision="6" * 40))
+        row = {"source": "0.3.0"}
+        policy = {"0.3.1": row}
+        self.run_probe("0.3.1", abi, packs, policy)
+        with self.assertRaisesRegex(ValueError, "signed pack ABI"):
+            self.run_probe("0.3.1", dict(abi, ggml_host_surface_sha256="7" * 64), packs, policy)
+        with mock.patch.object(ref, "policy", return_value=row), \
+                mock.patch.object(hosted, "tag_commit", return_value="a" * 40), \
+                mock.patch.object(ref, "_verified_catalog", return_value={"backends": packs}), \
+                mock.patch.object(ref, "check_inputs") as check:
+            self.assertEqual(hosted.plan("0.3.1"), "0.3.0")
+            self.assertEqual(check.call_args.kwargs["host_surface"], "b" * 64)
+            packs[-1]["host_abi"] = dict(abi, ggml_host_surface_sha256="8" * 64)
+            with self.assertRaisesRegex(ValueError, "inconsistent source ABI"):
+                hosted.plan("0.3.1")
+            packs[-1]["host_abi"] = dict(abi, ggml_revision="invalid")
+            with self.assertRaisesRegex(ValueError, "ggml_revision"):
+                hosted.plan("0.3.1")
+
     def test_probe_checks_reuse_source_packs(self):
         abi = host_abi()
         packs = signed_packs("0.3.0", abi)

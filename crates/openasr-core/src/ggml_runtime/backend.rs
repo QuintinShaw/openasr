@@ -3134,7 +3134,7 @@ mod tests {
     }
 
     #[test]
-    fn metal_device_does_not_support_argmax_first_when_present() {
+    fn metal_device_supports_argmax_first_when_present() {
         let devices = ggml_available_devices();
         let Some(metal) = devices.iter().find(|device| {
             ExecutionProvider::from_backend_name(&device.name) == ExecutionProvider::Metal
@@ -3142,8 +3142,8 @@ mod tests {
             return;
         };
         assert!(
-            !metal.supports_argmax_first(),
-            "Metal must not declare GGML_OP_ARGMAX_FIRST"
+            metal.supports_argmax_first(),
+            "Metal must declare the distinct GGML_OP_ARGMAX_FIRST operator"
         );
     }
 

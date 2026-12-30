@@ -233,6 +233,11 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v7
+        # Match the raw ggml bytes used by the release host and plugin builds.
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@1.100.1
