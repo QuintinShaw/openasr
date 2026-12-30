@@ -1,9 +1,9 @@
 # Host-f32 weight-loader site inventory (keep-quantized gate K1 SSOT)
 #
-# Every Rust source file under src/models/ or src/nn/causal_lm/ that calls one of the
-# reader's host-f32 materialization helpers -- host_tensor_f32_copy_dequantized_by_name,
+# Every Rust source file under src/models/, src/audio/ or src/nn/causal_lm/ that
+# calls one of the reader's host-f32 materialization helpers -- host_tensor_f32_copy_dequantized_by_name,
 # host_tensor_f32_copy_by_name, host_tensor_f32_copy_by_id -- MUST be listed here
-# (model paths relative to src/models/, nn paths relative to src/). The K1 gate
+# (model paths relative to src/models/, shared paths relative to src/). The K1 gate
 # (models::resident_runtime_audit) locks the on-disk set of such files against
 # this inventory: adding a NEW host-f32 loader site (a new file that materializes
 # any tensor to a host Vec<f32>) fails the gate until the site is added here.
@@ -23,7 +23,7 @@
 #
 # Lines are sorted; one path per line; '#' comments and blank lines ignored.
 
-cohere/frontend.rs
+audio/nemo_filterbank.rs
 cohere/weights.rs
 dolphin/executor.rs
 fastconformer/weights.rs

@@ -363,13 +363,14 @@ fn parse_inventory(inventory: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Keep the loader and owner gates on the same sources when a decoder moves
+/// Keep the loader and owner gates aligned when frontends or decoders move
 /// out of a family. Existing model inventory entries are relative to models/.
-fn model_and_decoder_sources() -> impl Iterator<Item = (String, PathBuf)> {
+fn model_and_shared_sources() -> impl Iterator<Item = (String, PathBuf)> {
     let models = models_dir();
     let src = models.parent().unwrap().to_path_buf();
     let mut files = Vec::new();
     collect_rs_files(&models, &mut files);
+    collect_rs_files(&src.join("audio"), &mut files);
     collect_rs_files(&src.join("nn/causal_lm"), &mut files);
     files.into_iter().map(move |file| {
         let root = if file.starts_with(&models) {
@@ -639,7 +640,7 @@ fn discover_resident_construction_inventory(src_root: &Path) -> BTreeSet<(String
 #[test]
 fn k1_host_f32_loader_sites_match_inventory() {
     let mut on_disk = BTreeSet::new();
-    for (relative, file) in model_and_decoder_sources() {
+    for (relative, file) in model_and_shared_sources() {
         // This audit module names the loader helpers in string constants; it is
         // not itself a loader site.
         if relative == "resident_runtime_audit.rs" {
@@ -1148,7 +1149,7 @@ fn k4_family_modules_do_not_bypass_owner_bound_runtime_primitives() {
         "DOLPHIN_WEIGHTS_POOL",
     ];
     let mut violations = Vec::new();
-    for (relative, file) in model_and_decoder_sources() {
+    for (relative, file) in model_and_shared_sources() {
         if matches!(
             relative.as_str(),
             "resident_runtime_audit.rs" | "admitted_thread_affine_object_cache.rs"
