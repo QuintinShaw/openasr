@@ -97,7 +97,6 @@ pub enum HardwareProvider {
     OpenVino,
     #[serde(rename = "directml")]
     DirectMl,
-    Sycl,
 }
 
 impl HardwareProvider {
@@ -112,7 +111,6 @@ impl HardwareProvider {
             Self::Vulkan => "vulkan",
             Self::OpenVino => "openvino",
             Self::DirectMl => "directml",
-            Self::Sycl => "sycl",
         }
     }
 }
@@ -218,7 +216,6 @@ mod tests {
             HardwareProvider::Vulkan,
             HardwareProvider::OpenVino,
             HardwareProvider::DirectMl,
-            HardwareProvider::Sycl,
         ] {
             let availability = capabilities.provider(provider).expect("provider present");
             if provider != HardwareProvider::Cpu && provider != HardwareProvider::AppleSilicon {
@@ -302,7 +299,6 @@ mod tests {
             HardwareProvider::Vulkan,
             HardwareProvider::OpenVino,
             HardwareProvider::DirectMl,
-            HardwareProvider::Sycl,
         ] {
             let value = serde_json::to_value(provider).expect("provider serializes");
             assert_eq!(value, serde_json::json!(provider.as_str()));

@@ -30,7 +30,6 @@ pub(super) fn detect_provider_availability(
                 HardwareProvider::OpenVino,
                 &["OPENVINO_DIR", "INTEL_OPENVINO_DIR"][..],
             ),
-            (HardwareProvider::Sycl, &["ONEAPI_ROOT", "DPCPP_HOME"][..]),
         ]
         .into_iter()
         .map(|(provider, env_vars)| env_hint_provider(provider, env_vars)),

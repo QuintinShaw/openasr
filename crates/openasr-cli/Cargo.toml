@@ -19,7 +19,6 @@ path = "src/main.rs"
 cuda = ["openasr-core/cuda"]
 vulkan = ["openasr-core/vulkan"]
 hip = ["openasr-core/hip"]
-sycl = ["openasr-core/sycl"]
 openmp = ["openasr-core/openmp"]
 native = ["openasr-core/native"]
 
