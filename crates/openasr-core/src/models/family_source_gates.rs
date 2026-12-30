@@ -572,7 +572,6 @@ const PRIVATE_FAMILY_EDGES: &[(&str, &str)] = &[
     ("firered_llm", "firered_aed"),
     ("funasr_nano", "sensevoice"),
     ("moss_transcribe_diarize", "whisper"),
-    ("parakeet_tdt", "parakeet_ctc"),
 ];
 
 #[test]
