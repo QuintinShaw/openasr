@@ -383,7 +383,7 @@ pub(crate) fn ensure_recording_packs(
         return crate::native_segment_cli::ensure_diarization_supported(
             backend,
             path,
-            requirements,
+            &requirements,
             anonymous,
         );
     }
@@ -409,7 +409,7 @@ pub(crate) fn ensure_recording_packs(
         requirements.segmenter,
         json,
     )?;
-    crate::native_segment_cli::ensure_diarization_supported(backend, path, requirements, anonymous)
+    crate::native_segment_cli::ensure_diarization_supported(backend, path, &requirements, anonymous)
 }
 
 fn download_plan(

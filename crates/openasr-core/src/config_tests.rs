@@ -818,14 +818,6 @@ fn voice_id_embedder_preference_has_stable_wire_values() {
         serde_json::to_string(&VoiceIdEmbedderPreference::ReDimNet2).unwrap(),
         "\"redimnet2\""
     );
-    assert_eq!(
-        serde_json::to_string(&VoiceIdEmbedderPreference::WeSpeaker).unwrap(),
-        "\"wespeaker\""
-    );
-    assert_eq!(
-        serde_json::from_str::<VoiceIdEmbedderPreference>("\"wespeaker\"").unwrap(),
-        VoiceIdEmbedderPreference::WeSpeaker
-    );
     let legacy: Preferences = serde_json::from_str(r#"{"version":1}"#).unwrap();
     assert_eq!(
         legacy.voice_id_embedder,
@@ -854,4 +846,23 @@ fn process_download_source_overrides_saved_value_only_for_downloads() {
             },
         );
     }
+}
+
+#[test]
+fn retired_embedder_preference_preserves_config_and_saved_value() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    let original = r#"{"preferences":{"voice_id_embedder":"wespeaker","word_timestamps":true}}"#;
+    std::fs::write(&path, original).unwrap();
+    let document = load_config_document(home.path()).unwrap();
+    assert!(document.preferences.word_timestamps);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(
+        document.preferences.voice_id_embedder,
+        VoiceIdEmbedderPreference::Unknown("wespeaker".to_owned())
+    );
+    save_config_document(home.path(), &document).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(saved["preferences"]["voice_id_embedder"], "wespeaker");
 }

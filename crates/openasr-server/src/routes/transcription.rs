@@ -2826,7 +2826,9 @@ pub(crate) fn apply_transcription_preferences(
 ) -> Result<(), ApiError> {
     if let Some(preferences) = preferences {
         request.voice_id_segmenter = preferences.voice_id_segmenter;
-        request.voice_id_embedder = preferences.voice_id_embedder;
+        request
+            .voice_id_embedder
+            .clone_from(&preferences.voice_id_embedder);
         if request.inference_threads.is_none() {
             request.inference_threads = preferences.inference_threads;
         }

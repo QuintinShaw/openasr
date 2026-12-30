@@ -2122,7 +2122,7 @@ pub(crate) const NATIVE_DIARIZATION_UNAVAILABLE_REASON: &str = "Voice ID needs t
 
 /// The same recording can request both labelled speakers and subtitles.
 /// Resolve their shared requirements once, without starting an executor.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RecordingRequirements {
     pub diarize: bool,
     pub alignment: bool,
@@ -2131,7 +2131,7 @@ pub struct RecordingRequirements {
 }
 
 pub(super) fn recording_embedder_installed(
-    preference: crate::config::VoiceIdEmbedderPreference,
+    preference: &crate::config::VoiceIdEmbedderPreference,
 ) -> Result<bool, BackendError> {
     crate::diarize::embed::selected_embedder_pack(preference)
         .map(|pack| pack.is_some())
@@ -2223,7 +2223,7 @@ impl RecordingRequirements {
             });
         }
         let has_embedder = self.diarize
-            && ((nemotron && anonymous) || recording_embedder_installed(self.embedder)?);
+            && ((nemotron && anonymous) || recording_embedder_installed(&self.embedder)?);
         let segmenter = if !nemotron && roles.contains(&SpeakerSegmenter) {
             crate::diarize::segment::selected_segmenter_pack(self.segmenter)
         } else {
@@ -2789,7 +2789,8 @@ mod tests {
                     .with_prepared_samples(Some(Arc::new(vec![0.1, 0.2, 0.3])));
                 original.voice_id_segmenter =
                     crate::config::VoiceIdSegmenterPreference::Segmentation3_0;
-                original.voice_id_embedder = crate::config::VoiceIdEmbedderPreference::WeSpeaker;
+                original.voice_id_embedder =
+                    crate::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned());
                 let rebuilt = native_offline_request_to_transcription_request(
                     &pack,
                     ExecutionTarget::Cpu,
@@ -2856,12 +2857,13 @@ mod tests {
         let rebuilt = native_offline_request_to_transcription_request(
             &pack,
             ExecutionTarget::Auto,
-            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav"))
-                .with_voice_id_embedder(crate::config::VoiceIdEmbedderPreference::WeSpeaker),
+            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav")).with_voice_id_embedder(
+                crate::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned()),
+            ),
         );
         assert_eq!(
             rebuilt.voice_id_embedder,
-            crate::config::VoiceIdEmbedderPreference::WeSpeaker
+            crate::config::VoiceIdEmbedderPreference::Unknown("future-embedder".to_owned())
         );
 
         let rebuilt_default = native_offline_request_to_transcription_request(

@@ -693,7 +693,7 @@ class PerfGateTests(unittest.TestCase):
                 self.assertEqual(protection["status"], "REQUIRED")
                 if module.startswith("audio/"):
                     # Shared audio currently triggers the conservative global gate.
-                    for model in ["moonshine", *cohere_models]:
+                    for model in ["moonshine-base", *cohere_models]:
                         self.assertIn(model, protection["models"])
                 else:
                     self.assertEqual(protection["models"], cohere_models)

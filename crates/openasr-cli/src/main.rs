@@ -1467,7 +1467,7 @@ fn recording_requirements(
 ) -> openasr_core::RecordingRequirements {
     openasr_core::RecordingRequirements {
         diarize,
-        embedder: preferences.voice_id_embedder,
+        embedder: preferences.voice_id_embedder.clone(),
         segmenter: preferences.voice_id_segmenter,
         alignment: subtitles || matches!(mode, Some(WordTimestampsMode::Aligned)),
     }
@@ -1634,7 +1634,7 @@ fn transcribe(
                 model,
                 &config,
                 &options.consent,
-                requirements,
+                requirements.clone(),
                 options.anonymous_diarize,
                 json,
             )?;
@@ -1852,7 +1852,6 @@ mod tests {
     }
 
     /// Clap's debug `Command::debug_assert` walks the full subcommand tree on
-    /// the calling thread. After WeSpeaker landed in `openasr-core`, several
     /// Linux CI parse tests overflowed the default stack (`SIGABRT`). Parse on
     /// a dedicated 16 MiB stack so the command tree stays testable.
     fn parse_cli<I, T>(args: I) -> Result<Cli, clap::error::Error>

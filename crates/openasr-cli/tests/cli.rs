@@ -692,16 +692,6 @@ fn transcription_refuses_impossible_language_and_explicit_missing_embedder_befor
             .stderr(predicate::str::contains("--language"))
             .stderr(predicate::str::contains("openasr pull").not());
     }
-    let missing = home.path().join("missing-wespeaker.oasr");
-    openasr_with_home(home.path())
-        .env("OPENASR_WESPEAKER_PACK", missing)
-        .arg("transcribe")
-        .arg(input.path())
-        .args(["--offline", "--yes", "--diarize"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("WeSpeaker"))
-        .stderr(predicate::str::contains("redimnet2").not());
     openasr_with_home(home.path())
         .env(
             "OPENASR_PYANNOTE_PACK",

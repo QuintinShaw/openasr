@@ -214,20 +214,11 @@ mod tests {
 
     #[test]
     fn for_active_embedder_copies_identity_labels() {
-        let wespeaker =
-            EmbeddingSpace::for_active_embedder(&SpeakerEmbedderIdentity::wespeaker_resnet(
-                "sha256:ws",
-                "wespeaker-voxceleb-resnet34-lm",
-            ));
-        assert_eq!(wespeaker.embedder_family, "wespeaker");
-        assert_eq!(wespeaker.embedder_model_id, "wespeaker-resnet");
-        assert_eq!(wespeaker.dimension, 256);
         let redimnet = EmbeddingSpace::for_active_embedder(&SpeakerEmbedderIdentity::redimnet2(
             "sha256:rd",
             "redimnet2-b6-cn",
         ));
         assert_eq!(redimnet.embedder_family, "redimnet");
-        assert_ne!(wespeaker.space_id, redimnet.space_id);
     }
 
     #[test]

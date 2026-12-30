@@ -1879,6 +1879,59 @@ mod tests {
     }
 
     #[test]
+    fn stored_wespeaker_sample_survives_open_and_never_matches_redimnet() {
+        let home = tempdir().unwrap();
+        let legacy = EmbeddingSpace::from_parts(
+            256,
+            "sha256:old",
+            "wespeaker",
+            "wespeaker-resnet",
+            "wespeaker-resnet-v1",
+            "wespeaker-kaldi-hamming-v1",
+            "wespeaker-cal-v1",
+            super::super::space::MATCHER_POLICY_VERSION,
+        );
+        let active = EmbeddingSpace::for_active_embedder(
+            &crate::diarize::embed::SpeakerEmbedderIdentity::redimnet2(
+                "sha256:old",
+                "redimnet2-b6-cn",
+            ),
+        );
+        let id = {
+            let store = test_store(home.path());
+            let mut embedding = vec![0.0; 256];
+            embedding[0] = 1.0;
+            store
+                .enroll_person(
+                    "Fixture",
+                    consent(),
+                    vec![sample_input(&legacy, embedding)],
+                    None,
+                )
+                .unwrap()
+                .person_id
+        };
+        let store = test_store(home.path());
+        let persons = store.list_persons(Some(&active)).unwrap();
+        assert_eq!(persons.len(), 1);
+        assert_eq!(persons[0].person_id, id);
+        assert_eq!(persons[0].samples.len(), 1);
+        assert!(!persons[0].samples[0].space_compatible);
+        assert!(
+            store
+                .matcher_for_space(&active, 0.5, 0.0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !store
+                .matcher_for_space(&legacy, 0.5, 0.0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn enroll_match_rename_and_revision_conflict() {
         let dir = tempdir().unwrap();
         let store = test_store(dir.path());

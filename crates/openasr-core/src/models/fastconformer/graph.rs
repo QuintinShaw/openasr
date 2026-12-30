@@ -607,7 +607,6 @@ impl FastConformerEncoderCore {
 /// Scalar knobs the shared subsampling + conformer stack needs, mapped from
 /// each family's own execution-metadata struct. `scale_input` is the one
 /// checkpoint-dependent option determined by pack metadata.
-/// (`true`); parakeet-tdt-0.6b-v3's does not (metadata-driven).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FastConformerStackConfig {
     pub hidden_size: usize,

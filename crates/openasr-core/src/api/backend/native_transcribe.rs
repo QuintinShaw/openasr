@@ -204,7 +204,7 @@ fn validate_recording_embedder(
     request: &TranscriptionRequest,
     needs_embedder: bool,
 ) -> Result<(), BackendError> {
-    if needs_embedder && !super::recording_embedder_installed(request.voice_id_embedder)? {
+    if needs_embedder && !super::recording_embedder_installed(&request.voice_id_embedder)? {
         return Err(BackendError::DiarizationNotSupported { backend: "native" });
     }
     Ok(())

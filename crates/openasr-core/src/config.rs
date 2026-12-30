@@ -85,7 +85,6 @@ pub struct Preferences {
     #[serde(default)]
     pub voice_id_segmenter: VoiceIdSegmenterPreference,
     /// Global speaker-embedder preference. Default stays ReDimNet2-B6.
-    /// WeSpeaker is explicit-only; there is no Auto "use whatever is installed".
     #[serde(default)]
     pub voice_id_embedder: VoiceIdEmbedderPreference,
     #[serde(default)]
@@ -135,14 +134,31 @@ pub enum VoiceIdSegmenterPreference {
     Nemotron,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
 pub enum VoiceIdEmbedderPreference {
     #[default]
-    #[serde(rename = "redimnet2")]
     ReDimNet2,
-    #[serde(rename = "wespeaker")]
-    WeSpeaker,
+    /// Preserve unrecognized values on config edits, but reject them at use time.
+    Unknown(String),
+}
+
+impl From<String> for VoiceIdEmbedderPreference {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "redimnet2" => Self::ReDimNet2,
+            _ => Self::Unknown(value),
+        }
+    }
+}
+
+impl From<VoiceIdEmbedderPreference> for String {
+    fn from(value: VoiceIdEmbedderPreference) -> Self {
+        match value {
+            VoiceIdEmbedderPreference::ReDimNet2 => "redimnet2".to_owned(),
+            VoiceIdEmbedderPreference::Unknown(value) => value,
+        }
+    }
 }
 
 /// How much dictation/transcription history to keep on disk.

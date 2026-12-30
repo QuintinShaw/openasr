@@ -126,8 +126,7 @@ impl ParakeetTdtEncoderGraph {
                 head_dim: metadata.head_dim,
                 conv_kernel: metadata.conv_kernel,
                 subsampling_channels: metadata.subsampling_channels,
-                // Metadata determines whether the checkpoint
-                // does NOT (the HF conversion folded NeMo's xscaling away).
+                // The v3 HF checkpoint folds NeMo's input scaling into its weights.
                 scale_input: metadata.scale_input,
                 allow_f16_glu: self.allow_f16_glu,
             },

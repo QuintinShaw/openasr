@@ -639,7 +639,6 @@ async fn ssot_route_permission_matrix_covers_every_registered_route() {
     unsafe {
         std::env::set_var("OPENASR_HOME", temp.path());
         std::env::remove_var("OPENASR_REDIMNET_PACK");
-        std::env::remove_var("OPENASR_WESPEAKER_PACK");
         std::env::remove_var("OPENASR_MODELS_DIR");
     }
     let catalog_url = signed_local_catalog_url_for_matrix(temp.path());

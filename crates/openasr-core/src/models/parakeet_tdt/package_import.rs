@@ -136,9 +136,8 @@ pub fn convert_local_parakeet_tdt_source_to_runtime_pack(
 /// Map a parakeet-tdt HF tensor name to its `.oasr` target name + storage
 /// class. Returns `None` to drop a tensor (e.g. `num_batches_tracked`).
 /// The v3 checkpoint has NO biases for the encoder projections/convs
-/// (`attention_bias`/`convolution_bias`/FFN bias all absent), so unlike
-/// the input omits those `.bias` tensors; the shared
-/// conformer block accepts bias-free projections.
+/// (`attention_bias`/`convolution_bias`/FFN bias all absent). The shared
+/// Conformer block accepts bias-free projections.
 fn remap_parakeet_tdt_tensor_name(source_name: &str) -> Option<MappedTensor> {
     // ----- TDT joint + prediction network -----
     match source_name {

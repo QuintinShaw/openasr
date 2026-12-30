@@ -14,7 +14,7 @@
 //!
 //! So the unit is a fixed [`WINDOW_SECONDS`] window, which is what every
 //! published diarization system uses (Sell & Garcia-Romero 2014 at 1.5s;
-//! Kaldi/JHU at 1.5s/0.75s; VBx at 1.44s/0.24s). Two consequences fall out for
+//! Kaldi/JHU at 1.5s/0.75s). Two consequences fall out for
 //! free: every embedding is backed by exactly the same amount of audio, so
 //! averaging them needs no weighting; and the number of embeddings per speaker
 //! is capped ([`MAX_WINDOWS_PER_LABEL`]) instead of growing with the length of

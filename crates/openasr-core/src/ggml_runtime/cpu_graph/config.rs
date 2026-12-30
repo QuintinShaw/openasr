@@ -211,7 +211,7 @@ impl GgmlCpuGraphConfig {
     }
 
     /// Llama.cpp compute-meta formula with no 1 MiB headroom cap. Families whose
-    /// *live* graph objects exceed that bump (deep WeSpeaker ResNets) must use
+    /// *live* graph objects exceed that bump must use
     /// this instead of passing a 4096-slot capacity into
     /// [`Self::metadata_context_bytes`].
     pub fn metadata_context_bytes_exact(graph_size: usize) -> usize {

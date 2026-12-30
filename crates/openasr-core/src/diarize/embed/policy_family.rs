@@ -1,7 +1,6 @@
 //! One policy family for admitted host, actor checkout, and bounded batch.
 //!
-//! ReDimNet2 and WeSpeaker keep typed NES actor pools. This layer implements
-//! the shared host/batch protocol once and type-erases at `Arc<dyn SpeakerEmbedder>`.
+//! ReDimNet2 keeps parsed host weights and resident inference in distinct owners.
 
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -14,7 +13,7 @@ use crate::{
     device::execution_route::ExecutionProvider,
     ggml_runtime::GgmlCpuGraphBackend,
     models::{
-        aux_pack_registry::{REDIMNET2_GGML_ARCHITECTURE_ID, WESPEAKER_RESNET_ARCHITECTURE_ID},
+        aux_pack_registry::REDIMNET2_GGML_ARCHITECTURE_ID,
         native_execution_services::current_execution_candidate_failure,
         native_execution_services::session::{
             SessionCall, SessionCheckout, SessionError, call_session_fallible_async,
@@ -34,8 +33,8 @@ use crate::{
 use super::{
     EMBEDDER_MAX_BATCH_WORKERS, EmbedError, RedimNet2Embedder, RedimNetResidentRuntime,
     SpeakerEmbedder, SpeakerEmbedderFamily, SpeakerEmbedderIdentity, SpeakerEmbeddingExecutionPlan,
-    WeSpeakerEmbedder, WeSpeakerResidentRuntime, abort_successful_results_after_terminal_failure,
-    cancel_requested, embedder_batch_worker_limit, pack::PreparedSelectedEmbedder,
+    abort_successful_results_after_terminal_failure, cancel_requested, embedder_batch_worker_limit,
+    pack::PreparedSelectedEmbedder,
 };
 use crate::diarize::contract::SpeakerEmbedding;
 
@@ -44,9 +43,6 @@ const WARMUP_SAMPLE_COUNT: usize = 40_000;
 const REDIMNET_PARSED_HOST_REPRESENTATION: &str = "redimnet2.parsed-f32.v1";
 const REDIMNET_RESIDENT_REPRESENTATION: &str = "redimnet2.ggml-resident.v1";
 const REDIMNET_STREAMING_SPEAKER_STAGE: &str = "redimnet2-streaming-speaker-stage-v1";
-const WESPEAKER_PARSED_HOST_REPRESENTATION: &str = "wespeaker.parsed-f32.v1";
-const WESPEAKER_RESIDENT_REPRESENTATION: &str = "wespeaker.ggml-resident.v1";
-const WESPEAKER_STREAMING_SPEAKER_STAGE: &str = "wespeaker-streaming-speaker-stage-v1";
 
 static EMBEDDER_FRONTEND_POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
 
@@ -76,57 +72,14 @@ fn embedder_resident_worker_limit(backend: GgmlCpuGraphBackend, pool_threads: us
     }
 }
 
-pub(super) trait SpeakerPolicyFamily: Sized + Send + Sync + 'static {
-    type Embedder: Send + Sync + 'static;
-    type ResidentRuntime: 'static;
-    type BackboneError: std::fmt::Display;
+struct RedimNetPolicy;
 
-    fn family() -> SpeakerEmbedderFamily;
-    fn architecture_id() -> &'static str;
-    fn parsed_host_representation() -> &'static str;
-    fn resident_representation() -> &'static str;
-    fn streaming_stage() -> &'static str;
-    fn parsed_host_owner_kind() -> &'static str;
-    fn resident_owner_kind() -> &'static str;
-
-    fn from_preflight(
-        preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-    ) -> Result<Self::Embedder, EmbedError>;
-    fn persistent_host_commitment_bytes(embedder: &Self::Embedder) -> Result<u64, EmbedError>;
-    fn quoted_persistent_host_commitment_bytes(
-        tensor_index: &crate::GgufTensorIndex,
-    ) -> Result<u64, EmbedError>;
-    fn prepare_embedding_input(
-        embedder: &Self::Embedder,
-        samples: &[f32],
-        sample_rate_hz: u32,
-    ) -> Result<(Vec<f32>, usize), EmbedError>;
-
-    fn is_canceled(error: &Self::BackboneError) -> bool;
-    fn is_terminal(error: &Self::BackboneError) -> bool;
-    fn forward(
-        runtime: &mut Self::ResidentRuntime,
-        features: &[f32],
-        frames: usize,
-        threads: Option<usize>,
-    ) -> Result<Vec<f32>, Self::BackboneError>;
-
-    fn checkout_actor(
-        services: &NativeExecutionServices,
-        key: AuxiliaryPinnedRuntimeCacheKey,
-        owner_descriptor: Option<RuntimeOwnerDescriptor>,
-        embedder: &Self::Embedder,
-        backend: GgmlCpuGraphBackend,
-        placement: crate::device::execution_policy::ExecutionPlacement,
-        threads: usize,
-        warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>, EmbedError>;
-
+impl RedimNetPolicy {
     fn actor_key(
         content_id: impl Into<String>,
         backend: GgmlCpuGraphBackend,
     ) -> AuxiliaryPinnedRuntimeCacheKey {
-        AuxiliaryPinnedRuntimeCacheKey::for_current_lane::<Self::ResidentRuntime>(
+        AuxiliaryPinnedRuntimeCacheKey::for_current_lane::<RedimNetResidentRuntime>(
             Self::architecture_id(),
             content_id,
             Self::resident_representation(),
@@ -164,7 +117,7 @@ pub(super) trait SpeakerPolicyFamily: Sized + Send + Sync + 'static {
         ))
     }
 
-    fn map_backbone_error(error: Self::BackboneError) -> EmbedError {
+    fn map_backbone_error(error: super::redimnet::backbone::RedimNetBackboneError) -> EmbedError {
         if Self::is_canceled(&error) {
             EmbedError::Canceled
         } else if Self::is_terminal(&error) {
@@ -175,7 +128,7 @@ pub(super) trait SpeakerPolicyFamily: Sized + Send + Sync + 'static {
     }
 
     fn forward_one(
-        runtime: &mut Self::ResidentRuntime,
+        runtime: &mut RedimNetResidentRuntime,
         features: Vec<f32>,
         frames: usize,
         threads: Option<usize>,
@@ -188,16 +141,6 @@ pub(super) trait SpeakerPolicyFamily: Sized + Send + Sync + 'static {
             Err(error) => Ok(Err(Self::map_backbone_error(error))),
         }
     }
-}
-
-pub(super) struct RedimNetPolicy;
-pub(super) struct WeSpeakerPolicy;
-
-impl SpeakerPolicyFamily for RedimNetPolicy {
-    type Embedder = RedimNet2Embedder;
-    type ResidentRuntime = RedimNetResidentRuntime;
-    type BackboneError = super::redimnet::backbone::RedimNetBackboneError;
-
     fn family() -> SpeakerEmbedderFamily {
         SpeakerEmbedderFamily::ReDimNet2
     }
@@ -222,10 +165,10 @@ impl SpeakerPolicyFamily for RedimNetPolicy {
 
     fn from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-    ) -> Result<Self::Embedder, EmbedError> {
+    ) -> Result<RedimNet2Embedder, EmbedError> {
         RedimNet2Embedder::from_preflight(preflight)
     }
-    fn persistent_host_commitment_bytes(embedder: &Self::Embedder) -> Result<u64, EmbedError> {
+    fn persistent_host_commitment_bytes(embedder: &RedimNet2Embedder) -> Result<u64, EmbedError> {
         embedder.persistent_host_commitment_bytes()
     }
     fn quoted_persistent_host_commitment_bytes(
@@ -234,25 +177,25 @@ impl SpeakerPolicyFamily for RedimNetPolicy {
         RedimNet2Embedder::quoted_persistent_host_commitment_bytes(tensor_index)
     }
     fn prepare_embedding_input(
-        embedder: &Self::Embedder,
+        embedder: &RedimNet2Embedder,
         samples: &[f32],
         sample_rate_hz: u32,
     ) -> Result<(Vec<f32>, usize), EmbedError> {
         embedder.prepare_embedding_input(samples, sample_rate_hz)
     }
 
-    fn is_canceled(error: &Self::BackboneError) -> bool {
+    fn is_canceled(error: &super::redimnet::backbone::RedimNetBackboneError) -> bool {
         error.is_canceled()
     }
-    fn is_terminal(error: &Self::BackboneError) -> bool {
+    fn is_terminal(error: &super::redimnet::backbone::RedimNetBackboneError) -> bool {
         error.is_terminal_backend_failure()
     }
     fn forward(
-        runtime: &mut Self::ResidentRuntime,
+        runtime: &mut RedimNetResidentRuntime,
         features: &[f32],
         frames: usize,
         threads: Option<usize>,
-    ) -> Result<Vec<f32>, Self::BackboneError> {
+    ) -> Result<Vec<f32>, super::redimnet::backbone::RedimNetBackboneError> {
         runtime.forward(features, frames, threads)
     }
 
@@ -260,12 +203,12 @@ impl SpeakerPolicyFamily for RedimNetPolicy {
         services: &NativeExecutionServices,
         key: AuxiliaryPinnedRuntimeCacheKey,
         owner_descriptor: Option<RuntimeOwnerDescriptor>,
-        embedder: &Self::Embedder,
+        embedder: &RedimNet2Embedder,
         backend: GgmlCpuGraphBackend,
         placement: crate::device::execution_policy::ExecutionPlacement,
         threads: usize,
         warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>, EmbedError>
+    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, RedimNetResidentRuntime>, EmbedError>
     {
         let weights = embedder.shared_weights();
         services
@@ -278,109 +221,6 @@ impl SpeakerPolicyFamily for RedimNetPolicy {
                     let mut runtime =
                         RedimNetResidentRuntime::new(weights, Some(threads), backend, placement)
                             .map_err(Self::map_backbone_error)?;
-                    if let Some((features, frames)) = warmup {
-                        runtime
-                            .forward(&features, frames, Some(threads))
-                            .map_err(Self::map_backbone_error)?;
-                    }
-                    Ok(SystemMemoryOwner::without_allocation(runtime))
-                },
-                map_actor_error,
-            )
-    }
-}
-
-impl SpeakerPolicyFamily for WeSpeakerPolicy {
-    type Embedder = WeSpeakerEmbedder;
-    type ResidentRuntime = WeSpeakerResidentRuntime;
-    type BackboneError = super::wespeaker::backbone::WeSpeakerBackboneError;
-
-    fn family() -> SpeakerEmbedderFamily {
-        SpeakerEmbedderFamily::WeSpeakerResNet
-    }
-    fn architecture_id() -> &'static str {
-        WESPEAKER_RESNET_ARCHITECTURE_ID
-    }
-    fn parsed_host_representation() -> &'static str {
-        WESPEAKER_PARSED_HOST_REPRESENTATION
-    }
-    fn resident_representation() -> &'static str {
-        WESPEAKER_RESIDENT_REPRESENTATION
-    }
-    fn streaming_stage() -> &'static str {
-        WESPEAKER_STREAMING_SPEAKER_STAGE
-    }
-    fn parsed_host_owner_kind() -> &'static str {
-        "wespeaker.parsed-host-state"
-    }
-    fn resident_owner_kind() -> &'static str {
-        "wespeaker.resident-runtime"
-    }
-
-    fn from_preflight(
-        preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-    ) -> Result<Self::Embedder, EmbedError> {
-        WeSpeakerEmbedder::from_preflight(preflight)
-    }
-    fn persistent_host_commitment_bytes(embedder: &Self::Embedder) -> Result<u64, EmbedError> {
-        embedder.persistent_host_commitment_bytes()
-    }
-    fn quoted_persistent_host_commitment_bytes(
-        tensor_index: &crate::GgufTensorIndex,
-    ) -> Result<u64, EmbedError> {
-        WeSpeakerEmbedder::quoted_persistent_host_commitment_bytes(tensor_index)
-    }
-    fn prepare_embedding_input(
-        embedder: &Self::Embedder,
-        samples: &[f32],
-        sample_rate_hz: u32,
-    ) -> Result<(Vec<f32>, usize), EmbedError> {
-        embedder.prepare_embedding_input(samples, sample_rate_hz)
-    }
-
-    fn is_canceled(error: &Self::BackboneError) -> bool {
-        error.is_canceled()
-    }
-    fn is_terminal(error: &Self::BackboneError) -> bool {
-        error.is_terminal_backend_failure()
-    }
-    fn forward(
-        runtime: &mut Self::ResidentRuntime,
-        features: &[f32],
-        frames: usize,
-        threads: Option<usize>,
-    ) -> Result<Vec<f32>, Self::BackboneError> {
-        runtime.forward(features, frames, threads)
-    }
-
-    fn checkout_actor(
-        services: &NativeExecutionServices,
-        key: AuxiliaryPinnedRuntimeCacheKey,
-        owner_descriptor: Option<RuntimeOwnerDescriptor>,
-        embedder: &Self::Embedder,
-        backend: GgmlCpuGraphBackend,
-        placement: crate::device::execution_policy::ExecutionPlacement,
-        threads: usize,
-        warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, Self::ResidentRuntime>, EmbedError>
-    {
-        let weights = embedder.shared_weights();
-        let config = embedder.config();
-        services
-            .wespeaker_runtime_actors()
-            .checkout_or_try_build_with_owner_receipt(
-                key,
-                owner_descriptor,
-                || Ok((0, (weights, config, threads, warmup))),
-                move |(weights, config, threads, warmup)| {
-                    let mut runtime = WeSpeakerResidentRuntime::new(
-                        weights,
-                        config,
-                        Some(threads),
-                        backend,
-                        placement,
-                    )
-                    .map_err(Self::map_backbone_error)?;
                     if let Some((features, frames)) = warmup {
                         runtime
                             .forward(&features, frames, Some(threads))
@@ -406,8 +246,8 @@ impl<E> Deref for PolicyParsedHost<E> {
     }
 }
 
-struct PolicySpeakerCandidate<F: SpeakerPolicyFamily> {
-    parsed: AdmittedHostObject<PolicyParsedHost<F::Embedder>>,
+struct PolicySpeakerCandidate {
+    parsed: AdmittedHostObject<PolicyParsedHost<RedimNet2Embedder>>,
     services: Arc<NativeExecutionServices>,
     content_id: String,
     backend: GgmlCpuGraphBackend,
@@ -436,21 +276,21 @@ fn speaker_execution_plan(
     SpeakerEmbeddingExecutionPlan::for_clips(clips, threads, workers)
 }
 
-impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
+impl PolicySpeakerCandidate {
     fn actor_key(&self) -> AuxiliaryPinnedRuntimeCacheKey {
-        F::actor_key(self.content_id.clone(), self.backend)
+        RedimNetPolicy::actor_key(self.content_id.clone(), self.backend)
     }
 
     fn checkout_actor(
         &self,
         threads: usize,
         warmup: Option<(Vec<f32>, usize)>,
-    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, F::ResidentRuntime>, EmbedError>
+    ) -> Result<SessionCheckout<AuxiliaryPinnedRuntimeCacheKey, RedimNetResidentRuntime>, EmbedError>
     {
-        F::checkout_actor(
+        RedimNetPolicy::checkout_actor(
             &self.services,
             self.actor_key(),
-            F::actor_receipt_descriptor(
+            RedimNetPolicy::actor_receipt_descriptor(
                 &self.content_id,
                 self.backend,
                 self.placement,
@@ -466,7 +306,8 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
     }
 
     fn embed(&self, samples: &[f32], sample_rate_hz: u32) -> Result<SpeakerEmbedding, EmbedError> {
-        let (features, frames) = F::prepare_embedding_input(&self.parsed, samples, sample_rate_hz)?;
+        let (features, frames) =
+            RedimNetPolicy::prepare_embedding_input(&self.parsed, samples, sample_rate_hz)?;
         let available = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
@@ -478,7 +319,7 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
         let actor = self.checkout_actor(threads, None)?;
         actor
             .call_mut_fallible(move |runtime| {
-                F::forward_one(runtime, features, frames, Some(threads))
+                RedimNetPolicy::forward_one(runtime, features, frames, Some(threads))
             })
             .map_err(map_actor_error)??
     }
@@ -491,7 +332,7 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
         if clips.is_empty() {
             return Vec::new();
         }
-        let family_name = F::family().display_name();
+        let family_name = RedimNetPolicy::family().display_name();
         let pool = match embedder_frontend_pool() {
             Ok(pool) => pool,
             Err(reason) => {
@@ -517,7 +358,7 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
                     let _cancel = inherited_cancel
                         .as_ref()
                         .map(crate::ggml_runtime::InheritedJobCancelGuard::arm);
-                    F::prepare_embedding_input(&self.parsed, samples, sample_rate_hz)
+                    RedimNetPolicy::prepare_embedding_input(&self.parsed, samples, sample_rate_hz)
                 })
                 .collect::<Vec<_>>()
         });
@@ -528,7 +369,7 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
         let mut jobs = Vec::<
             SessionCall<
                 AuxiliaryPinnedRuntimeCacheKey,
-                F::ResidentRuntime,
+                RedimNetResidentRuntime,
                 Result<Vec<(usize, Result<SpeakerEmbedding, EmbedError>)>, EmbedError>,
             >,
         >::with_capacity(plan.workers);
@@ -567,7 +408,12 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
                         output.push((index, Err(EmbedError::Canceled)));
                         continue;
                     }
-                    match F::forward_one(runtime, features, frames, Some(plan.threads_per_runner)) {
+                    match RedimNetPolicy::forward_one(
+                        runtime,
+                        features,
+                        frames,
+                        Some(plan.threads_per_runner),
+                    ) {
                         Ok(result) => output.push((index, result)),
                         Err(terminal) => return Err(terminal),
                     }
@@ -623,12 +469,12 @@ impl<F: SpeakerPolicyFamily> PolicySpeakerCandidate<F> {
     }
 }
 
-struct PolicyResolvedSpeakerEmbedder<F: SpeakerPolicyFamily> {
-    runtime: Mutex<PolicyResolvedAuxRuntime<PolicySpeakerCandidate<F>, EmbedError>>,
+struct PolicyResolvedSpeakerEmbedder {
+    runtime: Mutex<PolicyResolvedAuxRuntime<PolicySpeakerCandidate, EmbedError>>,
     identity: SpeakerEmbedderIdentity,
 }
 
-impl<F: SpeakerPolicyFamily> SpeakerEmbedder for PolicyResolvedSpeakerEmbedder<F> {
+impl SpeakerEmbedder for PolicyResolvedSpeakerEmbedder {
     fn embed(&self, samples: &[f32], sample_rate_hz: u32) -> Result<SpeakerEmbedding, EmbedError> {
         self.runtime
             .lock()
@@ -664,12 +510,7 @@ impl<F: SpeakerPolicyFamily> SpeakerEmbedder for PolicyResolvedSpeakerEmbedder<F
     }
 
     fn calibration_profile(&self) -> crate::diarize::calibration::SpeakerCalibrationProfile {
-        match self.identity.family {
-            SpeakerEmbedderFamily::ReDimNet2 => crate::diarize::calibration::REDIMNET_CALIBRATION,
-            SpeakerEmbedderFamily::WeSpeakerResNet => {
-                crate::diarize::calibration::WESPEAKER_CALIBRATION
-            }
-        }
+        crate::diarize::calibration::REDIMNET_CALIBRATION
     }
 
     fn identity(&self) -> Option<SpeakerEmbedderIdentity> {
@@ -677,7 +518,7 @@ impl<F: SpeakerPolicyFamily> SpeakerEmbedder for PolicyResolvedSpeakerEmbedder<F
     }
 }
 
-pub(super) fn load_family<F: SpeakerPolicyFamily>(
+pub(super) fn load_redimnet(
     execution_services: Arc<NativeExecutionServices>,
     execution_intent: ExecutionIntent,
     prepared: PreparedSelectedEmbedder,
@@ -685,7 +526,8 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
 ) -> Result<Option<(Arc<dyn SpeakerEmbedder>, SpeakerEmbedderIdentity)>, EmbedError> {
     let identity = prepared.identity();
     let (verified_pack, preflight, content_id) = prepared.source.into_parts();
-    let retained_quote = F::quoted_persistent_host_commitment_bytes(&preflight.tensor_index)?;
+    let retained_quote =
+        RedimNetPolicy::quoted_persistent_host_commitment_bytes(&preflight.tensor_index)?;
     let peak_quote = preflight
         .runtime_source
         .immutable_snapshot_construction_peak_bytes(retained_quote)
@@ -693,7 +535,7 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
 
     let execution_plan = resolve_auxiliary_execution_plan(
         execution_services.as_ref(),
-        F::architecture_id(),
+        RedimNetPolicy::architecture_id(),
         &execution_intent,
     )
     .map_err(|error| EmbedError::Unavailable(error.to_string()))?;
@@ -701,14 +543,14 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
     let services_for_builder = Arc::clone(&execution_services);
     let content_for_builder = content_id.clone();
     let preflight_for_builder = preflight.clone();
-    let family_name = F::family().display_name();
+    let family_name = RedimNetPolicy::family().display_name();
     let builder = Arc::new(
         move |execution_candidate: &crate::device::execution_policy::ExecutionCandidate| {
             let backend = resolved_runtime_for_auxiliary_candidate(execution_candidate).backend();
-            let key = AuxiliaryRuntimeCacheKey::host_neutral::<PolicyParsedHost<F::Embedder>>(
-                F::architecture_id(),
+            let key = AuxiliaryRuntimeCacheKey::host_neutral::<PolicyParsedHost<RedimNet2Embedder>>(
+                RedimNetPolicy::architecture_id(),
                 content_for_builder.clone(),
-                F::parsed_host_representation(),
+                RedimNetPolicy::parsed_host_representation(),
             );
             let parsed = services_for_builder
                 .auxiliary_runtime_owners()
@@ -716,7 +558,7 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
                     key,
                     retained_quote,
                     || {
-                        build_admitted::<F>(
+                        build_admitted(
                             &preflight_for_builder,
                             &content_for_builder,
                             peak_quote,
@@ -725,7 +567,7 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
                     },
                     |error| EmbedError::Unavailable(error.to_string()),
                 )?;
-            let candidate = PolicySpeakerCandidate::<F> {
+            let candidate = PolicySpeakerCandidate {
                 parsed,
                 services: Arc::clone(&services_for_builder),
                 content_id: content_for_builder.clone(),
@@ -736,8 +578,11 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
                 inference_threads,
             };
             let warmup = deterministic_warmup_audio();
-            let warmup =
-                F::prepare_embedding_input(&candidate.parsed, &warmup, WARMUP_SAMPLE_RATE_HZ)?;
+            let warmup = RedimNetPolicy::prepare_embedding_input(
+                &candidate.parsed,
+                &warmup,
+                WARMUP_SAMPLE_RATE_HZ,
+            )?;
             drop(candidate.checkout_actor(1, Some(warmup))?);
             if let Some(failure) = current_execution_candidate_failure() {
                 return Err(EmbedError::Unavailable(format!(
@@ -751,30 +596,30 @@ pub(super) fn load_family<F: SpeakerPolicyFamily>(
     let runtime = PolicyResolvedAuxRuntime::try_new(
         Arc::clone(&execution_services),
         execution_plan,
-        F::streaming_stage(),
+        RedimNetPolicy::streaming_stage(),
         builder,
         crate::models::native_execution_services::CandidateActivationQuoteSource::Pack(
             verified_pack,
         ),
     )
     .map_err(policy_runtime_error)?;
-    let embedder: Arc<dyn SpeakerEmbedder> = Arc::new(PolicyResolvedSpeakerEmbedder::<F> {
+    let embedder: Arc<dyn SpeakerEmbedder> = Arc::new(PolicyResolvedSpeakerEmbedder {
         runtime: Mutex::new(runtime),
         identity: identity.clone(),
     });
     Ok(Some((embedder, identity)))
 }
 
-fn build_admitted<F: SpeakerPolicyFamily>(
+fn build_admitted(
     preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
     expected_content_id: &str,
     peak_quote: u64,
     retained_quote: u64,
-) -> Result<AdmittedHostObject<PolicyParsedHost<F::Embedder>>, EmbedError> {
+) -> Result<AdmittedHostObject<PolicyParsedHost<RedimNet2Embedder>>, EmbedError> {
     let quote = SystemMemoryAllocationQuote::new(
         format!(
             "aux.{}.{expected_content_id}.parsed-host-state",
-            F::architecture_id()
+            RedimNetPolicy::architecture_id()
         ),
         peak_quote,
         retained_quote,
@@ -784,9 +629,10 @@ fn build_admitted<F: SpeakerPolicyFamily>(
         let snapshot = preflight
             .immutable_snapshot_matching_content_id(expected_content_id)
             .map_err(|error| error.to_string())?;
-        let embedder = F::from_preflight(&snapshot).map_err(|error| error.to_string())?;
-        let actual_retained =
-            F::persistent_host_commitment_bytes(&embedder).map_err(|error| error.to_string())?;
+        let embedder =
+            RedimNetPolicy::from_preflight(&snapshot).map_err(|error| error.to_string())?;
+        let actual_retained = RedimNetPolicy::persistent_host_commitment_bytes(&embedder)
+            .map_err(|error| error.to_string())?;
         let actual_peak = snapshot
             .runtime_source
             .immutable_snapshot_construction_peak_bytes(actual_retained)
@@ -794,7 +640,7 @@ fn build_admitted<F: SpeakerPolicyFamily>(
         Ok(SystemMemoryAllocationOutcome::new(
             PolicyParsedHost {
                 embedder,
-                _receipt_owner: F::parsed_host_receipt_owner(expected_content_id),
+                _receipt_owner: RedimNetPolicy::parsed_host_receipt_owner(expected_content_id),
             },
             actual_peak,
             actual_retained,
@@ -902,7 +748,5 @@ mod tests {
         let cpu = RedimNetPolicy::actor_key("same-pack", GgmlCpuGraphBackend::Cpu);
         let gpu = RedimNetPolicy::actor_key("same-pack", GgmlCpuGraphBackend::Gpu);
         assert_ne!(cpu, gpu);
-        let wespeaker_cpu = WeSpeakerPolicy::actor_key("same-pack", GgmlCpuGraphBackend::Cpu);
-        assert_ne!(cpu, wespeaker_cpu);
     }
 }

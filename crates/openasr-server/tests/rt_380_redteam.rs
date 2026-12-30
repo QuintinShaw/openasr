@@ -1,9 +1,6 @@
-//! Red-team HTTP falsifiers for PR #380 WeSpeaker preference promises.
+//! Unsupported speaker-embedder preferences must fail closed on all file routes.
 //!
-//! Predicted observation if the PR holds: a persisted `voice_id_embedder=wespeaker`
-//! preference fail-closes file JSON / stream / translations with the WeSpeaker
-//! pack id in the error. Otherwise the ReDimNet probe or the stream skip loads
-//! the default 192-d space / ReDimNet copy.
+//! An old configuration must not silently select ReDimNet for diarization.
 
 use axum::{
     body::{Body, to_bytes},
@@ -52,7 +49,6 @@ fn multipart_diarize(uri: &str, model: &str, bytes: &[u8]) -> Request<Body> {
 async fn post_diarize_with_wespeaker_preference(uri: &str) -> (StatusCode, String) {
     let temp = tempfile::tempdir().unwrap();
     unsafe { std::env::remove_var("OPENASR_REDIMNET_PACK") };
-    unsafe { std::env::remove_var("OPENASR_WESPEAKER_PACK") };
     unsafe { std::env::set_var("OPENASR_HOME", temp.path()) };
     std::fs::write(
         temp.path().join("config.json"),
@@ -84,20 +80,19 @@ async fn post_diarize_with_wespeaker_preference(uri: &str) -> (StatusCode, Strin
 fn assert_wespeaker_fail_closed(status: StatusCode, body: &str, surface: &str) {
     assert!(
         status.is_client_error(),
-        "{surface}: selected WeSpeaker missing must fail closed with 4xx, got {status}; body={body}"
+        "{surface}: retired preference must fail closed with 4xx, got {status}; body={body}"
     );
     assert!(
-        body.contains("wespeaker-voxceleb-resnet34-lm") || body.contains("WeSpeaker ResNet"),
-        "{surface}: error must name the selected WeSpeaker pack, got {body}"
+        body.contains("unsupported voice_id_embedder") && body.contains("wespeaker"),
+        "{surface}: error must identify the unsupported preference, got {body}"
     );
     assert!(
-        !body.contains("redimnet2-b6-cn") || body.contains("wespeaker-voxceleb-resnet34-lm"),
-        "{surface}: ReDimNet-only copy must not replace the selected WeSpeaker reason: {body}"
+        !body.contains("redimnet2-b6-cn"),
+        "{surface}: ReDimNet-only copy must not replace the unsupported preference: {body}"
     );
 }
 
-/// File JSON transcription with a persisted WeSpeaker preference and no
-/// WeSpeaker pack must 400 naming that pack, not the ReDimNet capability probe.
+/// File JSON transcription reports the retired preference, not a missing ReDimNet pack.
 #[tokio::test]
 async fn rt_380_http_json_transcription_wespeaker_missing_fail_closed() {
     let (status, body) = post_diarize_with_wespeaker_preference("/v1/audio/transcriptions").await;

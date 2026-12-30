@@ -171,7 +171,7 @@ pub(super) fn transcribe_many(
         longform,
         diarize: options.diarize,
         anonymous_diarize: options.anonymous_diarize,
-        voice_id_embedder: preferences.voice_id_embedder,
+        voice_id_embedder: preferences.voice_id_embedder.clone(),
         voice_id_segmenter: preferences.voice_id_segmenter,
         speakers: options.speakers,
         rumble: options.rumble,
@@ -396,7 +396,7 @@ fn batch_item_transcription_request(
         )
         .with_voice_id(context.diarize)
         .with_anonymous_diarize(context.anonymous_diarize)
-        .with_voice_id_embedder(context.voice_id_embedder)
+        .with_voice_id_embedder(context.voice_id_embedder.clone())
         .with_voice_id_segmenter(context.voice_id_segmenter)
         .with_diarize_speakers(context.speakers)
         // Match single-file `transcribe`: SRT/VTT export requests a precise
@@ -1459,7 +1459,7 @@ pub(super) fn is_retired_backend_id(value: &str) -> bool {
 pub(super) fn ensure_diarization_supported(
     backend: BackendKind,
     path: Option<&Path>,
-    request: openasr_core::RecordingRequirements,
+    request: &openasr_core::RecordingRequirements,
     anonymous: bool,
 ) -> Result<()> {
     use openasr_core::CatalogCapabilityRole::{SpeakerEmbedder, SpeakerSegmenter};
@@ -2713,7 +2713,7 @@ mod tests {
             diarize: true,
             ..Default::default()
         };
-        let error = ensure_diarization_supported(BackendKind::Mock, None, request, false)
+        let error = ensure_diarization_supported(BackendKind::Mock, None, &request, false)
             .expect_err("mock diarization should fail closed")
             .to_string();
         assert!(error.contains("speaker-embedder pack"));
@@ -2731,7 +2731,7 @@ mod tests {
         let error = ensure_diarization_supported(
             BackendKind::Native,
             Some(&base_runtime_path),
-            request,
+            &request,
             false,
         )
         .expect_err("a family with no speaker source of its own must fail closed")
@@ -2753,11 +2753,11 @@ mod tests {
         ensure_diarization_supported(
             BackendKind::Native,
             Some(&base_runtime_path),
-            request,
+            &request,
             false,
         )
         .expect("both external packs should pass the CLI gate for any native pack");
-        ensure_diarization_supported(BackendKind::Native, None, request, false)
+        ensure_diarization_supported(BackendKind::Native, None, &request, false)
             .expect("both external packs should pass the CLI gate without a pack path");
     }
 
