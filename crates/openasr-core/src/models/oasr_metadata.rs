@@ -402,21 +402,6 @@ impl OasrPackWriter {
         .map_err(|source| OasrPackWriteError::GgufWrite { source })?;
         transaction.commit_with_registry(registry)
     }
-
-    /// Test-only variant of [`OasrPackWriter::write`] that seals and verifies
-    /// against a caller-supplied registry. Production callers always use
-    /// [`OasrPackWriter::write`]; the fixture registry exists only under
-    /// `cfg(test)`.
-    #[cfg(test)]
-    pub(crate) fn write_with_registry_for_test(
-        output_path: &Path,
-        envelope: PackEnvelope,
-        family_metadata: BTreeMap<String, GgufWriteValue>,
-        tensors: &[GgufWriteTensor],
-        registry: crate::arch::OpenAsrArchitectureRegistry,
-    ) -> Result<super::pack_verifier::VerifiedPack, OasrPackWriteError> {
-        Self::write_with_registry(output_path, envelope, family_metadata, tensors, registry)
-    }
 }
 
 /// Envelope-sealed staging capability for nonstandard writers.

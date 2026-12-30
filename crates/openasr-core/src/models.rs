@@ -43,8 +43,6 @@ pub mod moonshine;
 pub(crate) mod moss_transcribe_diarize;
 pub mod native_execution_services;
 pub mod oasr_metadata;
-#[cfg(test)]
-pub(crate) mod omnilingual_llm;
 pub(crate) mod pack_import_surface;
 pub mod pack_quant;
 pub mod pack_quant_audit;
@@ -84,8 +82,6 @@ pub(crate) mod seq2seq_step;
 pub(crate) mod seq2seq_word_timestamps;
 pub(crate) mod serve_batch_env;
 pub(crate) mod spm_decoder;
-#[cfg(test)]
-mod streaming_finalize_bench;
 pub(crate) mod streaming_partial_cadence;
 pub(crate) mod system_memory_owner;
 pub(crate) mod tensor_binding;

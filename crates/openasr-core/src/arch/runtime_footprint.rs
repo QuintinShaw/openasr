@@ -889,12 +889,6 @@ pub(super) const STREAM_STATE_FOOTPRINT: ResidentFootprintFacet =
 pub(crate) const FIRERED_LLM_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(FIRERED_LLM_RESIDENT_COMPONENTS);
 
-/// Encoder-only test fixture footprint: model binding and execution state,
-/// with no decoder or text state.
-#[cfg(test)]
-pub(crate) const OMNILINGUAL_LLM_FIXTURE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    EXECUTION_STATE_FOOTPRINT;
-
 const STREAM_VAD_EMBEDDED: ResidentComponentSpec = ResidentComponentSpec::new(
     "embedded-model",
     "v1",
