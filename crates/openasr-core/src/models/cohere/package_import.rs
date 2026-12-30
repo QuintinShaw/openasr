@@ -5,6 +5,7 @@ use serde::Deserialize;
 
 use crate::VerifiedPack;
 use crate::arch::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID;
+use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW};
 use crate::ggml_runtime::{
     GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
 };
@@ -21,8 +22,7 @@ use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationCont
 use super::tensor_names::{
     DEC_EMB_LN_BIAS, DEC_EMB_LN_WEIGHT, DEC_EMB_WEIGHT, DEC_HEAD_BIAS, DEC_HEAD_WEIGHT,
     DEC_OUT_LN_BIAS, DEC_OUT_LN_WEIGHT, DEC_POS_WEIGHT, ENC_PRE_OUT_BIAS, ENC_PRE_OUT_WEIGHT,
-    ENC_PROJ_BIAS, ENC_PROJ_WEIGHT, FE_MEL_FB, FE_WINDOW, decoder_layer_tensor_names,
-    encoder_layer_tensor_names,
+    ENC_PROJ_BIAS, ENC_PROJ_WEIGHT, decoder_layer_tensor_names, encoder_layer_tensor_names,
 };
 
 const SOURCE_CONFIG_JSON: &str = "config.json";

@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use thiserror::Error;
 
+use crate::audio::nemo_filterbank::{NemoMelFeatures, subsampled_dimension};
 use crate::ggml_runtime::{
     GGML_TYPE_F32, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedTensor,
     GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight,
@@ -17,7 +18,6 @@ use crate::nn::encoder::{
 use crate::nn::half::f32_to_f16_bits;
 
 use super::encoder_weights::{CohereEncoderLayerWeights, CohereTranscribeEncoderWeights};
-use super::frontend::CohereTranscribeMelFeatures;
 use super::graph_config::cohere_encoder_graph_config;
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
 
@@ -168,7 +168,7 @@ pub(crate) struct CohereTranscribeEncoderGraphRuntime {
 pub(crate) fn encode_cohere_transcribe_audio_embeddings_from_weights(
     weights: &CohereTranscribeEncoderWeights,
     metadata: CohereTranscribeExecutionMetadata,
-    mel_features: &CohereTranscribeMelFeatures,
+    mel_features: &NemoMelFeatures,
     backend: crate::ggml_runtime::GgmlCpuGraphBackend,
 ) -> Result<CohereTranscribeEncoderOutput, CohereTranscribeEncoderError> {
     let mut runtime =
@@ -871,14 +871,14 @@ impl CohereTranscribeEncoderGraphRuntime {
 
     pub(crate) fn encode(
         &mut self,
-        mel_features: &CohereTranscribeMelFeatures,
+        mel_features: &NemoMelFeatures,
     ) -> Result<CohereTranscribeEncoderOutput, CohereTranscribeEncoderError> {
         let metadata = self.metadata;
         validate_mel_features(metadata, mel_features)?;
-        let subsampled_freq = conv_out_dim(metadata.n_mels, 3, 2, 1)?;
-        let subsampled_freq = conv_out_dim(subsampled_freq, 3, 2, 1)?;
-        let subsampled_freq = conv_out_dim(subsampled_freq, 3, 2, 1)?;
-        let subsampled_frames = predicted_encoder_time_frames(mel_features.n_frames)?;
+        let subsampled_freq = subsampled_dimension(metadata.n_mels)
+            .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
+        let subsampled_frames = subsampled_dimension(mel_features.n_frames)
+            .ok_or(CohereTranscribeEncoderError::ShapeOverflow)?;
         let relative_position_count = subsampled_frames
             .checked_mul(2)
             .and_then(|value| value.checked_sub(1))
@@ -1455,37 +1455,9 @@ fn run_encoder_layer<'a>(
     })
 }
 
-fn conv_out_dim(
-    input: usize,
-    kernel: usize,
-    stride: usize,
-    padding: usize,
-) -> Result<usize, CohereTranscribeEncoderError> {
-    input
-        .checked_add(padding.saturating_mul(2))
-        .and_then(|value| value.checked_sub(kernel))
-        .and_then(|value| value.checked_div(stride))
-        .and_then(|value| value.checked_add(1))
-        .ok_or(CohereTranscribeEncoderError::ShapeOverflow)
-}
-
-/// Post-subsampling encoder time-frame count the 3x Conv(k3,s2,p1) stem
-/// produces for `mel_frames` mel frames -- the same time-axis arithmetic
-/// [`CohereTranscribeEncoderGraphRuntime::encode`] runs, factored out (like
-/// firered-aed's `predicted_encoder_time_frames`) so a caller can predict the
-/// frame count a given audio duration will encode to without duplicating this
-/// arithmetic (see [`super::decoder_graph`]'s cross-KV capacity sizing).
-pub(crate) fn predicted_encoder_time_frames(
-    mel_frames: usize,
-) -> Result<usize, CohereTranscribeEncoderError> {
-    let frames = conv_out_dim(mel_frames, 3, 2, 1)?;
-    let frames = conv_out_dim(frames, 3, 2, 1)?;
-    conv_out_dim(frames, 3, 2, 1)
-}
-
 fn validate_mel_features(
     metadata: CohereTranscribeExecutionMetadata,
-    mel_features: &CohereTranscribeMelFeatures,
+    mel_features: &NemoMelFeatures,
 ) -> Result<(), CohereTranscribeEncoderError> {
     if mel_features.n_mels != metadata.n_mels {
         return Err(CohereTranscribeEncoderError::InvalidFeatures {
@@ -2392,7 +2364,7 @@ mod tests {
         ));
     }
 
-    fn sample_features(metadata: CohereTranscribeExecutionMetadata) -> CohereTranscribeMelFeatures {
+    fn sample_features(metadata: CohereTranscribeExecutionMetadata) -> NemoMelFeatures {
         let n_frames = 12;
         let mut data = Vec::with_capacity(n_frames * metadata.n_mels);
         for frame_idx in 0..n_frames {
@@ -2401,7 +2373,7 @@ mod tests {
                 data.push(value);
             }
         }
-        CohereTranscribeMelFeatures {
+        NemoMelFeatures {
             n_frames,
             n_mels: metadata.n_mels,
             data,

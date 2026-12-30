@@ -8,9 +8,11 @@ use super::decoder_graph::{CanaryDecoderError, CanaryDecoderGraphRuntime};
 use super::decoder_weights::load_canary_decoder_weights;
 use super::encoder_graph::{CanaryEncoderGraphRuntime, CanaryEncoderOutput};
 use super::encoder_weights::load_canary_encoder_weights;
-use super::frontend::{CanaryFbankFeatures, CanaryFrontend, CanaryFrontendError};
+use super::frontend::{
+    CanaryFrontend, HOP_LENGTH, SAMPLE_RATE_HZ as CANARY_SAMPLE_RATE_HZ, padded_sample_count,
+};
 use super::runtime_contract::{
-    CANARY_PROMPT_LENGTH, CanaryExecutionMetadata, CanaryRuntimeContractError,
+    CANARY_FFT_SIZE, CANARY_PROMPT_LENGTH, CanaryExecutionMetadata, CanaryRuntimeContractError,
     parse_canary_execution_metadata,
 };
 use super::tokenizer::CanaryTokenizer;
@@ -20,6 +22,7 @@ use crate::arch::block_stack::OpenAsrBlockKind;
 use crate::arch::{
     CANARY_EXECUTOR_COMPONENT_ID, CANARY_GGML_ADAPTER_ID, CANARY_GGML_ARCHITECTURE_ID,
 };
+use crate::audio::nemo_filterbank::{self, NemoFilterbankError, NemoMelFeatures};
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStatePlan, DecoderStateTopology, InvocationEnvelope,
     InvocationShapeInput, StateDemand, StateKind, TopologyError,
@@ -56,7 +59,6 @@ use cpu_session::CpuSessions;
 
 const FAMILY: &str = "canary";
 pub(crate) const CANARY_STREAMING_EXECUTOR_ID: &str = "canary-ggml-snapshot-streaming-executor-v1";
-const CANARY_SAMPLE_RATE_HZ: u32 = 16_000;
 const CANARY_STREAMING_TUNING: StreamingPartialTuning =
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT.with_minimum_encodable_samples(1);
 const STATE_IDS: Seq2SeqStateIds = Seq2SeqStateIds {
@@ -83,7 +85,7 @@ enum CanaryExecutorError {
     #[error(transparent)]
     State(#[from] Seq2SeqDecoderStateError),
     #[error(transparent)]
-    Frontend(#[from] CanaryFrontendError),
+    Frontend(#[from] NemoFilterbankError),
     #[error("canary frontend features do not match the planned encoder input shape")]
     FeatureShape,
     #[error("canary encoder output does not match the planned decoder input shape")]
@@ -142,8 +144,16 @@ fn frame_counts(
             ),
         });
     }
-    let features = samples.max(CANARY_SAMPLE_RATE_HZ as usize) / 160;
-    let encoded = features.div_ceil(8);
+    let features =
+        nemo_filterbank::frame_count(CANARY_FFT_SIZE, HOP_LENGTH, padded_sample_count(samples))
+            .map_err(|error| TopologyError::Unavailable {
+                reason: error.to_string(),
+            })?;
+    let encoded = nemo_filterbank::subsampled_dimension(features).ok_or(
+        TopologyError::ArithmeticOverflow {
+            operation: "Canary encoder positions",
+        },
+    )?;
     if encoded > metadata.max_source_positions {
         return Err(TopologyError::Unavailable {
             reason: format!(
@@ -274,7 +284,7 @@ impl CanaryGraphs {
 
     fn encode(
         &mut self,
-        features: CanaryFbankFeatures,
+        features: NemoMelFeatures,
         metadata: CanaryExecutionMetadata,
         expected_encoded: usize,
         context: &crate::RequestExecutionContext,

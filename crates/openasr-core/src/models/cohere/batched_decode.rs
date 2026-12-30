@@ -11,7 +11,6 @@ use super::decoder_graph::{
 use super::decoder_weights::CohereTranscribeDecoderWeights;
 use super::encoder_graph::CohereTranscribeEncoderOutput;
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
-use super::tokenizer::CohereTranscribeTokenizer;
 use crate::PhraseBiasConfig;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeOutputPlan, GgmlDecodeReuseMode};
 use crate::models::decode_policy_component_registry::{
@@ -28,6 +27,7 @@ use crate::models::seq2seq_serve_batch::{
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::{ServeBatchPolicy, serve_batch_estimate_seq2seq_slot_bytes};
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 use crate::{Segment, Transcription};
 
 const COHERE_SERVE_BATCH_MAX_BATCH_LIMIT: usize = 8;

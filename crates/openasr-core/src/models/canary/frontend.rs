@@ -1,25 +1,30 @@
-//! Canary and Cohere use the same NeMo filterbank, including the checkpoint's
-//! window and mel matrix, pre-emphasis, trailing-frame drop and sample variance.
+//! Canary's fixed filterbank geometry and short-clip padding policy.
 
-use crate::ggml_runtime::GgufTensorDataReader;
-use crate::models::cohere::frontend::{
-    CohereTranscribeFrontendPlan, cohere_transcribe_features_from_prepared_audio,
+use super::runtime_contract::{CANARY_FFT_SIZE, CANARY_N_MELS, CANARY_WINDOW_LENGTH};
+use crate::audio::nemo_filterbank::{
+    NemoFilterbankError, NemoFilterbankPlan, NemoMelFeatures, features_from_prepared_audio,
     load_frontend_plan,
 };
+use crate::ggml_runtime::GgufTensorDataReader;
 use crate::models::ggml_asr_executor::{GgmlAsrPreparedAudioView, GgmlAsrSamplesView};
 
-pub(super) use crate::models::cohere::frontend::{
-    CohereTranscribeFrontendError as CanaryFrontendError,
-    CohereTranscribeMelFeatures as CanaryFbankFeatures,
-};
+pub(super) const SAMPLE_RATE_HZ: u32 = 16_000;
+pub(super) const HOP_LENGTH: usize = 160;
+const MIN_SAMPLES: usize = SAMPLE_RATE_HZ as usize;
 
-const SAMPLE_RATE: usize = 16_000;
-
-pub(super) struct CanaryFrontend(CohereTranscribeFrontendPlan);
+pub(super) struct CanaryFrontend(NemoFilterbankPlan);
 
 impl CanaryFrontend {
-    pub(super) fn new(reader: &GgufTensorDataReader) -> Result<Self, CanaryFrontendError> {
-        load_frontend_plan(reader, 512, 160, 400, SAMPLE_RATE as u32, 128).map(Self)
+    pub(super) fn new(reader: &GgufTensorDataReader) -> Result<Self, NemoFilterbankError> {
+        load_frontend_plan(
+            reader,
+            CANARY_FFT_SIZE,
+            HOP_LENGTH,
+            CANARY_WINDOW_LENGTH,
+            SAMPLE_RATE_HZ,
+            CANARY_N_MELS,
+        )
+        .map(Self)
     }
 
     pub(super) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
@@ -29,23 +34,24 @@ impl CanaryFrontend {
     pub(super) fn features_from_samples(
         &self,
         samples: &[f32],
-    ) -> Result<CanaryFbankFeatures, CanaryFrontendError> {
+    ) -> Result<NemoMelFeatures, NemoFilterbankError> {
         if samples.is_empty() {
-            return Err(CanaryFrontendError::InvalidAudioSamples);
+            return Err(NemoFilterbankError::InvalidAudioSamples);
         }
         // Pad before pre-emphasis; leave an odd extra sample on the right.
         let mut padded;
-        let samples = if samples.len() < SAMPLE_RATE {
-            padded = vec![0.0; SAMPLE_RATE];
-            let start = (SAMPLE_RATE - samples.len()) / 2;
+        let sample_count = padded_sample_count(samples.len());
+        let samples = if samples.len() < sample_count {
+            padded = vec![0.0; sample_count];
+            let start = (sample_count - samples.len()) / 2;
             padded[start..start + samples.len()].copy_from_slice(samples);
             &padded[..]
         } else {
             samples
         };
-        cohere_transcribe_features_from_prepared_audio(
+        features_from_prepared_audio(
             &GgmlAsrPreparedAudioView {
-                sample_rate_hz: SAMPLE_RATE as u32,
+                sample_rate_hz: SAMPLE_RATE_HZ,
                 channels: 1,
                 samples_f32: GgmlAsrSamplesView::Borrowed(samples),
             },
@@ -54,22 +60,26 @@ impl CanaryFrontend {
     }
 }
 
+pub(super) fn padded_sample_count(samples: usize) -> usize {
+    samples.max(MIN_SAMPLES)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn short_clip_matches_explicit_one_second_center_padding() {
-        let frontend = CanaryFrontend(CohereTranscribeFrontendPlan {
-            n_fft: 512,
-            hop_length: 160,
-            win_length: 400,
-            sample_rate_hz: SAMPLE_RATE as u32,
+        let frontend = CanaryFrontend(NemoFilterbankPlan {
+            n_fft: CANARY_FFT_SIZE,
+            hop_length: HOP_LENGTH,
+            win_length: CANARY_WINDOW_LENGTH,
+            sample_rate_hz: SAMPLE_RATE_HZ,
             n_mels: 1,
             window: (0..400).map(|i| i as f32 / 400.0).collect(),
             mel_filters: vec![1.0; 257],
         });
-        let mut explicit = vec![0.0; SAMPLE_RATE];
+        let mut explicit = vec![0.0; MIN_SAMPLES];
         explicit[7_999] = 1.0;
         let features = frontend.features_from_samples(&[1.0]).unwrap();
         assert_eq!(features.n_frames, 100);

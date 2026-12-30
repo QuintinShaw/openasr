@@ -5,8 +5,8 @@ use super::{
     weight_owner::{CohereV2WeightOwner, CohereV2WeightOwnerPool},
 };
 use crate::api::backend::Transcription;
+use crate::audio::nemo_filterbank::{NemoMelFeatures, features_from_prepared_audio};
 use crate::ggml_runtime::{GgmlCpuGraphRunner, GgmlLoadedWeightContext};
-use crate::models::cohere::frontend;
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -139,11 +139,8 @@ fn transcribe(
     )?;
     let metadata = &prepared.metadata;
     let tokenizer = &prepared.tokenizer;
-    let mel = frontend::cohere_transcribe_features_from_prepared_audio(
-        &req.prepared_audio,
-        &prepared.frontend,
-    )
-    .map_err(|e| fail(e.to_string()))?;
+    let mel = features_from_prepared_audio(&req.prepared_audio, &prepared.frontend)
+        .map_err(|e| fail(e.to_string()))?;
     let language = req
         .request_options
         .language
@@ -277,7 +274,7 @@ fn transcribe(
 
 struct SliceAudio {
     shape: super::capacity::CacheShape,
-    mel: frontend::CohereTranscribeMelFeatures,
+    mel: NemoMelFeatures,
     state: crate::models::seq2seq_decoder_state::Seq2SeqDecoderState,
 }
 

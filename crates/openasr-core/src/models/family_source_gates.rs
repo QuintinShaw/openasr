@@ -567,8 +567,6 @@ impl<'ast> Visit<'ast> for FamilyImports {
 
 // Exact directed edges: remove the exception in the same change as the last import.
 const PRIVATE_FAMILY_EDGES: &[(&str, &str)] = &[
-    ("canary", "cohere"),
-    ("cohere_v2", "cohere"),
     ("firered_llm", "firered_aed"),
     ("funasr_nano", "sensevoice"),
     ("moss_transcribe_diarize", "whisper"),

@@ -1,5 +1,6 @@
 mod decode;
 mod errors;
+pub(crate) mod nemo_filterbank;
 mod opus_decode;
 mod prepare;
 mod probe;

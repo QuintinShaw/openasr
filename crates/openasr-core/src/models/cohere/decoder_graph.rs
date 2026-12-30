@@ -15,7 +15,6 @@ use super::encoder_graph::CohereTranscribeEncoderOutput;
 use super::graph_config::cohere_decoder_graph_config;
 use super::greedy_decode::{greedy_decode_message, run_cohere_transcribe_greedy_decode_loop};
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
-use super::tokenizer::CohereTranscribeTokenizer;
 use super::weights::{CohereMatrixLayout, CohereMatrixWeight, CohereVectorWeight};
 use crate::PhraseBiasConfig;
 use crate::models::decode_policy_component_registry::{
@@ -32,6 +31,7 @@ use crate::models::seq2seq_greedy_decode::{
 };
 use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
+use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
 use crate::nn::decoder::{
     Seq2SeqReusableDecodeGraph, build_causal_mask_f16_bits, build_fixed_kv_attention_mask_bits,
     reusable_decode_graph_supported, seq2seq_layer_stack,
@@ -3623,10 +3623,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -3676,10 +3674,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -3833,10 +3829,8 @@ mod tests {
                 .expect("larger planned logical shape should populate without reallocating");
             assert_eq!(runtime.cross_capacity_frames, resident_capacity);
 
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -3986,10 +3980,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4099,10 +4091,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,
@@ -4165,10 +4155,8 @@ mod tests {
                     &reader, metadata,
                 )
                 .expect("decoder weights");
-            let tokenizer = super::super::tokenizer::CohereTranscribeTokenizer::from_gguf_metadata(
-                &preflight.metadata,
-            )
-            .expect("tokenizer");
+            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
+                .expect("tokenizer");
             let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
                 &tokenizer,
                 metadata.decoder_start_token_id,

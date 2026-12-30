@@ -1,10 +1,10 @@
 use super::graph::MAX_POSITIONS;
 use super::runtime_contract::{CohereV2ExecutionMetadata, parse_cohere_v2_execution_metadata};
+use crate::audio::nemo_filterbank::encoder_frame_count;
 use crate::capacity::topology::{
     DecoderStateDemandScope, DecoderStatePlan, DecoderStateTopology, InvocationEnvelope,
     InvocationShapeInput, PositionBoundProof, StateBytes, StateDemand, StateKind, TopologyError,
 };
-use crate::models::cohere::capacity::encoder_frames;
 use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
     GgmlAsrDecoderStateStreamContract,
@@ -63,7 +63,7 @@ impl DecoderStateTopology for CacheShape {
             DecoderStateDemandScope::StableEnvelope(e) => e.maximum_invocation(),
         };
         let m = self.model;
-        let frames = encoder_frames(
+        let frames = encoder_frame_count(
             m.n_fft,
             m.hop_length,
             m.sample_rate_hz,
@@ -129,7 +129,7 @@ pub(super) fn plan(
         family: FAMILY,
         source,
     };
-    let max_frames = encoder_frames(
+    let max_frames = encoder_frame_count(
         m.n_fft,
         m.hop_length,
         m.sample_rate_hz,
