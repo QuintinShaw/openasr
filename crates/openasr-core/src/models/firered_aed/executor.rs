@@ -1616,6 +1616,9 @@ mod tests {
         };
         plan_request_decoder_state(&mut request, None).expect("plan firered-aed decoder state");
 
+        let _services = crate::models::native_execution_services::install_native_execution_services(
+            &request.execution_services,
+        );
         let executor = FireRedAedGgmlExecutor::default();
         let result = executor
             .execute_view(&request)

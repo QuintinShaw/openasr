@@ -850,6 +850,9 @@ mod tests {
             None,
             crate::ggml_runtime::AutoGpuPolicy::AllBackends,
         );
+        let services = crate::models::native_execution_services::test_native_execution_services();
+        let _guard =
+            crate::models::native_execution_services::install_native_execution_services(&services);
         let runtime_pool = new_sensevoice_runtime_pool();
         let zh = read_wav("zh.wav");
         let zh_out = transcribe_sensevoice_pcm_cached(
