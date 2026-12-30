@@ -6,14 +6,14 @@
 //! from production runtime code. Import/conversion boundaries and test-only
 //! modules deliberately remain able to inspect arbitrary GGUF sources.
 
-use std::fs;
+use super::family_source_gates::{parse_source, rust_files_below};
 use std::path::{Path, PathBuf};
 
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprMethodCall, ExprPath, ExprStruct, File, ImplItemFn, ItemFn, ItemImpl,
-    ItemMod, Lit, Member, Meta, Token,
+    Attribute, Expr, ExprMethodCall, ExprPath, ExprStruct, ImplItemFn, ItemFn, ItemImpl, ItemMod,
+    Lit, Member, Meta, Token,
 };
 
 const UNPREFLIGHTED_READER_METHODS: &[&str] =
@@ -224,39 +224,19 @@ fn is_test_source(path: &Path) -> bool {
             })
 }
 
-fn collect_rust_sources(root: &Path, output: &mut Vec<PathBuf>) {
-    let mut entries: Vec<_> = fs::read_dir(root)
-        .unwrap_or_else(|error| panic!("could not read {}: {error}", root.display()))
-        .map(|entry| entry.expect("source directory entry").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            collect_rust_sources(&path, output);
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            output.push(path);
-        }
-    }
-}
-
 fn audit_file(path: &Path) -> Vec<Violation> {
     if is_explicit_import_boundary(path) || is_test_source(path) {
         return Vec::new();
     }
-    let source = fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
-    let syntax: File = syn::parse_file(&source)
-        .unwrap_or_else(|error| panic!("could not parse {}: {error}", path.display()));
     let mut visitor = ProductionRuntimeVisitor {
         path,
         violations: Vec::new(),
     };
-    visitor.visit_file(&syntax);
+    visitor.visit_file(&parse_source(path));
     visitor.violations
 }
 
-#[test]
-fn production_runtime_construction_cannot_bypass_gguf_preflight() {
+pub(super) fn production_runtime_construction_cannot_bypass_gguf_preflight() {
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let roots = [
         crate_root.join("src/models"),
@@ -265,7 +245,7 @@ fn production_runtime_construction_cannot_bypass_gguf_preflight() {
     ];
     let mut sources = Vec::new();
     for root in roots {
-        collect_rust_sources(&root, &mut sources);
+        rust_files_below(&root, &mut sources);
     }
 
     let violations: Vec<_> = sources.iter().flat_map(|path| audit_file(path)).collect();

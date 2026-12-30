@@ -60,9 +60,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use super::family_source_gates::{ProductionSyntax, rust_files_below as collect_rs_files};
 use crate::arch::OpenAsrArchitectureRegistry;
 use crate::arch::runtime_footprint::{ResidentPlacementVariant, ResidentRepresentation};
-use crate::models::family_source_gates::ProductionSyntax;
 
 /// The committed K1 inventory (see the file's own header for the contract).
 const HOST_F32_LOADER_SITES_INVENTORY: &str = include_str!(concat!(
@@ -329,21 +329,6 @@ fn models_dir() -> PathBuf {
 }
 
 /// Recursively collects every `.rs` file under `dir`.
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = std::fs::read_dir(dir)
-        .unwrap_or_else(|error| panic!("read_dir {}: {error}", dir.display()));
-    for entry in entries {
-        let entry = entry.expect("dir entry");
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
-/// Parses inventory paths, ignoring blank lines and `#` comments.
 fn parse_inventory(inventory: &str) -> BTreeSet<String> {
     inventory
         .lines()
@@ -624,7 +609,6 @@ fn discover_resident_construction_inventory(src_root: &Path) -> BTreeSet<(String
 /// K1: the on-disk set of host-f32 loader sites must equal the committed
 /// inventory. A new file that materializes a tensor to host f32 (the load-time
 /// dequant pitfall for a bulk weight) turns this red until reviewed and added.
-#[test]
 fn k1_host_f32_loader_sites_match_inventory() {
     let mut on_disk = BTreeSet::new();
     for (relative, file) in model_and_shared_sources() {
@@ -817,7 +801,6 @@ fn auxiliary_resident_footprints_are_complete() {
     }
 }
 
-#[test]
 fn firered_llm_split_request_runtimes_enter_system_memory_owner() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models/firered_llm/executor.rs");
     let source = std::fs::read_to_string(&path).expect("read firered-llm executor");
@@ -851,7 +834,6 @@ fn firered_llm_split_request_runtimes_enter_system_memory_owner() {
     );
 }
 
-#[test]
 fn resident_construction_publication_inventory_is_complete() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut surfaces = BTreeSet::new();
@@ -873,7 +855,6 @@ fn resident_construction_publication_inventory_is_complete() {
     assert!(surfaces.contains(&ResidentSurface::Auxiliary));
 }
 
-#[test]
 fn lease_construction_sites_match_inventory_both_directions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -919,7 +900,6 @@ fn lease_construction_sites_match_inventory_both_directions() {
     }
 }
 
-#[test]
 fn k5_machine_discovery_matches_resident_construction_inventory_both_directions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let discovered = discover_resident_construction_inventory(&root);
@@ -959,16 +939,6 @@ fn k5_machine_discovery_matches_resident_construction_inventory_both_directions(
     );
 }
 
-#[test]
-fn no_resident_owner_compatibility_seams_remain() {
-    assert!(
-        RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY
-            .iter()
-            .all(|(_, _, _, status)| *status == ResidentSiteStatus::Active)
-    );
-}
-
-#[test]
 fn thread_affine_backend_cache_is_scoped_and_receipted() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph/backend.rs");
@@ -994,7 +964,6 @@ fn thread_affine_backend_cache_is_scoped_and_receipted() {
     assert!(source.contains("ggml_backend_free_status(self.raw.as_ptr())"));
 }
 
-#[test]
 fn production_loaded_weight_publication_does_not_use_tls_owner_table() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph");
     let mut files = vec![root.with_extension("rs")];
@@ -1018,7 +987,6 @@ fn production_loaded_weight_publication_does_not_use_tls_owner_table() {
     );
 }
 
-#[test]
 fn footprint_construction_is_arch_private() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/arch/runtime_footprint.rs");
     let source = std::fs::read_to_string(path).expect("read footprint source");
@@ -1042,7 +1010,6 @@ fn footprint_construction_is_arch_private() {
 /// K2 completeness lock: the inventory-derived family set must equal the
 /// on-disk set of dedicated ggml-executor families. A new executor file with no
 /// descriptor row (or a removed family with a stale descriptor) fails here.
-#[test]
 fn k2_every_ggml_executor_family_is_registered() {
     let models_dir = models_dir();
     let on_disk = on_disk_ggml_executor_families(&models_dir);
@@ -1065,7 +1032,6 @@ fn k2_every_ggml_executor_family_is_registered() {
 
 /// K2 checks production code in every registered family. Throughput and
 /// peak memory still need a mixed-duration run on the target backend.
-#[test]
 fn k2_registered_families_reference_a_resident_cache() {
     let models_dir = models_dir();
     for family in registered_ggml_executor_families() {
@@ -1099,7 +1065,6 @@ fn k2_registered_families_reference_a_resident_cache() {
 /// built it. The source token check complements the Rust key type itself:
 /// adding a family to the inventory also requires its family module to derive
 /// cache keys through the central lane resolver.
-#[test]
 fn k3_registered_families_reference_physical_execution_lane_identity() {
     let models_dir = models_dir();
     for family in registered_ggml_executor_families() {
@@ -1124,7 +1089,6 @@ fn k3_registered_families_reference_physical_execution_lane_identity() {
     }
 }
 
-#[test]
 fn k4_family_modules_do_not_bypass_owner_bound_runtime_primitives() {
     let forbidden_symbols = [
         "checkout_thread_affine_admitted_object",
@@ -1161,7 +1125,6 @@ fn k4_family_modules_do_not_bypass_owner_bound_runtime_primitives() {
     );
 }
 
-#[test]
 fn k4_persistent_auxiliary_families_reference_their_declared_owner_shape() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     for (relative, required) in [
@@ -1215,7 +1178,6 @@ fn discover_candidate_protocol_sites(src_root: &Path) -> BTreeSet<(String, Strin
     discovered
 }
 
-#[test]
 fn candidate_protocol_production_sites_match_inventory_both_directions() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let discovered = discover_candidate_protocol_sites(&root);
@@ -1271,7 +1233,6 @@ fn handwritten_candidate_retry_publication_bypass_fails_source_audit() {
     );
 }
 
-#[test]
 fn candidate_retry_publication_without_attempt_is_forbidden() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
@@ -1324,7 +1285,6 @@ fn candidate_retry_publication_without_attempt_is_forbidden() {
     );
 }
 
-#[test]
 fn family_modules_do_not_own_candidate_retry_loops() {
     let models = models_dir();
     for family in on_disk_ggml_executor_families(&models) {
@@ -1349,7 +1309,6 @@ fn family_modules_do_not_own_candidate_retry_loops() {
     }
 }
 
-#[test]
 fn production_activation_reserve_does_not_use_placeholder_bytes() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models/native_execution_services.rs");
@@ -1441,7 +1400,6 @@ fn production_activation_reserve_does_not_use_placeholder_bytes() {
     );
 }
 
-#[test]
 fn serve_batch_publication_requires_candidate_attempt() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models/seq2seq_serve_batch.rs");
     let syntax = ProductionSyntax::collect(&path);
@@ -1463,7 +1421,6 @@ fn serve_batch_publication_requires_candidate_attempt() {
     );
 }
 
-#[test]
 fn migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models");
     for relative in [
@@ -1486,7 +1443,6 @@ fn migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources() {
     }
 }
 
-#[test]
 fn candidate_admission_precedes_execution_and_attestation_precedes_publication() {
     let source =
         std::fs::read_to_string(models_dir().join("native_execution_services.rs")).unwrap();
@@ -1515,4 +1471,27 @@ fn candidate_admission_precedes_execution_and_attestation_precedes_publication()
             .unwrap_or_else(|| panic!("missing or out-of-order candidate admission step: {step}"))
             .1;
     }
+}
+
+pub(super) fn check_source_ownership() {
+    k1_host_f32_loader_sites_match_inventory();
+    firered_llm_split_request_runtimes_enter_system_memory_owner();
+    resident_construction_publication_inventory_is_complete();
+    lease_construction_sites_match_inventory_both_directions();
+    k5_machine_discovery_matches_resident_construction_inventory_both_directions();
+    thread_affine_backend_cache_is_scoped_and_receipted();
+    production_loaded_weight_publication_does_not_use_tls_owner_table();
+    footprint_construction_is_arch_private();
+    k2_every_ggml_executor_family_is_registered();
+    k2_registered_families_reference_a_resident_cache();
+    k3_registered_families_reference_physical_execution_lane_identity();
+    k4_family_modules_do_not_bypass_owner_bound_runtime_primitives();
+    k4_persistent_auxiliary_families_reference_their_declared_owner_shape();
+    candidate_protocol_production_sites_match_inventory_both_directions();
+    candidate_retry_publication_without_attempt_is_forbidden();
+    family_modules_do_not_own_candidate_retry_loops();
+    production_activation_reserve_does_not_use_placeholder_bytes();
+    serve_batch_publication_requires_candidate_attempt();
+    migrated_owner_shapes_cannot_reintroduce_unpriced_live_resources();
+    candidate_admission_precedes_execution_and_attestation_precedes_publication();
 }

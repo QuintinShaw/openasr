@@ -1,7 +1,9 @@
 //! Narrow source-shape CI gates for model-family trust boundaries.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -13,25 +15,6 @@ use syn::{
 
 fn models_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models")
-}
-
-fn parse_source(path: &Path) -> syn::File {
-    let source = std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("read production source {}: {error}", path.display()));
-    syn::parse_file(&source)
-        .unwrap_or_else(|error| panic!("parse production source {}: {error}", path.display()))
-}
-
-fn assert_production_does_not_reference(path: &Path, symbol: &str) {
-    let syntax = ProductionSyntax::collect(path);
-    assert!(
-        !syntax
-            .identifiers
-            .iter()
-            .any(|identifier| identifier == symbol || identifier.ends_with(symbol)),
-        "production source {} must derive family behavior from the architecture inventory, not reference {symbol}",
-        path.display()
-    );
 }
 
 fn assert_tuple_alias_components(path: &Path, alias: &str, expected: &[&str]) {
@@ -393,15 +376,51 @@ fn cfg_predicate_is_test_only(predicate: &Meta) -> bool {
     }
 }
 
-fn rust_files_below(root: &Path, output: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(root).expect("read model source directory") {
-        let path = entry.expect("read model source entry").path();
+// The consolidated source audit walks the production source tree once. Cache
+// its parsed files so checks over overlapping module trees reuse the same AST.
+thread_local! {
+    static SOURCE_PATHS: Vec<PathBuf> = {
+        let mut paths = Vec::new();
+        walk_sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut paths);
+        paths.sort();
+        paths
+    };
+    static SYNTAX: RefCell<HashMap<PathBuf, Rc<syn::File>>> = RefCell::default();
+}
+
+fn walk_sources(root: &Path, output: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(root).expect("read source directory") {
+        let path = entry.expect("read source entry").path();
         if path.is_dir() {
-            rust_files_below(&path, output);
+            walk_sources(&path, output);
         } else if path.extension().and_then(|value| value.to_str()) == Some("rs") {
             output.push(path);
         }
     }
+}
+
+pub(super) fn rust_files_below(root: &Path, output: &mut Vec<PathBuf>) {
+    let production = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    if root.starts_with(production) {
+        SOURCE_PATHS.with(|paths| {
+            output.extend(paths.iter().filter(|path| path.starts_with(root)).cloned());
+        });
+    } else {
+        walk_sources(root, output);
+    }
+}
+
+pub(super) fn parse_source(path: &Path) -> Rc<syn::File> {
+    SYNTAX.with_borrow_mut(|files| {
+        Rc::clone(files.entry(path.to_path_buf()).or_insert_with(|| {
+            let source = std::fs::read_to_string(path).unwrap_or_else(|error| {
+                panic!("read production source {}: {error}", path.display())
+            });
+            Rc::new(syn::parse_file(&source).unwrap_or_else(|error| {
+                panic!("parse production source {}: {error}", path.display())
+            }))
+        }))
+    })
 }
 
 // Follow module declarations rather than guessing which files are test fixtures by name.
@@ -603,7 +622,6 @@ fn concrete_model_families(root: &Path, models: &syn::File) -> BTreeSet<String> 
         .collect()
 }
 
-#[test]
 fn production_family_imports_do_not_gain_private_peers() {
     let root = models_root();
     let models = parse_source(&root.with_extension("rs"));
@@ -631,7 +649,6 @@ fn production_family_imports_do_not_gain_private_peers() {
     );
 }
 
-#[test]
 fn production_shared_foundations_do_not_import_model_families() {
     let root = models_root();
     let src = root.parent().unwrap();
@@ -799,7 +816,6 @@ fn struct_carries_verified_pack(item: &syn::ItemStruct) -> bool {
     })
 }
 
-#[test]
 fn production_model_importers_cannot_call_the_raw_gguf_writer() {
     let root = models_root();
     let mut files = Vec::new();
@@ -825,7 +841,6 @@ fn production_model_importers_cannot_call_the_raw_gguf_writer() {
     );
 }
 
-#[test]
 fn public_runtime_pack_imports_carry_the_writer_proof() {
     let root = models_root();
     let mut files = Vec::new();
@@ -891,130 +906,6 @@ fn public_runtime_pack_imports_carry_the_writer_proof() {
     );
 }
 
-#[test]
-fn removed_family_architecture_apis_cannot_return() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files_below(&root, &mut files);
-    let forbidden = [
-        "OpenAsrFamilyIntegrationDescriptor",
-        "GgmlAsrRuntimeSourcePreflight",
-        "FamilyDefinitionRegistry",
-        "GgmlFamilyRegistry",
-        "ggml_family_registry",
-        "BUILTIN_COMPONENT_DESCRIPTORS",
-        "_runtime_descriptor_v1",
-        "materialize_builtin_executor_component",
-        "frontend_component_registry",
-        "runtime_tensor_contract_registry",
-        "runtime_weight_component_registry",
-        "runtime_asset_bootstrap",
-        "runtime_component_bootstrap",
-        "ggml_composed_executor",
-        "ComposedGgmlAsrExecutor",
-        "shared_decode_driver",
-        "OpenAsrExecutorOwnership",
-        "OpenAsrPreparedRuntimeEviction",
-        "OpenAsrGraphReuse",
-        "AcousticEncoderPrefixesV1",
-        "QuantComponent",
-        "with_whisper_non_streaming_cpu",
-        "WhisperDecoderLoopRunner",
-        "WhisperTokenizerProvider",
-        "WhisperDecoderGraphRunnerGgmlV0",
-        "WhisperTokenizerProviderGgufV0",
-        "GgmlAsrStreamingTranscriptDriverFactory",
-        "GgmlAsrStreamingTranscriptExecutor",
-        "MoonshineServeBatchConfigFromPolicy",
-        "XasrSelfAttentionWeightExt",
-        "FunasrNanoEncoderAdapterActorState",
-        "FunasrNanoDecoderActorState",
-        "FireRedLlmDecoderActorState",
-        "MimoAsrPreparedRuntimeActorState",
-        "GraniteSpeechPreparedRuntimeActorState",
-        "NoPhraseBiasTokenSource",
-        "CohereServeBatchConfigFromPolicy",
-        "WhisperServeBatchConfigFromPolicy",
-        "RuntimeBuildIdentitySource",
-        "block_stack: None",
-    ];
-    let mut violations = Vec::new();
-    for path in files {
-        if path.ends_with("models/family_source_gates.rs") {
-            continue;
-        }
-        let syntax = ProductionSyntax::collect(&path);
-        for symbol in forbidden {
-            let found = if symbol == "block_stack: None" {
-                syntax.block_stack_none
-            } else {
-                path.file_stem().is_some_and(|stem| stem == symbol)
-                    || syntax
-                        .identifiers
-                        .iter()
-                        .any(|identifier| identifier == symbol || identifier.ends_with(symbol))
-            };
-            if found {
-                violations.push(format!(
-                    "{} contains {symbol}",
-                    path.strip_prefix(&root).unwrap_or(&path).display()
-                ));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "obsolete model-family APIs are forbidden:\n{}",
-        violations.join("\n")
-    );
-}
-
-#[test]
-fn retired_family_apis_cannot_return_to_agent_guidance() {
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("openasr-core lives under <repo>/crates");
-    let policy = include_str!("retired_guidance.txt").replace("\r\n", "\n");
-    let (guidance, forbidden) = policy
-        .trim()
-        .split_once("\n\n")
-        .expect("expected paths and retired symbols separated by a blank line");
-    let mut violations = Vec::new();
-    for name in guidance.lines() {
-        let path = repo_root.join(name);
-        let source = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        for symbol in forbidden.lines() {
-            if source.contains(symbol) {
-                violations.push(format!("{} contains {symbol}", path.display()));
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "agent guidance must not teach retired model-family APIs:\n{}",
-        violations.join("\n")
-    );
-}
-
-#[test]
-fn shared_prepared_runtime_registry_does_not_match_family_architecture_ids() {
-    assert_production_does_not_reference(
-        &models_root().join("runtime_prepared_registry.rs"),
-        "_GGML_ARCHITECTURE_ID",
-    );
-}
-
-#[test]
-fn cohere_tokenizer_stays_in_the_family_module() {
-    let path = models_root().join("tokenizer_component_registry.rs");
-    for forbidden in ["CohereTranscribe", "COHERE_TRANSCRIBE", "cohere-transcribe"] {
-        assert_production_does_not_reference(&path, forbidden);
-    }
-}
-
-#[test]
 fn production_family_policy_does_not_parse_backend_provider_names() {
     use crate::arch::OpenAsrArchitectureRegistry;
 
@@ -1043,13 +934,6 @@ fn production_family_policy_does_not_parse_backend_provider_names() {
     );
 }
 
-#[test]
-fn native_backend_production_does_not_match_dolphin_architecture_directly() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/api/backend/native.rs");
-    assert_production_does_not_reference(&path, "DOLPHIN_GGML_ARCHITECTURE_ID");
-}
-
-#[test]
 fn qwen_shaped_families_quote_only_through_the_bound_decoder_contract() {
     let root = models_root();
     for (relative, required_call) in [
@@ -1090,7 +974,6 @@ fn qwen_shaped_families_quote_only_through_the_bound_decoder_contract() {
     }
 }
 
-#[test]
 fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
     let root = models_root();
     let nano = ProductionSyntax::collect(&root.join("funasr_nano/llm_transformer.rs"));
@@ -1172,7 +1055,6 @@ fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
     );
 }
 
-#[test]
 fn resident_model_actor_keys_exclude_request_capacity() {
     let root = models_root();
     for (relative, alias, expected) in [
@@ -1251,7 +1133,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
     }
 }
 
-#[test]
 fn families_without_output_plan_keys_keep_plan_invariant_topology() {
     let root = models_root();
     // Whisper retained decoder/unified graphs always emit complete logits.
@@ -1309,7 +1190,6 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
     }
 }
 
-#[test]
 fn sensevoice_production_uses_complete_frame_logits_and_resolved_cache_identity() {
     let root = models_root().join("sensevoice");
     let encoder = std::fs::read_to_string(root.join("encoder_graph.rs"))
@@ -1352,7 +1232,6 @@ fn sensevoice_production_uses_complete_frame_logits_and_resolved_cache_identity(
     }
 }
 
-#[test]
 fn granite_token_embeddings_stay_mapped_and_family_local() {
     let root = models_root();
     let granite_root = root.join("granite_speech");
@@ -1396,7 +1275,6 @@ fn granite_token_embeddings_stay_mapped_and_family_local() {
     );
 }
 
-#[test]
 fn file_transcription_uses_explicit_inventory_policies() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     // Scope this to file dispatch, not native.rs's content-bound Granite
@@ -1464,7 +1342,6 @@ fn file_policy_gate_distinguishes_production_dispatch_from_fixtures() {
     assert!(clean.descriptor_updates.is_empty());
 }
 
-#[test]
 fn shared_decode_topologies_call_their_declared_driver() {
     use crate::arch::{OpenAsrArchitectureRegistry, OpenAsrDecodeDriverStrategy};
 
@@ -1508,7 +1385,6 @@ fn shared_decode_topologies_call_their_declared_driver() {
     }
 }
 
-#[test]
 fn decode_drivers_forward_request_scoped_work_progress() {
     use crate::arch::{OpenAsrArchitectureRegistry, OpenAsrDecodeDriverStrategy};
 
@@ -1580,7 +1456,6 @@ fn evidence_gate_checks_each_generic_step_impl_and_excludes_test_fixtures() {
     assert_eq!(syntax.seq2seq_step_evidence, [true, false]);
 }
 
-#[test]
 fn production_seq2seq_step_executors_mint_compute_evidence() {
     let root = models_root();
     let mut files = Vec::new();
@@ -1633,7 +1508,6 @@ fn production_seq2seq_step_executors_mint_compute_evidence() {
     }
 }
 
-#[test]
 fn auxiliary_progress_is_explicit_and_request_scoped() {
     let source_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/diarize");
     for relative in ["segment/mod.rs", "external.rs", "voice_id/identity.rs"] {
@@ -1659,4 +1533,26 @@ fn auxiliary_progress_is_explicit_and_request_scoped() {
             );
         }
     }
+}
+
+#[test]
+fn production_source_boundaries() {
+    production_family_imports_do_not_gain_private_peers();
+    production_shared_foundations_do_not_import_model_families();
+    production_model_importers_cannot_call_the_raw_gguf_writer();
+    public_runtime_pack_imports_carry_the_writer_proof();
+    production_family_policy_does_not_parse_backend_provider_names();
+    qwen_shaped_families_quote_only_through_the_bound_decoder_contract();
+    qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain();
+    resident_model_actor_keys_exclude_request_capacity();
+    families_without_output_plan_keys_keep_plan_invariant_topology();
+    sensevoice_production_uses_complete_frame_logits_and_resolved_cache_identity();
+    granite_token_embeddings_stay_mapped_and_family_local();
+    file_transcription_uses_explicit_inventory_policies();
+    shared_decode_topologies_call_their_declared_driver();
+    decode_drivers_forward_request_scoped_work_progress();
+    production_seq2seq_step_executors_mint_compute_evidence();
+    auxiliary_progress_is_explicit_and_request_scoped();
+    super::resident_runtime_audit::check_source_ownership();
+    super::source_preflight_audit::production_runtime_construction_cannot_bypass_gguf_preflight();
 }

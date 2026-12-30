@@ -77,6 +77,8 @@ mod seq2seq_serve_batch;
 pub(crate) mod seq2seq_step;
 pub(crate) mod seq2seq_word_timestamps;
 pub(crate) mod serve_batch_env;
+#[cfg(test)]
+mod source_preflight_audit;
 pub(crate) mod spm_decoder;
 pub(crate) mod streaming_partial_cadence;
 pub(crate) mod system_memory_owner;
