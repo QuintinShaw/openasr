@@ -1432,11 +1432,19 @@ pub struct ActiveRuntimeSlot {
     /// unset so live warmup runs.
     activation_probe_failpoint: Arc<RwLock<Option<Result<(), String>>>>,
     activation_failpoint: Arc<RwLock<Option<ModelActivationFailpoint>>>,
+    #[cfg(test)]
+    activation_materialization_gate: Arc<std::sync::Mutex<Option<ActivationMaterializationGate>>>,
     /// Set when boot warmup could not attest the launch pack. `/health`
     /// surfaces this as `status != "ok"` so a swallowed log is not the only
     /// signal (`openasr serve --model` with no durable V2 used to do that).
     launch_attestation_failed: Arc<AtomicBool>,
     pending_boot_attestations: Arc<AtomicU64>,
+}
+
+#[cfg(test)]
+struct ActivationMaterializationGate {
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 
 /// Covers the entire boot task, including queued work and pack verification,
@@ -1593,6 +1601,8 @@ impl From<Option<PathBuf>> for ActiveRuntimeSlot {
             activation_barrier: Arc::new(RwLock::new(())),
             activation_probe_failpoint: Arc::new(RwLock::new(None)),
             activation_failpoint: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            activation_materialization_gate: Arc::default(),
             launch_attestation_failed: Arc::new(AtomicBool::new(false)),
             pending_boot_attestations: Arc::new(AtomicU64::new(0)),
         }
@@ -1616,6 +1626,8 @@ impl ActiveRuntimeSlot {
             activation_barrier: Arc::new(RwLock::new(())),
             activation_probe_failpoint: Arc::new(RwLock::new(None)),
             activation_failpoint: Arc::new(RwLock::new(None)),
+            #[cfg(test)]
+            activation_materialization_gate: Arc::default(),
             launch_attestation_failed: Arc::new(AtomicBool::new(false)),
             pending_boot_attestations: Arc::new(AtomicU64::new(0)),
         }
@@ -1787,6 +1799,18 @@ impl ActiveRuntimeSlot {
         &self,
         stage: ModelActivationFailpoint,
     ) -> Result<(), ApiError> {
+        #[cfg(test)]
+        if stage == ModelActivationFailpoint::NativeMaterialization {
+            let gate = self.activation_materialization_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(());
+                gate.release
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|error| {
+                        ApiError::BadRequest(format!("test activation gate: {error}"))
+                    })?;
+            }
+        }
         let configured = *self
             .activation_failpoint
             .read()

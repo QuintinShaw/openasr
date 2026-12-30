@@ -4243,7 +4243,7 @@ fn stale_active_runtime_snapshot_cannot_start_after_republication() {
     drop(permit);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn boot_reactivation_attests_v2_before_publishing_active_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
@@ -4292,7 +4292,49 @@ async fn boot_reactivation_attests_v2_before_publishing_active_runtime() {
         "served identity must be available from launch intent before attestation"
     );
 
+    let app = app_with_runtime_and_distribution(
+        runtime.clone(),
+        DistributionRuntime {
+            openasr_home: Some(home.clone()),
+            catalog_url: None,
+            catalog_local_override: None,
+        },
+    );
+    let (entered, wait_for_materialization) = tokio::sync::oneshot::channel();
+    let (release, activation_release) = std::sync::mpsc::channel();
+    *runtime
+        .model_pack_path
+        .activation_materialization_gate
+        .lock()
+        .unwrap() = Some(ActivationMaterializationGate {
+        entered,
+        release: activation_release,
+    });
+
+    // Hold the actual boot transaction while it owns activation admission.
+    // The router runs on the test's sole async runtime thread, so this also
+    // detects accidentally moving the blocking activation onto that thread.
     let reactivation = realtime::spawn_boot_native_warmup(runtime.clone(), home.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(5), wait_for_materialization)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.model_pack_path.boot_attestation_pending());
+    assert!(runtime.model_pack_path.current().is_none());
+    let (status, health) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::spawn(issue_376_get_json(app, "/health")),
+    )
+    .await
+    .expect("health must finish with activation still held")
+    .expect("health worker must not panic");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["model_installed"], true);
+    assert_eq!(health["model_resident"], false);
+    assert!(runtime.model_pack_path.boot_attestation_pending());
+    release
+        .send(())
+        .expect("activation must still be waiting for release");
     tokio::time::timeout(std::time::Duration::from_secs(30), reactivation)
         .await
         .expect("boot reactivation must finish within the integration-test deadline")
