@@ -3119,7 +3119,8 @@ fn scoped_slice_family_gets_its_declared_window_instead_of_the_shared_default() 
     assert_eq!(
         longform_prompt_carry_mode(
             &resolution.options,
-            crate::arch::MOSS_TD_GGML_ARCHITECTURE_ID
+            crate::arch::MOSS_TD_GGML_ARCHITECTURE_ID,
+            false,
         ),
         LongformPromptCarryMode::Disabled,
     );
@@ -3431,6 +3432,7 @@ fn granite_speech_shared_window_keeps_generic_longform_window() {
         longform_prompt_carry_mode(
             &resolution.options,
             crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
+            false,
         ),
         LongformPromptCarryMode::Disabled,
         "granite has no carry producer, so its effective policy must remain disabled"
@@ -3819,17 +3821,47 @@ fn encoder_attention_span_caps_every_builtin_architecture_on_the_production_path
 fn longform_prompt_carry_mode_uses_whisper_token_history() {
     let options = crate::LongFormOptions::default();
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID, false),
         LongformPromptCarryMode::TokenHistory,
     );
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(
+            &options,
+            crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            false
+        ),
         LongformPromptCarryMode::TokenHistory,
     );
+}
+
+#[test]
+fn rumble_retains_longform_text_carry_when_requested() {
+    let options = crate::LongFormOptions::default();
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, true),
         LongformPromptCarryMode::Text,
     );
+}
+
+#[test]
+fn qwen_second_slice_keeps_only_original_request_context() {
+    let longform = crate::LongFormOptions::default();
+    let mode = longform_prompt_carry_mode(&longform, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, false);
+    for prompt in [None, Some("user-provided names")] {
+        let options = GgmlAsrExecutionOptions {
+            prompt: prompt.map(str::to_string),
+            ..Default::default()
+        };
+        let first_slice = longform_slice_options(&options, mode, prompt.unwrap_or_default(), &[]);
+        let rolling = append_context_tail(
+            first_slice.prompt.as_deref().unwrap_or_default(),
+            "transcription from the first slice",
+            longform.max_context_chars,
+        );
+        let second_slice = longform_slice_options(&options, mode, &rolling, &[]);
+        assert_eq!(first_slice.prompt.as_deref(), prompt);
+        assert_eq!(second_slice.prompt.as_deref(), prompt);
+    }
 }
 
 #[test]
@@ -3839,15 +3871,19 @@ fn longform_prompt_carry_mode_stays_disabled_when_option_is_off() {
         ..crate::LongFormOptions::default()
     };
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::WHISPER_GGML_ARCHITECTURE_ID, false),
         LongformPromptCarryMode::Disabled,
     );
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(
+            &options,
+            crate::COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+            false
+        ),
         LongformPromptCarryMode::Disabled,
     );
     assert_eq!(
-        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID),
+        longform_prompt_carry_mode(&options, crate::QWEN3_ASR_GGML_ARCHITECTURE_ID, true),
         LongformPromptCarryMode::Disabled,
     );
 
@@ -3857,7 +3893,7 @@ fn longform_prompt_carry_mode_stays_disabled_when_option_is_off() {
         ..crate::LongFormOptions::default()
     };
     assert_eq!(
-        longform_prompt_carry_mode(&disabled_mode, crate::WHISPER_GGML_ARCHITECTURE_ID,),
+        longform_prompt_carry_mode(&disabled_mode, crate::WHISPER_GGML_ARCHITECTURE_ID, false),
         LongformPromptCarryMode::Disabled,
     );
 }

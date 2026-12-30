@@ -3245,8 +3245,6 @@ mod tests {
             max_chunk_seconds: 1.0,
             overlap_seconds: 0.0,
             padding_seconds: 0.0,
-            max_context_tokens: 1,
-            max_context_chars: 1,
             ..LongFormOptions::default()
         };
         request.request_options.longform = Some(longform);

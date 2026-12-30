@@ -19,6 +19,8 @@ pub(crate) enum Qwen3AsrDecodePromptError {
     },
 }
 
+const ASSISTANT_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
+
 fn tail_chars(value: &str, max_chars: usize) -> &str {
     if max_chars == 0 {
         return "";
@@ -30,13 +32,12 @@ fn tail_chars(value: &str, max_chars: usize) -> &str {
         .map_or(value, |(index, _)| &value[index..])
 }
 
-fn encode_qwen3_suffix(
+fn encode_rumble_suffix(
     tokenizer: &Qwen3AsrTokenizer,
     normalized_prompt: &str,
     request_options: &GgmlAsrExecutionOptions,
 ) -> Result<Vec<u32>, Qwen3AsrDecodePromptError> {
     const AUDIO_END: &str = "<|audio_end|>";
-    const ASSISTANT_SUFFIX: &str = "<|im_end|>\n<|im_start|>assistant\n";
     let tokenize = |prompt: &str| {
         let mut suffix = String::from(AUDIO_END);
         if !prompt.is_empty() {
@@ -141,16 +142,25 @@ pub(crate) fn build_qwen3_decode_prompt(
                 }
             })
         };
-        let prefix_ids = if audio_start_token_id == super::rumble::AUDIO_START {
+        let (prefix_ids, suffix_ids) = if audio_start_token_id == super::rumble::AUDIO_START {
             // Control tags are added tokens, not ordinary GPT-2 BPE text.
             let mut ids = encode("<|im_start|>system\n")?;
             ids.extend(super::rumble::control_ids(request_options.rumble));
             ids.extend(encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>")?);
-            ids
+            (
+                ids,
+                encode_rumble_suffix(tokenizer, normalized_prompt, request_options)?,
+            )
         } else {
-            encode("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n<|audio_start|>")?
+            // Qwen3-ASR's chat template puts context in the system message;
+            // the user turn contains only audio.
+            (
+                encode(&format!(
+                    "<|im_start|>system\n{normalized_prompt}<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+                ))?,
+                encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n")?,
+            )
         };
-        let suffix_ids = encode_qwen3_suffix(tokenizer, normalized_prompt, request_options)?;
         let mut token_ids = Vec::with_capacity(
             prefix_ids
                 .len()
@@ -337,6 +347,31 @@ mod tests {
     }
 
     #[test]
+    fn qwen_context_is_entirely_in_the_system_turn() {
+        let tokenizer = tokenizer_fixture();
+        let context = "systemsystemsystemsystem";
+        let options = GgmlAsrExecutionOptions {
+            prompt: Some(context.to_string()),
+            longform: Some(crate::LongFormOptions {
+                max_context_tokens: 1,
+                max_context_chars: 1,
+                ..crate::LongFormOptions::default()
+            }),
+            ..GgmlAsrExecutionOptions::default()
+        };
+        let prompt = build_qwen3_decode_prompt(metadata(), Some(&tokenizer), 2, &options)
+            .expect("prompt with context");
+        let expected = tokenizer
+            .encode_prompt_text(&format!(
+                "<|im_start|>system\n{context}<|im_end|>\n<|im_start|>user\n<|audio_start|><|audio_pad|><|audio_pad|><|audio_end|><|im_end|>\n<|im_start|>assistant\n"
+            ))
+            .expect("official layout");
+        assert_eq!(prompt.token_ids, expected);
+        assert_eq!(prompt.audio_pad_start_index, 13);
+        assert_eq!(prompt.audio_pad_count, 2);
+    }
+
+    #[test]
     fn rumble_cannot_fall_back_to_audio_only_prompt() {
         let mut meta = metadata();
         meta.audio_start_token_id = 99_588;
@@ -383,72 +418,28 @@ mod tests {
     }
 
     #[test]
-    fn longform_prompt_is_bounded_by_exact_token_count() {
+    fn rumble_suffix_retains_user_context_and_legacy_longform_tail_budget() {
         let tokenizer = tokenizer_fixture();
-        let base = build_qwen3_decode_prompt(
-            metadata(),
-            Some(&tokenizer),
-            2,
-            &GgmlAsrExecutionOptions {
-                longform: Some(crate::LongFormOptions {
-                    max_context_tokens: 1,
-                    max_context_chars: 100,
-                    ..crate::LongFormOptions::default()
-                }),
-                ..GgmlAsrExecutionOptions::default()
-            },
-        )
-        .expect("base prompt");
-        let bounded = build_qwen3_decode_prompt(
-            metadata(),
-            Some(&tokenizer),
-            2,
-            &GgmlAsrExecutionOptions {
-                prompt: Some("systemsystemsystemsystem".to_string()),
-                longform: Some(crate::LongFormOptions {
-                    max_context_tokens: 1,
-                    max_context_chars: 100,
-                    ..crate::LongFormOptions::default()
-                }),
-                ..GgmlAsrExecutionOptions::default()
-            },
-        )
-        .expect("bounded prompt");
-        assert!(bounded.token_ids.len() <= base.token_ids.len() + 1);
-        assert_eq!(bounded.audio_pad_start_index, base.audio_pad_start_index);
-        assert_eq!(bounded.audio_pad_count, base.audio_pad_count);
-    }
-
-    #[test]
-    fn disabled_longform_mode_does_not_apply_the_prompt_tail_budget() {
-        let tokenizer = tokenizer_fixture();
-        let prompt = "systemsystemsystemsystem";
-        let plain = build_qwen3_decode_prompt(
-            metadata(),
-            Some(&tokenizer),
-            2,
-            &GgmlAsrExecutionOptions {
-                prompt: Some(prompt.to_string()),
-                ..GgmlAsrExecutionOptions::default()
-            },
-        )
-        .expect("plain prompt");
-        let disabled = build_qwen3_decode_prompt(
-            metadata(),
-            Some(&tokenizer),
-            2,
-            &GgmlAsrExecutionOptions {
-                prompt: Some(prompt.to_string()),
-                longform: Some(crate::LongFormOptions {
-                    mode: crate::LongFormMode::Off,
-                    max_context_tokens: 1,
-                    max_context_chars: 1,
-                    ..crate::LongFormOptions::default()
-                }),
-                ..GgmlAsrExecutionOptions::default()
-            },
-        )
-        .expect("disabled long-form prompt");
-        assert_eq!(disabled, plain);
+        let context = "systemsystemsystemsystem";
+        let expected = tokenizer
+            .encode_prompt_text(&format!("<|audio_end|>\n{context}{ASSISTANT_SUFFIX}"))
+            .expect("legacy user turn");
+        let mut options = GgmlAsrExecutionOptions {
+            longform: Some(crate::LongFormOptions {
+                max_context_tokens: 1,
+                max_context_chars: 100,
+                ..crate::LongFormOptions::default()
+            }),
+            ..GgmlAsrExecutionOptions::default()
+        };
+        let base = encode_rumble_suffix(&tokenizer, "", &options).unwrap();
+        let bounded = encode_rumble_suffix(&tokenizer, context, &options).unwrap();
+        assert!(bounded.len() <= base.len() + 1);
+        assert_ne!(bounded, expected);
+        options.longform.as_mut().unwrap().mode = crate::LongFormMode::Off;
+        assert_eq!(
+            encode_rumble_suffix(&tokenizer, context, &options).unwrap(),
+            expected
+        );
     }
 }

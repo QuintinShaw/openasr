@@ -68,13 +68,11 @@ pub(super) fn run_native_transcription_impl(
         &verified_pack,
         &selection_metadata,
     )?;
-    crate::models::qwen::rumble::validate_controls(
-        request.rumble,
-        crate::models::qwen::rumble::supports_controls(
-            selected_family.model_architecture,
-            &selection_metadata,
-        ),
-    )?;
+    let is_rumble = crate::models::qwen::rumble::supports_controls(
+        selected_family.model_architecture,
+        &selection_metadata,
+    );
+    crate::models::qwen::rumble::validate_controls(request.rumble, is_rumble)?;
     let emits_punctuation =
         emits_punctuation_for_model_architecture(selected_family.model_architecture);
     let request_execution_intent = execution_intent
@@ -712,8 +710,11 @@ pub(super) fn run_native_transcription_impl(
                     );
             let mut rolling_prompt = request_options.prompt.clone().unwrap_or_default();
             let mut rolling_prompt_token_ids: Vec<u32> = Vec::new();
-            let carry_prompt_mode =
-                longform_prompt_carry_mode(&longform_options, selected_family.model_architecture);
+            let carry_prompt_mode = longform_prompt_carry_mode(
+                &longform_options,
+                selected_family.model_architecture,
+                is_rumble,
+            );
             let mut ran_any_slice = false;
             let mut suppressed_slice_count = 0usize;
             // Silence packing necessarily creates different samples; move
@@ -791,22 +792,12 @@ pub(super) fn run_native_transcription_impl(
                     decode_progress.complete_slice(slice_samples);
                     continue;
                 }
-                let mut slice_options = request_options.clone();
-                match carry_prompt_mode {
-                    LongformPromptCarryMode::Disabled => {}
-                    LongformPromptCarryMode::Text => {
-                        let trimmed = rolling_prompt.trim();
-                        if !trimmed.is_empty() {
-                            slice_options.prompt = Some(trimmed.to_string());
-                        }
-                    }
-                    LongformPromptCarryMode::TokenHistory => {
-                        if !rolling_prompt_token_ids.is_empty() {
-                            slice_options.prompt = None;
-                            slice_options.prompt_token_ids = Some(rolling_prompt_token_ids.clone());
-                        }
-                    }
-                }
+                let slice_options = longform_slice_options(
+                    &request_options,
+                    carry_prompt_mode,
+                    &rolling_prompt,
+                    &rolling_prompt_token_ids,
+                );
                 slice_index += 1;
                 let slice_decode_started = Instant::now();
                 let (result, slice_execution_fallback) =

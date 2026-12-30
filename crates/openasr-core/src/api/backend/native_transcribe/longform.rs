@@ -554,9 +554,14 @@ pub(super) fn with_longform_metadata(
 pub(super) fn longform_prompt_carry_mode(
     options: &crate::LongFormOptions,
     model_architecture: &str,
+    is_rumble: bool,
 ) -> LongformPromptCarryMode {
     if matches!(options.mode, LongFormMode::Off) || !options.carry_prompt_across_slices {
         return LongformPromptCarryMode::Disabled;
+    }
+    // Rumble shares Qwen's architecture ID, but retains text carry when enabled.
+    if is_rumble {
+        return LongformPromptCarryMode::Text;
     }
     resolve_builtin_decode_policy_for_architecture(model_architecture)
         .map(|policy| match policy.longform_prompt_carry_mode {
@@ -569,6 +574,26 @@ pub(super) fn longform_prompt_carry_mode(
             }
         })
         .unwrap_or(LongformPromptCarryMode::Text)
+}
+
+pub(super) fn longform_slice_options(
+    request_options: &GgmlAsrExecutionOptions,
+    mode: LongformPromptCarryMode,
+    rolling_text: &str,
+    rolling_tokens: &[u32],
+) -> GgmlAsrExecutionOptions {
+    let mut options = request_options.clone();
+    match mode {
+        LongformPromptCarryMode::Text if !rolling_text.trim().is_empty() => {
+            options.prompt = Some(rolling_text.trim().to_string());
+        }
+        LongformPromptCarryMode::TokenHistory if !rolling_tokens.is_empty() => {
+            options.prompt = None;
+            options.prompt_token_ids = Some(rolling_tokens.to_vec());
+        }
+        _ => {}
+    }
+    options
 }
 
 fn prefers_cpu_decoder_for_multichunk_metal(model_architecture: &str) -> bool {

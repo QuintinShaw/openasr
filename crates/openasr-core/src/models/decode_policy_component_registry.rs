@@ -179,7 +179,7 @@ pub(crate) const QWEN3_ASR_DECODE_POLICY_COMPONENT: BuiltinDecodePolicyComponent
         seq2seq_trace_kind: BuiltinDecodePolicySeq2SeqTraceKind::RuntimeJsonlV1,
         seq2seq_stop_token_kind: BuiltinDecodePolicySeq2SeqStopTokenKind::Qwen3AsrAudioBoundaryV0,
         seq2seq_suppression_kind: BuiltinDecodePolicySeq2SeqSuppressionKind::None,
-        longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Text,
+        longform_prompt_carry_mode: BuiltinDecodePolicyLongformPromptCarryMode::Disabled,
         longform_profile: BuiltinDecodePolicyLongformProfile::Default,
         ctc_blank_token_id: None,
     };
@@ -965,7 +965,7 @@ mod tests {
         );
         assert_eq!(
             qwen.longform_prompt_carry_mode,
-            BuiltinDecodePolicyLongformPromptCarryMode::Text
+            BuiltinDecodePolicyLongformPromptCarryMode::Disabled
         );
         assert_eq!(
             whisper.seq2seq_trace_kind,
