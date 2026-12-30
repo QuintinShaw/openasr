@@ -2971,6 +2971,65 @@ mod tests {
         )
     }
 
+    // Run explicitly against the old owner for the pilot baseline. Move this
+    // assertion to the new session's regular suite before switching Qwen.
+    #[test]
+    #[ignore = "known Qwen batch bug: a capped slot drops its generated prefix"]
+    fn qwen_batch_budget_exhaustion_returns_generated_prefix() {
+        with_qwen_direct_cpu_backend_for_test(|| {
+            let (_dir, fixture) = write_qwen_tiny_serve_batch_fixture();
+            let (first, first_rx) = qwen_fixture_envelope(&fixture, 1);
+            let (second, second_rx) = qwen_fixture_envelope(&fixture, 1);
+            let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+                fixture.layer_attention_projections.as_slice(),
+                Some(&fixture.runtime_source),
+                GgmlCpuGraphBackend::Cpu,
+            )
+            .expect("CPU decoder");
+            let mut logits = fixture
+                .logits_head
+                .new_runtime(GgmlCpuGraphBackend::Cpu)
+                .expect("CPU logits runtime");
+            let mut reference = Qwen3AsrBatchSlot::new(
+                qwen_fixture_job(&fixture, 1),
+                first.job.kv_capacity.resident_positions(),
+            )
+            .expect("reference slot");
+            reference
+                .run_prefill_and_select(&mut decoder, &mut logits)
+                .expect("select first token");
+            assert_eq!(reference.generated_tokens.len(), 1);
+            let prefix = reference
+                .decode_text_token_ids(&reference.generated_tokens)
+                .expect("non-EOT prefix");
+            assert!(!prefix.is_empty());
+
+            let (_sender, receiver) = mpsc::channel();
+            Qwen3AsrOwnerThreadState::decode_continuous_batch(
+                vec![first, second],
+                &receiver,
+                VecDeque::new(),
+                Qwen3AsrServeBatchConfig::from_policy(ServeBatchPolicy {
+                    max_native_sessions: 2,
+                })
+                .expect("batch enabled")
+                .0,
+                |_| Ok((&mut decoder, &mut logits)),
+            );
+            for reply in [first_rx, second_rx] {
+                let result = reply
+                    .try_recv()
+                    .expect("each slot receives a result")
+                    .expect("budget exhaustion must return the generated prefix");
+                assert_eq!(result.transcription.text, prefix);
+                assert_eq!(
+                    result.decode_truncation,
+                    Seq2SeqGreedyDecodeStopReason::BudgetExhausted.into_decode_truncation(None)
+                );
+            }
+        });
+    }
+
     #[test]
     fn inference_threads_defer_incompatible_refills_without_losing_queued_jobs() {
         use crate::models::graph_runtime_config::install_request_inference_threads_override;
