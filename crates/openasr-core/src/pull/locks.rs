@@ -12,7 +12,7 @@ pub(super) const LOCK_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 const LOCK_STALE_RECOVERY_ATTEMPTS: usize = 4;
 
 pub(crate) struct PullLock {
-    path: PathBuf,
+    pub(super) path: PathBuf,
 }
 
 impl PullLock {
