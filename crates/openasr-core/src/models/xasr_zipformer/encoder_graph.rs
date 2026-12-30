@@ -4,20 +4,10 @@
 //! golden/parity tests. Do not split this module for "tidiness" -- the tensor
 //! wiring is validated as a whole and refactoring here risks silent numeric
 //! drift.
-//!
-//! This module is intentionally shaped like the other model `encoder_graph`
-//! modules, but starts with a correctness-preserving reference backend. The
-//! Zipformer-specific ops (Swoosh, BiasNorm, NonlinAttention, and chunkwise conv
-//! scale) must not be approximated in GGML; this boundary lets us replace stages
-//! with exact GGML kernels/op compositions one at a time while keeping the
-//! executor-facing API stable.
 
 use super::encoder_ops::{
     SWOOSH_L_OFFSET, SWOOSH_L_SHIFT, SWOOSH_LINEAR_SCALE, SWOOSH_R_OFFSET, SWOOSH_R_SHIFT,
-};
-use super::encoder_reference::{
-    XasrZipformerLayerReferenceCaches, bypass_reference, downsample_streaming_reference,
-    streaming_key_padding_mask, upsample_streaming_reference, zipformer_layer_streaming_reference,
+    streaming_key_padding_mask,
 };
 use super::encoder_weights::{
     XasrConv2dWeights, XasrConvolutionModuleWeights, XasrEncoderEmbedWeights,
@@ -56,27 +46,11 @@ fn thread_moved_since_bind(bound: &Cell<Option<ThreadId>>, current: ThreadId) ->
 pub(crate) enum XasrEncoderGraphError {
     #[error("xasr encoder graph shape error: {reason}")]
     Shape { reason: String },
-    #[error("xasr encoder reference backend failed at {stage}: {reason}")]
-    Reference { stage: &'static str, reason: String },
     #[error("xasr encoder GGML backend failed at {stage}: {source}")]
     Ggml {
         stage: &'static str,
         source: GgmlCpuGraphError,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum XasrEncoderGraphBackend {
-    /// Exact Rust reference backend. Used until each Zipformer2 custom op has an
-    /// exact GGML implementation and parity gate.
-    Reference,
-    /// Exact GGML graph for stack0 only. Multiscale downsample/upsample and the
-    /// remaining stacks stay outside this facade until their parity gates land.
-    GgmlCpuStack0,
-    /// Exact GGML graph from encoder-embed rows through the full pre-joiner
-    /// encoder output. Encoder embed itself can still be provided by the Rust
-    /// frontend path until the production executor wires feature-to-embed cache.
-    GgmlCpuFullEncoder,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,8 +134,7 @@ struct XasrEncoderEmbedOwnedOutput {
 pub(crate) struct XasrZipformerEncoderGraph {
     metadata: Arc<XasrZipformerExecutionMetadata>,
     weights: Arc<XasrEncoderWeights>,
-    backend: XasrEncoderGraphBackend,
-    ggml_config: Option<GgmlCpuGraphConfig>,
+    ggml_config: GgmlCpuGraphConfig,
     // Drop order is load-bearing: reusable sessions hold raw backend pointers
     // into `ggml_runner`, so this field must be declared before `ggml_runner`.
     // Direct CUDA/Vulkan execution keeps its recurrent layer caches in a
@@ -199,7 +172,6 @@ impl std::fmt::Debug for XasrZipformerEncoderGraph {
         f.debug_struct("XasrZipformerEncoderGraph")
             .field("metadata", &self.metadata)
             .field("weights", &self.weights)
-            .field("backend", &self.backend)
             .field("ggml_config", &self.ggml_config)
             .finish_non_exhaustive()
     }
@@ -263,55 +235,6 @@ impl XasrZipformerEncoderGraph {
         ))
     }
 
-    pub(crate) fn new_reference(
-        metadata: XasrZipformerExecutionMetadata,
-        weights: XasrEncoderWeights,
-    ) -> Result<Self, XasrEncoderGraphError> {
-        validate_metadata_and_weights(&metadata, &weights)?;
-        Ok(Self {
-            metadata: Arc::new(metadata),
-            weights: Arc::new(weights),
-            backend: XasrEncoderGraphBackend::Reference,
-            ggml_config: None,
-            device_encoder_reuse: RefCell::new(None),
-            full_encoder_reuse: RefCell::new(None),
-            weight_arena: RefCell::new(None),
-            ggml_runner: RefCell::new(None),
-            embed_graph_reuse: RefCell::new(None),
-            embed_weight_arena: RefCell::new(None),
-            embed_ggml_runner: RefCell::new(None),
-            bound_thread: Cell::new(None),
-            next_resident_generation: Cell::new(1),
-            #[cfg(test)]
-            embed_graph_builds: Cell::new(0),
-        })
-    }
-
-    pub(crate) fn new_ggml_cpu_stack0(
-        metadata: XasrZipformerExecutionMetadata,
-        weights: XasrEncoderWeights,
-        config: GgmlCpuGraphConfig,
-    ) -> Result<Self, XasrEncoderGraphError> {
-        validate_metadata_and_weights(&metadata, &weights)?;
-        Ok(Self {
-            metadata: Arc::new(metadata),
-            weights: Arc::new(weights),
-            backend: XasrEncoderGraphBackend::GgmlCpuStack0,
-            ggml_config: Some(config),
-            device_encoder_reuse: RefCell::new(None),
-            full_encoder_reuse: RefCell::new(None),
-            weight_arena: RefCell::new(None),
-            ggml_runner: RefCell::new(None),
-            embed_graph_reuse: RefCell::new(None),
-            embed_weight_arena: RefCell::new(None),
-            embed_ggml_runner: RefCell::new(None),
-            bound_thread: Cell::new(None),
-            next_resident_generation: Cell::new(1),
-            #[cfg(test)]
-            embed_graph_builds: Cell::new(0),
-        })
-    }
-
     pub(crate) fn new_ggml_cpu_full_encoder(
         metadata: impl Into<Arc<XasrZipformerExecutionMetadata>>,
         weights: impl Into<Arc<XasrEncoderWeights>>,
@@ -323,8 +246,7 @@ impl XasrZipformerEncoderGraph {
         Ok(Self {
             metadata,
             weights,
-            backend: XasrEncoderGraphBackend::GgmlCpuFullEncoder,
-            ggml_config: Some(config),
+            ggml_config: config,
             device_encoder_reuse: RefCell::new(None),
             full_encoder_reuse: RefCell::new(None),
             weight_arena: RefCell::new(None),
@@ -337,10 +259,6 @@ impl XasrZipformerEncoderGraph {
             #[cfg(test)]
             embed_graph_builds: Cell::new(0),
         })
-    }
-
-    pub(crate) fn backend(&self) -> XasrEncoderGraphBackend {
-        self.backend
     }
 
     /// Drop the thread-affine ggml runners when streaming execution has moved to
@@ -370,12 +288,8 @@ impl XasrZipformerEncoderGraph {
     }
 
     fn uses_device_resident_layer_caches(&self) -> bool {
-        self.ggml_config.is_some_and(|config| {
-            matches!(
-                config.backend,
-                crate::ggml_runtime::GgmlCpuGraphBackend::Gpu
-            ) && !config.use_scheduler
-        })
+        matches!(self.ggml_config.backend, GgmlCpuGraphBackend::Gpu)
+            && !self.ggml_config.use_scheduler
     }
 
     fn next_device_generation(&self) -> Result<u64, XasrEncoderGraphError> {
@@ -395,11 +309,6 @@ impl XasrZipformerEncoderGraph {
         state: Option<&XasrEncoderChunkState>,
     ) -> Result<XasrEncoderChunkOutput, XasrEncoderGraphError> {
         let moved_threads = self.rebind_ggml_runners_to_current_thread();
-        if self.backend != XasrEncoderGraphBackend::GgmlCpuFullEncoder {
-            return Err(XasrEncoderGraphError::Shape {
-                reason: "streaming chunk execution requires GgmlCpuFullEncoder backend".to_string(),
-            });
-        }
         if input.feature_dim != self.metadata.feature_dim {
             return Err(XasrEncoderGraphError::Shape {
                 reason: format!(
@@ -481,11 +390,7 @@ impl XasrZipformerEncoderGraph {
         input: &XasrEncoderFeatureInput,
         embed_states: Option<&[f32]>,
     ) -> Result<XasrEncoderEmbedOwnedOutput, XasrEncoderGraphError> {
-        let config = self
-            .ggml_config
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML encoder embed backend requires a graph config".to_string(),
-            })?;
+        let config = self.ggml_config;
         let embed_config = super::graph_config::xasr_zipformer_encoder_embed_graph_config(config);
         validate_rows_len(
             &input.rows,
@@ -694,29 +599,11 @@ impl XasrZipformerEncoderGraph {
         })
     }
 
-    pub(crate) fn encode_from_embed_rows(
-        &self,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        if self.backend == XasrEncoderGraphBackend::GgmlCpuFullEncoder {
-            return self.encode_from_embed_rows_ggml_full(rows, frames, dim, valid_left_context);
-        }
-        let stack0 = self.encode_stack0_from_embed_rows(rows, frames, dim, valid_left_context)?;
-        self.encode_multiscale_tail_from_stack0_rows(
-            &stack0.rows,
-            stack0.frames,
-            stack0.dim,
-            valid_left_context,
-        )
-    }
-
     /// Stack0 slice from already-computed embed rows. `valid_left_context` is the
     /// original feature-frame span represented by this chunk; for the first
     /// 480ms X-ASR oracle chunk this is 61 while stack0 sees 24 embed frames.
-    pub(crate) fn encode_stack0_from_embed_rows(
+    #[cfg(test)]
+    fn encode_stack0_from_embed_rows(
         &self,
         rows: &[f32],
         frames: usize,
@@ -732,107 +619,21 @@ impl XasrZipformerEncoderGraph {
                 ),
             });
         }
-        let expected = frames
-            .checked_mul(dim)
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "stack0 input shape overflows".to_string(),
-            })?;
-        if rows.len() != expected {
-            return Err(XasrEncoderGraphError::Shape {
-                reason: format!(
-                    "stack0 input has {} values, expected {frames}x{dim}={expected}",
-                    rows.len()
-                ),
-            });
-        }
+        validate_rows_len(rows, frames, dim, "stack0 input")?;
         if valid_left_context == 0 {
             return Err(XasrEncoderGraphError::Shape {
                 reason: "stack0 valid_left_context must be > 0".to_string(),
             });
         }
 
-        match self.backend {
-            XasrEncoderGraphBackend::Reference => self.encode_stack0_from_embed_rows_reference(
-                stack,
-                rows,
-                frames,
-                dim,
-                valid_left_context,
-            ),
-            XasrEncoderGraphBackend::GgmlCpuStack0
-            | XasrEncoderGraphBackend::GgmlCpuFullEncoder => self
-                .encode_stack0_from_embed_rows_ggml(stack, rows, frames, dim, valid_left_context),
-        }
-    }
-
-    fn encode_stack0_from_embed_rows_reference(
-        &self,
-        stack: &XasrEncoderStackWeights,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        let mut state = rows.to_vec();
-        for (layer_index, layer) in stack.layers.iter().enumerate() {
-            let output = zipformer_layer_streaming_reference(
-                layer,
-                &state,
-                frames,
-                dim,
-                self.metadata.num_heads[0],
-                self.metadata.query_head_dims[0],
-                self.metadata.left_context_len[0],
-                valid_left_context,
-                XasrZipformerLayerReferenceCaches::default(),
-            )
-            .map_err(|reason| XasrEncoderGraphError::Reference {
-                stage: "stack0_layer",
-                reason: format!("layer {layer_index}: {reason}"),
-            })?;
-            state = output.rows;
-        }
-
-        Ok(XasrEncoderGraphOutput {
-            frames,
-            dim,
-            rows: state,
-        })
-    }
-
-    fn encode_stack0_from_embed_rows_ggml(
-        &self,
-        stack: &XasrEncoderStackWeights,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        let config = self
-            .ggml_config
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML stack0 backend requires a graph config".to_string(),
-            })?;
-        let mut runner_slot = self.ggml_runner.borrow_mut();
-        let mut arena_slot = self.weight_arena.borrow_mut();
-        if runner_slot.is_none() {
-            let runner = map_ggml_stage("stack0_runner_init", GgmlCpuGraphRunner::new(config))?;
-            *arena_slot = Some(map_ggml_stage(
-                "stack0_weight_arena_init",
-                build_xasr_weight_arena(&runner, &self.weights),
-            )?);
-            *runner_slot = Some(runner);
-        }
-        let runner = runner_slot
-            .as_mut()
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML stack0 runner cache was not initialized".to_string(),
-            })?;
-        let weight_arena = arena_slot
-            .as_ref()
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML stack0 weight arena was not initialized".to_string(),
-            })?;
+        let mut runner = map_ggml_stage(
+            "stack0_runner_init",
+            GgmlCpuGraphRunner::new(self.ggml_config),
+        )?;
+        let weight_arena = map_ggml_stage(
+            "stack0_weight_arena_init",
+            build_xasr_weight_arena(&runner, &self.weights),
+        )?;
         let stack_arena =
             weight_arena
                 .stacks
@@ -869,6 +670,7 @@ impl XasrZipformerEncoderGraph {
                     self.metadata.num_heads[0],
                     self.metadata.query_head_dims[0],
                     layer_arena,
+                    None,
                 ),
             )?;
             binding.set_inputs(&mut graph)?;
@@ -889,38 +691,15 @@ impl XasrZipformerEncoderGraph {
             binding.upload(&mut graph, layer, valid_left_context, None)?;
         }
 
-        let expected = frames
-            .checked_mul(dim)
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "stack0 output shape overflows".to_string(),
-            })?;
         let mut outputs = map_ggml_stage(
             "stack0_compute",
-            graph.compute_outputs_f32(&[(state, expected)]),
+            graph.compute_outputs_f32(&[(state, rows.len())]),
         )?;
         Ok(XasrEncoderGraphOutput {
             frames,
             dim,
             rows: outputs.remove(0),
         })
-    }
-
-    fn encode_from_embed_rows_ggml_full(
-        &self,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        self.encode_from_embed_rows_ggml_full_internal(
-            rows,
-            frames,
-            dim,
-            valid_left_context,
-            None,
-            false,
-        )
-        .map(|chunk| chunk.output)
     }
 
     fn encode_from_embed_rows_ggml_full_with_cache_capture(
@@ -930,25 +709,6 @@ impl XasrZipformerEncoderGraph {
         dim: usize,
         valid_left_context: usize,
         layer_caches: Option<&[XasrEncoderLayerCache]>,
-    ) -> Result<XasrEncoderChunkGraphOutput, XasrEncoderGraphError> {
-        self.encode_from_embed_rows_ggml_full_internal(
-            rows,
-            frames,
-            dim,
-            valid_left_context,
-            layer_caches,
-            true,
-        )
-    }
-
-    fn encode_from_embed_rows_ggml_full_internal(
-        &self,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-        layer_caches: Option<&[XasrEncoderLayerCache]>,
-        capture_caches: bool,
     ) -> Result<XasrEncoderChunkGraphOutput, XasrEncoderGraphError> {
         let stack0 = self.stack0()?;
         if dim != stack0.dim {
@@ -976,385 +736,13 @@ impl XasrZipformerEncoderGraph {
                 ),
             });
         }
-        if capture_caches {
-            return self.encode_from_embed_rows_ggml_full_reused(
-                rows,
-                frames,
-                dim,
-                valid_left_context,
-                layer_caches,
-            );
-        }
-
-        let config = self
-            .ggml_config
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML full encoder backend requires a graph config".to_string(),
-            })?;
-        let total_profile = xasr_encoder_profile_start();
-        let runner_profile = xasr_encoder_profile_start();
-        let mut runner_slot = self.ggml_runner.borrow_mut();
-        if runner_slot.is_none() {
-            *runner_slot = Some(map_ggml_stage(
-                "full_encoder_runner_init",
-                GgmlCpuGraphRunner::new(config),
-            )?);
-            xasr_encoder_profile_log(
-                "encoder_graph_runner_init",
-                runner_profile,
-                format_args!(
-                    "frames={frames} dim={dim} capture_caches={capture_caches} backend={:?}",
-                    config.backend
-                ),
-            );
-        } else {
-            xasr_encoder_profile_log(
-                "encoder_graph_runner_reuse",
-                runner_profile,
-                format_args!(
-                    "frames={frames} dim={dim} capture_caches={capture_caches} backend={:?}",
-                    config.backend
-                ),
-            );
-        }
-        let runner = runner_slot
-            .as_mut()
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML full encoder runner cache was not initialized".to_string(),
-            })?;
-        // This branch (capture_caches=false, no persistent session) is
-        // dev/incremental-construction scaffolding, not reachable from the
-        // production streaming path (which always requests capture_caches=true
-        // and returns above via `encode_from_embed_rows_ggml_full_reused`), so
-        // a request-scoped arena here is sufficient: it satisfies the same
-        // WEIGHTS-usage residency contract as the layer binding now requires,
-        // without wiring this rarely-used path into `self.weight_arena`.
-        let weight_arena = map_ggml_stage(
-            "full_encoder_dev_weight_arena_init",
-            build_xasr_weight_arena(runner, &self.weights),
-        )?;
-        let build_profile = xasr_encoder_profile_start();
-        let mut graph = runner.start_graph();
-        let input = map_ggml_stage(
-            "full_encoder_input_alloc",
-            graph.new_tensor_2d_f32(dim, frames, "xasr_full_input"),
-        )?;
-        map_ggml_stage("full_encoder_set_input", graph.set_input(input))?;
-
-        let mut state = input;
-        let mut trunk_frames = frames;
-        let mut trunk_dim = dim;
-        let mut stack3_tail = None;
-        let mut stack4_tail = None;
-        let layer_count = self.metadata.total_encoder_layers();
-        let mut layer_uploads = Vec::with_capacity(layer_count);
-        let mut downsample_uploads = Vec::with_capacity(self.metadata.num_stacks);
-        let mut out_combiner_uploads = Vec::with_capacity(self.metadata.num_stacks);
-        let mut cache_index = 0usize;
-
-        for stack_index in 0..self.metadata.num_stacks {
-            let stack = self.weights.stacks.get(stack_index).ok_or_else(|| {
-                XasrEncoderGraphError::Shape {
-                    reason: format!("encoder weights missing stack{stack_index}"),
-                }
-            })?;
-            let factor = stack.downsampling_factor;
-            if factor == 0 {
-                return Err(XasrEncoderGraphError::Shape {
-                    reason: format!("stack{stack_index} downsampling factor must be > 0"),
-                });
-            }
-            let (mut branch_rows, branch_frames, branch_valid_left_context, padded_rows) =
-                if stack_index == 0 {
-                    if factor != 1 {
-                        return Err(XasrEncoderGraphError::Shape {
-                            reason: format!("stack0 contract drift: downsampling_factor={factor}"),
-                        });
-                    }
-                    (state, trunk_frames, valid_left_context, None)
-                } else {
-                    let downsample_bias = stack.downsample_bias.as_ref().ok_or_else(|| {
-                        XasrEncoderGraphError::Shape {
-                            reason: format!("stack{stack_index} missing downsample bias"),
-                        }
-                    })?;
-                    let binding = map_ggml_stage(
-                        "full_encoder_downsample_alloc",
-                        XasrDownsampleGraphBinding::new(
-                            &mut graph,
-                            trunk_frames,
-                            trunk_dim,
-                            stack.dim,
-                            factor,
-                        ),
-                    )?;
-                    binding.set_inputs(&mut graph)?;
-                    let downsample = map_ggml_stage(
-                        "full_encoder_downsample_graph",
-                        apply_downsample_graph(
-                            &graph,
-                            state,
-                            downsample_bias,
-                            binding.tensors,
-                            binding.shape,
-                        ),
-                    )?;
-                    downsample_uploads.push(binding);
-                    (
-                        downsample.rows,
-                        downsample.frames,
-                        valid_left_context.div_ceil(factor),
-                        Some(downsample.padded_rows),
-                    )
-                };
-
-            for (layer_index, layer) in stack.layers.iter().enumerate() {
-                let layer_arena = weight_arena
-                    .stacks
-                    .get(stack_index)
-                    .and_then(|stack_arena| stack_arena.layers.get(layer_index))
-                    .ok_or_else(|| XasrEncoderGraphError::Shape {
-                        reason: format!(
-                            "weight arena missing stack{stack_index} layer{layer_index}"
-                        ),
-                    })?;
-                let binding = map_ggml_stage(
-                    "full_encoder_layer_alloc",
-                    XasrZipformerLayerGraphBinding::new(
-                        &mut graph,
-                        layer,
-                        stack.dim,
-                        branch_frames,
-                        self.metadata.left_context_len[stack_index],
-                        self.metadata.num_heads[stack_index],
-                        self.metadata.query_head_dims[stack_index],
-                        layer_arena,
-                    ),
-                )?;
-                binding.set_inputs(&mut graph)?;
-                let output = map_ggml_stage(
-                    "full_encoder_layer_graph",
-                    apply_zipformer_layer_graph(
-                        &graph,
-                        branch_rows,
-                        binding.tensors(),
-                        binding.shape(),
-                    ),
-                )?;
-                branch_rows = output.rows;
-                layer_uploads.push(XasrZipformerLayerGraphUpload {
-                    cache_index,
-                    stack_index,
-                    layer_index,
-                    valid_left_context: branch_valid_left_context,
-                    binding,
-                    output,
-                });
-                cache_index += 1;
-            }
-
-            if let Some(padded_rows) = padded_rows {
-                let padded_frames = branch_frames.checked_mul(factor).ok_or_else(|| {
-                    XasrEncoderGraphError::Shape {
-                        reason: format!("stack{stack_index} padded frame count overflows"),
-                    }
-                })?;
-                let upsample = map_ggml_stage(
-                    "full_encoder_upsample_graph",
-                    apply_upsample_graph(
-                        &graph,
-                        branch_rows,
-                        XasrUpsampleGraphShape {
-                            frames: branch_frames,
-                            dim: stack.dim,
-                            factor,
-                            target_frames: padded_frames,
-                        },
-                    ),
-                )?;
-                let scale = map_ggml_stage(
-                    "full_encoder_out_combiner_alloc",
-                    graph.new_tensor_1d_f32(stack.dim, "xasr_out_combiner_scale"),
-                )?;
-                map_ggml_stage(
-                    "full_encoder_out_combiner_set_input",
-                    graph.set_input(scale),
-                )?;
-                state = map_ggml_stage(
-                    "full_encoder_out_combiner_graph",
-                    apply_bypass_graph(&graph, padded_rows, upsample, scale),
-                )?;
-                out_combiner_uploads.push(XasrOutCombinerGraphUpload { stack_index, scale });
-                trunk_frames = padded_frames;
-                trunk_dim = stack.dim;
-                if stack_index == 3 {
-                    stack3_tail = Some(map_ggml_stage(
-                        "full_encoder_stack3_tail_graph",
-                        slice_frame_rows_graph(&graph, state, trunk_frames, trunk_dim, 512, 768),
-                    )?);
-                } else if stack_index == 4 {
-                    stack4_tail = Some(map_ggml_stage(
-                        "full_encoder_stack4_tail_graph",
-                        slice_frame_rows_graph(&graph, state, trunk_frames, trunk_dim, 256, 512),
-                    )?);
-                }
-            } else {
-                state = branch_rows;
-                trunk_frames = branch_frames;
-                trunk_dim = stack.dim;
-            }
-        }
-
-        let output_dim = self.metadata.encoder_output_dim();
-        if output_dim == 768 && trunk_dim == 256 {
-            let stack4_tail = stack4_tail.ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "full encoder final concat missing stack4 tail".to_string(),
-            })?;
-            let stack3_tail = stack3_tail.ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "full encoder final concat missing stack3 tail".to_string(),
-            })?;
-            state = map_ggml_stage(
-                "full_encoder_final_concat_stack4",
-                graph.concat(state, stack4_tail, 0),
-            )?;
-            state = map_ggml_stage(
-                "full_encoder_final_concat_stack3",
-                graph.concat(state, stack3_tail, 0),
-            )?;
-            trunk_dim = output_dim;
-        }
-
-        let output_factor = self.weights.downsample_output_bias.len();
-        let output_downsample = map_ggml_stage(
-            "full_encoder_output_downsample_alloc",
-            XasrDownsampleGraphBinding::new(
-                &mut graph,
-                trunk_frames,
-                trunk_dim,
-                output_dim,
-                output_factor,
-            ),
-        )?;
-        output_downsample.set_inputs(&mut graph)?;
-        let output = map_ggml_stage(
-            "full_encoder_output_downsample_graph",
-            apply_downsample_graph(
-                &graph,
-                state,
-                &self.weights.downsample_output_bias,
-                output_downsample.tensors,
-                output_downsample.shape,
-            ),
-        )?;
-        downsample_uploads.push(output_downsample);
-
-        map_ggml_stage("full_encoder_set_output", graph.set_output(output.rows))?;
-        map_ggml_stage(
-            "full_encoder_upload_input",
-            graph.set_f32_slice(input, rows, "xasr_full_input"),
-        )?;
-        for upload in &downsample_uploads {
-            upload.upload(&mut graph)?;
-        }
-        for upload in &layer_uploads {
-            let layer = &self.weights.stacks[upload.stack_index].layers[upload.layer_index];
-            let caches = layer_caches.and_then(|caches| caches.get(upload.cache_index));
-            upload
-                .binding
-                .upload(&mut graph, layer, upload.valid_left_context, caches)?;
-        }
-        for upload in &out_combiner_uploads {
-            let scale = self.weights.stacks[upload.stack_index]
-                .out_combiner_bypass_scale
-                .as_ref()
-                .ok_or_else(|| XasrEncoderGraphError::Shape {
-                    reason: format!(
-                        "stack{} missing out_combiner bypass scale",
-                        upload.stack_index
-                    ),
-                })?;
-            upload_f32(&mut graph, upload.scale, scale, "xasr_out_combiner_scale")?;
-        }
-
-        let expected =
-            output
-                .frames
-                .checked_mul(output.dim)
-                .ok_or_else(|| XasrEncoderGraphError::Shape {
-                    reason: "full encoder output shape overflows".to_string(),
-                })?;
-        let mut output_specs = vec![(output.rows, expected)];
-        if capture_caches {
-            for upload in &layer_uploads {
-                let lengths = layer_cache_lengths(upload.binding.shape())?;
-                output_specs.extend_from_slice(&[
-                    (upload.output.new_cached_key, lengths.cached_key),
-                    (
-                        upload.output.new_cached_nonlin_attention,
-                        lengths.cached_nonlin_attention,
-                    ),
-                    (upload.output.new_cached_val1, lengths.cached_val1),
-                    (upload.output.new_cached_val2, lengths.cached_val2),
-                    (upload.output.new_cached_conv1, lengths.cached_conv1),
-                    (upload.output.new_cached_conv2, lengths.cached_conv2),
-                ]);
-            }
-        }
-        xasr_encoder_profile_log(
-            "encoder_graph_build",
-            build_profile,
-            format_args!(
-                "frames={frames} output_frames={} output_specs={} layers={}",
-                output.frames,
-                output_specs.len(),
-                layer_uploads.len()
-            ),
-        );
-        let compute_profile = xasr_encoder_profile_start();
-        let mut outputs = map_ggml_stage(
-            "full_encoder_compute",
-            graph.compute_outputs_f32(&output_specs),
-        )?;
-        xasr_encoder_profile_log(
-            "encoder_graph_compute",
-            compute_profile,
-            format_args!(
-                "frames={frames} output_frames={} output_specs={}",
-                output.frames,
-                output_specs.len()
-            ),
-        );
-        let rows = outputs.remove(0);
-        let mut new_layer_caches = Vec::new();
-        if capture_caches {
-            new_layer_caches.reserve(layer_uploads.len());
-            for _ in &layer_uploads {
-                new_layer_caches.push(XasrEncoderLayerCache {
-                    cached_key: outputs.remove(0),
-                    cached_nonlin_attention: outputs.remove(0),
-                    cached_val1: outputs.remove(0),
-                    cached_val2: outputs.remove(0),
-                    cached_conv1: outputs.remove(0),
-                    cached_conv2: outputs.remove(0),
-                });
-            }
-        }
-        xasr_encoder_profile_log(
-            "encoder_graph_total",
-            total_profile,
-            format_args!(
-                "frames={frames} output_frames={} capture_caches={capture_caches}",
-                output.frames
-            ),
-        );
-        Ok(XasrEncoderChunkGraphOutput {
-            output: XasrEncoderGraphOutput {
-                frames: output.frames,
-                dim: output.dim,
-                rows,
-            },
-            layer_caches: new_layer_caches,
-        })
+        self.encode_from_embed_rows_ggml_full_reused(
+            rows,
+            frames,
+            dim,
+            valid_left_context,
+            layer_caches,
+        )
     }
 
     fn build_device_encoder_session(
@@ -1368,11 +756,7 @@ impl XasrZipformerEncoderGraph {
         dim: usize,
         valid_left_context: usize,
     ) -> Result<XasrDeviceFullEncoderSession, XasrEncoderGraphError> {
-        let config = self
-            .ggml_config
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML device encoder backend requires a graph config".to_string(),
-            })?;
+        let config = self.ggml_config;
         if config.use_scheduler || !matches!(config.backend, GgmlCpuGraphBackend::Gpu) {
             return Err(XasrEncoderGraphError::Shape {
                 reason: "xasr resident encoder caches require a direct GPU backend".to_string(),
@@ -1441,11 +825,7 @@ impl XasrZipformerEncoderGraph {
         hop: u64,
         new_generation: bool,
     ) -> Result<XasrEncoderChunkGraphOutput, XasrEncoderGraphError> {
-        let config = self
-            .ggml_config
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML device encoder backend requires a graph config".to_string(),
-            })?;
+        let config = self.ggml_config;
         if config.use_scheduler || !matches!(config.backend, GgmlCpuGraphBackend::Gpu) {
             return Err(XasrEncoderGraphError::Shape {
                 reason: "xasr resident encoder caches require a direct GPU backend".to_string(),
@@ -1673,11 +1053,7 @@ impl XasrZipformerEncoderGraph {
         valid_left_context: usize,
         layer_caches: Option<&[XasrEncoderLayerCache]>,
     ) -> Result<XasrEncoderChunkGraphOutput, XasrEncoderGraphError> {
-        let config = self
-            .ggml_config
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "GGML full encoder backend requires a graph config".to_string(),
-            })?;
+        let config = self.ggml_config;
         let total_profile = xasr_encoder_profile_start();
         {
             let mut reuse_slot = self.full_encoder_reuse.borrow_mut();
@@ -1756,7 +1132,7 @@ impl XasrZipformerEncoderGraph {
                     weight_arena,
                     None,
                 )?;
-                let output_specs = full_encoder_output_specs(&plan, true)?;
+                let output_specs = full_encoder_output_specs(&plan)?;
                 // Build the forward cgraph and allocate the backend buffer ONCE here.
                 // This flips the builder onto its prepared-graph fast path, so every
                 // later compute_outputs_f32 skips build_forward_graph (which would
@@ -2013,7 +1389,7 @@ impl XasrZipformerEncoderGraph {
                     .map(XasrDeviceLayerCacheTensors::as_graph_tensors);
                 let binding = map_ggml_stage(
                     "full_encoder_layer_alloc",
-                    XasrZipformerLayerGraphBinding::new_with_resident_cache(
+                    XasrZipformerLayerGraphBinding::new(
                         graph,
                         layer,
                         stack.dim,
@@ -2181,160 +1557,6 @@ impl XasrZipformerEncoderGraph {
         }
         Ok(stack)
     }
-
-    fn encode_multiscale_tail_from_stack0_rows(
-        &self,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        validate_rows_len(rows, frames, dim, "stack0 output")?;
-        let mut trunk_rows = rows.to_vec();
-        let mut trunk_frames = frames;
-        let mut trunk_dim = dim;
-        let mut stack3_tail = None;
-        let mut stack4_tail = None;
-
-        for stack_index in 1..self.metadata.num_stacks {
-            let stack = self.weights.stacks.get(stack_index).ok_or_else(|| {
-                XasrEncoderGraphError::Shape {
-                    reason: format!("encoder weights missing stack{stack_index}"),
-                }
-            })?;
-            let factor = stack.downsampling_factor;
-            if factor == 0 {
-                return Err(XasrEncoderGraphError::Shape {
-                    reason: format!("stack{stack_index} downsampling factor must be > 0"),
-                });
-            }
-            let downsample_bias =
-                stack
-                    .downsample_bias
-                    .as_ref()
-                    .ok_or_else(|| XasrEncoderGraphError::Shape {
-                        reason: format!("stack{stack_index} missing downsample bias"),
-                    })?;
-            let downsample = downsample_streaming_reference(
-                &trunk_rows,
-                trunk_frames,
-                trunk_dim,
-                stack.dim,
-                downsample_bias,
-            )
-            .map_err(|reason| XasrEncoderGraphError::Reference {
-                stage: "stack_downsample",
-                reason: format!("stack{stack_index}: {reason}"),
-            })?;
-
-            let mut branch_rows = downsample.rows;
-            let branch_frames = downsample.frames;
-            let branch_valid_left_context = valid_left_context.div_ceil(factor);
-            for (layer_index, layer) in stack.layers.iter().enumerate() {
-                let output = zipformer_layer_streaming_reference(
-                    layer,
-                    &branch_rows,
-                    branch_frames,
-                    stack.dim,
-                    self.metadata.num_heads[stack_index],
-                    self.metadata.query_head_dims[stack_index],
-                    self.metadata.left_context_len[stack_index],
-                    branch_valid_left_context,
-                    XasrZipformerLayerReferenceCaches::default(),
-                )
-                .map_err(|reason| XasrEncoderGraphError::Reference {
-                    stage: "stack_layer",
-                    reason: format!("stack{stack_index}.layer{layer_index}: {reason}"),
-                })?;
-                branch_rows = output.rows;
-            }
-
-            let padded_frames = downsample
-                .padded_rows
-                .len()
-                .checked_div(stack.dim)
-                .ok_or_else(|| XasrEncoderGraphError::Shape {
-                    reason: format!("stack{stack_index} padded frame count is invalid"),
-                })?;
-            let upsample = upsample_streaming_reference(
-                &branch_rows,
-                branch_frames,
-                stack.dim,
-                factor,
-                padded_frames,
-            )
-            .map_err(|reason| XasrEncoderGraphError::Reference {
-                stage: "stack_upsample",
-                reason: format!("stack{stack_index}: {reason}"),
-            })?;
-            let out_combiner = stack.out_combiner_bypass_scale.as_ref().ok_or_else(|| {
-                XasrEncoderGraphError::Shape {
-                    reason: format!("stack{stack_index} missing out_combiner bypass scale"),
-                }
-            })?;
-            trunk_rows = bypass_reference(
-                &downsample.padded_rows,
-                &upsample,
-                out_combiner,
-                padded_frames,
-                stack.dim,
-            )
-            .map_err(|reason| XasrEncoderGraphError::Reference {
-                stage: "stack_out_combiner",
-                reason: format!("stack{stack_index}: {reason}"),
-            })?;
-            trunk_frames = padded_frames;
-            trunk_dim = stack.dim;
-            if stack_index == 3 {
-                stack3_tail = Some(slice_frame_rows_reference(
-                    &trunk_rows,
-                    trunk_frames,
-                    trunk_dim,
-                    512,
-                    768,
-                )?);
-            } else if stack_index == 4 {
-                stack4_tail = Some(slice_frame_rows_reference(
-                    &trunk_rows,
-                    trunk_frames,
-                    trunk_dim,
-                    256,
-                    512,
-                )?);
-            }
-        }
-
-        let output_dim = self.metadata.encoder_output_dim();
-        if output_dim == 768 && trunk_dim == 256 {
-            let stack4_tail = stack4_tail.ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "full encoder final concat missing stack4 tail".to_string(),
-            })?;
-            let stack3_tail = stack3_tail.ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "full encoder final concat missing stack3 tail".to_string(),
-            })?;
-            trunk_rows = concat_frame_rows_reference(
-                trunk_frames,
-                &[(&trunk_rows, 256), (&stack4_tail, 256), (&stack3_tail, 256)],
-            )?;
-            trunk_dim = output_dim;
-        }
-        let output = downsample_streaming_reference(
-            &trunk_rows,
-            trunk_frames,
-            trunk_dim,
-            output_dim,
-            &self.weights.downsample_output_bias,
-        )
-        .map_err(|reason| XasrEncoderGraphError::Reference {
-            stage: "downsample_output",
-            reason,
-        })?;
-        Ok(XasrEncoderGraphOutput {
-            frames: output.frames,
-            dim: output.dim,
-            rows: output.rows,
-        })
-    }
 }
 
 fn validate_metadata_and_weights(
@@ -2398,29 +1620,6 @@ fn validate_metadata_and_weights(
     Ok(())
 }
 
-fn slice_frame_rows_reference(
-    rows: &[f32],
-    frames: usize,
-    dim: usize,
-    start: usize,
-    end: usize,
-) -> Result<Vec<f32>, XasrEncoderGraphError> {
-    validate_rows_len(rows, frames, dim, "slice input")?;
-    if start > end || end > dim {
-        return Err(XasrEncoderGraphError::Shape {
-            reason: format!("slice range {start}..{end} exceeds dim {dim}"),
-        });
-    }
-    let out_dim = end - start;
-    let mut output = vec![0.0_f32; frames * out_dim];
-    for frame in 0..frames {
-        let src = frame * dim + start;
-        let dst = frame * out_dim;
-        output[dst..dst + out_dim].copy_from_slice(&rows[src..src + out_dim]);
-    }
-    Ok(output)
-}
-
 fn slice_frame_rows_graph<'a>(
     graph: &GgmlCpuGraphBuilder<'a>,
     rows: GgmlCpuTensor<'a>,
@@ -2454,38 +1653,6 @@ fn slice_frame_rows_graph<'a>(
     graph.cont(sliced)
 }
 
-fn concat_frame_rows_reference(
-    frames: usize,
-    parts: &[(&[f32], usize)],
-) -> Result<Vec<f32>, XasrEncoderGraphError> {
-    let total_dim = parts
-        .iter()
-        .try_fold(0usize, |acc, (_, dim)| acc.checked_add(*dim))
-        .ok_or_else(|| XasrEncoderGraphError::Shape {
-            reason: "concat output dim overflows".to_string(),
-        })?;
-    let mut output = vec![
-        0.0_f32;
-        frames.checked_mul(total_dim).ok_or_else(|| {
-            XasrEncoderGraphError::Shape {
-                reason: "concat output length overflows".to_string(),
-            }
-        })?
-    ];
-    for (rows, dim) in parts {
-        validate_rows_len(rows, frames, *dim, "concat input")?;
-    }
-    for frame in 0..frames {
-        let mut dst = frame * total_dim;
-        for (rows, dim) in parts {
-            let src = frame * *dim;
-            output[dst..dst + *dim].copy_from_slice(&rows[src..src + *dim]);
-            dst += *dim;
-        }
-    }
-    Ok(output)
-}
-
 fn validate_rows_len(
     rows: &[f32],
     frames: usize,
@@ -2510,7 +1677,6 @@ fn validate_rows_len(
 
 fn full_encoder_output_specs<'a>(
     plan: &XasrFullEncoderGraphPlan<'a>,
-    capture_caches: bool,
 ) -> Result<Vec<(GgmlCpuTensor<'a>, usize)>, XasrEncoderGraphError> {
     let expected = plan
         .output
@@ -2519,34 +1685,29 @@ fn full_encoder_output_specs<'a>(
         .ok_or_else(|| XasrEncoderGraphError::Shape {
             reason: "full encoder output shape overflows".to_string(),
         })?;
-    let capacity = if capture_caches {
-        plan.layer_uploads
-            .len()
-            .checked_mul(6)
-            .and_then(|count| count.checked_add(1))
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "full encoder output-spec count overflowed".to_string(),
-            })?
-    } else {
-        1
-    };
+    let capacity = plan
+        .layer_uploads
+        .len()
+        .checked_mul(6)
+        .and_then(|count| count.checked_add(1))
+        .ok_or_else(|| XasrEncoderGraphError::Shape {
+            reason: "full encoder output-spec count overflowed".to_string(),
+        })?;
     let mut output_specs = Vec::with_capacity(capacity);
     output_specs.push((plan.output.rows, expected));
-    if capture_caches {
-        for upload in &plan.layer_uploads {
-            let lengths = layer_cache_lengths(upload.binding.shape())?;
-            output_specs.extend_from_slice(&[
-                (upload.output.new_cached_key, lengths.cached_key),
-                (
-                    upload.output.new_cached_nonlin_attention,
-                    lengths.cached_nonlin_attention,
-                ),
-                (upload.output.new_cached_val1, lengths.cached_val1),
-                (upload.output.new_cached_val2, lengths.cached_val2),
-                (upload.output.new_cached_conv1, lengths.cached_conv1),
-                (upload.output.new_cached_conv2, lengths.cached_conv2),
-            ]);
-        }
+    for upload in &plan.layer_uploads {
+        let lengths = layer_cache_lengths(upload.binding.shape())?;
+        output_specs.extend_from_slice(&[
+            (upload.output.new_cached_key, lengths.cached_key),
+            (
+                upload.output.new_cached_nonlin_attention,
+                lengths.cached_nonlin_attention,
+            ),
+            (upload.output.new_cached_val1, lengths.cached_val1),
+            (upload.output.new_cached_val2, lengths.cached_val2),
+            (upload.output.new_cached_conv1, lengths.cached_conv1),
+            (upload.output.new_cached_conv2, lengths.cached_conv2),
+        ]);
     }
     Ok(output_specs)
 }
@@ -3740,31 +2901,8 @@ fn zero_device_layer_cache_tensors(
 }
 
 impl<'a> XasrZipformerLayerGraphBinding<'a> {
-    fn new(
-        graph: &mut GgmlCpuGraphBuilder<'a>,
-        layer: &XasrEncoderLayerWeights,
-        dim: usize,
-        frames: usize,
-        left_context_len: usize,
-        num_heads: usize,
-        query_head_dim: usize,
-        weight_arena: &XasrLayerWeightArenaTensors,
-    ) -> Result<Self, GgmlCpuGraphError> {
-        Self::new_with_resident_cache(
-            graph,
-            layer,
-            dim,
-            frames,
-            left_context_len,
-            num_heads,
-            query_head_dim,
-            weight_arena,
-            None,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
-    fn new_with_resident_cache(
+    fn new(
         graph: &mut GgmlCpuGraphBuilder<'a>,
         layer: &XasrEncoderLayerWeights,
         dim: usize,
@@ -4742,12 +3880,7 @@ fn attention_mask_values_for_graph(
 ) -> Result<Vec<f32>, XasrEncoderGraphError> {
     let key_padding_mask = streaming_key_padding_mask(left_context_len, frames, valid_left_context)
         .map_err(|reason| XasrEncoderGraphError::Shape { reason })?;
-    let k_len =
-        left_context_len
-            .checked_add(frames)
-            .ok_or_else(|| XasrEncoderGraphError::Shape {
-                reason: "xasr stack0 key length overflows".to_string(),
-            })?;
+    let k_len = key_padding_mask.len();
     let mut mask_values = vec![
         0.0_f32;
         frames.checked_mul(k_len).ok_or_else(|| {
@@ -6563,8 +5696,7 @@ mod tests {
         convolution_module_streaming_reference, downsample_streaming_reference,
         encode_embed_reference, feed_forward_reference, nonlin_attention_streaming_reference,
         self_attention_streaming_reference, self_attention_weights_streaming_reference,
-        streaming_key_padding_mask, upsample_streaming_reference,
-        zipformer_layer_streaming_reference,
+        upsample_streaming_reference, zipformer_layer_streaming_reference,
     };
     use crate::models::xasr_zipformer::encoder_weights::{
         XasrConv2dWeights, XasrConvolutionModuleWeights, XasrEncoderEmbedWeights,
@@ -6675,15 +5807,19 @@ mod tests {
     }
 
     #[test]
-    fn new_reference_rejects_missing_stack0() {
+    fn full_encoder_rejects_missing_stack0() {
         let weights = XasrEncoderWeights {
             embed: dummy_embed(),
             stacks: Vec::new(),
             downsample_output_bias: vec![0.0, 0.0],
         };
 
-        let error = XasrZipformerEncoderGraph::new_reference(metadata(), weights)
-            .expect_err("missing stack0 must fail");
+        let error = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(
+            metadata(),
+            weights,
+            GgmlCpuGraphConfig::conservative_default(),
+        )
+        .expect_err("missing stack0 must fail");
 
         assert!(error.to_string().contains("weights include 0 stack"));
     }
@@ -8729,6 +7865,8 @@ mod tests {
         let metadata = read_gguf_metadata(&pack).expect("metadata");
         let metadata = parse_xasr_zipformer_execution_metadata(&metadata).expect("metadata parse");
         let mut weights = load_xasr_encoder_weights(&reader, &metadata).expect("weights");
+        weights.stacks.truncate(1);
+        weights.stacks[0].layers.truncate(1);
         dequantize_encoder_linears_for_reference(&reader, &mut weights);
         let layer = &weights.stacks[0].layers[0];
         let frames = 24;
@@ -8737,26 +7875,6 @@ mod tests {
         let valid_left_context_len = 61;
         let num_heads = metadata.num_heads[0];
         let query_head_dim = metadata.query_head_dims[0];
-        let query_dim = num_heads * query_head_dim;
-        let k_len = left_context_len + frames;
-        let attn = &layer.self_attn_weights;
-        let pos_dim = attn.linear_pos.input_dim;
-        let pos_output_dim = attn.linear_pos.output_dim;
-        let rel_len = left_context_len + 2 * frames - 1;
-        let nonlin = &layer.nonlin_attention;
-        let nonlin_hidden_dim = nonlin.out_proj.weight.input_dim;
-        let self1 = &layer.self_attn1;
-        let self1_value_dim = self1.in_proj.weight.output_dim;
-        let self2 = &layer.self_attn2;
-        let self2_value_dim = self2.in_proj.weight.output_dim;
-        let conv1 = &layer.conv_module1;
-        let conv1_causal_kernel = conv1.depthwise_causal_conv.weight.dims[0];
-        let conv1_chunk_kernel = conv1.depthwise_chunkwise_conv.weight.dims[0];
-        let conv1_cache_len = conv1_chunk_kernel / 2;
-        let conv2 = &layer.conv_module2;
-        let conv2_causal_kernel = conv2.depthwise_causal_conv.weight.dims[0];
-        let conv2_chunk_kernel = conv2.depthwise_chunkwise_conv.weight.dims[0];
-        let conv2_cache_len = conv2_chunk_kernel / 2;
         assert_eq!(input_values.len(), frames * dim);
 
         let reference = zipformer_layer_streaming_reference(
@@ -8768,789 +7886,60 @@ mod tests {
             query_head_dim,
             left_context_len,
             valid_left_context_len,
-            XasrZipformerLayerReferenceCaches {
-                cached_key: None,
-                cached_nonlin_attention: None,
-                cached_val1: None,
-                cached_val2: None,
-                cached_conv1: None,
-                cached_conv2: None,
-            },
+            XasrZipformerLayerReferenceCaches::default(),
         )
         .expect("zipformer layer reference");
         assert_eq!(reference.rows.len(), frames * dim);
-
-        let key_padding_mask =
-            streaming_key_padding_mask(left_context_len, frames, valid_left_context_len)
-                .expect("key padding mask");
-        let attn_cache_values = vec![0.0_f32; left_context_len * query_dim];
-        let nonlin_cache_values = vec![0.0_f32; left_context_len * nonlin_hidden_dim];
-        let self1_cache_values = vec![0.0_f32; left_context_len * self1_value_dim];
-        let self2_cache_values = vec![0.0_f32; left_context_len * self2_value_dim];
-        let conv1_cache_values = vec![0.0_f32; dim * conv1_cache_len];
-        let conv2_cache_values = vec![0.0_f32; dim * conv2_cache_len];
-        let pos_embedding_values =
-            compact_relative_positional_encoding_for_test(frames, left_context_len, pos_dim);
-        let mut mask_values = vec![0.0_f32; frames * k_len];
-        for target in 0..frames {
-            for source in 0..k_len {
-                if key_padding_mask[source] {
-                    mask_values[target * k_len + source] = -1000.0;
-                }
-            }
-        }
-        let mut conv1_chunk_scale_values = vec![0.0_f32; dim * frames];
-        let mut conv2_chunk_scale_values = vec![0.0_f32; dim * frames];
-        for c in 0..dim {
-            for t in 0..frames {
-                conv1_chunk_scale_values[c * frames + t] =
-                    chunkwise_conv_scale_for_test(conv1, c, t, frames).expect("conv1 scale");
-                conv2_chunk_scale_values[c * frames + t] =
-                    chunkwise_conv_scale_for_test(conv2, c, t, frames).expect("conv2 scale");
-            }
-        }
 
         let mut config = GgmlCpuGraphConfig::conservative_default();
         config.context_bytes = 64 * 1024 * 1024;
         config.graph_size = crate::models::xasr_zipformer::graph_config::FULL_ENCODER_GRAPH_SIZE;
         let mut runner =
             GgmlCpuGraphRunner::new(config).expect("cpu graph runner should initialize");
+        let arena = build_xasr_weight_arena(&runner, &weights).expect("layer weight arena");
         let mut graph = runner.start_graph();
         let input = graph
             .new_tensor_2d_f32(dim, frames, "layer_input")
             .expect("input allocation should succeed");
-        let ff1_in_w = graph
-            .new_tensor_2d_f32(
-                layer.feed_forward1.in_proj.weight.input_dim,
-                layer.feed_forward1.in_proj.weight.output_dim,
-                "layer_ff1_in_w",
-            )
-            .expect("ff1 in weight allocation should succeed");
-        let ff1_in_b = graph
-            .new_tensor_1d_f32(layer.feed_forward1.in_proj.bias.len(), "layer_ff1_in_b")
-            .expect("ff1 in bias allocation should succeed");
-        let ff1_out_w = graph
-            .new_tensor_2d_f32(
-                layer.feed_forward1.out_proj.weight.input_dim,
-                layer.feed_forward1.out_proj.weight.output_dim,
-                "layer_ff1_out_w",
-            )
-            .expect("ff1 out weight allocation should succeed");
-        let ff1_out_b = graph
-            .new_tensor_1d_f32(layer.feed_forward1.out_proj.bias.len(), "layer_ff1_out_b")
-            .expect("ff1 out bias allocation should succeed");
-        let attn_cache = graph
-            .new_tensor_2d_f32(query_dim, left_context_len, "layer_attn_cache")
-            .expect("attention cache allocation should succeed");
-        let attn_mask = graph
-            .new_tensor_2d_f32(k_len, frames, "layer_attn_mask")
-            .expect("attention mask allocation should succeed");
-        let attn_pos = graph
-            .new_tensor_2d_f32(pos_dim, rel_len, "layer_attn_pos")
-            .expect("attention position allocation should succeed");
-        let attn_in_w = graph
-            .new_tensor_2d_f32(
-                attn.in_proj.weight.input_dim,
-                attn.in_proj.weight.output_dim,
-                "layer_attn_in_w",
-            )
-            .expect("attention in weight allocation should succeed");
-        let attn_in_b = graph
-            .new_tensor_1d_f32(attn.in_proj.bias.len(), "layer_attn_in_b")
-            .expect("attention in bias allocation should succeed");
-        let attn_pos_w = graph
-            .new_tensor_2d_f32(
-                attn.linear_pos.input_dim,
-                attn.linear_pos.output_dim,
-                "layer_attn_pos_w",
-            )
-            .expect("attention pos weight allocation should succeed");
-        let nonlin_cache = graph
-            .new_tensor_2d_f32(nonlin_hidden_dim, left_context_len, "layer_nonlin_cache")
-            .expect("nonlin cache allocation should succeed");
-        let nonlin_in_w = graph
-            .new_tensor_2d_f32(
-                nonlin.in_proj.weight.input_dim,
-                nonlin.in_proj.weight.output_dim,
-                "layer_nonlin_in_w",
-            )
-            .expect("nonlin in weight allocation should succeed");
-        let nonlin_in_b = graph
-            .new_tensor_1d_f32(nonlin.in_proj.bias.len(), "layer_nonlin_in_b")
-            .expect("nonlin in bias allocation should succeed");
-        let nonlin_out_w = graph
-            .new_tensor_2d_f32(
-                nonlin.out_proj.weight.input_dim,
-                nonlin.out_proj.weight.output_dim,
-                "layer_nonlin_out_w",
-            )
-            .expect("nonlin out weight allocation should succeed");
-        let nonlin_out_b = graph
-            .new_tensor_1d_f32(nonlin.out_proj.bias.len(), "layer_nonlin_out_b")
-            .expect("nonlin out bias allocation should succeed");
-        let self1_cache = graph
-            .new_tensor_2d_f32(self1_value_dim, left_context_len, "layer_self1_cache")
-            .expect("self1 cache allocation should succeed");
-        let self1_in_w = graph
-            .new_tensor_2d_f32(
-                self1.in_proj.weight.input_dim,
-                self1.in_proj.weight.output_dim,
-                "layer_self1_in_w",
-            )
-            .expect("self1 in weight allocation should succeed");
-        let self1_in_b = graph
-            .new_tensor_1d_f32(self1.in_proj.bias.len(), "layer_self1_in_b")
-            .expect("self1 in bias allocation should succeed");
-        let self1_out_w = graph
-            .new_tensor_2d_f32(
-                self1.out_proj.weight.input_dim,
-                self1.out_proj.weight.output_dim,
-                "layer_self1_out_w",
-            )
-            .expect("self1 out weight allocation should succeed");
-        let self1_out_b = graph
-            .new_tensor_1d_f32(self1.out_proj.bias.len(), "layer_self1_out_b")
-            .expect("self1 out bias allocation should succeed");
-        let conv1_cache = graph
-            .new_tensor_2d_f32(conv1_cache_len, dim, "layer_conv1_cache")
-            .expect("conv1 cache allocation should succeed");
-        let conv1_in_w = graph
-            .new_tensor_2d_f32(
-                conv1.in_proj.weight.input_dim,
-                conv1.in_proj.weight.output_dim,
-                "layer_conv1_in_w",
-            )
-            .expect("conv1 in weight allocation should succeed");
-        let conv1_in_b = graph
-            .new_tensor_1d_f32(conv1.in_proj.bias.len(), "layer_conv1_in_b")
-            .expect("conv1 in bias allocation should succeed");
-        let conv1_causal_w = graph
-            .new_tensor_3d_f32(conv1_causal_kernel, 1, dim, "layer_conv1_causal_w")
-            .expect("conv1 causal weight allocation should succeed");
-        let conv1_causal_b = graph
-            .new_tensor_1d_f32(dim, "layer_conv1_causal_b")
-            .expect("conv1 causal bias allocation should succeed");
-        let conv1_chunk_w = graph
-            .new_tensor_3d_f32(conv1_chunk_kernel, 1, dim, "layer_conv1_chunk_w")
-            .expect("conv1 chunk weight allocation should succeed");
-        let conv1_chunk_b = graph
-            .new_tensor_1d_f32(dim, "layer_conv1_chunk_b")
-            .expect("conv1 chunk bias allocation should succeed");
-        let conv1_chunk_scale = graph
-            .new_tensor_2d_f32(frames, dim, "layer_conv1_chunk_scale")
-            .expect("conv1 chunk scale allocation should succeed");
-        let conv1_out_w = graph
-            .new_tensor_2d_f32(
-                conv1.out_proj.weight.input_dim,
-                conv1.out_proj.weight.output_dim,
-                "layer_conv1_out_w",
-            )
-            .expect("conv1 out weight allocation should succeed");
-        let conv1_out_b = graph
-            .new_tensor_1d_f32(conv1.out_proj.bias.len(), "layer_conv1_out_b")
-            .expect("conv1 out bias allocation should succeed");
-        let ff2_in_w = graph
-            .new_tensor_2d_f32(
-                layer.feed_forward2.in_proj.weight.input_dim,
-                layer.feed_forward2.in_proj.weight.output_dim,
-                "layer_ff2_in_w",
-            )
-            .expect("ff2 in weight allocation should succeed");
-        let ff2_in_b = graph
-            .new_tensor_1d_f32(layer.feed_forward2.in_proj.bias.len(), "layer_ff2_in_b")
-            .expect("ff2 in bias allocation should succeed");
-        let ff2_out_w = graph
-            .new_tensor_2d_f32(
-                layer.feed_forward2.out_proj.weight.input_dim,
-                layer.feed_forward2.out_proj.weight.output_dim,
-                "layer_ff2_out_w",
-            )
-            .expect("ff2 out weight allocation should succeed");
-        let ff2_out_b = graph
-            .new_tensor_1d_f32(layer.feed_forward2.out_proj.bias.len(), "layer_ff2_out_b")
-            .expect("ff2 out bias allocation should succeed");
-        let bypass_mid_scale = graph
-            .new_tensor_1d_f32(dim, "layer_bypass_mid_scale")
-            .expect("bypass mid scale allocation should succeed");
-        let self2_cache = graph
-            .new_tensor_2d_f32(self2_value_dim, left_context_len, "layer_self2_cache")
-            .expect("self2 cache allocation should succeed");
-        let self2_in_w = graph
-            .new_tensor_2d_f32(
-                self2.in_proj.weight.input_dim,
-                self2.in_proj.weight.output_dim,
-                "layer_self2_in_w",
-            )
-            .expect("self2 in weight allocation should succeed");
-        let self2_in_b = graph
-            .new_tensor_1d_f32(self2.in_proj.bias.len(), "layer_self2_in_b")
-            .expect("self2 in bias allocation should succeed");
-        let self2_out_w = graph
-            .new_tensor_2d_f32(
-                self2.out_proj.weight.input_dim,
-                self2.out_proj.weight.output_dim,
-                "layer_self2_out_w",
-            )
-            .expect("self2 out weight allocation should succeed");
-        let self2_out_b = graph
-            .new_tensor_1d_f32(self2.out_proj.bias.len(), "layer_self2_out_b")
-            .expect("self2 out bias allocation should succeed");
-        let conv2_cache = graph
-            .new_tensor_2d_f32(conv2_cache_len, dim, "layer_conv2_cache")
-            .expect("conv2 cache allocation should succeed");
-        let conv2_in_w = graph
-            .new_tensor_2d_f32(
-                conv2.in_proj.weight.input_dim,
-                conv2.in_proj.weight.output_dim,
-                "layer_conv2_in_w",
-            )
-            .expect("conv2 in weight allocation should succeed");
-        let conv2_in_b = graph
-            .new_tensor_1d_f32(conv2.in_proj.bias.len(), "layer_conv2_in_b")
-            .expect("conv2 in bias allocation should succeed");
-        let conv2_causal_w = graph
-            .new_tensor_3d_f32(conv2_causal_kernel, 1, dim, "layer_conv2_causal_w")
-            .expect("conv2 causal weight allocation should succeed");
-        let conv2_causal_b = graph
-            .new_tensor_1d_f32(dim, "layer_conv2_causal_b")
-            .expect("conv2 causal bias allocation should succeed");
-        let conv2_chunk_w = graph
-            .new_tensor_3d_f32(conv2_chunk_kernel, 1, dim, "layer_conv2_chunk_w")
-            .expect("conv2 chunk weight allocation should succeed");
-        let conv2_chunk_b = graph
-            .new_tensor_1d_f32(dim, "layer_conv2_chunk_b")
-            .expect("conv2 chunk bias allocation should succeed");
-        let conv2_chunk_scale = graph
-            .new_tensor_2d_f32(frames, dim, "layer_conv2_chunk_scale")
-            .expect("conv2 chunk scale allocation should succeed");
-        let conv2_out_w = graph
-            .new_tensor_2d_f32(
-                conv2.out_proj.weight.input_dim,
-                conv2.out_proj.weight.output_dim,
-                "layer_conv2_out_w",
-            )
-            .expect("conv2 out weight allocation should succeed");
-        let conv2_out_b = graph
-            .new_tensor_1d_f32(conv2.out_proj.bias.len(), "layer_conv2_out_b")
-            .expect("conv2 out bias allocation should succeed");
-        let ff3_in_w = graph
-            .new_tensor_2d_f32(
-                layer.feed_forward3.in_proj.weight.input_dim,
-                layer.feed_forward3.in_proj.weight.output_dim,
-                "layer_ff3_in_w",
-            )
-            .expect("ff3 in weight allocation should succeed");
-        let ff3_in_b = graph
-            .new_tensor_1d_f32(layer.feed_forward3.in_proj.bias.len(), "layer_ff3_in_b")
-            .expect("ff3 in bias allocation should succeed");
-        let ff3_out_w = graph
-            .new_tensor_2d_f32(
-                layer.feed_forward3.out_proj.weight.input_dim,
-                layer.feed_forward3.out_proj.weight.output_dim,
-                "layer_ff3_out_w",
-            )
-            .expect("ff3 out weight allocation should succeed");
-        let ff3_out_b = graph
-            .new_tensor_1d_f32(layer.feed_forward3.out_proj.bias.len(), "layer_ff3_out_b")
-            .expect("ff3 out bias allocation should succeed");
-        let norm_bias = graph
-            .new_tensor_1d_f32(dim, "layer_norm_bias")
-            .expect("norm bias allocation should succeed");
-        let bypass_scale = graph
-            .new_tensor_1d_f32(dim, "layer_bypass_scale")
-            .expect("bypass scale allocation should succeed");
-
-        for tensor in [
-            input,
-            ff1_in_w,
-            ff1_in_b,
-            ff1_out_w,
-            ff1_out_b,
-            attn_cache,
-            attn_mask,
-            attn_pos,
-            attn_in_w,
-            attn_in_b,
-            attn_pos_w,
-            nonlin_cache,
-            nonlin_in_w,
-            nonlin_in_b,
-            nonlin_out_w,
-            nonlin_out_b,
-            self1_cache,
-            self1_in_w,
-            self1_in_b,
-            self1_out_w,
-            self1_out_b,
-            conv1_cache,
-            conv1_in_w,
-            conv1_in_b,
-            conv1_causal_w,
-            conv1_causal_b,
-            conv1_chunk_w,
-            conv1_chunk_b,
-            conv1_chunk_scale,
-            conv1_out_w,
-            conv1_out_b,
-            ff2_in_w,
-            ff2_in_b,
-            ff2_out_w,
-            ff2_out_b,
-            bypass_mid_scale,
-            self2_cache,
-            self2_in_w,
-            self2_in_b,
-            self2_out_w,
-            self2_out_b,
-            conv2_cache,
-            conv2_in_w,
-            conv2_in_b,
-            conv2_causal_w,
-            conv2_causal_b,
-            conv2_chunk_w,
-            conv2_chunk_b,
-            conv2_chunk_scale,
-            conv2_out_w,
-            conv2_out_b,
-            ff3_in_w,
-            ff3_in_b,
-            ff3_out_w,
-            ff3_out_b,
-            norm_bias,
-            bypass_scale,
-        ] {
-            graph
-                .set_input(tensor)
-                .expect("set_input should succeed before allocation");
-        }
-
-        let output = apply_zipformer_layer_graph(
-            &graph,
-            input,
-            XasrZipformerLayerGraphTensors {
-                layer_head: XasrLayerHeadGraphTensors {
-                    feed_forward1: XasrFeedForwardGraphTensors {
-                        in_proj_weight: ff1_in_w,
-                        in_proj_bias: ff1_in_b,
-                        out_proj_weight: ff1_out_w,
-                        out_proj_bias: ff1_out_b,
-                    },
-                    attention_weights: XasrSelfAttentionWeightsGraphTensors {
-                        cache: attn_cache,
-                        mask: attn_mask,
-                        pos_embedding: attn_pos,
-                        in_proj_weight: attn_in_w,
-                        in_proj_bias: attn_in_b,
-                        linear_pos_weight: attn_pos_w,
-                    },
-                    nonlin_cache,
-                    nonlin_in_proj_weight: nonlin_in_w,
-                    nonlin_in_proj_bias: nonlin_in_b,
-                    nonlin_out_proj_weight: nonlin_out_w,
-                    nonlin_out_proj_bias: nonlin_out_b,
-                    self1_cache,
-                    self1_in_proj_weight: self1_in_w,
-                    self1_in_proj_bias: self1_in_b,
-                    self1_out_proj_weight: self1_out_w,
-                    self1_out_proj_bias: self1_out_b,
-                    conv_module1: XasrConvolutionModuleGraphTensors {
-                        cache: conv1_cache,
-                        in_proj_weight: conv1_in_w,
-                        in_proj_bias: conv1_in_b,
-                        causal_kernel: conv1_causal_w,
-                        causal_bias: conv1_causal_b,
-                        chunk_kernel: conv1_chunk_w,
-                        chunk_bias: conv1_chunk_b,
-                        chunk_scale: conv1_chunk_scale,
-                        out_proj_weight: conv1_out_w,
-                        out_proj_bias: conv1_out_b,
-                    },
-                    feed_forward2: XasrFeedForwardGraphTensors {
-                        in_proj_weight: ff2_in_w,
-                        in_proj_bias: ff2_in_b,
-                        out_proj_weight: ff2_out_w,
-                        out_proj_bias: ff2_out_b,
-                    },
-                    bypass_mid_scale,
-                },
-                self2_cache,
-                self2_in_proj_weight: self2_in_w,
-                self2_in_proj_bias: self2_in_b,
-                self2_out_proj_weight: self2_out_w,
-                self2_out_proj_bias: self2_out_b,
-                layer_tail: XasrLayerTailGraphTensors {
-                    conv_module2: XasrConvolutionModuleGraphTensors {
-                        cache: conv2_cache,
-                        in_proj_weight: conv2_in_w,
-                        in_proj_bias: conv2_in_b,
-                        causal_kernel: conv2_causal_w,
-                        causal_bias: conv2_causal_b,
-                        chunk_kernel: conv2_chunk_w,
-                        chunk_bias: conv2_chunk_b,
-                        chunk_scale: conv2_chunk_scale,
-                        out_proj_weight: conv2_out_w,
-                        out_proj_bias: conv2_out_b,
-                    },
-                    feed_forward3: XasrFeedForwardGraphTensors {
-                        in_proj_weight: ff3_in_w,
-                        in_proj_bias: ff3_in_b,
-                        out_proj_weight: ff3_out_w,
-                        out_proj_bias: ff3_out_b,
-                    },
-                    norm_bias,
-                    bypass_scale,
-                },
-            },
-            XasrZipformerLayerGraphShape {
-                layer_head: XasrLayerHeadGraphShape {
-                    dim,
-                    frames,
-                    left_context_len,
-                    num_heads,
-                    query_head_dim,
-                    pos_dim,
-                    pos_output_dim,
-                    nonlin_hidden_dim,
-                    self1_value_dim,
-                    conv1_cache_len,
-                    conv1_causal_kernel_len: conv1_causal_kernel,
-                    conv1_chunk_kernel_len: conv1_chunk_kernel,
-                },
-                self2_value_dim,
-                layer_tail: XasrLayerTailGraphShape {
-                    dim,
-                    frames,
-                    conv_cache_len: conv2_cache_len,
-                    conv_causal_kernel_len: conv2_causal_kernel,
-                    conv_chunk_kernel_len: conv2_chunk_kernel,
-                    norm_log_scale: layer.norm_log_scale[0],
-                },
-            },
+        graph.set_input(input).expect("layer input");
+        let binding = XasrZipformerLayerGraphBinding::new(
+            &mut graph,
+            layer,
+            dim,
+            frames,
+            left_context_len,
+            num_heads,
+            query_head_dim,
+            &arena.stacks[0].layers[0],
+            None,
         )
-        .expect("zipformer layer graph");
-        graph
-            .set_output(output.rows)
-            .expect("rows output should set");
-        graph
-            .set_output(output.new_cached_key)
-            .expect("key cache output should set");
-        graph
-            .set_output(output.new_cached_nonlin_attention)
-            .expect("nonlin cache output should set");
-        graph
-            .set_output(output.new_cached_val1)
-            .expect("val1 cache output should set");
-        graph
-            .set_output(output.new_cached_val2)
-            .expect("val2 cache output should set");
-        graph
-            .set_output(output.new_cached_conv1)
-            .expect("conv1 cache output should set");
-        graph
-            .set_output(output.new_cached_conv2)
-            .expect("conv2 cache output should set");
-
+        .expect("layer binding");
+        binding.set_inputs(&mut graph).expect("layer inputs");
+        let output = apply_zipformer_layer_graph(&graph, input, binding.tensors(), binding.shape())
+            .expect("zipformer layer graph");
+        let specs = [
+            (output.rows, reference.rows.len()),
+            (output.new_cached_key, reference.new_cached_key.len()),
+            (
+                output.new_cached_nonlin_attention,
+                reference.new_cached_nonlin_attention.len(),
+            ),
+            (output.new_cached_val1, reference.new_cached_val1.len()),
+            (output.new_cached_val2, reference.new_cached_val2.len()),
+            (output.new_cached_conv1, reference.new_cached_conv1.len()),
+            (output.new_cached_conv2, reference.new_cached_conv2.len()),
+        ];
+        for &(tensor, _) in &specs {
+            graph.set_output(tensor).expect("layer output");
+        }
         graph
             .set_f32_slice(input, &input_values, "layer_input")
-            .expect("input upload should succeed");
-        graph
-            .set_f32_slice(
-                ff1_in_w,
-                &layer.feed_forward1.in_proj.weight.values,
-                "layer_ff1_in_w",
-            )
-            .expect("ff1 in weight upload should succeed");
-        graph
-            .set_f32_slice(
-                ff1_in_b,
-                &layer.feed_forward1.in_proj.bias,
-                "layer_ff1_in_b",
-            )
-            .expect("ff1 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                ff1_out_w,
-                &layer.feed_forward1.out_proj.weight.values,
-                "layer_ff1_out_w",
-            )
-            .expect("ff1 out weight upload should succeed");
-        graph
-            .set_f32_slice(
-                ff1_out_b,
-                &layer.feed_forward1.out_proj.bias,
-                "layer_ff1_out_b",
-            )
-            .expect("ff1 out bias upload should succeed");
-        graph
-            .set_f32_slice(attn_cache, &attn_cache_values, "layer_attn_cache")
-            .expect("attn cache upload should succeed");
-        graph
-            .set_f32_slice(attn_mask, &mask_values, "layer_attn_mask")
-            .expect("attn mask upload should succeed");
-        graph
-            .set_f32_slice(attn_pos, &pos_embedding_values, "layer_attn_pos")
-            .expect("attn pos upload should succeed");
-        graph
-            .set_f32_slice(attn_in_w, &attn.in_proj.weight.values, "layer_attn_in_w")
-            .expect("attn in weight upload should succeed");
-        graph
-            .set_f32_slice(attn_in_b, &attn.in_proj.bias, "layer_attn_in_b")
-            .expect("attn in bias upload should succeed");
-        graph
-            .set_f32_slice(attn_pos_w, &attn.linear_pos.values, "layer_attn_pos_w")
-            .expect("attn pos weight upload should succeed");
-        graph
-            .set_f32_slice(nonlin_cache, &nonlin_cache_values, "layer_nonlin_cache")
-            .expect("nonlin cache upload should succeed");
-        graph
-            .set_f32_slice(
-                nonlin_in_w,
-                &nonlin.in_proj.weight.values,
-                "layer_nonlin_in_w",
-            )
-            .expect("nonlin in weight upload should succeed");
-        graph
-            .set_f32_slice(nonlin_in_b, &nonlin.in_proj.bias, "layer_nonlin_in_b")
-            .expect("nonlin in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                nonlin_out_w,
-                &nonlin.out_proj.weight.values,
-                "layer_nonlin_out_w",
-            )
-            .expect("nonlin out weight upload should succeed");
-        graph
-            .set_f32_slice(nonlin_out_b, &nonlin.out_proj.bias, "layer_nonlin_out_b")
-            .expect("nonlin out bias upload should succeed");
-        graph
-            .set_f32_slice(self1_cache, &self1_cache_values, "layer_self1_cache")
-            .expect("self1 cache upload should succeed");
-        graph
-            .set_f32_slice(self1_in_w, &self1.in_proj.weight.values, "layer_self1_in_w")
-            .expect("self1 in weight upload should succeed");
-        graph
-            .set_f32_slice(self1_in_b, &self1.in_proj.bias, "layer_self1_in_b")
-            .expect("self1 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                self1_out_w,
-                &self1.out_proj.weight.values,
-                "layer_self1_out_w",
-            )
-            .expect("self1 out weight upload should succeed");
-        graph
-            .set_f32_slice(self1_out_b, &self1.out_proj.bias, "layer_self1_out_b")
-            .expect("self1 out bias upload should succeed");
-        graph
-            .set_f32_slice(conv1_cache, &conv1_cache_values, "layer_conv1_cache")
-            .expect("conv1 cache upload should succeed");
-        graph
-            .set_f32_slice(conv1_in_w, &conv1.in_proj.weight.values, "layer_conv1_in_w")
-            .expect("conv1 in weight upload should succeed");
-        graph
-            .set_f32_slice(conv1_in_b, &conv1.in_proj.bias, "layer_conv1_in_b")
-            .expect("conv1 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                conv1_causal_w,
-                &conv1.depthwise_causal_conv.weight.values,
-                "layer_conv1_causal_w",
-            )
-            .expect("conv1 causal weight upload should succeed");
-        graph
-            .set_f32_slice(
-                conv1_causal_b,
-                &conv1.depthwise_causal_conv.bias,
-                "layer_conv1_causal_b",
-            )
-            .expect("conv1 causal bias upload should succeed");
-        graph
-            .set_f32_slice(
-                conv1_chunk_w,
-                &conv1.depthwise_chunkwise_conv.weight.values,
-                "layer_conv1_chunk_w",
-            )
-            .expect("conv1 chunk weight upload should succeed");
-        graph
-            .set_f32_slice(
-                conv1_chunk_b,
-                &conv1.depthwise_chunkwise_conv.bias,
-                "layer_conv1_chunk_b",
-            )
-            .expect("conv1 chunk bias upload should succeed");
-        graph
-            .set_f32_slice(
-                conv1_chunk_scale,
-                &conv1_chunk_scale_values,
-                "layer_conv1_chunk_scale",
-            )
-            .expect("conv1 chunk scale upload should succeed");
-        graph
-            .set_f32_slice(
-                conv1_out_w,
-                &conv1.out_proj.weight.values,
-                "layer_conv1_out_w",
-            )
-            .expect("conv1 out weight upload should succeed");
-        graph
-            .set_f32_slice(conv1_out_b, &conv1.out_proj.bias, "layer_conv1_out_b")
-            .expect("conv1 out bias upload should succeed");
-        graph
-            .set_f32_slice(
-                ff2_in_w,
-                &layer.feed_forward2.in_proj.weight.values,
-                "layer_ff2_in_w",
-            )
-            .expect("ff2 in weight upload should succeed");
-        graph
-            .set_f32_slice(
-                ff2_in_b,
-                &layer.feed_forward2.in_proj.bias,
-                "layer_ff2_in_b",
-            )
-            .expect("ff2 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                ff2_out_w,
-                &layer.feed_forward2.out_proj.weight.values,
-                "layer_ff2_out_w",
-            )
-            .expect("ff2 out weight upload should succeed");
-        graph
-            .set_f32_slice(
-                ff2_out_b,
-                &layer.feed_forward2.out_proj.bias,
-                "layer_ff2_out_b",
-            )
-            .expect("ff2 out bias upload should succeed");
-        graph
-            .set_f32_slice(
-                bypass_mid_scale,
-                &layer.bypass_mid_scale,
-                "layer_bypass_mid_scale",
-            )
-            .expect("bypass mid scale upload should succeed");
-        graph
-            .set_f32_slice(self2_cache, &self2_cache_values, "layer_self2_cache")
-            .expect("self2 cache upload should succeed");
-        graph
-            .set_f32_slice(self2_in_w, &self2.in_proj.weight.values, "layer_self2_in_w")
-            .expect("self2 in weight upload should succeed");
-        graph
-            .set_f32_slice(self2_in_b, &self2.in_proj.bias, "layer_self2_in_b")
-            .expect("self2 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                self2_out_w,
-                &self2.out_proj.weight.values,
-                "layer_self2_out_w",
-            )
-            .expect("self2 out weight upload should succeed");
-        graph
-            .set_f32_slice(self2_out_b, &self2.out_proj.bias, "layer_self2_out_b")
-            .expect("self2 out bias upload should succeed");
-        graph
-            .set_f32_slice(conv2_cache, &conv2_cache_values, "layer_conv2_cache")
-            .expect("conv2 cache upload should succeed");
-        graph
-            .set_f32_slice(conv2_in_w, &conv2.in_proj.weight.values, "layer_conv2_in_w")
-            .expect("conv2 in weight upload should succeed");
-        graph
-            .set_f32_slice(conv2_in_b, &conv2.in_proj.bias, "layer_conv2_in_b")
-            .expect("conv2 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                conv2_causal_w,
-                &conv2.depthwise_causal_conv.weight.values,
-                "layer_conv2_causal_w",
-            )
-            .expect("conv2 causal weight upload should succeed");
-        graph
-            .set_f32_slice(
-                conv2_causal_b,
-                &conv2.depthwise_causal_conv.bias,
-                "layer_conv2_causal_b",
-            )
-            .expect("conv2 causal bias upload should succeed");
-        graph
-            .set_f32_slice(
-                conv2_chunk_w,
-                &conv2.depthwise_chunkwise_conv.weight.values,
-                "layer_conv2_chunk_w",
-            )
-            .expect("conv2 chunk weight upload should succeed");
-        graph
-            .set_f32_slice(
-                conv2_chunk_b,
-                &conv2.depthwise_chunkwise_conv.bias,
-                "layer_conv2_chunk_b",
-            )
-            .expect("conv2 chunk bias upload should succeed");
-        graph
-            .set_f32_slice(
-                conv2_chunk_scale,
-                &conv2_chunk_scale_values,
-                "layer_conv2_chunk_scale",
-            )
-            .expect("conv2 chunk scale upload should succeed");
-        graph
-            .set_f32_slice(
-                conv2_out_w,
-                &conv2.out_proj.weight.values,
-                "layer_conv2_out_w",
-            )
-            .expect("conv2 out weight upload should succeed");
-        graph
-            .set_f32_slice(conv2_out_b, &conv2.out_proj.bias, "layer_conv2_out_b")
-            .expect("conv2 out bias upload should succeed");
-        graph
-            .set_f32_slice(
-                ff3_in_w,
-                &layer.feed_forward3.in_proj.weight.values,
-                "layer_ff3_in_w",
-            )
-            .expect("ff3 in weight upload should succeed");
-        graph
-            .set_f32_slice(
-                ff3_in_b,
-                &layer.feed_forward3.in_proj.bias,
-                "layer_ff3_in_b",
-            )
-            .expect("ff3 in bias upload should succeed");
-        graph
-            .set_f32_slice(
-                ff3_out_w,
-                &layer.feed_forward3.out_proj.weight.values,
-                "layer_ff3_out_w",
-            )
-            .expect("ff3 out weight upload should succeed");
-        graph
-            .set_f32_slice(
-                ff3_out_b,
-                &layer.feed_forward3.out_proj.bias,
-                "layer_ff3_out_b",
-            )
-            .expect("ff3 out bias upload should succeed");
-        graph
-            .set_f32_slice(norm_bias, &layer.norm_bias, "layer_norm_bias")
-            .expect("norm bias upload should succeed");
-        graph
-            .set_f32_slice(bypass_scale, &layer.bypass_scale, "layer_bypass_scale")
-            .expect("bypass scale upload should succeed");
-
+            .expect("layer input upload");
+        binding
+            .upload(&mut graph, layer, valid_left_context_len, None)
+            .expect("layer upload");
         let actual = graph
-            .compute_outputs_f32(&[
-                (output.rows, frames * dim),
-                (output.new_cached_key, left_context_len * query_dim),
-                (
-                    output.new_cached_nonlin_attention,
-                    left_context_len * nonlin_hidden_dim,
-                ),
-                (output.new_cached_val1, left_context_len * self1_value_dim),
-                (output.new_cached_val2, left_context_len * self2_value_dim),
-                (output.new_cached_conv1, dim * conv1_cache_len),
-                (output.new_cached_conv2, dim * conv2_cache_len),
-            ])
+            .compute_outputs_f32(&specs)
             .expect("zipformer layer graph should compute");
         assert_max_abs_diff(
             "zipformer layer graph vs reference",
@@ -9908,6 +8297,21 @@ mod tests {
         );
     }
 
+    // Match the streaming graph budget even for tests that stop at stack0.
+    fn encoder_oracle_config() -> GgmlCpuGraphConfig {
+        let mut config = GgmlCpuGraphConfig::conservative_default();
+        config.graph_size = config
+            .graph_size
+            .max(crate::models::xasr_zipformer::graph_config::FULL_ENCODER_GRAPH_SIZE);
+        config.context_bytes =
+            config
+                .context_bytes
+                .max(GgmlCpuGraphConfig::metadata_context_bytes(
+                    config.graph_size,
+                ));
+        config
+    }
+
     #[test]
     #[ignore = "host-local: compares X-ASR GGML stack0 facade with exported ONNX debug tensors"]
     fn ggml_stack0_graph_facade_matches_onnx_debug_when_present() {
@@ -9926,23 +8330,10 @@ mod tests {
         let metadata = read_gguf_metadata(&pack).expect("metadata");
         let metadata = parse_xasr_zipformer_execution_metadata(&metadata).expect("metadata parse");
         let weights = load_xasr_encoder_weights(&reader, &metadata).expect("weights");
-        // Right-sized like the runtime path (see
-        // `xasr_zipformer_encoder_graph_config`): stack0 is a strict subset of
-        // the full encoder, so the full-encoder node budget covers it.
-        let mut config = GgmlCpuGraphConfig::conservative_default();
-        config.graph_size = config
-            .graph_size
-            .max(crate::models::xasr_zipformer::graph_config::FULL_ENCODER_GRAPH_SIZE);
-        config.context_bytes =
-            config
-                .context_bytes
-                .max(GgmlCpuGraphConfig::metadata_context_bytes(
-                    config.graph_size,
-                ));
-        let graph = XasrZipformerEncoderGraph::new_ggml_cpu_stack0(metadata, weights, config)
+        let config = encoder_oracle_config();
+        let graph = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(metadata, weights, config)
             .expect("graph");
 
-        assert_eq!(graph.backend(), XasrEncoderGraphBackend::GgmlCpuStack0);
         let output = graph
             .encode_stack0_from_embed_rows(&input, 24, 192, 61)
             .expect("GGML stack0 graph facade");
@@ -9970,27 +8361,14 @@ mod tests {
         let metadata = read_gguf_metadata(&pack).expect("metadata");
         let metadata = parse_xasr_zipformer_execution_metadata(&metadata).expect("metadata parse");
         let weights = load_xasr_encoder_weights(&reader, &metadata).expect("weights");
-        // Match the runtime path's right-sized config (see
-        // `xasr_zipformer_encoder_graph_config`); the old flat 2 GiB /
-        // 2,000,000-node values were the pre-fix over-reservation that OOM'd
-        // CPU transcription.
-        let mut config = GgmlCpuGraphConfig::conservative_default();
-        config.graph_size = config
-            .graph_size
-            .max(crate::models::xasr_zipformer::graph_config::FULL_ENCODER_GRAPH_SIZE);
-        config.context_bytes =
-            config
-                .context_bytes
-                .max(GgmlCpuGraphConfig::metadata_context_bytes(
-                    config.graph_size,
-                ));
+        let config = encoder_oracle_config();
         let graph = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(metadata, weights, config)
             .expect("graph");
 
-        assert_eq!(graph.backend(), XasrEncoderGraphBackend::GgmlCpuFullEncoder);
         let output = graph
-            .encode_from_embed_rows(&input, 24, 192, 61)
-            .expect("GGML full encoder graph facade");
+            .encode_from_embed_rows_ggml_full_with_cache_capture(&input, 24, 192, 61, None)
+            .expect("GGML full encoder graph facade")
+            .output;
 
         assert_eq!(output.frames, 12);
         assert_eq!(output.dim, 768);
@@ -10029,20 +8407,7 @@ mod tests {
         let metadata = parse_xasr_zipformer_execution_metadata(&metadata).expect("metadata parse");
         let total_layers = metadata.total_encoder_layers();
         let weights = load_xasr_encoder_weights(&reader, &metadata).expect("weights");
-        // Match the runtime path's right-sized config (see
-        // `xasr_zipformer_encoder_graph_config`); the old flat 2 GiB /
-        // 2,000,000-node values were the pre-fix over-reservation that OOM'd
-        // CPU transcription.
-        let mut config = GgmlCpuGraphConfig::conservative_default();
-        config.graph_size = config
-            .graph_size
-            .max(crate::models::xasr_zipformer::graph_config::FULL_ENCODER_GRAPH_SIZE);
-        config.context_bytes =
-            config
-                .context_bytes
-                .max(GgmlCpuGraphConfig::metadata_context_bytes(
-                    config.graph_size,
-                ));
+        let config = encoder_oracle_config();
         let graph = XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(metadata, weights, config)
             .expect("graph");
         let features = XasrEncoderFeatureInput::new(61, 80, input).expect("features");
@@ -10185,11 +8550,8 @@ mod tests {
     /// rel < 1.5e-2 (keep-quantized fp16-in-graph rounding, #8). Quant stays
     /// CPU-golden, so the graph runs on the forced-CPU full-encoder backend.
     ///
-    /// This re-baselines the encoder pack-parity gate away from the pure-Rust f32
-    /// reference: the encoder linear `.weight` operands now load as native
-    /// (quantized / f16) payloads with no dequantized `values`, so the
-    /// `new_reference` matvec path no longer runs from a real pack -- the ggml fp16
-    /// encoder is the baseline and the quant rungs are held to a tolerance vs it.
+    /// Native pack weights have no dequantized f32 payload for scalar matvecs.
+    /// Compare quantized outputs against fp16 using the streaming graph for both.
     ///
     /// `#[ignore]`: needs the three staged packs under `tmp/xasr-test/out`. Run:
     /// `cargo test -p openasr-core xasr_encoder_from_pack_parity -- --ignored --nocapture`
@@ -10234,16 +8596,20 @@ mod tests {
             let metadata =
                 parse_xasr_zipformer_execution_metadata(&metadata).expect("metadata parse");
             let weights = load_xasr_encoder_weights(&reader, &metadata).expect("weights");
-            let mut config = GgmlCpuGraphConfig::conservative_default();
-            config.context_bytes = 2 * 1024 * 1024 * 1024;
-            config.graph_size = 2_000_000;
+            let config = encoder_oracle_config();
             let graph =
                 XasrZipformerEncoderGraph::new_ggml_cpu_full_encoder(metadata, weights, config)
                     .expect("graph");
-            assert_eq!(graph.backend(), XasrEncoderGraphBackend::GgmlCpuFullEncoder);
             let output = graph
-                .encode_from_embed_rows(&input, EMBED_FRAMES, EMBED_DIM, VALID_LEFT_CONTEXT)
-                .expect("full encoder from embed rows");
+                .encode_from_embed_rows_ggml_full_with_cache_capture(
+                    &input,
+                    EMBED_FRAMES,
+                    EMBED_DIM,
+                    VALID_LEFT_CONTEXT,
+                    None,
+                )
+                .expect("full encoder from embed rows")
+                .output;
             assert_eq!(output.dim, 768);
 
             if quant == "fp16" {
@@ -10324,6 +8690,8 @@ mod tests {
             linear.values = reader
                 .host_tensor_f32_copy_dequantized_by_name(&linear.name, &shape)
                 .expect("dequantize native encoder linear for the host reference");
+            // The graph arena must select the same f32 weights as the scalar oracle.
+            linear.native = None;
         }
         fill(reader, &mut weights.embed.out.weight);
         for stack in &mut weights.stacks {
