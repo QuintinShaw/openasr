@@ -1,10 +1,12 @@
 use super::*;
-use crate::models::native_execution_services::session::Stage;
+use crate::models::native_execution_services::session::{SealedModelCacheError, Stage};
 use crate::models::native_execution_services::{
     ActivationReservationContext, current_native_execution_memory_broker,
     install_activation_reservation_context, install_native_execution_services,
     test_native_execution_services,
 };
+use crate::models::pack_verifier::VerifiedPack;
+use crate::models::prepared_runtime_cache::PreparedRuntimeQuoteContext;
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
 use std::{fs, path::Path};
 const ARCH: &str = crate::arch::PARAKEET_CTC_GGML_ARCHITECTURE_ID;
@@ -135,7 +137,7 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     };
     let canceled = request();
     canceled.execution_context.control.request_cancel();
-    assert!(cache.checkout(&canceled.as_view()).is_err());
+    assert!(checkout(cache, &canceled.as_view()).is_err());
     let run = |n| {
         let _guard = install_native_execution_services(&services);
         // Concurrent slices inherit their parent request's memory cohort.
@@ -161,8 +163,7 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     });
     let req = request();
     assert!(
-        cache
-            .checkout(&req.as_view())
+        checkout(cache, &req.as_view())
             .unwrap()
             .unwrap()
             .run(Stage::Encoder, |_| Err::<(), _>("canceled"))
@@ -171,11 +172,11 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     );
     assert_eq!(run(1600), expected);
     let source = current.preflight().runtime_source();
-    let first = cache.models.ticket(source, ()).unwrap();
+    let first = cache.models().ticket(source, ()).unwrap();
     first.check().unwrap();
     cache.evict(&id);
     assert_eq!(first.check(), Err(SealedModelCacheError::Evicted));
-    let fresh = cache.models.ticket(source, ()).unwrap();
+    let fresh = cache.models().ticket(source, ()).unwrap();
     let reloaded = prepare_model(&current).unwrap().unwrap();
     assert!(!Arc::ptr_eq(&model, &reloaded));
     fresh.check().unwrap();
@@ -220,9 +221,9 @@ fn check_cold_waiter(cache: &CpuCache, pack: &VerifiedPack, action: WaitAction) 
     };
     let (waiting, waiting_rx) = mpsc::sync_channel(1);
     let (done, result) = mpsc::channel();
-    let first = cache.models.ticket(source, ()).unwrap();
+    let first = cache.models().ticket(source, ()).unwrap();
     std::thread::scope(|scope| {
-        let built = cache.models.get_or_try_insert_with(
+        let built = cache.models().get_or_try_insert_with(
             &first,
             || false,
             context,

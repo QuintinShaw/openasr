@@ -1,12 +1,16 @@
 use super::*;
-use crate::models::native_execution_services::session::Stage;
+use crate::models::native_execution_services::session::{
+    SealedModelCacheError, SessionRequest, Stage,
+};
 use crate::models::native_execution_services::{
     ActivationReservationContext, current_native_execution_memory_broker,
     install_activation_reservation_context, install_native_execution_services,
     test_native_execution_services,
 };
+use crate::models::pack_verifier::VerifiedPack;
+use crate::models::prepared_runtime_cache::PreparedRuntimeQuoteContext;
 use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::Arc};
 const ARCH: &str = crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID;
 
 fn fixture(path: &Path) {
@@ -99,6 +103,23 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
         check_cold_waiter(&cache, &current, action);
         assert_eq!(broker.pack_weight_residency_live_count(), 0);
     }
+    // A hot checkout can succeed without calling the ticket-checked cold quote.
+    // The post-check must discard that success if the generation was revoked.
+    let hot_checkout = |cancel| {
+        let control = crate::TranscriptionControl::new();
+        cache.with_qualified_ticket(&current, &control, |_| {
+            cache.evict(&id);
+            if cancel {
+                control.request_cancel();
+            }
+            Ok(())
+        })
+    };
+    assert_eq!(hot_checkout(false), Ok(None));
+    assert_eq!(
+        hot_checkout(true),
+        Err(SealedModelCacheError::Evicted.to_string())
+    );
     let model = prepare_model(&current).unwrap().unwrap();
     assert!(Arc::ptr_eq(
         &model,
@@ -175,11 +196,11 @@ fn sealed_sessions_reject_loose_and_replaced_files_and_isolate_cancellation() {
     );
     pool.clear();
     let source = current.preflight().runtime_source();
-    let first = cache.models.ticket(source, ()).unwrap();
+    let first = cache.models().ticket(source, ()).unwrap();
     first.check().unwrap();
     cache.evict(&id);
     assert_eq!(first.check(), Err(SealedModelCacheError::Evicted));
-    let fresh = cache.models.ticket(source, ()).unwrap();
+    let fresh = cache.models().ticket(source, ()).unwrap();
     let reloaded = prepare_model(&current).unwrap().unwrap();
     assert!(!Arc::ptr_eq(&model, &reloaded));
     fresh.check().unwrap();
@@ -224,9 +245,9 @@ fn check_cold_waiter(cache: &CpuCache, pack: &VerifiedPack, action: WaitAction) 
     };
     let (waiting, waiting_rx) = mpsc::sync_channel(1);
     let (done, result) = mpsc::channel();
-    let first = cache.models.ticket(source, ()).unwrap();
+    let first = cache.models().ticket(source, ()).unwrap();
     std::thread::scope(|scope| {
-        let built = cache.models.get_or_try_insert_with(
+        let built = cache.models().get_or_try_insert_with(
             &first,
             || false,
             context,
