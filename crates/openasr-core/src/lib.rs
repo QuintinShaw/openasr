@@ -108,7 +108,6 @@ pub mod model_store_gc;
 pub mod models;
 mod nn;
 pub(crate) mod output;
-mod ownership_evidence;
 pub(crate) mod pull;
 pub(crate) mod punctuation;
 mod qualification_manifest;
@@ -460,14 +459,6 @@ pub use models::{
 pub use output::{
     BatchOutputDirectory, OutputWriteError, ResolvedOutputTarget, atomic_write_text,
     atomic_write_text_to_resolved_target, resolve_output_target, resolve_output_target_handle,
-};
-pub use ownership_evidence::{
-    OWNERSHIP_ACTIVATION_RECEIPT_SCHEMA, OWNERSHIP_EVIDENCE_SCHEMA, OwnershipActivationReceipt,
-    OwnershipActivationReceiptLoadError, OwnershipAdmissionObservation,
-    OwnershipCandidateObservation, OwnershipDaemonStartIdentity, OwnershipEvidenceArtifact,
-    OwnershipEvidenceEnvelope, OwnershipEvidenceError, OwnershipEvidenceLoadError,
-    OwnershipEvidencePhase, OwnershipEvidencePhaseKind, OwnershipEvidenceScenario,
-    OwnershipLeaseReconciliationStatus, OwnershipReleaseBinding,
 };
 pub use pull::{
     BackendFileFormat, BackendPackDownloadPlan, BackendStoreGcReport, DefaultPackPointer,

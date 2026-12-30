@@ -43,7 +43,6 @@ mod live;
 mod memory_pressure_helper;
 mod model_pack_cli;
 mod native_segment_cli;
-mod ownership_evidence_cli;
 mod panic_hook;
 mod parent_watchdog;
 mod progress;
@@ -299,12 +298,6 @@ async fn run() -> Result<()> {
                 timeout_seconds,
             });
         }
-        Command::ValidateOwnershipEvidence {
-            artifact_dir,
-            envelopes,
-        } => {
-            return ownership_evidence_cli::validate_bundle(&artifact_dir, &envelopes);
-        }
         Command::SignQualificationManifest {
             manifest,
             out,
@@ -469,9 +462,6 @@ async fn run() -> Result<()> {
             unreachable!("handled before runtime initialization")
         }
         Command::MemoryPressureHelper { .. } => {
-            unreachable!("handled before runtime initialization")
-        }
-        Command::ValidateOwnershipEvidence { .. } => {
             unreachable!("handled before runtime initialization")
         }
         Command::GgufCParserProbe { path } => {
