@@ -312,7 +312,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     // Test-only prefix forks also own a lease while the source remains live.
     ("nn/causal_lm/kv/test_support.rs", "try_allocate"),
     ("models/sensevoice/executor.rs", "try_allocate_transaction"),
-    ("models/s2t/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
     (
@@ -552,7 +551,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ("models/qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimePool"),
         ("models/qwen/ggml_executor.rs", "Qwen3AsrRuntimeOwnerPool"),
         ("models/sensevoice/executor.rs", "SenseVoiceRuntimePool"),
-        ("models/s2t/executor.rs", "RuntimePool"),
         (
             "models/whisper/ggml_executor.rs",
             "WhisperDecoderRuntimePool",

@@ -452,7 +452,6 @@ pub(crate) static GRANITE_SPEECH_HPARAM_SCHEMA: &[&str] = &[
     "granite_speech.decoder.logits_scaling",
 ];
 
-// ── s2t (facebook/s2t-small-librispeech-asr: Speech2Text transformer enc-dec) ─
 pub(crate) const CANARY_ENCODER_LAYERS_KEY: &str = "canary.encoder.n_layers";
 pub(crate) const CANARY_DECODER_LAYERS_KEY: &str = "canary.decoder.n_layers";
 
@@ -475,34 +474,4 @@ pub(crate) static CANARY_HPARAM_SCHEMA: &[&str] = &[
     "canary.max_source_positions",
     "canary.max_target_positions",
     "canary.max_generated_tokens",
-];
-
-pub(crate) static S2T_HPARAM_SCHEMA: &[&str] = &[
-    "s2t.encoder.n_layers",
-    "s2t.decoder.n_layers",
-    "s2t.d_model",
-    "s2t.encoder.n_heads",
-    "s2t.decoder.n_heads",
-    "s2t.head_dim",
-    "s2t.encoder.ffn_dim",
-    "s2t.decoder.ffn_dim",
-    "s2t.feature_dim",
-    "s2t.conv_channels",
-    "s2t.conv_kernel_size",
-    "s2t.vocab_size",
-    "s2t.bos_token_id",
-    "s2t.pad_token_id",
-    "s2t.decoder_start_token_id",
-    "s2t.eos_token_id",
-    "s2t.unk_token_id",
-    "s2t.max_source_positions",
-    "s2t.max_target_positions",
-    "s2t.max_generated_tokens",
-    "s2t.encoder_pe_rows",
-    "s2t.decoder_pe_rows",
-    "s2t.audio.sample_rate",
-    "s2t.audio.n_mels",
-    "s2t.audio.frame_length_ms",
-    "s2t.audio.frame_shift_ms",
-    "s2t.audio.fft_size",
 ];

@@ -25,7 +25,7 @@ A transcription request crosses three layers. The entry point changes how audio 
 
 Model lookups are read-only. Before resolving an installed default, CLI and server startup migrate legacy packs in the configured models directory. `openasr serve` shares one `ServerStartup` preparation with the server. Migration takes the install lock for each variant and publishes verified content before removing its legacy copy. Busy or conflicting records produce warnings and can be retried on a later start.
 
-Verify the [pack](docs/format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [architecture registry](crates/openasr-core/src/arch/mod.rs) describes 18 model families. It selects the frontend, tokenizer, execution strategy and decode policy. The [family adapters](crates/openasr-core/src/models.rs) bind tensors and implement model-specific operations. Registry support does not imply [public availability](https://openasr.org/models/).
+Verify the [pack](docs/format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [architecture registry](crates/openasr-core/src/arch/mod.rs) describes 17 model families. It selects the frontend, tokenizer, execution strategy and decode policy. The [family adapters](crates/openasr-core/src/models.rs) bind tensors and implement model-specific operations. Registry support does not imply [public availability](https://openasr.org/models/).
 
 `SealedModelCache` coordinates construction and eviction. A `LoadedModel` holds immutable state that can outlive one request. Reuse depends on verified content and execution lane, not a filename. The memory broker charges shared mappings once and separate device allocations independently.
 

@@ -1392,20 +1392,6 @@ pub(crate) enum ImportCommand {
         #[arg(long, value_enum, default_value_t = ImportXasrZipformerQuantization::Fp16)]
         quantization: ImportXasrZipformerQuantization,
     },
-    /// Import one local facebook/s2t-small-librispeech-asr HF-style source directory (config.json, preprocessor_config.json, vocab.json, model.safetensors) into one runtime pack file (`.oasr`).
-    #[command(name = "s2t")]
-    S2t {
-        /// Source directory containing config.json, preprocessor_config.json, vocab.json, and model.safetensors.
-        source_root: PathBuf,
-        /// Output path for one runtime pack file (`.oasr`).
-        output_root: PathBuf,
-        /// Model id written to pack metadata (openasr.model.id).
-        #[arg(long)]
-        package_id: String,
-        /// Runtime tensor quantization for GGUF-backed `.oasr` output (conv kernels and position tables stay f16/f32).
-        #[arg(long, value_enum, default_value_t = ImportS2tQuantization::Fp16)]
-        quantization: ImportS2tQuantization,
-    },
     /// Import one extracted local NVIDIA Canary-180M-Flash source into one runtime pack file (`.oasr`).
     #[command(name = "canary")]
     Canary {
@@ -1651,14 +1637,6 @@ pub(crate) enum ImportXasrZipformerQuantization {
     Fp16,
     Q8_0,
     Q4_K,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-#[allow(non_camel_case_types)]
-pub(crate) enum ImportS2tQuantization {
-    Fp16,
-    #[value(name = "q8_0", alias = "q8-0")]
-    Q8_0,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

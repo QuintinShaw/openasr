@@ -426,10 +426,6 @@ pub use models::{
         convert_local_qwen_forced_aligner_source_to_runtime_pack,
         convert_local_qwen_source_to_runtime_pack,
     },
-    s2t::{
-        S2tImportRequest, S2tImportResult, S2tQuantizationMode,
-        convert_local_s2t_source_to_runtime_pack,
-    },
     sensevoice::{
         SenseVoiceImportRequest, SenseVoiceImportResult, SenseVoiceQuantizationMode,
         convert_local_sensevoice_source_to_runtime_pack,

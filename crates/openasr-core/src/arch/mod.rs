@@ -32,7 +32,7 @@ use hparams::{
     GRANITE_SPEECH_HPARAM_SCHEMA, MIMO_ASR_HPARAM_SCHEMA, MOONSHINE_HPARAM_SCHEMA,
     MOSS_TD_HPARAM_SCHEMA, NEMOTRON_STREAMING_HPARAM_SCHEMA, PARAKEET_TDT_HPARAM_SCHEMA,
     QWEN3_ARCHITECTURE_VALUE, QWEN3_ASR_HPARAM_SCHEMA, QWEN3_AUDIO_LAYERS_KEY,
-    QWEN3_LLM_LAYERS_KEY, S2T_HPARAM_SCHEMA, SENSEVOICE_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA,
+    QWEN3_LLM_LAYERS_KEY, SENSEVOICE_HPARAM_SCHEMA, WHISPER_HPARAM_SCHEMA,
     XASR_ZIPFORMER_HPARAM_SCHEMA,
 };
 
@@ -144,21 +144,6 @@ const NEMOTRON_STREAMING_RECOGNIZED_LANGUAGES: &[&str] = &[
     "ar", "bg", "cs", "da", "de", "en", "es", "et", "fi", "fr", "hi", "hr", "hu", "it", "ja", "ko",
     "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sv", "tr", "uk", "vi", "zh",
 ];
-
-// s2t (facebook/s2t-small-librispeech-asr, MIT): Speech2Text transformer
-// encoder-decoder -- Kaldi 80-mel fbank + utterance CMVN -> 2x Conv1d k5/s2
-// + GLU -> 12 pre-norm ReLU transformer encoder layers (d_model 256, 4 heads)
-// -> 6 pre-norm ReLU transformer decoder layers with self+cross attention ->
-// tied 10000-token SPM BPE output. Consolidated into ONE family row; generic
-// encoder/decoder glue is shared via the standard transformer blocks.
-pub(crate) const S2T_GGML_ARCHITECTURE_ID: &str = "s2t-transformer";
-pub(crate) const S2T_GGML_ADAPTER_ID: &str = "ggml-family-s2t-runtime-v1";
-pub(crate) const S2T_MODEL_FAMILY: &str = "s2t";
-pub(crate) const S2T_AUDIO_FRONTEND_ID: &str = "s2t.kaldi-fbank80.16khz.mono.v0";
-pub(crate) const S2T_TOKENIZER_ID: &str = "s2t.spm-bpe.v0";
-pub(crate) const S2T_DECODE_POLICY_ID: &str = "s2t.greedy.seq2seq.v0";
-pub(crate) const S2T_RUNTIME_TENSOR_CONTRACT_ID: &str = "s2t.runtime-tensors.v0";
-pub(crate) const S2T_EXECUTOR_COMPONENT_ID: &str = "s2t.ggml-executor.v0";
 
 // Canary-180M-Flash: FastConformer encoder + Transformer seq2seq decoder.
 pub(crate) const CANARY_GGML_ARCHITECTURE_ID: &str = "canary";
@@ -887,7 +872,6 @@ pub(crate) enum SkeletonFixtureKind {
     SenseVoice,
     FireRedAed,
     FireRed2Llm,
-    S2T,
     Canary,
     FunasrNano,
     MimoAsr,
@@ -3012,68 +2996,6 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
     OpenAsrArchitectureDescriptor {
         resident_footprint: runtime_footprint::DECODER_STATE_FOOTPRINT,
         identity: OpenAsrIdentityContract {
-            runtime_architecture_aliases: &[S2T_GGML_ARCHITECTURE_ID, "s2t", "speech2text"],
-            model_family: S2T_MODEL_FAMILY,
-            model_architecture: S2T_GGML_ARCHITECTURE_ID,
-            adapter_id: S2T_GGML_ADAPTER_ID,
-            catalog_family_id: "s2t",
-            module_slug: "s2t",
-            recognized_languages: ENGLISH_RECOGNIZED_LANGUAGES,
-            language_family_hint: LanguageFamilyHint::FixedMonolingual { language: "en" },
-            dialect_capability: OpenAsrDialectCapability::NotAdvertised,
-        },
-        pack_contract: core_pack!(
-            s2t::convert_local_s2t_source_to_runtime_pack,
-            audio_frontend_id: S2T_AUDIO_FRONTEND_ID,
-            runtime_tensor_contract_id: S2T_RUNTIME_TENSOR_CONTRACT_ID,
-            tokenizer_id: S2T_TOKENIZER_ID,
-            hparam_schema: S2T_HPARAM_SCHEMA,
-        ),
-        execution_contract: OpenAsrExecutionContract {
-            executor_component_id: S2T_EXECUTOR_COMPONENT_ID,
-            runtime_factory: builtin_executor::<crate::models::s2t::executor::S2tGgmlExecutor>,
-            execution_capability: GgmlExecutionCapability::DedicatedRuntimeExecutorV1,
-            execution_capabilities: CPU_AND_FULL_DEVICE_EXECUTION,
-            phrase_bias: OpenAsrPhraseBiasStrategy::Unsupported,
-            supports_translation_task: false,
-            supports_source_language_hint: false,
-            prepared_runtime: OpenAsrPreparedRuntimeStrategy::FamilyOwned,
-            word_timestamps: OpenAsrWordTimestampStrategy::DecodeInvariant,
-            streaming_partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            speaker_segmentation: SpeakerSegmentationSource::External,
-            word_timestamp_source: WordTimestampSource::ForcedAligner,
-            default_file_policy: None,
-            longform_slice_shape: OpenAsrLongformSliceShape::SharedWindow,
-            invocation_span: OpenAsrInvocationSpan::Elastic,
-            emits_punctuation: Some(false),
-        },
-        topology_contract: OpenAsrTopologyContract {
-            decoder_state_topology:
-                OpenAsrDecoderStateTopology::EncoderDecoderSelfAndCrossAttentionKv,
-            decode_driver: OpenAsrDecodeDriverStrategy::SharedSeq2SeqGreedy {
-                policy: decode_policy::S2T_DECODE_POLICY_COMPONENT,
-            },
-            block_stack: OpenAsrBlockStackStrategy::Shared(OpenAsrBlockStackDescriptor {
-                orchestration_shape: OpenAsrOrchestrationShape::Seq2SeqEncoderDecoder,
-                encoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::TransformerEncoderLayer,
-                    layer_count_hparam: "s2t.encoder.n_layers",
-                    tensor_name_scope: "enc.blk",
-                }),
-                decoder_stage: Some(OpenAsrStageDescriptor {
-                    block_kind: OpenAsrBlockKind::Seq2SeqDecoderLayer,
-                    layer_count_hparam: "s2t.decoder.n_layers",
-                    tensor_name_scope: "dec.blk",
-                }),
-            }),
-        },
-        optimization_contract: ALL_BACKENDS_GLOBAL_ATTENTION,
-        quantization_contract: quantization(crate::models::s2t::package_import::TENSOR_QUANTIZATION_CONTRACT),
-        conformance_contract: with_fixture("s2t", SkeletonFixtureKind::S2T, None),
-    },
-    OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::DECODER_STATE_FOOTPRINT,
-        identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &[CANARY_GGML_ARCHITECTURE_ID],
             model_family: CANARY_MODEL_FAMILY,
             model_architecture: CANARY_GGML_ARCHITECTURE_ID,
@@ -3441,7 +3363,6 @@ mod tests {
             (FUNASR_NANO_GGML_ADAPTER_ID, false, false),
             (MIMO_ASR_GGML_ADAPTER_ID, false, false),
             (MOSS_TD_GGML_ADAPTER_ID, false, false),
-            (S2T_GGML_ADAPTER_ID, false, false),
             (CANARY_GGML_ADAPTER_ID, false, true),
             (GRANITE_SPEECH_GGML_ADAPTER_ID, false, false),
         ];
@@ -3562,11 +3483,6 @@ mod tests {
                 Some(true),
             ),
             (
-                S2T_GGML_ARCHITECTURE_ID,
-                SpeakerSegmentationSource::External,
-                Some(false),
-            ),
-            (
                 CANARY_GGML_ARCHITECTURE_ID,
                 SpeakerSegmentationSource::External,
                 Some(true),
@@ -3582,7 +3498,6 @@ mod tests {
             MOSS_TD_GGML_ARCHITECTURE_ID,
             GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
             COHERE_V2_GGML_ARCHITECTURE_ID,
-            S2T_GGML_ARCHITECTURE_ID,
             CANARY_GGML_ARCHITECTURE_ID,
         ]);
         let registry = OpenAsrArchitectureRegistry::with_builtins();
@@ -3790,7 +3705,6 @@ mod tests {
                 GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
                 AutoGpuPolicy::AllBackends,
             ),
-            (S2T_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
             (CANARY_GGML_ARCHITECTURE_ID, AutoGpuPolicy::AllBackends),
         ];
         let registry = OpenAsrArchitectureRegistry::with_builtins();
@@ -4013,12 +3927,6 @@ mod tests {
             (
                 GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
                 OpenAsrEncoderAttentionSpan::LocalChunked,
-            ),
-            (
-                S2T_GGML_ARCHITECTURE_ID,
-                OpenAsrEncoderAttentionSpan::GlobalQuadratic {
-                    max_safe_chunk_seconds: DEFAULT_ENCODER_SAFE_CHUNK_SECONDS,
-                },
             ),
             (
                 CANARY_GGML_ARCHITECTURE_ID,
@@ -4592,7 +4500,7 @@ mod tests {
     #[test]
     fn block_stack_validation_rejects_encoder_kind_incompatible_with_shape() {
         // Seq2SeqEncoderDecoder accepts the Conformer and standard pre-norm
-        // Transformer encoders (S2T), but a decoder-only LlmDecoderLayer is not
+        // transformer encoders, but a decoder-only LlmDecoderLayer is not
         // a valid encoder block and must be rejected.
         let base = OpenAsrArchitectureRegistry::with_builtins()
             .find_by_model_architecture(COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID)
