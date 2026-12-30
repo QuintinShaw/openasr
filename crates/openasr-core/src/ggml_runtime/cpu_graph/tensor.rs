@@ -397,6 +397,46 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         unsafe { *(tensor.raw.as_ptr() as *const ffi::GgmlTensorLayoutPrefix) }
     }
 
+    /// View the written position axis with the cache's original head strides.
+    /// Preserve the native layout, including blocked (Q8) row strides.
+    #[cfg(test)]
+    pub(crate) fn view_position_prefix(
+        &self,
+        tensor: GgmlCpuTensor<'a>,
+        positions: usize,
+    ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
+        self.ensure_can_extend_graph("KV position prefix")?;
+        self.ensure_tensor_contiguous(tensor, "KV position prefix")?;
+        let shape = self.tensor_shape_4d(tensor)?;
+        if positions == 0 || positions > shape[1] {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "KV prefix exceeds arena capacity",
+            });
+        }
+        if positions == shape[1] {
+            return Ok(tensor);
+        }
+        let layout = self.tensor_layout_prefix(tensor);
+        let [head, _, heads, slots] = layout.ne;
+        let [_, row, plane, slot] = layout.nb;
+        // positions <= ne[1], so this narrows a valid i64 tensor dimension.
+        let raw = unsafe {
+            ffi::ggml_view_4d(
+                self.context.as_ptr(),
+                tensor.raw.as_ptr(),
+                head,
+                positions as i64,
+                heads,
+                slots,
+                row,
+                plane,
+                slot,
+                0,
+            )
+        };
+        self.new_tensor_checked(raw, "KV position prefix")
+    }
+
     pub(super) fn tensor_type(&self, tensor: GgmlCpuTensor<'a>) -> i32 {
         self.tensor_layout_prefix(tensor).type_
     }

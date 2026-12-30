@@ -1408,6 +1408,23 @@ impl LlmResidentKvArena {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn graph_tensors_for_prefix<'a>(
+        &self,
+        graph: &GgmlCpuGraphBuilder<'a>,
+        positions: usize,
+    ) -> Result<Vec<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>)>, GgmlCpuGraphError> {
+        self.graph_tensors()
+            .into_iter()
+            .map(|(key, value)| {
+                Ok((
+                    graph.view_position_prefix(key, positions)?,
+                    graph.view_position_prefix(value, positions)?,
+                ))
+            })
+            .collect()
+    }
+
     pub(crate) fn graph_tensors<'a>(&self) -> Vec<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>)> {
         self.layers
             .iter()

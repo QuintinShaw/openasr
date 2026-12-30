@@ -11,8 +11,12 @@ mod logits;
 mod plan;
 mod prefill;
 mod prompt;
+#[cfg(test)]
+mod single_slot;
 mod step;
 mod tail;
+#[cfg(test)]
+pub(crate) use single_slot::SlotId;
 #[cfg(test)]
 pub(crate) mod test_support;
 

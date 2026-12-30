@@ -84,6 +84,194 @@ fn metadata_only_decoder_fixture(
 }
 
 #[test]
+#[ignore = "requires verified OPENASR_QWEN_PREFILL_REAL_PACK"]
+fn fresh_single_slot_matches_host_kv_across_chunks() {
+    use crate::ggml_runtime::{AutoGpuPolicy, RequestBackendPreference};
+    use crate::nn::causal_lm::{SlotId, resolve_qwen_family_production_kv_cache_policy};
+    let source = validate_ggml_runtime_source_path(&qwen_prefill_real_pack_path()).unwrap();
+    let metadata =
+        qwen_prefill_execution_metadata(&read_gguf_metadata_from_runtime_source(&source).unwrap());
+    let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();
+    let plan = QwenWholeDecoderPlan::for_qwen3_asr(&reader, metadata).unwrap();
+    let preflight = crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source(&source).unwrap();
+    let backend = GgmlCpuGraphConfig::runtime_default().backend;
+    let runtime = ResolvedFamilyRuntimeInput::resolve(
+        Some(if backend == GgmlCpuGraphBackend::Cpu {
+            RequestBackendPreference::CpuOnly
+        } else {
+            RequestBackendPreference::Accelerated
+        }),
+        AutoGpuPolicy::AllBackends,
+    );
+    let create = || {
+        Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
+            &plan, &preflight, runtime,
+        )
+        .unwrap()
+    };
+    let q =
+        resolve_qwen_family_production_kv_cache_policy(backend, metadata.llm_head_dim).to_spec();
+    let d = metadata.llm_d_model;
+    let kw = metadata.llm_kv_heads * metadata.llm_head_dim;
+    let limit = 160;
+    let data = deterministic_prefill_hidden(d, 149);
+    let ranges = [
+        0..32,
+        32..128,
+        128..145,
+        145..146,
+        146..147,
+        147..148,
+        148..149,
+    ];
+    let head =
+        super::load_qwen3_llm_logits_head_from_reader(&reader, &source, metadata, backend).unwrap();
+    let mut logits = head.new_runtime(backend).unwrap();
+    let mut select = |values: &[f32]| {
+        let row = logits
+            .compute_logits_for_last_hidden(&head, &values[values.len() - d..])
+            .unwrap();
+        assert!(row.iter().all(|x| x.is_finite()));
+        row.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0
+    };
+    let mut old = create();
+    let mut host = (0..metadata.llm_layers)
+        .map(|_| {
+            Qwen3AsrLayerKvCacheState::new_with_element_type(
+                limit,
+                metadata.llm_kv_heads,
+                metadata.llm_head_dim,
+                q.host,
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut expected = Vec::new();
+    for span in ranges.iter().cloned() {
+        let h = &data[span.start * d..span.end * d];
+        let out = if span.len() == 1 {
+            old.run_step(h, span.start, &host, 1_000_000.0)
+        } else {
+            old.run_prefill_chunk(h, span.len(), span.start, span.end, &host, 1_000_000.0)
+        }
+        .unwrap();
+        for (cache, (k, v)) in host.iter_mut().zip(out.layer_kv.iter()) {
+            for (i, p) in span.clone().enumerate() {
+                cache
+                    .write(p, &k[i * kw..(i + 1) * kw], &v[i * kw..(i + 1) * kw])
+                    .unwrap();
+            }
+        }
+        expected.push(select(&out.hidden));
+    }
+    drop((old, host));
+    let mut candidate = create();
+    assert_eq!(
+        candidate.graph_lane(),
+        (
+            backend,
+            GgmlCpuGraphConfig::resolve_runtime_scheduler_usage()
+        )
+    );
+    let id = SlotId(21);
+    let mut slot = candidate.new_fresh_slot_kv(id, limit).unwrap();
+    let kv_bytes = q.host.row_nbytes(metadata.llm_head_dim).unwrap()
+        * metadata.llm_layers
+        * metadata.llm_kv_heads
+        * limit
+        * 2;
+    let actual = slot.backend_bytes().unwrap();
+    assert!(
+        actual >= kv_bytes as u64 && actual - (kv_bytes as u64) <= 512 * metadata.llm_layers as u64
+    );
+    eprintln!(
+        "fresh slot: lane={:?} kv_payload={kv_bytes} backend_capacity={actual}",
+        candidate.graph_lane()
+    );
+    for (span, &selected) in ranges.iter().cloned().zip(&expected) {
+        let h = &data[span.start * d..span.end * d];
+        if span.start == 32 {
+            assert!(
+                matches!(
+                    candidate.run_fresh_slot(&mut slot, id, 31, h, false, 1_000_000.0),
+                    Err(crate::ggml_runtime::GgmlCpuGraphError::UnsupportedInputs { .. })
+                ),
+                "overlapping rows must not be rewritten"
+            );
+            assert!(
+                matches!(
+                    candidate.run_fresh_slot(&mut slot, id, 33, h, false, 1_000_000.0),
+                    Err(crate::ggml_runtime::GgmlCpuGraphError::UnsupportedInputs { .. })
+                ),
+                "unwritten rows must not become visible across the seam"
+            );
+        }
+        let actual = if matches!(span.start, 145 | 146) {
+            candidate.run_reusable_slot_step(&mut slot, id, span.start, h, 1_000_000.0)
+        } else {
+            candidate.run_fresh_slot(&mut slot, id, span.start, h, false, 1_000_000.0)
+        }
+        .unwrap();
+        assert!(actual.layer_kv.is_empty());
+        assert_eq!(slot.backend_bytes(), Some(kv_bytes as u64));
+        assert_eq!(
+            select(&actual.hidden),
+            selected,
+            "token selection diverged after prefix {}",
+            span.end
+        );
+    }
+    use crate::ggml_runtime::{
+        GgmlCpuGraphError, arm_thread_job_cancel_flag, disarm_thread_job_cancel_flag_if_current,
+    };
+    let cancel = crate::api::backend::TranscriptionControl::new();
+    cancel.request_cancel();
+    let flag = cancel.cancel_flag();
+    let previous = arm_thread_job_cancel_flag(Some(flag.clone()));
+    let aborted = candidate.run_fresh_slot(&mut slot, id, 149, &data[..d], false, 1_000_000.0);
+    assert!(disarm_thread_job_cancel_flag_if_current(&flag, previous));
+    assert!(
+        matches!(aborted, Err(GgmlCpuGraphError::Aborted)),
+        "{:?}",
+        aborted.err()
+    );
+    assert!(slot.backend_bytes().is_none());
+    assert!(matches!(
+        candidate.run_fresh_slot(&mut slot, id, 149, &data[..d], false, 1_000_000.0),
+        Err(GgmlCpuGraphError::GraphSessionPoisoned)
+    ));
+    drop(slot);
+    let mut slot = candidate.new_fresh_slot_kv(id, limit).unwrap();
+    let first = candidate
+        .run_fresh_slot(&mut slot, id, 0, &data[..32 * d], false, 1_000_000.0)
+        .unwrap();
+    assert_eq!(select(&first.hidden), expected[0]);
+
+    crate::ggml_runtime::install_test_graph_compute_status_override(
+        crate::ggml_runtime::ffi::GGML_STATUS_FAILED,
+    );
+    assert!(matches!(
+        candidate.run_reusable_slot_step(&mut slot, id, 32, &data[32 * d..33 * d], 1_000_000.0),
+        Err(GgmlCpuGraphError::ComputeFailed { .. })
+    ));
+    assert!(slot.backend_bytes().is_none());
+    assert!(matches!(
+        candidate.run_reusable_slot_step(&mut slot, id, 32, &data[32 * d..33 * d], 1_000_000.0),
+        Err(GgmlCpuGraphError::GraphSessionPoisoned)
+    ));
+    drop(slot);
+    let mut next = candidate.new_fresh_slot_kv(id, limit).unwrap();
+    let first = candidate
+        .run_fresh_slot(&mut next, id, 0, &data[..32 * d], false, 1_000_000.0)
+        .unwrap();
+    assert_eq!(select(&first.hidden), expected[0]);
+}
+
+#[test]
 fn serial_cpu_resident_prefill_recovers_after_cancel_and_poison() {
     let (_temp, source, metadata) = metadata_only_decoder_fixture(false);
     let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();

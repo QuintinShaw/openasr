@@ -18,7 +18,7 @@ use crate::nn::decoder::{
     build_fixed_kv_attention_mask_bits_for_sequences, compose_llm_decoder_layer_stack,
 };
 
-fn build_fused_full_logits<'a>(
+pub(super) fn build_fused_full_logits<'a>(
     arena: &GgmlStaticTensorArena,
     logits_head: &Qwen3AsrLlmFusedLogitsHeadHandles,
     graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
@@ -671,7 +671,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
     // Both paths assemble the same decode graph. Callers retain their own
     // policy for replacing the previous graph and seeding the KV arena.
-    fn install_reused_graph(
+    pub(super) fn install_reused_graph(
         &mut self,
         n_seq: usize,
         max_positions: usize,

@@ -68,6 +68,8 @@ pub(crate) use backend_memory::{
 };
 #[allow(unused_imports)]
 pub(crate) use cpu_graph::GgmlLstmGateOrder;
+#[cfg(test)]
+pub(crate) use cpu_graph::install_test_graph_compute_status_override;
 pub(crate) use cpu_graph::provider_decode_reuse_policy;
 pub use cpu_graph::{
     AutoGpuPolicy, GgmlCpuBinaryOp, GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError,
