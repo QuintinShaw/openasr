@@ -1055,81 +1055,90 @@ fn qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain() {
     );
 }
 
+// Detect explicit request-shaped components without prescribing the other
+// fields, their order, or the number of components in a resident key.
+fn request_key_components(ty: &syn::Type) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct RequestComponents(BTreeSet<String>);
+
+    impl<'ast> Visit<'ast> for RequestComponents {
+        fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+            let name = ident.to_string();
+            let normalized = name.replace('_', "").to_ascii_lowercase();
+            if [
+                "capacity",
+                "positions",
+                "positioncount",
+                "maxcontext",
+                "contextlength",
+                "contextlen",
+                "maxseq",
+                "maxgeneratedtokens",
+                "maxtokens",
+                "tokenbudget",
+                "promptlength",
+                "promptlen",
+                "requestshape",
+                "decodebudget",
+            ]
+            .iter()
+            .any(|term| normalized.contains(term))
+            {
+                self.0.insert(name);
+            }
+        }
+    }
+
+    let mut components = RequestComponents::default();
+    components.visit_type(ty);
+    components.0
+}
+
+#[test]
+fn resident_key_check_ignores_legal_components_and_visits_nested_request_types() {
+    let legal = syn::parse_quote!((PackContentKey, Option<BackendIdentity>, OutputPlan));
+    assert!(request_key_components(&legal).is_empty());
+    let illegal = syn::parse_quote!((PackContentKey, Option<RequestCapacity>, [u8; MAX_POSITIONS]));
+    assert_eq!(
+        request_key_components(&illegal),
+        BTreeSet::from(["MAX_POSITIONS".into(), "RequestCapacity".into()])
+    );
+}
+
 fn resident_model_actor_keys_exclude_request_capacity() {
     let root = models_root();
-    for (relative, alias, expected) in [
+    for (relative, alias) in [
         (
             "funasr_nano/executor.rs",
             "FunasrNanoDecoderRuntimeCacheKey",
-            &["PackContentKey", "ExecutionLaneKey", "GgmlDecodeOutputPlan"][..],
         ),
-        (
-            "mimo_asr/executor.rs",
-            "MimoAsrPreparedRuntimeCacheKey",
-            &[
-                "PackContentKey",
-                "ExecutionLaneKey",
-                "GgmlNativeGqaCapability",
-                "GgmlDecodeOutputPlan",
-            ][..],
-        ),
-        (
-            "firered_llm/executor.rs",
-            "FireRedLlmDecoderCacheKey",
-            &[
-                "PackContentKey",
-                "ExecutionLaneKey",
-                "GgmlNativeGqaCapability",
-                "GgmlDecodeOutputPlan",
-            ][..],
-        ),
+        ("mimo_asr/executor.rs", "MimoAsrPreparedRuntimeCacheKey"),
+        ("firered_llm/executor.rs", "FireRedLlmDecoderCacheKey"),
         (
             "moss_transcribe_diarize/executor.rs",
             "MossTdDecoderRuntimeCacheKey",
-            &[
-                "PackContentKey",
-                "ExecutionLaneKey",
-                "MossTdGraphRuntimeCacheProfile",
-                "GgmlNativeGqaCapability",
-                "GgmlDecodeOutputPlan",
-            ][..],
         ),
         (
             "granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimeCacheKey",
-            &[
-                "PackContentKey",
-                "ExecutionLaneKey",
-                "DeviceGreedyStepOutputMode",
-                "GgmlDecodeOutputPlan",
-            ][..],
         ),
-        (
-            "sensevoice/executor.rs",
-            "SenseVoiceRuntimeCacheKey",
-            &[
-                "PackContentKey",
-                "ExecutionLaneKey",
-                "GgmlDecodeOutputContract",
-                "GgmlDecodeOutputPlan",
-                "GgmlDecodeReuseMode",
-            ][..],
-        ),
-        (
-            "qwen/ggml_executor.rs",
-            "Qwen3AsrDecoderRuntimeCacheKey",
-            &[
-                "PackContentKey",
-                "ExecutionLaneKey",
-                "GgmlNativeGqaCapability",
-                "QwenQkvExecutionMode",
-                "GgmlDecodeOutputPlan",
-                // Fresh and reusable graphs must never share a resident owner.
-                "GgmlDecodeReuseMode",
-            ][..],
-        ),
+        ("sensevoice/executor.rs", "SenseVoiceRuntimeCacheKey"),
+        ("qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimeCacheKey"),
     ] {
-        assert_tuple_alias_components(&root.join(relative), alias, expected);
+        let source = parse_source(&root.join(relative));
+        let key = source
+            .items
+            .iter()
+            .find_map(|item| match item {
+                syn::Item::Type(item) if item.ident == alias => Some(&item.ty),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing resident key alias {alias} in {relative}"));
+        let forbidden = request_key_components(key);
+        assert!(
+            forbidden.is_empty(),
+            "{relative}::{alias} contains request-shaped components: {forbidden:?}"
+        );
     }
 }
 
