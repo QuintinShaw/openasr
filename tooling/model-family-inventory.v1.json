@@ -84,7 +84,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -231,7 +231,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -385,7 +385,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -533,7 +533,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -672,7 +672,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -813,7 +813,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -953,7 +953,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1106,7 +1106,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1270,7 +1270,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1400,7 +1400,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1548,7 +1548,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1708,7 +1708,7 @@
               "hybrid": true,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1835,7 +1835,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -1992,7 +1992,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -2155,7 +2155,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -2299,7 +2299,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -2428,7 +2428,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -2553,7 +2553,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -2775,7 +2775,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
@@ -2907,7 +2907,7 @@
               "hybrid": false,
               "decode_reuse_policy": {
                 "graph_mode": "reusable_graph",
-                "capability_evidence_revision": 3
+                "capability_evidence_revision": 4
               }
             },
             {
