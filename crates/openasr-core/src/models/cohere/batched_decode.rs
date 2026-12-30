@@ -1,3 +1,4 @@
+use crate::models::seq2seq_step::{self, BatchSlot, decode_error};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -18,20 +19,15 @@ use crate::models::decode_policy_component_registry::{
 };
 use crate::models::native_execution_services::ExecutionLaneKey;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStopReason,
-    build_seq2seq_greedy_stop_token_ids,
+    Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeStopReason,
 };
 #[cfg(test)]
 use crate::models::seq2seq_serve_batch::{Envelope, OwnerThreadState};
 use crate::models::seq2seq_serve_batch::{
-    SERVE_BATCH_CANCEL_REASON, Seq2SeqServeBatchFamily, Seq2SeqServeRuntime, ServeBatchConfig,
-    ServeBatchEngineRegistry,
+    Seq2SeqServeBatchFamily, Seq2SeqServeRuntime, ServeBatchConfig, ServeBatchEngineRegistry,
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
-use crate::models::serve_batch_env::{
-    ServeBatchPolicy, serve_batch_estimate_seq2seq_slot_bytes,
-    serve_batch_select_and_apply_greedy_step,
-};
+use crate::models::serve_batch_env::{ServeBatchPolicy, serve_batch_estimate_seq2seq_slot_bytes};
 use crate::{Segment, Transcription};
 
 const COHERE_SERVE_BATCH_MAX_BATCH_LIMIT: usize = 8;
@@ -174,29 +170,14 @@ pub(super) struct CohereFamily;
 #[cfg(test)]
 type CohereServeBatchEnvelope = Envelope<CohereFamily>;
 
-pub(crate) struct CohereBatchSlot {
-    job: CohereServeBatchJob,
-    stop_token_ids: Vec<u32>,
-    generated_tokens: Vec<u32>,
-    /// Per-token softmax probability, parallel to `generated_tokens`.
-    generated_probabilities: Vec<f32>,
-    /// How this slot's decode ended, `None` while it is still running.
-    /// Mirrors the single-utterance driver so a guard-truncated slot is
-    /// distinguishable from one that reached its stop token.
-    stop_reason: Option<Seq2SeqGreedyDecodeStopReason>,
-}
+type CohereBatchSlot = BatchSlot<CohereFamily>;
 
 pub(super) fn submit_cohere_serve_batch_job(
     registry: &CohereServeBatchEngineRegistry,
     config: CohereServeBatchConfig,
     job: CohereServeBatchJob,
 ) -> Result<CohereDecoderGraphDecodeOutput, CohereServeBatchError> {
-    let config = config.validate_for_job::<CohereFamily>(&job)?;
-    let key = CohereFamily::engine_key(&job, config.max_batch);
-    let engine = registry.engine_for_key(key.clone(), config)?;
-    let result = engine.submit(job);
-    registry.evict_after_candidate_failure(&key, &engine);
-    result
+    seq2seq_step::submit(registry, config, job)
 }
 
 pub(super) fn shutdown_cohere_serve_batch_engines(registry: &CohereServeBatchEngineRegistry) {
@@ -229,7 +210,7 @@ impl Seq2SeqServeRuntime for CohereDecoderGraphRuntime {
             job.prefer_cpu_backend,
             job.reuse_mode,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<CohereFamily>)
     }
 
     fn build_batched(job: &Self::Job, n_seq: usize) -> Result<Self, Self::Error> {
@@ -251,7 +232,7 @@ impl Seq2SeqServeRuntime for CohereDecoderGraphRuntime {
             n_seq,
             job.reuse_mode,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<CohereFamily>)
     }
 
     fn populate_cross_attention_cache_serial(
@@ -259,7 +240,7 @@ impl Seq2SeqServeRuntime for CohereDecoderGraphRuntime {
         job: &Self::Job,
     ) -> Result<(), Self::Error> {
         self.populate_cross_attention_cache(&job.encoder_output)
-            .map_err(map_decoder_error)
+            .map_err(decode_error::<CohereFamily>)
     }
 
     fn populate_cross_attention_cache_slot(
@@ -272,12 +253,12 @@ impl Seq2SeqServeRuntime for CohereDecoderGraphRuntime {
             slot_index,
             &job.encoder_output,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<CohereFamily>)
     }
 
     fn configure_for_job(&mut self, job: &Self::Job) -> Result<(), Self::Error> {
         self.activate_decoder_state(job.decoder_state)
-            .map_err(map_decoder_error)
+            .map_err(decode_error::<CohereFamily>)
     }
 
     fn compute_batched_prefill_logits(
@@ -285,7 +266,7 @@ impl Seq2SeqServeRuntime for CohereDecoderGraphRuntime {
         prompt_tokens: &[u32],
     ) -> Result<Vec<f32>, Self::Error> {
         CohereDecoderGraphRuntime::compute_batched_prefill_logits(self, prompt_tokens)
-            .map_err(map_decoder_error)
+            .map_err(decode_error::<CohereFamily>)
     }
 
     fn compute_reused_batched_step_logits(
@@ -299,7 +280,7 @@ impl Seq2SeqServeRuntime for CohereDecoderGraphRuntime {
         CohereDecoderGraphRuntime::compute_reused_batched_step_logits(
             self, token_ids, positions, totals,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<CohereFamily>)
     }
 }
 
@@ -390,41 +371,7 @@ impl Seq2SeqServeBatchFamily for CohereFamily {
         serial_runtime: &mut Option<Self::Runtime>,
         job: Self::Job,
     ) -> Result<Self::Output, Self::Error> {
-        if serial_runtime.is_none() {
-            *serial_runtime = Some(CohereDecoderGraphRuntime::build_serial(&job)?);
-        }
-        let runtime =
-            serial_runtime
-                .as_mut()
-                .ok_or_else(|| CohereServeBatchError::OwnerFailed {
-                    reason: "cohere serve batch serial runtime cache is unexpectedly empty"
-                        .to_string(),
-                })?;
-        runtime
-            .activate_decoder_state(job.decoder_state)
-            .map_err(map_decoder_error)?;
-        runtime
-            .populate_cross_attention_cache(&job.encoder_output)
-            .map_err(map_decoder_error)?;
-        let mut slot = CohereBatchSlot::new(job)?;
-        loop {
-            if slot.stop_reason.is_none()
-                && slot.generated_tokens.len() >= slot.job.decode_config.max_generated_tokens
-            {
-                slot.stop_reason = Some(Seq2SeqGreedyDecodeStopReason::BudgetExhausted);
-            }
-            if slot.is_done() {
-                break;
-            }
-            // Cooperative cancel at each token step, mirroring the shared
-            // greedy driver's L1 check: this serial path bypasses that driver
-            // (a hand-rolled loop ported verbatim, same as whisper's), so it
-            // needs its own check against the job's own context.
-            if slot.job.execution_context.control.is_canceled() {
-                return Err(CohereServeBatchError::DecodeFailed {
-                    reason: SERVE_BATCH_CANCEL_REASON.to_string(),
-                });
-            }
+        CohereBatchSlot::decode_serial(serial_runtime, job, |runtime, slot| {
             let prefix = slot
                 .job
                 .decode_config
@@ -433,12 +380,11 @@ impl Seq2SeqServeBatchFamily for CohereFamily {
                 .copied()
                 .chain(slot.generated_tokens.iter().copied())
                 .collect::<Vec<_>>();
-            let logits = runtime
+            runtime
                 .compute_step_logits(&prefix)
-                .map_err(map_decoder_error)?;
-            slot.select_next_token_from_logits(logits)?;
-        }
-        slot.finish()
+                .map_err(decode_error::<CohereFamily>)
+        })?
+        .finish()
     }
 
     fn decode_failed(reason: String) -> Self::Error {
@@ -503,54 +449,6 @@ impl CohereServeBatchJob {
 }
 
 impl CohereBatchSlot {
-    fn new(job: CohereServeBatchJob) -> Result<Self, CohereServeBatchError> {
-        if job.decode_config.initial_prompt_tokens.is_empty() {
-            return Err(CohereServeBatchError::DecodeFailed {
-                reason: "cohere serve batch requires at least one prompt token".to_string(),
-            });
-        }
-        if job.decode_config.vocab_size == 0 {
-            return Err(CohereServeBatchError::DecodeFailed {
-                reason: "cohere serve batch requires vocab_size > 0".to_string(),
-            });
-        }
-        if job.decode_config.max_generated_tokens == 0 {
-            return Err(CohereServeBatchError::DecodeFailed {
-                reason: "cohere serve batch requires max_generated_tokens > 0".to_string(),
-            });
-        }
-        let stop_token_ids = build_seq2seq_greedy_stop_token_ids(&job.decode_config);
-        Ok(Self {
-            job,
-            stop_token_ids,
-            generated_tokens: Vec::new(),
-            generated_probabilities: Vec::new(),
-            stop_reason: None,
-        })
-    }
-
-    /// Whether this slot's decode has ended, for any reason. Callers that
-    /// need to know WHY (a guard cut vs a real stop token) read
-    /// `stop_reason` directly.
-    fn is_done(&self) -> bool {
-        self.stop_reason.is_some()
-    }
-
-    fn select_next_token_from_logits(
-        &mut self,
-        logits: Vec<f32>,
-    ) -> Result<(), CohereServeBatchError> {
-        serve_batch_select_and_apply_greedy_step(
-            &self.job.decode_config,
-            &mut self.generated_tokens,
-            &mut self.generated_probabilities,
-            &mut self.stop_reason,
-            self.stop_token_ids.as_slice(),
-            logits,
-        )
-        .map_err(map_greedy_error)
-    }
-
     fn finish(self) -> Result<CohereDecoderGraphDecodeOutput, CohereServeBatchError> {
         let slot_stop_reason = self
             .stop_reason
@@ -559,9 +457,7 @@ impl CohereBatchSlot {
             .job
             .tokenizer
             .decode_text_token_ids(&self.generated_tokens)
-            .map_err(|error| CohereServeBatchError::DecodeFailed {
-                reason: error.to_string(),
-            })?;
+            .map_err(decode_error::<CohereFamily>)?;
         let text = apply_seq2seq_text_postprocess(self.job.text_postprocess_kind, &raw_text)
             .trim()
             .to_string();
@@ -579,9 +475,7 @@ impl CohereBatchSlot {
                         .map_err(|error| error.to_string())
                 },
             )
-            .map_err(|error| CohereServeBatchError::DecodeFailed {
-                reason: error.to_string(),
-            })?
+            .map_err(decode_error::<CohereFamily>)?
         } else {
             Vec::new()
         };
@@ -614,30 +508,24 @@ pub(super) fn cohere_serve_batch_decode_config(
 ) -> Result<Seq2SeqGreedyDecodeConfig, CohereServeBatchError> {
     let max_generated_tokens =
         decoder_max_generated_tokens_with_env(prompt_tokens, metadata, encoder_frame_count)
-            .map_err(map_decoder_error)?;
+            .map_err(decode_error::<CohereFamily>)?;
     let planned_self_positions = crate::capacity::decode_schedule::greedy_self_kv_positions(
         prompt_tokens.len(),
         max_generated_tokens,
     )
-    .map_err(|error| CohereServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    })?;
+    .map_err(decode_error::<CohereFamily>)?;
     decoder_state
         .self_attention
         .validate_exact_shape(
             crate::capacity::topology::StateKind::SelfAttentionKv,
             planned_self_positions,
         )
-        .map_err(|error| CohereServeBatchError::DecodeFailed {
-            reason: error.to_string(),
-        })?;
+        .map_err(decode_error::<CohereFamily>)?;
     let descriptor =
         crate::models::decode_policy_component_registry::resolve_builtin_decode_policy(
             crate::COHERE_TRANSCRIBE_DECODE_POLICY_ID,
         )
-        .map_err(|error| CohereServeBatchError::DecodeFailed {
-            reason: error.to_string(),
-        })?;
+        .map_err(decode_error::<CohereFamily>)?;
     crate::models::decode_policy_component_registry::build_builtin_seq2seq_decode_policy_config(
         descriptor,
         &crate::models::decode_policy_component_registry::BuiltinSeq2SeqDecodePolicyConfigInput {
@@ -649,9 +537,7 @@ pub(super) fn cohere_serve_batch_decode_config(
         tokenizer,
         phrase_bias,
     )
-    .map_err(|error| CohereServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    })
+    .map_err(decode_error::<CohereFamily>)
 }
 
 pub(super) fn cohere_serve_batch_text_postprocess_kind()
@@ -660,23 +546,7 @@ pub(super) fn cohere_serve_batch_text_postprocess_kind()
         crate::COHERE_TRANSCRIBE_DECODE_POLICY_ID,
     )
     .map(|descriptor| descriptor.seq2seq_text_postprocess_kind)
-    .map_err(|error| CohereServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    })
-}
-
-fn map_decoder_error(
-    error: super::decoder_graph::CohereDecoderGraphError,
-) -> CohereServeBatchError {
-    CohereServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    }
-}
-
-fn map_greedy_error(error: Seq2SeqGreedyDecodeError) -> CohereServeBatchError {
-    CohereServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    }
+    .map_err(decode_error::<CohereFamily>)
 }
 
 #[cfg(test)]
@@ -754,7 +624,7 @@ mod tests {
         for (slot_index, slot) in slots.iter().enumerate() {
             runtime
                 .populate_cross_attention_cache_slot(slot_index, &slot.job.encoder_output)
-                .map_err(map_decoder_error)?;
+                .map_err(decode_error::<CohereFamily>)?;
         }
 
         let mut logits = Vec::new();
@@ -767,7 +637,7 @@ mod tests {
             let totals = vec![position.saturating_add(1); n_seq];
             logits = runtime
                 .compute_reused_batched_step_logits(&token_ids, &positions, &totals)
-                .map_err(map_decoder_error)?;
+                .map_err(decode_error::<CohereFamily>)?;
         }
         scatter_and_select(slots, &logits)?;
 
@@ -813,7 +683,7 @@ mod tests {
             }
             let logits = runtime
                 .compute_reused_batched_step_logits(&token_ids, &positions, &totals)
-                .map_err(map_decoder_error)?;
+                .map_err(decode_error::<CohereFamily>)?;
             scatter_and_select(slots, &logits)?;
         }
         Ok(())
@@ -1293,6 +1163,27 @@ mod tests {
         assert!(fast.generated_tokens.len() <= 1);
         assert!(long.generated_tokens.len() <= 3);
         assert!(refill.generated_tokens.len() <= 1);
+
+        let (mut canceled, canceled_rx) = envelope(0.5, 1);
+        canceled.context = Arc::new(crate::RequestExecutionContext::new(
+            None,
+            Arc::new(crate::TranscriptionControl::new()),
+        ));
+        canceled.job.execution_context = canceled.context.clone();
+        canceled.context.control.request_cancel();
+        let (sibling, sibling_rx) = envelope(0.0, 1);
+        assert!(
+            state
+                .run_batch(vec![canceled, sibling], &queued_rx, 2, false)
+                .is_empty()
+        );
+        assert!(
+            matches!(canceled_rx.try_recv(), Ok(Err(CohereServeBatchError::DecodeFailed { reason })) if reason == crate::models::seq2seq_serve_batch::SERVE_BATCH_CANCEL_REASON)
+        );
+        assert_eq!(
+            sibling_rx.try_recv().unwrap().unwrap().generated_tokens,
+            fast.generated_tokens
+        );
     }
 
     fn run_tiny_static_batch_fixture(prefer_cpu_backend: bool) {
