@@ -27,7 +27,10 @@ use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, read_source_json_file, validate_error,
     validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
+    insert_metadata_u32_array,
+};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 use super::runtime_contract::{
@@ -127,23 +130,16 @@ pub fn convert_local_parakeet_tdt_source_to_runtime_pack(
     )?;
     let metadata = parakeet_tdt_runtime_gguf_metadata(&config, request, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(PARAKEET_TDT_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "parakeet-tdt OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "parakeet-tdt OASR",
+    )?;
     Ok(ParakeetTdtImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         blank_token_id: config.blank_token_id,
     })
@@ -214,57 +210,45 @@ fn parakeet_tdt_runtime_gguf_metadata(
 ) -> BTreeMap<String, GgufWriteValue> {
     let enc = &config.encoder_config;
     let head_dim = enc.hidden_size / enc.num_attention_heads.max(1);
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32(KEYS.n_layers, enc.num_hidden_layers as u32);
-    put_u32(KEYS.hidden_size, enc.hidden_size as u32);
-    put_u32(KEYS.n_heads, enc.num_attention_heads as u32);
-    put_u32(KEYS.head_dim, head_dim as u32);
-    put_u32(KEYS.ffn_dim, enc.intermediate_size as u32);
-    put_u32(KEYS.conv_kernel, enc.conv_kernel_size as u32);
-    put_u32(KEYS.n_mels, enc.num_mel_bins as u32);
-    put_u32(KEYS.subsampling_factor, enc.subsampling_factor as u32);
-    put_u32(
-        KEYS.subsampling_channels,
-        enc.subsampling_conv_channels as u32,
-    );
-    put_u32(PARAKEET_TDT_SCALE_INPUT_KEY, u32::from(enc.scale_input));
-    put_u32(KEYS.vocab_size, config.vocab_size as u32);
-    put_u32(PARAKEET_TDT_BLANK_TOKEN_ID_KEY, config.blank_token_id);
-    put_u32(
-        PARAKEET_TDT_PRED_HIDDEN_KEY,
-        config.decoder_hidden_size as u32,
-    );
-    put_u32(
-        PARAKEET_TDT_PRED_LAYERS_KEY,
-        config.num_decoder_layers as u32,
-    );
-    // The joint hidden width equals the predictor projection output width
-    // (both projections land in the same 640-wide joint space for v3).
-    put_u32(
-        PARAKEET_TDT_JOINT_HIDDEN_KEY,
-        config.decoder_hidden_size as u32,
-    );
-    put_u32(PARAKEET_TDT_N_DURATIONS_KEY, config.durations.len() as u32);
-    put_u32(
-        PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY,
-        config.max_symbols_per_step as u32,
-    );
-    metadata.insert(
-        PARAKEET_TDT_DURATIONS_KEY.to_string(),
-        GgufWriteValue::U32Array(config.durations.clone()),
-    );
-    metadata.insert(
-        TOKENIZER_GGML_TOKENS_KEY.to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
+    let mut metadata = OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .u32(KEYS.n_layers, enc.num_hidden_layers as u32)
+        .u32(KEYS.hidden_size, enc.hidden_size as u32)
+        .u32(KEYS.n_heads, enc.num_attention_heads as u32)
+        .u32(KEYS.head_dim, head_dim as u32)
+        .u32(KEYS.ffn_dim, enc.intermediate_size as u32)
+        .u32(KEYS.conv_kernel, enc.conv_kernel_size as u32)
+        .u32(KEYS.n_mels, enc.num_mel_bins as u32)
+        .u32(KEYS.subsampling_factor, enc.subsampling_factor as u32)
+        .u32(
+            KEYS.subsampling_channels,
+            enc.subsampling_conv_channels as u32,
+        )
+        .u32(PARAKEET_TDT_SCALE_INPUT_KEY, u32::from(enc.scale_input))
+        .u32(KEYS.vocab_size, config.vocab_size as u32)
+        .u32(PARAKEET_TDT_BLANK_TOKEN_ID_KEY, config.blank_token_id)
+        .u32(
+            PARAKEET_TDT_PRED_HIDDEN_KEY,
+            config.decoder_hidden_size as u32,
+        )
+        .u32(
+            PARAKEET_TDT_PRED_LAYERS_KEY,
+            config.num_decoder_layers as u32,
+        )
+        // The joint hidden width equals the predictor projection output width
+        // (both projections land in the same 640-wide joint space for v3).
+        .u32(
+            PARAKEET_TDT_JOINT_HIDDEN_KEY,
+            config.decoder_hidden_size as u32,
+        )
+        .u32(PARAKEET_TDT_N_DURATIONS_KEY, config.durations.len() as u32)
+        .u32(
+            PARAKEET_TDT_MAX_SYMBOLS_PER_STEP_KEY,
+            config.max_symbols_per_step as u32,
+        )
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata();
+    insert_metadata_u32_array(&mut metadata, PARAKEET_TDT_DURATIONS_KEY, &config.durations);
     metadata
 }
 

@@ -27,10 +27,11 @@ use crate::models::fastconformer::{
     parakeet_import::{MappedTensor, TensorStorage, build_runtime_tensors, map_encoder, mapped},
 };
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, read_source_json_file, validate_error,
-    validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, read_source_json_file, validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
+};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
 const SOURCE_CONFIG_JSON: &str = "config.json";
@@ -93,22 +94,16 @@ pub fn convert_local_parakeet_ctc_source_to_runtime_pack(
     )?;
     let metadata = parakeet_runtime_gguf_metadata(&config, request, &vocab_tokens);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(PARAKEET_CTC_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "parakeet-ctc OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "parakeet-ctc OASR",
+    )?;
     Ok(ParakeetCtcImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         blank_token_id,
     })
@@ -144,38 +139,27 @@ fn parakeet_runtime_gguf_metadata(
 ) -> BTreeMap<String, GgufWriteValue> {
     let enc = &config.encoder_config;
     let head_dim = enc.hidden_size / enc.num_attention_heads.max(1);
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32(KEYS.n_layers, enc.num_hidden_layers as u32);
-    put_u32(KEYS.hidden_size, enc.hidden_size as u32);
-    put_u32(KEYS.n_heads, enc.num_attention_heads as u32);
-    put_u32(KEYS.head_dim, head_dim as u32);
-    put_u32(KEYS.ffn_dim, enc.intermediate_size as u32);
-    put_u32(KEYS.conv_kernel, enc.conv_kernel_size as u32);
-    put_u32(KEYS.n_mels, enc.num_mel_bins as u32);
-    put_u32(KEYS.subsampling_factor, enc.subsampling_factor as u32);
-    put_u32(
-        KEYS.subsampling_channels,
-        enc.subsampling_conv_channels as u32,
-    );
-    put_u32(KEYS.vocab_size, config.vocab_size as u32);
-    put_u32(
-        super::runtime_contract::PARAKEET_CTC_BLANK_TOKEN_ID_KEY,
-        config.pad_token_id,
-    );
-
-    metadata.insert(
-        TOKENIZER_GGML_TOKENS_KEY.to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .u32(KEYS.n_layers, enc.num_hidden_layers as u32)
+        .u32(KEYS.hidden_size, enc.hidden_size as u32)
+        .u32(KEYS.n_heads, enc.num_attention_heads as u32)
+        .u32(KEYS.head_dim, head_dim as u32)
+        .u32(KEYS.ffn_dim, enc.intermediate_size as u32)
+        .u32(KEYS.conv_kernel, enc.conv_kernel_size as u32)
+        .u32(KEYS.n_mels, enc.num_mel_bins as u32)
+        .u32(KEYS.subsampling_factor, enc.subsampling_factor as u32)
+        .u32(
+            KEYS.subsampling_channels,
+            enc.subsampling_conv_channels as u32,
+        )
+        .u32(KEYS.vocab_size, config.vocab_size as u32)
+        .u32(
+            super::runtime_contract::PARAKEET_CTC_BLANK_TOKEN_ID_KEY,
+            config.pad_token_id,
+        )
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata()
 }
 
 #[cfg(test)]

@@ -23,15 +23,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::VerifiedPack;
+use crate::arch::SENSEVOICE_GGML_ARCHITECTURE_ID;
 use crate::ggml_runtime::{GgufWriteTensor, GgufWriteValue};
 use crate::models::local_source_import::{
     LocalSourceImportError, SafetensorsFile, encode_mapped_tensor, f32_tensor, validate_error,
     validate_output_pack_extension,
 };
-use crate::models::oasr_metadata::{OasrPackWriter, PackEnvelope};
+use crate::models::oasr_metadata::{
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_TOKENS_KEY,
+};
 use crate::models::pack_quant::{PackQuant, QuantizedAxis, TensorQuantizationContract, TensorRole};
 
-use crate::arch::SENSEVOICE_GGML_ARCHITECTURE_ID;
+use super::runtime_contract::{
+    SENSEVOICE_CTC_BLANK_TOKEN_ID_KEY, SENSEVOICE_D_MODEL_KEY, SENSEVOICE_FEATURE_DIM_KEY,
+    SENSEVOICE_FFN_DIM_KEY, SENSEVOICE_FSMN_KERNEL_KEY, SENSEVOICE_N_HEADS_KEY,
+    SENSEVOICE_N_LAYERS_KEY, SENSEVOICE_TP_LAYERS_KEY, SENSEVOICE_VOCAB_SIZE_KEY,
+};
 
 const SOURCE_MODEL_SAFETENSORS: &str = "model.safetensors";
 const SOURCE_AM_MVN: &str = "am.mvn";
@@ -106,23 +113,16 @@ pub fn convert_local_sensevoice_source_to_runtime_pack(
     ));
 
     let metadata = sensevoice_runtime_gguf_metadata(&hparams, request, &vocab_tokens);
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(SENSEVOICE_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "sensevoice GGUF writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "sensevoice GGUF",
+    )?;
     Ok(SenseVoiceImportResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         tensor_count,
         vocab_size: vocab_tokens.len(),
     })
@@ -534,30 +534,19 @@ fn sensevoice_runtime_gguf_metadata(
     request: &SenseVoiceImportRequest,
     vocab_tokens: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    let mut put_str = |key: &str, value: &str| {
-        metadata.insert(key.to_string(), GgufWriteValue::String(value.to_string()));
-    };
-    put_str("openasr.model.id", &request.model_id);
-
-    let mut put_u32 = |key: &str, value: u32| {
-        metadata.insert(key.to_string(), GgufWriteValue::U32(value));
-    };
-    put_u32("sensevoice.n_layers", hparams.n_layers as u32);
-    put_u32("sensevoice.tp_layers", hparams.tp_layers as u32);
-    put_u32("sensevoice.d_model", hparams.d_model as u32);
-    put_u32("sensevoice.n_heads", hparams.n_heads as u32);
-    put_u32("sensevoice.ffn_dim", hparams.ffn_dim as u32);
-    put_u32("sensevoice.fsmn_kernel", hparams.fsmn_kernel as u32);
-    put_u32("sensevoice.feature_dim", hparams.feature_dim as u32);
-    put_u32("sensevoice.vocab_size", hparams.vocab_size as u32);
-    put_u32("ctc.blank_token_id", SENSEVOICE_CTC_BLANK_ID);
-
-    metadata.insert(
-        "tokenizer.ggml.tokens".to_string(),
-        GgufWriteValue::StringArray(vocab_tokens.to_vec()),
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str("openasr.model.id", &request.model_id)
+        .u32(SENSEVOICE_N_LAYERS_KEY, hparams.n_layers as u32)
+        .u32(SENSEVOICE_TP_LAYERS_KEY, hparams.tp_layers as u32)
+        .u32(SENSEVOICE_D_MODEL_KEY, hparams.d_model as u32)
+        .u32(SENSEVOICE_N_HEADS_KEY, hparams.n_heads as u32)
+        .u32(SENSEVOICE_FFN_DIM_KEY, hparams.ffn_dim as u32)
+        .u32(SENSEVOICE_FSMN_KERNEL_KEY, hparams.fsmn_kernel as u32)
+        .u32(SENSEVOICE_FEATURE_DIM_KEY, hparams.feature_dim as u32)
+        .u32(SENSEVOICE_VOCAB_SIZE_KEY, hparams.vocab_size as u32)
+        .u32(SENSEVOICE_CTC_BLANK_TOKEN_ID_KEY, SENSEVOICE_CTC_BLANK_ID)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, vocab_tokens)
+        .build_family_metadata()
 }
 
 #[cfg(test)]
@@ -643,6 +632,35 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn build_sensevoice_runtime_tensors_rejects_non_finite_f16_when_decoding_to_f32() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        // Q8_0 import decodes both the F32 bias and the aligned projection.
+        for (name, shape, bits) in [
+            ("ctc.ctc_lo.bias", &[32][..], 0x7c00_u16),
+            ("ctc.ctc_lo.weight", &[1, 32][..], 0x7e00),
+        ] {
+            let header = serde_json::to_vec(&serde_json::json!({
+                (name): {"dtype": "F16", "shape": shape, "data_offsets": [0, 64]}
+            }))
+            .unwrap();
+            let mut payload = [0; 64];
+            payload[..2].copy_from_slice(&bits.to_le_bytes());
+            let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&header);
+            bytes.extend_from_slice(&payload);
+            std::fs::write(file.path(), bytes).unwrap();
+            let safetensors = SafetensorsFile::open(file.path()).unwrap();
+            let error = build_sensevoice_runtime_tensors(&safetensors, PackQuant::Q8_0)
+                .expect_err("non-finite F16 source must fail when decoded to f32");
+            assert!(matches!(
+                error,
+                LocalSourceImportError::Validate(message)
+                    if message == format!("safetensors tensor '{name}' contains non-finite F16 value")
+            ));
+        }
     }
 
     #[test]

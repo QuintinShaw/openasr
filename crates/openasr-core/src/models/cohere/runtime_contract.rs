@@ -2,17 +2,17 @@ use thiserror::Error;
 
 use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW};
 
+use crate::GgufTensorIndex;
 use crate::arch::{COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID, GENERAL_ARCHITECTURE_KEY};
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_string_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, required_string_scalar, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingRequirement, TensorBindingSpec, render_shape,
-    require_tensor as require_tensor_binding, tensor_binding_descriptors,
+    require_tensor, tensor_binding_descriptors, validate_named_tensors,
     validate_tensor_binding_descriptors,
 };
-use crate::{GgufTensorIndex, GgufTensorMetadata};
 
 use super::tensor_names::{
     DEC_EMB_LN_BIAS, DEC_EMB_LN_WEIGHT, DEC_EMB_WEIGHT, DEC_HEAD_BIAS, DEC_HEAD_WEIGHT,
@@ -92,26 +92,29 @@ pub(crate) fn parse_cohere_transcribe_execution_metadata<M: ScalarMetadataView>(
         );
     }
 
-    let vocab_size = required_usize(metadata, COHERE_TRANSCRIBE_VOCAB_SIZE_KEY)?;
-    let encoder_layers = required_usize(metadata, COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY)?;
-    let encoder_d_model = required_usize(metadata, COHERE_TRANSCRIBE_ENCODER_D_MODEL_KEY)?;
-    let encoder_heads = required_usize(metadata, COHERE_TRANSCRIBE_ENCODER_HEADS_KEY)?;
-    let encoder_head_dim = required_usize(metadata, COHERE_TRANSCRIBE_ENCODER_HEAD_DIM_KEY)?;
-    let encoder_ffn_dim = required_usize(metadata, COHERE_TRANSCRIBE_ENCODER_FFN_DIM_KEY)?;
-    let encoder_conv_kernel = required_usize(metadata, COHERE_TRANSCRIBE_ENCODER_CONV_KERNEL_KEY)?;
-    let decoder_layers = required_usize(metadata, COHERE_TRANSCRIBE_DECODER_LAYERS_KEY)?;
-    let decoder_d_model = required_usize(metadata, COHERE_TRANSCRIBE_DECODER_D_MODEL_KEY)?;
-    let decoder_heads = required_usize(metadata, COHERE_TRANSCRIBE_DECODER_HEADS_KEY)?;
-    let decoder_head_dim = required_usize(metadata, COHERE_TRANSCRIBE_DECODER_HEAD_DIM_KEY)?;
-    let decoder_ffn_dim = required_usize(metadata, COHERE_TRANSCRIBE_DECODER_FFN_DIM_KEY)?;
-    let decoder_max_context = required_usize(metadata, COHERE_TRANSCRIBE_DECODER_MAX_CONTEXT_KEY)?;
-    let decoder_start_token_id =
-        required_u32(metadata, COHERE_TRANSCRIBE_DECODER_START_TOKEN_ID_KEY)?;
-    let sample_rate_hz = required_u32(metadata, COHERE_TRANSCRIBE_AUDIO_SAMPLE_RATE_KEY)?;
-    let n_mels = required_usize(metadata, COHERE_TRANSCRIBE_AUDIO_MELS_COUNT_KEY)?;
-    let n_fft = required_usize(metadata, COHERE_TRANSCRIBE_AUDIO_N_FFT_KEY)?;
-    let hop_length = required_usize(metadata, COHERE_TRANSCRIBE_AUDIO_HOP_LENGTH_KEY)?;
-    let win_length = required_usize(metadata, COHERE_TRANSCRIBE_AUDIO_WIN_LENGTH_KEY)?;
+    let required_usize =
+        |key| required_usize_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let required_u32 =
+        |key| required_u32_scalar(metadata, key).map_err(map_metadata_contract_error);
+    let vocab_size = required_usize(COHERE_TRANSCRIBE_VOCAB_SIZE_KEY)?;
+    let encoder_layers = required_usize(COHERE_TRANSCRIBE_ENCODER_LAYERS_KEY)?;
+    let encoder_d_model = required_usize(COHERE_TRANSCRIBE_ENCODER_D_MODEL_KEY)?;
+    let encoder_heads = required_usize(COHERE_TRANSCRIBE_ENCODER_HEADS_KEY)?;
+    let encoder_head_dim = required_usize(COHERE_TRANSCRIBE_ENCODER_HEAD_DIM_KEY)?;
+    let encoder_ffn_dim = required_usize(COHERE_TRANSCRIBE_ENCODER_FFN_DIM_KEY)?;
+    let encoder_conv_kernel = required_usize(COHERE_TRANSCRIBE_ENCODER_CONV_KERNEL_KEY)?;
+    let decoder_layers = required_usize(COHERE_TRANSCRIBE_DECODER_LAYERS_KEY)?;
+    let decoder_d_model = required_usize(COHERE_TRANSCRIBE_DECODER_D_MODEL_KEY)?;
+    let decoder_heads = required_usize(COHERE_TRANSCRIBE_DECODER_HEADS_KEY)?;
+    let decoder_head_dim = required_usize(COHERE_TRANSCRIBE_DECODER_HEAD_DIM_KEY)?;
+    let decoder_ffn_dim = required_usize(COHERE_TRANSCRIBE_DECODER_FFN_DIM_KEY)?;
+    let decoder_max_context = required_usize(COHERE_TRANSCRIBE_DECODER_MAX_CONTEXT_KEY)?;
+    let decoder_start_token_id = required_u32(COHERE_TRANSCRIBE_DECODER_START_TOKEN_ID_KEY)?;
+    let sample_rate_hz = required_u32(COHERE_TRANSCRIBE_AUDIO_SAMPLE_RATE_KEY)?;
+    let n_mels = required_usize(COHERE_TRANSCRIBE_AUDIO_MELS_COUNT_KEY)?;
+    let n_fft = required_usize(COHERE_TRANSCRIBE_AUDIO_N_FFT_KEY)?;
+    let hop_length = required_usize(COHERE_TRANSCRIBE_AUDIO_HOP_LENGTH_KEY)?;
+    let win_length = required_usize(COHERE_TRANSCRIBE_AUDIO_WIN_LENGTH_KEY)?;
 
     for (value, key) in [
         (vocab_size, COHERE_TRANSCRIBE_VOCAB_SIZE_KEY),
@@ -234,7 +237,7 @@ pub(crate) fn validate_cohere_transcribe_runtime_tensors_with_index(
             },
         )?;
 
-    let mel_fb = require_tensor(index, FE_MEL_FB)?;
+    let mel_fb = require_tensor(index, FE_MEL_FB, missing_required_tensor)?;
     if mel_fb.dims != vec![fft_bins as u64, metadata.n_mels as u64] {
         return Err(invalid_tensor_shape(
             FE_MEL_FB,
@@ -250,32 +253,29 @@ pub(crate) fn validate_cohere_transcribe_runtime_tensors_with_index(
         invalid_tensor_shape,
     )?;
 
-    for tensor_name in [
-        enc_pre_conv_weight(0),
-        enc_pre_conv_weight(2),
-        enc_pre_conv_weight(5),
-    ] {
-        let tensor = require_tensor(index, &tensor_name)?;
-        if tensor.dims.len() != 4 {
-            return Err(invalid_tensor_shape(
-                &tensor_name,
+    validate_named_tensors(
+        index,
+        [(0, false), (2, false), (5, false), (3, true), (6, true)]
+            .into_iter()
+            .map(|(layer, allow_folded)| (enc_pre_conv_weight(layer), allow_folded)),
+        missing_required_tensor,
+        |tensor, allow_folded| {
+            let rank = tensor.dims.len();
+            if rank == 4 || (allow_folded && rank == 2) {
+                return Ok(());
+            }
+            let reason = if allow_folded {
+                "expected rank-4 conv tensor or rank-2 folded 1x1 conv tensor"
+            } else {
+                "expected rank-4 conv weight tensor"
+            };
+            Err(invalid_tensor_shape(
+                &tensor.name,
                 &tensor.dims,
-                "expected rank-4 conv weight tensor".to_string(),
-            ));
-        }
-    }
-    for tensor_name in [enc_pre_conv_weight(3), enc_pre_conv_weight(6)] {
-        let tensor = require_tensor(index, &tensor_name)?;
-        if tensor.dims.len() != 4 && tensor.dims.len() != 2 {
-            return Err(invalid_tensor_shape(
-                &tensor_name,
-                &tensor.dims,
-                "expected rank-4 conv tensor or rank-2 folded 1x1 conv tensor".to_string(),
-            ));
-        }
-    }
-
-    Ok(())
+                reason.to_string(),
+            ))
+        },
+    )
 }
 
 pub(crate) fn cohere_transcribe_runtime_tensor_descriptors(
@@ -720,22 +720,6 @@ pub(crate) fn cohere_transcribe_runtime_tensor_descriptors(
     descriptors
 }
 
-fn required_usize<M: ScalarMetadataView>(
-    metadata: &M,
-    key: &'static str,
-) -> Result<usize, CohereTranscribeRuntimeContractError> {
-    let value = required_u64_scalar(metadata, key).map_err(map_metadata_contract_error)?;
-    u64_to_usize(value, key).map_err(map_metadata_contract_error)
-}
-
-fn required_u32<M: ScalarMetadataView>(
-    metadata: &M,
-    key: &'static str,
-) -> Result<u32, CohereTranscribeRuntimeContractError> {
-    let value = required_u64_scalar(metadata, key).map_err(map_metadata_contract_error)?;
-    u64_to_u32(value, key).map_err(map_metadata_contract_error)
-}
-
 fn map_metadata_contract_error(
     error: MetadataContractError,
 ) -> CohereTranscribeRuntimeContractError {
@@ -747,13 +731,6 @@ fn map_metadata_contract_error(
             CohereTranscribeRuntimeContractError::InvalidMetadataValue { key, reason }
         }
     }
-}
-
-fn require_tensor<'a>(
-    index: &'a GgufTensorIndex,
-    name: &str,
-) -> Result<&'a GgufTensorMetadata, CohereTranscribeRuntimeContractError> {
-    require_tensor_binding(index, name, missing_required_tensor)
 }
 
 fn missing_required_tensor(name: &str) -> CohereTranscribeRuntimeContractError {
@@ -944,6 +921,26 @@ mod tests {
             CohereTranscribeRuntimeContractError::MissingRequiredTensor { ref name }
                 if name == "dec.out_ln.weight"
         ));
+    }
+
+    #[test]
+    fn checks_regular_conv_ranks_before_foldable_conv_ranks() {
+        let file = NamedTempFile::new().expect("temp file");
+        let spec = TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("cohere-runtime-fixture")
+            .with_tensor_shape("enc.pre.conv.3.weight", [1_u64, 4, 256])
+            .with_tensor_shape("enc.pre.conv.5.weight", [3_u64, 3, 256]);
+        write_tiny_gguf_runtime_source(file.path(), &spec).expect("write fixture");
+        let index = read_gguf_tensor_index(file.path()).expect("read tensor index");
+        let metadata = parse_cohere_transcribe_execution_metadata(&spec.metadata).unwrap();
+
+        assert_eq!(
+            validate_cohere_transcribe_runtime_tensors_with_index(&index, metadata),
+            Err(CohereTranscribeRuntimeContractError::InvalidTensorShape {
+                name: "enc.pre.conv.5.weight".to_owned(),
+                shape: "[3, 3, 256]".to_owned(),
+                reason: "expected rank-4 conv weight tensor".to_owned(),
+            }),
+        );
     }
 
     #[test]

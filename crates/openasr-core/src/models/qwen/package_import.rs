@@ -4,19 +4,15 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::arch::QWEN3_ASR_GGML_ARCHITECTURE_ID;
-use crate::ggml_runtime::{
-    GgufWriteTensor, GgufWriteTensorType, GgufWriteValue, quantize_f32_to_ggml_tensor_data,
-};
+use crate::ggml_runtime::{GgufWriteTensor, GgufWriteTensorType, GgufWriteValue};
 use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale, filterbank};
 use crate::models::local_source_import::{
-    LocalSourceImportError, SafetensorsFile, compose_model_id,
-    decode_safetensors_payload_as_f16_bits, decode_safetensors_payload_as_f32, encode_f16_bits_le,
-    f32_tensor, read_source_file_bytes, read_source_json_file, split_layer_index,
-    tensor_element_count, validate_error, validate_output_pack_extension,
+    LocalSourceImportError, SafetensorsFile, compose_model_id, f32_tensor, load_gpt2_bpe_merges,
+    read_source_json_file, split_layer_index, validate_error, validate_output_pack_extension,
 };
 use crate::models::oasr_metadata::{
-    OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY, TOKENIZER_GGML_MODEL_KEY,
-    TOKENIZER_GGML_TOKENS_KEY,
+    OasrMetadataBuilder, OasrPackWriter, PackEnvelope, TOKENIZER_GGML_MERGES_KEY,
+    TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY, encode_count_checked_tensor,
 };
 // Re-exported at `pub(super)` (not just imported) because `forced_aligner_import.rs`
 // pulls these in via `use super::package_import::{insert_metadata, ...}`.
@@ -39,7 +35,6 @@ use super::tensor_names::{
 
 const SOURCE_CONFIG_JSON: &str = "config.json";
 const SOURCE_VOCAB_JSON: &str = "vocab.json";
-const SOURCE_MERGES_TXT: &str = "merges.txt";
 const SOURCE_TOKENIZER_CONFIG_JSON: &str = "tokenizer_config.json";
 const TOKENIZER_GGML_MODEL_VALUE_GPT2: &str = "gpt2";
 const OPENASR_MODEL_ID_KEY: &str = "openasr.model.id";
@@ -205,22 +200,16 @@ pub fn convert_local_qwen_source_to_runtime_pack(
     let metadata =
         qwen_runtime_gguf_metadata(request, &metadata_fields, &model_id, &tokens, &merges);
 
-    let verified = OasrPackWriter::write(
+    let (verified_pack, tensor_count) = OasrPackWriter::write_import(
         &request.output_root,
         PackEnvelope::asr(QWEN3_ASR_GGML_ARCHITECTURE_ID),
         metadata,
         &tensors,
-    )
-    .map_err(|error| {
-        validate_error(format!(
-            "Qwen local-source OASR writer failed for '{}': {error}",
-            request.output_root.display()
-        ))
-    })?;
-    let tensor_count = verified.preflight().tensor_index().tensors().len();
+        "Qwen local-source OASR",
+    )?;
     Ok(Qwen3AsrLocalSourceImportRuntimeResult {
         output_path: request.output_root.clone(),
-        verified_pack: verified,
+        verified_pack,
         model_id,
         tensor_count,
     })
@@ -261,84 +250,27 @@ pub(super) fn build_qwen_runtime_tensors(
                     "Qwen import mapped duplicate destination tensor '{mapped_name}'"
                 )));
             }
-            let target_dims = tensor.shape.clone();
             let data = file.tensor_data(tensor)?;
-            let reverse_tensor_dims = should_reverse_qwen_tensor_dims(
-                tensor.name.as_str(),
-                target_dims.as_slice(),
-                &mapped_name,
-            );
-            let effective_dims = if reverse_tensor_dims {
-                target_dims.iter().copied().rev().collect()
-            } else {
-                target_dims.clone()
-            };
-            let force_f32 = is_qwen_f32_tensor(&mapped_name, target_dims.len());
+            let mut effective_dims = tensor.shape.clone();
+            if should_reverse_qwen_tensor_dims(&tensor.name, &effective_dims, &mapped_name) {
+                effective_dims.reverse();
+            }
+            let force_f32 = is_qwen_f32_tensor(&mapped_name, effective_dims.len());
             let qtype = quantized_tensor_type_for_qwen(
                 tensor_role(&mapped_name),
                 &effective_dims,
                 force_f32,
                 quantization,
             );
-            let write_tensor = match qtype {
-                Some(tensor_type) => {
-                    let values =
-                        decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                    let expected = tensor_element_count(&tensor.name, &effective_dims)?;
-                    if values.len() != expected {
-                        return Err(validate_error(format!(
-                            "Qwen tensor '{}' decoded {} values but expected {} for dims {:?}",
-                            tensor.name,
-                            values.len(),
-                            expected,
-                            effective_dims
-                        )));
-                    }
-                    let quantized = quantize_f32_to_ggml_tensor_data(
-                        tensor_type,
-                        &effective_dims,
-                        &values,
-                    )
-                    .map_err(|error| {
-                        validate_error(format!(
-                            "Qwen quantization failed for tensor '{}' -> '{}' ({tensor_type:?}): {error}",
-                            tensor.name, mapped_name
-                        ))
-                    })?;
-                    GgufWriteTensor {
-                        name: mapped_name,
-                        dims: effective_dims,
-                        tensor_type,
-                        data: quantized,
-                    }
-                }
-                None if force_f32 => {
-                    let values =
-                        decode_safetensors_payload_as_f32(&tensor.name, &tensor.dtype, data)?;
-                    let expected = tensor_element_count(&tensor.name, &effective_dims)?;
-                    if values.len() != expected {
-                        return Err(validate_error(format!(
-                            "Qwen tensor '{}' decoded {} values but expected {} for dims {:?}",
-                            tensor.name,
-                            values.len(),
-                            expected,
-                            effective_dims
-                        )));
-                    }
-                    f32_tensor(&mapped_name, effective_dims, &values)
-                }
-                None => {
-                    let bits =
-                        decode_safetensors_payload_as_f16_bits(&tensor.name, &tensor.dtype, data)?;
-                    GgufWriteTensor {
-                        name: mapped_name,
-                        dims: effective_dims,
-                        tensor_type: GgufWriteTensorType::F16,
-                        data: encode_f16_bits_le(bits),
-                    }
-                }
-            };
-            out.push(write_tensor);
+            out.push(encode_count_checked_tensor(
+                "Qwen",
+                tensor,
+                data,
+                mapped_name,
+                effective_dims,
+                qtype,
+                force_f32,
+            )?);
         }
     }
     Ok(out)
@@ -496,131 +428,90 @@ fn qwen_runtime_gguf_metadata(
     tokens: &[String],
     merges: &[String],
 ) -> BTreeMap<String, GgufWriteValue> {
-    let mut metadata = BTreeMap::new();
-    insert_metadata(&mut metadata, OPENASR_MODEL_ID_KEY, model_id);
-
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_SAMPLE_RATE_KEY,
-        fields.sample_rate_hz,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_MELS_COUNT_KEY,
-        fields.n_mels as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_N_FFT_KEY,
-        fields.n_fft as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_WIN_LENGTH_KEY,
-        fields.win_length as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_HOP_LENGTH_KEY,
-        fields.hop_length as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_AUDIO_LAYERS_KEY,
-        fields.audio_layers as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_AUDIO_D_MODEL_KEY,
-        fields.audio_d_model as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_AUDIO_HEADS_KEY,
-        fields.audio_heads as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_LAYERS_KEY,
-        fields.llm_layers as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_D_MODEL_KEY,
-        fields.llm_d_model as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_HEADS_KEY,
-        fields.llm_heads as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_KV_HEADS_KEY,
-        fields.llm_kv_heads as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_HEAD_DIM_KEY,
-        fields.llm_head_dim as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_VOCAB_SIZE_KEY,
-        fields.vocab_size as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_LLM_MAX_POSITIONS_KEY,
-        fields.llm_max_positions as u32,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_AUDIO_START_TOKEN_ID_KEY,
-        fields.audio_start_token_id,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_AUDIO_END_TOKEN_ID_KEY,
-        fields.audio_end_token_id,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_AUDIO_PAD_TOKEN_ID_KEY,
-        fields.audio_pad_token_id,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_EOS_TOKEN_ID_KEY,
-        fields.eos_token_id,
-    );
-    insert_metadata_u32(
-        &mut metadata,
-        runtime_contract::QWEN3_PAD_TOKEN_ID_KEY,
-        fields.pad_token_id,
-    );
-
-    insert_metadata(
-        &mut metadata,
-        TOKENIZER_GGML_MODEL_KEY,
-        TOKENIZER_GGML_MODEL_VALUE_GPT2,
-    );
-    insert_metadata_string_array(&mut metadata, TOKENIZER_GGML_TOKENS_KEY, tokens);
-    insert_metadata_string_array(&mut metadata, TOKENIZER_GGML_MERGES_KEY, merges);
-
-    insert_metadata(&mut metadata, "openasr.source.name", &request.source_name);
-    insert_metadata(
-        &mut metadata,
-        "openasr.source.revision",
-        &request.source_revision,
-    );
-    insert_metadata(&mut metadata, "openasr.license.name", &request.license_name);
-    insert_metadata(
-        &mut metadata,
-        "openasr.license.source",
-        &request.license_source,
-    );
-    metadata
+    OasrMetadataBuilder::new()
+        .str(OPENASR_MODEL_ID_KEY, model_id)
+        .u32(
+            runtime_contract::QWEN3_SAMPLE_RATE_KEY,
+            fields.sample_rate_hz,
+        )
+        .u32(runtime_contract::QWEN3_MELS_COUNT_KEY, fields.n_mels as u32)
+        .u32(runtime_contract::QWEN3_N_FFT_KEY, fields.n_fft as u32)
+        .u32(
+            runtime_contract::QWEN3_WIN_LENGTH_KEY,
+            fields.win_length as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_HOP_LENGTH_KEY,
+            fields.hop_length as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_AUDIO_LAYERS_KEY,
+            fields.audio_layers as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_AUDIO_D_MODEL_KEY,
+            fields.audio_d_model as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_AUDIO_HEADS_KEY,
+            fields.audio_heads as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_LAYERS_KEY,
+            fields.llm_layers as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_D_MODEL_KEY,
+            fields.llm_d_model as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_HEADS_KEY,
+            fields.llm_heads as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_KV_HEADS_KEY,
+            fields.llm_kv_heads as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_HEAD_DIM_KEY,
+            fields.llm_head_dim as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_VOCAB_SIZE_KEY,
+            fields.vocab_size as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_LLM_MAX_POSITIONS_KEY,
+            fields.llm_max_positions as u32,
+        )
+        .u32(
+            runtime_contract::QWEN3_AUDIO_START_TOKEN_ID_KEY,
+            fields.audio_start_token_id,
+        )
+        .u32(
+            runtime_contract::QWEN3_AUDIO_END_TOKEN_ID_KEY,
+            fields.audio_end_token_id,
+        )
+        .u32(
+            runtime_contract::QWEN3_AUDIO_PAD_TOKEN_ID_KEY,
+            fields.audio_pad_token_id,
+        )
+        .u32(
+            runtime_contract::QWEN3_EOS_TOKEN_ID_KEY,
+            fields.eos_token_id,
+        )
+        .u32(
+            runtime_contract::QWEN3_PAD_TOKEN_ID_KEY,
+            fields.pad_token_id,
+        )
+        .str(TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_MODEL_VALUE_GPT2)
+        .string_array(TOKENIZER_GGML_TOKENS_KEY, tokens)
+        .string_array(TOKENIZER_GGML_MERGES_KEY, merges)
+        .str("openasr.source.name", &request.source_name)
+        .str("openasr.source.revision", &request.source_revision)
+        .str("openasr.license.name", &request.license_name)
+        .str("openasr.license.source", &request.license_source)
+        .build_family_metadata()
 }
 
 pub(super) fn patch_added_tokens(
@@ -667,23 +558,7 @@ pub(super) fn load_vocab_tokens(source_root: &Path) -> Result<Vec<String>, Local
 }
 
 pub(super) fn load_merges(source_root: &Path) -> Result<Vec<String>, LocalSourceImportError> {
-    let path = source_root.join(SOURCE_MERGES_TXT);
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let bytes = read_source_file_bytes(source_root, SOURCE_MERGES_TXT)?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| {
-        validate_error(format!(
-            "Qwen merges.txt is not valid UTF-8 ({}): {error}",
-            path.display()
-        ))
-    })?;
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(ToOwned::to_owned)
-        .collect())
+    load_gpt2_bpe_merges(source_root, "Qwen")
 }
 
 pub(super) fn discover_safetensor_files(
@@ -955,6 +830,61 @@ mod tests {
             ),
             Some(GgufWriteTensorType::Q4_K)
         );
+    }
+
+    fn import_f16_tensor(
+        name: &str,
+        bits: [u16; 6],
+    ) -> Result<Vec<super::GgufWriteTensor>, super::LocalSourceImportError> {
+        let path = tempfile::NamedTempFile::new().expect("temp file");
+        let header = serde_json::to_vec(
+            &serde_json::json!({(name): {"dtype":"F16","shape":[2,3],"data_offsets":[0,12]}}),
+        )
+        .unwrap();
+        let mut file = Vec::from((header.len() as u64).to_le_bytes());
+        file.extend_from_slice(&header);
+        file.extend(bits.into_iter().flat_map(u16::to_le_bytes));
+        std::fs::write(path.path(), file).expect("write fixture");
+        let source = super::SafetensorsFile::open(path.path()).expect("open fixture");
+        super::build_qwen_runtime_tensors(
+            &[source],
+            PackQuant::Fp16,
+            qwen_tensor_role,
+            4,
+            8,
+            16_000,
+            8,
+        )
+    }
+
+    #[test]
+    fn f16_import_preserves_finite_payload_bits_and_ggml_orientation() {
+        let bits = [0, 0x8000, 1, 0x3c00, 0x7bff, 0xfbff];
+        let tensors = import_f16_tensor("thinker.model.embed_tokens.weight", bits)
+            .expect("import finite F16");
+        let embedding = tensors
+            .iter()
+            .find(|tensor| tensor.name == super::TOKEN_EMBD_WEIGHT)
+            .expect("mapped embedding");
+        assert_eq!(embedding.dims, [3, 2]);
+        assert_eq!(embedding.tensor_type, GgufWriteTensorType::F16);
+        assert_eq!(
+            embedding.data,
+            bits.into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn f32_norm_import_rejects_non_finite_f16_source_values() {
+        for bits in [0x7c00, 0xfc00, 0x7e01] {
+            let error = import_f16_tensor("thinker.model.norm.weight", [0, 0, bits, 0, 0, 0])
+                .expect_err("reject non-finite F16");
+            assert!(
+                matches!(error, super::LocalSourceImportError::Validate(reason) if reason == "safetensors tensor 'thinker.model.norm.weight' contains non-finite F16 value")
+            );
+        }
     }
 
     #[test]

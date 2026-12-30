@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::local_source_import::{
-    LocalSourceImportError, encode_f16_bits_le, f32_tensor, validate_error,
+    LocalSourceImportError, SafetensorsTensorHeader, decode_safetensors_payload_as_f32,
+    encode_f16_bits_le, encode_mapped_tensor, f32_tensor, tensor_element_count, validate_error,
 };
 use super::runtime_contract::{
     MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
@@ -534,6 +535,46 @@ pub(crate) fn float_tensor(
         tensor_type: GgufWriteTensorType::F16,
         data: encode_f16_bits_le(bits),
     }
+}
+
+/// Some importers check the mapped element count after decoding to F32,
+/// but preserve the source bits on the native F16 path.
+pub(crate) fn encode_count_checked_tensor(
+    family: &str,
+    source: &SafetensorsTensorHeader,
+    data: &[u8],
+    name: String,
+    dims: Vec<u64>,
+    quantized: Option<GgufWriteTensorType>,
+    force_f32: bool,
+) -> Result<GgufWriteTensor, LocalSourceImportError> {
+    if quantized.is_none() && !force_f32 {
+        return encode_mapped_tensor(family, source, data, name, dims, None, false);
+    }
+    let values = decode_safetensors_payload_as_f32(&source.name, &source.dtype, data)?;
+    let expected = tensor_element_count(&source.name, &dims)?;
+    if values.len() != expected {
+        return Err(validate_error(format!(
+            "{family} tensor '{}' decoded {} values but expected {expected} for dims {dims:?}",
+            source.name,
+            values.len()
+        )));
+    }
+    let Some(tensor_type) = quantized else {
+        return Ok(f32_tensor(name, dims, &values));
+    };
+    let data = quantize_f32_to_ggml_tensor_data(tensor_type, &dims, &values).map_err(|error| {
+        validate_error(format!(
+            "{family} quantization failed for tensor '{}' -> '{name}' ({tensor_type:?}): {error}",
+            source.name
+        ))
+    })?;
+    Ok(GgufWriteTensor {
+        name,
+        dims,
+        tensor_type,
+        data,
+    })
 }
 
 /// Importers that validate every source as f32 must not bypass that check

@@ -1,5 +1,4 @@
-use crate::ggml_runtime::GGML_TYPE_F32;
-use crate::ggml_runtime::GgufTensorDataReader;
+use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GgufTensorDataReader};
 use crate::models::tensor_binding::render_shape;
 
 use super::runtime_contract::CohereTranscribeExecutionMetadata;
@@ -15,7 +14,6 @@ use super::weights::{
     load_tensor_weight_with_required_dims_and_ranks_for_runtime_expected_type, load_vector_weight,
 };
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereEncoderLayerWeights {
     pub ff1_norm_weight: CohereVectorWeight,
@@ -59,7 +57,6 @@ pub(crate) struct CohereEncoderLayerWeights {
     pub out_norm_bias: CohereVectorWeight,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub(crate) struct CohereTranscribeEncoderWeights {
     pub pre_conv0_weight: CohereTensorWeight,
@@ -164,7 +161,6 @@ impl CohereTranscribeEncoderWeights {
 }
 
 pub(crate) type CohereEncoderWeightsError = CohereWeightLoadError;
-const GGML_TYPE_F16: i32 = 1;
 const COHERE_ENCODER_CONV_BN_EPSILON: f32 = 1.0e-5;
 
 pub(crate) fn load_cohere_transcribe_encoder_weights_from_reader(
@@ -178,78 +174,38 @@ pub(crate) fn load_cohere_transcribe_encoder_weights_from_reader(
     let enc_ffn_dim = metadata.encoder_ffn_dim;
     let conv_kernel = metadata.encoder_conv_kernel;
 
-    let pre_conv0_weight_name = enc_pre_conv_weight(0);
-    let pre_conv0_bias_name = enc_pre_conv_bias(0);
-    let pre_conv2_weight_name = enc_pre_conv_weight(2);
-    let pre_conv2_bias_name = enc_pre_conv_bias(2);
-    let pre_conv3_weight_name = enc_pre_conv_weight(3);
-    let pre_conv3_bias_name = enc_pre_conv_bias(3);
-    let pre_conv5_weight_name = enc_pre_conv_weight(5);
-    let pre_conv5_bias_name = enc_pre_conv_bias(5);
-    let pre_conv6_weight_name = enc_pre_conv_weight(6);
-    let pre_conv6_bias_name = enc_pre_conv_bias(6);
-
-    let pre_conv0_weight = load_tensor_weight_with_rank_for_runtime_expected_type(
-        reader,
-        &pre_conv0_weight_name,
-        4,
-        GGML_TYPE_F32,
-    )?;
-    let pre_conv0_bias = load_vector_weight(
-        reader,
-        &pre_conv0_bias_name,
-        infer_conv_bias_len(&pre_conv0_weight)?,
-    )?;
-    let pre_conv2_weight = load_tensor_weight_with_rank_for_runtime_expected_type(
-        reader,
-        &pre_conv2_weight_name,
-        4,
-        GGML_TYPE_F16,
-    )?;
-    let pre_conv2_bias = load_vector_weight(
-        reader,
-        &pre_conv2_bias_name,
-        infer_conv_bias_len(&pre_conv2_weight)?,
-    )?;
-    let pre_conv3_weight = normalize_pointwise_preconv_weight(
-        load_tensor_weight_with_required_dims_and_ranks_for_runtime_expected_type(
+    let with_bias = |stage, weight: CohereTensorWeight| -> Result<_, CohereEncoderWeightsError> {
+        let bias = load_vector_weight(
             reader,
-            &pre_conv3_weight_name,
+            &enc_pre_conv_bias(stage),
+            infer_conv_bias_len(&weight)?,
+        )?;
+        Ok((weight, bias))
+    };
+    let conv = |stage, dtype| {
+        let weight = load_tensor_weight_with_rank_for_runtime_expected_type(
+            reader,
+            &enc_pre_conv_weight(stage),
+            4,
+            dtype,
+        )?;
+        with_bias(stage, weight)
+    };
+    let pointwise = |stage| {
+        let weight = load_tensor_weight_with_required_dims_and_ranks_for_runtime_expected_type(
+            reader,
+            &enc_pre_conv_weight(stage),
             &[2, 4],
             &[256],
             GGML_TYPE_F32,
-        )?,
-    );
-    let pre_conv3_bias = load_vector_weight(
-        reader,
-        &pre_conv3_bias_name,
-        infer_conv_bias_len(&pre_conv3_weight)?,
-    )?;
-    let pre_conv5_weight = load_tensor_weight_with_rank_for_runtime_expected_type(
-        reader,
-        &pre_conv5_weight_name,
-        4,
-        GGML_TYPE_F16,
-    )?;
-    let pre_conv5_bias = load_vector_weight(
-        reader,
-        &pre_conv5_bias_name,
-        infer_conv_bias_len(&pre_conv5_weight)?,
-    )?;
-    let pre_conv6_weight = normalize_pointwise_preconv_weight(
-        load_tensor_weight_with_required_dims_and_ranks_for_runtime_expected_type(
-            reader,
-            &pre_conv6_weight_name,
-            &[2, 4],
-            &[256],
-            GGML_TYPE_F32,
-        )?,
-    );
-    let pre_conv6_bias = load_vector_weight(
-        reader,
-        &pre_conv6_bias_name,
-        infer_conv_bias_len(&pre_conv6_weight)?,
-    )?;
+        )?;
+        with_bias(stage, normalize_pointwise_preconv_weight(weight))
+    };
+    let (pre_conv0_weight, pre_conv0_bias) = conv(0, GGML_TYPE_F32)?;
+    let (pre_conv2_weight, pre_conv2_bias) = conv(2, GGML_TYPE_F16)?;
+    let (pre_conv3_weight, pre_conv3_bias) = pointwise(3)?;
+    let (pre_conv5_weight, pre_conv5_bias) = conv(5, GGML_TYPE_F16)?;
+    let (pre_conv6_weight, pre_conv6_bias) = pointwise(6)?;
 
     let pre_out_weight =
         load_matrix_weight_with_required_dim(reader, ENC_PRE_OUT_WEIGHT, enc_d_model)?;
@@ -258,62 +214,29 @@ pub(crate) fn load_cohere_transcribe_encoder_weights_from_reader(
         load_matrix_weight_for_runtime(reader, ENC_PROJ_WEIGHT, dec_d_model, enc_d_model)?;
     let encoder_projection_bias = load_vector_weight(reader, ENC_PROJ_BIAS, dec_d_model)?;
 
+    let matrix = |name: &str, rows, cols| load_matrix_weight_for_runtime(reader, name, rows, cols);
+    let vector = |name: &str, len| load_vector_weight(reader, name, len);
     let mut layers = Vec::with_capacity(metadata.encoder_layers);
     for layer_idx in 0..metadata.encoder_layers {
         let names = encoder_layer_tensor_names(layer_idx);
         let mut layer = CohereEncoderLayerWeights {
-            ff1_norm_weight: load_vector_weight(reader, &names.ff1_norm_weight, enc_d_model)?,
-            ff1_norm_bias: load_vector_weight(reader, &names.ff1_norm_bias, enc_d_model)?,
-            ff1_up_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.ff1_up_weight,
-                enc_ffn_dim,
-                enc_d_model,
-            )?,
-            ff1_up_bias: load_vector_weight(reader, &names.ff1_up_bias, enc_ffn_dim)?,
-            ff1_down_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.ff1_down_weight,
-                enc_d_model,
-                enc_ffn_dim,
-            )?,
-            ff1_down_bias: load_vector_weight(reader, &names.ff1_down_bias, enc_d_model)?,
-            attn_norm_weight: load_vector_weight(reader, &names.attn_norm_weight, enc_d_model)?,
-            attn_norm_bias: load_vector_weight(reader, &names.attn_norm_bias, enc_d_model)?,
-            attn_q_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.attn_q_weight,
-                enc_d_model,
-                enc_d_model,
-            )?,
-            attn_q_bias: load_vector_weight(reader, &names.attn_q_bias, enc_d_model)?,
-            attn_k_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.attn_k_weight,
-                enc_d_model,
-                enc_d_model,
-            )?,
-            attn_k_bias: load_vector_weight(reader, &names.attn_k_bias, enc_d_model)?,
-            attn_v_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.attn_v_weight,
-                enc_d_model,
-                enc_d_model,
-            )?,
-            attn_v_bias: load_vector_weight(reader, &names.attn_v_bias, enc_d_model)?,
-            attn_out_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.attn_out_weight,
-                enc_d_model,
-                enc_d_model,
-            )?,
-            attn_out_bias: load_vector_weight(reader, &names.attn_out_bias, enc_d_model)?,
-            attn_pos_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.attn_pos_weight,
-                enc_d_model,
-                enc_d_model,
-            )?,
+            ff1_norm_weight: vector(&names.ff1_norm_weight, enc_d_model)?,
+            ff1_norm_bias: vector(&names.ff1_norm_bias, enc_d_model)?,
+            ff1_up_weight: matrix(&names.ff1_up_weight, enc_ffn_dim, enc_d_model)?,
+            ff1_up_bias: vector(&names.ff1_up_bias, enc_ffn_dim)?,
+            ff1_down_weight: matrix(&names.ff1_down_weight, enc_d_model, enc_ffn_dim)?,
+            ff1_down_bias: vector(&names.ff1_down_bias, enc_d_model)?,
+            attn_norm_weight: vector(&names.attn_norm_weight, enc_d_model)?,
+            attn_norm_bias: vector(&names.attn_norm_bias, enc_d_model)?,
+            attn_q_weight: matrix(&names.attn_q_weight, enc_d_model, enc_d_model)?,
+            attn_q_bias: vector(&names.attn_q_bias, enc_d_model)?,
+            attn_k_weight: matrix(&names.attn_k_weight, enc_d_model, enc_d_model)?,
+            attn_k_bias: vector(&names.attn_k_bias, enc_d_model)?,
+            attn_v_weight: matrix(&names.attn_v_weight, enc_d_model, enc_d_model)?,
+            attn_v_bias: vector(&names.attn_v_bias, enc_d_model)?,
+            attn_out_weight: matrix(&names.attn_out_weight, enc_d_model, enc_d_model)?,
+            attn_out_bias: vector(&names.attn_out_bias, enc_d_model)?,
+            attn_pos_weight: matrix(&names.attn_pos_weight, enc_d_model, enc_d_model)?,
             attn_pos_bias_u: super::weights::load_flattened_matrix_vector_weight(
                 reader,
                 &names.attn_pos_bias_u,
@@ -324,51 +247,41 @@ pub(crate) fn load_cohere_transcribe_encoder_weights_from_reader(
                 &names.attn_pos_bias_v,
                 [enc_head_dim, enc_heads],
             )?,
-            conv_norm_weight: load_vector_weight(reader, &names.conv_norm_weight, enc_d_model)?,
-            conv_norm_bias: load_vector_weight(reader, &names.conv_norm_bias, enc_d_model)?,
+            conv_norm_weight: vector(&names.conv_norm_weight, enc_d_model)?,
+            conv_norm_bias: vector(&names.conv_norm_bias, enc_d_model)?,
             conv_pw1_weight: load_tensor_weight_with_required_dims_and_ranks_for_runtime(
                 reader,
                 &names.conv_pw1_weight,
                 &[2, 3],
                 &[enc_d_model * 2, enc_d_model],
             )?,
-            conv_pw1_bias: load_vector_weight(reader, &names.conv_pw1_bias, enc_d_model * 2)?,
+            conv_pw1_bias: vector(&names.conv_pw1_bias, enc_d_model * 2)?,
             conv_dw_weight: load_tensor_weight_with_required_dims_and_ranks(
                 reader,
                 &names.conv_dw_weight,
                 &[2, 3],
                 &[enc_d_model, conv_kernel],
             )?,
-            conv_dw_bias: load_vector_weight(reader, &names.conv_dw_bias, enc_d_model)?,
-            conv_bn_weight: load_vector_weight(reader, &names.conv_bn_weight, enc_d_model)?,
-            conv_bn_bias: load_vector_weight(reader, &names.conv_bn_bias, enc_d_model)?,
-            conv_bn_mean: load_vector_weight(reader, &names.conv_bn_mean, enc_d_model)?,
-            conv_bn_var: load_vector_weight(reader, &names.conv_bn_var, enc_d_model)?,
+            conv_dw_bias: vector(&names.conv_dw_bias, enc_d_model)?,
+            conv_bn_weight: vector(&names.conv_bn_weight, enc_d_model)?,
+            conv_bn_bias: vector(&names.conv_bn_bias, enc_d_model)?,
+            conv_bn_mean: vector(&names.conv_bn_mean, enc_d_model)?,
+            conv_bn_var: vector(&names.conv_bn_var, enc_d_model)?,
             conv_pw2_weight: load_tensor_weight_with_required_dims_and_ranks_for_runtime(
                 reader,
                 &names.conv_pw2_weight,
                 &[2, 3],
                 &[enc_d_model, enc_d_model],
             )?,
-            conv_pw2_bias: load_vector_weight(reader, &names.conv_pw2_bias, enc_d_model)?,
-            ff2_norm_weight: load_vector_weight(reader, &names.ff2_norm_weight, enc_d_model)?,
-            ff2_norm_bias: load_vector_weight(reader, &names.ff2_norm_bias, enc_d_model)?,
-            ff2_up_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.ff2_up_weight,
-                enc_ffn_dim,
-                enc_d_model,
-            )?,
-            ff2_up_bias: load_vector_weight(reader, &names.ff2_up_bias, enc_ffn_dim)?,
-            ff2_down_weight: load_matrix_weight_for_runtime(
-                reader,
-                &names.ff2_down_weight,
-                enc_d_model,
-                enc_ffn_dim,
-            )?,
-            ff2_down_bias: load_vector_weight(reader, &names.ff2_down_bias, enc_d_model)?,
-            out_norm_weight: load_vector_weight(reader, &names.out_norm_weight, enc_d_model)?,
-            out_norm_bias: load_vector_weight(reader, &names.out_norm_bias, enc_d_model)?,
+            conv_pw2_bias: vector(&names.conv_pw2_bias, enc_d_model)?,
+            ff2_norm_weight: vector(&names.ff2_norm_weight, enc_d_model)?,
+            ff2_norm_bias: vector(&names.ff2_norm_bias, enc_d_model)?,
+            ff2_up_weight: matrix(&names.ff2_up_weight, enc_ffn_dim, enc_d_model)?,
+            ff2_up_bias: vector(&names.ff2_up_bias, enc_ffn_dim)?,
+            ff2_down_weight: matrix(&names.ff2_down_weight, enc_d_model, enc_ffn_dim)?,
+            ff2_down_bias: vector(&names.ff2_down_bias, enc_d_model)?,
+            out_norm_weight: vector(&names.out_norm_weight, enc_d_model)?,
+            out_norm_bias: vector(&names.out_norm_bias, enc_d_model)?,
         };
         if std::env::var_os("OPENASR_COHERE_DISABLE_BN_FOLD").is_none() {
             fold_conformer_conv_batchnorm_into_depthwise(&mut layer, enc_d_model)?;

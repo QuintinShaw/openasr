@@ -11,9 +11,9 @@ use thiserror::Error;
 use crate::GgufTensorIndex;
 use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
 use crate::models::oasr_metadata::{TOKENIZER_GGML_MODEL_KEY, TOKENIZER_GGML_TOKENS_KEY};
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_string_scalar, required_u64_scalar,
-    u64_to_u32, u64_to_usize, validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, required_string_scalar, validate_positive_usize,
 };
 use crate::models::tensor_binding::render_shape;
 
@@ -255,12 +255,8 @@ pub(crate) fn parse_s2t_execution_metadata<M: ScalarMetadataView>(
 ) -> Result<S2tExecutionMetadata, S2tRuntimeContractError> {
     let map_meta =
         |error: MetadataContractError| S2tRuntimeContractError::Metadata(error.to_string());
-    let usize_key = |key: &'static str| -> Result<usize, S2tRuntimeContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key).map_err(map_meta)?, key).map_err(map_meta)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, S2tRuntimeContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key).map_err(map_meta)?, key).map_err(map_meta)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key).map_err(map_meta);
+    let u32_key = |key| required_u32_scalar(metadata, key).map_err(map_meta);
 
     let architecture =
         required_string_scalar(metadata, GENERAL_ARCHITECTURE_KEY).map_err(map_meta)?;

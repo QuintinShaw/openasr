@@ -10,10 +10,11 @@ use thiserror::Error;
 
 use crate::GgufTensorIndex;
 use crate::ggml_runtime::GgufMetadata;
-use crate::models::oasr_metadata::TOKENIZER_GGML_TOKENS_KEY;
+use crate::models::oasr_metadata::{
+    TOKENIZER_GGML_TOKENS_KEY, required_u32_scalar, required_usize_scalar,
+};
 use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
-    validate_positive_usize,
+    MetadataContractError, ScalarMetadataView, validate_positive_usize,
 };
 use crate::models::tensor_binding::{
     TensorBindingDescriptor, TensorBindingDescriptorRequirement, render_shape,
@@ -131,12 +132,8 @@ fn invalid_tensor_shape(
 pub(crate) fn parse_firered_aed_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedAedExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
-    let u32_key = |key: &'static str| -> Result<u32, MetadataContractError> {
-        u64_to_u32(required_u64_scalar(metadata, key)?, key)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key);
+    let u32_key = |key| required_u32_scalar(metadata, key);
     let encoder_n_layers = usize_key(FIRERED_ENCODER_N_LAYERS_KEY)?;
     let d_model = usize_key(FIRERED_ENCODER_D_MODEL_KEY)?;
     let n_heads = usize_key(FIRERED_ENCODER_N_HEADS_KEY)?;
@@ -245,9 +242,7 @@ pub(crate) fn validate_firered_aed_frontend_contract<M: ScalarMetadataView>(
     metadata: &M,
     feature_dim: usize,
 ) -> Result<(), MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key);
     let sample_rate_hz = usize_key(FIRERED_AUDIO_SAMPLE_RATE_KEY)?;
     let n_fft = usize_key(FIRERED_AUDIO_N_FFT_KEY)?;
     let frame_length_ms = usize_key(FIRERED_AUDIO_FRAME_LENGTH_MS_KEY)?;

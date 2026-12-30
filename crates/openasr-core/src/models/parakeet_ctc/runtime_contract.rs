@@ -11,9 +11,8 @@ use crate::models::fastconformer::{
     parakeet::Parakeet,
     parakeet_contract::{EncoderKeys, TensorContractError},
 };
-use crate::models::runtime_contract::{
-    MetadataContractError, ScalarMetadataView, required_u64_scalar, u64_to_u32, u64_to_usize,
-};
+use crate::models::oasr_metadata::{required_u32_scalar, required_usize_scalar};
+use crate::models::runtime_contract::{MetadataContractError, ScalarMetadataView};
 use crate::models::tensor_binding::{TensorBindingDescriptor, TensorBindingDescriptorRequirement};
 
 pub(crate) const PARAKEET_SUBSAMPLING_FACTOR_KEY: &str = "parakeet.subsampling_factor";
@@ -53,9 +52,7 @@ pub(crate) struct ParakeetCtcExecutionMetadata {
 pub(crate) fn parse_parakeet_ctc_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<ParakeetCtcExecutionMetadata, MetadataContractError> {
-    let usize_key = |key: &'static str| -> Result<usize, MetadataContractError> {
-        u64_to_usize(required_u64_scalar(metadata, key)?, key)
-    };
+    let usize_key = |key| required_usize_scalar(metadata, key);
     let parsed = ParakeetCtcExecutionMetadata {
         n_layers: usize_key(KEYS.n_layers)?,
         hidden_size: usize_key(KEYS.hidden_size)?,
@@ -67,10 +64,7 @@ pub(crate) fn parse_parakeet_ctc_execution_metadata<M: ScalarMetadataView>(
         subsampling_factor: usize_key(KEYS.subsampling_factor)?,
         subsampling_channels: usize_key(KEYS.subsampling_channels)?,
         vocab_size: usize_key(KEYS.vocab_size)?,
-        blank_token_id: u64_to_u32(
-            required_u64_scalar(metadata, PARAKEET_CTC_BLANK_TOKEN_ID_KEY)?,
-            PARAKEET_CTC_BLANK_TOKEN_ID_KEY,
-        )?,
+        blank_token_id: required_u32_scalar(metadata, PARAKEET_CTC_BLANK_TOKEN_ID_KEY)?,
     };
     let ParakeetCtcExecutionMetadata {
         subsampling_factor,
