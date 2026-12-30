@@ -6010,6 +6010,104 @@ fn migration_reclaims_a_legacy_copy_whose_ref_already_exists() {
 }
 
 #[test]
+fn startup_migration_does_not_guess_a_root_when_config_is_invalid() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
+    let models = home.path().join("models");
+    let (legacy, bytes) =
+        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
+    fs::write(home.path().join("config.json"), "{").unwrap();
+    assert!(matches!(
+        migrate_model_store_at_startup(home.path()),
+        Err(PullError::Config(_))
+    ));
+    assert_eq!(fs::read(legacy).unwrap(), bytes);
+    assert!(!models.join("refs").exists());
+}
+
+#[test]
+fn startup_migration_keeps_legacy_bytes_when_a_ref_is_corrupt() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
+    let models = home.path().join("models");
+    let (legacy, bytes) =
+        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
+    let reference = models.join("refs/moonshine-tiny/q8_0.json");
+    fs::create_dir_all(reference.parent().unwrap()).unwrap();
+    fs::write(&reference, "invalid").unwrap();
+
+    let report = migrate_model_store_at_startup(home.path()).unwrap();
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(fs::read(&legacy).unwrap(), bytes);
+    assert!(legacy.with_file_name("installed.json").is_file());
+    assert_eq!(fs::read_to_string(reference).unwrap(), "invalid");
+}
+
+#[test]
+fn concurrent_startup_migrations_publish_one_complete_pack() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
+    let models = home.path().join("models");
+    let (_, bytes) = write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
+    let start = std::sync::Barrier::new(2);
+    let migrate = || {
+        start.wait();
+        migrate_model_store_at_startup(home.path()).unwrap()
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let peer = scope.spawn(migrate);
+        (migrate(), peer.join().unwrap())
+    });
+    assert_eq!(first.migrated.len() + second.migrated.len(), 1);
+    let packs = list_installed_packs(home.path()).unwrap();
+    assert_eq!(packs.len(), 1);
+    assert_eq!(fs::read(&packs[0].path).unwrap(), bytes);
+}
+
+#[test]
+fn startup_migration_defers_a_busy_variant_and_preserves_unrelated_files() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
+    let models = home.path().join("models");
+    let (legacy, bytes) =
+        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
+    let note = legacy.with_file_name("notes.txt");
+    fs::write(&note, "keep").unwrap();
+    fs::create_dir_all(models.join("staging")).unwrap();
+    let lock = PullLock::acquire(&models.join("staging/moonshine-tiny-q8_0.lock")).unwrap();
+    let busy = migrate_model_store_at_startup(home.path()).unwrap();
+    assert_eq!(busy.failures.len(), 1);
+    assert_eq!(fs::read(&legacy).unwrap(), bytes);
+    assert!(!models.join("refs").exists());
+    drop(lock);
+
+    let retry = migrate_model_store_at_startup(home.path()).unwrap();
+    assert_eq!(retry.migrated.len(), 1);
+    assert!(!legacy.exists());
+    assert_eq!(fs::read_to_string(note).unwrap(), "keep");
+    assert!(
+        migrate_model_store_at_startup(home.path())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn startup_migration_reports_unwritable_staging_without_removing_the_source() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
+    let models = home.path().join("models");
+    let (legacy, bytes) =
+        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
+    // Deterministic even as root, unlike chmod on the temporary directory.
+    fs::write(models.join("staging"), "not a directory").unwrap();
+    let report = migrate_model_store_at_startup(home.path()).unwrap();
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(fs::read(&legacy).unwrap(), bytes);
+    assert!(legacy.with_file_name("installed.json").is_file());
+}
+
+#[test]
 fn migration_is_idempotent() {
     let home = tempfile::tempdir().unwrap();
     let models = home.path().join("models");

@@ -1082,41 +1082,54 @@ impl LegacyMigrationReport {
 ///   them, and the legacy record is revoked only after the ref is durable. A
 ///   crash at any point leaves at worst an unreferenced object (collectable)
 ///   and never a ref pointing at nothing.
-/// * **Move, do not copy.** Landing is a rename, so within one filesystem no
-///   pack bytes are copied; only the verification pass reads them. A models
-///   root that spans devices falls back to a copying admission.
+/// * **Verified cleanup.** Admission copies and verifies the source before
+///   publication. A pre-existing ref alone is never proof of duplication.
 pub fn migrate_legacy_model_store(home: &Path) -> Result<LegacyMigrationReport, PullError> {
-    let root = models_root(home);
+    // Unlike a lookup, a writer must not guess the default root when a
+    // configured override cannot be read.
+    let root = crate::config::models_dir(home, &crate::config::load_config(home)?);
     let mut report = LegacyMigrationReport::default();
-    let Ok(model_dirs) = fs::read_dir(&root) else {
-        return Ok(report);
+    reject_symlink(&root)?;
+    let model_dirs = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(source) => return Err(PullError::Io { path: root, source }),
     };
     for model_dir in model_dirs {
-        let model_dir = model_dir.map_err(|source| PullError::Io {
-            path: root.clone(),
-            source,
-        })?;
+        let Some(model_dir) = legacy_directory(&root, model_dir, &mut report) else {
+            continue;
+        };
         if matches!(
-            model_dir.file_name().to_str(),
+            model_dir.file_name().and_then(|name| name.to_str()),
             Some("objects" | "refs" | "staging" | "locks")
         ) {
             continue;
         }
-        let Ok(quant_dirs) = fs::read_dir(model_dir.path()) else {
-            continue;
+        let quant_dirs = match fs::read_dir(&model_dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                report.failures.push(LegacyMigrationFailure {
+                    path: model_dir,
+                    reason: error.to_string(),
+                });
+                continue;
+            }
         };
         for quant_dir in quant_dirs {
-            let quant_dir = quant_dir.map_err(|source| PullError::Io {
-                path: model_dir.path(),
-                source,
-            })?;
-            let quant_path = quant_dir.path();
-            let metadata_path = quant_path.join("installed.json");
-            let Ok(contents) = fs::read_to_string(&metadata_path) else {
+            let Some(quant_path) = legacy_directory(&model_dir, quant_dir, &mut report) else {
                 continue;
             };
-            let Ok(legacy) = serde_json::from_str::<InstalledPack>(&contents) else {
-                continue;
+            let metadata_path = quant_path.join("installed.json");
+            let legacy = match read_legacy_record(&metadata_path) {
+                Ok(Some(pack)) => pack,
+                Ok(None) => continue,
+                Err(reason) => {
+                    report.failures.push(LegacyMigrationFailure {
+                        path: metadata_path,
+                        reason,
+                    });
+                    continue;
+                }
             };
             if let Err(reason) =
                 crate::installed_model_store::validate_legacy_record(&legacy, &quant_path)
@@ -1145,6 +1158,37 @@ pub fn migrate_legacy_model_store(home: &Path) -> Result<LegacyMigrationReport, 
     Ok(report)
 }
 
+fn legacy_directory(
+    parent: &Path,
+    entry: io::Result<fs::DirEntry>,
+    report: &mut LegacyMigrationReport,
+) -> Option<PathBuf> {
+    match entry.and_then(|entry| Ok((entry.file_type()?, entry.path()))) {
+        Ok((kind, path)) if kind.is_dir() => Some(path),
+        Ok(_) => None,
+        Err(error) => {
+            report.failures.push(LegacyMigrationFailure {
+                path: parent.to_path_buf(),
+                reason: error.to_string(),
+            });
+            None
+        }
+    }
+}
+
+fn read_legacy_record(path: &Path) -> Result<Option<InstalledPack>, String> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+        Ok(meta) if !meta.is_file() => return Err("not a regular legacy record".into()),
+        Ok(_) => {}
+    }
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
 struct LegacyRecordOutcome {
     published_ref: bool,
     reclaimed_bytes: u64,
@@ -1160,14 +1204,45 @@ fn migrate_one_legacy_record(
         .join("refs")
         .join(&legacy.model_id)
         .join(format!("{}.json", legacy.quant));
-    // A durable ref is the migration commit point. If a previous run died after
-    // publishing it, the legacy tree is pure duplication: finish the cleanup
-    // rather than re-admitting mutable legacy bytes. Leaving it is exactly the
-    // leak that made a converted store carry two copies of every pack.
-    if ref_path.is_file() {
+    // Serialize both crash recovery and first publication with installs/removals.
+    let staging = root.join("staging");
+    ensure_safe_directory_under_root(root, &staging)?;
+    let lock_path = staging.join(format!("{}-{}.lock", legacy.model_id, legacy.quant));
+    let _lock = PullLock::acquire(&lock_path)?;
+    // A peer may have finished while this process was validating the pack.
+    let record_path = quant_path.join("installed.json");
+    match read_legacy_record(&record_path) {
+        Ok(None) => {
+            return Ok(LegacyRecordOutcome {
+                published_ref: false,
+                reclaimed_bytes: 0,
+            });
+        }
+        Ok(Some(current)) if &current == legacy => {}
+        _ => return Err(PullError::UnsafeStoragePath { path: record_path }),
+    }
+    reject_symlink(&ref_path)?;
+    if ref_path.try_exists().map_err(|source| PullError::Io {
+        path: ref_path.clone(),
+        source,
+    })? {
+        // A corrupt ref or a newer install may name different bytes. Keep both
+        // unless the authoritative object and the legacy file really match.
+        let conflict = || PullError::RuntimeValidation {
+            path: ref_path.clone(),
+            reason: "existing ref does not prove a duplicate legacy pack".into(),
+        };
+        let current = list_installed_packs_without_gc(home)?
+            .into_iter()
+            .find(|pack| pack.model_id == legacy.model_id && pack.quant == legacy.quant)
+            .ok_or_else(conflict)?;
+        let actual = file_size_and_sha256(&current.path)?;
+        if actual.1 != current.sha256 || actual != file_size_and_sha256(&legacy.path)? {
+            return Err(conflict());
+        }
         return Ok(LegacyRecordOutcome {
             published_ref: false,
-            reclaimed_bytes: discard_legacy_quant_dir(root, quant_path)?,
+            reclaimed_bytes: discard_legacy_copy(root, quant_path, legacy)?,
         });
     }
 
@@ -1178,7 +1253,7 @@ fn migrate_one_legacy_record(
     // copies, hashes and verifies one held descriptor generation before any
     // object becomes visible. Migration is a one-time cold operation, so that
     // correctness boundary is worth the copy and removes the special writer.
-    let admitted = admit_model_content(&legacy.path, home, None)?;
+    let admitted = admit_model_content_into_root(&legacy.path, root, None)?;
     let size_bytes = admitted.size_bytes();
     let digest = admitted.digest().to_string();
 
@@ -1197,25 +1272,17 @@ fn migrate_one_legacy_record(
         source: legacy.source.clone(),
     };
     let paths = pull_paths(home, &target)?;
-    ensure_storage_dir_within_root(home, &paths)?;
-    ensure_safe_directory_under_root(root, &content_store::objects_root(root))?;
-    let _lock = PullLock::acquire(&paths.lock_path)?;
-    // Re-check under the lock: a concurrent install of the same variant may have
-    // published the ref while this record was being hashed.
-    if ref_path.is_file() {
-        return Ok(LegacyRecordOutcome {
-            published_ref: false,
-            reclaimed_bytes: discard_legacy_quant_dir(root, quant_path)?,
-        });
+    if paths.lock_path != lock_path {
+        return Err(PullError::UnsafeStoragePath { path: paths.dir });
     }
+    ensure_storage_dir_within_root(home, &paths)?;
 
     // Preserve the old bytes until the new ref is durable.
     write_installed_record(&target, &paths)?;
-    let mut reclaimed_bytes = remove_file_reporting_size(&legacy.path)?;
     // Keep the exact verified admission lease alive until the durable logical
     // reference is visible. No later path-based validation is substituted.
     let (_validated_lease, _verified_pack, _, _, _) = admitted.into_parts();
-    reclaimed_bytes += discard_legacy_quant_dir(root, quant_path)?;
+    let reclaimed_bytes = discard_legacy_copy(root, quant_path, legacy)?;
     Ok(LegacyRecordOutcome {
         published_ref: true,
         reclaimed_bytes,
@@ -1239,36 +1306,16 @@ fn remove_file_reporting_size(path: &Path) -> Result<u64, PullError> {
     }
 }
 
-/// Drop a fully superseded `<models>/<model>/<quant>/` tree and report the bytes
-/// it was holding. Only reached once the content-addressed ref for the same
-/// variant is durable, so nothing here is the last copy of anything.
-fn discard_legacy_quant_dir(root: &Path, quant_path: &Path) -> Result<u64, PullError> {
+/// Only the pack and its record are superseded, never other user files.
+fn discard_legacy_copy(
+    root: &Path,
+    quant_path: &Path,
+    legacy: &InstalledPack,
+) -> Result<u64, PullError> {
     ensure_safe_directory_under_root(root, quant_path)?;
-    let mut reclaimed = 0;
-    if let Ok(entries) = fs::read_dir(quant_path) {
-        for entry in entries.flatten() {
-            reclaimed += entry
-                .metadata()
-                .map(|metadata| {
-                    if metadata.is_file() {
-                        metadata.len()
-                    } else {
-                        0
-                    }
-                })
-                .unwrap_or(0);
-        }
-    }
-    match fs::remove_dir_all(quant_path) {
-        Ok(()) => atomic_file::sync_parent_dir_best_effort(quant_path),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(source) => {
-            return Err(PullError::Io {
-                path: quant_path.to_path_buf(),
-                source,
-            });
-        }
-    }
+    let mut reclaimed = remove_file_reporting_size(&legacy.path)?;
+    reclaimed += remove_file_reporting_size(&quant_path.join("installed.json"))?;
+    let _ = fs::remove_dir(quant_path);
     if let Some(model_dir) = quant_path.parent() {
         // Only ever removes an already-empty directory, so a sibling quant that
         // has not migrated yet is never touched.
