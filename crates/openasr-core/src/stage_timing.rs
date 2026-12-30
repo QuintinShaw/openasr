@@ -19,7 +19,7 @@
 //! `symphonia`/`rubato` feature-trimming comments in the workspace
 //! `Cargo.toml`). Every function here only ever writes to local stderr --
 //! never a network call -- matching the no-telemetry product promise; see
-//! `AGENTS.md` and `docs/agents/domain.md`.
+//! `AGENTS.md`.
 //!
 //! This is intentionally additive: existing log lines this workspace's tests
 //! match on exact text (e.g. the `"OpenASR server listening on http://"`
