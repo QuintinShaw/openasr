@@ -197,6 +197,13 @@ def check_inputs(source, target, commits, row, *, host_surface=None):
     return before, after, review
 
 
+def _verified_catalog(path: Path, signature: Path) -> dict:
+    check_manifest_binding(
+        label=str(path), catalog_path=path, manifest_path=signature, allow_dev_key=False,
+    )
+    return json.loads(path.read_bytes())
+
+
 def current_catalog(work):
     root = Path("model-registry")
     # Snapshot once. Never compare a later checkout to an earlier verification.
@@ -204,10 +211,7 @@ def current_catalog(work):
     signature = work / "catalog.public.signature.json"
     for dest in (path, signature):
         shutil.copyfile(root / dest.name, dest)
-    check_manifest_binding(
-        label=str(path), catalog_path=path, manifest_path=signature, allow_dev_key=False,
-    )
-    document = json.loads(path.read_bytes())
+    document = _verified_catalog(path, signature)
     manifest = metadata._read(signature)
     require(manifest["catalog_epoch"] == int((root / "catalog.epoch").read_text()), "stale catalog epoch")
     for host in ("catalog.openasr.org", "catalog.openasr.cn"):
