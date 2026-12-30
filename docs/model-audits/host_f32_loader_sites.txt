@@ -50,6 +50,12 @@ moss_transcribe_diarize/adaptor_graph.rs
 moss_transcribe_diarize/encoder_graph.rs
 # Causal 3x3 convolution kernels and biases only.
 nemotron_streaming/subsampling.rs
+# Test-only diagnostic encoder graph (unregistered, no production path
+# reaches it). It admits only packs whose stored tensors are F32/F16 and
+# rejects every other stored type, so no quantized weight is dequantized
+# at load; exact copies are uploaded arena-resident for parity
+# measurement against F32 reference outputs.
+omnilingual_llm/encoder_graph.rs
 qwen/audio_encoder.rs
 qwen/frontend.rs
 qwen/llm_transformer.rs
