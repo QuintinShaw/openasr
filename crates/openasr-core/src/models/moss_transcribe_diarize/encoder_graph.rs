@@ -435,11 +435,9 @@ impl MossEncoderRuntime {
     }
 
     /// Run one 30s-chunk encoder+adaptor forward pass: `mel` is
-    /// `[n_mels, mel_frames]`
-    /// row-major (mel-major, frame-minor -- matches
-    /// `whisper::whisper_log_mel_spectrogram_16khz_mono_v0`'s own output
-    /// layout, so it uploads with zero reshaping). Always produces exactly
-    /// `max_source_positions` output frames (a full un-trimmed 30s chunk);
+    /// `[n_mels, mel_frames]` row-major (mel-major, frame-minor), matching the
+    /// shared Whisper log-mel frontend's output without reshaping. Always
+    /// produces exactly `max_source_positions` frames (a full untrimmed 30s chunk);
     /// the caller trims to the chunk's own valid length (see `executor.rs`).
     ///
     /// Accelerated lanes view and time-merge the valid encoder prefix on the
@@ -1236,8 +1234,8 @@ mod parity_tests {
     use crate::ggml_runtime::{
         GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgufTensorDataReader, read_gguf_metadata,
     };
+    use crate::models::audio_frontend::whisper_log_mel::whisper_log_mel_spectrogram_16khz_mono_v0;
     use crate::models::moss_transcribe_diarize::runtime_contract::parse_encoder_metadata;
-    use crate::models::whisper::whisper_log_mel_spectrogram_16khz_mono_v0;
 
     const REAL_PACK_ENV: &str = "OPENASR_MOSS_TD_ENCODER_REAL_PACK";
     /// Optional override for the harness input wav (defaults to

@@ -5,8 +5,6 @@ use crate::ggml_runtime::{
 };
 use crate::models::native_execution_services::current_execution_placement;
 
-pub(crate) use super::sanm_support::sanm_graph_config as sensevoice_encoder_graph_config;
-
 pub(crate) fn sensevoice_sanm_flash_attention_enabled(
     config: &GgmlCpuGraphConfig,
     backend_preference: Option<&RequestBackendPreference>,
@@ -40,6 +38,7 @@ pub(crate) fn sensevoice_sanm_flash_attention_for_current_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nn::sanm_support::sanm_graph_config;
 
     fn exactly_addressable_preference(provider: ExecutionProvider) -> RequestBackendPreference {
         RequestBackendPreference::Exact(crate::device::execution_route::ResolvedExecutionRoute {
@@ -60,7 +59,7 @@ mod tests {
     #[test]
     fn encoder_preserves_the_resolved_metal_backend() {
         assert_eq!(
-            sensevoice_encoder_graph_config(GgmlCpuGraphBackend::Metal).backend,
+            sanm_graph_config(GgmlCpuGraphBackend::Metal).backend,
             GgmlCpuGraphBackend::Metal
         );
     }

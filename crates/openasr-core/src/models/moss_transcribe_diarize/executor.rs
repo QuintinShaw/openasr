@@ -30,6 +30,7 @@ use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeOutputPlan, GgmlNativeGqaCapability,
     RequestBackendPreference, ResolvedFamilyRuntimeInput, request_backend_override,
 };
+use crate::models::audio_frontend::whisper_log_mel::whisper_log_mel_spectrogram_16khz_mono_v0;
 use crate::models::decode_policy_component_registry::{
     BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
 };
@@ -58,7 +59,6 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
-use crate::models::whisper::whisper_log_mel_spectrogram_16khz_mono_v0;
 use crate::nn::causal_lm::{
     Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
     Qwen3AsrPromptTokenInput,

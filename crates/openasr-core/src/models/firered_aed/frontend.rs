@@ -1,8 +1,4 @@
-//! Compatibility exports for FireRed LLM, plus the AED frontend oracles.
-
-pub(crate) use super::firered_encoder_support::frontend::{
-    FRAME_LENGTH_SAMPLES, FRAME_SHIFT_SAMPLES, FireRedFbankFrontend, SAMPLE_RATE_HZ, apply_cmvn,
-};
+//! AED frontend oracles.
 
 #[cfg(test)]
 mod tests {

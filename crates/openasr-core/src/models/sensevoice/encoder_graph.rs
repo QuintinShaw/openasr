@@ -32,10 +32,6 @@ use super::encoder_weights::{NamedTensor, SenseVoiceEncoderWeights, SenseVoiceLa
 use super::graph_config::sensevoice_sanm_flash_attention_for_current_request;
 use super::runtime_contract::SenseVoiceExecutionMetadata;
 use super::sanm_support::input::sanm_inverse_timescales;
-pub(crate) use super::sanm_support::input::{
-    SanmEncoderInput as SenseVoiceEncoderInput,
-    build_sanm_encoder_input as build_sensevoice_encoder_input,
-};
 use super::sanm_support::sanm_graph_config;
 
 const SANM_ARENA_TENSORS_PER_LAYER: usize = 9;

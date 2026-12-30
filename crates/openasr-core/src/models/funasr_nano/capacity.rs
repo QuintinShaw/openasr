@@ -6,9 +6,8 @@
 //! - KV geometry comes straight off the parsed pack (`funasr.llm.*` are
 //!   required metadata keys).
 //! - The audio-token count walks the exact runtime pipeline arithmetic:
-//!   snip-edges kaldi fbank framing (SenseVoice `WavFrontend` constants the
-//!   executor reuses -- 16 kHz / 25 ms / 10 ms), FunASR LFR stacking
-//!   (`LFR_N = 6`), and the official low-frame-rate truncation
+//!   snip-edges kaldi fbank framing (16 kHz / 25 ms / 10 ms), shared SAN-M
+//!   LFR stacking (`LFR_N = 6`), and the official low-frame-rate truncation
 //!   ([`super::decode_prompt::funasr_nano_audio_token_count`], the same
 //!   function the real decode path calls).
 //! - The generation budget reuses the executor's own constant, so planning
@@ -23,8 +22,8 @@ use crate::models::ggml_asr_executor::{
     GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
     GgmlAsrDecoderStateStreamContract as Stream, decoder_planning as planning,
 };
-use crate::models::sensevoice::frontend::{SAMPLE_RATE_HZ, sensevoice_lfr_frame_count_for_samples};
 use crate::nn::decoder::LlmKvCacheSpec;
+use crate::nn::sanm_support::frontend::{SAMPLE_RATE_HZ, sanm_lfr_frame_count_for_samples};
 
 use super::decode_prompt::funasr_nano_audio_token_count;
 use super::executor::FUNASR_NANO_MAX_GENERATED_TOKENS;
@@ -68,7 +67,7 @@ pub(crate) fn funasr_nano_kv_geometry(decoder: &FunasrNanoDecoderMetadata) -> Kv
 pub(crate) fn funasr_nano_audio_token_count_for_samples(
     samples: usize,
 ) -> Result<usize, TopologyError> {
-    let lfr_frames = sensevoice_lfr_frame_count_for_samples(samples);
+    let lfr_frames = sanm_lfr_frame_count_for_samples(samples);
     if lfr_frames == 0 {
         return Err(TopologyError::Unavailable {
             reason: "funasr-nano audio is too short to produce one fbank frame".to_string(),

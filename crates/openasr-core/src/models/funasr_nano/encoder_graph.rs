@@ -1,9 +1,9 @@
-//! Fun-ASR-Nano SAN-M encoder graph: `build_sensevoice_encoder_input` (host-
+//! Fun-ASR-Nano SAN-M encoder graph: `build_sanm_encoder_input` (host-
 //! prepared `[560, frames]` scaled-by-sqrt(d_model) + sinusoidal PE, NO prompt
 //! rows) -> 50 SAN-M `enc.blk.*` (block 0 at 560-dim input) -> `enc.after_norm`
 //! -> 20 `tp.blk.*` -> `tp.norm` -> the hidden state `[512, frames]` the adaptor
-//! consumes. This is a trimmed copy of `sensevoice::encoder_graph`: the per-
-//! layer math is the shared `nn::encoder::sanm_fsmn_encoder_layer` primitive,
+//! consumes. The per-layer math is the shared
+//! `nn::encoder::sanm_fsmn_encoder_layer` primitive,
 //! but Fun-ASR-Nano's encoder uses LayerNorm eps = 1e-5 (not SenseVoice's
 //! 1e-12), takes NO SenseVoice CTC-multitask prompt rows, and stops at
 //! `tp.norm` (no CTC head) -- it outputs hidden states, not `[vocab, frames]`
@@ -24,8 +24,7 @@ use crate::nn::encoder::{
 };
 use crate::nn::half::f32_to_f16_bits;
 use crate::nn::norm::{AffineLayerNormSteps, apply_affine_layer_norm};
-
-use crate::models::sensevoice::graph_config::sensevoice_encoder_graph_config;
+use crate::nn::sanm_support::sanm_graph_config;
 
 use super::runtime_contract::{FUNASR_NANO_ENCODER_LAYER_NORM_EPSILON, FunasrNanoEncoderMetadata};
 
@@ -314,7 +313,7 @@ impl FunasrNanoEncoderGraph {
         let weights = load_encoder_weights(&reader, &guard, &metadata)?;
 
         let total_layers = weights.enc_layers.len() + weights.tp_layers.len();
-        let mut config = sensevoice_encoder_graph_config(backend);
+        let mut config = sanm_graph_config(backend);
         let graph_capacity = sanm_fsmn_graph_node_capacity(
             total_layers,
             FUNASR_NANO_FIXED_GRAPH_NODES,
@@ -400,8 +399,7 @@ impl FunasrNanoEncoderGraph {
 
     /// Encode a full utterance. `input` is the host-prepared `[feature_dim,
     /// frames]` matrix (scaled by sqrt(d_model) with the sinusoidal PE added,
-    /// no prompt rows) produced by `sensevoice::encoder_graph::
-    /// build_sensevoice_encoder_input`.
+    /// no prompt rows) produced by the shared `build_sanm_encoder_input`.
     pub(crate) fn encode(
         &mut self,
         input_data: &[f32],
