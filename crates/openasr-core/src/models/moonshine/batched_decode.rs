@@ -1,3 +1,4 @@
+use crate::models::seq2seq_step::{self, BatchSlot, decode_error};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -21,19 +22,15 @@ use crate::models::decode_policy_component_registry::BuiltinDecodePolicySeq2SeqT
 use crate::models::device_greedy_token::DeviceGreedyStepOutputMode;
 use crate::models::phrase_bias_decode::build_token_phrase_biases;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStopReason,
-    build_seq2seq_greedy_stop_token_ids,
+    Seq2SeqGreedyDecodeConfig, Seq2SeqGreedyDecodeStopReason,
 };
 #[cfg(test)]
 use crate::models::seq2seq_serve_batch::{Envelope, OwnerThreadState};
 use crate::models::seq2seq_serve_batch::{
-    SERVE_BATCH_CANCEL_REASON, Seq2SeqServeBatchFamily, Seq2SeqServeRuntime, ServeBatchConfig,
-    ServeBatchEngineRegistry,
+    Seq2SeqServeBatchFamily, Seq2SeqServeRuntime, ServeBatchConfig, ServeBatchEngineRegistry,
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
-use crate::models::serve_batch_env::{
-    serve_batch_estimate_seq2seq_slot_bytes, serve_batch_select_and_apply_greedy_step,
-};
+use crate::models::serve_batch_env::serve_batch_estimate_seq2seq_slot_bytes;
 use crate::{Segment, Transcription};
 
 const MOONSHINE_SERVE_BATCH_MAX_BATCH_LIMIT: usize = 8;
@@ -153,29 +150,14 @@ pub(super) struct MoonshineFamily;
 #[cfg(test)]
 type MoonshineServeBatchEnvelope = Envelope<MoonshineFamily>;
 
-pub(crate) struct MoonshineBatchSlot {
-    job: MoonshineServeBatchJob,
-    stop_token_ids: Vec<u32>,
-    generated_tokens: Vec<u32>,
-    /// Per-token softmax probability, parallel to `generated_tokens`.
-    generated_probabilities: Vec<f32>,
-    /// How this slot's decode ended, `None` while it is still running.
-    /// Mirrors the single-utterance driver so a guard-truncated slot is
-    /// distinguishable from one that reached its stop token.
-    stop_reason: Option<Seq2SeqGreedyDecodeStopReason>,
-}
+type MoonshineBatchSlot = BatchSlot<MoonshineFamily>;
 
 pub(super) fn submit_moonshine_serve_batch_job(
     registry: &MoonshineServeBatchEngineRegistry,
     config: MoonshineServeBatchConfig,
     job: MoonshineServeBatchJob,
 ) -> Result<MoonshineDecodeOutput, MoonshineServeBatchError> {
-    let config = config.validate_for_job::<MoonshineFamily>(&job)?;
-    let key = MoonshineFamily::engine_key(&job, config.max_batch);
-    let engine = registry.engine_for_key(key.clone(), config)?;
-    let result = engine.submit(job);
-    registry.evict_after_candidate_failure(&key, &engine);
-    result
+    seq2seq_step::submit(registry, config, job)
 }
 
 pub(super) fn shutdown_moonshine_serve_batch_engines(registry: &MoonshineServeBatchEngineRegistry) {
@@ -214,7 +196,7 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
             &job.runtime_preflight,
             None,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<MoonshineFamily>)
     }
 
     fn build_batched(job: &Self::Job, n_seq: usize) -> Result<Self, Self::Error> {
@@ -230,7 +212,7 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
             None,
             crate::models::device_greedy_token::DeviceGreedyStepOutputMode::FullLogits,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<MoonshineFamily>)
     }
 
     fn populate_cross_attention_cache_serial(
@@ -238,7 +220,7 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
         job: &Self::Job,
     ) -> Result<(), Self::Error> {
         self.populate_cross_attention_cache(&job.encoder_output)
-            .map_err(map_decoder_error)
+            .map_err(decode_error::<MoonshineFamily>)
     }
 
     fn populate_cross_attention_cache_slot(
@@ -251,12 +233,12 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
             slot_index,
             &job.encoder_output,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<MoonshineFamily>)
     }
 
     fn configure_for_job(&mut self, job: &Self::Job) -> Result<(), Self::Error> {
         self.activate_decoder_state(job.decoder_state)
-            .map_err(map_decoder_error)
+            .map_err(decode_error::<MoonshineFamily>)
     }
 
     fn compute_batched_prefill_logits(
@@ -264,7 +246,7 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
         prompt_tokens: &[u32],
     ) -> Result<Vec<f32>, Self::Error> {
         MoonshineDecoderGraphRuntime::compute_batched_prefill_logits(self, prompt_tokens)
-            .map_err(map_decoder_error)
+            .map_err(decode_error::<MoonshineFamily>)
     }
 
     fn compute_reused_batched_step_logits(
@@ -276,7 +258,7 @@ impl Seq2SeqServeRuntime for MoonshineDecoderGraphRuntime {
         MoonshineDecoderGraphRuntime::compute_reused_batched_step_logits(
             self, token_ids, positions, totals,
         )
-        .map_err(map_decoder_error)
+        .map_err(decode_error::<MoonshineFamily>)
     }
 }
 
@@ -372,53 +354,18 @@ impl Seq2SeqServeBatchFamily for MoonshineFamily {
         serial_runtime: &mut Option<Self::Runtime>,
         job: Self::Job,
     ) -> Result<Self::Output, Self::Error> {
-        if serial_runtime.is_none() {
-            *serial_runtime = Some(MoonshineDecoderGraphRuntime::build_serial(&job)?);
-        }
-        let runtime =
-            serial_runtime
-                .as_mut()
-                .ok_or_else(|| MoonshineServeBatchError::OwnerFailed {
-                    reason: "moonshine serve batch serial runtime cache is unexpectedly empty"
-                        .to_string(),
-                })?;
-        runtime
-            .activate_decoder_state(job.decoder_state)
-            .map_err(map_decoder_error)?;
-        runtime
-            .populate_cross_attention_cache(&job.encoder_output)
-            .map_err(map_decoder_error)?;
-        let mut slot = MoonshineBatchSlot::new(job)?;
-        loop {
-            if slot.stop_reason.is_none()
-                && slot.generated_tokens.len() >= slot.job.decode_config.max_generated_tokens
-            {
-                slot.stop_reason = Some(Seq2SeqGreedyDecodeStopReason::BudgetExhausted);
-            }
-            if slot.is_done() {
-                break;
-            }
-            // Cooperative cancel at each token step, mirroring the shared
-            // greedy driver's L1 check: this serial path bypasses that driver
-            // (a hand-rolled loop ported verbatim, same as whisper/cohere),
-            // so it needs its own check against the job's own context.
-            if slot.job.execution_context.control.is_canceled() {
-                return Err(MoonshineServeBatchError::DecodeFailed {
-                    reason: SERVE_BATCH_CANCEL_REASON.to_string(),
-                });
-            }
+        MoonshineBatchSlot::decode_serial(serial_runtime, job, |runtime, slot| {
             let token_id = slot
                 .generated_tokens
                 .last()
                 .copied()
                 .unwrap_or(slot.job.decode_config.initial_prompt_tokens[0]);
             let position = slot.generated_tokens.len();
-            let logits = runtime
+            runtime
                 .compute_incremental_step_logits(token_id, position)
-                .map_err(map_decoder_error)?;
-            slot.select_next_token_from_logits(logits)?;
-        }
-        slot.finish()
+                .map_err(decode_error::<MoonshineFamily>)
+        })?
+        .finish()
     }
 
     fn decode_failed(reason: String) -> Self::Error {
@@ -488,54 +435,6 @@ impl MoonshineServeBatchJob {
 }
 
 impl MoonshineBatchSlot {
-    fn new(job: MoonshineServeBatchJob) -> Result<Self, MoonshineServeBatchError> {
-        if job.decode_config.initial_prompt_tokens.is_empty() {
-            return Err(MoonshineServeBatchError::DecodeFailed {
-                reason: "moonshine serve batch requires at least one prompt token".to_string(),
-            });
-        }
-        if job.decode_config.vocab_size == 0 {
-            return Err(MoonshineServeBatchError::DecodeFailed {
-                reason: "moonshine serve batch requires vocab_size > 0".to_string(),
-            });
-        }
-        if job.decode_config.max_generated_tokens == 0 {
-            return Err(MoonshineServeBatchError::DecodeFailed {
-                reason: "moonshine serve batch requires max_generated_tokens > 0".to_string(),
-            });
-        }
-        let stop_token_ids = build_seq2seq_greedy_stop_token_ids(&job.decode_config);
-        Ok(Self {
-            job,
-            stop_token_ids,
-            generated_tokens: Vec::new(),
-            generated_probabilities: Vec::new(),
-            stop_reason: None,
-        })
-    }
-
-    /// Whether this slot's decode has ended, for any reason. Callers that
-    /// need to know WHY (a guard cut vs a real stop token) read
-    /// `stop_reason` directly.
-    fn is_done(&self) -> bool {
-        self.stop_reason.is_some()
-    }
-
-    fn select_next_token_from_logits(
-        &mut self,
-        logits: Vec<f32>,
-    ) -> Result<(), MoonshineServeBatchError> {
-        serve_batch_select_and_apply_greedy_step(
-            &self.job.decode_config,
-            &mut self.generated_tokens,
-            &mut self.generated_probabilities,
-            &mut self.stop_reason,
-            self.stop_token_ids.as_slice(),
-            logits,
-        )
-        .map_err(map_greedy_error)
-    }
-
     fn finish(self) -> Result<MoonshineDecodeOutput, MoonshineServeBatchError> {
         let slot_stop_reason = self
             .stop_reason
@@ -543,9 +442,7 @@ impl MoonshineBatchSlot {
         let tokenizer = &self.job.prepared_runtime.tokenizer;
         let text = tokenizer
             .decode_text_token_ids(&self.generated_tokens)
-            .map_err(|error| MoonshineServeBatchError::DecodeFailed {
-                reason: error.to_string(),
-            })?
+            .map_err(decode_error::<MoonshineFamily>)?
             .trim()
             .to_string();
         let words = if self.job.word_timestamps {
@@ -561,9 +458,7 @@ impl MoonshineBatchSlot {
                         .map_err(|error| error.to_string())
                 },
             )
-            .map_err(|error| MoonshineServeBatchError::DecodeFailed {
-                reason: error.to_string(),
-            })?
+            .map_err(decode_error::<MoonshineFamily>)?
         } else {
             Vec::new()
         };
@@ -628,20 +523,6 @@ pub(super) fn moonshine_serve_batch_decode_config(
             }
         })?,
     })
-}
-
-fn map_decoder_error(
-    error: super::decoder_graph::MoonshineDecoderGraphError,
-) -> MoonshineServeBatchError {
-    MoonshineServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    }
-}
-
-fn map_greedy_error(error: Seq2SeqGreedyDecodeError) -> MoonshineServeBatchError {
-    MoonshineServeBatchError::DecodeFailed {
-        reason: error.to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -715,7 +596,7 @@ mod tests {
         for (slot_index, slot) in slots.iter().enumerate() {
             runtime
                 .populate_cross_attention_cache_slot(slot_index, &slot.job.encoder_output)
-                .map_err(map_decoder_error)?;
+                .map_err(decode_error::<MoonshineFamily>)?;
         }
 
         let prompt_tokens = slots
@@ -731,7 +612,7 @@ mod tests {
         }
         let logits = runtime
             .compute_batched_prefill_logits(prompt_tokens)
-            .map_err(map_decoder_error)?;
+            .map_err(decode_error::<MoonshineFamily>)?;
         scatter_and_select(slots, &logits)?;
 
         loop {
@@ -777,7 +658,7 @@ mod tests {
             }
             let logits = runtime
                 .compute_reused_batched_step_logits(&token_ids, &positions, &totals)
-                .map_err(map_decoder_error)?;
+                .map_err(decode_error::<MoonshineFamily>)?;
             scatter_and_select(slots, &logits)?;
         }
         Ok(())
@@ -1351,6 +1232,27 @@ mod tests {
         assert!(fast.generated_tokens.len() <= 1);
         assert!(long.generated_tokens.len() <= 3);
         assert!(refill.generated_tokens.len() <= 1);
+
+        let (mut canceled, canceled_rx) = envelope(0.5, 1);
+        canceled.context = Arc::new(crate::RequestExecutionContext::new(
+            None,
+            Arc::new(crate::TranscriptionControl::new()),
+        ));
+        canceled.job.execution_context = canceled.context.clone();
+        canceled.context.control.request_cancel();
+        let (sibling, sibling_rx) = envelope(0.0, 1);
+        assert!(
+            state
+                .run_batch(vec![canceled, sibling], &queued_rx, 2, false)
+                .is_empty()
+        );
+        assert!(
+            matches!(canceled_rx.try_recv(), Ok(Err(MoonshineServeBatchError::DecodeFailed { reason })) if reason == crate::models::seq2seq_serve_batch::SERVE_BATCH_CANCEL_REASON)
+        );
+        assert_eq!(
+            sibling_rx.try_recv().unwrap().unwrap().generated_tokens,
+            fast.generated_tokens
+        );
     }
 
     #[test]

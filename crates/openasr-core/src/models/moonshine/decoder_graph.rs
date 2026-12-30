@@ -23,11 +23,11 @@ use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
     Seq2SeqGreedyDecodeStopReason,
 };
+use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::nn::decoder::{
     LlmResidentKvArena, Seq2SeqReusableDecodeGraph, allocate_zeroed_llm_resident_kv_arena,
-    build_fixed_kv_attention_mask_bits, build_fixed_kv_attention_mask_bits_for_sequences,
-    reusable_decode_graph_supported,
+    build_fixed_kv_attention_mask_bits, reusable_decode_graph_supported,
 };
 use crate::nn::half::f32_to_f16_bits;
 use crate::{Segment, Transcription};
@@ -1307,63 +1307,15 @@ impl MoonshineDecoderGraphRuntime {
                 reason: "moonshine batched decode requires ReusableGraph evidence".to_string(),
             });
         }
-        if self.n_seq == 1 {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: "batched moonshine decode step requires n_seq > 1".to_string(),
-            });
-        }
-        if token_ids.len() != self.n_seq
-            || positions.len() != self.n_seq
-            || total_tokens_by_sequence.len() != self.n_seq
-        {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched moonshine decode inputs must have n_seq={} entries",
-                    self.n_seq
-                ),
-            });
-        }
         let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        if positions
-            .iter()
-            .any(|&position| position >= logical_max_positions)
-        {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched moonshine decoder position exceeds max context {}",
-                    logical_max_positions
-                ),
-            });
-        }
-        if total_tokens_by_sequence
-            .iter()
-            .any(|&total_tokens| total_tokens == 0 || total_tokens > logical_max_positions)
-        {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched moonshine total token count must be in 1..={}",
-                    logical_max_positions
-                ),
-            });
-        }
-
-        let token_ids = token_ids
-            .iter()
-            .map(|&token_id| {
-                i32::try_from(token_id).map_err(|_| MoonshineDecoderGraphError::InvalidInput {
-                    reason: format!("token id {token_id} does not fit i32"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let positions = positions
-            .iter()
-            .map(|&position| {
-                i32::try_from(position).map_err(|_| MoonshineDecoderGraphError::InvalidInput {
-                    reason: format!("decoder position {position} does not fit i32"),
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let step = BatchStep::new(
+            "moonshine",
+            self.n_seq,
+            logical_max_positions,
+            token_ids,
+            positions,
+            total_tokens_by_sequence,
+        )?;
         let needs_build = self
             .reuse
             .as_ref()
@@ -1381,45 +1333,8 @@ impl MoonshineDecoderGraphRuntime {
             .reuse
             .as_mut()
             .expect("moonshine batched reusable decode graph built above");
-        let token_tensor = reuse.token_id;
-        let row_index = reuse.row_index;
-        let position_tensor = reuse.position;
-        let attention_mask = reuse.attention_mask;
-        let logits = reuse.logits;
-        let max_positions = reuse.max_positions;
-        let graph = reuse.builder();
-
-        graph
-            .set_i32_slice(token_tensor, &token_ids, "moonshine_reuse_batch_token")
-            .map_err(build_err("ggml_set_i32_slice(reuse_batch_token)"))?;
-        graph
-            .set_i32_slice(row_index, &positions, "moonshine_reuse_batch_row")
-            .map_err(build_err("ggml_set_i32_slice(reuse_batch_row)"))?;
-        graph
-            .set_i32_slice(
-                position_tensor,
-                &positions,
-                "moonshine_reuse_batch_position",
-            )
-            .map_err(build_err("ggml_set_i32_slice(reuse_batch_position)"))?;
-        let mask_bits = build_fixed_kv_attention_mask_bits_for_sequences(
-            max_positions,
-            total_tokens_by_sequence,
-        )
-        .map_err(build_err("moonshine_reuse_batch_self_mask"))?;
-        graph
-            .set_f16_bits_slice(
-                attention_mask,
-                &mask_bits,
-                "moonshine_reuse_batch_self_mask",
-            )
-            .map_err(build_err("ggml_set_f16_bits_slice(reuse_batch_mask)"))?;
-
-        graph
-            .compute_output_f32(logits, self.metadata.vocab_size * self.n_seq)
-            .map_err(|error| MoonshineDecoderGraphError::GraphExecutionFailed {
-                reason: error.to_string(),
-            })
+        step.run(reuse, self.metadata.vocab_size)
+            .map_err(Into::into)
     }
 
     pub(super) fn compute_batched_prefill_logits(
@@ -1431,27 +1346,13 @@ impl MoonshineDecoderGraphRuntime {
                 reason: "moonshine batched prefill requires ReusableGraph evidence".to_string(),
             });
         }
-        if self.n_seq == 1 {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: "batched moonshine prefill requires n_seq > 1".to_string(),
-            });
-        }
         let token_count = prompt_tokens.len();
-        if token_count == 0 {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: "batched moonshine prefill token_count must be > 0".to_string(),
-            });
-        }
-        let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        if token_count > logical_max_positions {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "batched moonshine prefill token_count {token_count} exceeds max context {}",
-                    logical_max_positions
-                ),
-            });
-        }
-
+        let prefill = Prefill::new(
+            "moonshine",
+            self.n_seq,
+            self.decoder_state.self_attention.logical_positions,
+            prompt_tokens,
+        )?;
         self.reuse = None;
         self.ensure_resident_self_kv_arena()?;
         let resident_layers = self
@@ -1460,41 +1361,12 @@ impl MoonshineDecoderGraphRuntime {
             .expect("moonshine resident self-KV arena initialized above")
             .graph_tensors();
 
-        let output_tokens = token_count
-            .checked_mul(self.n_seq)
-            .ok_or(MoonshineDecoderGraphError::ShapeOverflow)?;
-        let prompt_tokens_i32 = tokens_as_i32(prompt_tokens)?;
-        let mut token_ids = Vec::with_capacity(output_tokens);
-        let mut positions = Vec::with_capacity(output_tokens);
-        let mut row_indices = Vec::with_capacity(output_tokens);
-        for _ in 0..self.n_seq {
-            for (position, &token_id) in prompt_tokens_i32.iter().enumerate() {
-                let position_i32 = i32::try_from(position).map_err(|_| {
-                    MoonshineDecoderGraphError::InvalidInput {
-                        reason: format!("decoder position {position} does not fit i32"),
-                    }
-                })?;
-                token_ids.push(token_id);
-                positions.push(position_i32);
-                row_indices.push(position_i32);
-            }
-        }
-
         let d_model = self.metadata.d_model;
         let heads = self.metadata.n_heads;
         let head_dim = self.metadata.head_dim;
         let frame_count = self.cross_frame_count;
 
         let mut graph = self.runner.start_graph();
-        let token_ids_tensor = graph
-            .new_tensor_1d_i32(output_tokens, "moonshine_prefill_token")
-            .map_err(build_err("ggml_new_tensor_1d(prefill_token)"))?;
-        let positions_tensor = graph
-            .new_tensor_1d_i32(output_tokens, "moonshine_prefill_position")
-            .map_err(build_err("ggml_new_tensor_1d(prefill_position)"))?;
-        let row_index_tensor = graph
-            .new_tensor_4d_i32(token_count, 1, self.n_seq, 1, "moonshine_prefill_row")
-            .map_err(build_err("ggml_new_tensor_4d(prefill_row)"))?;
         let attention_mask = graph
             .new_tensor_4d_f16(
                 token_count,
@@ -1504,21 +1376,9 @@ impl MoonshineDecoderGraphRuntime {
                 "moonshine_prefill_self_mask",
             )
             .map_err(build_err("ggml_new_tensor_4d(prefill_mask)"))?;
-        graph
-            .set_input(token_ids_tensor)
-            .map_err(build_err("ggml_set_input(prefill_token)"))?;
-        graph
-            .set_input(positions_tensor)
-            .map_err(build_err("ggml_set_input(prefill_position)"))?;
-        graph
-            .set_input(row_index_tensor)
-            .map_err(build_err("ggml_set_input(prefill_row)"))?;
-        graph
-            .set_input(attention_mask)
-            .map_err(build_err("ggml_set_input(prefill_mask)"))?;
-
+        let inputs = prefill.inputs(&mut graph, attention_mask)?;
         let mut state = graph
-            .get_rows(self.embedding.as_graph_tensor(), token_ids_tensor)
+            .get_rows(self.embedding.as_graph_tensor(), inputs.token)
             .map_err(build_err("ggml_get_rows(prefill_emb)"))?;
 
         for (layer_idx, layer) in self.layers.iter().enumerate() {
@@ -1532,8 +1392,8 @@ impl MoonshineDecoderGraphRuntime {
                 cross,
                 self_k,
                 self_v,
-                row_index_tensor,
-                positions_tensor,
+                inputs.row,
+                inputs.position,
                 Some(attention_mask),
                 ResidentPass::Prefill { token_count },
                 frame_count,
@@ -1559,35 +1419,16 @@ impl MoonshineDecoderGraphRuntime {
         let logits = graph
             .mul_mat(self.embedding.as_graph_tensor(), last)
             .map_err(build_err("ggml_mul_mat(prefill_logits)"))?;
-        graph
-            .set_output(logits)
-            .map_err(build_err("ggml_set_output(prefill_logits)"))?;
-        // Allocate the batched prefill graph through the scheduler's gallocr
-        // before uploading inputs, mirroring the single-step reuse graph above
-        // and the sibling cohere/firered decoders.
-        graph
-            .prepare_outputs_for_upload(&[logits])
-            .map_err(build_err("ggml_prepare_outputs(prefill_logits)"))?;
-
-        graph
-            .set_i32_slice(token_ids_tensor, &token_ids, "moonshine_prefill_token")
-            .map_err(build_err("ggml_set_i32_slice(prefill_token)"))?;
-        graph
-            .set_i32_slice(positions_tensor, &positions, "moonshine_prefill_position")
-            .map_err(build_err("ggml_set_i32_slice(prefill_position)"))?;
-        graph
-            .set_i32_slice(row_index_tensor, &row_indices, "moonshine_prefill_row")
-            .map_err(build_err("ggml_set_i32_slice(prefill_row)"))?;
         let mask_bits = build_batched_causal_mask_f16_bits(token_count, self.n_seq)?;
-        graph
-            .set_f16_bits_slice(attention_mask, &mask_bits, "moonshine_prefill_self_mask")
-            .map_err(build_err("ggml_set_f16_bits_slice(prefill_mask)"))?;
-
-        graph
-            .compute_output_f32(logits, self.metadata.vocab_size * self.n_seq)
-            .map_err(|error| MoonshineDecoderGraphError::GraphExecutionFailed {
-                reason: error.to_string(),
-            })
+        prefill
+            .run(
+                &mut graph,
+                inputs,
+                logits,
+                self.metadata.vocab_size,
+                &mask_bits,
+            )
+            .map_err(Into::into)
     }
 
     fn build_reusable_decode_graph(
@@ -3049,6 +2890,17 @@ fn upload_layer(
     )
 }
 
+impl From<StepError> for MoonshineDecoderGraphError {
+    fn from(error: StepError) -> Self {
+        match error {
+            StepError::Invalid(reason) => Self::InvalidInput { reason },
+            StepError::Overflow => Self::ShapeOverflow,
+            StepError::Build(step, source) => Self::GraphBuildFailed { step, source },
+            StepError::Execution(reason) => Self::GraphExecutionFailed { reason },
+        }
+    }
+}
+
 fn build_err(step: &'static str) -> impl Fn(GgmlCpuGraphError) -> MoonshineDecoderGraphError {
     move |source| MoonshineDecoderGraphError::GraphBuildFailed { step, source }
 }
@@ -3412,6 +3264,48 @@ mod tests {
         assert_eq!(batched_logits.len(), metadata.vocab_size * 2);
         assert_argmax_matches(&batched_logits[0..metadata.vocab_size], &serial_logits_0);
         assert_argmax_matches(&batched_logits[metadata.vocab_size..], &serial_logits_1);
+
+        // Isolate stale cross-KV by comparing with a fresh graph at the same
+        // batch width. Quantized serial and batched kernels can round differently.
+        let mut state = decoder_state(metadata, 32);
+        for frames in [17, 41, 48, 32] {
+            state.cross_attention.logical_positions = frames;
+            batched_runtime.activate_decoder_state(state).unwrap();
+            assert!(batched_runtime.reuse.is_none());
+            let mut fresh = MoonshineDecoderGraphRuntime::new_with_n_seq(
+                &prepared.decoder_weights,
+                metadata,
+                decoder_state(metadata, frames),
+                crate::ggml_runtime::GgmlCpuGraphConfig::runtime_default().backend,
+                &preflight,
+                2,
+                None,
+                DeviceGreedyStepOutputMode::FullLogits,
+            )
+            .unwrap();
+            for slot in 0..2 {
+                let output = sample_encoder_output(metadata, slot as f32 * 0.25, frames);
+                fresh
+                    .populate_cross_attention_cache_slot(slot, &output)
+                    .unwrap();
+                batched_runtime
+                    .populate_cross_attention_cache_slot(slot, &output)
+                    .unwrap();
+            }
+            let logits = batched_runtime
+                .compute_reused_batched_step_logits(&[metadata.bos_token_id; 2], &[0; 2], &[1; 2])
+                .unwrap();
+            let expected = fresh
+                .compute_reused_batched_step_logits(&[metadata.bos_token_id; 2], &[0; 2], &[1; 2])
+                .unwrap();
+            assert_eq!(logits.len(), 2 * metadata.vocab_size);
+            for (row, reference) in logits
+                .chunks_exact(metadata.vocab_size)
+                .zip(expected.chunks_exact(metadata.vocab_size))
+            {
+                assert_argmax_matches(row, reference);
+            }
+        }
     }
 
     #[test]
