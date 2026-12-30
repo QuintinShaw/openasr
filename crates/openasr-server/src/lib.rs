@@ -303,6 +303,56 @@ pub async fn serve_with_launch_options(
     runtime: ServerRuntime,
     launch_options: ServerLaunchOptions,
 ) -> anyhow::Result<()> {
+    serve_inner(addr, runtime, launch_options, None).await
+}
+
+/// Hosts that resolve a pack before calling the server must prepare storage
+/// first. Consume the preparation at launch so the same boot never scans twice.
+pub struct ServerStartup {
+    home: PathBuf,
+}
+
+impl ServerStartup {
+    pub fn prepare() -> anyhow::Result<Self> {
+        Ok(Self::prepare_at(openasr_home()?))
+    }
+
+    fn prepare_at(home: PathBuf) -> Self {
+        match openasr_core::migrate_model_store_at_startup(&home) {
+            Ok(report) => {
+                for failure in report.failures {
+                    eprintln!(
+                        "openasr-server: model store migration deferred for '{}': {}",
+                        failure.path.display(),
+                        failure.reason
+                    );
+                }
+            }
+            Err(error) => eprintln!("openasr-server: model store migration deferred: {error}"),
+        }
+        Self { home }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub async fn serve(
+        self,
+        addr: SocketAddr,
+        runtime: ServerRuntime,
+        launch_options: ServerLaunchOptions,
+    ) -> anyhow::Result<()> {
+        serve_inner(addr, runtime, launch_options, Some(self)).await
+    }
+}
+
+async fn serve_inner(
+    addr: SocketAddr,
+    runtime: ServerRuntime,
+    launch_options: ServerLaunchOptions,
+    startup: Option<ServerStartup>,
+) -> anyhow::Result<()> {
     // Boot stage timing: each phase logged as its own timestamped line so a
     // slow daemon start (validate/bind/router-build) can be attributed to a
     // specific phase from `daemon.log` alone, instead of guessing from
@@ -345,7 +395,10 @@ pub async fn serve_with_launch_options(
         stage_started.elapsed(),
     );
     let stage_started = Instant::now();
-    let home = openasr_home()?;
+    let home = match startup {
+        Some(prepared) => prepared.home,
+        None => ServerStartup::prepare()?.home,
+    };
     let migration = openasr_core::default_selection::migrate_legacy_to_v2(&home)?;
     let projection = openasr_core::default_selection::repair_compat_projection(&home)?;
     if let openasr_core::default_selection::DefaultSelectionCommitOutcome::V2CommittedProjectionFailed {
