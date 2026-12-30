@@ -537,7 +537,6 @@ impl GgmlLaneDecodeEvidence {
         }
     }
 
-    #[cfg(test)]
     const fn validated_native_first_max_token() -> Self {
         Self {
             compact_selector: GgmlLaneCompactSelectorEvidence {
@@ -643,9 +642,14 @@ fn lane_decode_evidence_for_backend_capabilities(
     // `supports_op` is only the native operator declaration. Compact
     // authorization also requires the proven evidence dimensions. Unknown
     // stays FullLogits.
-    if capabilities.supports_native_argmax_first_op() && native_first_max_compact_is_proven(backend)
+    if capabilities.supports_native_argmax_first_op()
+        && native_first_max_compact_is_proven(backend, provider)
     {
-        GgmlLaneDecodeEvidence::cpu_native_first_max_token()
+        if backend == GgmlCpuGraphBackend::Cpu {
+            GgmlLaneDecodeEvidence::cpu_native_first_max_token()
+        } else {
+            GgmlLaneDecodeEvidence::validated_native_first_max_token()
+        }
     } else if gpu_reuse_is_proven(provider) {
         GgmlLaneDecodeEvidence::gpu_reusable_full_logits()
     } else {
@@ -717,11 +721,15 @@ fn discrete_gpu_provider_from_exact_route(
     }
 }
 
-const fn native_first_max_compact_is_proven(backend: GgmlCpuGraphBackend) -> bool {
-    // CPU is the only lane with three-layer compact receipts. CUDA/Vulkan/HIP
-    // may declare GGML_OP_ARGMAX_FIRST through supports_op, but that is not
-    // production compact authorization. Metal does not implement the op.
-    matches!(backend, GgmlCpuGraphBackend::Cpu)
+const fn native_first_max_compact_is_proven(
+    backend: GgmlCpuGraphBackend,
+    provider: ExecutionProvider,
+) -> bool {
+    // HIP also compiles the CUDA source; operator presence alone is not proof.
+    matches!(
+        (backend, provider),
+        (GgmlCpuGraphBackend::Cpu, _) | (GgmlCpuGraphBackend::Gpu, ExecutionProvider::Cuda)
+    )
 }
 
 fn graph_backend_matches_device(
@@ -1309,6 +1317,18 @@ impl ResolvedFamilyRuntimeInput {
         output_contract: GgmlDecodeOutputContract,
         logits_consumers: GgmlDecodeLogitsConsumers,
     ) -> Self {
+        Self::resolve_decode(preference, policy, output_contract, logits_consumers, false)
+    }
+
+    /// Reusable compact selection is qualified per graph, not for every
+    /// family using a CUDA runner. Unqualified callers keep their host oracle.
+    pub(crate) fn resolve_decode(
+        preference: Option<RequestBackendPreference>,
+        policy: AutoGpuPolicy,
+        output_contract: GgmlDecodeOutputContract,
+        logits_consumers: GgmlDecodeLogitsConsumers,
+        reusable_compact: bool,
+    ) -> Self {
         let backend =
             GgmlCpuGraphConfig::resolve_family_backend_for_preference(preference.clone(), policy);
         // Compact native first-max requires both a live `supports_op`
@@ -1322,7 +1342,10 @@ impl ResolvedFamilyRuntimeInput {
         // timestamps, suppression, debug logits, and host-visible adapter
         // consumers independently force the complete-output plan without
         // changing placement.
-        let evidence = lane_decode_evidence_for_preference(preference.as_ref(), backend);
+        let mut evidence = lane_decode_evidence_for_preference(preference.as_ref(), backend);
+        if backend == GgmlCpuGraphBackend::Gpu && !reusable_compact {
+            evidence.compact_selector = GgmlLaneCompactSelectorEvidence::unknown();
+        }
         Self {
             backend,
             native_gqa: resolve_native_gqa_capability(preference.as_ref(), backend),
@@ -16312,7 +16335,10 @@ mod tests {
             GgmlCpuGraphBackend::Cpu,
             &cpu_device.name,
         ));
-        assert!(native_first_max_compact_is_proven(GgmlCpuGraphBackend::Cpu));
+        assert!(native_first_max_compact_is_proven(
+            GgmlCpuGraphBackend::Cpu,
+            crate::device::execution_route::ExecutionProvider::Cpu
+        ));
 
         let cpu = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
             Some(RequestBackendPreference::CpuOnly),
@@ -16343,7 +16369,8 @@ mod tests {
             }
         }
         assert!(!native_first_max_compact_is_proven(
-            GgmlCpuGraphBackend::Metal
+            GgmlCpuGraphBackend::Metal,
+            ExecutionProvider::Metal
         ));
 
         let metal = ResolvedFamilyRuntimeInput::resolve_with_output_contract(
@@ -16365,11 +16392,11 @@ mod tests {
     }
 
     #[test]
-    fn shipped_planner_fake_gpu_supports_op_stays_full_logits_until_proven() {
+    fn reusable_first_max_requires_cuda_and_a_live_op_without_row_consumers() {
         use super::{
             GgmlBackendCapabilities, GgmlDecodeLogitsConsumers, GgmlDecodeOutputContract,
             GgmlDecodeOutputPlan, lane_decode_evidence_for_backend_capabilities,
-            native_first_max_compact_is_proven, plan_decode_output,
+            plan_decode_output,
         };
         use crate::device::execution_route::ExecutionProvider;
 
@@ -16385,9 +16412,6 @@ mod tests {
                 capabilities.supports_native_argmax_first_op(),
                 "{name} fixture must inject a fake supports_op declaration"
             );
-            assert!(!native_first_max_compact_is_proven(
-                GgmlCpuGraphBackend::Gpu
-            ));
             let evidence = lane_decode_evidence_for_backend_capabilities(
                 GgmlCpuGraphBackend::Gpu,
                 capabilities,
@@ -16399,9 +16423,39 @@ mod tests {
                     evidence,
                     GgmlDecodeLogitsConsumers::none(),
                 ),
-                GgmlDecodeOutputPlan::FullLogits,
-                "fake {name} supports_op must not authorize compact until evidence is validated"
+                if provider == ExecutionProvider::Cuda {
+                    GgmlDecodeOutputPlan::NativeFirstMaxToken
+                } else {
+                    GgmlDecodeOutputPlan::FullLogits
+                }
             );
+            assert_eq!(
+                evidence.reuse.mode(),
+                super::GgmlDecodeReuseMode::ReusableGraph
+            );
+            let contract = GgmlDecodeOutputContract::NativeFirstMaxTokenOrFullLogits;
+            let none = GgmlDecodeLogitsConsumers::none();
+            let missing = lane_decode_evidence_for_backend_capabilities(
+                GgmlCpuGraphBackend::Gpu,
+                capabilities.with_native_argmax_first_op(false),
+                provider,
+            );
+            assert_eq!(
+                plan_decode_output(contract, missing, none),
+                GgmlDecodeOutputPlan::FullLogits
+            );
+            for consumers in [
+                none.with_timestamps(true),
+                none.with_phrase_bias(true),
+                none.with_debug_logits(true),
+                none.with_suppression(true),
+                none.with_host_visible(true),
+            ] {
+                assert_eq!(
+                    plan_decode_output(contract, evidence, consumers),
+                    GgmlDecodeOutputPlan::FullLogits
+                );
+            }
         }
     }
 
@@ -21676,6 +21730,46 @@ mod tests {
         graph.set_output(token)?;
         graph.set_f32_slice(logits, row, "layer1_native_logits")?;
         Ok(graph.compute_output_i32(token, 1)?[0])
+    }
+
+    #[test]
+    #[ignore = "requires a direct CUDA device"]
+    fn cuda_first_max_cross_warp_ties_and_invalid_rows() {
+        let mut config =
+            GgmlCpuGraphConfig::runtime_default_for_resolved_backend(GgmlCpuGraphBackend::Gpu);
+        config.use_scheduler = false;
+        let mut runner = GgmlCpuGraphRunner::new(config).unwrap();
+        assert_eq!(
+            runner.execution_identity.actual_provider,
+            crate::device::execution_route::ExecutionProvider::Cuda
+        );
+        assert!(
+            runner
+                .backend_capabilities()
+                .supports_native_argmax_first_op()
+        );
+        let mut session = runner.start_persistent_graph_session(1024 * 1024).unwrap();
+        let graph = session.builder();
+        let mut row = vec![-1.0; 151_936];
+        let input = graph
+            .new_tensor_2d_f32(row.len(), 1, "cuda_first_max")
+            .unwrap();
+        graph.set_input(input).unwrap();
+        let token = graph.top1_argmax_first_max(input).unwrap();
+        graph.set_output(token).unwrap();
+        graph.prepare_outputs_for_upload(&[token]).unwrap();
+        // Tie across warps and loop iterations, then refresh the same graph.
+        for (index, score, expected) in [
+            (151_935, 1.0, 151_935),
+            (1024, 1.0, 1024),
+            (31, 1.0, 31),
+            (32, 2.0, 32),
+            (0, f32::NAN, -1),
+        ] {
+            row[index] = score;
+            graph.set_f32_slice(input, &row, "cuda_first_max").unwrap();
+            assert_eq!(graph.compute_output_i32(token, 1).unwrap(), [expected]);
+        }
     }
 
     #[test]

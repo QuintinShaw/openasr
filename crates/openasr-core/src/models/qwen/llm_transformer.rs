@@ -26,7 +26,6 @@ use crate::ggml_runtime::{
 use super::decoder_contract::{QwenDecoderContract, QwenDecoderContractGeometry};
 use super::graph_config::qwen_decoder_graph_config;
 use super::kv_cache::{Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity, Qwen3AsrLayerKvCacheState};
-#[cfg(test)]
 use crate::models::device_greedy_token::device_top1_token_id;
 
 use super::logits_head::{Qwen3AsrLlmFusedLogitsHeadSpec, Qwen3AsrLlmLogitsHead};
@@ -1027,14 +1026,14 @@ pub(crate) fn resolve_qwen_family_production_kv_cache_policy(
 }
 
 /// Resident K/V graphs are authorized only by the immutable planner result.
-/// GPU class and scheduler-off are placement, not proof. Compact first-max is
-/// a separate output_plan and cannot keep an empty ResidentOnly owner while
-/// the decode path rebuilds a growing graph.
+/// Both token outputs use the same resident KV writes and mask.
 pub(crate) fn qwen_llm_uses_resident_kv_graph(
     resolved_runtime: ResolvedFamilyRuntimeInput,
 ) -> bool {
-    resolved_runtime.output_plan() == GgmlDecodeOutputPlan::FullLogits
-        && reusable_decode_graph_supported(resolved_runtime.reuse_mode())
+    matches!(
+        resolved_runtime.output_plan(),
+        GgmlDecodeOutputPlan::FullLogits | GgmlDecodeOutputPlan::NativeFirstMaxToken
+    ) && reusable_decode_graph_supported(resolved_runtime.reuse_mode())
 }
 
 pub(crate) fn qwen_host_kv_mode_for_resolved_runtime(
@@ -2127,7 +2126,6 @@ fn build_fused_full_logits<'a>(
     graph.mul_mat(logits_head.output_weight.as_graph_tensor(arena), normed)
 }
 
-#[cfg(test)]
 fn build_fused_logits_top1<'a>(
     arena: &GgmlStaticTensorArena,
     logits_head: &Qwen3AsrLlmFusedLogitsHeadHandles,
@@ -2135,18 +2133,10 @@ fn build_fused_logits_top1<'a>(
     state: GgmlCpuTensor<'a>,
     n_seq: usize,
 ) -> Result<GgmlCpuTensor<'a>, GgmlCpuGraphError> {
-    if n_seq != 1 {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "fused whole-decoder top1 currently requires n_seq=1",
-        });
-    }
-    let normed = graph.rms_norm(state, logits_head.rms_norm_epsilon)?;
-    let normed = graph.mul(normed, arena.graph_tensor(logits_head.output_norm_weight))?;
-    let logits = graph.mul_mat(logits_head.output_weight.as_graph_tensor(arena), normed)?;
+    let logits = build_fused_full_logits(arena, logits_head, graph, state, n_seq)?;
     graph.top1_argmax_first_max(logits)
 }
 
-#[cfg(test)]
 fn validate_fused_top1_token_id(
     token_id: i32,
     vocab_size: usize,
@@ -3162,17 +3152,24 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         self.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu && self.supports_graph_reuse()
     }
 
+    /// Called under exclusive owner access, before prefill. Never discard a
+    /// populated prefix mid-request or duplicate weights to change readback.
+    pub(super) fn select_request_output(&mut self, runtime: ResolvedFamilyRuntimeInput) {
+        if self.resolved_runtime.output_plan() != runtime.output_plan() {
+            self.reuse = None;
+            self.resolved_runtime = runtime;
+        }
+    }
+
     pub(crate) fn supports_fused_top1(&self) -> bool {
         #[cfg(test)]
-        {
-            (self.test_native_output_enabled
-                || self.resolved_runtime.output_plan() == GgmlDecodeOutputPlan::NativeFirstMaxToken)
-                && self.fused_logits_head.is_some()
+        if self.test_native_output_enabled {
+            return self.fused_logits_head.is_some();
         }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        self.resolved_runtime.backend() == GgmlCpuGraphBackend::Gpu
+            && self.resolved_runtime.output_plan() == GgmlDecodeOutputPlan::NativeFirstMaxToken
+            && self.supports_device_token_embedding()
+            && self.fused_logits_head.is_some()
     }
 
     pub(crate) fn supports_device_token_embedding(&self) -> bool {
@@ -3937,7 +3934,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     /// Compute a fused device-side top-1 token from an already-materialized
     /// decoder hidden row. This avoids allocating a separate full-vocabulary
     /// logits executor after a resident prefill graph has populated its KV.
-    #[cfg(test)]
     pub(crate) fn fused_logits_top1_from_hidden(
         &mut self,
         hidden: &[f32],
@@ -3973,16 +3969,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 validate_fused_top1_token_id(token_id, fused_logits_head.vocab_size)
             })?;
         Ok(Some(token_id))
-    }
-
-    #[cfg(not(test))]
-    pub(crate) fn fused_logits_top1_from_hidden(
-        &mut self,
-        _hidden: &[f32],
-    ) -> Result<Option<u32>, GgmlCpuGraphError> {
-        // Native compact output has no production implementation until the
-        // selected device contributes explicit evidence to the shared planner.
-        Ok(None)
     }
 
     /// Run an entire prompt prefix as one causal multi-query LLM graph. This is
@@ -5035,9 +5021,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         }
 
         let reuse = self.reuse.as_mut().expect("reuse graph built above");
-        // Keep the shared optional compact-output slot structurally observed;
-        // production never populates it because the resolved plan is FullLogits.
-        let _compact_output = reuse.top1;
         let hidden_tensor = reuse
             .hidden_tensor
             .expect("serial hidden-input reuse graph built above");
@@ -5180,7 +5163,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         )
     }
 
-    #[cfg(test)]
     pub(crate) fn run_token_step_reused_batched_top1(
         &mut self,
         token_ids: &[u32],
@@ -5195,19 +5177,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             max_positions,
             None,
         )
-    }
-
-    #[cfg(not(test))]
-    pub(crate) fn run_token_step_reused_batched_top1(
-        &mut self,
-        _token_ids: &[u32],
-        _cache_positions: &[usize],
-        _rope_theta: f32,
-        _max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepTop1Output, GgmlCpuGraphError> {
-        Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "whole-decoder native top1 is test-only until device evidence is validated",
-        })
     }
 
     /// Rebuild the reusable batched graph and seed resident KV without executing
@@ -5431,17 +5400,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             |_step, source| source,
         )?;
         let state = stack.state;
-        #[cfg(test)]
         let top1 = self
             .fused_logits_head
             .as_ref()
-            .filter(|_| self.supports_fused_top1())
+            .filter(|_| n_seq == 1 && self.supports_fused_top1())
             .map(|logits_head| {
                 build_fused_logits_top1(&self.arena, logits_head, graph, state, n_seq)
             })
             .transpose()?;
-        #[cfg(not(test))]
-        let top1: Option<GgmlCpuTensor<'_>> = None;
         let fused_logits = if n_seq == 1 && top1.is_none() {
             self.fused_logits_head
                 .as_ref()
@@ -5487,14 +5453,14 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         Ok(())
     }
 
-    fn run_step_reused_batched_inner(
+    fn prepare_reused_batched_step(
         &mut self,
         input: QwenReusableDecodeInput<'_>,
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
         seeded_layer_kv_by_sequence: Option<&[&[Qwen3AsrLayerKvCacheState]]>,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<usize, GgmlCpuGraphError> {
         let dims = self.dims;
         let n_seq = cache_positions.len();
         self.require_native_gqa_for_multi_sequence(n_seq)?;
@@ -5601,8 +5567,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let row_indices_tensor = reuse.row_indices;
         let positions = reuse.positions;
         let attention_mask = reuse.attention_mask;
-        let state = reuse.state;
-        let fused_logits_tensor = reuse.fused_logits;
         let graph = reuse.builder();
 
         match input {
@@ -5633,6 +5597,28 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         graph.set_i32_slice(row_indices_tensor, &row_indices, "qwen_llm_reuse_row_index")?;
         graph.set_i32_slice(positions, &rope_positions, "qwen_llm_reuse_position")?;
 
+        Ok(expected_hidden)
+    }
+
+    fn run_step_reused_batched_inner(
+        &mut self,
+        input: QwenReusableDecodeInput<'_>,
+        cache_positions: &[usize],
+        rope_theta: f32,
+        max_positions: usize,
+        seeded_layer_kv_by_sequence: Option<&[&[Qwen3AsrLayerKvCacheState]]>,
+    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+        let n_seq = cache_positions.len();
+        let expected_hidden = self.prepare_reused_batched_step(
+            input,
+            cache_positions,
+            rope_theta,
+            max_positions,
+            seeded_layer_kv_by_sequence,
+        )?;
+        let reuse = self.reuse.as_mut().expect("reuse graph prepared above");
+        let state = reuse.state;
+        let fused_logits_tensor = reuse.fused_logits;
         let fused_vocab = self.fused_logits_head.as_ref().map(|head| head.vocab_size);
         let compute_started_at = std::time::Instant::now();
         let (hidden_out, fused_logits) =
@@ -5666,7 +5652,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         })
     }
 
-    #[cfg(test)]
     fn run_step_reused_batched_top1_inner(
         &mut self,
         input: QwenReusableDecodeInput<'_>,
@@ -5685,144 +5670,24 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             .as_ref()
             .expect("checked above")
             .vocab_size;
-        let dims = self.dims;
         let n_seq = cache_positions.len();
         if n_seq != 1 {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "whole-decoder fused top1 currently requires n_seq=1",
             });
         }
-        let expected_hidden =
-            dims.d_model
-                .checked_mul(n_seq)
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder hidden width overflow",
-                })?;
-        let input_kind = input.kind();
-        let token_ids_i32 = match input {
-            QwenReusableDecodeInput::Hidden(hidden) => {
-                if hidden.len() != expected_hidden {
-                    return Err(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "whole-decoder hidden width mismatch",
-                    });
-                }
-                None
-            }
-            QwenReusableDecodeInput::TokenIds(token_ids) => {
-                let embedding =
-                    self.device_token_embedding
-                        .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                            reason: "whole-decoder device token embedding is not configured",
-                        })?;
-                if token_ids.len() != n_seq {
-                    return Err(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "whole-decoder token-id batch width mismatch",
-                    });
-                }
-                Some(
-                    token_ids
-                        .iter()
-                        .map(|&token_id| {
-                            if usize::try_from(token_id).ok().is_none_or(|token_id| {
-                                token_id >= embedding.vocab_size
-                            }) {
-                                return Err(GgmlCpuGraphError::UnsupportedInputs {
-                                    reason: "whole-decoder token id is outside the embedding vocabulary",
-                                });
-                            }
-                            i32::try_from(token_id).map_err(|_| {
-                                GgmlCpuGraphError::UnsupportedInputs {
-                                    reason: "whole-decoder token id exceeds ggml int boundary",
-                                }
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
-                )
-            }
-        };
-
-        let mut total_tokens_by_sequence = Vec::with_capacity(n_seq);
-        let mut row_indices = Vec::with_capacity(n_seq);
-        let mut rope_positions = Vec::with_capacity(n_seq);
-        for &cache_position in cache_positions {
-            let total_tokens =
-                cache_position
-                    .checked_add(1)
-                    .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "whole-decoder token count overflow",
-                    })?;
-            if max_positions < total_tokens {
-                return Err(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder fixed KV span smaller than current token count",
-                });
-            }
-            row_indices.push(i32::try_from(cache_position).map_err(|_| {
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder cache index exceeds ggml int boundary",
-                }
-            })?);
-            rope_positions.push(i32::try_from(cache_position).map_err(|_| {
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder rope position exceeds ggml int boundary",
-                }
-            })?);
-            total_tokens_by_sequence.push(total_tokens);
-        }
-        if let Some(seed) = seeded_layer_kv_by_sequence
-            && seed.len() != n_seq
-        {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder batched KV seed sequence count mismatch",
-            });
-        }
-
-        let needs_build = !self.reused_graph_matches_input(n_seq, max_positions, input_kind)
-            || self.reuse.as_ref().is_none_or(|reuse| reuse.top1.is_none())
-            || seeded_layer_kv_by_sequence.is_some();
-        if needs_build {
-            let seed =
-                seeded_layer_kv_by_sequence.map(|seed_layers| (cache_positions, seed_layers));
-            self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, seed, input_kind)?;
-        }
-
-        let reuse = self.reuse.as_mut().expect("reuse graph built above");
-        let hidden_tensor = reuse.hidden_tensor;
-        let token_ids_tensor = reuse.token_ids;
-        let row_indices_tensor = reuse.row_indices;
-        let positions = reuse.positions;
-        let attention_mask = reuse.attention_mask;
+        self.prepare_reused_batched_step(
+            input,
+            cache_positions,
+            rope_theta,
+            max_positions,
+            seeded_layer_kv_by_sequence,
+        )?;
+        let reuse = self.reuse.as_mut().expect("reuse graph prepared above");
         let top1 = reuse.top1.ok_or(GgmlCpuGraphError::UnsupportedInputs {
             reason: "whole-decoder fused top1 output was not prepared",
         })?;
         let graph = reuse.builder();
-
-        match input {
-            QwenReusableDecodeInput::Hidden(hidden) => {
-                let hidden_tensor = hidden_tensor.ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder hidden-input graph is missing its input tensor",
-                })?;
-                graph.set_f32_slice(hidden_tensor, hidden, "qwen_llm_reuse_hidden")?;
-            }
-            QwenReusableDecodeInput::TokenIds(_) => {
-                let token_ids = token_ids_tensor.ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder token-input graph is missing its input tensor",
-                })?;
-                graph.set_i32_slice(
-                    token_ids,
-                    token_ids_i32
-                        .as_deref()
-                        .expect("token input validated above"),
-                    "qwen_llm_reuse_token_ids",
-                )?;
-            }
-        }
-        let mask_bits = build_fixed_kv_attention_mask_bits_for_sequences(
-            max_positions,
-            &total_tokens_by_sequence,
-        )?;
-        graph.set_f16_bits_slice(attention_mask, &mask_bits, "qwen_llm_reuse_self_mask")?;
-        graph.set_i32_slice(row_indices_tensor, &row_indices, "qwen_llm_reuse_row_index")?;
-        graph.set_i32_slice(positions, &rope_positions, "qwen_llm_reuse_position")?;
 
         #[cfg(test)]
         let compute_started_at = std::time::Instant::now();

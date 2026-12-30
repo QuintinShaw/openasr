@@ -5104,11 +5104,28 @@ fn run_dispatch_once(
     execution_context: &Arc<crate::RequestExecutionContext>,
 ) -> Result<GgmlAsrExecutionResult, BackendError> {
     let runtime_preflight = verified_pack.preflight();
-    let resolved_runtime = resolved_runtime_for_family_preference(
+    // Only the serial Qwen graph has a qualified reusable scalar output.
+    // A batch needs complete rows even when it happens to drain a single slot.
+    let reusable_compact = selected_family.adapter_id == crate::QWEN3_ASR_GGML_ADAPTER_ID
+        && candidate.placement == ExecutionPlacement::FullDevice
+        && candidate.device.route.provider == ExecutionProvider::Cuda
+        && !request_options.serve_batch.enabled()
+        && request_options.phrase_bias.is_none()
+        && !crate::models::native_execution_services::selection_evidence_requested();
+    let mut consumers =
+        decode_logits_consumers_for_options(selected_family.adapter_id, &request_options);
+    if reusable_compact && request_options.word_timestamps_forced_for_diarization {
+        // Stripped word anchors use token positions, never probabilities.
+        consumers = consumers.with_timestamps(false);
+    }
+    let resolved_runtime = crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve_decode(
         resolved_preference,
         auto_gpu_policy,
-        selected_family,
-        decode_logits_consumers_for_options(selected_family.adapter_id, &request_options),
+        crate::models::device_greedy_token::decode_output_contract_for_adapter(
+            selected_family.adapter_id,
+        ),
+        consumers,
+        reusable_compact,
     );
     // Resolve the model-specific CPU evidence before recording the plan, so
     // receipts, checkout identity and KV ownership describe the same graph.
@@ -5335,22 +5352,6 @@ fn execution_policy_error_to_backend(error: ExecutionPolicyError) -> BackendErro
             reason: format!("could not resolve an execution candidate: {other}"),
         },
     }
-}
-
-fn resolved_runtime_for_family_preference(
-    preference: Option<RequestBackendPreference>,
-    auto_gpu_policy: crate::ggml_runtime::AutoGpuPolicy,
-    selected_family: &GgmlFamilyAdapterDescriptor,
-    logits_consumers: crate::ggml_runtime::GgmlDecodeLogitsConsumers,
-) -> crate::ggml_runtime::ResolvedFamilyRuntimeInput {
-    crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve_with_output_contract_and_consumers(
-        preference,
-        auto_gpu_policy,
-        crate::models::device_greedy_token::decode_output_contract_for_adapter(
-            selected_family.adapter_id,
-        ),
-        logits_consumers,
-    )
 }
 
 fn resolved_runtime_for_candidate(

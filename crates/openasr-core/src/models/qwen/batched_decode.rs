@@ -691,6 +691,7 @@ fn qwen_owner_thread_loop(
                 .map(install_native_execution_context);
             let result = owner.call_mut(move |runtime| {
                 let (decoder, logits) = runtime.batch_decoder();
+                decoder.select_request_output(batch[0].job.resolved_runtime);
                 let pending = Qwen3AsrOwnerThreadState::decode_continuous_batch(
                     batch,
                     &receiver,
