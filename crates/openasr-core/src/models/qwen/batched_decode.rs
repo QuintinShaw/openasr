@@ -716,8 +716,8 @@ impl Qwen3AsrOwnerThreadState {
             };
             let _native_execution = native_execution_context.map(install_native_execution_context);
 
-            for slot_index in 0..slots.len() {
-                let stop_error = slots[slot_index].as_ref().and_then(|active| {
+            for (slot_index, entry) in slots.iter_mut().enumerate() {
+                let stop_error = entry.as_ref().and_then(|active| {
                     if active.slot.job.execution_context.is_canceled() {
                         return Some(Qwen3AsrServeBatchError::Canceled);
                     }
@@ -744,7 +744,7 @@ impl Qwen3AsrOwnerThreadState {
                 });
                 if let Some(error) = stop_error {
                     Self::fail_slot(
-                        &mut slots[slot_index],
+                        entry,
                         slot_index,
                         decoder,
                         max_positions,
