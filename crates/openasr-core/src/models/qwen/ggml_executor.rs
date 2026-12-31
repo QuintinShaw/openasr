@@ -57,9 +57,7 @@ use crate::models::runtime_prepared_registry::{
     BuiltinPreparedRuntime, BuiltinPreparedRuntimeCache, BuiltinPreparedRuntimeRegistryError,
     PreparedRuntimeLookup,
 };
-use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStopReason,
-};
+use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
@@ -322,25 +320,6 @@ fn qwen_unified_runtime_owner_enabled(
     [encoder, decoder].into_iter().all(|config| {
         config.backend == backend && config.backend.is_gpu_class() && !config.use_scheduler
     })
-}
-
-fn qwen_complete_decode_result(
-    result: Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError>,
-    decode_text_token_ids: impl FnOnce(&[u32]) -> Result<String, Seq2SeqGreedyDecodeError>,
-) -> Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError> {
-    match result {
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            ..
-        }) => Ok(Seq2SeqGreedyDecodeResult {
-            text: decode_text_token_ids(&generated_tokens)?,
-            generated_tokens,
-            generated_probabilities,
-            stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-        }),
-        result => result,
-    }
 }
 
 fn qwen_cpu_session(backend: GgmlCpuGraphBackend, model_id: Option<&str>) -> bool {
@@ -1146,9 +1125,7 @@ impl Qwen3AsrGgmlExecutor {
                 state
                     .logits_head_runtime
                     .release_request_compute_residency();
-                // A valid truncated prefix is a successful response, not an
-                // operation failure on the exclusive CPU session.
-                qwen_complete_decode_result(result, decode_text_token_ids_for_actor)
+                result
             })
             .map_err(|error| Self::map_actor_error("decoder", error))?;
         let decode_text_token_ids = |token_ids: &[u32]| {
@@ -2008,42 +1985,6 @@ mod tests {
                     false,
                 ),
                 Qwen3AsrDecodeOwners::Split,
-            );
-        }
-    }
-
-    #[test]
-    fn qwen_budget_exhaustion_returns_a_prefix_but_cancel_and_decode_failure_stay_errors() {
-        let tokens = vec![1, 2];
-        let probabilities = vec![0.2, 0.4];
-        let result = qwen_complete_decode_result(
-            Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-                max_generated_tokens: tokens.len(),
-                generated_tokens: tokens.clone(),
-                generated_probabilities: probabilities.clone(),
-            }),
-            |ids| {
-                assert_eq!(ids, &tokens);
-                Ok("prefix".to_string())
-            },
-        )
-        .expect("valid prefix should keep the unified owner reusable");
-        assert_eq!(result.text, "prefix");
-        assert_eq!(result.generated_tokens, tokens);
-        assert_eq!(result.generated_probabilities, probabilities);
-        assert_eq!(
-            result.stop_reason,
-            Seq2SeqGreedyDecodeStopReason::BudgetExhausted
-        );
-        for error in [
-            Seq2SeqGreedyDecodeError::Canceled,
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "fixture failure".to_string(),
-            },
-        ] {
-            assert_eq!(
-                qwen_complete_decode_result(Err(error.clone()), |_| panic!("unexpected decode")),
-                Err(error),
             );
         }
     }

@@ -22,9 +22,10 @@ Families are onboarded across several orchestration shapes:
   regression gate), Cohere Transcribe (data-driven composer), Moonshine
   (dedicated executor), FireRedASR-AED (Conformer encoder + Transformer
   decoder, no CTC branch, dedicated executor).
-- `LlmDecoder` — Qwen3-ASR and FunASR-Nano share a serial session and a
-  single backend KV buffer per sequence. The admitted graph policy selects a
-  growing or fixed span; each family retains its prompt and decode policy.
+- `LlmDecoder` — Qwen3-ASR, FunASR-Nano, FireRedASR2-LLM, MiMo-ASR, and
+  MOSS-Transcribe-Diarize share a serial session and a single backend KV
+  buffer per sequence. The admitted graph policy selects a growing or fixed
+  span; each family retains its prompt and decode policy.
   Serve batching and forced alignment remain separate. Qwen3-ASR places
   request context in the system turn and keeps the user turn audio-only.
   Each slice reuses the request context, not the transcript of any previous
@@ -63,7 +64,9 @@ implementation details; the lifecycle and descriptor contracts are normative:
   output path, execute requests carry the proof, and the direct-path ingress
   converts an untrusted candidate exactly once at the seam.
 - The shared greedy decode loop, driven by your one step-executor impl
-  (`models/seq2seq_greedy_decode.rs`).
+  (`models/seq2seq_greedy_decode.rs`). Exhausting the token budget returns the
+  selected prefix and available scores, marked `BudgetExhausted`; cancellation,
+  graph failure, and tokenizer failure still return errors.
 - The decode policy (stop tokens, suppression, text post-processing) embedded in
   the row's typed decode-driver strategy. Reusable policy constants live in
   `models/decode_policy_component_registry.rs`; there is no separate family map.

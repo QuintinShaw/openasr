@@ -1421,8 +1421,7 @@ fn golden_diff_prepared_audio_real_mel_and_real_encoder_compute_reach_decoder_fa
             assert!(
                 matches!(
                     error,
-                    WhisperGgmlExecutorError::DecoderNoEotBeforeMaxTokens { .. }
-                        | WhisperGgmlExecutorError::DecoderInvalidTokenDecode { .. }
+                    WhisperGgmlExecutorError::DecoderInvalidTokenDecode { .. }
                         | WhisperGgmlExecutorError::DecoderGraphExecutionFailed { .. }
                         | WhisperGgmlExecutorError::DecoderGraphUnsupported { .. }
                         | WhisperGgmlExecutorError::DecoderWeightsMissing { .. }

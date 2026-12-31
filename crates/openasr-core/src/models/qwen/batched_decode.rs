@@ -713,10 +713,6 @@ impl Qwen3AsrOwnerThreadState {
                                     .job
                                     .decode_config
                                     .max_generated_tokens,
-                                generated_tokens: active.slot.generated_tokens.clone(),
-                                // Display-only construction: the message does
-                                // not render probabilities.
-                                generated_probabilities: Vec::new(),
                             }
                             .to_string(),
                         })

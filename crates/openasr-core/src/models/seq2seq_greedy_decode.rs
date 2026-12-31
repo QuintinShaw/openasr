@@ -110,11 +110,8 @@ pub(crate) enum Seq2SeqGreedyDecodeStopReason {
     /// tail. The transcript covers the audio only up to wherever the loop
     /// began; the rest was never transcribed.
     DegenerateRepeatGuard,
-    /// The generation budget ran out before any stop token. The driver itself
-    /// fails closed on this (`EotNotReachedBeforeMaxTokens`); a family that
-    /// deliberately salvages the generated prefix instead of erroring builds
-    /// its result with this reason, so "we kept a partial" stays visible rather
-    /// than being laundered into a normal completion.
+    /// The generation budget ran out before a stop token. The returned text
+    /// and scores cover only the prefix actually selected by the driver.
     BudgetExhausted,
 }
 
@@ -181,12 +178,9 @@ pub(crate) enum Seq2SeqGreedyDecodeError {
         token_id: u32,
         vocab_size: usize,
     },
+    // The separate Qwen serve-batch driver retains its cap-error contract.
     EotNotReachedBeforeMaxTokens {
         max_generated_tokens: usize,
-        generated_tokens: Vec<u32>,
-        /// Parallel to `generated_tokens`: callers that degrade to the partial
-        /// prefix keep its word confidence instead of discarding real scores.
-        generated_probabilities: Vec<f32>,
     },
     DecoderStepFailed {
         reason: String,
@@ -454,13 +448,14 @@ pub(crate) fn run_seq2seq_greedy_decode_loop_v0(
         }
     }
 
-    let Some(stop_reason) = stop_reason else {
-        return Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens: config.max_generated_tokens,
-            generated_tokens: generated,
-            generated_probabilities,
-        });
-    };
+    let stop_reason = stop_reason.unwrap_or_else(|| {
+        eprintln!(
+            "openasr_seq2seq_greedy_decode stage=greedy_decode event=max_tokens_cap status=partial-returned max_generated_tokens={} generated_tokens={}",
+            config.max_generated_tokens,
+            generated.len(),
+        );
+        Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+    });
 
     let text = decode_text_token_ids(&generated)?;
     Ok(Seq2SeqGreedyDecodeResult {
@@ -861,7 +856,7 @@ mod tests {
         let mut no_token_trace = |_: usize, _: u32, _: bool| {};
         let mut no_topk_trace = |_: usize, _: &[f32]| {};
 
-        let error = run_seq2seq_greedy_decode_loop_v0(
+        let output = run_seq2seq_greedy_decode_loop_v0(
             &config,
             &mut executor,
             &token_decoder,
@@ -871,12 +866,15 @@ mod tests {
             None,
             None,
         )
-        .unwrap_err();
+        .expect("a budget-limited decode should return its selected prefix");
 
-        assert!(matches!(
-            error,
-            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
-        ));
+        assert_eq!(
+            output.stop_reason,
+            Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+        );
+        assert_eq!(output.generated_tokens, [1, 2, 3]);
+        assert_eq!(output.text, "abc");
+        assert_eq!(output.generated_probabilities, [1.0; 3]);
         // Step zero writes the P-row prefill. Each later step writes exactly
         // the previously sampled token, so G steps observe generated lengths
         // 0..G-1 and consume only G-1 incremental rows.
@@ -1263,55 +1261,6 @@ mod tests {
             }
         );
         assert_eq!(topk_calls, 1);
-    }
-
-    #[test]
-    fn seq2seq_truncation_error_keeps_probabilities_parallel_to_tokens() {
-        // Callers degrade a no-EOT decode to the generated prefix; the error
-        // must carry the per-token scores so that prefix keeps its confidence.
-        let mut step_executor = SyntheticStepExecutor {
-            vocab_size: 16,
-            sequence: vec![1, 2],
-            logits_calls: 0,
-        };
-        let token_decoder = synthetic_token_decoder(BTreeMap::from([(1, "he"), (2, "llo")]));
-        let config = Seq2SeqGreedyDecodeConfig {
-            initial_prompt_tokens: vec![42],
-            eot_token_id: 7,
-            stop_token_ids: Vec::new(),
-            vocab_size: 16,
-            max_generated_tokens: 2,
-            suppress_first_step_token_ids: Vec::new(),
-            suppress_token_ids: Vec::new(),
-            phrase_biases: Vec::new(),
-        };
-        let mut no_token_trace = |_: usize, _: u32, _: bool| {};
-        let mut no_topk_trace = |_: usize, _: &[f32]| {};
-
-        let error = run_seq2seq_greedy_decode_loop_v0(
-            &config,
-            &mut step_executor,
-            &token_decoder,
-            &mut no_token_trace,
-            &mut no_topk_trace,
-            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
-            None,
-            None,
-        )
-        .unwrap_err();
-
-        let Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            ..
-        } = error
-        else {
-            panic!("expected truncation error, got {error:?}");
-        };
-        assert_eq!(generated_tokens, vec![1, 2]);
-        assert_eq!(generated_probabilities.len(), generated_tokens.len());
-        // One-hot synthetic logits: the winner's softmax saturates to 1.
-        assert!(generated_probabilities.iter().all(|p| *p > 0.99));
     }
 
     #[test]
@@ -1707,7 +1656,7 @@ mod tests {
     #[test]
     fn seq2seq_greedy_decode_guard_terminates_a_degenerate_loop() {
         // Argmax would emit token 5 forever (EOT id 7 never appears) and today
-        // hit the token cap with EotNotReachedBeforeMaxTokens. The guard must
+        // hit the token cap with BudgetExhausted. The guard must
         // instead finish with a single occurrence of the stuttered token.
         let mut step_executor = SyntheticStepExecutor {
             vocab_size: 16,

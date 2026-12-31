@@ -51,7 +51,7 @@ use crate::models::prepared_runtime_cache::{
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
@@ -840,33 +840,9 @@ fn run_moss_td_decoder_with_runtime(
     // and failure, so a failed decode never leaves session-scoped memory in
     // the cached runtime.
     decoder.release_session_scoped_buffers();
-    let result = match result {
-        Ok(result) => result,
-        // Budget exhausted before `<|im_end|>`: preserve the generated prefix
-        // and mark it truncated instead of discarding useful transcription.
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens, ..
-        }) => {
-            let text = tokenizer
-                .decode_text_token_ids(&generated_tokens)
-                .map_err(|error| MossTdExecutorError::GreedyDecodeFailed {
-                    reason: format!(
-                        "tokenizer decode of the budget-exhausted prefix failed: {error}"
-                    ),
-                })?;
-            Seq2SeqGreedyDecodeResult {
-                text,
-                generated_tokens,
-                generated_probabilities: Vec::new(),
-                stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-            }
-        }
-        Err(error) => {
-            return Err(MossTdExecutorError::GreedyDecodeFailed {
-                reason: error.to_string(),
-            });
-        }
-    };
+    let result = result.map_err(|error| MossTdExecutorError::GreedyDecodeFailed {
+        reason: error.to_string(),
+    })?;
     Ok(MossTdDecodeOutput {
         text: result.text.trim().to_string(),
         stop_reason: result.stop_reason,

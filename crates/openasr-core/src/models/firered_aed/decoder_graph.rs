@@ -40,9 +40,8 @@ use crate::models::decode_policy_component_registry::{
 use crate::models::device_greedy_token::{DeviceGreedyStepOutputMode, device_top1_token_id};
 use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::nn::decoder::{
     CrossKvHandle, SelfKvHandle, Seq2SeqLayerConfig, Seq2SeqLayerWeights,
@@ -1446,7 +1445,7 @@ pub(crate) fn run_firered_aed_decoder_greedy_with_runtime(
         decode_text(token_ids)
             .map_err(|reason| Seq2SeqGreedyDecodeError::TokenizerDecodeFailed { reason })
     };
-    let decode = match run_builtin_seq2seq_decode_policy(
+    let decode = run_builtin_seq2seq_decode_policy(
         crate::arch::FIRERED_AED_DECODE_POLICY_ID,
         &config,
         // firered has no special tokens and no phrase bias (supports_phrase_bias
@@ -1459,39 +1458,10 @@ pub(crate) fn run_firered_aed_decoder_greedy_with_runtime(
         control,
         decode_work_progress,
         unstable_decode_text,
-    ) {
-        Ok(output) => output,
-        // Budget exhausted before `<eos>`: keep the generated prefix and
-        // detokenize it, matching the pre-unification behavior (return the
-        // partial transcript rather than erroring out).
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens, ..
-        }) => {
-            let text = decode_text(&generated_tokens).map_err(|reason| {
-                FireRedDecoderError::InvalidInput {
-                    reason: format!("tokenizer decode failed: {reason}"),
-                }
-            })?;
-            Seq2SeqGreedyDecodeResult {
-                text,
-                generated_tokens,
-                generated_probabilities: Vec::new(),
-                stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-            }
-        }
-        // Preserve the stable cancel marker so native/server boundaries can
-        // rewrite to `BackendError::TranscriptionCanceled`.
-        Err(Seq2SeqGreedyDecodeError::Canceled) => {
-            return Err(FireRedDecoderError::InvalidInput {
-                reason: Seq2SeqGreedyDecodeError::Canceled.to_string(),
-            });
-        }
-        Err(error) => {
-            return Err(FireRedDecoderError::InvalidInput {
-                reason: error.to_string(),
-            });
-        }
-    };
+    )
+    .map_err(|error| FireRedDecoderError::InvalidInput {
+        reason: error.to_string(),
+    })?;
     Ok(FireRedAedGreedyDecodeOutput {
         text: decode.text,
         generated_tokens: decode.generated_tokens,

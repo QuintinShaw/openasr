@@ -25,9 +25,8 @@ use crate::models::device_greedy_token::{
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
@@ -218,7 +217,7 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
     };
     let mut step_executor =
         CohereDecoderGraphStepExecutor::from_runtime(decoder_runtime, encoder_output)?;
-    let decode = match run_cohere_transcribe_greedy_decode_loop(
+    let decode = run_cohere_transcribe_greedy_decode_loop(
         &config,
         tokenizer,
         phrase_bias,
@@ -227,29 +226,10 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         control,
         decode_work_progress,
         unstable_decode_text,
-    ) {
-        Ok(output) => output,
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            ..
-        }) => Seq2SeqGreedyDecodeResult {
-            text: decode_text_token_ids(&generated_tokens).map_err(|error| {
-                CohereDecoderGraphError::InvalidInput {
-                    reason: greedy_decode_message(&error),
-                }
-            })?,
-            generated_tokens,
-            generated_probabilities,
-            // Salvaging the prefix is not the same as completing the decode.
-            stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-        },
-        Err(error) => {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: greedy_decode_message(&error),
-            });
-        }
-    };
+    )
+    .map_err(|error| CohereDecoderGraphError::InvalidInput {
+        reason: greedy_decode_message(&error),
+    })?;
     let segments = if request_diarization_from_prompt(prompt_tokens, tokenizer) {
         cohere_diarized_segments_from_generated_tokens(
             tokenizer,

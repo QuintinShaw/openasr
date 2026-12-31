@@ -156,9 +156,8 @@ use crate::models::decode_token_history::{
     build_longform_token_history_carry, context_window_budget,
 };
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::{
     Seq2SeqTokenTime, seq2seq_word_timestamps_from_generated_tokens,
@@ -272,10 +271,6 @@ pub enum WhisperGgmlExecutorError {
     DecoderGraphUnsupported { reason: String },
     #[error("whisper ggml executor decoder graph execution failed: {reason}")]
     DecoderGraphExecutionFailed { reason: String },
-    #[error(
-        "whisper ggml executor decoder loop reached max_generated_tokens={max_generated_tokens} before EOT"
-    )]
-    DecoderNoEotBeforeMaxTokens { max_generated_tokens: usize },
     #[error("whisper ggml executor decoder token->text decode failed: {reason}")]
     DecoderInvalidTokenDecode { reason: String },
     #[error("whisper ggml executor {stage} runtime ownership failed: {reason}")]
@@ -6132,8 +6127,13 @@ fn run_whisper_decode_loop(
         unstable_decode_text,
     ) {
         Ok(decode) => {
+            let status = if decode.stop_reason == Seq2SeqGreedyDecodeStopReason::BudgetExhausted {
+                "degraded-max-tokens-cap"
+            } else {
+                "ok"
+            };
             decode_loop_span.finish_with_extra(
-                "ok",
+                status,
                 &format!(
                     "steps_executed={} generated_tokens={} max_generated_tokens={}",
                     step_runner.decode_steps_completed,
@@ -6142,59 +6142,6 @@ fn run_whisper_decode_loop(
                 ),
             );
             decode
-        }
-        // Hitting the token budget without EOT degrades to the generated
-        // prefix (mirrors cohere/moonshine/qwen, see
-        // `qwen::ggml_executor::Qwen3AsrGgmlExecutorError` and
-        // `moonshine::decoder_graph::run_moonshine_greedy_decode_loop`'s
-        // callers) instead of failing the whole call. This case is reached
-        // by ill-conditioned OOD decode (e.g. a language mismatch driving a
-        // non-terminating greedy trajectory) more easily on one ggml backend
-        // than another -- both backends are equally exposed to it in
-        // principle, it is just easier to trigger on Metal in practice (see
-        // the platform-audit doc for why: near-tied argmax logits are prone
-        // to ULP-level cross-backend flips). It is a genuine decode-quality
-        // problem (the model ran out of budget still uncertain what to say
-        // next), not a backend bug, so the honest response is to hand back
-        // whatever was actually transcribed rather than raise a hard,
-        // fail-closed transcription error for an otherwise-successful
-        // decode run. The "degraded" trace tag (distinct from both "ok" and
-        // "err") keeps this outcome visible rather than silently folding it
-        // into a normal completion.
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            max_generated_tokens,
-        }) => {
-            decode_loop_span.finish_with_extra(
-                "degraded-max-tokens-cap",
-                &format!(
-                    "steps_executed={} generated_tokens={} max_generated_tokens={max_generated_tokens}",
-                    step_runner.decode_steps_completed,
-                    generated_tokens.len(),
-                ),
-            );
-            // Same visibility contract as the shared degenerate-ngram guard's
-            // own `eprintln!` (`seq2seq_greedy_decode::run_seq2seq_greedy_decode_loop_v0`):
-            // a real field occurrence should be observable in stderr, not
-            // silently folded into a normal completion.
-            eprintln!(
-                "openasr_whisper_ggml_executor stage=decode_loop event=max_tokens_cap_degraded status=partial-returned max_generated_tokens={max_generated_tokens} generated_tokens={}",
-                generated_tokens.len(),
-            );
-            let text = decode_text_token_ids(&generated_tokens)
-                .map_err(map_greedy_decode_error)
-                .map_err(|error| {
-                    decorate_decoder_boundary_error(error, &prelude_summary, &encoder_summary)
-                })?;
-            Seq2SeqGreedyDecodeResult {
-                text,
-                generated_tokens,
-                generated_probabilities,
-                // Salvaging the prefix is not the same as completing the
-                // decode; the trace tag above says so and so must the result.
-                stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-            }
         }
         Err(error) => {
             decode_loop_span.finish_with_extra(
@@ -6255,12 +6202,6 @@ fn run_whisper_decode_loop(
 
 fn map_greedy_decode_error(error: Seq2SeqGreedyDecodeError) -> WhisperGgmlExecutorError {
     match error {
-        Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            max_generated_tokens,
-            ..
-        } => WhisperGgmlExecutorError::DecoderNoEotBeforeMaxTokens {
-            max_generated_tokens,
-        },
         // Keep the stable cancel marker in the reason string so
         // `dispatch_error_to_backend` can rewrite to TranscriptionCanceled.
         Seq2SeqGreedyDecodeError::Canceled => WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
@@ -6273,7 +6214,8 @@ fn map_greedy_decode_error(error: Seq2SeqGreedyDecodeError) -> WhisperGgmlExecut
         | Seq2SeqGreedyDecodeError::EmptyMaxGeneratedTokens
         | Seq2SeqGreedyDecodeError::EmptyStepLogits { .. }
         | Seq2SeqGreedyDecodeError::StepLogitsVocabMismatch { .. }
-        | Seq2SeqGreedyDecodeError::NonFiniteStepLogits { .. } => {
+        | Seq2SeqGreedyDecodeError::NonFiniteStepLogits { .. }
+        | Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. } => {
             WhisperGgmlExecutorError::DecoderInvalidTokenDecode {
                 reason: greedy_decode_message(&error),
             }

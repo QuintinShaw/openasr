@@ -137,51 +137,6 @@ mod tests {
         assert_eq!(step_executor.logits_calls, 3);
     }
 
-    #[test]
-    fn greedy_decode_fails_closed_when_eot_is_missing() {
-        let mut step_executor = SyntheticStepExecutor {
-            vocab_size: 8,
-            sequence: vec![1, 2, 3],
-            logits_calls: 0,
-        };
-        let token_table = BTreeMap::from([(1, "a"), (2, "b"), (3, "c")]);
-        let decode_text_token_ids = |token_ids: &[u32]| {
-            let mut out = String::new();
-            for token_id in token_ids {
-                let Some(piece) = token_table.get(token_id) else {
-                    return Err(Seq2SeqGreedyDecodeError::TokenizerDecodeFailed {
-                        reason: format!("token {token_id} missing from synthetic decoder table"),
-                    });
-                };
-                out.push_str(piece);
-            }
-            Ok(out)
-        };
-        let config = BuiltinSeq2SeqDecodePolicyConfigInput {
-            initial_prompt_tokens: vec![99],
-            eot_token_id: 7,
-            vocab_size: 8,
-            max_generated_tokens: 3,
-        };
-
-        let error = run_cohere_transcribe_greedy_decode_loop(
-            &config,
-            &(),
-            None,
-            &mut step_executor,
-            &decode_text_token_ids,
-            &std::sync::Arc::new(crate::api::backend::TranscriptionControl::new()),
-            None,
-            None,
-        )
-        .expect_err("no EOT should fail closed");
-
-        assert!(matches!(
-            error,
-            Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens { .. }
-        ));
-    }
-
     /// The family wrapper must carry the driver's stop reason out, both when
     /// the model finished on its own and when the degenerate-repeat guard cut
     /// the decode short. Dropping it here is what leaves the executor unable to

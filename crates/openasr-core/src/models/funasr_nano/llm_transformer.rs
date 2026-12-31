@@ -172,7 +172,8 @@ mod trace_tests {
             BuiltinSeq2SeqDecodePolicyConfigInput, run_builtin_seq2seq_decode_policy,
         };
         use crate::models::seq2seq_greedy_decode::{
-            Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+            Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
+            Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStopReason,
         };
         use crate::nn::causal_lm::{Qwen3AsrKvCacheCapacity, Qwen3AsrPromptTokenInput};
         use std::sync::Arc;
@@ -238,12 +239,14 @@ mod trace_tests {
                 None,
             )
         };
-        let cap_prefix = |result| match result {
-            Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-                generated_tokens,
-                ..
-            }) if generated_tokens.len() == 1 => generated_tokens[0],
-            other => panic!("expected one-token budget exhaustion: {other:?}"),
+        let cap_prefix = |result: Result<Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeError>| {
+            let result = result.expect("the cap preserves a valid prefix");
+            assert_eq!(
+                result.stop_reason,
+                Seq2SeqGreedyDecodeStopReason::BudgetExhausted
+            );
+            assert_eq!(result.generated_tokens.len(), 1);
+            result.generated_tokens[0]
         };
         let expected = cap_prefix(run(1, &ready, None));
         let canceled = Arc::new(TranscriptionControl::new());

@@ -19,9 +19,8 @@ use crate::models::decode_policy_component_registry::{
 use crate::models::device_greedy_token::{DeviceGreedyStepOutputMode, device_top1_token_id};
 use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
+    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_step::{BatchStep, Prefill, StepError};
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
@@ -153,7 +152,7 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
             }
         })
     };
-    let decode = match run_builtin_seq2seq_decode_policy(
+    let decode = run_builtin_seq2seq_decode_policy(
         crate::MOONSHINE_DECODE_POLICY_ID,
         &config,
         tokenizer,
@@ -163,35 +162,10 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
         control,
         decode_work_progress,
         unstable_decode_text,
-    ) {
-        Ok(output) => output,
-        Err(Seq2SeqGreedyDecodeError::EotNotReachedBeforeMaxTokens {
-            generated_tokens,
-            generated_probabilities,
-            ..
-        }) => Seq2SeqGreedyDecodeResult {
-            text: decode_text_token_ids(&generated_tokens).map_err(|error| {
-                MoonshineDecoderGraphError::InvalidInput {
-                    reason: error.to_string(),
-                }
-            })?,
-            generated_tokens,
-            generated_probabilities,
-            stop_reason: Seq2SeqGreedyDecodeStopReason::BudgetExhausted,
-        },
-        // Preserve the stable cancel marker so native/server boundaries can
-        // rewrite to `BackendError::TranscriptionCanceled`.
-        Err(Seq2SeqGreedyDecodeError::Canceled) => {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: Seq2SeqGreedyDecodeError::Canceled.to_string(),
-            });
-        }
-        Err(error) => {
-            return Err(MoonshineDecoderGraphError::InvalidInput {
-                reason: error.to_string(),
-            });
-        }
-    };
+    )
+    .map_err(|error| MoonshineDecoderGraphError::InvalidInput {
+        reason: error.to_string(),
+    })?;
 
     let text = decode.text.trim().to_string();
     let words = if word_timestamps {
