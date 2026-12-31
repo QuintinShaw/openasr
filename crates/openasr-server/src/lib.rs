@@ -63,13 +63,13 @@ pub use openasr_core::pairing_safety_code_for_certificate_fingerprint;
 use openasr_core::realtime::history::{DaemonHistoryEntry, DaemonHistoryStoreError};
 use openasr_core::{
     AudioPreparationError, BackendKind, CatalogError, CatalogMirror, CatalogPullRequest,
-    InstalledPack, LaunchPackRequest, LicenseClass, ModelCatalog, ModelInstallLicenseDecision,
-    NativeExecutionServices, OpenAsrHomeError, PullError, PullModelPackRequest, PullProgress,
-    QuantPreference, RealtimeBackendCapabilities, ResolvedCatalogPull,
-    certificate_fingerprint_sha256, host_quant_recommendation_profile,
+    InstalledPack, LaunchPackRequest, LicenseClass, ModelCatalog, NativeExecutionServices,
+    OpenAsrHomeError, PullError, PullModelPackRequest, PullProgress, QuantPreference,
+    RealtimeBackendCapabilities, ResolvedCatalogPull, certificate_fingerprint_sha256,
+    host_quant_recommendation_profile,
     install_catalog_model_pack_from_path_with_execution_services,
     install_model_pack_from_path_with_execution_services, list_installed_packs,
-    load_local_catalog_file_with_identity, load_model_catalog, model_install_license_decision,
+    load_local_catalog_file_with_identity, load_model_catalog,
     native_runtime_realtime_capabilities_for_path,
     native_runtime_transcription_capabilities_for_path, openasr_home,
     resolve_catalog_model_pack_from_path, resolve_catalog_pull, resolve_installed_pack_reference,

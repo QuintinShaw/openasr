@@ -4994,6 +4994,48 @@ fn parallel_probe_and_factory(
 }
 
 #[test]
+fn parallel_download_reports_worker_failure_even_when_canceled() {
+    let bytes = tiny_pack_bytes();
+    let resolved = resolved_for(&bytes);
+    let temp = tempfile::tempdir().unwrap();
+    let segment_bytes = small_segment_bytes(bytes.len(), 4);
+    let (start, end) = segment_range(1, bytes.len() as u64, segment_bytes);
+    // Exercise permanent, mirror-eligible and retryable errors. The first
+    // worker request after the probe triggers a one-shot cancellation.
+    for status in [400, 404, 503] {
+        let server = RangeServerClient::new(bytes.clone()).fail_range(
+            start,
+            Some(end),
+            &[status; SEGMENT_MAX_RETRIES + 1],
+        );
+        let (mut client, factory) = parallel_probe_and_factory(&server);
+        let canceled = std::cell::Cell::new(false);
+        let error = pull_model_pack_with_client_sources_and_cancel(
+            &resolved,
+            temp.path(),
+            &mut client,
+            parallel_test_options(segment_bytes),
+            &[DownloadSource::Hf, DownloadSource::HfMirror],
+            Some(ParallelDownloadConfig {
+                connections: 2,
+                factory: &*factory,
+            }),
+            None,
+            |_| {},
+            || server.call_count() >= 2 && !canceled.replace(true),
+            || false,
+        )
+        .unwrap_err();
+        assert!(canceled.get());
+        assert!(
+            matches!(error, PullError::UnexpectedStatus { status: actual, .. } if actual == status),
+            "{error}"
+        );
+        assert_no_partial_or_install(&paths_for(temp.path(), &resolved));
+    }
+}
+
+#[test]
 fn parallel_download_splits_into_segments_and_reassembles_correctly() {
     let bytes = tiny_pack_bytes();
     let resolved = resolved_for(&bytes);

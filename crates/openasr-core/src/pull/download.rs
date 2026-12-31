@@ -75,6 +75,18 @@ pub(super) fn download_with_retries<C: DownloadClient>(
     // this pull attempt.
     let mut range_supported = true;
     let mut attempt = 0_usize;
+    // If a transfer failed while cancellation was requested, stop here with
+    // the concrete failure instead of replacing it on the next iteration.
+    let can_retry = |attempt, error: &PullError| {
+        if attempt >= DOWNLOAD_MAX_RETRIES || !is_retryable_download_error(error) {
+            return false;
+        }
+        if should_cancel() {
+            cleanup_partial(paths);
+            return false;
+        }
+        true
+    };
     loop {
         if should_cancel() {
             cleanup_partial(paths);
@@ -110,9 +122,7 @@ pub(super) fn download_with_retries<C: DownloadClient>(
                     // Fall through to the single-stream path below for this
                     // same loop iteration -- no wasted attempt/backoff.
                 }
-                Err(error)
-                    if attempt < DOWNLOAD_MAX_RETRIES && is_retryable_download_error(&error) =>
-                {
+                Err(error) if can_retry(attempt, &error) => {
                     attempt += 1;
                     sleep_backoff(&*options.time, attempt);
                     continue;
@@ -153,7 +163,7 @@ pub(super) fn download_with_retries<C: DownloadClient>(
             });
         match result {
             Ok(downloaded) => return Ok(downloaded),
-            Err(error) if attempt < DOWNLOAD_MAX_RETRIES && is_retryable_download_error(&error) => {
+            Err(error) if can_retry(attempt, &error) => {
                 attempt += 1;
                 sleep_backoff(&*options.time, attempt);
             }

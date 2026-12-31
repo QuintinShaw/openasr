@@ -434,27 +434,10 @@ pub(crate) fn ensure_explicit_model_license_acceptance(
     resolved: &ResolvedCatalogPull,
     accepted: bool,
 ) -> Result<(), ApiError> {
-    match model_install_license_decision(&resolved.license_class, accepted) {
-        ModelInstallLicenseDecision::Allowed => Ok(()),
-        ModelInstallLicenseDecision::Unsupported => Err(ApiError::BadRequest(format!(
-            "Model '{}' has an unsupported license class and cannot be installed by this OpenASR version.",
-            resolved.model_id
-        ))),
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired
-            if resolved.license_class == LicenseClass::Noncommercial =>
-        {
-            Err(ApiError::BadRequest(format!(
-                "Model '{}' is licensed for non-commercial use only ({}). Review {} and retry with accept_license=true.",
-                resolved.model_id, resolved.license, resolved.license_url
-            )))
-        }
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => {
-            Err(ApiError::BadRequest(format!(
-                "Model '{}' requires accepting the vendor license before installation. Review {} and retry with accept_license=true.",
-                resolved.model_id, resolved.license_url
-            )))
-        }
+    if let Some(reason) = openasr_core::model_install_license_refusal(resolved, accepted, None) {
+        return Err(ApiError::BadRequest(reason));
     }
+    Ok(())
 }
 
 pub(crate) async fn pull_job(

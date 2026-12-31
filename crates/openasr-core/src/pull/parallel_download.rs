@@ -575,9 +575,12 @@ pub(super) fn download_parallel_attempt<C: DownloadClient + ?Sized>(
     // the mutex) is exact, not just a snapshot.
     let worker_count = parallel.connections.min(remaining_count).max(1);
     let size_bytes = target.size_bytes;
+    // A factory failure must not leave earlier workers writing after return.
+    let clients = (0..worker_count)
+        .map(|_| (parallel.factory)())
+        .collect::<Result<Vec<_>, _>>()?;
     let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let worker_client = (parallel.factory)()?;
+    for worker_client in clients {
         let worker_queue = queue.clone();
         let worker_abort = abort.clone();
         let worker_sender = sender.clone();
@@ -609,8 +612,8 @@ pub(super) fn download_parallel_attempt<C: DownloadClient + ?Sized>(
     drop(sender);
 
     let mut first_error: Option<PullError> = None;
-    let mut canceled = false;
-    let mut paused = false;
+    let mut control = None;
+    let mut discard_partial = false;
     loop {
         match receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(SegmentEvent::Progress(delta)) => {
@@ -633,50 +636,54 @@ pub(super) fn download_parallel_attempt<C: DownloadClient + ?Sized>(
             }
             Ok(SegmentEvent::Done(index)) => {
                 meta.segments_done[index] = true;
-                write_partial_segments_meta(&paths.partial_segments_meta_path, &meta)?;
+                if let Err(error) =
+                    write_partial_segments_meta(&paths.partial_segments_meta_path, &meta)
+                {
+                    first_error.get_or_insert(error);
+                    abort.store(true, Ordering::SeqCst);
+                }
             }
             Ok(SegmentEvent::Failed(error)) => {
-                let is_etag_change = matches!(error, PullError::EtagChanged { .. });
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
+                // No segment is resumable across an object swap.
+                discard_partial |= matches!(error, PullError::EtagChanged { .. });
+                first_error.get_or_insert(error);
                 abort.store(true, Ordering::SeqCst);
-                if is_etag_change {
-                    // Same "can't selectively resume across an object swap"
-                    // reasoning as the probe-time ETag check above.
-                    cleanup_partial(paths);
-                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if !canceled && !paused {
+        if control.is_none() {
             if should_cancel() {
-                canceled = true;
-                abort.store(true, Ordering::SeqCst);
+                discard_partial = true;
+                control = Some(PullError::Canceled {
+                    reference: target.pull.clone(),
+                });
             } else if should_pause() {
-                paused = true;
+                control = Some(PullError::Paused {
+                    reference: target.pull.clone(),
+                });
+            }
+            if control.is_some() {
                 abort.store(true, Ordering::SeqCst);
             }
         }
     }
     for handle in handles {
-        let _ = handle.join();
+        if handle.join().is_err() {
+            first_error.get_or_insert_with(|| PullError::Io {
+                path: paths.partial_path.clone(),
+                source: io::Error::other("segment worker panicked"),
+            });
+        }
     }
 
-    if canceled {
+    // Drain all writers before cleanup. Cancellation still discards the file,
+    // but never replaces a real failure reported by an in-flight worker.
+    if discard_partial {
         cleanup_partial(paths);
-        return Err(PullError::Canceled {
-            reference: target.pull.clone(),
-        });
     }
-    if let Some(error) = first_error {
+    if let Some(error) = first_error.or(control) {
         return Err(error);
-    }
-    if paused {
-        return Err(PullError::Paused {
-            reference: target.pull.clone(),
-        });
     }
     if meta.segments_done.iter().any(|done| !done) {
         // Unreachable in practice: every other exit path above requires the

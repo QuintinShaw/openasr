@@ -274,11 +274,11 @@ pub(super) fn fetch_segment_with_retries(
     cooldown_slot: &Mutex<Option<Instant>>,
     low_speed_disabled: bool,
 ) -> Result<SegmentFetchOutcome, PullError> {
+    if abort.load(Ordering::SeqCst) {
+        return Ok(SegmentFetchOutcome::AbortedByControl);
+    }
     let mut attempt = 0_usize;
     loop {
-        if abort.load(Ordering::SeqCst) {
-            return Ok(SegmentFetchOutcome::AbortedByControl);
-        }
         match fetch_segment_once(
             client,
             file,
@@ -296,8 +296,14 @@ pub(super) fn fetch_segment_with_retries(
         ) {
             Ok(outcome) => return Ok(outcome),
             Err(error) if attempt < SEGMENT_MAX_RETRIES && is_retryable_download_error(&error) => {
+                if abort.load(Ordering::SeqCst) {
+                    return Err(error);
+                }
                 attempt += 1;
                 sleep_backoff(&*options.time, attempt);
+                if abort.load(Ordering::SeqCst) {
+                    return Err(error);
+                }
             }
             Err(error) => return Err(error),
         }

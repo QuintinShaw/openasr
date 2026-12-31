@@ -236,6 +236,13 @@ pub(super) fn pull_model_pack_with_client_sources_and_cancel<C: DownloadClient>(
         return Ok(pack);
     }
 
+    // Once observed, cancellation applies to the entire request, including
+    // retries and mirror fallback, even for a one-shot predicate.
+    let canceled = std::cell::Cell::new(false);
+    let should_cancel = || {
+        canceled.set(canceled.get() || should_cancel());
+        canceled.get()
+    };
     let last_index = source_targets.len().saturating_sub(1);
     for (index, target) in source_targets.iter().enumerate() {
         let result = download_with_retries(
@@ -268,6 +275,9 @@ pub(super) fn pull_model_pack_with_client_sources_and_cancel<C: DownloadClient>(
             Ok(pack) => return Ok(pack),
             Err(error) if index < last_index && is_source_fallback_error(&error) => {
                 cleanup_partial(&paths);
+                if should_cancel() {
+                    return Err(error);
+                }
             }
             Err(error) => return Err(error),
         }

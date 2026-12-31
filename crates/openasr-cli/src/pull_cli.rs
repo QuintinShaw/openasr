@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc};
 use anyhow::{Context, Result, bail};
 use openasr_core::{
     CatalogPullRequest, DEFAULT_MODEL_BOOTSTRAP_QUANT, DEFAULT_MODEL_ID, DownloadSourcePref,
-    InstalledPack, LaunchPackRequest, LicenseClass, ModelCatalog, ModelInstallLicenseDecision,
+    InstalledPack, LaunchPackRequest, ModelCatalog, ModelInstallLicenseDecision,
     NativeExecutionServices, OpenAsrConfig, PullModelPackRequest, QuantPreference,
     ResolvedCatalogPull, host_quant_recommendation_profile,
     install_model_pack_from_path_with_execution_services, list_installed_packs, load_config,
@@ -105,52 +105,25 @@ fn ensure_explicit_pull_license_acceptance(
     resolved: &ResolvedCatalogPull,
     accepted: bool,
 ) -> Result<()> {
-    match model_install_license_decision(&resolved.license_class, accepted) {
-        ModelInstallLicenseDecision::Allowed => Ok(()),
-        ModelInstallLicenseDecision::Unsupported => bail!(
-            "Model '{}' has an unsupported license class and cannot be installed by this OpenASR version.",
-            resolved.model_id
-        ),
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired
-            if resolved.license_class == LicenseClass::Noncommercial =>
-        {
-            bail!(
-                "Model '{}' is licensed for non-commercial use only ({}).\nReview {} and rerun with --accept-license.",
-                resolved.model_id,
-                resolved.license,
-                resolved.license_url,
-            )
-        }
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => bail!(
-            "Model '{}' requires vendor license acceptance before installation.\nOpen vendor site: {}\nThen rerun with --accept-license.",
-            resolved.model_id,
-            resolved.license_url,
-        ),
+    if let Some(reason) = openasr_core::model_install_license_refusal(
+        resolved,
+        accepted,
+        Some("Then rerun with --accept-license."),
+    ) {
+        bail!(reason);
     }
+    Ok(())
 }
 
-/// Automatic CLI convenience pulls must never stand in for accepting a
-/// restricted license. Returns a user-facing route to the explicit pull flow.
-pub(crate) fn automatic_pull_license_refusal(resolved: &ResolvedCatalogPull) -> Option<String> {
-    match model_install_license_decision(&resolved.license_class, false) {
-        ModelInstallLicenseDecision::Allowed => None,
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired
-            if resolved.license_class == LicenseClass::Noncommercial =>
-        {
-            Some(format!(
-                "Model '{}' is licensed for non-commercial use only ({}) and cannot be downloaded automatically.\nReview {} then run: openasr pull {} --accept-license",
-                resolved.model_id, resolved.license, resolved.license_url, resolved.pull
-            ))
-        }
-        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => Some(format!(
-            "Model '{}' requires accepting a vendor license and cannot be downloaded automatically.\nReview {} then run: openasr pull {} --accept-license",
-            resolved.model_id, resolved.license_url, resolved.pull
+fn automatic_pull_license_refusal(resolved: &ResolvedCatalogPull) -> Option<String> {
+    openasr_core::model_install_license_refusal(
+        resolved,
+        false,
+        Some(&format!(
+            "Then run: openasr pull {} --accept-license",
+            resolved.pull
         )),
-        ModelInstallLicenseDecision::Unsupported => Some(format!(
-            "Model '{}' has an unsupported license class and cannot be downloaded automatically.",
-            resolved.model_id
-        )),
-    }
+    )
 }
 
 pub(crate) fn list_installed(json: bool) -> Result<()> {
@@ -499,12 +472,14 @@ fn download_plan(
     );
     if preview_only(consent) || refusal.is_some() {
         if json {
-            let packs: Vec<_> = plan.iter().map(|pack| serde_json::json!({
+            let packs: Vec<_> = plan.iter().map(|pack| {
+                let decision = model_install_license_decision(&pack.license_class, false);
+                serde_json::json!({
                 "pull": pack.pull, "size_bytes": pack.size_bytes, "license": pack.license,
                 "license_url": pack.license_url,
-                "requires_license_acceptance": matches!(model_install_license_decision(&pack.license_class,false), ModelInstallLicenseDecision::ExplicitAcceptanceRequired),
-                "automatic_download_allowed": automatic_pull_license_refusal(pack).is_none(),
-            })).collect();
+                "requires_license_acceptance": matches!(decision, ModelInstallLicenseDecision::ExplicitAcceptanceRequired),
+                "automatic_download_allowed": matches!(decision, ModelInstallLicenseDecision::Allowed),
+            })}).collect();
             eprintln!(
                 "{}",
                 serde_json::json!({"status": "missing_packs", "offline":consent.offline, "download_bytes":total,"packs":packs})
@@ -590,6 +565,7 @@ fn install_without_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openasr_core::LicenseClass;
 
     fn catalog_model(id: &str, kind: openasr_core::CatalogModelKind) -> openasr_core::CatalogModel {
         openasr_core::CatalogModel {

@@ -494,7 +494,7 @@ pub use registry::{
     embedded_catalog_fingerprint, load_embedded_signed_catalog,
     load_local_catalog_file_with_identity, load_model_catalog, load_model_catalog_offline,
     load_model_catalog_with_transport, load_registry, load_verified_home_catalog,
-    model_cards_from_catalog, model_install_license_decision,
+    model_cards_from_catalog, model_install_license_decision, model_install_license_refusal,
     model_reference_matches_resolved_source, model_refs_match_with_optional_tag_alias,
     parse_model_catalog, parse_model_ref, preview_local_catalog_file_with_identity,
     recommend_catalog_quant, resolve_catalog_backend_pull, resolve_catalog_backend_pull_for_host,

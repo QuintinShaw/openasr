@@ -499,6 +499,37 @@ pub fn model_install_license_decision(
     }
 }
 
+/// Format a refusal for the shared install policy. With no override the
+/// retry instruction uses the HTTP and C API acceptance syntax.
+pub fn model_install_license_refusal(
+    resolved: &ResolvedCatalogPull,
+    accepted: bool,
+    retry_instruction: Option<&str>,
+) -> Option<String> {
+    match model_install_license_decision(&resolved.license_class, accepted) {
+        ModelInstallLicenseDecision::Allowed => None,
+        ModelInstallLicenseDecision::Unsupported => Some(format!(
+            "Model '{}' has an unsupported license class and cannot be installed by this OpenASR version.",
+            resolved.model_id
+        )),
+        ModelInstallLicenseDecision::ExplicitAcceptanceRequired => {
+            let reason = if resolved.license_class == LicenseClass::Noncommercial {
+                format!(
+                    "Model '{}' is licensed for non-commercial use only ({}).\nReview {}",
+                    resolved.model_id, resolved.license, resolved.license_url
+                )
+            } else {
+                format!(
+                    "Model '{}' requires vendor license acceptance before installation.\nOpen vendor site: {}",
+                    resolved.model_id, resolved.license_url
+                )
+            };
+            let instruction = retry_instruction.unwrap_or("Then retry with accept_license=true.");
+            Some(format!("{reason}\n{instruction}"))
+        }
+    }
+}
+
 /// Whether the running build can use a catalog model, derived from its
 /// `min_cli_version`. Models needing a newer OpenASR than the current build are
 /// surfaced in listings as [`ModelAvailability::RequiresUpdate`] (not hidden) and
