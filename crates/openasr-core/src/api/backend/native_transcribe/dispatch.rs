@@ -197,9 +197,6 @@ fn dispatch_error_to_backend(
                 "{error}. Native ggml dispatch does not fall back to non-GGUF runtime paths."
             ),
         },
-        GgmlAsrExecutionError::ServeBatchUnavailable { reason, retryable } => {
-            BackendError::ServeBatchUnavailable { reason, retryable }
-        }
         GgmlAsrExecutionError::ExecutionRoute(error) => {
             BackendError::from_execution_route_error(error)
         }

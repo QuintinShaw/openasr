@@ -22,26 +22,6 @@ use crate::testing::{
 };
 
 #[test]
-fn serve_batch_unavailable_retryable_maps_to_429() {
-    let response = ApiError::Backend(openasr_core::BackendError::ServeBatchUnavailable {
-        reason: "queue full".to_string(),
-        retryable: true,
-    })
-    .into_response();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-}
-
-#[test]
-fn serve_batch_unavailable_non_retryable_maps_to_503() {
-    let response = ApiError::Backend(openasr_core::BackendError::ServeBatchUnavailable {
-        reason: "owner disconnected".to_string(),
-        retryable: false,
-    })
-    .into_response();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-}
-
-#[test]
 fn non_loopback_tls_escape_still_requires_authentication() {
     let err = validate_listen_security_with_escape(
         "0.0.0.0:0".parse().unwrap(),

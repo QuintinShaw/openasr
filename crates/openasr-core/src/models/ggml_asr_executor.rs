@@ -41,55 +41,6 @@ impl GgmlAsrBackendPreference {
     }
 }
 
-/// Legacy runtime identity retained for callers of the public GGML API.
-/// Built-in decoders key their owners by verified pack content and execution lane.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct RuntimeBuildIdentity {
-    /// Content identity: `sha256:<hex>` for real pack bytes, or an explicit
-    /// verified/fake id supplied by tests / future coordinator bindings.
-    pub pack_content_id: String,
-    /// Resolved execution route (family + backend lane) that owns the reusable
-    /// graph shape.
-    pub route: String,
-}
-
-impl RuntimeBuildIdentity {
-    pub fn new(pack_content_id: impl Into<String>, route: impl Into<String>) -> Self {
-        Self {
-            pack_content_id: pack_content_id.into(),
-            route: route.into(),
-        }
-    }
-
-    /// Builds the effective identity for one offline request.
-    ///
-    /// Prefer an explicit verified/fake content id from the request when present.
-    /// Otherwise use the caller-supplied content id (production always passes a
-    /// content-derived id from [`crate::GgmlRuntimeSource::content_id`]).
-    pub fn resolve_for_request(
-        request_identity: Option<&RuntimeBuildIdentity>,
-        route: impl Into<String>,
-        content_id: impl Into<String>,
-    ) -> Self {
-        let route = route.into();
-        match request_identity {
-            Some(identity) => Self {
-                pack_content_id: identity.pack_content_id.clone(),
-                route,
-            },
-            None => Self {
-                pack_content_id: content_id.into(),
-                route,
-            },
-        }
-    }
-
-    /// Formats a content id from a lowercase hex sha256 digest.
-    pub fn content_id_from_sha256_hex(sha256_hex: &str) -> String {
-        crate::models::runtime_cache_coordinator::content_id_from_sha256_hex(sha256_hex)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgmlAsrPreparedAudio {
     pub sample_rate_hz: u32,
@@ -756,8 +707,6 @@ pub struct GgmlAsrExecutionOptions {
     /// Keeping it crate-private prevents direct callers from overriding an
     /// already-resolved accelerator contract.
     pub(crate) auto_prefer_cpu_decoder_for_multichunk_metal: bool,
-    /// Legacy field kept for source compatibility; built-in decoders ignore it.
-    pub runtime_build_identity: Option<RuntimeBuildIdentity>,
 }
 
 impl GgmlAsrExecutionOptions {
@@ -811,7 +760,6 @@ impl GgmlAsrExecutionOptions {
             longform_chunk_count_hint: None,
             concurrent_slice_width: 0,
             auto_prefer_cpu_decoder_for_multichunk_metal: false,
-            runtime_build_identity: None,
         }
     }
 }
@@ -1169,10 +1117,6 @@ pub enum GgmlAsrExecutionError {
     /// `BackendError::ExecutionDevice*` without string recovery.
     #[error(transparent)]
     ExecutionRoute(#[from] crate::device::execution_route::ExecutionRouteError),
-    /// Legacy executor error retained for API compatibility. Built-in decoders
-    /// no longer emit it. The server maps `retryable` to 429, otherwise 503.
-    #[error("{reason}")]
-    ServeBatchUnavailable { reason: String, retryable: bool },
 }
 
 impl GgmlAsrExecutionError {
@@ -2183,36 +2127,6 @@ mod tests {
         assert!(carry.longform_mode_enabled());
         assert!(carry.longform_prompt_carry_enabled());
         assert_eq!(carry.max_longform_prompt_tokens(), 37);
-    }
-
-    #[test]
-    fn runtime_build_identity_separates_same_route_content_replacements() {
-        let route = "whisper:metal:base";
-        let first = RuntimeBuildIdentity::new("verified-content-a", route);
-        let replacement = RuntimeBuildIdentity::new("verified-content-b", route);
-        assert_ne!(
-            first, replacement,
-            "same path/route must not reuse replacement content"
-        );
-        // Same content id and route must always compare equal -- there is
-        // no generation/epoch field left to make an otherwise-identical
-        // identity spuriously distinct (that was the audited bug).
-        assert_eq!(
-            first,
-            RuntimeBuildIdentity::new("verified-content-a", route)
-        );
-    }
-
-    #[test]
-    fn runtime_build_identity_resolve_prefers_explicit_request_content_id() {
-        let verified = RuntimeBuildIdentity::new("verified-content-a", "old");
-        let resolved = RuntimeBuildIdentity::resolve_for_request(
-            Some(&verified),
-            "whisper:gpu",
-            "sha256:should-not-win",
-        );
-        assert_eq!(resolved.pack_content_id, "verified-content-a");
-        assert_eq!(resolved.route, "whisper:gpu");
     }
 
     /// Structural proof that `execution_context` is required, not optional:

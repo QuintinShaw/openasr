@@ -1909,7 +1909,6 @@ fn native_offline_request_to_transcription_request(
         voice_id_segmenter,
         voice_id_embedder,
         execution_context,
-        serve_batch_max_native_sessions,
         execution_target: _,
     } = request;
     TranscriptionRequest {
@@ -1922,7 +1921,6 @@ fn native_offline_request_to_transcription_request(
         phrase_bias,
         inference_threads,
         execution_target: Some(execution_target),
-        serve_batch_max_native_sessions,
         word_timestamps,
         word_timestamps_refine,
         timeline_precision,
@@ -2800,29 +2798,6 @@ mod tests {
                 assert_eq!(rebuilt, original);
             }
         }
-    }
-
-    #[test]
-    fn offline_round_trip_preserves_serve_batch_max_native_sessions() {
-        // Preserve the legacy field in public conversions; native inference ignores it.
-        let pack =
-            NativeAsrModelPackRef::new("moonshine-tiny", "moonshine", PathBuf::from("/tmp/pack"));
-        let rebuilt = native_offline_request_to_transcription_request(
-            &pack,
-            ExecutionTarget::Auto,
-            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav"))
-                .with_serve_batch_max_native_sessions(Some(4)),
-        );
-        assert_eq!(rebuilt.serve_batch_max_native_sessions, Some(4));
-
-        // No admission width still round-trips to `None`, leaving the
-        // consumer's serial fallback (width 1) unchanged.
-        let rebuilt_default = native_offline_request_to_transcription_request(
-            &pack,
-            ExecutionTarget::Auto,
-            NativeAsrOfflineRequest::new(PathBuf::from("/tmp/audio.wav")),
-        );
-        assert_eq!(rebuilt_default.serve_batch_max_native_sessions, None);
     }
 
     #[test]

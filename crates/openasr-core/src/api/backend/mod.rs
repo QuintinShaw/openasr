@@ -508,9 +508,6 @@ pub struct TranscriptionRequest {
     pub phrase_bias: Option<PhraseBiasConfig>,
     pub inference_threads: Option<u16>,
     pub execution_target: Option<ExecutionTarget>,
-    /// Legacy field kept for source compatibility. It no longer affects decoding
-    /// or the server’s per-model admission limit.
-    pub serve_batch_max_native_sessions: Option<usize>,
     pub word_timestamps: bool,
     /// Opt-in refinement tier (`--word-timestamps=aligned` / API
     /// `word_timestamps_mode=aligned`): after the family's own decode produces
@@ -617,7 +614,6 @@ impl TranscriptionRequest {
             phrase_bias: None,
             inference_threads: None,
             execution_target: None,
-            serve_batch_max_native_sessions: None,
             word_timestamps: false,
             word_timestamps_refine: false,
             timeline_precision: crate::subtitle::TimelinePrecisionPolicy::Auto,
@@ -734,14 +730,6 @@ impl TranscriptionRequest {
 
     pub fn with_execution_target(mut self, execution_target: Option<ExecutionTarget>) -> Self {
         self.execution_target = execution_target;
-        self
-    }
-
-    pub fn with_serve_batch_max_native_sessions(
-        mut self,
-        max_native_sessions: Option<usize>,
-    ) -> Self {
-        self.serve_batch_max_native_sessions = max_native_sessions;
         self
     }
 
@@ -1512,10 +1500,6 @@ pub enum BackendError {
     ExecutionDeviceNotAddressable { detail: String },
     #[error("Native ASR execution device failed to initialize: {detail}")]
     ExecutionDeviceInitFailed { detail: String },
-    #[error(
-        "Native ASR Core serve-batch decode is temporarily unavailable: {reason}\nThis is a transient condition; retry the request."
-    )]
-    ServeBatchUnavailable { reason: String, retryable: bool },
     #[error(
         "Native ASR Core transcription was canceled before completion.\nThe already-decoded portion was discarded; no partial transcript is returned."
     )]

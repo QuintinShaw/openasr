@@ -3794,13 +3794,6 @@ impl IntoResponse for ApiError {
                         // contract the api.rs native tests assert.
                         StatusCode::BAD_REQUEST
                     }
-                    openasr_core::BackendError::ServeBatchUnavailable { retryable, .. } => {
-                        if *retryable {
-                            StatusCode::TOO_MANY_REQUESTS
-                        } else {
-                            StatusCode::SERVICE_UNAVAILABLE
-                        }
-                    }
                     // A caller-requested cancel is not a fault: the client asked
                     // to stop this in-flight transcription. 409 distinguishes it
                     // from the 400 fail-closed refusals and the 5xx faults.

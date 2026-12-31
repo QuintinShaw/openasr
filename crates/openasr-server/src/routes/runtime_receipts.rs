@@ -478,9 +478,6 @@ impl RuntimeResourceView {
                 openasr_core::runtime_receipts::RuntimeResourceLedgerBinding::Brokered(_) => {
                     "brokered"
                 }
-                openasr_core::runtime_receipts::RuntimeResourceLedgerBinding::NoBrokerLease => {
-                    "no-broker-lease"
-                }
                 openasr_core::runtime_receipts::RuntimeResourceLedgerBinding::Unknown => "unknown",
             },
             requested: RuntimeMetricView::from(descriptor.requested),
@@ -856,10 +853,6 @@ mod tests {
         assert_eq!(
             receipt_completeness_reason(ReceiptCompletenessReason::ResourceCapacityExceeded),
             "resource-capacity-exceeded"
-        );
-        assert_eq!(
-            receipt_completeness_reason(ReceiptCompletenessReason::NotificationCapacityExceeded),
-            "notification-capacity-exceeded"
         );
         assert_eq!(
             receipt_completeness_reason(ReceiptCompletenessReason::InvalidLifecycle),

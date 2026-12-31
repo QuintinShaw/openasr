@@ -467,8 +467,6 @@ pub struct NativeAsrOfflineRequest {
     /// [`crate::TranscriptionRequest::execution_context`], which this carries
     /// through to via `native_offline_request_to_transcription_request`.
     pub execution_context: Arc<crate::RequestExecutionContext>,
-    /// Legacy field retained in public request conversions. It no longer affects execution.
-    pub serve_batch_max_native_sessions: Option<usize>,
     /// Optional public execution target, including a physical GPU id. When
     /// set, native transcribe uses this instead of the coarse hardware target
     /// so Exact pins survive the offline round-trip.
@@ -506,7 +504,6 @@ impl NativeAsrOfflineRequest {
                 "NativeAsrOfflineRequest::new()'s pre-opt-in default; a caller needing \
                  cancellation attaches a real context via with_execution_context",
             )),
-            serve_batch_max_native_sessions: None,
             execution_target: None,
         }
     }
@@ -550,15 +547,6 @@ impl NativeAsrOfflineRequest {
         execution_target: Option<crate::ExecutionTarget>,
     ) -> Self {
         self.execution_target = execution_target;
-        self
-    }
-
-    /// Sets the legacy field retained in public request conversions.
-    pub fn with_serve_batch_max_native_sessions(
-        mut self,
-        max_native_sessions: Option<usize>,
-    ) -> Self {
-        self.serve_batch_max_native_sessions = max_native_sessions;
         self
     }
 
@@ -618,7 +606,6 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             phrase_bias,
             inference_threads,
             execution_target,
-            serve_batch_max_native_sessions,
             word_timestamps,
             word_timestamps_refine,
             timeline_precision,
@@ -673,7 +660,6 @@ impl From<crate::TranscriptionRequest> for NativeAsrOfflineRequest {
             voice_id_segmenter,
             voice_id_embedder,
             execution_context,
-            serve_batch_max_native_sessions,
             execution_target,
         }
     }
