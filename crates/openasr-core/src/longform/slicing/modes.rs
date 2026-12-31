@@ -269,11 +269,6 @@ pub(super) fn extend_vad_slices_for_span(
                 break;
             }
             start = advance_window_start(start, end, forced_overlap_samples);
-            if let Some(last) = slices.last()
-                && start <= last.content_start_sample
-            {
-                start = last.content_end_sample;
-            }
             continue;
         }
         let floor = (start + min_chunk_samples).min(hard_end);
