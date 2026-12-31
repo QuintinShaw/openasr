@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphConfig, GgufRuntimeSourcePreflight, ResolvedFamilyRuntimeInput,
+    GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgmlNativeGqaCapability, GgufRuntimeSourcePreflight,
+    ResolvedFamilyRuntimeInput,
 };
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::native_execution_services::session::{
@@ -32,6 +33,12 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     /// large device buffers per session.
     fn max_sessions(&self) -> usize {
         usize::MAX
+    }
+    /// Set when one decoder can switch its output (compact token or full
+    /// logits) between requests. The executor applies it before each decode,
+    /// and such requests share a session instead of loading the weights twice.
+    fn output_selector() -> Option<fn(&mut Self::Decoder, ResolvedFamilyRuntimeInput)> {
+        None
     }
     fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error>;
     fn build_encoder(
@@ -62,9 +69,25 @@ type StagesKey = (
     PackContentKey,
     ExecutionLaneKey,
     StrongFileIdentity,
-    ResolvedFamilyRuntimeInput,
+    GraphIdentity,
     bool,
 );
+
+/// Everything in the resolved plan that a built session depends on. The
+/// backend is part of the lane key.
+type GraphIdentity = (
+    GgmlNativeGqaCapability,
+    GgmlDecodeReuseMode,
+    Option<ResolvedFamilyRuntimeInput>,
+);
+
+fn graph_identity(resolved: ResolvedFamilyRuntimeInput, selects_output: bool) -> GraphIdentity {
+    (
+        resolved.native_gqa_capability(),
+        resolved.reuse_mode(),
+        (!selects_output).then_some(resolved),
+    )
+}
 
 struct StageOwner<S: ModelStages> {
     encoder: Option<SystemMemoryOwner<S::Encoder>>,
@@ -217,7 +240,7 @@ where
             PackContentKey::for_runtime_source(source),
             current_execution_lane_key(resolved.backend()),
             source.strong_file_identity(),
-            resolved,
+            graph_identity(resolved, S::output_selector().is_some()),
             release_before_decode,
         );
         // The split policy keeps neither graph beyond the view. It can load a
@@ -325,6 +348,9 @@ where
             .run(Stage::Decoder, move |state| {
                 let model = &state.model;
                 if let Some(decoder) = &mut state.decoder {
+                    if let Some(select) = S::output_selector() {
+                        select(decoder, resolved);
+                    }
                     return decode(decoder, &model.weights, audio);
                 }
                 let quote = stages.decoder_quote(&model.preflight)?;
@@ -337,5 +363,31 @@ where
                 decode(&mut decoder, &model.weights, audio)
             })
             .map_err(S::Error::from)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::graph_identity;
+    use crate::ggml_runtime::{
+        AutoGpuPolicy, GgmlDecodeOutputContract, ResolvedFamilyRuntimeInput,
+    };
+
+    #[test]
+    fn only_selectable_output_is_left_out_of_the_session_identity() {
+        let [tokens, scores] = [
+            GgmlDecodeOutputContract::NativeFirstMaxTokenOrFullLogits,
+            GgmlDecodeOutputContract::CompleteScores,
+        ]
+        .map(|contract| {
+            ResolvedFamilyRuntimeInput::resolve_with_output_contract(
+                None,
+                AutoGpuPolicy::Never,
+                contract,
+            )
+        });
+        assert_ne!(tokens, scores);
+        assert_eq!(graph_identity(tokens, true), graph_identity(scores, true));
+        assert_ne!(graph_identity(tokens, false), graph_identity(scores, false));
     }
 }
