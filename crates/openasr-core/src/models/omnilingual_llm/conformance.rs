@@ -5,8 +5,10 @@
 //! encoder graph built from the verified pack tensors. The real-checkpoint
 //! metric run against the committed goldens lives in
 //! `encoder_graph::tests::real_checkpoint_parity_reports_frozen_limit_metrics`
-//! (ignored/opt-in) and reports measured metrics with the frozen limits
-//! unchanged.
+//! (ignored/opt-in). It gates encoder hidden states on max_abs <= 0.001 and
+//! min per-frame cosine >= 0.9999, and projected embeddings on global
+//! relative L2 <= 1e-4 and min per-frame cosine >= 0.9999. Projected max_abs
+//! is reported only and is not gated.
 
 #[cfg(test)]
 mod tests {
