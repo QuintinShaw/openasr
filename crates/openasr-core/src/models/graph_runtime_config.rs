@@ -46,6 +46,10 @@ pub(crate) fn has_explicit_thread_override() -> bool {
     std::env::var_os(GgmlCpuGraphConfig::THREADS_ENV).is_some()
 }
 
+pub(crate) fn has_explicit_scheduler_override() -> bool {
+    std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_some()
+}
+
 pub(crate) fn linux_x86_openmp() -> bool {
     cfg!(all(
         target_os = "linux",
@@ -56,9 +60,7 @@ pub(crate) fn linux_x86_openmp() -> bool {
 }
 
 pub(super) fn default_cpu_owners_enabled() -> bool {
-    linux_x86_openmp()
-        && !has_explicit_thread_override()
-        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+    linux_x86_openmp() && !has_explicit_thread_override() && !has_explicit_scheduler_override()
 }
 
 /// Only the offline single-sequence route has been qualified.
@@ -162,7 +164,7 @@ pub(crate) fn configure_model_runtime_graph_config_from_env(
 ) -> GgmlCpuGraphConfig {
     configure_model_runtime_graph_config(
         base,
-        std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_some(),
+        has_explicit_scheduler_override(),
         has_explicit_thread_override(),
         metal_overrides,
     )

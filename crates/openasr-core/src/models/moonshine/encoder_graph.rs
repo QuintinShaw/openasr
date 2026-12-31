@@ -72,11 +72,9 @@ struct MoonshineEncoderLayerRuntime {
 pub(crate) struct MoonshineEncoderGraphRuntime {
     metadata: MoonshineExecutionMetadata,
     runner: GgmlCpuGraphRunner,
-    // Owns the mmap'd pack backing every zero-copy GgmlLoadedTensor handle;
-    // must outlive `layers`. The
-    // unified GPU owner clones this into the decoder so both stages share one
-    // DeviceCopied buffer instead of loading the whole pack twice.
-    loaded_weights: GgmlLoadedWeightContext,
+    // Keeps the native weight handles in `layers` alive. The common owner
+    // coalesces the encoder and decoder bindings on the same execution lane.
+    _loaded_weights: GgmlLoadedWeightContext,
     arena: GgmlStaticTensorArena,
     conv1_weight: GgmlStaticTensor,
     conv2_weight: GgmlStaticTensor,
@@ -91,10 +89,6 @@ pub(crate) struct MoonshineEncoderGraphRuntime {
 }
 
 impl MoonshineEncoderGraphRuntime {
-    pub(crate) fn cloned_loaded_weights(&self) -> GgmlLoadedWeightContext {
-        self.loaded_weights.clone()
-    }
-
     pub(super) const LAYER_BYTES: usize = size_of::<MoonshineEncoderLayerRuntime>();
 
     pub(super) fn layer_capacity(&self) -> usize {
@@ -209,7 +203,7 @@ impl MoonshineEncoderGraphRuntime {
         Ok(Self {
             metadata,
             runner,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             arena,
             conv1_weight,
             conv2_weight,
@@ -231,14 +225,11 @@ impl MoonshineEncoderGraphRuntime {
         self.encode_inner(features, false)
     }
 
-    pub(super) fn encode_unified(
+    pub(super) fn encode_bounded(
         &mut self,
         features: &MoonshineWaveformFeatures,
     ) -> Result<MoonshineEncoderOutput, MoonshineEncoderError> {
-        self.encode_inner(
-            features,
-            self.runner.backend_kind() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-        )
+        self.encode_inner(features, true)
     }
 
     fn encode_inner(

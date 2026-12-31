@@ -20,8 +20,8 @@ Families are onboarded across several orchestration shapes:
 
 - `Seq2SeqEncoderDecoder` — Whisper (hand-written reference, the bit-identity
   regression gate), Cohere Transcribe (data-driven composer), Moonshine
-  (dedicated executor), FireRedASR-AED (Conformer encoder + Transformer
-  decoder, no CTC branch, dedicated executor).
+  (dedicated graphs with shared stage ownership), FireRedASR-AED (Conformer
+  encoder + Transformer decoder, no CTC branch, dedicated executor).
 - `LlmDecoder` — Qwen3-ASR, FunASR-Nano, FireRedASR2-LLM, MiMo-ASR, and
   MOSS-Transcribe-Diarize share a serial session and a single backend KV
   buffer per sequence. The admitted graph policy selects a growing or fixed
@@ -67,6 +67,11 @@ implementation details; the lifecycle and descriptor contracts are normative:
   (`models/seq2seq_greedy_decode.rs`). Exhausting the token budget returns the
   selected prefix and available scores, marked `BudgetExhausted`; cancellation,
   graph failure, and tokenizer failure still return errors.
+  For a width-one encoder-decoder, `ModelExecutor` runs the encoder once on the
+  same native owner as the decoder. `Seq2SeqDecodeSession` prepares cross
+  attention from that output, submits the initial prompt once, and appends only
+  the latest token thereafter. KV stays on the calculation backend; the shared
+  driver does not mirror it on the host.
 - The decode policy (stop tokens, suppression, text post-processing) embedded in
   the row's typed decode-driver strategy. Reusable policy constants live in
   `models/decode_policy_component_registry.rs`; there is no separate family map.

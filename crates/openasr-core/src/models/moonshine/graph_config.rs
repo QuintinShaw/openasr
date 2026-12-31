@@ -2,34 +2,13 @@ use crate::device::execution_policy::ExecutionPlacement;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphThreadingWorkload};
 use crate::models::graph_runtime_config::{
     ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
-    has_explicit_thread_override,
+    has_explicit_scheduler_override, has_explicit_thread_override,
 };
 
 /// Tiny/base encoder+decoder cgraphs stay under 2k nodes. A 16_384 floor
 /// would still force a Zipformer-scale metadata reservation; 4096 is cgraph
 /// headroom and `metadata_context_bytes` keeps that bump at 1 MiB.
 const MOONSHINE_GRAPH_NODE_CAPACITY: usize = 4_096;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct MoonshineGraphConfigIdentity {
-    pub(crate) context_bytes: usize,
-    pub(crate) graph_size: usize,
-    pub(crate) n_threads: Option<usize>,
-    pub(crate) backend: GgmlCpuGraphBackend,
-    pub(crate) use_scheduler: bool,
-}
-
-pub(crate) fn moonshine_graph_config_identity(
-    config: GgmlCpuGraphConfig,
-) -> MoonshineGraphConfigIdentity {
-    MoonshineGraphConfigIdentity {
-        context_bytes: config.context_bytes,
-        graph_size: config.graph_size,
-        n_threads: config.n_threads,
-        backend: config.backend,
-        use_scheduler: config.use_scheduler,
-    }
-}
 
 /// Shared base for both stages: everything except the scheduler default,
 /// which the encoder and decoder now set independently (see
@@ -89,10 +68,10 @@ pub(crate) fn moonshine_decoder_graph_config(backend: GgmlCpuGraphBackend) -> Gg
     let mut config = moonshine_runtime_graph_config_with_scheduler_default(backend, None);
     // Linux has no secondary CPU scheduler participants. The direct runner
     // supports both persistent token graphs and the fresh-step buffer pool.
-    #[cfg(target_os = "linux")]
-    if backend == GgmlCpuGraphBackend::Cpu
-        && config.backend == GgmlCpuGraphBackend::Cpu
-        && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()
+    if cfg!(target_os = "linux")
+        && !backend.is_gpu_class()
+        && !config.backend.is_gpu_class()
+        && !has_explicit_scheduler_override()
     {
         config.use_scheduler = false;
     }
@@ -164,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn request_budgets_share_the_same_decoder_config_and_identity() {
+    fn request_budgets_do_not_change_the_baseline_decoder_config() {
         crate::test_process_env::with_test_process_env(
             [(GgmlCpuGraphConfig::THREADS_ENV, Some("8".into()))],
             || {
@@ -174,10 +153,6 @@ mod tests {
                     let _request_threads = install_request_inference_threads_override(budget);
                     let config = moonshine_decoder_graph_config(GgmlCpuGraphBackend::Cpu);
                     assert_eq!(config, baseline);
-                    assert_eq!(
-                        moonshine_graph_config_identity(config),
-                        moonshine_graph_config_identity(baseline)
-                    );
                 }
             },
         );

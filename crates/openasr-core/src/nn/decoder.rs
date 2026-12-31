@@ -16,6 +16,8 @@
 //! so the caller applies the upload after `set_output`, preserving the exact
 //! side-effect ordering of the original graph.
 
+pub(crate) mod seq2seq_session;
+
 use std::sync::Arc;
 
 use crate::ggml_runtime::{
