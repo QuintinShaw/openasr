@@ -232,6 +232,17 @@ struct ProcessCpuThreadBudget {
     wake: Condvar,
 }
 
+#[cfg(test)]
+pub(crate) fn test_active_cpu_file_sessions() -> usize {
+    ProcessCpuThreadBudget::process()
+        .usage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .sessions
+        .values()
+        .sum()
+}
+
 struct CpuSessionPermit<'a> {
     budget: &'a ProcessCpuThreadBudget,
     model: Option<String>,

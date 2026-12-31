@@ -323,7 +323,7 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
         };
         let resolved = request.resolved_runtime;
         let stages = XasrStages::new(resolved);
-        let cpu = stages.cpu(resolved);
+        let cpu = (resolved.backend() == GgmlCpuGraphBackend::Cpu).then_some([stages.config; 2]);
         let demand = cpu.is_some().then(CpuSessionDemand::preparing);
         let features =
             XasrZipformerPreparedRuntime::prepare_features(&request.prepared_audio.samples_f32)

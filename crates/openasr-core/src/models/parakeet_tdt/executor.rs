@@ -578,7 +578,7 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         let resolved = request.resolved_runtime;
         let stages = ParakeetStages::new(request.runtime_source_preflight(), resolved.backend())
             .map_err(&fail)?;
-        let cpu = stages.cpu(resolved);
+        let cpu = (resolved.backend() == GgmlCpuGraphBackend::Cpu).then_some([stages.config; 2]);
         let demand = cpu.is_some().then(CpuSessionDemand::preparing);
         let session = self
             .executor

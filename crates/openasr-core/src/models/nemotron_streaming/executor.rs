@@ -250,7 +250,12 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
             .checkout_file(
                 request,
                 NemotronStages(resolved.backend()),
-                NemotronStages::cpu(resolved),
+                (resolved.backend() == GgmlCpuGraphBackend::Cpu).then(|| {
+                    let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(
+                        resolved.backend(),
+                    );
+                    [config; 2]
+                }),
             )
             .map_err(|error| fail(error.to_string()))?;
         let progress = request

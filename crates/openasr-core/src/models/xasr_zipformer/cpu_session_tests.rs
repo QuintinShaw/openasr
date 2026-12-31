@@ -85,7 +85,7 @@ fn write_fixture(path: &Path) {
 }
 
 #[test]
-fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation() {
+fn file_cpu_admission_and_sealed_sessions_isolate_cancellation() {
     let temp = tempfile::tempdir().unwrap();
     let loose = temp.path().join("direct.oasr");
     write_fixture(&loose);
@@ -186,6 +186,10 @@ fn loose_requests_release_the_mapping_and_sealed_sessions_isolate_cancellation()
                 reached
                     .recv_timeout(Duration::from_secs(20))
                     .expect("synthetic inference reached decode");
+                assert!(
+                    crate::models::native_execution_services::session::test_active_cpu_file_sessions() > 0,
+                    "a CPU file must hold a process budget permit on every platform"
+                );
                 let survivor = scope.spawn(move || {
                     let pack = open_sealed();
                     let context = crate::RequestExecutionContext::uncancellable("peer");
