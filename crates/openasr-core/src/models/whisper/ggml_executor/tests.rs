@@ -626,6 +626,171 @@ fn golden_diff_tiny_imported_decoder_graph_executes_one_step() {
 }
 
 #[test]
+fn decoder_logits_match_across_resident_kv_capacities() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("whisper-kv.gguf");
+    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_layers("whisper-fixture", 1, 2);
+    write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+    let source = validate_ggml_runtime_source_path(&path).unwrap();
+    let proof = GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap();
+    let execution = validate_whisper_execution_metadata(proof.metadata()).unwrap();
+    let binding = bind_whisper_required_tensors(proof.tensor_index(), &execution).unwrap();
+    let reader = build_runtime_tensor_reader_from_preflight(&proof).unwrap();
+    let weights = build_decoder_weight_seam(&reader, &binding.bindings).unwrap();
+    let frames = 2;
+    let hidden = execution.decoder_hidden_size;
+    let encoded: Vec<_> = (0..frames * hidden).map(|i| i as f32 * 0.001).collect();
+    let plan = build_whisper_decoder_graph_plan(
+        WhisperDecoderGraphMetadata {
+            decoder_layers: execution.decoder_layers,
+            decoder_hidden_size: hidden,
+            decoder_attention_heads: execution.decoder_attention_heads,
+            vocab_size: execution.vocab_size,
+            semantic_context_positions: execution.max_target_positions,
+        },
+        &weights.graph_binding,
+        &weights.graph_materialization,
+        WhisperDecoderGraphInputShape {
+            token_count: 1,
+            encoder_frames: frames,
+            hidden_size: hidden,
+        },
+    )
+    .unwrap();
+    let run = |capacity| {
+        let mut tensors = WhisperDecoderExecutionTensorCache::default();
+        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
+        let cache = WhisperDecoderPersistentWeightCache::build_static_stage(
+            &mut runner,
+            &plan,
+            &weights.tensor_source,
+            &mut tensors,
+            capacity,
+            &proof,
+        )
+        .unwrap();
+        cache
+            .populate_cross_attention_stage(
+                &mut runner,
+                &plan,
+                &encoded,
+                WhisperDecoderHiddenStateLayout::SequenceHidden,
+            )
+            .unwrap();
+        let mut state = WhisperDecoderSelfKvCacheState::new();
+        let mut results = Vec::new();
+        for position in 0..3 {
+            let step = run_whisper_decoder_step_ggml_v0(
+                &execution,
+                &weights,
+                &plan,
+                &WhisperDecoderGraphExecutionInput {
+                    decoder_prefix_tokens: vec![position as u32],
+                },
+                WhisperDecoderGraphExecutionConfig {
+                    attention_heads: execution.decoder_attention_heads,
+                    use_self_flash_attention: false,
+                    use_cross_flash_attention: false,
+                    collect_cross_attention: false,
+                    layer_norm_epsilon: 1.0e-5,
+                },
+                &mut runner,
+                &cache,
+                &state,
+                &mut tensors,
+                &WhisperDecoderStepSeamInput {
+                    encoder_frames: frames,
+                    encoder_hidden_size: hidden,
+                    step_index: position,
+                    position_offset: position,
+                },
+            )
+            .unwrap();
+            results.push(step.logits);
+            state.advance(1);
+        }
+        results
+    };
+    let small = run(4);
+    let large = run(8);
+    for (small_step, large_step) in small.iter().zip(&large) {
+        assert_eq!(small_step.len(), large_step.len());
+        for (small_logit, large_logit) in small_step.iter().zip(large_step) {
+            assert!(
+                (small_logit - large_logit).abs() < 1.0e-4,
+                "small={small_logit}, large={large_logit}"
+            );
+        }
+    }
+
+    let prelude = build_whisper_encoder_prelude_plan(
+        &binding.bindings,
+        super::super::ggml_encoder_prelude::WhisperEncoderPreludeInputShape {
+            mel_bins: execution.encoder_mels_count,
+            mel_frames: 4,
+        },
+        execution.encoder_hidden_size,
+        execution.encoder_mels_count,
+    )
+    .unwrap();
+    assert_eq!(prelude.output_frames, frames);
+    let max = execution.max_target_positions;
+    let required = crate::capacity::decode_schedule::greedy_self_kv_positions(
+        1,
+        decode_generated_token_step_cap(max, 1).unwrap(),
+    )
+    .unwrap();
+    let axis = |logical_positions, resident_positions, hard_position_cap| {
+        crate::models::seq2seq_decoder_state::Seq2SeqStateAxis {
+            logical_positions,
+            resident_positions,
+            hard_position_cap,
+        }
+    };
+    let cross = persistent_cross_attention_layer_stride_frames(frames);
+    let state = |resident| Seq2SeqDecoderState {
+        self_attention: axis(required, resident, max),
+        cross_attention: axis(frames, cross, cross),
+    };
+    let mut tensors = WhisperDecoderExecutionTensorCache::default();
+    let config = GgmlCpuGraphConfig::default();
+    let mut runner = GgmlCpuGraphRunner::new(config).unwrap();
+    let cache = WhisperDecoderPersistentWeightCache::build_static_stage(
+        &mut runner,
+        &plan,
+        &weights.tensor_source,
+        &mut tensors,
+        max,
+        &proof,
+    )
+    .unwrap();
+    let mut session = WhisperDecoderPersistentStaticSession {
+        reuse: None,
+        reuse_config: None,
+        cache,
+        runner,
+        graph_config: config,
+        loaded_f16_weight_mode: WhisperLoadedF16WeightMode::ArenaCopy,
+        plan,
+        resident_capacity: state(max).resident_capacity(),
+        decoder_state: state(max),
+    };
+    assert!(required < max);
+    for request in [state(max), state(required), state(max)] {
+        assert!(decoder_persistent_session_matches_runtime(
+            &session,
+            &execution,
+            &prelude,
+            1,
+            request,
+            config,
+            WhisperLoadedF16WeightMode::ArenaCopy,
+        ));
+        session.decoder_state = request;
+    }
+}
+
+#[test]
 fn decode_generated_token_step_cap_is_bounded() {
     let cap =
         decode_generated_token_step_cap(448, 4).expect("cap should be derived from ctx budget");

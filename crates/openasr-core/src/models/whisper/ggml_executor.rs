@@ -380,6 +380,8 @@ struct WhisperDecoderPersistentStaticSession {
     graph_config: GgmlCpuGraphConfig,
     loaded_f16_weight_mode: WhisperLoadedF16WeightMode,
     plan: WhisperDecoderGraphPlan,
+    // The allocation survives request-state replacement; KV strides use it.
+    resident_capacity: crate::models::seq2seq_decoder_state::Seq2SeqResidentCapacity,
     decoder_state: Seq2SeqDecoderState,
 }
 
@@ -3522,7 +3524,10 @@ fn decoder_persistent_session_matches_runtime(
             .is_some_and(|required| required <= decoder_state.self_attention.logical_positions);
     session.graph_config == graph_config
         && session.loaded_f16_weight_mode == loaded_f16_weight_mode
-        && session.decoder_state.resident_capacity() == decoder_state.resident_capacity()
+        && session.resident_capacity.self_attention_positions
+            >= decoder_state.self_attention.resident_positions
+        && session.resident_capacity.cross_attention_positions
+            >= decoder_state.cross_attention.resident_positions
         && session.plan.input_shape.encoder_frames == prelude_plan.output_frames
         && session.plan.input_shape.hidden_size == execution.encoder_hidden_size
         && session.plan.layers.len() == execution.decoder_layers
@@ -3643,6 +3648,7 @@ fn build_whisper_decoder_persistent_static_session(
         graph_config,
         loaded_f16_weight_mode,
         plan,
+        resident_capacity: decoder_state.resident_capacity(),
         decoder_state,
     })
 }
