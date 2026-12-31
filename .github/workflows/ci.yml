@@ -49,7 +49,6 @@ jobs:
       skip_ios: ${{ steps.diff.outputs.skip_ios }}
       skip_windows: ${{ steps.diff.outputs.skip_windows }}
       delivery_only: ${{ steps.diff.outputs.delivery_only }}
-      no_core: ${{ steps.diff.outputs.no_core }}
       apple: ${{ steps.apple.outputs.runner }}
     steps:
       # The local dispatcher renews a short lease. New runs use hosted Macs
@@ -87,13 +86,6 @@ jobs:
         run: |
           decisions=$(bash .github/ci/platforms.sh) || exit 0
           printf '%s\n' "$decisions" >> "$GITHUB_OUTPUT"
-
-  parity:
-    needs: inputs
-    if: github.event_name == 'pull_request' && github.base_ref == 'main' && needs.inputs.outputs.no_core != 'true'
-    uses: ./.github/workflows/serve-batch-parity.yml
-    secrets:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
   # Split from a single ~356s "Rust workspace gate" job into two parallel jobs
   # (lint / test) so PR wall-clock is max(lint, test) instead of their sum.

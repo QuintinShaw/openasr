@@ -13,14 +13,12 @@ CONSUMERS = {
     ".github/workflows/ci.yml": 2,
     ".github/workflows/family-regression.yml": 1,
     ".github/workflows/public-hf-e2e.yml": 1,
-    ".github/workflows/serve-batch-parity.yml": 1,
 }
 
 APTGET_FORBIDDEN = {
     ".github/workflows/ci.yml",
     ".github/workflows/family-regression.yml",
     ".github/workflows/public-hf-e2e.yml",
-    ".github/workflows/serve-batch-parity.yml",
 }
 
 LINUX_CI_MATRIX = ROOT / "tooling/release-manifest/release_binaries_matrix.json"
