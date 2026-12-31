@@ -114,19 +114,60 @@ pub fn log_stage(component: &str, stage: &str, elapsed: Duration) {
     );
 }
 
-/// Whether `OPENASR_TIMING` opts into the finer-grained detail tier (e.g.
-/// per-longform-slice decode timing, model-resolution sub-stage timing) on
-/// top of the coarse, always-on lines `log_event`/`log_stage` produce. Reread
-/// on every call (like the existing `OPENASR_<FAMILY>_PROFILE` gates) rather
-/// than cached, since this is checked at most once per request/stage, never
-/// in a per-frame loop.
-pub fn detail_enabled() -> bool {
-    std::env::var("OPENASR_TIMING")
-        .map(|value| {
-            let value = value.trim();
-            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+/// Opt-in diagnostics. Content-bearing categories are independent of timing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    pub timing: bool,
+    pub graph: bool,
+    pub tokens: bool,
+    pub tensors: bool,
+}
+
+impl Diagnostics {
+    fn parse(value: &str) -> Result<Self, String> {
+        let mut flags = Self::default();
+        if value.trim().is_empty() {
+            return Ok(flags);
+        }
+        for category in value.split(',').map(str::trim) {
+            match category {
+                "timing" => flags.timing = true,
+                "graph" => flags.graph = true,
+                "tokens" => flags.tokens = true,
+                "tensors" => flags.tensors = true,
+                other => {
+                    return Err(format!(
+                        "unknown OPENASR_DIAGNOSTICS category {other:?}; expected timing, graph, tokens, or tensors"
+                    ));
+                }
+            }
+        }
+        Ok(flags)
+    }
+}
+
+/// Read and validate the process diagnostic configuration exactly once.
+/// An invalid configuration emits an error and enables no diagnostics.
+pub fn diagnostics() -> &'static Diagnostics {
+    static FLAGS: OnceLock<Diagnostics> = OnceLock::new();
+    FLAGS.get_or_init(|| {
+        let parsed = match std::env::var("OPENASR_DIAGNOSTICS") {
+            Ok(value) => Diagnostics::parse(&value),
+            Err(std::env::VarError::NotPresent) => Ok(Diagnostics::default()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err("OPENASR_DIAGNOSTICS must be UTF-8".to_string())
+            }
+        };
+        parsed.unwrap_or_else(|error| {
+            log_event("diagnostics", format_args!("error: {error}"));
+            Diagnostics::default()
         })
-        .unwrap_or(false)
+    })
+}
+
+/// Whether the finer-grained timing tier is enabled.
+pub fn detail_enabled() -> bool {
+    diagnostics().timing
 }
 
 /// [`log_event`], but only when [`detail_enabled`] -- for finer breakdowns
@@ -225,14 +266,64 @@ mod tests {
     }
 
     #[test]
-    fn detail_enabled_defaults_to_false_when_unset() {
-        // Best-effort rather than setting/unsetting the env var here: mutating
-        // process env from a test races other tests in the same process
-        // (`std::env::set_var` is not safe to call concurrently across
-        // threads), and no other test in this workspace touches
-        // `OPENASR_TIMING`, so an ordinary local/CI run has it unset.
-        if std::env::var("OPENASR_TIMING").is_err() {
-            assert!(!detail_enabled());
+    fn diagnostics_rejects_unknown_categories() {
+        let error = Diagnostics::parse("timing,typo").unwrap_err();
+        assert!(error.contains("typo"));
+    }
+
+    #[test]
+    fn timing_does_not_enable_tokens() {
+        let flags = Diagnostics::parse("timing").unwrap();
+        assert!(flags.timing);
+        assert!(!flags.tokens);
+        assert!(Diagnostics::parse("tokens").unwrap().tokens);
+    }
+
+    #[test]
+    fn timing_does_not_enable_tensors() {
+        let flags = Diagnostics::parse("timing").unwrap();
+        assert!(flags.timing);
+        assert!(!flags.tensors);
+        assert!(Diagnostics::parse("tensors").unwrap().tensors);
+    }
+
+    #[test]
+    fn diagnostics_process_configuration() {
+        const CHILD: &str = "OPENASR_DIAGNOSTICS_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let flags = diagnostics();
+            println!(
+                "flags={}{}{}{}",
+                flags.timing as u8, flags.graph as u8, flags.tokens as u8, flags.tensors as u8
+            );
+            // The error, if any, must be emitted only once.
+            let _ = diagnostics();
+            return;
+        }
+        for (input, expected, error) in [
+            ("timing", "flags=1000", false),
+            ("tokens,tensors", "flags=0011", false),
+            ("timing,unknown", "flags=0000", true),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "stage_timing::tests::diagnostics_process_configuration",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("OPENASR_DIAGNOSTICS", input)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(String::from_utf8_lossy(&output.stdout).contains(expected));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                stderr
+                    .matches("unknown OPENASR_DIAGNOSTICS category")
+                    .count(),
+                usize::from(error)
+            );
         }
     }
 

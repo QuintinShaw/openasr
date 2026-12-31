@@ -20,17 +20,16 @@ pub(super) struct GgmlContextGuard {
     log_bytes: usize,
 }
 
-fn log_ggml_contexts() -> bool {
-    std::env::var_os("OPENASR_LOG_GGML_CONTEXTS").is_some()
-}
-
 fn log_ggml_context_event(op: &str, label: &str, bytes: usize, raw: NonNull<c_void>) {
-    if !log_ggml_contexts() {
+    if !crate::stage_timing::diagnostics().graph {
         return;
     }
-    eprintln!(
-        "ggml_context {op} label={label} bytes={bytes} ptr={raw:p}",
-        raw = raw.as_ptr()
+    crate::stage_timing::log_event(
+        "ggml_context",
+        format_args!(
+            "{op} label={label} bytes={bytes} ptr={raw:p}",
+            raw = raw.as_ptr()
+        ),
     );
 }
 

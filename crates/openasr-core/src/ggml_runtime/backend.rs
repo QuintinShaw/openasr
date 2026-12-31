@@ -221,10 +221,13 @@ impl GgmlRuntimeInfo {
 
 impl GgmlBackendDevice {
     pub fn initialize(&self) -> Result<GgmlBackend, GgmlRuntimeError> {
-        if super::env_flags::env_var_truthy("OPENASR_LOG_GGML_BACKEND_INIT") {
-            eprintln!(
-                "ggml-backend-init name={} kind={:?} device_id={:?}",
-                self.name, self.kind, self.device_id
+        if crate::stage_timing::diagnostics().graph {
+            crate::stage_timing::log_event(
+                "ggml-backend-init",
+                format_args!(
+                    "name={} kind={:?} device_id={:?}",
+                    self.name, self.kind, self.device_id
+                ),
             );
         }
         let raw = unsafe { ffi::ggml_backend_dev_init(self.raw.as_ptr(), ptr::null()) };

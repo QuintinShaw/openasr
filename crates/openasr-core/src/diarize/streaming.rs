@@ -875,17 +875,20 @@ fn log_debug(
     let speaker_label = assignment
         .map(|assignment| assignment.speaker_label.as_str())
         .unwrap_or("None");
-    eprintln!(
-        "openasr_diarize_debug path={} duration_s={:.3} rms={:.6} peak={:.6} best_registry_cosine={} profile_cosine={} profile_threshold={} decision={} speaker_label={}",
-        path.as_str(),
-        quality.duration_s,
-        quality.rms,
-        quality.peak,
-        registry_similarity,
-        profile_similarity,
-        profile_threshold,
-        decision.as_str(),
-        speaker_label
+    crate::stage_timing::log_event(
+        "openasr_diarize_debug",
+        format_args!(
+            "path={} duration_s={:.3} rms={:.6} peak={:.6} best_registry_cosine={} profile_cosine={} profile_threshold={} decision={} speaker_label={}",
+            path.as_str(),
+            quality.duration_s,
+            quality.rms,
+            quality.peak,
+            registry_similarity,
+            profile_similarity,
+            profile_threshold,
+            decision.as_str(),
+            speaker_label
+        ),
     );
 }
 
@@ -907,15 +910,18 @@ fn log_change_debug(
     let cosine = cosine_similarity
         .map(|value| format!("{value:.4}"))
         .unwrap_or_else(|| "none".to_string());
-    eprintln!(
-        "openasr_diarize_change_debug total_s={total_s:.3} split_s={split_s:.3} reference_s={:.3} reference_rms={:.6} recent_s={:.3} recent_rms={:.6} cosine={} elapsed_ms={} decision={}",
-        reference_quality.duration_s,
-        reference_quality.rms,
-        recent_quality.duration_s,
-        recent_quality.rms,
-        cosine,
-        elapsed_ms,
-        decision
+    crate::stage_timing::log_event(
+        "openasr_diarize_change_debug",
+        format_args!(
+            "total_s={total_s:.3} split_s={split_s:.3} reference_s={:.3} reference_rms={:.6} recent_s={:.3} recent_rms={:.6} cosine={} elapsed_ms={} decision={}",
+            reference_quality.duration_s,
+            reference_quality.rms,
+            recent_quality.duration_s,
+            recent_quality.rms,
+            cosine,
+            elapsed_ms,
+            decision
+        ),
     );
 }
 

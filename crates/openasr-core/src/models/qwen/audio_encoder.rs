@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
-    GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena, env_var_truthy,
+    GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena,
 };
 use crate::nn::conv::{
     Conv2dParams, ConvActivation, ConvBlockSteps, apply_conv_2d_bias_activation,
@@ -24,11 +24,6 @@ use super::runtime_contract::{
     QWEN3_AUDIO_CONV_DILATION, QWEN3_AUDIO_CONV_PADDING, QWEN3_AUDIO_CONV_STRIDE,
     Qwen3AsrExecutionMetadata, qwen3_audio_conv_output_len,
 };
-
-/// Env flag to emit a per-chunk audio-encoder timing split. `setup_us` covers
-/// graph build/upload; `compute_us` covers the GPU graph compute. Used to
-/// confirm whether the longform encoder bottleneck is upload/setup or compute.
-const QWEN3_ENCODER_PROFILE_ENV: &str = "OPENASR_QWEN_ENCODER_PROFILE";
 
 use super::tensor_names::{
     AUDIO_CONV_OUT_BIAS, AUDIO_CONV_OUT_WEIGHT, AUDIO_CONV1_BIAS, AUDIO_CONV1_WEIGHT,
@@ -366,7 +361,7 @@ impl Qwen3AsrAudioEncoderRuntime {
         metadata: Qwen3AsrExecutionMetadata,
         mel_features: &Qwen3AsrMelFeatures,
     ) -> Result<Qwen3AsrAudioEncoderOutput, Qwen3AsrAudioEncoderError> {
-        let profile_started = env_var_truthy(QWEN3_ENCODER_PROFILE_ENV).then(Instant::now);
+        let profile_started = crate::stage_timing::detail_enabled().then(Instant::now);
         let chunked_mel = pack_mel_into_chunked_layout(mel_features)?;
         if metadata.audio_d_model == 0 || !metadata.audio_d_model.is_multiple_of(2) {
             return Err(Qwen3AsrAudioEncoderError::InvalidMelFeatures {
@@ -715,11 +710,14 @@ fn encode_qwen3_audio_embeddings_with_graph<'a>(
     if let (Some(started), Some(compute_started)) = (profile_started, compute_started) {
         let total_us = started.elapsed().as_micros();
         let compute_us = compute_started.elapsed().as_micros();
-        eprintln!(
-            "openasr_qwen_encoder_profile: rows={} setup_us={} compute_us={}",
-            chunked_mel.row_count,
-            total_us.saturating_sub(compute_us),
-            compute_us,
+        crate::stage_timing::log_event(
+            "openasr_qwen_encoder_profile",
+            format_args!(
+                "rows={} setup_us={} compute_us={}",
+                chunked_mel.row_count,
+                total_us.saturating_sub(compute_us),
+                compute_us
+            ),
         );
     }
     Ok(Qwen3AsrAudioEncoderOutput {

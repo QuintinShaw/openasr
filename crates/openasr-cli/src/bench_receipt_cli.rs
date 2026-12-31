@@ -680,7 +680,7 @@ pub(crate) fn bench_receipt_short_audio(
     let receipt_evidence = None;
     let execution = native_snapshot.as_ref().map(|request_snapshot| {
         let runtime_snapshot = native_execution_services.runtime_receipts().snapshot();
-        if std::env::var_os("OPENASR_RECEIPT_MEMORY_NOTES").is_some() {
+        if openasr_core::stage_timing::diagnostics().graph {
             let live_resources = runtime_snapshot
                 .live_owners
                 .iter()

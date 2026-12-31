@@ -4,14 +4,11 @@ use super::{
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlCpuTensor, GgmlKvElementType, GgmlRopeExtParams,
-    env_var_truthy,
 };
 use crate::nn::decoder::{
     LlmDecoderStackInputs, build_fixed_kv_attention_mask_bits_for_query_rows,
     compose_llm_decoder_layer_stack,
 };
-
-const QWEN3_LLM_PREFILL_ALLOCATION_PROFILE_ENV: &str = "OPENASR_QWEN_PREFILL_ALLOCATION_PROFILE";
 
 const QWEN3_LLM_CPU_SAFE_PREFILL_QUERY_TOKENS: usize = 8;
 
@@ -992,10 +989,13 @@ impl LlmWholeDecoderGraphExecutor {
         )?;
         graph.set_output(stack.state)?;
         graph.prepare_one_shot_outputs_for_upload(&[stack.state])?;
-        if env_var_truthy(QWEN3_LLM_PREFILL_ALLOCATION_PROFILE_ENV) {
-            eprintln!(
-                "openasr-qwen-prefill-allocation token_count={token_count} materialize_layer_kv=false direct_graph_bytes={:?}",
-                graph.prepared_direct_graph_allocation_bytes()
+        if crate::stage_timing::diagnostics().graph {
+            crate::stage_timing::log_event(
+                "qwen_prefill_allocation",
+                format_args!(
+                    "token_count={token_count} materialize_layer_kv=false direct_graph_bytes={:?}",
+                    graph.prepared_direct_graph_allocation_bytes()
+                ),
             );
         }
         graph.set_f32_slice(input, hidden, "qwen_llm_prefill_hidden")?;
