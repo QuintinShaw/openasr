@@ -221,6 +221,23 @@ impl FireRedStages {
     }
 }
 
+/// Splitting reloads the multi-gigabyte decoder on every view, so it is limited
+/// to lanes that cannot hold both stages: a discrete GPU without a proven
+/// whole-model owner or serving long audio, and CPU tensor layouts outside the
+/// qualified set.
+fn splits_stages(
+    backend: GgmlCpuGraphBackend,
+    qualified_cpu_types: impl FnOnce() -> bool,
+    whole_model_gpu: bool,
+    chunks: Option<usize>,
+) -> bool {
+    match backend {
+        GgmlCpuGraphBackend::Cpu => !qualified_cpu_types(),
+        GgmlCpuGraphBackend::Metal => false,
+        GgmlCpuGraphBackend::Gpu => !whole_model_gpu || chunks.is_some_and(|n| n > 1),
+    }
+}
+
 impl ModelStages for FireRedStages {
     type ModelData = FireRedModel;
     type Encoder = Encoder;
@@ -369,13 +386,7 @@ impl FireRedLlmGgmlExecutor {
         let proof = request.runtime_source_preflight();
         let runtime = request.resolved_runtime;
         let backend = runtime.backend();
-        let cpu = SessionRequest::cpu_stages(
-            backend,
-            firered_encoder_graph_config(backend),
-            qwen_decoder_graph_config(backend),
-            runtime.reuse_mode(),
-        )
-        .filter(|_| {
+        let qualified_cpu_types = || {
             use crate::ggml_runtime::{
                 GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0,
             };
@@ -385,17 +396,28 @@ impl FireRedLlmGgmlExecutor {
                     GGML_TYPE_F16 | GGML_TYPE_F32 | GGML_TYPE_Q4_K | GGML_TYPE_Q8_0
                 )
             })
-        });
-        let retain_discrete = super::firered_llm_unified_runtime_enabled(
-            true,
+        };
+        let split = splits_stages(
             backend,
-            crate::ggml_runtime::request_backend_override().as_ref(),
-            crate::models::native_execution_services::current_execution_placement(),
-        ) && request
-            .request_options
-            .longform_chunk_count_hint
-            .is_none_or(|n| n <= 1);
-        let split = cpu.is_none() && !retain_discrete;
+            qualified_cpu_types,
+            super::firered_llm_unified_runtime_enabled(
+                true,
+                backend,
+                crate::ggml_runtime::request_backend_override().as_ref(),
+                crate::models::native_execution_services::current_execution_placement(),
+            ),
+            request.request_options.longform_chunk_count_hint,
+        );
+        let cpu = (!split)
+            .then(|| {
+                SessionRequest::cpu_stages(
+                    backend,
+                    firered_encoder_graph_config(backend),
+                    qwen_decoder_graph_config(backend),
+                    runtime.reuse_mode(),
+                )
+            })
+            .flatten();
         let stages = FireRedStages {
             encoder: parse_firered_llm_encoder_metadata(proof.metadata())
                 .map_err(contract_error)?,
@@ -560,6 +582,22 @@ impl GgmlAsrStreamingExecutor for FireRedLlmGgmlExecutor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_lanes_without_room_for_both_stages_reload_the_decoder() {
+        use super::{
+            GgmlCpuGraphBackend::{Cpu, Gpu, Metal},
+            splits_stages,
+        };
+        for chunks in [None, Some(1), Some(8)] {
+            assert!(!splits_stages(Metal, || false, false, chunks));
+            assert!(!splits_stages(Cpu, || true, false, chunks));
+            assert!(splits_stages(Cpu, || false, false, chunks));
+            assert!(splits_stages(Gpu, || true, false, chunks));
+        }
+        assert!(!splits_stages(Gpu, || true, true, Some(1)));
+        assert!(splits_stages(Gpu, || true, true, Some(2)));
+    }
+
     #[test]
     #[ignore = "requires OPENASR_FIRERED_LLM_PACK"]
     fn reference_transcripts() {
