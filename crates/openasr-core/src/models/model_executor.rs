@@ -1,6 +1,6 @@
 //! Thread-affine execution and residency for native model stages.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlDecodeReuseMode, GgmlNativeGqaCapability,
@@ -9,25 +9,24 @@ use crate::ggml_runtime::{
 };
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
 use crate::models::native_execution_services::session::{
-    CpuPermitScope, CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, Session,
-    SessionError, SessionPool, SessionPoolLimits, SessionRequest, Stage,
-    acquire_sealed_pack_weight_residency, allocate_session, installed_source_generation_matches,
-    is_sealed_store_source,
+    CpuPermitScope, CpuSessionDemand, LoadedModel, SealedModelCache, Session, SessionError,
+    SessionPool, SessionPoolLimits, SessionRequest, Stage, acquire_pack_weight_residency,
+    allocate_session, installed_source_generation_matches, is_sealed_store_source,
 };
 use crate::models::native_execution_services::{
     ExecutionLaneKey, current_execution_lane, current_execution_lane_key,
 };
 use crate::models::pack_verifier::VerifiedPack;
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
-    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
+    SystemMemoryMaterialization,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_memory::{cpu_quote_context, pool_quote};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationQuote, SystemMemoryOwner, SystemMemoryOwnerError,
 };
-use crate::{GgmlPackageFormat, StrongFileIdentity, TranscriptionControl};
+use crate::{GgmlPackageFormat, GgmlRuntimeSource, StrongFileIdentity, TranscriptionControl};
 
 /// Family-specific graph construction. Native buffers are admitted by ggml;
 /// the decoder quote is for Rust-owned graph and projection memory only.
@@ -115,6 +114,7 @@ pub(super) type StagesKey = (
     PackContentKey,
     ExecutionLaneKey,
     StrongFileIdentity,
+    Option<PathBuf>,
     GraphIdentity,
     u8,
     bool,
@@ -150,7 +150,7 @@ impl SourceBinding {
     ) -> Result<Self, String> {
         let source = proof.runtime_source();
         is_sealed_store_source(source)
-            .then(|| acquire_sealed_pack_weight_residency(source, stage))
+            .then(|| acquire_pack_weight_residency(source, stage))
             .transpose()
             .map(|_residency| Self { _residency })
     }
@@ -188,6 +188,7 @@ struct StageOwner<S: ModelStages> {
 }
 
 type StagePool<S> = SessionPool<StagesKey, StageOwner<S>>;
+type ModelVariant = (bool, Option<PathBuf>);
 
 pub(crate) struct ModelSession<S: ModelStages> {
     session: Session<StagesKey, StageOwner<S>>,
@@ -214,12 +215,12 @@ impl<S: ModelStages> Drop for ModelSession<S> {
 
 /// One checkout owns both stages on the same native thread. Graphs on the
 /// same lane bind the same open model: the native weight cache coalesces them
-/// on that thread. Local sources use the same admission and execution, but
-/// their workers are never returned to an idle slot.
+/// on that thread. Sealed objects and direct paths use the same admission
+/// and pools, with separate cache keys even when they name the same inode.
 pub(crate) struct ModelExecutor<S: ModelStages> {
     resident: StagePool<S>,
     transient: StagePool<S>,
-    models: SealedModelCache<LoadedModel<S::ModelData>, bool>,
+    models: SealedModelCache<LoadedModel<S::ModelData>, ModelVariant>,
     max_sessions: usize,
 }
 
@@ -228,6 +229,14 @@ fn ownership_error<E: From<SessionError>>(reason: impl ToString) -> E {
         reason: reason.to_string(),
     }
     .into()
+}
+
+fn local_generation_matches(source: &GgmlRuntimeSource) -> bool {
+    let expected = Some(source.strong_file_identity());
+    // fstat alone cannot see unlink or replacement of a still-open file.
+    source.current_strong_file_identity() == expected
+        && StrongFileIdentity::read_model_pack(source.path()).map(|(identity, _)| identity)
+            == expected
 }
 
 fn check_cancel<E: From<SessionError>>(control: &TranscriptionControl) -> Result<(), E> {
@@ -257,10 +266,11 @@ where
     pub(crate) fn new(name: &'static str, limits: SessionPoolLimits) -> Self {
         let resident = StagePool::<S>::new(name, limits);
         let sessions = resident.clone();
-        let models = SealedModelCache::with_lru_retirement(move |(id, file, variant)| {
-            sessions.evict_where(|(content, lane, identity, ..)| {
+        let models = SealedModelCache::with_lru_retirement(move |(id, file, (variant, path))| {
+            sessions.evict_where(|(content, lane, identity, local_path, ..)| {
                 content.pack_content_id == id.as_ref()
                     && identity == file
+                    && local_path == path
                     && S::model_variant(lane.backend()) == *variant
             });
         });
@@ -287,7 +297,7 @@ where
         {
             return None;
         }
-        self.models.ready(source, S::model_variant(backend))
+        self.models.ready(source, (S::model_variant(backend), None))
     }
 
     pub(crate) fn evict(&self, id: &str) {
@@ -486,12 +496,14 @@ where
         resolved: ResolvedFamilyRuntimeInput,
         stages: &S,
         release_before_decode: bool,
+        local_path: Option<PathBuf>,
     ) -> StagesKey {
         let source = proof.runtime_source();
         (
             PackContentKey::for_runtime_source(source),
             current_execution_lane_key(resolved.backend()),
             source.strong_file_identity(),
+            local_path,
             graph_identity(resolved, S::output_selector().is_some()),
             stages.graph_variant(),
             release_before_decode,
@@ -516,23 +528,42 @@ where
             return Err(ownership_error("pack generation changed since preflight"));
         }
         let backend = resolved.backend();
+        let variant = S::model_variant(backend);
         let ticket = self
             .models
-            .ticket(source, S::model_variant(backend))
+            .ticket(source, (variant, None))
             .map_err(ownership_error)?;
         let sealed = || {
             source.package_probe().format == GgmlPackageFormat::GgufCompatible
                 && is_sealed_store_source(source)
         };
-        let ticket = if sealed() {
-            Some(ticket)
-        } else if !installed_source_generation_matches(source) {
+        let is_sealed = sealed();
+        if !is_sealed && !installed_source_generation_matches(source) {
             return Err(ownership_error(
                 "installed pack no longer matches its sealed generation",
             ));
-        } else {
-            None
+        }
+        let local_path = (!is_sealed).then(|| source.path().to_owned());
+        let ticket = ticket.with_extra_key((variant, local_path.clone()));
+        let check_local = || -> Result<(), S::Error> {
+            if !is_sealed && !local_generation_matches(source) {
+                return Err(ownership_error("pack generation changed since preflight"));
+            }
+            Ok(())
         };
+        check_local()?;
+        if let Some(path) = &local_path {
+            // A replacement at this path should not keep the previous model
+            // charged until the LRU fills. Different paths and sealed entries
+            // still follow normal LRU and explicit content-wide eviction.
+            let changed = |file: &StrongFileIdentity, local_path: &Option<PathBuf>| {
+                local_path.as_ref() == Some(path) && *file != source.strong_file_identity()
+            };
+            self.models
+                .retire_where(|(_, file, (_, origin))| changed(file, origin));
+            self.resident
+                .evict_where(|(_, _, file, origin, ..)| changed(file, origin));
+        }
         let id = source.content_id();
         let context = if resolved.backend() == GgmlCpuGraphBackend::Cpu {
             cpu_quote_context(proof)
@@ -543,54 +574,48 @@ where
                 backend,
             }
         };
-        let load = || -> Result<_, S::Error> {
-            Ok(LoadedModel {
-                preflight: proof.clone(),
-                weights: S::load_model(proof, backend)?,
-            })
-        };
-        let model = if let Some(ticket) = &ticket {
-            self.models.get_or_try_insert_with(
-                ticket,
-                || control.is_canceled() || thread_job_cancel_requested(),
-                context,
-                // Installation authenticated this exact sealed generation. The
-                // ticket fences eviction; complete re-verification belongs to verify.
-                load,
-                ownership_error,
-                ownership_error,
-            )?
-        } else {
-            let quote = LoadedModel::<S::ModelData>::system_memory_quote(context, id)
-                .map_err(ownership_error)?;
-            PreparedRuntimeCache::allocate_once(
-                id,
-                quote,
-                load,
-                &|| ownership_error("model allocation panicked"),
-                &ownership_error,
-                " cache=local",
-            )?
-        };
+        let model = self.models.get_or_try_insert_with(
+            &ticket,
+            || control.is_canceled() || thread_job_cancel_requested(),
+            context,
+            || -> Result<_, S::Error> {
+                check_local()?;
+                // Family bindings already admit sealed mappings where needed.
+                // Retained local models must keep a charge even without a graph.
+                let local_residency = (!is_sealed)
+                    .then(|| acquire_pack_weight_residency(source, "local model binding"))
+                    .transpose()
+                    .map_err(ownership_error)?;
+                let weights = S::load_model(proof, backend)?;
+                check_local()?;
+                Ok(LoadedModel {
+                    preflight: proof.clone(),
+                    weights,
+                    _local_residency: local_residency,
+                })
+            },
+            ownership_error,
+            ownership_error,
+        )?;
         check_cancel::<S::Error>(&control)?;
-        let check_ticket = || -> Result<(), S::Error> {
-            ticket
-                .as_ref()
-                .map_or(Ok(()), SealedModelTicket::check)
-                .map_err(ownership_error)
-        };
+        let check_ticket = || -> Result<(), S::Error> { ticket.check().map_err(ownership_error) };
         check_ticket()?;
+        check_local()?;
         let input = prepare(&model.weights, &mut stages)?;
         check_cancel::<S::Error>(&control)?;
-        let key = Self::session_key(proof, resolved, &stages, release_before_decode);
+        let key = Self::session_key(proof, resolved, &stages, release_before_decode, local_path);
         // A nonretained model (or one evicted during preparation) must not
         // borrow/publish a resident actor. Pin only through checkout; after
         // that, LRU invalidates the pool generation even for a busy lease.
         // Split graphs always use the transient pool.
-        let pin = ticket
-            .as_ref()
-            .filter(|_| !release_before_decode)
-            .and_then(|ticket| self.models.pin_current(ticket, &model));
+        let pin = (!release_before_decode)
+            .then(|| self.models.pin_current(&ticket, &model))
+            .flatten();
+        let publish_if = (!is_sealed && pin.is_some()).then(|| {
+            let source = source.clone();
+            Box::new(move || local_generation_matches(&source))
+                as Box<dyn FnOnce() -> bool + Send + Sync>
+        });
         let pool = if pin.is_some() {
             &self.resident
         } else {
@@ -609,8 +634,10 @@ where
             },
             scope,
             check_ticket,
+            publish_if,
             || {
                 check_ticket()?;
+                check_local()?;
                 if release_before_decode {
                     SystemMemoryAllocationQuote::new("staged model owner", 0, 0)
                         .map_err(ownership_error)
@@ -682,19 +709,23 @@ where
             resolved,
             release_before_decode,
             control,
-            sealed_binding: (long_lived && ticket.is_some()).then_some(model),
+            sealed_binding: (long_lived && is_sealed).then_some(model),
         };
         if let Err(error) = check_ticket() {
             session.session.discard_on_return();
             return Err(error);
         }
         // An external replacement need not go through the service's eviction
-        // fence. Recheck the named sealed generation after waiting for a lease.
-        if ticket.is_some() && !sealed() {
+        // fence. Recheck the named generation after waiting for a lease.
+        if is_sealed && !sealed() {
             session.session.discard_on_return();
             return Err(ownership_error(
                 "installed pack no longer matches its sealed generation",
             ));
+        }
+        if let Err(error) = check_local() {
+            session.session.discard_on_return();
+            return Err(error);
         }
         Ok((session, input))
     }
@@ -760,46 +791,28 @@ impl<S: ModelStages> ModelSession<S> {
 mod tests {
     use super::*;
     use crate::ggml_runtime::{AutoGpuPolicy, GgmlDecodeOutputContract};
-    use crate::models::native_execution_services::session::{
-        NEXT_CHECKOUT_WAIT, acquire_sealed_pack_weight_residency,
-    };
+    use crate::models::native_execution_services::session::NEXT_CHECKOUT_WAIT;
     use crate::models::native_execution_services::{
         ActivationReservationContext, install_activation_reservation_context,
         install_native_execution_services, test_native_execution_services,
     };
-    use crate::models::prepared_runtime_cache::SystemMemoryMaterialization;
-    use crate::models::system_memory_owner::SystemMemoryOwnerError;
     use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
-    use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
+    use std::{
+        fs,
+        path::Path,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
 
     const WAIT: Duration = Duration::from_secs(5);
     const ARCH: &str = crate::arch::NEMOTRON_STREAMING_GGML_ARCHITECTURE_ID;
+    static LOADS: AtomicUsize = AtomicUsize::new(0);
 
-    struct Binding(crate::device::pack_weight_residency::PackWeightResidencyHandle);
-
-    impl SystemMemoryMaterialization for LoadedModel<Binding> {
-        fn retained_system_memory_bytes(&self) -> Result<u64, String> {
-            let proof = &self.preflight;
-            Self::binding_bytes(
-                proof.metadata(),
-                proof.tensor_index(),
-                proof.runtime_source().content_id(),
-            )
-        }
-    }
-
-    impl HostNeutralPreparedRuntime for LoadedModel<Binding> {
-        const RETAINS_SOURCE_MAPPING: bool = true;
-
-        fn system_memory_quote(
-            context: PreparedRuntimeQuoteContext<'_>,
-            id: &str,
-        ) -> Result<SystemMemoryAllocationQuote, SystemMemoryOwnerError> {
-            let bytes = Self::binding_bytes(context.metadata, context.tensor_index, id)
-                .map_err(|e| SystemMemoryOwnerError::capacity_failure("binding test", e))?;
-            SystemMemoryAllocationQuote::new("binding test", bytes, bytes)
-        }
-    }
+    type Binding = SourceBinding;
 
     struct FixtureStages;
 
@@ -817,9 +830,8 @@ mod tests {
             proof: &GgufRuntimeSourcePreflight,
             _: GgmlCpuGraphBackend,
         ) -> Result<Binding, SessionError> {
-            acquire_sealed_pack_weight_residency(proof.runtime_source(), "binding test")
-                .map(Binding)
-                .map_err(ownership_error)
+            LOADS.fetch_add(1, Ordering::Relaxed);
+            SourceBinding::load(proof, "binding test").map_err(ownership_error)
         }
         fn build_encoder(
             &self,
@@ -855,7 +867,7 @@ mod tests {
 
     fn observe(session: &ModelSession<FixtureStages>) -> (thread::ThreadId, [u8; 4]) {
         session
-            .run_encoder(|(owner, mapping), Binding(_residency)| {
+            .run_encoder(|(owner, mapping), _| {
                 assert_eq!(*owner, thread::current().id());
                 Ok((*owner, mapping[..4].try_into().unwrap()))
             })
@@ -1180,6 +1192,185 @@ mod tests {
             assert!(checkout(&stale).is_err());
         }
         assert_eq!(executor.resident.usage_for_test().0, 0);
+    }
+
+    // Windows does not permit deleting an actively mapped pack.
+    #[cfg(unix)]
+    #[test]
+    fn local_sessions_reuse_and_reject_changed_generations() {
+        use crate::models::native_execution_services::session::with_committed_cache_journal;
+        use std::{
+            io::{Seek, SeekFrom, Write},
+            time::SystemTime,
+        };
+
+        if !in_isolated_store() {
+            return;
+        }
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let _cohort =
+            install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.oasr");
+        write_tiny_gguf_runtime_source(
+            &path,
+            &TinyGgufFixtureSpec::new(Default::default()).with_tensor_shape("test", vec![8]),
+        )
+        .unwrap();
+        let executor = ModelExecutor::new("local-reuse-test", SessionPoolLimits::new(2, 1024, 1));
+        let resolved = ResolvedFamilyRuntimeInput::resolve(None, AutoGpuPolicy::Never);
+        let checkout = |pack: &VerifiedPack| {
+            executor.checkout(pack, resolved, FixtureStages, None, Arc::default())
+        };
+        let loads = || LOADS.load(Ordering::Relaxed);
+        let mappings = || services.memory_broker().pack_weight_residency_live_count();
+        let original = fixture_pack(&path);
+        let first = observe(&checkout(&original).unwrap()).0;
+        assert_eq!(first, observe(&checkout(&fixture_pack(&path)).unwrap()).0);
+        assert_eq!(loads(), 1);
+
+        // Change the name after the session has been returned to the journal,
+        // but before commit can put it back in the idle pool.
+        with_committed_cache_journal(|| {
+            drop(checkout(&original).unwrap());
+            let previous = path.with_extension("previous");
+            fs::rename(&path, &previous).unwrap();
+            fs::copy(&previous, &path).unwrap();
+        });
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+        assert!(checkout(&original).is_err());
+        let replacement = fixture_pack(&path);
+        assert_eq!(original.content_id(), replacement.content_id());
+        let held = checkout(&replacement).unwrap();
+        let second = observe(&held).0;
+        assert_ne!(first, second);
+        assert_eq!(loads(), 2);
+        assert_eq!(mappings(), 1);
+
+        // Rewrite tensor bytes without replacing the inode or changing size.
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::End(-1)).unwrap();
+        file.write_all(&[0x11]).unwrap();
+        file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH + WAIT))
+            .unwrap();
+        drop(file);
+        drop(held);
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+        assert!(checkout(&replacement).is_err());
+        let rewritten = fixture_pack(&path);
+        let held = checkout(&rewritten).unwrap();
+        let third = observe(&held).0;
+        assert_ne!(second, third);
+        assert_eq!(loads(), 3);
+        assert_eq!(mappings(), 1);
+
+        let bytes = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(checkout(&rewritten).is_err());
+        fs::write(&path, bytes).unwrap();
+        drop(held);
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+        assert!(checkout(&rewritten).is_err());
+        let recreated = fixture_pack(&path);
+        assert_eq!(rewritten.content_id(), recreated.content_id());
+        let fourth = observe(&checkout(&recreated).unwrap()).0;
+        assert_ne!(third, fourth);
+        assert_eq!(loads(), 4);
+        assert_eq!(mappings(), 1);
+
+        // Use a hard link so that only the source key, not content or inode,
+        // distinguishes sealed and direct forms of the same model.
+        let root = crate::content_store::default_models_root().unwrap();
+        let digest = recreated.content_id().strip_prefix("sha256:").unwrap();
+        let object = crate::content_store::object_path(&root, digest).unwrap();
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::hard_link(&path, &object).unwrap();
+        crate::content_store::seal_object(&object).unwrap();
+        let installed = fixture_pack(&object);
+        assert_eq!(recreated.content_id(), installed.content_id());
+        assert_eq!(
+            recreated
+                .preflight()
+                .runtime_source()
+                .strong_file_identity(),
+            installed
+                .preflight()
+                .runtime_source()
+                .strong_file_identity()
+        );
+        let installed_thread = observe(&checkout(&installed).unwrap()).0;
+        assert_ne!(fourth, installed_thread);
+        assert_eq!(observe(&checkout(&recreated).unwrap()).0, fourth);
+        assert_eq!(loads(), 5);
+
+        executor.evict(recreated.content_id());
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+        assert_eq!(mappings(), 0);
+        let after_evict = observe(&checkout(&recreated).unwrap()).0;
+        assert_ne!(fourth, after_evict);
+        assert_eq!(loads(), 6);
+        assert_eq!(mappings(), 1);
+        executor.clear();
+        assert_eq!(executor.resident.usage_for_test().0, 0);
+        assert_eq!(mappings(), 0);
+        assert_ne!(after_evict, observe(&checkout(&recreated).unwrap()).0);
+        assert_eq!(loads(), 7);
+    }
+
+    #[test]
+    fn local_concurrent_checkouts_share_model_and_reuse_after_cancel() {
+        if !in_isolated_store() {
+            return;
+        }
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let cohort = ActivationReservationContext::mint();
+        let _cohort = install_activation_reservation_context(Some(cohort));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.oasr");
+        write_tiny_gguf_runtime_source(
+            &path,
+            &TinyGgufFixtureSpec::new(Default::default()).with_tensor_shape("test", vec![8]),
+        )
+        .unwrap();
+        let pack = fixture_pack(&path);
+        let executor =
+            ModelExecutor::new("local-concurrent-test", SessionPoolLimits::new(2, 1024, 2));
+        let resolved = ResolvedFamilyRuntimeInput::resolve(None, AutoGpuPolicy::Never);
+        let checkout = |control| executor.checkout(&pack, resolved, FixtureStages, None, control);
+        let control = Arc::new(TranscriptionControl::new());
+        let workers = thread::scope(|scope| {
+            let (started, peer) = mpsc::channel();
+            let (finish, release) = mpsc::channel::<()>();
+            let services = &services;
+            let checkout = &checkout;
+            scope.spawn(move || {
+                let _root = install_native_execution_services(services);
+                let _cohort = install_activation_reservation_context(Some(cohort));
+                let session = checkout(Arc::default()).unwrap();
+                started.send(observe(&session).0).unwrap();
+                let _ = release.recv_timeout(WAIT);
+            });
+            let session = checkout(Arc::clone(&control)).unwrap();
+            let first = observe(&session).0;
+            let second = peer.recv_timeout(WAIT).unwrap();
+            assert_ne!(first, second);
+            assert_eq!(LOADS.load(Ordering::Relaxed), 1);
+            session
+                .run_encoder(move |_, _| {
+                    control.request_cancel();
+                    assert!(thread_job_cancel_requested());
+                    Ok(())
+                })
+                .unwrap();
+            assert!(session.run_encoder(|_, _| Ok(())).is_err());
+            drop(finish);
+            [first, second]
+        });
+        let resumed = checkout(Arc::default()).unwrap();
+        assert!(workers.contains(&observe(&resumed).0));
+        assert_eq!(LOADS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

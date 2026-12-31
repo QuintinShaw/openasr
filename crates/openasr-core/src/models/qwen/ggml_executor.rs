@@ -1291,11 +1291,18 @@ mod tests {
         let mut request = qwen_request(runtime_path);
         plan_qwen_request_decoder_state(&mut request);
         let executor = Qwen3AsrGgmlExecutor::default();
-        with_forced_cpu_backend_for_test(|| match executor.execute_view(&request) {
-            Ok(_) => {}
-            Err(GgmlAsrExecutionError::ExecutorFailed { reason, .. })
-                if reason.contains("reached max_generated_tokens") => {}
-            Err(error) => panic!("qwen executor should reach decode boundary, got {error:?}"),
+        with_forced_cpu_backend_for_test(|| {
+            let result = crate::models::native_execution_services::with_test_cpu_candidate(
+                &request.execution_services,
+                &request.verified_pack,
+                || executor.execute_view(&request),
+            );
+            match result {
+                Ok(_) => {}
+                Err(GgmlAsrExecutionError::ExecutorFailed { reason, .. })
+                    if reason.contains("reached max_generated_tokens") => {}
+                Err(error) => panic!("qwen executor should reach decode boundary, got {error:?}"),
+            }
         });
     }
 
@@ -1384,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_qwen_offline_dispatch_does_not_cache_unsealed_requests() {
+    fn builtin_qwen_offline_dispatch_reuses_and_releases_direct_packs() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime_path = temp.path().join("qwen3-asr-0.6b-q4_k.gguf");
         let fixture_spec = qwen_tensor_ready_fixture_spec();
@@ -1435,19 +1442,22 @@ mod tests {
             let before = usage();
             assert_planning(false);
             execute();
-            assert_eq!(usage(), before);
+            let retained = usage();
+            assert!(retained.committed_bytes > before.committed_bytes);
             assert_planning(false);
             services.evict_prepared_runtime_content_id("unrelated-content");
-            assert_planning(false);
+            assert_eq!(usage(), retained);
             execute();
-            assert_eq!(usage(), before);
+            assert_eq!(usage(), retained);
             services.evict_prepared_runtime_content_id(preflight.runtime_source().content_id());
+            assert_eq!(usage(), before);
             assert_planning(false);
             execute();
-            assert_planning(false);
+            assert_eq!(usage(), retained);
             // Only unload this dispatch, so the streaming map cannot mask a
             // missing unload call to the shared Qwen executor.
             dispatch.unload_all();
+            assert_eq!(usage(), before);
             assert_planning(false);
         });
     }
@@ -1597,11 +1607,13 @@ mod tests {
         write_tiny_gguf_runtime_source(&runtime_path, &fixture_spec).expect("write gguf fixture");
         let mut request = qwen_request(runtime_path);
         request.request_options.prompt = Some("test".to_string());
-
         let executor = Qwen3AsrGgmlExecutor::default();
-        let error = executor
-            .execute_view(&request)
-            .expect_err("non-empty prompt must fail closed");
+        let error = crate::models::native_execution_services::with_test_cpu_candidate(
+            &request.execution_services,
+            &request.verified_pack,
+            || executor.execute_view(&request),
+        )
+        .expect_err("non-empty prompt must fail closed");
         match error {
             GgmlAsrExecutionError::ExecutorFailed { reason, .. } => {
                 assert!(

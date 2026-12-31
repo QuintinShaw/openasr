@@ -814,6 +814,7 @@ mod tests {
                 resolved,
                 &GraniteStages(resolved),
                 false,
+                None,
             )
         };
         let serial = ResolvedFamilyRuntimeInput::resolve(None, AutoGpuPolicy::Never);

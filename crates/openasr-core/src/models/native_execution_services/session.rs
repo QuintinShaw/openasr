@@ -18,6 +18,13 @@ use super::super::graph_runtime_config::{
 use crate::ggml_runtime::{GgmlCpuGraphConfig, GgufRuntimeSourcePreflight};
 use std::fmt;
 
+#[cfg(all(test, unix))]
+pub(crate) fn with_committed_cache_journal(job: impl FnOnce()) {
+    let journal = super::ExecutionCacheJournalScope::begin();
+    job();
+    journal.finish(true);
+}
+
 /// A path digest alone cannot authorize caching a replaced mapping.
 pub(crate) fn is_sealed_store_source(source: &crate::GgmlRuntimeSource) -> bool {
     let Some(id) = source.trusted_store_content_id() else {
@@ -54,6 +61,8 @@ pub(crate) fn matches_sealed_generation(
 pub(crate) struct LoadedModel<W> {
     pub(crate) preflight: GgufRuntimeSourcePreflight,
     pub(crate) weights: W,
+    pub(crate) _local_residency:
+        Option<crate::device::pack_weight_residency::PackWeightResidencyHandle>,
 }
 
 impl<W> LoadedModel<W> {
@@ -694,6 +703,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             request,
             CpuPermitScope::LegacySession,
             || Ok(()),
+            None,
             quote,
             build,
             measure,
@@ -707,6 +717,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         request: SessionRequest<'_>,
         scope: CpuPermitScope,
         check: impl Fn() -> Result<(), E>,
+        publish_if: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
         quote: impl FnOnce() -> Result<SystemMemoryAllocationQuote, E>,
         build: impl FnOnce() -> Result<R, E> + Send + 'static,
         measure: fn(&R) -> Result<u64, String>,
@@ -746,7 +757,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
             .is_none()
             .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()));
-        let checkout = self.checkout_bounded(
+        let mut checkout = self.checkout_bounded(
             key,
             None,
             max_sessions,
@@ -773,6 +784,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             move |quote| allocate_session(quote, build, measure, map),
             map,
         )?;
+        checkout.set_publish_check(publish_if);
         drop(build_threads);
         let cpu = match scope {
             CpuPermitScope::Session { .. }
@@ -1145,6 +1157,7 @@ mod tests {
                 },
                 CpuPermitScope::Operation { cpu_lane: true },
                 || Ok(()),
+                None,
                 || Ok(SystemMemoryAllocationQuote::new(MODEL, 0, 0).unwrap()),
                 || Ok(std::thread::current().id()),
                 |_| Ok(0),
@@ -1181,6 +1194,7 @@ mod tests {
                     // Shared/device admission still waits for the sole owner.
                     CpuPermitScope::Session { cpu_lane: false },
                     || Ok(()),
+                    None,
                     || unreachable!("the file is waiting for the stream's owner"),
                     || unreachable!(),
                     |_| Ok(0),
@@ -1786,6 +1800,7 @@ mod pool {
         class: BorrowClass,
         generation: u64,
         retain: bool,
+        publish_if: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
         worker: Option<SessionWorker<R>>,
     }
 
@@ -1803,6 +1818,11 @@ mod pool {
             let worker = self.worker.as_ref().expect("completed checkout");
             let bytes = worker.worker.bytes;
             if !self.retain || !self.pool.fits(bytes) || !worker.alive() {
+                return;
+            }
+            // The journal may defer publication past the borrower's Drop.
+            // Check the file generation here, without holding the pool lock.
+            if self.publish_if.take().is_some_and(|check| !check()) {
                 return;
             }
             let Ok(mut state) = self.pool.state.lock() else {
@@ -1846,6 +1866,13 @@ mod pool {
     impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionCheckout<K, R> {
         pub(super) fn discard_on_return(&mut self) {
             self.lease.as_mut().expect("live checkout").retain = false;
+        }
+
+        pub(super) fn set_publish_check(
+            &mut self,
+            check: Option<Box<dyn FnOnce() -> bool + Send + Sync>>,
+        ) {
+            self.lease.as_mut().expect("live checkout").publish_if = check;
         }
     }
 
@@ -2122,6 +2149,7 @@ mod pool {
                     retain,
                     claim,
                     class,
+                    publish_if: None,
                     worker: Some(worker),
                 }),
             })
@@ -2887,6 +2915,13 @@ mod cache {
     }
 
     impl<K> SealedModelTicket<K> {
+        /// Select the slot after classifying the source without losing the
+        /// content-wide eviction fence captured before classification.
+        pub(crate) fn with_extra_key(mut self, extra: K) -> Self {
+            self.key.2 = extra;
+            self
+        }
+
         /// Check after qualification (even a miss), inside the session's cold
         /// quote, and after checkout (which can also return a queued hot hit).
         pub(crate) fn check(&self) -> Result<(), SealedModelCacheError> {
@@ -3094,7 +3129,7 @@ mod cache {
             }
         }
 
-        /// After obtaining a ticket, qualify the sealed source before calling this.
+        /// After obtaining a ticket, qualify the source before calling this.
         /// Quote and build must use the same held preflight as that ticket. The
         /// cancellation predicate must be nonblocking (normally a control flag).
         pub(crate) fn get_or_try_insert_with<E>(
@@ -3158,6 +3193,12 @@ mod cache {
             Ok(owner)
         }
 
+        /// Detach superseded file keys; callers must also retire their sessions.
+        /// Unlike explicit eviction this does not revoke other keys of a digest.
+        pub(crate) fn retire_where(&self, stale: impl FnMut(&ModelKey<K>) -> bool) {
+            self.owners.evict_where(stale);
+        }
+
         pub(crate) fn evict(&self, content_id: &str) -> SealedModelEviction<'_, K> {
             self.invalidate(Some(content_id))
         }
@@ -3199,10 +3240,10 @@ mod cache {
         }
     }
 
-    /// Admit residency for the already-open mapping of a qualified sealed source.
-    /// This does not reopen the pack or include its mapped bytes in the model's
+    /// Admit residency for an already-open, qualified pack mapping. This
+    /// does not reopen the pack or include its mapped bytes in the model's
     /// separate Rust-owned capacity quote.
-    pub(crate) fn acquire_sealed_pack_weight_residency(
+    pub(crate) fn acquire_pack_weight_residency(
         source: &GgmlRuntimeSource,
         capacity_stage: &'static str,
     ) -> Result<PackWeightResidencyHandle, String> {
@@ -3517,16 +3558,15 @@ mod cache {
             let path = dir.path().join("fixture.oasr");
             std::fs::write(&path, b"GGUFfixture bytes").unwrap();
             let source = crate::validate_ggml_runtime_source_path(&path).unwrap();
-            let error = acquire_sealed_pack_weight_residency(&source, "fixture_residency")
+            let error = acquire_pack_weight_residency(&source, "fixture_residency")
                 .expect_err("no scope has installed a broker");
             assert!(error.contains("no injected memory broker"));
 
             let services = test_native_execution_services();
             let _scope = install_native_execution_services(&services);
             let broker = current_native_execution_memory_broker().unwrap();
-            let first = acquire_sealed_pack_weight_residency(&source, "fixture_residency").unwrap();
-            let second =
-                acquire_sealed_pack_weight_residency(&source, "fixture_residency").unwrap();
+            let first = acquire_pack_weight_residency(&source, "fixture_residency").unwrap();
+            let second = acquire_pack_weight_residency(&source, "fixture_residency").unwrap();
             assert_eq!(broker.pack_weight_residency_live_count(), 1);
             drop(first);
             assert_eq!(broker.pack_weight_residency_live_count(), 1);

@@ -31,7 +31,7 @@ Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [arch
 
 `SealedModelCache` coordinates construction and eviction. A `LoadedModel` holds immutable state that can outlive one request. Reuse depends on verified content and execution lane, not a filename. The memory broker charges shared mappings once and separate device allocations independently.
 
-`SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. FunASR-Nano and FireRed LLM use [`ModelExecutor`](../crates/openasr-core/src/models/model_executor.rs) for both file and streaming views: one thread runs the stages, sharing compatible native bindings. A stage policy can release the encoder and its admission before constructing the decoder. Unsealed packs execute on the same path without idle reuse.
+`SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. FunASR-Nano and FireRed LLM use [`ModelExecutor`](../crates/openasr-core/src/models/model_executor.rs) for both file and streaming views: one thread runs the stages, sharing compatible native bindings. A stage policy can release the encoder and its admission before constructing the decoder; split sessions do not stay idle. Verified packs opened by path use the same bounded caches as sealed packs, with distinct keys. Direct paths must still name the verified file generation at checkout and when a session returns to idle.
 
 ### Session invariants
 

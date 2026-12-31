@@ -10,8 +10,7 @@ use crate::models::native_execution_services::session::{
     CpuSessionDemand, LoadedModel, Session, SessionPool, SessionRequest,
 };
 use crate::models::native_execution_services::session::{
-    SealedModelCache, SealedModelTicket, acquire_sealed_pack_weight_residency,
-    is_sealed_store_source,
+    SealedModelCache, SealedModelTicket, acquire_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeHandle, SystemMemoryMaterialization,
@@ -55,12 +54,12 @@ fn fail(reason: impl ToString) -> GgmlAsrExecutionError {
 }
 
 fn load(preflight: &GgufRuntimeSourcePreflight) -> Result<Model, GgmlAsrExecutionError> {
-    let weights =
-        acquire_sealed_pack_weight_residency(preflight.runtime_source(), "cohere_v2_cpu_model")
-            .map_err(fail)?;
+    let weights = acquire_pack_weight_residency(preflight.runtime_source(), "cohere_v2_cpu_model")
+        .map_err(fail)?;
     Ok(Model(LoadedModel {
         preflight: preflight.clone(),
         weights,
+        _local_residency: None,
     }))
 }
 

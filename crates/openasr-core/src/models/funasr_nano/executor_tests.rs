@@ -96,7 +96,11 @@ fn canceled_owner_recovers_and_keeps_both_stages_on_one_thread() {
         ));
         let first = run(&request(), false).unwrap();
         let second = run(&request(), false).unwrap();
-        assert_ne!(first, second, "an unsealed pack must not return to idle");
+        if release {
+            assert_ne!(first, second, "split stages must not return to idle");
+        } else {
+            assert_eq!(first, second, "combined stages must return to idle");
+        }
     }
 }
 
@@ -182,6 +186,7 @@ fn golden_encoder_adapter_cosine_and_end_to_end_text() {
     let model = LoadedModel {
         weights: NanoStages::load_model(&proof, stages.resolved.backend()).unwrap(),
         preflight: proof.clone(),
+        _local_residency: None,
     };
     let mut decoder = stages.build_decoder(&model).unwrap();
     let control = Arc::new(TranscriptionControl::new());

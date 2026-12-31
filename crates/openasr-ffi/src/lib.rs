@@ -41,7 +41,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use openasr_core::{
     NATIVE_RUNTIME_MODEL_ID_AUTO, NativeAsrExecutor, NativeAsrHardwareTarget,
@@ -69,8 +69,9 @@ thread_local! {
 /// All C ABI handles share one lazily-created process root. `OpenAsrEngine`
 /// makes that ownership explicit for new callers; compatibility entry points
 /// route through the same root because their signatures cannot receive it.
-static PROCESS_EXECUTION_SERVICES: OnceLock<Result<Arc<NativeExecutionServices>, String>> =
-    OnceLock::new();
+// Live handles share one root. The registry must not pin idle graphs after
+// the last handle closes, especially past native backend process teardown.
+static PROCESS_EXECUTION_SERVICES: Mutex<Weak<NativeExecutionServices>> = Mutex::new(Weak::new());
 
 pub(crate) fn set_last_error(message: impl Into<String>) {
     let message = message.into();
@@ -312,17 +313,20 @@ pub extern "C" fn openasr_version() -> *const c_char {
 pub(crate) fn process_execution_services(
     context: &str,
 ) -> Result<Arc<NativeExecutionServices>, OpenAsrStatus> {
-    match PROCESS_EXECUTION_SERVICES.get_or_init(|| {
-        NativeExecutionServices::for_local_process()
-            .map(Arc::new)
-            .map_err(|error| error.to_string())
-    }) {
-        Ok(services) => Ok(Arc::clone(services)),
-        Err(reason) => {
-            set_last_error(format!("{context}: {reason}"));
-            Err(OpenAsrStatus::InitializationFailed)
-        }
+    let mut root = PROCESS_EXECUTION_SERVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(services) = root.upgrade() {
+        return Ok(services);
     }
+    let services = Arc::new(
+        NativeExecutionServices::for_local_process().map_err(|error| {
+            set_last_error(format!("{context}: {error}"));
+            OpenAsrStatus::InitializationFailed
+        })?,
+    );
+    *root = Arc::downgrade(&services);
+    Ok(services)
 }
 
 /// Creates the explicit process-owned execution root shared by batch,
@@ -1517,7 +1521,10 @@ mod tests {
         // memory-safe and does not invalidate their owned Arc.
         // SAFETY: `engine` came from `openasr_engine_create` and is freed once.
         unsafe { openasr_engine_free(engine) };
-        assert!(Arc::strong_count(&model_ref.execution_services) >= 2);
+        assert!(Arc::ptr_eq(
+            &model_ref.execution_services,
+            &process_execution_services("dependent model kept its engine root").unwrap()
+        ));
         // SAFETY: `model` came from `openasr_model_open_with_engine` and is
         // not freed yet.
         unsafe { openasr_model_close(model) };

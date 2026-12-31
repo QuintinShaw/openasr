@@ -223,6 +223,7 @@ pub(crate) fn build_qwen_prepared_runtime(
             decoder_plan: Arc::new(decoder_plan),
             _source_binding: source_binding,
         },
+        _local_residency: None,
     })
 }
 

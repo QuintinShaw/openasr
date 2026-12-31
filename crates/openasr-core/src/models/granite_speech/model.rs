@@ -5,7 +5,7 @@ use super::tokenizer::GraniteSpeechTokenizer;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::native_execution_services::session::{
-    LoadedModel, acquire_sealed_pack_weight_residency, is_sealed_store_source,
+    LoadedModel, acquire_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
@@ -68,7 +68,7 @@ impl Model {
     ) -> Result<Self, GraniteSpeechGgmlExecutorError> {
         let source = preflight.runtime_source();
         let _residency = is_sealed_store_source(source)
-            .then(|| acquire_sealed_pack_weight_residency(source, "granite-speech-model"))
+            .then(|| acquire_pack_weight_residency(source, "granite-speech-model"))
             .transpose()
             .map_err(capacity_error)?;
         let tokenizer =

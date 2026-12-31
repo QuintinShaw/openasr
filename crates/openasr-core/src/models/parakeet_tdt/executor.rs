@@ -23,8 +23,8 @@ use crate::models::incremental_streaming_driver::{
 };
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
-    acquire_sealed_pack_weight_residency, is_sealed_store_source,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest, acquire_pack_weight_residency,
+    is_sealed_store_source,
 };
 use crate::models::parakeet_runtime_memory::{
     FastConformerSystemMemoryPlan, checked_sum, element_bytes, named_tensor_quote_bytes,
@@ -374,9 +374,7 @@ impl ModelStages for ParakeetStages {
                 .map_err(|e| e.to_string())?,
             tokenizer: ParakeetTokenizer::from_metadata(proof.metadata())?,
             _residency: is_sealed_store_source(source)
-                .then(|| {
-                    acquire_sealed_pack_weight_residency(source, "parakeet_tdt_weight_residency")
-                })
+                .then(|| acquire_pack_weight_residency(source, "parakeet_tdt_weight_residency"))
                 .transpose()?,
         })
     }
@@ -891,20 +889,15 @@ mod tests {
         assert_eq!(owners(&collector.snapshot()), before_loose);
         loose_stream.warm_up().unwrap();
         let loose_owners = owners(&collector.snapshot());
-        assert_eq!(loose_owners.len(), before_loose.len() + 1);
+        assert_eq!(loose_owners.len(), 1, "the idle LRU has one slot");
+        assert!(!before_loose.contains(&loose_owners[0]));
         loose_stream.warm_up().unwrap();
         assert_eq!(owners(&collector.snapshot()), loose_owners);
         drop(loose_stream);
-        assert_eq!(owners(&collector.snapshot()), before_loose);
         let mut new_stream = executor.start_streaming_session(&request).unwrap();
-        assert_eq!(owners(&collector.snapshot()), before_loose);
+        assert_eq!(owners(&collector.snapshot()), loose_owners);
         new_stream.warm_up().unwrap();
-        let new_owners = owners(&collector.snapshot());
-        assert_eq!(new_owners.len(), before_loose.len() + 1);
-        assert_ne!(
-            new_owners, loose_owners,
-            "loose owners must not survive their stream"
-        );
+        assert_eq!(owners(&collector.snapshot()), loose_owners);
     }
 
     fn transcribe_fixture(

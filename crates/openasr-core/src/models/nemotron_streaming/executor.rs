@@ -22,8 +22,8 @@ use crate::models::ggml_asr_executor::{
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
-    acquire_sealed_pack_weight_residency, is_sealed_store_source,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest, acquire_pack_weight_residency,
+    is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
@@ -100,7 +100,7 @@ impl ModelStages for NemotronStages {
     ) -> Result<Self::ModelData, Self::Error> {
         let source = proof.runtime_source();
         let _residency = is_sealed_store_source(source)
-            .then(|| acquire_sealed_pack_weight_residency(source, "nemotron_streaming_residency"))
+            .then(|| acquire_pack_weight_residency(source, "nemotron_streaming_residency"))
             .transpose()?;
         Ok(NemotronModel { _residency })
     }

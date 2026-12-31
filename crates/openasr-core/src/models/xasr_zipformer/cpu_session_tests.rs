@@ -154,15 +154,15 @@ fn file_cpu_admission_and_sealed_sessions_isolate_cancellation() {
                     crate::RequestExecutionContext::uncancellable("direct"),
                 )
                 .unwrap();
-                assert!(
-                    weak.upgrade().is_none(),
-                    "direct request left a live file mapping"
-                );
-                assert_eq!(broker.pack_weight_residency_live_count(), 0);
-                output
+                (output, weak)
             };
-            let expected = loose_run();
-            assert_eq!(loose_run(), expected);
+            let (expected, mapping) = loose_run();
+            assert!(mapping.upgrade().is_some());
+            assert_eq!(loose_run().0, expected);
+            assert_eq!(broker.pack_weight_residency_live_count(), 1);
+            executor.evict_prepared_runtime_content_id(&format!("sha256:{}", installed.digest));
+            assert!(mapping.upgrade().is_none());
+            assert_eq!(broker.pack_weight_residency_live_count(), 0);
             let sealed = open_sealed();
             assert!(is_sealed_store_source(sealed.preflight().runtime_source()));
             let control = Arc::new(crate::TranscriptionControl::new());
