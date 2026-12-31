@@ -1,16 +1,8 @@
 //! Decode-cadence policy for snapshot streaming **partials**.
 //!
-//! The snapshot streaming driver re-runs a full offline decode over the whole
-//! accumulated audio buffer on every pushed frame. At a 20 ms frame cadence that
-//! is far more often than a live caption needs to update, and the per-decode cost
-//! grows with the buffer, so unthrottled it is the dominant source of live-caption
-//! "吐字慢". This policy bounds how often a *partial* re-decode runs.
-//!
-//! The FINAL decode is **never** gated by this type — the driver runs it
-//! unconditionally on finish — so the final transcript stays byte-identical to the
-//! offline result and the golden-diff / WER-0 gate is untouched. Both levers below
-//! only ever *delay* a partial decode (never add one), so they cannot change which
-//! audio the final sees:
+//! A display refresh re-decodes a snapshot, which is too expensive to do on
+//! every audio frame. This policy bounds refreshes only. Commit boundaries,
+//! audio retirement, and terminal output must not depend on this policy:
 //!
 //! 1. **Deterministic first-decode floor** (`first_decode_min_audio_ms`): require
 //!    enough audio before the first PARTIAL so heavy encoder-decoder models do not
@@ -27,8 +19,7 @@
 //!
 //! The type is clock-free and pure: the caller (the driver) measures decode
 //! wall-time and feeds it back via [`PartialDecodeCadence::record_decode`]. That
-//! keeps the policy deterministic and unit-testable, and keeps `std::time` out of
-//! the decode-policy logic.
+//! makes pacing unit-testable without putting a clock in the policy itself.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartialDecodeCadence {

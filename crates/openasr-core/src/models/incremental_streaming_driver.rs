@@ -1,18 +1,7 @@
-//! Re-decode streaming driver, shared by all six runtime families (qwen / cohere /
-//! moonshine / whisper, and CTC streaming). Each tick it
-//! re-decodes the current (undrained) segment with full context. qwen-class seq2seq
-//! models expose no real token timestamps, so it maps the decoded characters to
-//! proportional absolute times to find the settled prefix; a sentence that has
-//! stopped being revised (its proportional end is `COMMIT_STABILITY_MARGIN_MS`
-//! behind the live edge) is finalized into its own caption segment and its audio is
-//! drained — Whisper-Streaming buffer trimming. So each finalized sentence is a
-//! stable line and the trailing partial is the live, revisable tail.
-//!
-//! Nothing is accumulated across re-decodes: every partial and segment is recomputed
-//! from the latest full decode, which is what keeps boundaries from drifting or
-//! duplicating. The FINAL re-decodes the whole (drained) buffer with the same prompt
-//! context the trailing segment's partials used, so it stays consistent with the last
-//! partial instead of jumping at finalization.
+//! Snapshot re-decode streaming for families without an online decoder state.
+//! Adaptive polls only refresh the display. A separate sample-domain scan finds
+//! long-segment pauses, and only a decode of the exact committed PCM prefix may
+//! retire that audio. Neither skipped polls nor punctuation can move a cut.
 
 use std::time::Instant;
 
@@ -31,33 +20,60 @@ use crate::{NativeAsrSession, RealtimeAudioFrame, StreamingPartialGranularity, T
 
 // Whisper-Streaming best practice: a PARTIAL re-decodes the whole current segment
 // with full context, not a tiny sliding window — a small window loses context and
-// produces mid-utterance garbage. Sentence cuts + the force-trim keep each segment
-// bounded; this cap is only a safety ceiling (it also matches the server's
-// max-utterance) so a stall can't grow the decode without bound.
+// produces mid-utterance garbage. Bound display work even if no reliable pause
+// arrives; this is not permission to drop undecoded audio from the final.
 const DEFAULT_TOKEN_INCREMENTAL_WINDOW_MS: u64 = 30_000;
 pub(crate) const STREAMING_PARTIAL_PROMPT_TAIL_WORDS: usize = 32;
 const STREAMING_WARM_UP_AUDIO_MS: usize = 1_000;
 const SAMPLES_PER_MS_16KHZ: usize = 16;
-// Force a segment cut after this much committed speech even without sentence
-// punctuation, so a long run-on (no 。/!/?) can't grow the decode unbounded.
-const FORCE_SEGMENT_TRIM_MS: u64 = 12_000;
-// A character whose proportional end is at least this long before the live edge is
-// treated as settled (the model has stopped revising it). qwen3-asr has no real
-// token timestamps and a quantized model jitters word-to-word, so this time-based
-// margin is what makes the stable prefix robust; a sentence ending inside the
-// stable region is finalized into its own caption segment.
-const COMMIT_STABILITY_MARGIN_MS: u64 = 1_500;
-// Don't cut a segment shorter than this, so micro-pauses / stray early punctuation
-// can't spawn tiny one-or-two-character caption lines.
-const MIN_SEGMENT_MS: u64 = 800;
-// The proportional char->time mapping has no acoustic grounding, so a sentence
-// cut can land slightly inside the next word. Draining this much EARLIER than
-// the estimated cut guarantees no audio is lost to a late estimate; the
-// re-heard overlap text is then trimmed against the committed sentence below.
-const DRAIN_SAFETY_MARGIN_MS: u64 = 240;
-// Longest committed-tail/new-head overlap the dedup will strip. Bounded so a
-// genuinely repeated phrase in speech cannot be eaten.
-const MAX_COMMITTED_OVERLAP_TRIM_CHARS: usize = 12;
+// Long segments are eligible for a cut, not forced through active speech.
+const MIN_COMMIT_SAMPLES: usize = 12_000 * SAMPLES_PER_MS_16KHZ;
+const ENERGY_BLOCK_SAMPLES: usize = 10 * SAMPLES_PER_MS_16KHZ;
+const QUIET_PAUSE_SAMPLES: usize = 240 * SAMPLES_PER_MS_16KHZ;
+// Require both quiet in absolute terms (~-48 dBFS RMS) and a 12 dB drop
+// from the strongest block of this segment. The latter avoids treating a
+// uniformly low-level signal as alternating speech and pauses.
+const QUIET_BLOCK_POWER: i64 = 128 * 128 * ENERGY_BLOCK_SAMPLES as i64;
+
+#[derive(Default)]
+struct CommitPauseScan {
+    scanned: usize,
+    quiet_samples: usize,
+    peak_power: i64,
+    candidate: Option<usize>,
+}
+
+impl CommitPauseScan {
+    /// Visit every complete 10 ms block once, regardless of poll spacing.
+    /// Return the middle of a confirmed quiet span once audio resumes. An
+    /// utterance ending in silence keeps its normal hard-boundary finalize
+    /// and punctuation; there is no reason to split its trailing silence.
+    fn next_cut(&mut self, samples: &[i16]) -> Option<usize> {
+        for block in samples[self.scanned..].chunks_exact(ENERGY_BLOCK_SAMPLES) {
+            self.scanned += ENERGY_BLOCK_SAMPLES;
+            let power = block.iter().map(|&s| i64::from(s).pow(2)).sum::<i64>();
+            self.peak_power = self.peak_power.max(power);
+            if self.peak_power <= QUIET_BLOCK_POWER
+                || power > QUIET_BLOCK_POWER
+                || power * 16 > self.peak_power
+            {
+                self.quiet_samples = 0;
+                if let Some(cut) = self.candidate.take() {
+                    return Some(cut);
+                }
+                continue;
+            }
+            self.quiet_samples += ENERGY_BLOCK_SAMPLES;
+            if self.quiet_samples >= QUIET_PAUSE_SAMPLES {
+                let cut = self.scanned - QUIET_PAUSE_SAMPLES / 2;
+                if cut >= MIN_COMMIT_SAMPLES {
+                    self.candidate.get_or_insert(cut);
+                }
+            }
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct StreamingPartialTuning {
@@ -187,6 +203,14 @@ where
     let execution_services = std::sync::Arc::clone(&request.execution_services);
     let decode_execution_services = std::sync::Arc::clone(&request.execution_services);
     let resident_decoder_state = request.decoder_state.clone();
+    let window_ms =
+        resident_decoder_state
+            .invocation_envelope()
+            .map_or(tuning.window_ms, |envelope| {
+                tuning
+                    .window_ms
+                    .min((envelope.max_samples() / SAMPLES_PER_MS_16KHZ) as u64)
+            });
     let verified_pack = request.verified_pack.clone();
     let selected_family = request.selected_family.clone();
     let request_options = request.request_options.clone();
@@ -313,7 +337,7 @@ where
     .with_partial_results(partial_results)
     .with_partial_cadence(partial_floor_ms)
     .with_first_partial_audio_ms(u64::from(tuning.first_partial_audio_ms))
-    .with_partial_window_ms(tuning.window_ms)
+    .with_partial_window_ms(window_ms)
     .with_partial_prompt_tail_words(tuning.partial_prompt_tail_words())
     .with_partial_granularity(partial_granularity);
     if let Some(minimum_encodable_samples) = tuning.minimum_encodable_samples() {
@@ -354,16 +378,12 @@ where
             ),
         });
     }
-    // Gate-off → snapshot driver; gate-on → incremental/windowed driver. The FINAL
-    // is byte-identical either way; only partials differ.
     let driver = build_streaming_driver(executor, executor_id, adapter_id, request, tuning, decode);
     let session = GgmlAsrStreamingTranscriptSession::new(executor_id, request, driver)?;
     Ok(Box::new(session))
 }
 
-/// Decode the accumulated audio for a streaming partial/final. Family-specific
-/// streaming decode keeps its live-session configuration, while
-/// the returned FINAL remains byte-identical to offline `execute()`.
+/// Decode audio for a streaming display snapshot, a committed segment, or warm-up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StreamingDecodeKind {
     Partial,
@@ -381,46 +401,6 @@ type StreamingTranscriber = dyn FnMut(
         StreamingDecodeKind,
     ) -> Result<StreamingDecodeOutput, GgmlAsrExecutionError>
     + Send;
-
-/// Whether a character is sentence-terminal (Chinese or ASCII), used to cut a
-/// finalized caption segment at sentence boundaries.
-fn is_sentence_end_char(ch: char) -> bool {
-    matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '…')
-}
-
-/// Punctuation that may straddle a re-heard segment join: sentence-end chars
-/// plus the clause commas. Used by both strip sites in
-/// `trim_committed_overlap` so they cannot drift apart.
-fn is_join_punctuation(ch: char) -> bool {
-    is_sentence_end_char(ch) || matches!(ch, '，' | ',')
-}
-
-/// Strips from `text`'s head the longest overlap (up to `max_chars` chars)
-/// with the tail of the already-committed `committed` text. The drain safety
-/// margin makes the next decode re-hear a sliver of finalized audio; with the
-/// committed sentence as the decode prompt the model usually does not re-emit
-/// it, but when it does, this removes the duplication at the segment join.
-fn trim_committed_overlap<'a>(committed: &str, text: &'a str, max_chars: usize) -> &'a str {
-    if committed.is_empty() || text.is_empty() {
-        return text;
-    }
-    // The committed sentence usually ends in punctuation the re-decode does
-    // not reproduce ("…之中啊。" vs re-heard "的预料之中啊！"), so match the
-    // overlap against the committed tail with terminal punctuation stripped
-    // as well.
-    let committed_no_punct = committed.trim_end_matches(is_join_punctuation);
-    let text_chars: Vec<(usize, char)> = text.char_indices().take(max_chars).collect();
-    for overlap in (1..=text_chars.len()).rev() {
-        let (last_idx, last_char) = text_chars[overlap - 1];
-        let head_end = last_idx + last_char.len_utf8();
-        let head = &text[..head_end];
-        if committed.ends_with(head) || committed_no_punct.ends_with(head) {
-            let rest = text[head_end..].trim_start_matches(is_join_punctuation);
-            return rest;
-        }
-    }
-    text
-}
 
 fn merge_partial_prompt(base_prompt: Option<&str>, partial_prompt: Option<&str>) -> Option<String> {
     let partial = partial_prompt
@@ -487,15 +467,14 @@ pub(crate) struct IncrementalStreamingTranscriptDriver {
     /// utterance) advances it so every emitted segment gets a unique `segment_id`.
     segment_index: u64,
     buffer: GgmlStreamingAudioBuffer,
+    commit_scan: CommitPauseScan,
     transcribe: Box<StreamingTranscriber>,
     partial_results: bool,
     cadence: PartialDecodeCadence,
     partial_floor_ms: u64,
     first_partial_audio_ms: u64,
     revisions: TranscriptRevisions,
-    /// Safety ceiling on the per-tick PARTIAL decode span (ms). Sentence cuts and
-    /// the force-trim normally keep the current segment well below this; the FINAL
-    /// still decodes the whole (drained) buffer.
+    /// Safety ceiling on the display-only decode span (ms).
     window_ms: u64,
     /// Last finalized segment text, used only as the optional decode prompt for
     /// families that opt into prompt conditioning. No live transcript state is
@@ -535,6 +514,7 @@ impl IncrementalStreamingTranscriptDriver {
             utterance_index: 1,
             segment_index: 1,
             buffer: GgmlStreamingAudioBuffer::default(),
+            commit_scan: CommitPauseScan::default(),
             transcribe,
             partial_results: true,
             cadence: PartialDecodeCadence::every_frame(),
@@ -545,7 +525,7 @@ impl IncrementalStreamingTranscriptDriver {
                 segment_id.into(),
                 first_revision,
             ),
-            window_ms: 0,
+            window_ms: DEFAULT_TOKEN_INCREMENTAL_WINDOW_MS,
             prompt_context: String::new(),
             partial_prompt_tail_words: None,
             minimum_encodable_samples: None,
@@ -646,9 +626,14 @@ impl IncrementalStreamingTranscriptDriver {
         Ok(())
     }
 
-    fn decode_partial_if_due(
+    fn poll_with_elapsed_ms(
         &mut self,
+        elapsed_ms: impl FnOnce(Instant) -> u64,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
+        let commits = self.settle_audio_prefixes()?;
+        if !commits.is_empty() {
+            return Ok(commits);
+        }
         if !self.partial_results
             || self.revisions.final_emitted
             || self.buffer.is_empty()
@@ -661,14 +646,15 @@ impl IncrementalStreamingTranscriptDriver {
             return Ok(Vec::new());
         }
         let started = Instant::now();
-        let updates = self.decode_and_commit_window(audio_end_ms)?;
+        let updates = self.decode_display_window()?;
         self.cadence
-            .record_decode(audio_end_ms, started.elapsed().as_millis() as u64);
+            .record_decode(audio_end_ms, elapsed_ms(started));
         Ok(updates)
     }
 
     fn reset_current_utterance(&mut self) {
         self.buffer.clear();
+        self.commit_scan = CommitPauseScan::default();
         self.revisions.reset_utterance();
         self.cadence = self.new_cadence();
         self.prompt_context.clear();
@@ -680,7 +666,7 @@ impl IncrementalStreamingTranscriptDriver {
         self.revisions.segment_id = format!("{}_{:06}", self.segment_id_prefix, self.segment_index);
     }
 
-    /// Emit a settled sentence as a finalized caption segment with its own
+    /// Emit a settled prefix as a finalized caption segment with its own
     /// `segment_id`. Does NOT set `final_emitted` — the utterance continues; only
     /// `finish_updates` ends it. The caller drains the finalized audio from the
     /// buffer after the last cut.
@@ -695,7 +681,7 @@ impl IncrementalStreamingTranscriptDriver {
         }
         let text = text.to_owned();
         let update = self.revisions.update(text.clone(), start_ms, end_ms);
-        // The finalized sentence becomes the decode prompt context for continuity.
+        // The finalized prefix becomes the decode prompt context for continuity.
         self.prompt_context = text;
         self.revisions.last_text = None;
         self.segment_index = self.segment_index.saturating_add(1);
@@ -719,7 +705,7 @@ impl IncrementalStreamingTranscriptDriver {
     }
 
     /// Last finalized segment as the optional decode prompt (for families that opt
-    /// into prompt conditioning); gives cross-sentence continuity without
+    /// into prompt conditioning); gives continuity across cuts without
     /// accumulating any live state.
     fn partial_prompt_tail(&self) -> Option<String> {
         let tail_words = self.partial_prompt_tail_words?;
@@ -734,27 +720,11 @@ impl IncrementalStreamingTranscriptDriver {
         Some(words[start..].join(" "))
     }
 
-    /// Re-decode the whole current (undrained) segment, map decoded characters to
-    /// proportional absolute times, finalize each settled sentence (older than
-    /// `COMMIT_STABILITY_MARGIN_MS`) as its own segment and drain its audio, then
-    /// emit the still-unstable remainder as the live partial. Recomputed entirely
-    /// from this decode each tick — nothing is carried across re-decodes.
-    fn decode_and_commit_window(
+    fn decode_display_window(
         &mut self,
-        audio_end_ms: u64,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
-        // Decode the whole current segment for full context (accurate partials).
-        // Sentence cuts + the force-trim keep each segment — and therefore this
-        // window — bounded, so the per-tick decode stays fast even on long
-        // continuous speech; `window_ms` is only a safety ceiling.
-        let window_start_ms = self
-            .buffer
-            .start_ms()
-            .unwrap_or(0)
-            .max(audio_end_ms.saturating_sub(self.window_ms))
-            .min(audio_end_ms);
-        let window_dur_ms = audio_end_ms.saturating_sub(window_start_ms).max(1);
-        let audio = self.buffer.prepared_audio_window(window_dur_ms);
+        let audio = self.buffer.prepared_audio_window(self.window_ms);
+        let spans_whole_buffer = audio.samples_f32.len() == self.buffer.sample_count();
         let used_endpoint_hint = self.partial_granularity.allows_partial_endpoint_hint();
         let audio = if used_endpoint_hint {
             audio_with_endpoint_silence(&audio, UTTERANCE_COMPLETE_PARTIAL_ENDPOINT_SILENCE_MS)
@@ -763,116 +733,61 @@ impl IncrementalStreamingTranscriptDriver {
         };
         let prompt = self.partial_prompt_tail();
         let output = (self.transcribe)(&audio, prompt.as_deref(), StreamingDecodeKind::Partial)?;
-        let transcription = output.transcription;
-        let mut emitted: Vec<GgmlAsrStreamingTranscriptUpdate> = Vec::new();
-
-        // If this decode spanned the WHOLE buffer (the window reached sample 0),
-        // its prepared audio is byte-identical to `prepared_audio_snapshot`, so a
-        // terminal finalize over the still-unchanged buffer can reuse this exact
-        // decode instead of re-running it. Any later drain in this same call, or
-        // any new audio before finalize, changes the coverage and invalidates the
-        // reuse (the match in `finish_updates` fails and it re-decodes).
-        // Endpoint-silence padding must never enter FinalizeReuse: FINAL has to
-        // see the real unpadded samples.
-        let spans_whole_buffer = !used_endpoint_hint
-            && window_dur_ms.saturating_mul(SAMPLES_PER_MS_16KHZ as u64)
-                >= self.buffer.sample_count() as u64;
-        self.finalize_reuse = spans_whole_buffer.then(|| FinalizeReuse {
+        let raw_text = output.transcription.text;
+        // Only cache a decode of the exact, unpadded PCM used by finish.
+        self.finalize_reuse = (spans_whole_buffer && !used_endpoint_hint).then(|| FinalizeReuse {
             start_ms: self.buffer.start_ms(),
             end_ms: self.buffer.end_ms(),
             sample_count: self.buffer.sample_count(),
-            prompt: prompt.clone(),
-            raw_text: transcription.text.trim().to_string(),
+            prompt,
+            raw_text: raw_text.trim().to_owned(),
         });
-
-        // qwen3-asr is autoregressive seq2seq with NO real token timestamps, so map
-        // each decoded character to a proportional absolute time across the window
-        // span. To stay drift-immune, recompute EVERYTHING from this full decode each
-        // tick and never accumulate text across re-decodes — accumulating a
-        // proportional split that reshuffles every tick is what duplicated/dropped
-        // characters at the boundaries.
-        let decoded = trim_committed_overlap(
-            &self.prompt_context,
-            transcription.text.trim(),
-            MAX_COMMITTED_OVERLAP_TRIM_CHARS,
-        );
-        let chars: Vec<char> = decoded.chars().collect();
-        let total = chars.len();
-        if total == 0 {
-            return Ok(emitted);
-        }
-        let char_end_ms = |index: usize| -> u64 {
-            window_start_ms
-                .saturating_add((index as u64 + 1).saturating_mul(window_dur_ms) / total as u64)
-        };
-
-        // Stable region: characters whose proportional end is comfortably before the
-        // live edge — settled enough to finalize. (A LocalAgreement-2 layer was tried
-        // here and measured WORSE: char positions shift between re-anchored decodes,
-        // so char-by-char agreement misaligns and reintroduces boundary duplication.
-        // Time-based stability is the right choice for this proportional setup.)
-        // A sentence ending inside the stable region is cut into its own segment; a
-        // long run-on with no punctuation is force-cut at the stable edge so the
-        // decode cannot grow without bound.
-        let stable_until_ms = audio_end_ms.saturating_sub(COMMIT_STABILITY_MARGIN_MS);
-        let stable_count = (0..total)
-            .take_while(|&i| char_end_ms(i) <= stable_until_ms)
-            .count();
-        let mut cuts: Vec<usize> = (0..stable_count)
-            .filter(|&index| is_sentence_end_char(chars[index]))
-            .collect();
-        if cuts.is_empty() && stable_count > 0 && window_dur_ms >= FORCE_SEGMENT_TRIM_MS {
-            cuts.push(stable_count - 1);
-        }
-
-        // Finalize each settled sentence as its own segment, then drain its audio so
-        // the next decode only spans the current, still-incomplete sentence. Each
-        // finalized segment is a stable caption line; the trailing partial is the
-        // live, revisable tail.
-        let mut segment_start_char = 0usize;
-        let mut segment_start_ms = window_start_ms;
-        for &cut in &cuts {
-            let segment_end_ms = char_end_ms(cut);
-            if segment_end_ms.saturating_sub(segment_start_ms) < MIN_SEGMENT_MS {
-                continue;
-            }
-            let segment_text: String = chars[segment_start_char..=cut].iter().collect();
-            if let Some(update) =
-                self.emit_segment_final(segment_text.trim(), segment_start_ms, segment_end_ms)
-            {
-                emitted.push(update);
-                segment_start_char = cut + 1;
-                segment_start_ms = segment_end_ms;
-            }
-        }
-        if segment_start_ms > window_start_ms {
-            self.buffer
-                .drain_before(segment_start_ms.saturating_sub(DRAIN_SAFETY_MARGIN_MS));
-        }
-
-        // The remaining text (post-cut prefix + still-unstable tail) is the live
-        // partial for the current segment.
-        let partial_text: String = chars[segment_start_char..].iter().collect();
-        if let Some(update) = self
+        Ok(self
             .revisions
-            .emit(&self.buffer, partial_text.trim(), false)
-        {
-            emitted.push(update);
-        }
-        Ok(emitted)
+            .emit(&self.buffer, &raw_text, false)
+            .into_iter()
+            .collect())
     }
 
-    /// Promote whatever text was last shown to the client (`last_text`) to a
-    /// terminal FINAL with no new decode. Used by `finish_updates`'s early
-    /// short circuits (empty buffer, sub-floor trailing window) that cannot
-    /// safely attempt a decode but must not silently drop text the client
-    /// has already seen as a PARTIAL: an empty increment (no new decoded
-    /// content), but a final snapshot of the last known text. `None` when
-    /// nothing was ever shown for the still-open segment, in which case
-    /// there is nothing to snapshot and finishing is a true no-op.
-    fn emit_terminal_snapshot(&mut self) -> Option<GgmlAsrStreamingTranscriptUpdate> {
-        let text = self.revisions.last_text.clone()?;
-        self.revisions.emit(&self.buffer, &text, true)
+    fn settle_audio_prefixes(
+        &mut self,
+    ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
+        if !self.partial_results || self.revisions.final_emitted {
+            return Ok(Vec::new());
+        }
+        let mut updates = Vec::new();
+        while let Some(cut) = self.commit_scan.next_cut(self.buffer.samples()) {
+            // Do not retire audio the resident executor would have clipped
+            // off the beginning of a too-long prefix. The existing terminal
+            // handling of a stream beyond its invocation envelope is separate.
+            if (cut / SAMPLES_PER_MS_16KHZ) as u64 > self.window_ms {
+                break;
+            }
+            if self.minimum_encodable_samples.is_some_and(|min| cut < min) {
+                continue;
+            }
+            let audio = self.buffer.prepared_audio_prefix(cut);
+            let prompt = self.partial_prompt_tail();
+            let started = Instant::now();
+            let text = (self.transcribe)(&audio, prompt.as_deref(), StreamingDecodeKind::Final)?
+                .transcription
+                .text;
+            // This decode substitutes for a display refresh at this poll;
+            // its cost never feeds the acoustic scan or changes any cut.
+            self.cadence.record_decode(
+                self.buffer.end_ms().unwrap_or(0),
+                started.elapsed().as_millis() as u64,
+            );
+            let start_ms = self.buffer.start_ms().unwrap_or(0);
+            let end_ms = start_ms + (cut / SAMPLES_PER_MS_16KHZ) as u64;
+            if let Some(update) = self.emit_segment_final(text.trim(), start_ms, end_ms) {
+                updates.push(update);
+                self.buffer.drain_before(end_ms);
+                self.finalize_reuse = None;
+                self.commit_scan = CommitPauseScan::default();
+            }
+        }
+        Ok(updates)
     }
 }
 
@@ -899,7 +814,24 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
     fn poll_updates(
         &mut self,
     ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
-        self.decode_partial_if_due()
+        self.poll_with_elapsed_ms(|started| started.elapsed().as_millis() as u64)
+    }
+
+    fn settle_segments(
+        &mut self,
+    ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
+        self.settle_audio_prefixes()
+    }
+
+    fn flush_updates(
+        &mut self,
+    ) -> Result<Vec<GgmlAsrStreamingTranscriptUpdate>, GgmlAsrExecutionError> {
+        self.finish_updates()
+    }
+
+    fn promote_pending_partial(&self) -> bool {
+        // An empty final cannot be replaced with an arbitrary prior snapshot.
+        false
     }
 
     fn finish_updates(
@@ -908,29 +840,11 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
         if self.revisions.final_emitted {
             return Ok(Vec::new());
         }
-        // Nothing left to decode: whatever was already
-        // committed/finalized earlier in the utterance stands, and (per the
-        // buffer/last_text invariant maintained by `decode_and_commit_window`
-        // and `reset_current_utterance`) an empty buffer only ever coincides
-        // with `last_text` already being `None`, so this is a true no-op.
-        // Routed through the same terminal-snapshot helper as the sub-floor
-        // case below rather than duplicated, so both short circuits finish
-        // identically instead of via two copies of the same logic.
-        if self.buffer.is_empty() {
-            return Ok(self.emit_terminal_snapshot().into_iter().collect());
-        }
-        // A trailing window shorter than the encoder's receptive field is
-        // normal usage (e.g. a very brief press-to-talk that never crossed
-        // the first-partial floor, so no partial ever ran either) -- but it
-        // can also happen later in a longer utterance, e.g. right after a
-        // sentence cut drains the buffer down to a short trailing remainder.
-        // Either way, finish cleanly with no additional decode attempt (the
-        // encoder cannot turn this tail into output), but do not silently
-        // drop text the client has already seen as a PARTIAL: promote the
-        // last shown text (if any) to a terminal FINAL snapshot instead of
-        // leaving the client holding an un-finalized PARTIAL forever.
-        if self.buffer_below_minimum_encodable_samples() {
-            return Ok(self.emit_terminal_snapshot().into_iter().collect());
+        // In production a fixed encoder floor prevents both partial and final
+        // decodes below it. Draining a prefix also clears its display text.
+        if self.buffer.is_empty() || self.buffer_below_minimum_encodable_samples() {
+            self.revisions.final_emitted = true;
+            return Ok(Vec::new());
         }
         // The FINAL decodes whatever audio remains in the buffer — i.e. the current
         // (still-uncut) trailing segment, since earlier sentences were already
@@ -950,25 +864,14 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
                 .trim()
                 .to_string(),
         };
-        // The drain safety margin (plus the proportional cut's acoustic
-        // slack) leaves a sliver of the last committed sentence's audio in
-        // the buffer, so this decode can re-hear its tail. Partials strip
-        // that re-heard overlap in `decode_and_commit_window`; the FINAL must
-        // strip it the same way, or a finalize/split right after a sentence
-        // cut duplicates the committed tail into the next segment.
-        let text = trim_committed_overlap(
-            &self.prompt_context,
-            raw_text.trim(),
-            MAX_COMMITTED_OVERLAP_TRIM_CHARS,
-        )
-        .to_string();
-        Ok(self
-            .revisions
-            .emit(&self.buffer, &text, true)
-            .into_iter()
-            .collect())
+        let update = self.revisions.emit(&self.buffer, &raw_text, true);
+        self.revisions.final_emitted = true;
+        Ok(update.into_iter().collect())
     }
 }
+
+#[cfg(test)]
+mod pause_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1337,61 +1240,6 @@ mod tests {
         assert_eq!(text_of(&final_[0]), ("final text", 10, true));
     }
 
-    #[test]
-    fn finish_after_sentence_cut_trims_reheard_committed_tail() {
-        // A sentence cut finalizes "第一句结束。" and drains its audio up to
-        // the safety margin; the terminal FINAL (VAD finalize or a
-        // speaker-change/max-utterance split) then re-decodes the remaining
-        // buffer, which re-hears the committed tail. The FINAL must strip the
-        // re-heard overlap exactly like partial decodes do, or the committed
-        // tail is duplicated into the next caption segment.
-        let texts = Arc::new(Mutex::new(VecDeque::from([
-            // First partial decode: full window, sentence settles and is cut.
-            "第一句结束。后续继续说话中",
-            // Terminal decode of the drained buffer: re-hears the committed tail.
-            "结束。后续继续说话中",
-        ])));
-        let texts_for_decode = Arc::clone(&texts);
-        let mut driver = IncrementalStreamingTranscriptDriver::new(
-            "token-incremental-test-executor",
-            crate::QWEN3_ASR_GGML_ADAPTER_ID,
-            "utt_trim_final",
-            "seg_trim_final",
-            0,
-            Box::new(move |_audio, _prompt, _kind| {
-                let text = texts_for_decode
-                    .lock()
-                    .expect("script mutex poisoned")
-                    .pop_front()
-                    .unwrap_or("");
-                decode_ok(text_only_transcription(text))
-            }),
-        )
-        .with_partial_window_ms(30_000);
-
-        // 6 s of audio so the sentence end lands inside the stable region.
-        for i in 0..300u64 {
-            driver.push_audio(frame(i, i * 20)).unwrap();
-        }
-        let updates = driver.poll_updates().unwrap();
-        let finals: Vec<_> = updates
-            .iter()
-            .map(text_of)
-            .filter(|(_, _, is_final)| *is_final)
-            .collect();
-        assert_eq!(finals.len(), 1, "sentence cut should finalize one segment");
-        assert_eq!(finals[0].0, "第一句结束。");
-
-        let terminal = driver.finish_updates().unwrap();
-        assert_eq!(terminal.len(), 1);
-        let (text, _, is_final) = text_of(&terminal[0]);
-        assert!(is_final);
-        assert_eq!(
-            text, "后续继续说话中",
-            "terminal FINAL must not re-emit the committed sentence tail"
-        );
-    }
-
     /// A windowed driver whose decode counts calls, so a test can prove the
     /// terminal finalize reused a cached whole-buffer PARTIAL instead of
     /// re-decoding. The returned text encodes the absolute window like
@@ -1489,42 +1337,6 @@ mod tests {
         assert_eq!(text_of(&reused[0]).0, text_of(&redecoded[0]).0);
     }
 
-    #[test]
-    fn trim_committed_overlap_strips_reheard_segment_tail() {
-        // The drain margin makes the next decode re-hear the end of the
-        // committed sentence; its decoded head duplicates that tail.
-        assert_eq!(
-            trim_committed_overlap(
-                "可能在张总眼里，这是一种真情实感吧。",
-                "实感吧。但在我眼里看",
-                12
-            ),
-            "但在我眼里看"
-        );
-        // No overlap: text unchanged.
-        assert_eq!(
-            trim_committed_overlap("前一句。", "完全无关的下一句", 12),
-            "完全无关的下一句"
-        );
-        // The cap bounds how much can be stripped: a long head match only
-        // loses up to `max_chars`, so a genuinely repeated phrase cannot be
-        // eaten wholesale.
-        let committed = "重复重复重复重复重复重复重复";
-        let text = "重复重复重复重复重复重复重复后续";
-        assert_eq!(
-            trim_committed_overlap(committed, text, 4),
-            "重复重复重复重复重复后续"
-        );
-        // Empty committed context is a no-op.
-        assert_eq!(trim_committed_overlap("", "你好", 12), "你好");
-        // Terminal punctuation on the committed tail must not defeat the
-        // match (measured case: '…预料之中啊。' then re-heard '的预料之中啊！').
-        assert_eq!(
-            trim_committed_overlap("确实是在我的预料之中啊。", "的预料之中啊！后续内容", 12),
-            "后续内容"
-        );
-    }
-
     // --- minimum-encodable-samples short-tail guard -------------------------
     //
     // Regression coverage for the dolphin idle_unload crash: a streaming FINAL
@@ -1605,49 +1417,6 @@ mod tests {
     }
 
     #[test]
-    fn finish_promotes_the_last_shown_partial_to_a_terminal_final_below_the_floor() {
-        // Regression test: a sub-floor finish must not silently drop text the
-        // client has already seen as a PARTIAL. Commit a normal windowed
-        // partial decode (so `last_text` holds real, already-surfaced text),
-        // then finish while the buffer sits below the minimum-encodable-
-        // samples floor (e.g. capture stopped just after the last partial,
-        // or a sentence cut drained the trailing remainder below the floor).
-        // The FINAL must still land -- carrying the last known text, with no
-        // new decode attempt -- instead of being swallowed.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let mut driver = counting_windowed_driver(30_000, Arc::clone(&calls));
-
-        for i in 1..=4 {
-            driver.push_audio(vframe(i, (i - 1) * 20)).unwrap();
-        }
-        // No floor yet, so this partial decodes normally and populates
-        // `last_text` -- modelling the real trigger (a sentence cut, or the
-        // capture simply stopping) that leaves the trailing buffer short
-        // enough to fall under the family's floor by the time finish runs.
-        let partial = driver.poll_updates().unwrap();
-        assert_eq!(text_of(&partial[0]).0, "w0 w1 w2 w3");
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-        // Now impose a floor above the current buffer, so finish hits the
-        // sub-floor short circuit under test.
-        driver.minimum_encodable_samples = Some(driver.buffer.sample_count() + 1);
-
-        let final_ = driver.finish_updates().unwrap();
-        assert_eq!(
-            final_.len(),
-            1,
-            "the last shown partial must be promoted to a terminal FINAL, not dropped"
-        );
-        assert_eq!(text_of(&final_[0]), ("w0 w1 w2 w3", 1, true));
-        assert!(driver.revisions.final_emitted);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "the sub-floor finish must not attempt a new decode"
-        );
-    }
-
-    #[test]
     fn finish_below_the_floor_with_nothing_ever_shown_stays_a_true_no_op() {
         // The empty-buffer and sub-floor short circuits share the same
         // terminal-snapshot helper; when nothing was ever shown (`last_text`
@@ -1661,7 +1430,7 @@ mod tests {
 
         let final_ = driver.finish_updates().unwrap();
         assert!(final_.is_empty());
-        assert!(!driver.revisions.final_emitted);
+        assert!(driver.revisions.final_emitted);
     }
 
     #[test]
@@ -1669,9 +1438,7 @@ mod tests {
         // Pinning the current (correct) contract: once a PARTIAL has been
         // shown, a later poll tick whose buffer sits below the floor must
         // stay a pure no-op -- it must not re-emit, promote to FINAL, or
-        // clear `last_text`. Only `finish_updates` promotes a pending
-        // snapshot to a terminal FINAL (the fix above); `poll_updates` has
-        // no terminal concept and the utterance is still ongoing, so the
+        // clear `last_text`. The utterance is still ongoing, so the
         // already-shown partial simply stands until either more audio lifts
         // the buffer back over the floor or the utterance finishes.
         let calls = Arc::new(AtomicUsize::new(0));
