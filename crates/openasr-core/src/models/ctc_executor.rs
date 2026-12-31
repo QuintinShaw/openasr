@@ -62,13 +62,8 @@ where
     let stages = S::from_view(request)?;
     let [encoder, decoder] = stages.graph_configs();
     let resolved = request.resolved_runtime;
-    let cpu = if request.request_options.phrase_bias.is_some()
-        || crate::models::native_execution_services::selection_evidence_requested()
-    {
-        None
-    } else {
-        SessionRequest::cpu_stages(resolved.backend(), encoder, decoder, resolved.reuse_mode())
-    };
+    let cpu =
+        SessionRequest::cpu_stages(resolved.backend(), encoder, decoder, resolved.reuse_mode());
     let encode_context = Arc::clone(&request.execution_context);
     let decode_context = Arc::clone(&request.execution_context);
     executor.execute(
