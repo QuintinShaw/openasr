@@ -527,7 +527,15 @@ pub(crate) const GGUF_TYPE_STRING: c_int = 8;
 pub(crate) const GGUF_TYPE_ARRAY: c_int = 9;
 pub(crate) const GGUF_TYPE_UINT64: c_int = 10;
 
+pub(super) const GGML_LOG_LEVEL_WARN: c_int = 3;
+pub(super) const GGML_LOG_LEVEL_ERROR: c_int = 4;
+pub(super) const GGML_LOG_LEVEL_CONT: c_int = 5;
+
 unsafe extern "C" {
+    pub(super) fn ggml_log_set(
+        callback: unsafe extern "C" fn(c_int, *const c_char, *mut c_void),
+        data: *mut c_void,
+    );
     pub(crate) fn ggml_backend_name(backend: GgmlBackendRaw) -> *const c_char;
     pub(crate) fn ggml_backend_free(backend: GgmlBackendRaw);
     pub(crate) fn ggml_backend_free_status(backend: GgmlBackendRaw) -> c_int;

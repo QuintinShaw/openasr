@@ -153,7 +153,7 @@ pub(crate) fn automatic_pull_license_refusal(resolved: &ResolvedCatalogPull) -> 
     }
 }
 
-pub(crate) fn list_installed(json: bool, services: &Arc<NativeExecutionServices>) -> Result<()> {
+pub(crate) fn list_installed(json: bool) -> Result<()> {
     let home = openasr_home()?;
     let packs = list_installed_packs(&home)?;
     if json {
@@ -186,7 +186,7 @@ pub(crate) fn list_installed(json: bool, services: &Arc<NativeExecutionServices>
     }
     if packs.is_empty() {
         println!("No models installed.");
-        crate::recommend_cli::show_first_choice(services);
+        println!("Use openasr recommend to compare models.");
         return Ok(());
     }
     for pack in packs {

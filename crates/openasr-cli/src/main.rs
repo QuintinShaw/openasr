@@ -211,6 +211,7 @@ fn prepare_cli_user_data(show_legacy_notices: bool) -> Result<()> {
 }
 
 async fn run() -> Result<()> {
+    openasr_core::ggml_runtime::configure_cli_logging();
     if let Some(result) = openasr_core::backend_distribution::maybe_run_local_check_child(
         native_segment_cli::configure_native_cpu_inference_threads,
     ) {
@@ -389,7 +390,7 @@ async fn run() -> Result<()> {
         Command::Archive(_) | Command::Skill { .. } => {
             unreachable!("handled before runtime initialization")
         }
-        Command::List { json } => pull_cli::list_installed(json, &native_execution_services),
+        Command::List { json } => pull_cli::list_installed(json),
         Command::Recommend(options) => tokio::task::spawn_blocking(move || {
             recommend_cli::run(&native_execution_services, options)
         })

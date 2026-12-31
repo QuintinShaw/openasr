@@ -351,8 +351,7 @@ pub enum CatalogModelKind {
     /// introducing a new model kind). `#[serde(other)]` routes any
     /// unrecognized wire string here instead of failing the whole catalog
     /// parse; a model in this state is dropped from the loaded catalog by
-    /// [`filter_forward_compatible_catalog`] (hidden, not rejected) with a
-    /// one-line diagnostic -- see `docs/RELEASING.md#catalog-compatibility`.
+    /// [`filter_forward_compatible_catalog`] (hidden, not rejected); see `docs/RELEASING.md#catalog-compatibility`.
     #[serde(other)]
     Unknown,
 }
@@ -2114,12 +2113,7 @@ pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog,
             catalog_source: source.to_string(),
             source_error,
         })?;
-    for note in filter_forward_compatible_catalog(&mut catalog) {
-        // Library consumers may have no stderr or a launcher-owned pipe whose
-        // reader has closed. A compatibility note must not turn an otherwise
-        // valid catalog load into a panic, including during GUI startup.
-        let _ = writeln!(std::io::stderr().lock(), "openasr: {note}");
-    }
+    filter_forward_compatible_catalog(&mut catalog);
     validate_model_catalog(&catalog, source)?;
     Ok(catalog)
 }
@@ -2133,85 +2127,25 @@ pub fn parse_model_catalog(contents: &str, source: &str) -> Result<ModelCatalog,
 /// can gate what a client is allowed to show/download/stage, so "hide" (not
 /// "show with a guessed value") is the only safe degrade.
 ///
-/// Returns human-readable notes for the caller to log. ABI schema mismatches
-/// are counted in one summary per load, rather than one line per historical pack;
-/// never panics. Deliberately does NOT touch `languages` -- a plain
-/// `Vec<String>`, any code (including one this build has no curated label
-/// for) is always tolerated and displayed as-is, no filtering needed. See
-/// `docs/RELEASING.md#catalog-compatibility`.
-fn filter_forward_compatible_catalog(catalog: &mut ModelCatalog) -> Vec<String> {
-    let mut notes = Vec::new();
-    let mut incompatible_abi_counts = BTreeMap::<u32, usize>::new();
+/// Never filter languages: unknown recognition codes are displayed as-is.
+fn filter_forward_compatible_catalog(catalog: &mut ModelCatalog) {
     catalog.models.retain(|model| {
-        if model.kind == CatalogModelKind::Unknown {
-            notes.push(format!(
-                "catalog: hiding model '{}': unrecognized kind (needs a newer OpenASR build)",
-                model.id
-            ));
-            return false;
-        }
-        if model.license_class == LicenseClass::Unknown {
-            notes.push(format!(
-                "catalog: hiding model '{}': unrecognized license_class (needs a newer OpenASR build)",
-                model.id
-            ));
-            return false;
-        }
-        if let Some(capability) = &model.capability
-            && capability.role == CatalogCapabilityRole::Unknown
-        {
-            notes.push(format!(
-                "catalog: hiding model '{}': unrecognized capability role (needs a newer OpenASR build)",
-                model.id
-            ));
-            return false;
-        }
-        true
+        model.kind != CatalogModelKind::Unknown
+            && model.license_class != LicenseClass::Unknown
+            && model
+                .capability
+                .as_ref()
+                .is_none_or(|capability| capability.role != CatalogCapabilityRole::Unknown)
     });
     catalog.backends.retain(|backend| {
-        if backend.vendor == CatalogBackendVendor::Unknown {
-            notes.push(format!(
-                "catalog: hiding backend '{}': unrecognized vendor (needs a newer OpenASR build)",
-                backend.id
-            ));
-            return false;
-        }
-        if backend.activation.state == CatalogBackendActivationState::Unknown {
-            notes.push(format!(
-                "catalog: hiding backend '{}': unrecognized activation state (needs a newer OpenASR build)",
-                backend.id
-            ));
-            return false;
-        }
-        if backend.host_abi.schema_version != BACKEND_HOST_ABI_SCHEMA_VERSION {
-            *incompatible_abi_counts.entry(backend.host_abi.schema_version).or_default() += 1;
-            return false;
-        }
-        if backend
-            .files
-            .iter()
-            .any(|file| file.role == CatalogBackendFileRole::Unknown)
-        {
-            notes.push(format!(
-                "catalog: hiding backend '{}': unrecognized file role (needs a newer OpenASR build)",
-                backend.id
-            ));
-            return false;
-        }
-        true
+        backend.vendor != CatalogBackendVendor::Unknown
+            && backend.activation.state != CatalogBackendActivationState::Unknown
+            && backend.host_abi.schema_version == BACKEND_HOST_ABI_SCHEMA_VERSION
+            && backend
+                .files
+                .iter()
+                .all(|file| file.role != CatalogBackendFileRole::Unknown)
     });
-    if !incompatible_abi_counts.is_empty() {
-        let count: usize = incompatible_abi_counts.values().sum();
-        let schemas = incompatible_abi_counts
-            .iter()
-            .map(|(schema, count)| format!("{schema}: {count}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        notes.push(format!(
-            "catalog: hiding {count} backend packs with unsupported host ABI schemas ({schemas}); this build supports {BACKEND_HOST_ABI_SCHEMA_VERSION}"
-        ));
-    }
-    notes
 }
 
 pub fn resolve_catalog_pull(

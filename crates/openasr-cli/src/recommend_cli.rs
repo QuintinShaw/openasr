@@ -556,10 +556,11 @@ pub(crate) fn show_bootstrap_cost(
     }
 }
 
-pub(crate) fn show_first_choice(services: &Arc<NativeExecutionServices>) {
-    if run(services, Options::default()).is_err() {
-        println!("Use openasr recommend to check device and model compatibility.");
+fn saved_calibration_key(home: &Path, devices: &[EnumeratedComputeDevice]) -> Option<String> {
+    if !home.join("calibration").is_dir() {
+        return None;
     }
+    profile::fingerprint(devices).ok()
 }
 
 fn rank_candidates<'a>(
@@ -666,12 +667,7 @@ pub(crate) fn run(services: &Arc<NativeExecutionServices>, args: Options) -> Res
     } else {
         // Reference-only recommendations still work without a stable
         // fingerprint. Never consult local measurements in that case.
-        let key = if home.join("calibration").is_dir() {
-            profile::fingerprint(&devices).ok()
-        } else {
-            None
-        };
-        (key, None)
+        (saved_calibration_key(&home, &devices), None)
     };
     let mut forecast = forecast::Forecast::load();
     let mut samples = std::collections::HashMap::new();

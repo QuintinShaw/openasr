@@ -42,7 +42,7 @@ that floor: warn, report degradation and never lower the floor. Check
 
 Ignore additive business fields and preserve unknown language codes. Hide only
 entries with unknown model kind, license class, capability role, backend vendor,
-file role or activation state, or unsupported host ABI schemas. Summarize hidden ABI counts by schema. Unknown
+file role or activation state, or unsupported host ABI schemas. Do not print compatibility filtering details on stderr. Unknown
 speaker/timestamp sources require external processing, not native support.
 Filtering follows deserialization: mixed signed catalogs for v0.2.4–v0.2.10
 must retain `ggml_revision` and `ggml_headers_sha256` on schema 4 entries.

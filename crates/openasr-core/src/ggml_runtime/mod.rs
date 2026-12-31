@@ -6,6 +6,8 @@ pub(crate) mod backend_memory_admission;
 mod cpu_graph;
 mod decode_conformance;
 mod env_flags;
+mod logging;
+pub use logging::configure_cli_logging;
 mod execution_telemetry;
 pub(crate) mod ffi;
 mod gguf_c_parser_sandbox;
