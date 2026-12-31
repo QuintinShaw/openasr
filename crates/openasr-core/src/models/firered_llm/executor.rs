@@ -563,8 +563,10 @@ fn run_firered_llm_decode_with_runtime(
         audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
     };
     let mut step_executor = decoder
-        .greedy_steps(prompt_input, kv_capacity, Arc::clone(&control))
-        .map_err(|reason| FireRedLlmExecutorError::DecoderFailed { reason })?;
+        .serial_session(prompt_input, kv_capacity, &control)
+        .map_err(|error| FireRedLlmExecutorError::DecoderFailed {
+            reason: error.to_string(),
+        })?;
     let decode_result = run_builtin_seq2seq_decode_policy(
         FIRERED_LLM_DECODE_POLICY_ID,
         &config,

@@ -1,42 +1,14 @@
-//! The Qwen2-parameterized decoder-only LLM stage: loads the LoRA-merged
-//! Qwen2-7B-Instruct decoder's projections (`llm.blk.N.*`, has attention
-//! bias, no QK-norm -- see `tensor_names`' module doc) through
-//! `crate::nn::causal_lm::load_qwen_family_llm_layer_attention_projection_generic` (T3's
-//! shared, family-agnostic loader) and drives them through
-//! `crate::nn::causal_lm::Qwen3AsrLlmWholeDecoderGraphExecutor` (T3's shared whole-decoder
-//! ggml graph executor, also family-agnostic once QK-norm/bias are
-//! parameterized) for prefill + single-token decode, seeding/growing the
-//! host-side per-layer GQA KV cache (`crate::nn::causal_lm::Qwen3AsrLayerKvCacheState`,
-//! dimension-driven, not Qwen2/3-specific) exactly the way
-//! `qwen::ggml_executor`'s own prefill/decode loop does.
-//!
-//! Deliberately does NOT replicate qwen's HIP/discrete-GPU prefill-chunk
-//! tuning (`nn::causal_lm`'s `safe_*_prefill_chunk_size_for`): that
-//! exists to squeeze ROCm/CUDA prefill latency for a shipped, GPU-tuned
-//! family, and FireRedASR2-LLM's stage-4 goal is a correct, single-shot
-//! CPU/Metal transcription path (the upstream 40s hard cap keeps prompts
-//! short -- well under any chunking threshold), so prefill always runs the
-//! plain per-chunk path here.
-//!
-//! Single-token decode, however, DOES go through
-//! `Qwen3AsrLlmWholeDecoderGraphExecutor::run_step_auto`, which transparently
-//! reuses the persistent decode graph on the Metal/single-GPU lane: an 8B,
-//! 28-layer decoder rebuilding its whole graph every token makes host graph
-//! construction (CPU-bound) dominate over Metal compute, starving the GPU
-//! (low utilization, one CPU core pegged). That is a generic property of any
-//! large LLM-decoder-stage family driving this shared executor, not a
-//! qwen-specific GPU tuning knob, so it is on by default here exactly as it
-//! is for qwen (see `run_step_auto`'s doc comment for the CPU-vs-GPU
-//! eligibility rule).
+//! Qwen2 decoder binding for FireRedASR2-LLM. The admitted lane and shared
+//! serial session own attention, prefill and incremental decode.
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
 use crate::nn::causal_lm::audio_decoder::{
-    AudioDecoderError, AudioDecoderMetadata, LegacyAudioDecoderMetadata, QwenAudioDecoder,
+    AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
 };
 use crate::nn::causal_lm::{
-    QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
-    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
-    load_qwen_decoder_tail_from_contract, quoted_qwen_decoder_system_memory_bytes,
+    QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
+    compile_qwen_whole_decoder_graph_from_prepared_plan, load_qwen_decoder_tail_from_contract,
+    quoted_qwen_decoder_system_memory_bytes,
 };
 
 #[cfg(test)]
@@ -82,14 +54,6 @@ impl AudioDecoderMetadata for FireRedLlmDecoderMetadata {
 
     fn rope_theta(&self) -> f32 {
         FIRERED_LLM_ROPE_THETA
-    }
-}
-
-impl LegacyAudioDecoderMetadata for FireRedLlmDecoderMetadata {
-    const HOST_KV_LABEL: &'static str = "firered-llm.decoder.self-kv.host";
-
-    fn geometry(&self) -> QwenDecoderContractGeometry {
-        super::runtime_contract::firered_llm_qwen_decoder_geometry(self)
     }
 }
 
