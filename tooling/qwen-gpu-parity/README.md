@@ -3,7 +3,7 @@
 A raw troubleshooting diagnostic for the qwen3-asr decoder on discrete GPUs.
 
 > This tool is not a release gate. It consumes runner-local activation state
-> and caller-provided labels, and its `*.diagnostic.*` output is not accepted by
+> and caller-provided expectations, and its `*.diagnostic.*` output is not accepted by
 > `gpu_correctness_gate.py`. Only the exact target/backend-bound common matrix
 > and strict receipts can qualify an artifact.
 
@@ -33,10 +33,11 @@ producer and final gate may prove a concrete execution cell safe to activate.
 ## What it does
 
 For each configured audio path the script compares CPU reference output with an
-explicitly selected GPU provider/device. Its cold/reuse labels are separate
-`openasr.exe` processes, and its `openasr.seq2seq-debug-trace.v1` header uses
-caller-supplied provider/device labels. Missing GPU, fixture, pack, or debug
-trace is a hard diagnostic failure; there is no CPU-only success path.
+explicitly selected GPU provider/device. Cold and reuse run in separate
+`openasr.exe` processes. `bench-receipt` writes each trace, and the script
+checks its header's observed provider, device, and graph mode against the
+expected ones. Missing GPU, fixture, pack, or trace is a hard diagnostic
+failure; there is no CPU-only success path.
 
 Consequently, this script does not prove same-process graph reuse, native
 provider placement, runtime graph lifecycle, complete logits, or artifact
