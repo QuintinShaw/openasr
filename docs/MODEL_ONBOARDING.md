@@ -446,7 +446,11 @@ re-derive state that never changes between requests against the same pack — th
 is what mimo-asr did before its `MimoAsrPreparedRuntime` cache, and what granite
 did before it was caught.
 
-Follow [Granite Speech's CPU session](../crates/openasr-core/src/models/granite_speech/cpu_session.rs).
+For snapshot CTC, follow [SenseVoice and Dolphin's shared executor](../crates/openasr-core/src/models/ctc_executor.rs).
+Implement the family frontend, encoder, and decode stages. `ModelExecutor`
+owns admission, cancellation, and thread-affine graphs. Only sealed installed
+generations can return to an idle pool. Keep this path separate from
+frame-synchronous streaming with cross-chunk acoustic state.
 Use the injected `NativeExecutionServices` and `SealedModelCache` for immutable
 `LoadedModel` state. Key reuse by verified pack content, representation and
 execution lane, never a bare path. Keep mutable state on the owner thread

@@ -19,15 +19,13 @@
 // The prompt builder + tag-shadow flag are consumed by the SenseVoice executor
 // and are also unit-tested here so prompt/tag shaping stays covered without
 // requiring a weight-bearing fixture.
-#![allow(dead_code)]
 
 use crate::models::language::normalize_language;
 
 /// Fixed query-embedding indices SenseVoice prepends between the language slot
 /// and the textnorm slot (the `<event>` and `<emotion>` query tokens). These are
 /// not request-selectable; they drive the emotion/event tag prefix the decoder
-/// emits (kept shadowed from the public capability surface -- see
-/// [`SenseVoiceTagShadow`]).
+/// emits (kept shadowed from the public capability surface -- not exposed).
 pub(crate) const EVENT_QUERY_EMBED_INDEX: usize = 1;
 pub(crate) const EMOTION_QUERY_EMBED_INDEX: usize = 2;
 
@@ -126,26 +124,6 @@ pub(crate) fn build_sensevoice_prompt(
     })
 }
 
-/// Controls whether SenseVoice's emotion/event prefix tags are surfaced on the
-/// public capability surface. They are parsed into structured fields internally
-/// but kept **shadowed** (unexposed) for now -- mirroring the repo's other
-/// "capability shadow" flags -- until the emotion/event product surface is
-/// designed. Default is `Shadowed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum SenseVoiceTagShadow {
-    /// Emotion/event tags parsed but not exposed on the result (current default).
-    #[default]
-    Shadowed,
-    /// Emotion/event tags surfaced (reserved for a future opt-in product path).
-    Exposed,
-}
-
-impl SenseVoiceTagShadow {
-    pub(crate) fn exposes_emotion_event(self) -> bool {
-        matches!(self, Self::Exposed)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,11 +199,5 @@ mod tests {
             sensevoice_language_embed_index(SENSEVOICE_DEFAULT_LANGUAGE_CODE),
             Some(0)
         );
-    }
-
-    #[test]
-    fn emotion_event_tags_are_shadowed_by_default() {
-        assert!(!SenseVoiceTagShadow::default().exposes_emotion_event());
-        assert!(SenseVoiceTagShadow::Exposed.exposes_emotion_event());
     }
 }

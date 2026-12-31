@@ -20,8 +20,6 @@
 //! element counts -- not stored dims -- which is invariant to the
 //! quantized-orientation reversal and matches exactly what the loader enforces.
 
-#![allow(dead_code)]
-
 use thiserror::Error;
 
 use crate::GgufTensorIndex;
@@ -79,9 +77,7 @@ pub(crate) const DOLPHIN_DECODER_POS_TABLE_TENSOR: &str = "decoder.embed.1.pe";
 
 /// Source of a pack's baked position-table tensor sizes, abstracted so the
 /// runtime contract can resolve `max_ctx` from either a `GgufTensorIndex`
-/// (cheap shape-only probe, used at install-gate time before any weight is
-/// loaded) or already-loaded [`DolphinRuntimeWeights`](super::executor::DolphinRuntimeWeights)
-/// (the serving path, which has already paid to dequantize the tensor).
+/// (the shape-only probe used at admission and execution) or a fixture.
 pub(crate) trait DolphinPositionTableSource {
     /// Total element count of the named tensor if the pack bakes it, else
     /// `None`.

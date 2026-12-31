@@ -19,7 +19,6 @@
 
 // The tag parser and re-exports are consumed by the SenseVoice executor and are
 // also unit-tested here so tag shaping stays covered independently of fixtures.
-#![allow(dead_code)]
 
 use crate::nn::sanm_support;
 
@@ -38,13 +37,11 @@ pub use package_import::{
 };
 
 #[allow(unused_imports)]
-pub(crate) use language::{
-    SenseVoicePrompt, SenseVoicePromptError, SenseVoiceTagShadow, build_sensevoice_prompt,
-};
+pub(crate) use language::{SenseVoicePrompt, SenseVoicePromptError, build_sensevoice_prompt};
 
 /// Structured tags SenseVoice emits as a `<|...|>` prefix before the transcript,
 /// e.g. `<|zh|><|EMO_UNKNOWN|><|Speech|><|woitn|>大家好`. Emotion and event are
-/// kept **shadowed** (parsed but unexposed) per [`SenseVoiceTagShadow`].
+/// kept **shadowed** (parsed but unexposed).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SenseVoiceStructuredTags {
     /// Detected language tag content (e.g. `zh`), if a leading language tag was

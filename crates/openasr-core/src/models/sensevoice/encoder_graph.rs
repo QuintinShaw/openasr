@@ -7,8 +7,6 @@
 //! owns the weight residency (arena norms/biases/FSMN kernels + zero-copy bound
 //! quantized linears, the parakeet pattern) and the stage sequencing.
 
-#![allow(dead_code)]
-
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
     GgmlCpuGraphRunner, GgmlCpuTensor, GgmlGraphShapeKey, GgmlLoadedTensor,
@@ -191,7 +189,7 @@ pub(crate) struct SenseVoiceEncoderGraph {
     runner: GgmlCpuGraphRunner,
     // `loaded_weights` owns the mmap-backed buffer the `Loaded` slots alias
     // (drop-order note mirrors parakeet/cohere/qwen).
-    loaded_weights: Option<GgmlLoadedWeightContext>,
+    _loaded_weights: Option<GgmlLoadedWeightContext>,
     arena: GgmlStaticTensorArena,
     enc_layers: Vec<LayerArena>,
     tp_layers: Vec<LayerArena>,
@@ -340,7 +338,7 @@ impl SenseVoiceEncoderGraph {
             same_shape: GgmlSameShapePersistentGraph::default(),
             reuse_tensors: None,
             runner,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             arena,
             enc_layers: enc_handles,
             tp_layers: tp_handles,
@@ -354,62 +352,6 @@ impl SenseVoiceEncoderGraph {
             prompt_embedding_rows,
             positional_inv_timescales: positional_inv_timescales_t,
         })
-    }
-
-    pub(crate) fn backend(&self) -> crate::ggml_runtime::GgmlCpuGraphBackend {
-        self.runner.backend_kind()
-    }
-
-    #[cfg(test)]
-    fn encode(
-        &mut self,
-        input: &super::sanm_support::input::SanmEncoderInput,
-    ) -> Result<SenseVoiceEncoderOutput, SenseVoiceEncoderError> {
-        let metadata = self.metadata;
-        let frames = input.n_frames;
-        if input.feature_dim != metadata.feature_dim
-            || input.data.len() != frames * metadata.feature_dim
-        {
-            return Err(SenseVoiceEncoderError::Shape {
-                reason: format!(
-                    "encoder input {}x{} does not match feature dim {}",
-                    frames, input.feature_dim, metadata.feature_dim
-                ),
-            });
-        }
-
-        let mut graph = self.runner.start_graph();
-        let input_t = graph
-            .new_tensor_2d_f32(metadata.feature_dim, frames, "sensevoice_input")
-            .map_err(bf("new_input"))?;
-        graph.set_input(input_t).map_err(bf("set_input"))?;
-
-        let logits = compose_sensevoice_encoder_logits(
-            &mut graph,
-            input_t,
-            frames,
-            metadata,
-            &self.arena,
-            &self.enc_layers,
-            &self.tp_layers,
-            self.enc_after_norm_weight,
-            self.enc_after_norm_bias,
-            self.tp_norm_weight,
-            self.tp_norm_bias,
-            self.ctc_head_weight,
-            self.ctc_head_bias,
-            self.use_flash_attention,
-        )?;
-        graph.set_output(logits).map_err(bf("set_output_logits"))?;
-
-        graph
-            .prepare_outputs_for_upload(&[logits])
-            .map_err(bf("prepare_outputs"))?;
-        graph
-            .set_f32_slice(input_t, &input.data, "upload_input")
-            .map_err(bf("upload_input"))?;
-
-        read_sensevoice_encoder_logits(&mut graph, logits, metadata.vocab_size, frames)
     }
 
     /// Build the four prompt rows, input scaling, and sinusoidal position

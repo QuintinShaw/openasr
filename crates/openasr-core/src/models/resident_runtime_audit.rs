@@ -271,7 +271,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "try_allocate_transaction",
     ),
     ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
-    ("models/dolphin/executor.rs", "try_allocate_transaction"),
     ("models/firered_aed/executor.rs", "try_allocate_transaction"),
     ("models/firered_llm/executor.rs", "try_allocate_transaction"),
     ("models/firered_punc/runtime.rs", "try_allocate_transaction"),
@@ -301,7 +300,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/qwen/forced_aligner_runtime.rs",
         "try_allocate_transaction",
     ),
-    ("models/sensevoice/executor.rs", "try_allocate_transaction"),
     ("models/system_memory_owner.rs", "try_allocate"),
     ("models/system_memory_owner.rs", "try_allocate_transaction"),
     (
@@ -448,7 +446,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "models/cohere_v2/weight_owner.rs",
             "CohereV2WeightOwnerActorPool",
         ),
-        ("models/dolphin/executor.rs", "DolphinPreparedRuntimePool"),
         (
             "models/firered_aed/executor.rs",
             "FireRedAedDecoderRuntimePool",
@@ -513,7 +510,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         ),
         ("models/qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimePool"),
         ("models/qwen/ggml_executor.rs", "Qwen3AsrRuntimeOwnerPool"),
-        ("models/sensevoice/executor.rs", "SenseVoiceRuntimePool"),
         (
             "models/whisper/ggml_executor.rs",
             "WhisperDecoderRuntimePool",

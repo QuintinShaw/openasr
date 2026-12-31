@@ -1124,7 +1124,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
             "granite_speech/executor.rs",
             "GraniteSpeechPreparedRuntimeCacheKey",
         ),
-        ("sensevoice/executor.rs", "SenseVoiceRuntimeCacheKey"),
         ("qwen/ggml_executor.rs", "Qwen3AsrDecoderRuntimeCacheKey"),
     ] {
         let source = parse_source(&root.join(relative));
@@ -1171,11 +1170,6 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
             "WhisperLoadedF16WeightMode",
         ],
     );
-    assert_tuple_alias_components(
-        &root.join("dolphin/executor.rs"),
-        "DolphinPreparedRuntimeCacheKey",
-        &["PackContentKey", "ExecutionLaneKey"],
-    );
 
     let forbidden = [
         "GgmlDecodeOutputPlan",
@@ -1200,7 +1194,7 @@ fn families_without_output_plan_keys_keep_plan_invariant_topology() {
     }
 }
 
-fn sensevoice_production_uses_complete_frame_logits_and_resolved_cache_identity() {
+fn sensevoice_production_uses_complete_frame_logits() {
     let root = models_root().join("sensevoice");
     let encoder = std::fs::read_to_string(root.join("encoder_graph.rs"))
         .expect("read SenseVoice encoder graph");
@@ -1217,18 +1211,6 @@ fn sensevoice_production_uses_complete_frame_logits_and_resolved_cache_identity(
 
     let executor =
         std::fs::read_to_string(root.join("executor.rs")).expect("read SenseVoice executor");
-    for required in [
-        "resolved_runtime.output_contract()",
-        "resolved_runtime.output_plan()",
-        "resolved_runtime.reuse_mode()",
-        "GgmlDecodeOutputPlan",
-        "GgmlDecodeReuseMode",
-    ] {
-        assert!(
-            executor.contains(required),
-            "SenseVoice runtime must consume immutable resolved {required}",
-        );
-    }
     for forbidden in [
         "FrameTokenIds",
         "encode_lfr_with_prompt_frame_token_ids",
@@ -1556,7 +1538,7 @@ fn production_source_boundaries() {
     qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain();
     resident_model_actor_keys_exclude_request_capacity();
     families_without_output_plan_keys_keep_plan_invariant_topology();
-    sensevoice_production_uses_complete_frame_logits_and_resolved_cache_identity();
+    sensevoice_production_uses_complete_frame_logits();
     granite_token_embeddings_stay_mapped_and_family_local();
     file_transcription_uses_explicit_inventory_policies();
     shared_decode_topologies_call_their_declared_driver();

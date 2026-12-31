@@ -3,6 +3,7 @@ pub(crate) mod audio_frontend;
 pub(crate) mod aux_pack_registry;
 pub(crate) mod builtin_execution_dispatch;
 pub mod cohere;
+pub(crate) mod ctc_executor;
 pub(crate) mod ctc_greedy_decode;
 pub(crate) mod ctc_prefix_beam;
 pub(crate) mod ctc_streaming_driver;

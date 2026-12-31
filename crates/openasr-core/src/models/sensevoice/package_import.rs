@@ -16,8 +16,6 @@
 //! kernels, the CMVN vectors, and the 16x560 prompt-embedding table stay
 //! f32 (they are not `mul_mat` weights).
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 

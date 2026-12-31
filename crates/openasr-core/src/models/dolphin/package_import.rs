@@ -43,8 +43,6 @@
 //!     importer asserts each advertised code's prefix builds against the vocab),
 //!   * the runtime scalar contract keys the install gate validates.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

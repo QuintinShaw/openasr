@@ -12,8 +12,6 @@
 //! projection reuses the same CPU ggml graph runner as the encoder/decoder so the
 //! head stays fast in debug builds.
 
-#![allow(dead_code)]
-
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -80,16 +78,6 @@ pub(crate) struct DolphinScoredHypothesis {
     pub combined_score: f32,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct DolphinJointDecodeResult {
-    /// Content tokens of the winning (rescored) hypothesis.
-    pub best_token_ids: Vec<u32>,
-    /// CTC greedy content tokens (pre-rescoring), for diagnostics.
-    pub ctc_greedy_token_ids: Vec<u32>,
-    /// The full rescored n-best, ranked by combined score (best first).
-    pub scored_nbest: Vec<DolphinScoredHypothesis>,
-}
-
 /// Run the full CTC/attention joint decode on a single encoder output.
 ///
 /// `encoder_out` is the frame-major `[frames, d_model]` encoder output (d_model
@@ -101,27 +89,6 @@ pub(crate) struct DolphinJointDecodeResult {
 /// there while leaving CTC's `encoder_out` unbiased, mirroring upstream's
 /// `decode()` (which computes `ctc_logprobs` before `apply_deep_biasing` replaces
 /// `encoder_out`).
-pub(crate) fn joint_decode(
-    ctc_head: &mut DolphinCtcHeadRuntime,
-    rescore: &mut DolphinDecoderRescoreRuntime,
-    encoder_out: &[f32],
-    rescoring_encoder_out: &[f32],
-    frames: usize,
-    decode_config: &DolphinJointDecodeConfig,
-    is_canceled: &dyn Fn() -> bool,
-) -> Result<DolphinJointDecodeResult, DolphinJointDecodeError> {
-    joint_decode_with_progress(
-        ctc_head,
-        rescore,
-        encoder_out,
-        rescoring_encoder_out,
-        frames,
-        decode_config,
-        is_canceled,
-        None,
-    )
-}
-
 pub(crate) fn joint_decode_with_progress(
     ctc_head: &mut DolphinCtcHeadRuntime,
     rescore: &mut DolphinDecoderRescoreRuntime,
@@ -131,7 +98,7 @@ pub(crate) fn joint_decode_with_progress(
     decode_config: &DolphinJointDecodeConfig,
     is_canceled: &dyn Fn() -> bool,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
-) -> Result<DolphinJointDecodeResult, DolphinJointDecodeError> {
+) -> Result<Vec<u32>, DolphinJointDecodeError> {
     let decoder_config = *rescore.config();
     let vocab = decoder_config.vocab_size;
     let d_model = decoder_config.d_model;
@@ -158,7 +125,6 @@ pub(crate) fn joint_decode_with_progress(
             reason: format!("blank id {blank} out of vocab range {vocab}"),
         });
     }
-    let ctc_greedy_token_ids = ctc_greedy_search(&ctc.log_probs, frames, vocab, blank);
     let beam = ctc_prefix_beam_search(
         &ctc,
         frames,
@@ -202,11 +168,7 @@ pub(crate) fn joint_decode_with_progress(
             best_token_ids: &best_token_ids,
         });
     }
-    Ok(DolphinJointDecodeResult {
-        best_token_ids,
-        ctc_greedy_token_ids,
-        scored_nbest,
-    })
+    Ok(best_token_ids)
 }
 
 // --- CTC head projection ---------------------------------------------------
@@ -239,9 +201,8 @@ fn dolphin_ctc_head_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphCo
 
 /// Build-once/run-many CTC head runtime: `ctc.ctc_lo` weight + bias resident
 /// in a persistent WEIGHTS-usage arena, one small projection graph per call.
-/// The executor caches this per `(pack, backend)` alongside the encoder and
-/// rescore runtimes (see `executor::DolphinPreparedRuntime`), so warm calls
-/// skip the per-utterance weight re-upload the pre-runtime path paid.
+/// For a sealed source the shared executor retains this alongside the encoder
+/// and attention rescorer, without reuploading weights on each utterance.
 pub(crate) struct DolphinCtcHeadRuntime {
     arena: GgmlStaticTensorArena,
     _loaded: Option<crate::ggml_runtime::GgmlLoadedWeightContext>,
@@ -473,29 +434,6 @@ fn log_softmax_in_place(row: &mut [f32]) {
     for v in row.iter_mut() {
         *v = *v - max - log_sum;
     }
-}
-
-// --- CTC greedy (diagnostics) ----------------------------------------------
-
-/// Best-path CTC collapse: argmax per frame, drop blanks and consecutive repeats.
-fn ctc_greedy_search(log_probs: &[f32], frames: usize, vocab: usize, blank: usize) -> Vec<u32> {
-    let mut out = Vec::new();
-    let mut prev: Option<usize> = None;
-    for t in 0..frames {
-        let row = &log_probs[t * vocab..(t + 1) * vocab];
-        let argmax = row
-            .iter()
-            .enumerate()
-            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &x)| {
-                if x > bv { (i, x) } else { (bi, bv) }
-            })
-            .0;
-        if argmax != blank && Some(argmax) != prev {
-            out.push(argmax as u32);
-        }
-        prev = Some(argmax);
-    }
-    out
 }
 
 // --- CTC prefix beam search ------------------------------------------------
@@ -776,21 +714,6 @@ pub(crate) fn detokenize_char_tokens(token_ids: &[u32], tokens: &[String]) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Two frames, vocab 3 (blank=0). Frame 0 favors token 1, frame 1 favors
-    /// token 2 -> greedy "1 2".
-    #[test]
-    fn ctc_greedy_collapses_blanks_and_repeats() {
-        // rows are already log-domain-ish; magnitude only needs the argmax right.
-        let log_probs = vec![
-            -5.0, -0.1, -3.0, // frame0 -> 1
-            -5.0, -0.1, -3.0, // frame1 -> 1 (repeat, collapsed)
-            -0.1, -5.0, -3.0, // frame2 -> blank
-            -5.0, -3.0, -0.1, // frame3 -> 2
-        ];
-        let out = ctc_greedy_search(&log_probs, 4, 3, 0);
-        assert_eq!(out, vec![1, 2]);
-    }
 
     #[test]
     fn beam_trace_uses_native_ctc_rows_including_repeats_and_blanks() {

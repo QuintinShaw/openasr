@@ -17,7 +17,6 @@
 //! gate, LayerNorm eps 1e-5.
 //!
 //! Only the final encoder output is retained for readback.
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 
@@ -93,30 +92,13 @@ pub(crate) struct DolphinEncoderConfig {
 }
 
 impl DolphinEncoderConfig {
-    pub(crate) fn small_cn() -> Self {
-        Self {
-            d_model: 768,
-            attention_heads: 12,
-            head_dim: 64,
-            ffn_units: 3072,
-            cgmlp_units: 3072,
-            cgmlp_kernel: 31,
-            merge_kernel: 31,
-            num_blocks: 12,
-            feature_dim: 80,
-            max_positions: 5000,
-            layer_norm_epsilon: 1e-5,
-            language_scheme: super::package_import::DolphinLanguageScheme::CnDialect,
-        }
-    }
-
     /// Build the config from the pack's own parsed runtime metadata --
     /// checkpoint-size-agnostic (`small.cn`/base/multilingual all resolve
     /// through this same path). `layer_norm_epsilon` is not a per-checkpoint
     /// metadata key: every observed Dolphin/WeNet checkpoint uses the same
     /// `1e-5` LayerNorm epsilon, so it stays a fixed architecture constant
-    /// like `small_cn()`'s. `language_scheme` comes from the pack's
-    /// `dolphin.language.scheme` metadata (see `executor::run_dolphin_pipeline`),
+    /// as in the reference checkpoint. `language_scheme` comes from the pack's
+    /// `dolphin.language.scheme` metadata,
     /// same signal the decode-prefix builder and frontend already dispatch on.
     pub(crate) fn from_execution_metadata(
         metadata: &super::runtime_contract::DolphinExecutionMetadata,
@@ -142,7 +124,6 @@ impl DolphinEncoderConfig {
 #[derive(Debug, Clone)]
 pub(crate) struct DolphinEncoderOutput {
     pub frames: usize,
-    pub dim: usize,
     /// Frame-major `[frames, dim]` encoder output = `after_norm(block_last)`.
     pub encoder_out: Vec<f32>,
 }
@@ -1216,12 +1197,6 @@ impl DolphinEncoderRuntime {
         })
     }
 
-    /// The largest post-subsample `frames` the resident position table can
-    /// serve (see [`Self::new`]).
-    pub(crate) fn pos_capacity_frames(&self) -> usize {
-        self.pos_capacity_frames
-    }
-
     /// Whether a [`Self::encode`] call over `frames_in` raw feature frames
     /// fits this runtime's resident position table. An input too short for
     /// the subsampling stem reports `true` so `encode` produces its own
@@ -1366,7 +1341,6 @@ impl DolphinEncoderRuntime {
 
         Ok(DolphinEncoderOutput {
             frames,
-            dim: config.d_model,
             encoder_out,
         })
     }
@@ -1378,12 +1352,8 @@ impl DolphinEncoderRuntime {
     }
 }
 
-/// One-shot convenience wrapper over [`DolphinEncoderRuntime`] for callers
-/// that only need a single encode. The production pipeline builds and
-/// caches the runtime directly (see `executor::DolphinPreparedRuntime`)
-/// instead of paying the weight upload per call. The multilingual one-shot
-/// runtime is sized exactly for this call's `frames`, matching the
-/// per-request table the pre-runtime path computed.
+/// One-shot fallback when multilingual audio outgrows the resident position
+/// table. Size the replacement exactly for this call's frame count.
 pub(crate) fn encode(
     config: &DolphinEncoderConfig,
     provider: &dyn DolphinWeightProvider,
@@ -1451,27 +1421,23 @@ mod tests {
     /// receptive field) reached `ggml_conv_2d`/`ggml_im2col`, which asserts
     /// `OH > 0` and `ggml_abort()`s the whole process -- not a catchable Rust
     /// panic. `encode` must reject this before ever building the graph.
+
     #[test]
-    fn encode_rejects_frames_below_subsampling_receptive_field_instead_of_aborting() {
-        let config = DolphinEncoderConfig::small_cn();
-        let feat = config.feature_dim;
-        let frames_in = minimum_subsample_input_frames() - 1;
-        let features = vec![0.0f32; frames_in * feat];
-        // The rejection happens before any weight is looked up, so an empty
-        // provider is enough -- if this regresses to reading weights first,
-        // the test will fail with a `MissingWeight` error instead of `Shape`.
-        let provider: HashMap<String, Vec<f32>> = HashMap::new();
-        let result = encode(
-            &config,
-            &provider,
-            &features,
-            frames_in,
-            GgmlCpuGraphBackend::Cpu,
-        );
-        assert!(
-            matches!(result, Err(DolphinEncoderError::Shape { .. })),
-            "expected a typed Shape error for {frames_in} frames, got {result:?}"
-        );
+    fn short_input_is_rejected_before_graph_build() {
+        let config = tiny_config(super::super::package_import::DolphinLanguageScheme::CnDialect);
+        let frames = minimum_subsample_input_frames() - 1;
+        let features = vec![0.0; frames * config.feature_dim];
+        let weights: HashMap<String, Vec<f32>> = HashMap::new();
+        assert!(matches!(
+            encode(
+                &config,
+                &weights,
+                &features,
+                frames,
+                GgmlCpuGraphBackend::Cpu
+            ),
+            Err(DolphinEncoderError::Shape { .. })
+        ));
     }
 
     /// Pins the centered Transformer-XL `RelPositionalEncodingV1` table's shape
@@ -1694,7 +1660,7 @@ mod tests {
         let mut runtime =
             DolphinEncoderRuntime::new(&config, &provider, GgmlCpuGraphBackend::Cpu, 2)
                 .expect("runtime");
-        assert_eq!(runtime.pos_capacity_frames(), 2);
+        assert_eq!(runtime.pos_capacity_frames, 2);
         // 15 input frames subsample to 3 > capacity 2.
         assert!(!runtime.supports_input_frames(15));
         let features = synthetic_test_tensor("features", 15 * config.feature_dim);

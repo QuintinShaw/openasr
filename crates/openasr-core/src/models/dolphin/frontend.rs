@@ -39,8 +39,6 @@
 //! since ESPnet checkpoints bake normalization into the encoder) stays
 //! family-local.
 
-#![allow(dead_code)]
-
 use crate::models::audio_frontend::mel::{FilterbankConfig, MelPointOrder, MelScale};
 use crate::models::audio_frontend::{PadMode, StftFramer, hann_window_centered};
 use crate::models::kaldi_fbank::{

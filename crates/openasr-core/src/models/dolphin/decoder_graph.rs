@@ -26,17 +26,12 @@
 //! bound this graph is validated against. `seq2seq_layer` remains the right home
 //! for the later incremental-decode runtime; the reference-exact teacher-forced
 //! forward lives here.
-//!
-//! WIP: this is the numeric core validated by the `parity` dev harness; the
-//! CTC-prefix-beam + attention-rescoring joint decode wiring lands separately, so
-//! the public surface is dead in a plain lib build until then.
-#![allow(dead_code)]
 
 use super::weights::{PackViews, WeightBuilder, WeightError};
 use crate::ggml_runtime::{
-    GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
-    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlMatmulPrecision, GgmlStaticTensor, StaticWeightBuilder,
-    StaticWeights,
+    GGML_TYPE_F16, GGML_TYPE_Q4_K, GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig,
+    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor, GgmlMatmulPrecision, GgmlStaticTensor,
+    RequestBackendPreference, StaticWeightBuilder, StaticWeights, request_backend_override,
 };
 use crate::nn::attn::{
     AttentionHeadLayout, AttentionReshapeSteps, AttentionValueMergeSteps,
@@ -84,25 +79,12 @@ pub(crate) struct DolphinDecoderConfig {
 }
 
 impl DolphinDecoderConfig {
-    pub(crate) fn small_cn() -> Self {
-        Self {
-            d_model: 768,
-            attention_heads: 12,
-            head_dim: 64,
-            ffn_units: 3072,
-            num_layers: 12,
-            vocab_size: 18173,
-            max_positions: 5000,
-            layer_norm_epsilon: 1e-5,
-        }
-    }
-
     /// Build the config from the pack's own parsed runtime metadata --
     /// checkpoint-size-agnostic. The importer's `derive_dolphin_architecture`
     /// asserts the decoder's own d_model equals the encoder's for every
     /// observed Dolphin checkpoint before it ever writes the pack, so this
     /// reuses `encoder_d_model` rather than tracking a redundant metadata key.
-    /// `layer_norm_epsilon` stays fixed at `1e-5`, like `small_cn()`'s.
+    /// `layer_norm_epsilon` stays fixed at `1e-5`, as in the reference checkpoint.
     pub(crate) fn from_execution_metadata(
         metadata: &super::runtime_contract::DolphinExecutionMetadata,
     ) -> Self {
@@ -617,18 +599,25 @@ impl DolphinDecoderRescoreRuntime {
         provider: &dyn DolphinWeightProvider,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, DolphinDecoderError> {
-        Self::new_with_matmul_precision(config, provider, backend, GgmlMatmulPrecision::Default)
-    }
-
-    pub(crate) fn new_with_matmul_precision(
-        config: &DolphinDecoderConfig,
-        provider: &dyn DolphinWeightProvider,
-        backend: GgmlCpuGraphBackend,
-        matmul_precision: GgmlMatmulPrecision,
-    ) -> Result<Self, DolphinDecoderError> {
         let d = config.d_model;
         let runner = GgmlCpuGraphRunner::new(dolphin_decoder_runner_config(backend))
             .map_err(ggml_err("runner_init"))?;
+        // On the qualified accelerator route, default F16 and Q4_K accumulation
+        // can reverse near ties in attention-only rescoring. Use the runner's
+        // typed capability, not the requested provider name.
+        let matmul_precision = if runner.backend_capabilities().is_vulkan()
+            && matches!(
+                request_backend_override(),
+                Some(RequestBackendPreference::Exact(_))
+            )
+            && provider
+                .native_weight("decoder.output_layer.weight")
+                .is_some_and(|weight| matches!(weight.ggml_type, GGML_TYPE_F16 | GGML_TYPE_Q4_K))
+        {
+            GgmlMatmulPrecision::F32
+        } else {
+            GgmlMatmulPrecision::Default
+        };
         let count = DOLPHIN_DECODER_ARENA_TENSORS_PER_LAYER
             .saturating_mul(config.num_layers)
             .saturating_add(DOLPHIN_DECODER_ARENA_FIXED_TENSORS);
