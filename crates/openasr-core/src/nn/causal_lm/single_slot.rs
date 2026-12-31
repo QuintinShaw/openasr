@@ -1,17 +1,25 @@
 //! Request-local KV for a Qwen-shaped fresh graph. The graph owns weights and
 //! temporary tensors; the slot owns the one authoritative backend KV buffer.
+#[cfg(test)]
+use super::QwenReusableDecodeInputKind;
 use super::{
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, QwenReusableDecodeInputKind,
-    qwen_llm_layer_weights, qwen_llm_stack_config,
+    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, qwen_llm_layer_weights,
+    qwen_llm_stack_config,
 };
 use crate::ggml_runtime::{GgmlCpuGraphError, GgmlRopeExtParams};
+#[cfg(test)]
+use crate::nn::decoder::LlmReusableDecodeGraph;
 use crate::nn::decoder::{
-    LlmDecoderStackInputs, LlmKvCacheSpec, LlmResidentKvArena, LlmReusableDecodeGraph,
+    LlmDecoderStackInputs, LlmKvCacheSpec, LlmResidentKvArena,
     allocate_zeroed_llm_resident_kv_arena, compose_llm_decoder_layer_stack, last_token_hidden_view,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlotId(pub(crate) u32);
+
+impl SlotId {
+    pub(crate) const SINGLE: Self = Self(0);
+}
 
 pub(crate) struct FreshSlotKv {
     id: SlotId,
@@ -22,15 +30,29 @@ pub(crate) struct FreshSlotKv {
 }
 
 enum SlotGraph {
-    Fresh(LlmResidentKvArena),
+    Fresh(Box<LlmResidentKvArena>),
+    #[cfg(test)]
     Reusable(Box<LlmReusableDecodeGraph>),
+}
+
+impl SlotGraph {
+    fn into_fresh(self) -> Box<LlmResidentKvArena> {
+        #[cfg(not(test))]
+        let Self::Fresh(arena) = self;
+        #[cfg(test)]
+        let arena = match self {
+            Self::Fresh(arena) => arena,
+            Self::Reusable(graph) => Box::new(graph.into_resident_kv_arena()),
+        };
+        arena
+    }
 }
 
 impl FreshSlotKv {
     #[cfg(test)]
     pub(crate) fn backend_bytes(&mut self) -> Option<u64> {
         let arena = match self.state.as_mut()? {
-            SlotGraph::Fresh(arena) => arena,
+            SlotGraph::Fresh(arena) => arena.as_mut(),
             SlotGraph::Reusable(graph) => graph.resident_kv_arena_mut(),
         };
         arena.arena.backend_buffer_capacity_bytes()
@@ -65,7 +87,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             spec,
             limit,
             written: 0,
-            state: Some(SlotGraph::Fresh(arena)),
+            state: Some(SlotGraph::Fresh(Box::new(arena))),
         })
     }
 
@@ -102,14 +124,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             queries,
             end,
         );
-        let mut arena = match slot
+        let mut arena = slot
             .state
             .take()
             .ok_or(GgmlCpuGraphError::GraphSessionPoisoned)?
-        {
-            SlotGraph::Fresh(arena) => arena,
-            SlotGraph::Reusable(graph) => graph.into_resident_kv_arena(),
-        };
+            .into_fresh();
         let reference = arena.needs_reference_q8();
         let head = self.fused_logits_head.as_ref().filter(|_| project_logits);
         let mut graph = self.runner.start_graph();
@@ -204,6 +223,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 
     /// Bind the existing prefix to the fixed-shape decode graph. The slot owns
     /// the graph (and therefore the arena) between steps, not the weight actor.
+    #[cfg(test)]
     pub(crate) fn run_reusable_slot_step(
         &mut self,
         slot: &mut FreshSlotKv,
@@ -233,7 +253,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 slot.limit,
                 GgmlRopeExtParams::qwen_neox(self.dims.head_dim, slot.limit, rope_theta)?,
                 QwenReusableDecodeInputKind::Hidden,
-                arena,
+                *arena,
             )?,
             SlotGraph::Reusable(graph) => self.reuse = Some(*graph),
         }

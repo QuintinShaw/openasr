@@ -190,6 +190,26 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         if !self.supports_device_token_embedding() {
             return Ok(None);
         }
+        self.run_token_prefill_into_reused(
+            token_ids,
+            audio_rows,
+            audio_positions,
+            capacity.resident_positions(),
+            rope_theta,
+            control,
+        )
+        .map(Some)
+    }
+
+    pub(crate) fn run_token_prefill_into_reused(
+        &mut self,
+        token_ids: &[u32],
+        audio_rows: &[f32],
+        audio_positions: &[usize],
+        max_positions: usize,
+        rope_theta: f32,
+        control: &crate::api::backend::TranscriptionControl,
+    ) -> Result<Vec<f32>, GgmlCpuGraphError> {
         if token_ids.is_empty() {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "whole-decoder resident token prefill requires at least one token",
@@ -225,11 +245,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             },
             token_ids.len(),
             1,
-            capacity.resident_positions(),
+            max_positions,
             rope_theta,
             control,
         )?;
-        Ok(Some(step.hidden))
+        Ok(step.hidden)
     }
 
     /// Materialize canonical token rows and sparse audio replacements on the

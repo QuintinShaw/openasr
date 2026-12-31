@@ -88,7 +88,7 @@ fn metadata_only_decoder_fixture(
 fn fresh_single_slot_matches_host_kv_across_chunks() {
     use crate::ggml_runtime::{AutoGpuPolicy, RequestBackendPreference};
     use crate::nn::causal_lm::{SlotId, resolve_qwen_family_production_kv_cache_policy};
-    let source = validate_ggml_runtime_source_path(&qwen_prefill_real_pack_path()).unwrap();
+    let source = validate_ggml_runtime_source_path(qwen_prefill_real_pack_path()).unwrap();
     let metadata =
         qwen_prefill_execution_metadata(&read_gguf_metadata_from_runtime_source(&source).unwrap());
     let reader = GgufTensorDataReader::from_runtime_source(&source).unwrap();

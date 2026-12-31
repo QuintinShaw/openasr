@@ -33,6 +33,18 @@ enum Qkv {
     BindPackOrStage,
 }
 
+#[test]
+fn serial_session_keeps_hip_chunking_and_non_gqa_bulk_prefill() {
+    let hip = QwenSerialPrefill::resolve(false, Backend::Gpu, Some(8), false, false, true);
+    assert_eq!(
+        hip.growing_chunks(13).collect::<Vec<_>>(),
+        [0..8, 8..12, 12..13]
+    );
+    assert!(hip.growing_chunks(5).eq(std::iter::once(0..5)));
+    let no_gqa = QwenSerialPrefill::resolve(false, Backend::Gpu, None, false, false, true);
+    assert!(no_gqa.growing_chunks(13).eq(std::iter::once(0..13)));
+}
+
 // These inputs include named legacy exceptions, NOT architecture requirements.
 // In particular a serial/offline CPU promotion happens before owner selection.
 #[derive(Clone, Copy)]

@@ -353,17 +353,40 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         rope_theta: f32,
         max_positions: usize,
     ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+        if layer_caches.len() != self.layers.len() {
+            return Err(GgmlCpuGraphError::UnsupportedInputs {
+                reason: "whole-decoder layer/cache count mismatch",
+            });
+        }
+        self.run_hidden_resident_step(hidden, cache_position, rope_theta, max_positions)
+    }
+
+    pub(crate) fn run_single_slot_hidden_reused(
+        &mut self,
+        hidden: &[f32],
+        cache_position: usize,
+        rope_theta: f32,
+        max_positions: usize,
+    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+        if self.serial_cpu_resident_kv() {
+            self.run_step_reused_batched(hidden, &[cache_position], rope_theta, max_positions)
+        } else {
+            self.run_hidden_resident_step(hidden, cache_position, rope_theta, max_positions)
+        }
+    }
+
+    fn run_hidden_resident_step(
+        &mut self,
+        hidden: &[f32],
+        cache_position: usize,
+        rope_theta: f32,
+        max_positions: usize,
+    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         let n_seq = 1;
-        let layer_count = self.layers.len();
         if hidden.len() != dims.d_model {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "whole-decoder hidden width mismatch",
-            });
-        }
-        if layer_caches.len() != layer_count {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder layer/cache count mismatch",
             });
         }
         let total_tokens =
@@ -404,7 +427,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             // there is no per-step host upload of the growing KV prefix.
             let resident_kv_arena = allocate_zeroed_llm_resident_kv_arena(
                 &self.runner,
-                layer_count,
+                self.layers.len(),
                 dims.head_dim,
                 max_positions,
                 dims.kv_heads,
@@ -433,10 +456,8 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let graph = reuse.builder();
 
         graph.set_f32_slice(hidden_tensor, hidden, "qwen_llm_reuse_hidden")?;
-        // S5: KV history is device-resident and accumulated in-graph by `set_rows`
-        // across decode steps — no per-step host upload of the growing prefix
-        // and no per-step K/V host readback. `layer_caches` is used only for the
-        // layer-count check above on the resident path.
+        // The persistent graph writes KV in place. Mask the still-unused
+        // rows without uploading or reading back the established prefix.
         let mask_bits = build_fixed_kv_attention_mask_bits(max_positions, total_tokens)?;
         graph.set_f16_bits_slice(attention_mask, &mask_bits, "qwen_llm_reuse_self_mask")?;
         graph.set_i32_slice(row_indices, &[row_index], "qwen_llm_reuse_row_index")?;

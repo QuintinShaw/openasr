@@ -49,21 +49,13 @@ fn qwen_production_output_plan_is_full_logits_and_fresh_graph_without_evidence()
             !qwen_llm_uses_resident_kv_graph(resolved),
             "{provider:?} scheduler-off is placement, not resident-KV proof"
         );
-        assert_eq!(
-            qwen_host_kv_mode_for_resolved_runtime(resolved),
-            Qwen3AsrHostKvMode::Materialized,
-            "{provider:?} FreshGraph must materialize host KV; empty ResidentOnly owners fail on the growing-graph write path"
-        );
     }
     let cpu = ResolvedFamilyRuntimeInput::resolve(
         Some(RequestBackendPreference::CpuOnly),
         crate::ggml_runtime::AutoGpuPolicy::AllBackends,
     );
     assert_eq!(cpu.reuse_mode(), GgmlDecodeReuseMode::FreshGraph);
-    assert_eq!(
-        qwen_host_kv_mode_for_resolved_runtime(cpu),
-        Qwen3AsrHostKvMode::Materialized
-    );
+    assert!(!qwen_llm_uses_resident_kv_graph(cpu));
 }
 
 fn quote_test_layer_names(layer: usize) -> QwenFamilyLlmLayerTensorNames {

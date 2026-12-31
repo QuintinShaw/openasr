@@ -68,11 +68,11 @@ use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generat
 use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
 use crate::nn::causal_lm::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor,
-    Qwen3AsrPromptTokenInput, QwenQkvExecutionMode, QwenSerialPrefill,
+    FreshSlotKv, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrLlmLogitsHead,
+    Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptTokenInput,
+    QwenQkvExecutionMode, QwenSerialPrefill, SlotId,
     build_qwen3_prompt_embeddings_with_audio_positions, qwen_decoder_graph_config,
-    qwen_host_kv_mode_for_resolved_runtime, qwen_runtime_graph_config,
+    qwen_runtime_graph_config,
 };
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -1070,7 +1070,6 @@ impl Qwen3AsrGgmlExecutor {
             qwen_decode_profile_log_opt("serve_batch_submit", serve_batch_started_at);
             return result;
         }
-        let decoder_backend = qwen_runtime_graph_config(backend).backend;
         let whole_decoder_started_at = qwen_decode_profile_start();
         let decoder_actor = match unified_runtime {
             Some(actor) => Qwen3AsrDecoderActorCheckout::Unified(actor),
@@ -1084,28 +1083,6 @@ impl Qwen3AsrGgmlExecutor {
         };
         qwen_decode_profile_log_opt("decoder_actor_checkout", whole_decoder_started_at);
 
-        // The host KV owner is request-scoped, while the whole decoder and its
-        // logits runtime stay resident in the pinned owner actor. Mode must
-        // match `supports_graph_reuse`: ResidentOnly is legal only when the
-        // decoder will actually seed a resident graph.
-        let kv_cache_started_at = qwen_decode_profile_start();
-        let host_mode = qwen_host_kv_mode_for_resolved_runtime(request.resolved_runtime);
-        let kv_cache_spec = crate::nn::causal_lm::resolve_qwen_family_production_kv_cache_policy(
-            decoder_backend,
-            metadata.llm_head_dim,
-        )
-        .to_spec();
-        let layer_kv_caches = Qwen3AsrHostKvCacheOwner::try_new(
-            "qwen3-asr.decoder.self-kv.host",
-            metadata.llm_layers,
-            kv_capacity,
-            metadata.llm_kv_heads,
-            metadata.llm_head_dim,
-            kv_cache_spec.host,
-            host_mode,
-        )
-        .map_err(|reason| Qwen3AsrGgmlExecutorError::RuntimeContractViolation { reason })?;
-        qwen_decode_profile_log_opt("layer_kv_cache_alloc", kv_cache_started_at);
         let tokenizer_for_actor = tokenizer.cloned();
         let decode_config_for_actor = decode_config.clone();
         let phrase_bias_for_actor = request.request_options.phrase_bias.clone();
@@ -1149,17 +1126,28 @@ impl Qwen3AsrGgmlExecutor {
                         .join(" "))
                 };
                 let logits_head = Arc::clone(&state.logits_head);
+                let prefill_plan = QwenSerialPrefill::for_decoder(
+                    &state.whole_decoder,
+                    prompt_token_input.token_ids.len(),
+                    split_cpu && qkv_execution_mode == QwenQkvExecutionMode::SplitLoaded,
+                    metadata.audio_start_token_id == super::rumble::AUDIO_START,
+                );
+                let slot_id = SlotId::SINGLE;
+                // Reusable graphs already own their sole buffer in the decoder
+                // actor; a growing graph binds the request's slot instead.
+                let fresh_slot = (prefill_plan != QwenSerialPrefill::Resident)
+                    .then(|| state.whole_decoder.new_fresh_slot_kv(slot_id, kv_capacity.logical_positions()))
+                    .transpose().map_err(map_prefill_graph_error)?;
                 let mut step_executor = QwenSerialDecodeSession {
-                    metadata,
                     prompt_input: prompt_token_input,
                     logits_head: logits_head.as_ref(),
                     logits_head_runtime: &mut state.logits_head_runtime,
                     token_embedding_table,
-                    layer_kv_caches,
+                    prefill_plan,
+                    slot_id,
+                    fresh_slot,
                     kv_capacity,
                     whole_decoder: &mut state.whole_decoder,
-                    split_cpu: split_cpu && qkv_execution_mode == QwenQkvExecutionMode::SplitLoaded,
-                    cache_prompt_tokens: 1,
                     consumed_prefill_step: false,
                     fused_top1_hint_allowed,
                     control: Arc::clone(&control_for_actor),
@@ -1517,16 +1505,15 @@ fn qwen_fused_top1_hint_allowed(
 }
 
 struct QwenSerialDecodeSession<'a> {
-    metadata: Qwen3AsrExecutionMetadata,
     prompt_input: Qwen3AsrPromptTokenInput,
     logits_head: &'a Qwen3AsrLlmLogitsHead,
     logits_head_runtime: &'a mut Qwen3AsrLlmLogitsHeadRuntime,
     token_embedding_table: Arc<crate::models::mapped_token_embedding::MappedTokenEmbeddingTable>,
-    layer_kv_caches: Qwen3AsrHostKvCacheOwner,
+    prefill_plan: QwenSerialPrefill,
+    slot_id: SlotId,
+    fresh_slot: Option<FreshSlotKv>,
     kv_capacity: Qwen3AsrKvCacheCapacity,
     whole_decoder: &'a mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-    split_cpu: bool,
-    cache_prompt_tokens: usize,
     consumed_prefill_step: bool,
     /// See [`qwen_fused_top1_hint_allowed`]. `true` only for requests that
     /// never consume a host logit row (no word timestamps, no phrase bias).
@@ -1558,42 +1545,24 @@ impl Seq2SeqGreedyDecodeStepExecutor for QwenSerialDecodeSession<'_> {
             return Ok(prefill);
         }
 
-        if input.generated_tokens.is_empty() {
-            return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr generated token history is unexpectedly empty".to_string(),
-            });
-        }
-
-        let cache_position = self
-            .cache_prompt_tokens
-            .checked_add(input.generated_tokens.len())
-            .and_then(|total| total.checked_sub(1))
+        let token = input.generated_tokens.last().copied().ok_or_else(|| {
+            Seq2SeqGreedyDecodeError::DecoderStepFailed {
+                reason: "qwen3-asr generated token history is unexpectedly empty".to_owned(),
+            }
+        })?;
+        let position = self
+            .prompt_input
+            .token_ids
+            .len()
+            .checked_add(input.generated_tokens.len() - 1)
             .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr decode cache position underflowed".to_string(),
+                reason: "qwen3-asr decode cache position overflowed".to_owned(),
             })?;
-        if let Some(token_id) = self
-            .decode_step_reused_top1(input.generated_tokens, cache_position)
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
+        self.step_token(token, position).map_err(|error| {
+            Seq2SeqGreedyDecodeError::DecoderStepFailed {
                 reason: greedy_decode_message(&error),
-            })?
-        {
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: Vec::new(),
-                greedy_token_hint: Some(token_id),
-            });
-        }
-        let token_id = self
-            .last_generated_token_id(input.generated_tokens)
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: greedy_decode_message(&error),
-            })?;
-        let (hidden, fused_logits) = self
-            .run_llm_token_with_kv(token_id, cache_position)
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: greedy_decode_message(&error),
-            })?;
-
-        self.step_output(&hidden, fused_logits)
+            }
+        })
     }
 
     fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
@@ -1626,44 +1595,6 @@ fn map_prefill_graph_error(error: GgmlCpuGraphError) -> Seq2SeqGreedyDecodeError
 }
 
 impl QwenSerialDecodeSession<'_> {
-    /// On the resident Metal/GPU reuse graph, return the decoder's device-side
-    /// argmax for the next token directly (zero host logits materialization,
-    /// zero full-vocab readback), or `None` to stay on the host logits path --
-    /// mirrors `moss_transcribe_diarize::llm_decoder::decode_step_reused_top1`.
-    /// Gated on [`Self::fused_top1_hint_allowed`] because qwen (unlike moss)
-    /// serves requests that consume the host row (word timestamps, phrase
-    /// bias); those keep the byte-identical host path.
-    fn decode_step_reused_top1(
-        &mut self,
-        generated_tokens: &[u32],
-        cache_position: usize,
-    ) -> Result<Option<u32>, Seq2SeqGreedyDecodeError> {
-        if !self.fused_top1_hint_allowed
-            || !self.whole_decoder.supports_device_token_embedding()
-            || !self.whole_decoder.supports_fused_top1()
-        {
-            return Ok(None);
-        }
-        if self.layer_kv_caches.is_empty() {
-            return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr decoder has no layer KV caches".to_string(),
-            });
-        }
-        let token_id = self.last_generated_token_id(generated_tokens)?;
-        let step = self
-            .whole_decoder
-            .run_token_step_reused_batched_top1(
-                &[token_id],
-                &[cache_position],
-                1_000_000.0,
-                self.kv_capacity.resident_positions(),
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(Some(step.token_id))
-    }
-
     fn step_output(
         &mut self,
         hidden: &[f32],
@@ -1688,22 +1619,9 @@ impl QwenSerialDecodeSession<'_> {
         &mut self,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
         let started_at = qwen_decode_profile_start();
-        let tokens = self.prompt_input.token_ids.len();
-        if tokens == 0 || self.whole_decoder.layer_count() != self.layer_kv_caches.len() {
-            return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr prefill requires a prompt and matching layer caches".to_owned(),
-            });
-        }
-        let plan = QwenSerialPrefill::for_decoder(
-            self.whole_decoder,
-            tokens,
-            self.split_cpu,
-            self.metadata.audio_start_token_id == super::rumble::AUDIO_START,
-        );
-        let hidden = self.prefill_hidden(plan, tokens)?;
-        self.cache_prompt_tokens = tokens;
+        let hidden = self.prefill_hidden()?;
         qwen_decode_profile_log_opt("prefill_prompt_total", started_at);
-        if plan == QwenSerialPrefill::Resident
+        if self.prefill_plan == QwenSerialPrefill::Resident
             && self.fused_top1_hint_allowed
             && let Some(token_id) = self
                 .whole_decoder
@@ -1718,27 +1636,22 @@ impl QwenSerialDecodeSession<'_> {
         self.step_output(&hidden, None)
     }
 
-    fn prefill_hidden(
-        &mut self,
-        plan: QwenSerialPrefill,
-        tokens: usize,
-    ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
+    fn prefill_hidden(&mut self) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
         let prompt = &self.prompt_input;
-        if plan == QwenSerialPrefill::Resident
-            && let Some(hidden) = self
+        let tokens = prompt.token_ids.len();
+        let max_positions = self.kv_capacity.resident_positions();
+        if self.whole_decoder.supports_device_token_embedding() {
+            return self
                 .whole_decoder
-                .run_token_prefill_auto_last_hidden(
+                .run_token_prefill_into_reused(
                     &prompt.token_ids,
                     &prompt.audio_rows,
                     &prompt.audio_positions,
-                    &self.layer_kv_caches,
-                    self.kv_capacity,
+                    max_positions,
                     1_000_000.0,
                     &self.control,
                 )
-                .map_err(map_prefill_graph_error)?
-        {
-            return Ok(hidden);
+                .map_err(map_prefill_graph_error);
         }
         let token_rows = self
             .token_embedding_table
@@ -1761,249 +1674,102 @@ impl QwenSerialDecodeSession<'_> {
                 reason: error.to_string(),
             }
         })?;
-        if plan == QwenSerialPrefill::Resident {
+        let Some(slot) = self.fresh_slot.as_mut() else {
             return self
                 .whole_decoder
-                .run_prefill_auto_last_hidden(
+                .run_prefill_into_reused_batched(
                     &input.token_major_embeddings,
                     tokens,
-                    &self.layer_kv_caches,
-                    self.kv_capacity,
+                    1,
+                    max_positions,
                     1_000_000.0,
                     &self.control,
                 )
-                .map_err(map_prefill_graph_error)?
-                .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: "qwen3-asr resident prefill did not return a hidden row".to_owned(),
-                });
-        }
+                .map(|step| step.hidden)
+                .map_err(map_prefill_graph_error);
+        };
         let mut last = None;
-        for rows in plan.growing_chunks(tokens) {
+        for rows in self.prefill_plan.growing_chunks(tokens) {
             ensure_prefill_chunk_not_canceled(&self.control)?;
             let started = qwen_decode_profile_start();
             let hidden = &input.token_major_embeddings
                 [rows.start * input.hidden_size..rows.end * input.hidden_size];
-            let step = if rows.len() == tokens {
-                self.whole_decoder.run_prefill(hidden, tokens, 1_000_000.0)
-            } else {
-                self.whole_decoder.run_prefill_chunk(
-                    hidden,
-                    rows.len(),
-                    rows.start,
-                    rows.end,
-                    &self.layer_kv_caches,
-                    1_000_000.0,
-                )
-            }
-            .map_err(map_prefill_graph_error)?;
+            let step = self
+                .whole_decoder
+                .run_fresh_slot(slot, self.slot_id, rows.start, hidden, false, 1_000_000.0)
+                .map_err(map_prefill_graph_error)?;
             qwen_decode_profile_log_prefill_chunk(rows.start, rows.len(), started);
-            last = Some(self.write_prefill_chunk_outputs(
-                rows.start,
-                rows.len(),
-                input.hidden_size,
-                step,
-            )?);
+            last = Some(step.hidden);
         }
         last.ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
             reason: "qwen3-asr prefill produced no final hidden state".to_owned(),
         })
     }
 
-    fn write_prefill_chunk_outputs(
-        &mut self,
-        position_offset: usize,
-        token_count: usize,
-        hidden_size: usize,
-        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
-    ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
-        if step.layer_kv.len() != self.layer_kv_caches.len() {
-            return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr prefill layer-KV count mismatch".to_string(),
-            });
-        }
-        let kv_row_width = self
-            .metadata
-            .llm_kv_heads
-            .checked_mul(self.metadata.llm_head_dim)
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr prefill KV row width overflowed".to_string(),
-            })?;
-        for token_position in 0..token_count {
-            let absolute_position =
-                position_offset.checked_add(token_position).ok_or_else(|| {
-                    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                        reason: "qwen3-asr prefill absolute row overflowed".to_string(),
-                    }
-                })?;
-            let row_start = token_position.checked_mul(kv_row_width).ok_or_else(|| {
-                Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: "qwen3-asr prefill KV row offset overflowed".to_string(),
-                }
-            })?;
-            let row_end = row_start.checked_add(kv_row_width).ok_or_else(|| {
-                Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: "qwen3-asr prefill KV row end overflowed".to_string(),
-                }
-            })?;
-            for (layer_index, (projected_k, projected_v)) in step.layer_kv.iter().enumerate() {
-                let key_row = projected_k.get(row_start..row_end).ok_or_else(|| {
-                    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                        reason: "qwen3-asr prefill K row out of bounds".to_string(),
-                    }
-                })?;
-                let value_row = projected_v.get(row_start..row_end).ok_or_else(|| {
-                    Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                        reason: "qwen3-asr prefill V row out of bounds".to_string(),
-                    }
-                })?;
-                self.layer_kv_caches[layer_index]
-                    .write(absolute_position, key_row, value_row)
-                    .map_err(|reason| Seq2SeqGreedyDecodeError::DecoderStepFailed { reason })?;
-            }
-        }
-        let final_hidden_start = token_count
-            .checked_sub(1)
-            .and_then(|position| position.checked_mul(hidden_size))
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr prefill final-hidden offset overflowed".to_string(),
-            })?;
-        let final_hidden_end = final_hidden_start.checked_add(hidden_size).ok_or_else(|| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr prefill final-hidden end overflowed".to_string(),
-            }
-        })?;
-        let final_hidden = step
-            .hidden
-            .get(final_hidden_start..final_hidden_end)
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr prefill final hidden out of bounds".to_string(),
-            })?
-            .to_vec();
-        Ok(final_hidden)
-    }
-
-    fn run_llm_layers_with_kv(
-        &mut self,
-        hidden: Vec<f32>,
-        cache_position: usize,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Seq2SeqGreedyDecodeError> {
-        if self.whole_decoder.layer_count() != self.layer_kv_caches.len() {
-            return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: format!(
-                    "qwen3-asr layer/cache mismatch: layers={} caches={}",
-                    self.whole_decoder.layer_count(),
-                    self.layer_kv_caches.len()
-                ),
-            });
-        }
-        if self.metadata.llm_heads == 0 || self.metadata.llm_kv_heads == 0 {
-            return Err(Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: format!(
-                    "qwen3-asr invalid llm head metadata: llm_heads={} llm_kv_heads={}",
-                    self.metadata.llm_heads, self.metadata.llm_kv_heads
-                ),
-            });
-        }
-
-        let started_at = if qwen_decode_profile_enabled() {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        // `run_step_auto` reuses the built decode graph across tokens only
-        // when the immutable planner reuse_mode is ReusableGraph. Unproven
-        // lanes rebuild the growing-KV graph each token.
-        let step = self
-            .whole_decoder
-            .run_step_auto(
-                &hidden,
-                cache_position,
-                &self.layer_kv_caches,
-                self.kv_capacity,
-                1_000_000.0,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?;
-        for (layer_index, (projected_k, projected_v)) in step.layer_kv.iter().enumerate() {
-            self.layer_kv_caches[layer_index]
-                .write(cache_position, projected_k, projected_v)
-                .map_err(|reason| Seq2SeqGreedyDecodeError::DecoderStepFailed { reason })?;
-        }
-        if let Some(started_at) = started_at {
-            eprintln!(
-                "openasr_qwen_decode_profile: cache_position={} layers={} total_us={} build_us={} compute_us={}",
-                cache_position,
-                step.layer_kv.len(),
-                started_at.elapsed().as_micros(),
-                step.build_micros,
-                step.compute_micros,
-            );
-        }
-        Ok((step.hidden, step.fused_logits))
-    }
-
-    fn run_llm_token_with_kv(
+    fn step_token(
         &mut self,
         token_id: u32,
-        cache_position: usize,
-    ) -> Result<(Vec<f32>, Option<Vec<f32>>), Seq2SeqGreedyDecodeError> {
-        if self.whole_decoder.supports_device_token_embedding() {
-            let started_at = if qwen_decode_profile_enabled() {
-                Some(Instant::now())
-            } else {
-                None
-            };
-            let step = self
-                .whole_decoder
-                .run_token_step_auto(
-                    token_id,
-                    cache_position,
-                    &self.layer_kv_caches,
-                    self.kv_capacity,
-                    1_000_000.0,
-                )
+        position: usize,
+    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
+        let max_positions = self.kv_capacity.resident_positions();
+        let on_device = self.whole_decoder.supports_device_token_embedding();
+        let started_at = qwen_decode_profile_start();
+        let step = if on_device {
+            if self.fused_top1_hint_allowed && self.whole_decoder.supports_fused_top1() {
+                let step = self
+                    .whole_decoder
+                    .run_token_step_reused_batched_top1(
+                        &[token_id],
+                        &[position],
+                        1_000_000.0,
+                        max_positions,
+                    )
+                    .map_err(map_prefill_graph_error)?;
+                return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
+                    logits: Vec::new(),
+                    greedy_token_hint: Some(step.token_id),
+                });
+            }
+            self.whole_decoder.run_token_step_reused_batched(
+                &[token_id],
+                &[position],
+                1_000_000.0,
+                max_positions,
+            )
+        } else {
+            let hidden = self
+                .token_embedding_table
+                .gather_rows(&[token_id])
                 .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
                     reason: error.to_string(),
-                })?
-                .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: "qwen device token embedding became unavailable".to_string(),
                 })?;
-            for (layer_index, (projected_k, projected_v)) in step.layer_kv.iter().enumerate() {
-                self.layer_kv_caches[layer_index]
-                    .write(cache_position, projected_k, projected_v)
-                    .map_err(|reason| Seq2SeqGreedyDecodeError::DecoderStepFailed { reason })?;
+            match self.fresh_slot.as_mut() {
+                Some(slot) => self.whole_decoder.run_fresh_slot(
+                    slot,
+                    self.slot_id,
+                    position,
+                    &hidden,
+                    true,
+                    1_000_000.0,
+                ),
+                None => self.whole_decoder.run_single_slot_hidden_reused(
+                    &hidden,
+                    position,
+                    1_000_000.0,
+                    max_positions,
+                ),
             }
-            if let Some(started_at) = started_at {
-                eprintln!(
-                    "openasr_qwen_decode_profile: cache_position={} layers={} total_us={} build_us={} compute_us={} input=token_ids",
-                    cache_position,
-                    step.layer_kv.len(),
-                    started_at.elapsed().as_micros(),
-                    step.build_micros,
-                    step.compute_micros,
-                );
-            }
-            return Ok((step.hidden, step.fused_logits));
         }
-        let hidden = self
-            .token_embedding_table
-            .gather_rows(&[token_id])
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?;
-        self.run_llm_layers_with_kv(hidden, cache_position)
-    }
-
-    fn last_generated_token_id(
-        &self,
-        generated_tokens: &[u32],
-    ) -> Result<u32, Seq2SeqGreedyDecodeError> {
-        generated_tokens.last().copied().ok_or_else(|| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "qwen3-asr generated token history is unexpectedly empty".to_string(),
-            }
-        })
+        .map_err(map_prefill_graph_error)?;
+        if let Some(started_at) = started_at {
+            eprintln!(
+                "openasr_qwen_decode_profile: cache_position={position} total_us={} build_us={} compute_us={}",
+                started_at.elapsed().as_micros(),
+                step.build_micros,
+                step.compute_micros
+            );
+        }
+        self.step_output(&step.hidden, step.fused_logits)
     }
 }
 
@@ -2712,10 +2478,7 @@ mod tests {
             std::iter::empty(),
         );
         assert_eq!(plan.reuse_mode(), GgmlDecodeReuseMode::ReusableGraph);
-        assert_eq!(
-            qwen_host_kv_mode_for_resolved_runtime(plan),
-            crate::nn::causal_lm::Qwen3AsrHostKvMode::ResidentOnly
-        );
+        assert!(crate::nn::causal_lm::qwen_llm_uses_resident_kv_graph(plan));
         assert_eq!(plan.output_plan(), GgmlDecodeOutputPlan::FullLogits);
         let nano = crate::arch::FUNASR_NANO_GGML_ADAPTER_ID;
         use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};

@@ -1408,7 +1408,6 @@ impl LlmResidentKvArena {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn graph_tensors_for_prefix<'a>(
         &self,
         graph: &GgmlCpuGraphBuilder<'a>,

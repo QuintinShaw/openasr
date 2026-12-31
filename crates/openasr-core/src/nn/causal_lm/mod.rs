@@ -11,12 +11,10 @@ mod logits;
 mod plan;
 mod prefill;
 mod prompt;
-#[cfg(test)]
 mod single_slot;
 mod step;
 mod tail;
-#[cfg(test)]
-pub(crate) use single_slot::SlotId;
+pub(crate) use single_slot::{FreshSlotKv, SlotId};
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -37,8 +35,7 @@ pub(crate) use compile::{
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa,
 };
 pub(crate) use config::{
-    qwen_decoder_graph_config, qwen_host_kv_mode_for_resolved_runtime,
-    qwen_llm_uses_resident_kv_graph, qwen_runtime_graph_config,
+    qwen_decoder_graph_config, qwen_llm_uses_resident_kv_graph, qwen_runtime_graph_config,
     resolve_qwen_family_production_kv_cache_policy,
 };
 pub(crate) use contract::{

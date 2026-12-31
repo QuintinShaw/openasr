@@ -1,4 +1,3 @@
-use super::Qwen3AsrHostKvMode;
 use crate::ggml_runtime::{GgmlDecodeOutputPlan, ResolvedFamilyRuntimeInput};
 use crate::nn::decoder::{
     LlmKvCachePolicy, resolve_production_llm_kv_cache_policy, reusable_decode_graph_supported,
@@ -90,16 +89,6 @@ pub(crate) fn qwen_llm_uses_resident_kv_graph(
         resolved_runtime.output_plan(),
         GgmlDecodeOutputPlan::FullLogits | GgmlDecodeOutputPlan::NativeFirstMaxToken
     ) && reusable_decode_graph_supported(resolved_runtime.reuse_mode())
-}
-
-pub(crate) fn qwen_host_kv_mode_for_resolved_runtime(
-    resolved_runtime: ResolvedFamilyRuntimeInput,
-) -> Qwen3AsrHostKvMode {
-    if qwen_llm_uses_resident_kv_graph(resolved_runtime) {
-        Qwen3AsrHostKvMode::ResidentOnly
-    } else {
-        Qwen3AsrHostKvMode::Materialized
-    }
 }
 
 #[cfg(test)]

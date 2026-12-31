@@ -399,7 +399,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
 
     /// View the written position axis with the cache's original head strides.
     /// Preserve the native layout, including blocked (Q8) row strides.
-    #[cfg(test)]
     pub(crate) fn view_position_prefix(
         &self,
         tensor: GgmlCpuTensor<'a>,
