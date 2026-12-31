@@ -1988,13 +1988,10 @@ struct PackMappingQuote {
 fn resolve_resident_topology_plan(
     descriptor: crate::arch::OpenAsrArchitectureDescriptor,
     pack: &VerifiedPack,
-    candidate: &ExecutionCandidate,
-    intent: &ExecutionIntent,
-    allow_unified_runtime: bool,
 ) -> Result<DefaultModelResidentTopologyPlan, String> {
     let session = crate::arch::runtime_footprint::ResidentSessionEnvelope::activation_prepare();
     let topology = descriptor
-        .build_resident_topology(pack, candidate, intent, &session, allow_unified_runtime)
+        .build_resident_topology(pack, &session)
         .map_err(|error| format!("candidate activation resident topology failed: {error:?}"))?;
     Ok(DefaultModelResidentTopologyPlan {
         architecture: topology.architecture(),
@@ -2011,7 +2008,6 @@ fn resolve_resident_topology_plan(
                     dependencies: spec.dependencies().to_vec(),
                     representations: spec.representations().to_vec(),
                     checkout: spec.checkout(),
-                    placement: verified.resolved_variant(),
                 }
             })
             .collect(),
@@ -2048,8 +2044,7 @@ fn resolve_default_model_activation_for_candidate(
         .ok_or_else(|| {
             format!("candidate activation has no architecture descriptor for {architecture_id}")
         })?;
-    let resident_topology =
-        resolve_resident_topology_plan(descriptor, pack, &candidate, &intent, true)?;
+    let resident_topology = resolve_resident_topology_plan(descriptor, pack)?;
     let logits_consumers = super::device_greedy_token::decode_logits_consumers_for_request(
         descriptor.identity.adapter_id,
         false,
@@ -2485,14 +2480,7 @@ pub(crate) fn quote_and_reserve_candidate_activation(
                         "candidate activation has no architecture descriptor for {architecture_id}"
                     )
                 })?;
-            let intent = ExecutionIntent::Exact(
-                crate::device::execution_route::ExactDeviceSelector::StableId {
-                    provider: Some(candidate.device.route.provider),
-                    stable_id: candidate.device.route.stable_id.clone(),
-                },
-            );
-            let topology =
-                resolve_resident_topology_plan(descriptor, pack, candidate, &intent, true)?;
+            let topology = resolve_resident_topology_plan(descriptor, pack)?;
             quote_candidate_activation_plan(pack, &topology)?
         }
         PackRoute::Aux { .. } => {
@@ -4412,14 +4400,7 @@ mod tests {
             let descriptor = crate::arch::OpenAsrArchitectureRegistry::with_builtins()
                 .find_by_model_architecture(architecture_id_from_pack(&pack).unwrap())
                 .unwrap();
-            let topology = resolve_resident_topology_plan(
-                descriptor,
-                &pack,
-                &candidate,
-                &ExecutionIntent::CpuOnly,
-                true,
-            )
-            .unwrap();
+            let topology = resolve_resident_topology_plan(descriptor, &pack).unwrap();
             let (_backends, _mapping, mapping) = quote_candidate_activation_plan(&pack, &topology)
                 .expect("activation footprint must be quotable");
             let peak = mapping.source.bytes();

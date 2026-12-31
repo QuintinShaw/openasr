@@ -2,11 +2,8 @@
 //!
 //! The facet describes semantic resident topology only. It never prices native
 //! allocations, names a provider, or chooses a platform path. A descriptor-owned
-//! builder turns one verified source and execution candidate into a topology;
-//! backend code later materializes that topology as a host import or a device
-//! copy.
+//! builder turns one verified source into a topology. Actual native allocations are quoted separately.
 
-use crate::device::execution_policy::{ExecutionCandidate, ExecutionIntent};
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::pack_verifier::VerifiedPack;
 
@@ -15,13 +12,6 @@ use crate::models::pack_verifier::VerifiedPack;
 pub(crate) enum ResidentRepresentation {
     HostImportedBinding,
     DeviceCopiedBinding,
-}
-
-/// Whether a component has one unified resident or a split resident variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ResidentPlacementVariant {
-    Unified,
-    Split,
 }
 
 /// Lifecycle phase in which a resident component is materialized or used.
@@ -117,7 +107,6 @@ pub(crate) struct ResidentComponentSpec {
     lifetime: ResidentLifetime,
     dependencies: &'static [&'static str],
     representations: &'static [ResidentRepresentation],
-    placement_variants: &'static [ResidentPlacementVariant],
     checkout: ResidentCheckout,
     session: Option<SessionFootprintSpec>,
 }
@@ -130,7 +119,6 @@ impl ResidentComponentSpec {
         lifetime: ResidentLifetime,
         dependencies: &'static [&'static str],
         representations: &'static [ResidentRepresentation],
-        placement_variants: &'static [ResidentPlacementVariant],
         checkout: ResidentCheckout,
         session: Option<SessionFootprintSpec>,
     ) -> Self {
@@ -141,7 +129,6 @@ impl ResidentComponentSpec {
             lifetime,
             dependencies,
             representations,
-            placement_variants,
             checkout,
             session,
         }
@@ -168,10 +155,6 @@ impl ResidentComponentSpec {
 
     pub(crate) fn representations(&self) -> &'static [ResidentRepresentation] {
         self.representations
-    }
-
-    pub(crate) fn placement_variants(&self) -> &'static [ResidentPlacementVariant] {
-        self.placement_variants
     }
 
     pub(crate) fn checkout(&self) -> ResidentCheckout {
@@ -202,27 +185,18 @@ impl ResidentArchitectureId {
 pub(super) struct ResidentTopologyInputs<'a> {
     verified_pack: &'a VerifiedPack,
     preflight: &'a GgufRuntimeSourcePreflight,
-    candidate: &'a ExecutionCandidate,
-    intent: &'a ExecutionIntent,
     session: &'a ResidentSessionEnvelope,
-    allow_unified_runtime: bool,
 }
 
 impl<'a> ResidentTopologyInputs<'a> {
     pub(super) fn new(
         verified_pack: &'a VerifiedPack,
-        candidate: &'a ExecutionCandidate,
-        intent: &'a ExecutionIntent,
         session: &'a ResidentSessionEnvelope,
-        allow_unified_runtime: bool,
     ) -> Self {
         Self {
             verified_pack,
             preflight: verified_pack.preflight(),
-            candidate,
-            intent,
             session,
-            allow_unified_runtime,
         }
     }
 }
@@ -280,19 +254,11 @@ pub(crate) struct VerifiedResidentComponent<'a> {
     spec: &'static ResidentComponentSpec,
     // Bind the token lifetime to the verified source.
     _verified_pack: &'a VerifiedPack,
-    /// The topology variant resolved by the descriptor from the execution shape.
-    /// Representation alternatives remain unresolved until a backend reports the
-    /// actual host-import or device-copy outcome.
-    resolved_variant: ResidentPlacementVariant,
 }
 
 impl<'a> VerifiedResidentComponent<'a> {
     pub(crate) fn spec(&self) -> &'static ResidentComponentSpec {
         self.spec
-    }
-
-    pub(crate) const fn resolved_variant(&self) -> ResidentPlacementVariant {
-        self.resolved_variant
     }
 }
 
@@ -325,7 +291,7 @@ pub(crate) struct ResidentFootprintFacet {
 }
 
 fn resolve_dependency_order(
-    components: &[&'static ResidentComponentSpec],
+    components: &[ResidentComponentSpec],
 ) -> Result<Vec<&'static str>, ResidentTopologyError> {
     let mut order = Vec::with_capacity(components.len());
     while order.len() < components.len() {
@@ -406,9 +372,6 @@ impl ResidentFootprintFacet {
             if component.representations.is_empty() {
                 return Err(ResidentFootprintValidationError::EmptyRepresentations);
             }
-            if component.placement_variants().is_empty() {
-                return Err(ResidentFootprintValidationError::EmptyPlacementVariants);
-            }
             if component.checkout.max_instances() == 0 {
                 return Err(ResidentFootprintValidationError::ZeroCheckoutMaximum);
             }
@@ -453,53 +416,9 @@ impl ResidentFootprintFacet {
         inputs.session.validate()?;
         validate_proof_preflight_identity(inputs.verified_pack, inputs.preflight)?;
 
-        let resolved_variant = {
-            let exact_backend_preference =
-                matches!(inputs.intent, ExecutionIntent::Exact(_)).then(|| {
-                    crate::ggml_runtime::RequestBackendPreference::Exact(
-                        inputs.candidate.device.route.clone(),
-                    )
-                });
-            let backend = match inputs.candidate.device.ggml_kind {
-                crate::ggml_runtime::GgmlBackendKind::Gpu
-                | crate::ggml_runtime::GgmlBackendKind::IntegratedGpu => {
-                    crate::ggml_runtime::GgmlCpuGraphBackend::Gpu
-                }
-                _ => crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-            };
-            let unified = if architecture.as_str() == "firered-llm-conformer-adapter-qwen2" {
-                crate::models::firered_llm::firered_llm_unified_runtime_enabled(
-                    inputs.allow_unified_runtime,
-                    backend,
-                    exact_backend_preference.as_ref(),
-                    Some(inputs.candidate.placement),
-                )
-            } else {
-                matches!(
-                    inputs.candidate.placement,
-                    crate::device::execution_policy::ExecutionPlacement::CpuOnly
-                        | crate::device::execution_policy::ExecutionPlacement::FullDevice
-                )
-            };
-            if unified {
-                ResidentPlacementVariant::Unified
-            } else {
-                ResidentPlacementVariant::Split
-            }
-        };
-        let active_specs: Vec<&'static ResidentComponentSpec> = self
-            .components
-            .iter()
-            .filter(|spec| spec.placement_variants.contains(&resolved_variant))
-            .collect();
-        if active_specs.is_empty() {
-            return Err(ResidentTopologyError::PlacementVariantUnavailable {
-                resolved: resolved_variant,
-            });
-        }
-        let dependency_order = resolve_dependency_order(&active_specs)?;
-        let mut components = Vec::with_capacity(active_specs.len());
-        for spec in active_specs {
+        let dependency_order = resolve_dependency_order(self.components)?;
+        let mut components = Vec::with_capacity(self.components.len());
+        for spec in self.components {
             if let Some(component_session) = spec.session
                 && !inputs.session.deferred_dynamic_session
             {
@@ -508,7 +427,6 @@ impl ResidentFootprintFacet {
             components.push(VerifiedResidentComponent {
                 spec,
                 _verified_pack: inputs.verified_pack,
-                resolved_variant,
             });
         }
         Ok(ResidentTopology {
@@ -526,7 +444,6 @@ pub(crate) enum ResidentFootprintValidationError {
     EmptyVariant,
     DuplicateComponent,
     EmptyRepresentations,
-    EmptyPlacementVariants,
     MissingDependency,
     DuplicateDependency,
     SelfDependency,
@@ -543,17 +460,12 @@ pub(crate) enum ResidentTopologyError {
     InvalidSessionEnvelope(ResidentFootprintValidationError),
     GenerationMismatch,
     ProofPreflightMismatch,
-    PlacementVariantUnavailable { resolved: ResidentPlacementVariant },
     SessionEnvelopeMismatch,
 }
 
 const BOTH_BINDINGS: &[ResidentRepresentation] = &[
     ResidentRepresentation::HostImportedBinding,
     ResidentRepresentation::DeviceCopiedBinding,
-];
-const UNIFIED_AND_SPLIT: &[ResidentPlacementVariant] = &[
-    ResidentPlacementVariant::Unified,
-    ResidentPlacementVariant::Split,
 ];
 const NO_DEPENDENCIES: &[&str] = &[];
 const MODEL_BINDING_DEPENDENCY: &[&str] = &["model-binding"];
@@ -576,7 +488,6 @@ const MODEL_BINDING: ResidentComponentSpec = ResidentComponentSpec::new(
     ResidentLifetime::ExecutionScope,
     NO_DEPENDENCIES,
     BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
     ResidentCheckout::serialized(),
     None,
 );
@@ -587,7 +498,6 @@ const EXECUTION_STATE: ResidentComponentSpec = ResidentComponentSpec::new(
     ResidentLifetime::ExecutionScope,
     MODEL_BINDING_DEPENDENCY,
     BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
     ResidentCheckout::bounded(2),
     None,
 );
@@ -598,7 +508,6 @@ const DECODER_STATE: ResidentComponentSpec = ResidentComponentSpec::new(
     ResidentLifetime::Session,
     EXECUTION_STATE_DEPENDENCY,
     BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
     ResidentCheckout::serialized(),
     Some(DECODER_SESSION),
 );
@@ -609,7 +518,6 @@ const STREAM_STATE: ResidentComponentSpec = ResidentComponentSpec::new(
     ResidentLifetime::Session,
     EXECUTION_STATE_DEPENDENCY,
     BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
     ResidentCheckout::serialized(),
     Some(STREAM_SESSION),
 );
@@ -620,80 +528,9 @@ const TEXT_STATE: ResidentComponentSpec = ResidentComponentSpec::new(
     ResidentLifetime::Request,
     MODEL_BINDING_DEPENDENCY,
     BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
     ResidentCheckout::bounded(4),
     None,
 );
-
-const SPLIT_ONLY: &[ResidentPlacementVariant] = &[ResidentPlacementVariant::Split];
-const UNIFIED_ONLY: &[ResidentPlacementVariant] = &[ResidentPlacementVariant::Unified];
-
-const FIRERED_LLM_SPLIT_ENCODER: ResidentComponentSpec = ResidentComponentSpec::new(
-    "split-encoder",
-    "v1",
-    ResidentPhase::Prepare,
-    ResidentLifetime::ExecutionScope,
-    NO_DEPENDENCIES,
-    BOTH_BINDINGS,
-    SPLIT_ONLY,
-    ResidentCheckout::serialized(),
-    None,
-);
-const FIRERED_LLM_SPLIT_ADAPTER_DEPENDENCY: &[&str] = &["split-encoder"];
-const FIRERED_LLM_SPLIT_ADAPTER: ResidentComponentSpec = ResidentComponentSpec::new(
-    "split-adapter",
-    "v1",
-    ResidentPhase::Prepare,
-    ResidentLifetime::ExecutionScope,
-    FIRERED_LLM_SPLIT_ADAPTER_DEPENDENCY,
-    BOTH_BINDINGS,
-    SPLIT_ONLY,
-    ResidentCheckout::bounded(2),
-    None,
-);
-const FIRERED_LLM_SPLIT_DECODER_DEPENDENCY: &[&str] = &["split-adapter"];
-const FIRERED_LLM_SPLIT_DECODER_CHECKOUT: ResidentComponentSpec = ResidentComponentSpec::new(
-    "split-decoder-checkout",
-    "v1",
-    ResidentPhase::Execute,
-    ResidentLifetime::Session,
-    FIRERED_LLM_SPLIT_DECODER_DEPENDENCY,
-    BOTH_BINDINGS,
-    SPLIT_ONLY,
-    ResidentCheckout::bounded(2),
-    Some(DECODER_SESSION),
-);
-const FIRERED_LLM_UNIFIED_POOL_DEPENDENCY: &[&str] = &["unified-runtime"];
-const FIRERED_LLM_UNIFIED_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
-    "unified-runtime",
-    "v1",
-    ResidentPhase::Prepare,
-    ResidentLifetime::ExecutionScope,
-    NO_DEPENDENCIES,
-    BOTH_BINDINGS,
-    UNIFIED_ONLY,
-    ResidentCheckout::serialized(),
-    None,
-);
-const FIRERED_LLM_UNIFIED_POOL: ResidentComponentSpec = ResidentComponentSpec::new(
-    "unified-pool",
-    "v1",
-    ResidentPhase::Execute,
-    ResidentLifetime::ExecutionScope,
-    FIRERED_LLM_UNIFIED_POOL_DEPENDENCY,
-    BOTH_BINDINGS,
-    UNIFIED_ONLY,
-    ResidentCheckout::bounded(1),
-    None,
-);
-
-const FIRERED_LLM_RESIDENT_COMPONENTS: &[ResidentComponentSpec] = &[
-    FIRERED_LLM_SPLIT_ENCODER,
-    FIRERED_LLM_SPLIT_ADAPTER,
-    FIRERED_LLM_SPLIT_DECODER_CHECKOUT,
-    FIRERED_LLM_UNIFIED_RUNTIME,
-    FIRERED_LLM_UNIFIED_POOL,
-];
 
 // Descriptors select by actual retained state, not by decoder topology.
 pub(super) const DECODER_STATE_FOOTPRINT: ResidentFootprintFacet =
@@ -704,9 +541,6 @@ pub(super) const TEXT_STATE_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, TEXT_STATE]);
 pub(super) const STREAM_STATE_FOOTPRINT: ResidentFootprintFacet =
     ResidentFootprintFacet::new(&[MODEL_BINDING, EXECUTION_STATE, STREAM_STATE]);
-pub(crate) const FIRERED_LLM_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(FIRERED_LLM_RESIDENT_COMPONENTS);
-
 /// Encoder-only test fixture footprint: model binding and execution state,
 /// with no decoder or text state.
 #[cfg(test)]
@@ -722,7 +556,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::ExecutionScope,
         NO_DEPENDENCIES,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::serialized(),
         None,
     );
@@ -734,7 +567,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::Session,
         STREAM_VAD_EMBEDDED_DEPENDENCY,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::serialized(),
         Some(STREAM_SESSION),
     );
@@ -745,7 +577,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::ExecutionScope,
         STREAM_VAD_EMBEDDED_DEPENDENCY,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::bounded(2),
         None,
     );
@@ -763,7 +594,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::ExecutionScope,
         NO_DEPENDENCIES,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::serialized(),
         None,
     );
@@ -775,7 +605,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::Request,
         FORCED_ALIGNER_ASSETS_DEPENDENCY,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::bounded(4),
         None,
     );
@@ -786,7 +615,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::Request,
         FORCED_ALIGNER_ASSETS_DEPENDENCY,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::bounded(4),
         None,
     );
@@ -797,7 +625,6 @@ pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)
         ResidentLifetime::Request,
         FORCED_ALIGNER_ASSETS_DEPENDENCY,
         BOTH_BINDINGS,
-        UNIFIED_AND_SPLIT,
         ResidentCheckout::bounded(4),
         None,
     );
@@ -877,179 +704,6 @@ mod tests {
     }
 
     #[test]
-    fn topology_selects_split_or_unified_components_for_placement() {
-        use crate::device::execution_policy::{
-            ExecutionCandidate, ExecutionDeviceSnapshot, ExecutionIntent, ExecutionPlacement,
-        };
-        use crate::ggml_runtime::GgmlBackendKind;
-        use crate::{DeviceAddressability, ExecutionProvider, ResolvedExecutionRoute};
-        use std::collections::BTreeMap;
-
-        let temp = tempfile::tempdir().expect("temp dir");
-        let path = temp.path().join("metal-outcome.gguf");
-        crate::ggml_runtime::write_gguf_file_v0(&path, &BTreeMap::new(), &[])
-            .expect("minimal GGUF");
-        let preflight = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path)
-            .expect("preflight");
-        let verified =
-            VerifiedPack::from_unverified_preflight_for_test(preflight, "whisper-encoder-decoder");
-        let candidate = ExecutionCandidate {
-            device: ExecutionDeviceSnapshot {
-                route: ResolvedExecutionRoute {
-                    provider: ExecutionProvider::Metal,
-                    stable_id: "Metal".to_string(),
-                    registry_ordinal: 0,
-                    kind: crate::RouteDeviceKind::Accelerated,
-                    addressability: DeviceAddressability::NotExactlyAddressable {
-                        reason: "test candidate",
-                    },
-                },
-                ggml_kind: GgmlBackendKind::Gpu,
-                memory: None,
-                buffer_alignment: None,
-            },
-            placement: ExecutionPlacement::Hybrid,
-        };
-        let intent = ExecutionIntent::AcceleratedOnly;
-        let session = ResidentSessionEnvelope::test_cohere();
-        let inputs = ResidentTopologyInputs::new(&verified, &candidate, &intent, &session, true);
-        let topology = cohere_footprint()
-            .build_topology(
-                ResidentArchitectureId::from_descriptor("whisper-encoder-decoder"),
-                &inputs,
-            )
-            .expect("descriptor topology");
-        assert_eq!(
-            topology.components()[0].resolved_variant(),
-            ResidentPlacementVariant::Split
-        );
-        assert_eq!(
-            topology.dependency_order(),
-            &["model-binding", "execution-state", "decoder-state"]
-        );
-        assert!(topology.components()[2].spec().session().is_some());
-        let firered_split = FIRERED_LLM_RESIDENT_FOOTPRINT
-            .build_topology(
-                ResidentArchitectureId::from_descriptor("firered-llm-conformer-adapter-qwen2"),
-                &inputs,
-            )
-            .expect("FireRed LLM split topology");
-        let split_components: Vec<_> = firered_split
-            .components()
-            .iter()
-            .map(|component| component.spec().component())
-            .collect();
-        assert_eq!(
-            split_components,
-            vec!["split-encoder", "split-adapter", "split-decoder-checkout"]
-        );
-        assert_eq!(
-            firered_split.dependency_order(),
-            &["split-encoder", "split-adapter", "split-decoder-checkout"]
-        );
-        assert_eq!(
-            firered_split
-                .components()
-                .iter()
-                .map(|component| {
-                    let spec = component.spec();
-                    (
-                        spec.component(),
-                        spec.lifetime(),
-                        spec.checkout().max_instances(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                ("split-encoder", ResidentLifetime::ExecutionScope, 1),
-                ("split-adapter", ResidentLifetime::ExecutionScope, 2),
-                ("split-decoder-checkout", ResidentLifetime::Session, 2),
-            ]
-        );
-        let cpu_candidate = ExecutionCandidate {
-            placement: ExecutionPlacement::CpuOnly,
-            ..candidate.clone()
-        };
-        let cpu_inputs =
-            ResidentTopologyInputs::new(&verified, &cpu_candidate, &intent, &session, true);
-        let firered_cpu = FIRERED_LLM_RESIDENT_FOOTPRINT
-            .build_topology(
-                ResidentArchitectureId::from_descriptor("firered-llm-conformer-adapter-qwen2"),
-                &cpu_inputs,
-            )
-            .expect("FireRed LLM CPU split topology");
-        let cpu_components: Vec<_> = firered_cpu
-            .components()
-            .iter()
-            .map(|component| component.spec().component())
-            .collect();
-        assert_eq!(
-            cpu_components,
-            vec!["split-encoder", "split-adapter", "split-decoder-checkout"]
-        );
-
-        let gpu_physical_key =
-            crate::device::execution_route::PhysicalResourceKey::new("0000:00:02.0")
-                .expect("GPU physical key");
-        let gpu_candidate = ExecutionCandidate {
-            device: ExecutionDeviceSnapshot {
-                route: ResolvedExecutionRoute {
-                    provider: ExecutionProvider::Cuda,
-                    stable_id: "CUDA:0".to_string(),
-                    registry_ordinal: 0,
-                    kind: crate::RouteDeviceKind::Accelerated,
-                    addressability: DeviceAddressability::ExactlyAddressable {
-                        physical_key: gpu_physical_key.clone(),
-                    },
-                },
-                ggml_kind: GgmlBackendKind::Gpu,
-                memory: None,
-                buffer_alignment: None,
-            },
-            placement: ExecutionPlacement::FullDevice,
-        };
-        let gpu_intent = ExecutionIntent::Exact(
-            crate::device::execution_route::ExactDeviceSelector::PhysicalKey(gpu_physical_key),
-        );
-        let gpu_inputs =
-            ResidentTopologyInputs::new(&verified, &gpu_candidate, &gpu_intent, &session, true);
-        let firered_gpu = FIRERED_LLM_RESIDENT_FOOTPRINT
-            .build_topology(
-                ResidentArchitectureId::from_descriptor("firered-llm-conformer-adapter-qwen2"),
-                &gpu_inputs,
-            )
-            .expect("FireRed LLM exact GPU unified topology");
-        let gpu_components: Vec<_> = firered_gpu
-            .components()
-            .iter()
-            .map(|component| component.spec().component())
-            .collect();
-        assert_eq!(gpu_components, vec!["unified-runtime", "unified-pool"]);
-        assert_eq!(
-            firered_gpu.dependency_order(),
-            &["unified-runtime", "unified-pool"]
-        );
-        assert_eq!(
-            firered_gpu
-                .components()
-                .iter()
-                .map(|component| {
-                    let spec = component.spec();
-                    (
-                        spec.component(),
-                        spec.lifetime(),
-                        spec.checkout().max_instances(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            vec![
-                ("unified-runtime", ResidentLifetime::ExecutionScope, 1),
-                ("unified-pool", ResidentLifetime::ExecutionScope, 1),
-            ]
-        );
-    }
-
-    #[test]
     fn session_envelope_mismatch_fails_closed() {
         let bad = ResidentSessionEnvelope::test_default();
         assert_eq!(
@@ -1094,7 +748,6 @@ mod tests {
                 .representations
                 .contains(&ResidentRepresentation::DeviceCopiedBinding)
         );
-        assert_eq!(decoder.placement_variants, UNIFIED_AND_SPLIT);
         let session = decoder.session.expect("decoder session");
         assert_eq!(session.active_slots, 1);
         assert_eq!(session.max_sessions, 4);
@@ -1123,7 +776,6 @@ mod tests {
             ResidentLifetime::ExecutionScope,
             NO_DEPENDENCIES,
             BOTH_BINDINGS,
-            UNIFIED_AND_SPLIT,
             ResidentCheckout::Serialized { max_instances: 2 },
             None,
         );

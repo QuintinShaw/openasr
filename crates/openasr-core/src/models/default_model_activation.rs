@@ -13,7 +13,6 @@ pub(crate) struct DefaultModelResidentComponentPlan {
     pub(crate) dependencies: Vec<&'static str>,
     pub(crate) representations: Vec<crate::arch::runtime_footprint::ResidentRepresentation>,
     pub(crate) checkout: crate::arch::runtime_footprint::ResidentCheckout,
-    pub(crate) placement: crate::arch::runtime_footprint::ResidentPlacementVariant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

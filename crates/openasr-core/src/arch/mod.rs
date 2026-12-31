@@ -939,19 +939,10 @@ impl OpenAsrArchitectureDescriptor {
     pub(crate) fn build_resident_topology<'a>(
         self,
         verified_pack: &'a crate::models::pack_verifier::VerifiedPack,
-        candidate: &'a crate::device::execution_policy::ExecutionCandidate,
-        intent: &'a crate::device::execution_policy::ExecutionIntent,
         session: &'a runtime_footprint::ResidentSessionEnvelope,
-        allow_unified_runtime: bool,
     ) -> Result<runtime_footprint::ResidentTopology<'a>, runtime_footprint::ResidentTopologyError>
     {
-        let inputs = runtime_footprint::ResidentTopologyInputs::new(
-            verified_pack,
-            candidate,
-            intent,
-            session,
-            allow_unified_runtime,
-        );
+        let inputs = runtime_footprint::ResidentTopologyInputs::new(verified_pack, session);
         self.resident_footprint.build_topology(
             runtime_footprint::ResidentArchitectureId::from_descriptor(
                 self.identity.model_architecture,
@@ -2601,7 +2592,7 @@ const BUILTIN_ARCHITECTURE_DESCRIPTORS: &[OpenAsrArchitectureDescriptor] = &[
         ),
     },
     OpenAsrArchitectureDescriptor {
-        resident_footprint: runtime_footprint::FIRERED_LLM_RESIDENT_FOOTPRINT,
+        resident_footprint: runtime_footprint::DECODER_STATE_FOOTPRINT,
         identity: OpenAsrIdentityContract {
             runtime_architecture_aliases: &[FIRERED_LLM_GGML_ARCHITECTURE_ID, "firered2-llm"],
             model_family: FIRERED_LLM_MODEL_FAMILY,

@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 
 use super::family_source_gates::{ProductionSyntax, rust_files_below as collect_rs_files};
 use crate::arch::OpenAsrArchitectureRegistry;
-use crate::arch::runtime_footprint::{ResidentPlacementVariant, ResidentRepresentation};
+use crate::arch::runtime_footprint::ResidentRepresentation;
 
 /// The committed K1 inventory (see the file's own header for the contract).
 const HOST_F32_LOADER_SITES_INVENTORY: &str = include_str!(concat!(
@@ -604,20 +604,6 @@ fn resident_footprint_inventory_is_complete() {
                 "{} component {} has an unbounded/zero checkout maximum",
                 descriptor.identity.model_architecture,
                 component.component()
-            );
-        }
-        for placement in [
-            ResidentPlacementVariant::Unified,
-            ResidentPlacementVariant::Split,
-        ] {
-            assert!(
-                descriptor
-                    .resident_footprint
-                    .components()
-                    .iter()
-                    .any(|component| component.placement_variants().contains(&placement)),
-                "{} resident footprint has no component for {placement:?} placement",
-                descriptor.identity.model_architecture
             );
         }
     }
