@@ -90,21 +90,8 @@ pub(crate) struct ConformerBlockWeights<'a> {
     pub out_norm_bias: GgmlCpuTensor<'a>,
 }
 
-/// Residual-boundary tensors for optional debug capture, matching the six taps
-/// cohere's hand-written layer exposed. The caller decides whether to read them.
-#[derive(Clone, Copy)]
-pub(crate) struct ConformerBlockTaps<'a> {
-    pub ff1: GgmlCpuTensor<'a>,
-    pub attn: GgmlCpuTensor<'a>,
-    pub conv_glu: GgmlCpuTensor<'a>,
-    pub conv_dw_act: GgmlCpuTensor<'a>,
-    pub conv: GgmlCpuTensor<'a>,
-    pub ff2: GgmlCpuTensor<'a>,
-}
-
 pub(crate) struct ConformerBlockOutput<'a> {
     pub output: GgmlCpuTensor<'a>,
-    pub taps: ConformerBlockTaps<'a>,
 }
 
 /// Assemble one Conformer encoder block, reproducing cohere's hand-written op
@@ -175,7 +162,6 @@ where
         },
         map_err,
     )?;
-    let ff1_tap = state;
     let attn_input = state;
 
     // ----- Self-attention with relative positional encoding -----
@@ -345,7 +331,6 @@ where
     state = graph
         .add(attn_input, attn_out)
         .map_err(|source| map_err("ggml_add(attn_residual)", source))?;
-    let attn_tap = state;
     let conv_input = state;
 
     // ----- Conv module: pre-norm → pw1 GLU → depthwise → pw2 → residual -----
@@ -373,11 +358,11 @@ where
         "conv_pw1",
         map_err,
     )?;
-    let conv_glu_tap = crate::nn::conv::channel_glu(graph, conv, d_model, frame_count)
+    let conv_glu = crate::nn::conv::channel_glu(graph, conv, d_model, frame_count)
         .map_err(|source| map_err("conv_glu", source))?;
     let mut conv = crate::nn::conv::temporal_depthwise(
         graph,
-        conv_glu_tap,
+        conv_glu,
         weights.conv_dw_weight,
         d_model,
         frame_count,
@@ -396,12 +381,10 @@ where
     conv = graph
         .silu(conv)
         .map_err(|source| map_err("ggml_silu(conv_dw)", source))?;
-    let conv_dw_act_tap = conv;
     conv = linear_with_bias(graph, pw2, conv, weights.conv_pw2_bias, "conv_pw2", map_err)?;
     state = graph
         .add(conv_input, conv)
         .map_err(|source| map_err("ggml_add(conv_residual)", source))?;
-    let conv_tap = state;
     let ff2_input = state;
 
     // ----- FF2: macaron feed-forward half -----
@@ -451,7 +434,6 @@ where
         },
         map_err,
     )?;
-    let ff2_tap = state;
 
     // ----- Final affine layer norm (no residual) -----
     let output = apply_affine_layer_norm(
@@ -468,17 +450,7 @@ where
         map_err,
     )?;
 
-    Ok(ConformerBlockOutput {
-        output,
-        taps: ConformerBlockTaps {
-            ff1: ff1_tap,
-            attn: attn_tap,
-            conv_glu: conv_glu_tap,
-            conv_dw_act: conv_dw_act_tap,
-            conv: conv_tap,
-            ff2: ff2_tap,
-        },
-    })
+    Ok(ConformerBlockOutput { output })
 }
 
 /// Conformer Transformer-XL relative-position sinusoidal table: the per-frame

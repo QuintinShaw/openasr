@@ -1,12 +1,12 @@
+use crate::nn::decoder::seq2seq_session::{Seq2SeqDecodeSession, Seq2SeqDecoder};
 use std::sync::Arc;
 
 use thiserror::Error;
 
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
-    GgmlDecodeReuseMode, GgmlLoadedTensor, GgmlLoadedWeightBindingIdentity,
-    GgmlLoadedWeightContext, GgmlSelectionEvidenceRef, GgmlStaticTensor, GgmlStaticTensorArena,
-    GgufRuntimeSourcePreflight,
+    GgmlDecodeReuseMode, GgmlLoadedTensor, GgmlLoadedWeightContext, GgmlSelectionEvidenceRef,
+    GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight,
 };
 use crate::{Segment, Transcription};
 
@@ -25,8 +25,7 @@ use crate::models::device_greedy_token::{
 };
 use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
-    Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generated_tokens;
 use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
@@ -46,29 +45,10 @@ const COHERE_DECODER_LAYER_NORM_EPSILON: f32 = 1.0e-5;
 /// (`cohere_encoder_graph_config_with_overrides`) -- comfortably above the
 /// realistic weight+KV tensor count for any decoder layer depth.
 const COHERE_DECODER_GRAPH_SIZE_FLOOR: usize = 16_384;
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CohereCrossAttentionLayerCache {
-    pub frame_count: usize,
-    pub hidden_size: usize,
-    pub key_rows: Vec<f32>,
-    pub value_rows: Vec<f32>,
-}
 
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct CohereCrossAttentionCache {
-    pub frame_count: usize,
-    pub hidden_size: usize,
-    pub layers: Vec<CohereCrossAttentionLayerCache>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CohereDecoderGraphDecodeOutput {
     pub transcription: Transcription,
     pub generated_tokens: Vec<u32>,
-    /// How the shared driver ended this decode, carried through to the
-    /// executor so a cut-short transcript is not returned as a complete one.
     pub stop_reason: Seq2SeqGreedyDecodeStopReason,
 }
 
@@ -94,70 +74,6 @@ fn build_err(step: &'static str) -> impl FnOnce(GgmlCpuGraphError) -> CohereDeco
     move |source| CohereDecoderGraphError::GraphBuildFailed { step, source }
 }
 
-#[cfg(test)]
-pub(crate) fn build_cohere_cross_attention_cache_from_encoder_output(
-    decoder_weights: &CohereTranscribeDecoderWeights,
-    metadata: CohereTranscribeExecutionMetadata,
-    encoder_output: &CohereTranscribeEncoderOutput,
-) -> Result<CohereCrossAttentionCache, CohereDecoderGraphError> {
-    if encoder_output.hidden_size != metadata.decoder_d_model {
-        return Err(CohereDecoderGraphError::InvalidInput {
-            reason: format!(
-                "encoder hidden_size {} does not match decoder hidden size {}",
-                encoder_output.hidden_size, metadata.decoder_d_model
-            ),
-        });
-    }
-    if encoder_output.frame_count == 0 {
-        return Err(CohereDecoderGraphError::InvalidInput {
-            reason: "encoder output frame_count must be > 0".to_string(),
-        });
-    }
-    let expected = encoder_output
-        .frame_count
-        .checked_mul(encoder_output.hidden_size)
-        .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
-    if encoder_output.rows.len() != expected {
-        return Err(CohereDecoderGraphError::InvalidInput {
-            reason: format!(
-                "encoder rows length mismatch: got {}, expected {}",
-                encoder_output.rows.len(),
-                expected
-            ),
-        });
-    }
-
-    let mut layers = Vec::with_capacity(decoder_weights.layers.len());
-    for layer in &decoder_weights.layers {
-        let key_rows = project_hidden_sequence_with_bias(
-            &layer.cross_k_weight,
-            &layer.cross_k_bias,
-            &encoder_output.rows,
-            encoder_output.hidden_size,
-            encoder_output.frame_count,
-        )?;
-        let value_rows = project_hidden_sequence_with_bias(
-            &layer.cross_v_weight,
-            &layer.cross_v_bias,
-            &encoder_output.rows,
-            encoder_output.hidden_size,
-            encoder_output.frame_count,
-        )?;
-        layers.push(CohereCrossAttentionLayerCache {
-            frame_count: encoder_output.frame_count,
-            hidden_size: encoder_output.hidden_size,
-            key_rows,
-            value_rows,
-        });
-    }
-
-    Ok(CohereCrossAttentionCache {
-        frame_count: encoder_output.frame_count,
-        hidden_size: encoder_output.hidden_size,
-        layers,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
     decoder_runtime: &mut CohereDecoderGraphRuntime,
@@ -166,6 +82,7 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
     prompt_tokens: &[u32],
     eos_token_id: u32,
     encoder_output: &CohereTranscribeEncoderOutput,
+    state: Seq2SeqDecoderState,
     phrase_bias: Option<&PhraseBiasConfig>,
     word_timestamps: bool,
     audio_duration_seconds: f32,
@@ -181,14 +98,13 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         })
     };
     let max_generated_tokens =
-        decoder_max_generated_tokens_with_env(prompt_tokens, metadata, encoder_output.frame_count)?;
+        decoder_max_generated_tokens(prompt_tokens, metadata, encoder_output.frame_count)?;
     let planned_self_positions = crate::capacity::decode_schedule::greedy_self_kv_positions(
         prompt_tokens.len(),
         max_generated_tokens,
     )
     .map_err(|_| CohereDecoderGraphError::ShapeOverflow)?;
-    decoder_runtime
-        .decoder_state
+    state
         .self_attention
         .validate_exact_shape(
             crate::capacity::topology::StateKind::SelfAttentionKv,
@@ -203,8 +119,7 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         vocab_size: metadata.vocab_size,
         max_generated_tokens,
     };
-    let mut step_executor =
-        CohereDecoderGraphStepExecutor::from_runtime(decoder_runtime, encoder_output)?;
+    let mut step_executor = Seq2SeqDecodeSession::start(decoder_runtime, encoder_output, state)?;
     let decode = run_cohere_transcribe_greedy_decode_loop(
         &config,
         tokenizer,
@@ -454,7 +369,6 @@ pub(crate) struct CohereDecoderGraphRuntime {
     /// bakes the cross-attention view's frame count into the persistent
     /// graph's topology at build time.
     reuse_cross_frame_count: usize,
-    cached_positions: usize,
     last_step_compute_evidence: Option<GgmlSelectionEvidenceRef>,
     n_seq: usize,
     // Every graph-visible handle and persistent session above must drop before
@@ -463,7 +377,7 @@ pub(crate) struct CohereDecoderGraphRuntime {
     // Load-bearing for every `Loaded` weight handle above. In the unified
     // owner this upgrades the encoder's same-thread pack binding instead of
     // allocating a second decoder weight arena.
-    loaded_weights: Option<GgmlLoadedWeightContext>,
+    _loaded_weights: Option<GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
 }
 
@@ -489,21 +403,6 @@ impl CohereDecoderWeightTensor {
             Self::Static(tensor) => Some(tensor),
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct CoherePromptDebugTensors<'a> {
-    token_state: GgmlCpuTensor<'a>,
-    position_state: GgmlCpuTensor<'a>,
-    emb_ln: GgmlCpuTensor<'a>,
-    l0_attn_norm: GgmlCpuTensor<'a>,
-    l0_q_proj: GgmlCpuTensor<'a>,
-    l0_k_proj: GgmlCpuTensor<'a>,
-    l0_v_proj: GgmlCpuTensor<'a>,
-    h0_after_sa: GgmlCpuTensor<'a>,
-    h0_after_ca: GgmlCpuTensor<'a>,
-    h0_after_ffn: GgmlCpuTensor<'a>,
-    final_state: GgmlCpuTensor<'a>,
 }
 
 #[derive(Clone, Copy)]
@@ -555,47 +454,30 @@ struct CohereDecoderCrossCacheLayerRuntime {
     hidden_size: usize,
 }
 
-struct CohereDecoderGraphStepExecutor<'a> {
-    runtime: &'a mut CohereDecoderGraphRuntime,
-}
+impl Seq2SeqDecoder for CohereDecoderGraphRuntime {
+    type Audio = CohereTranscribeEncoderOutput;
+    type Error = CohereDecoderGraphError;
 
-impl<'a> CohereDecoderGraphStepExecutor<'a> {
-    fn from_runtime(
-        runtime: &'a mut CohereDecoderGraphRuntime,
-        encoder_output: &CohereTranscribeEncoderOutput,
-    ) -> Result<Self, CohereDecoderGraphError> {
-        runtime.populate_cross_attention_cache(encoder_output)?;
-        Ok(Self { runtime })
-    }
-}
-
-impl Seq2SeqGreedyDecodeStepExecutor for CohereDecoderGraphStepExecutor<'_> {
-    fn decode_step_logits(
+    fn prepare(
         &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        let prefix = input
-            .initial_prompt_tokens
-            .iter()
-            .copied()
-            .chain(input.generated_tokens.iter().copied())
-            .collect::<Vec<_>>();
-        self.runtime.compute_step_output(&prefix).map_err(|error| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            }
-        })
+        audio: &Self::Audio,
+        state: Seq2SeqDecoderState,
+    ) -> Result<(), Self::Error> {
+        self.activate_decoder_state(state)?;
+        self.populate_cross_attention_cache(audio)
+    }
+
+    fn append(
+        &mut self,
+        tokens: &[u32],
+        past: usize,
+    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error> {
+        self.compute_step_output(tokens, past)
     }
 
     fn take_compute_evidence(&mut self) -> Option<GgmlSelectionEvidenceRef> {
-        self.runtime.last_step_compute_evidence.take()
+        self.last_step_compute_evidence.take()
     }
-}
-
-enum CohereDecoderWeightSource<'a> {
-    Uploaded,
-    Preflight(&'a GgufRuntimeSourcePreflight),
-    SharedCpu(GgmlLoadedWeightContext),
 }
 
 impl CohereDecoderGraphRuntime {
@@ -649,111 +531,13 @@ impl CohereDecoderGraphRuntime {
         preflight: &GgufRuntimeSourcePreflight,
         reuse_mode: GgmlDecodeReuseMode,
     ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_impl(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            cross_hidden_size,
-            backend,
-            prefer_cpu_backend,
-            1,
-            CohereDecoderWeightSource::Preflight(preflight),
-            DeviceGreedyStepOutputMode::FullLogits,
-            reuse_mode,
-        )
-    }
-
-    pub(super) fn new_with_shared_cpu_weights(
-        decoder_weights: &CohereTranscribeDecoderWeights,
-        metadata: CohereTranscribeExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        loaded_weights: GgmlLoadedWeightContext,
-    ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_impl(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            metadata.decoder_d_model,
-            GgmlCpuGraphBackend::Cpu,
-            false,
-            1,
-            CohereDecoderWeightSource::SharedCpu(loaded_weights),
-            DeviceGreedyStepOutputMode::FullLogits,
-            GgmlDecodeReuseMode::FreshGraph,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new(
-        decoder_weights: &CohereTranscribeDecoderWeights,
-        metadata: CohereTranscribeExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        cross_hidden_size: usize,
-        backend: GgmlCpuGraphBackend,
-        prefer_cpu_backend: bool,
-    ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_reuse_mode(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            cross_hidden_size,
-            backend,
-            prefer_cpu_backend,
-            GgmlDecodeReuseMode::FreshGraph,
-        )
-    }
-
-    pub(crate) fn new_with_reuse_mode(
-        decoder_weights: &CohereTranscribeDecoderWeights,
-        metadata: CohereTranscribeExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        cross_hidden_size: usize,
-        backend: GgmlCpuGraphBackend,
-        prefer_cpu_backend: bool,
-        reuse_mode: GgmlDecodeReuseMode,
-    ) -> Result<Self, CohereDecoderGraphError> {
-        Self::new_with_n_seq_impl(
-            decoder_weights,
-            metadata,
-            decoder_state,
-            cross_hidden_size,
-            backend,
-            prefer_cpu_backend,
-            1,
-            CohereDecoderWeightSource::Uploaded,
-            DeviceGreedyStepOutputMode::FullLogits,
-            reuse_mode,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn new_with_n_seq_impl(
-        decoder_weights: &CohereTranscribeDecoderWeights,
-        metadata: CohereTranscribeExecutionMetadata,
-        decoder_state: Seq2SeqDecoderState,
-        cross_hidden_size: usize,
-        backend: GgmlCpuGraphBackend,
-        prefer_cpu_backend: bool,
-        n_seq: usize,
-        weight_source: CohereDecoderWeightSource<'_>,
-        greedy_step_output_mode: DeviceGreedyStepOutputMode,
-        reuse_mode: GgmlDecodeReuseMode,
-    ) -> Result<Self, CohereDecoderGraphError> {
+        let n_seq = 1;
+        let greedy_step_output_mode = DeviceGreedyStepOutputMode::FullLogits;
         decoder_state
             .validate()
             .map_err(|error| CohereDecoderGraphError::InvalidInput {
                 reason: error.to_string(),
             })?;
-        if n_seq == 0 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "cohere decoder n_seq must be positive".to_string(),
-            });
-        }
-        if n_seq != 1 && greedy_step_output_mode == DeviceGreedyStepOutputMode::DeviceTop1 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "cohere device top-1 requires n_seq=1".to_string(),
-            });
-        }
         validate_decoder_runtime_shapes(decoder_weights, metadata)?;
         validate_encoder_cross_dimensions(
             cross_hidden_size,
@@ -781,15 +565,11 @@ impl CohereDecoderGraphRuntime {
                     config.graph_size,
                 ));
         let runner = GgmlCpuGraphRunner::new(config).map_err(build_err("runner_init"))?;
-        let loaded_weights = match weight_source {
-            CohereDecoderWeightSource::Uploaded => None,
-            CohereDecoderWeightSource::Preflight(preflight) => Some(
-                runner
-                    .load_gguf_weight_context_from_preflight(preflight)
-                    .map_err(build_err("load_gguf_weight_context"))?,
-            ),
-            CohereDecoderWeightSource::SharedCpu(loaded) => Some(loaded),
-        };
+        let loaded_weights = Some(
+            runner
+                .load_gguf_weight_context_from_preflight(preflight)
+                .map_err(build_err("load_gguf_weight_context"))?,
+        );
         let arena_state = build_cohere_decoder_arena_state(
             &runner,
             loaded_weights.as_ref(),
@@ -806,7 +586,7 @@ impl CohereDecoderGraphRuntime {
             reuse: None,
             greedy_step_output_mode,
             reuse_mode,
-            loaded_weights,
+            _loaded_weights: loaded_weights,
             metadata,
             runner,
             arena: arena_state.arena,
@@ -824,20 +604,24 @@ impl CohereDecoderGraphRuntime {
             decoder_state,
             cross_capacity_frames: cross_alloc_frames,
             reuse_cross_frame_count: 0,
-            cached_positions: 0,
             last_step_compute_evidence: None,
             n_seq,
         })
     }
 
-    pub(crate) fn graph_lane(&self) -> (GgmlCpuGraphBackend, bool) {
-        (self.runner.backend_kind(), self.runner.uses_scheduler())
+    pub(super) fn set_output_mode(&mut self, mode: DeviceGreedyStepOutputMode) {
+        self.greedy_step_output_mode = mode;
     }
 
-    pub(crate) fn loaded_weight_binding_identity(&self) -> Option<GgmlLoadedWeightBindingIdentity> {
-        self.loaded_weights
-            .as_ref()
-            .map(|loaded| self.runner.loaded_weight_binding_identity(loaded))
+    pub(super) fn covers_resident_capacity(&self, state: Seq2SeqDecoderState) -> bool {
+        self.decoder_state.resident_capacity() == state.resident_capacity()
+    }
+
+    pub(super) fn release_compute_memory(&mut self) -> Result<(), CohereDecoderGraphError> {
+        self.reuse = None;
+        self.runner
+            .release_request_compute_residency()
+            .map_err(build_err("release_compute_memory"))
     }
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
@@ -846,12 +630,6 @@ impl CohereDecoderGraphRuntime {
         bytes.add_vec(&self.cross_layers, "cohere decoder cross-cache handles")?;
         bytes.add_vec(&self.self_kv_layers, "cohere decoder self-KV handles")?;
         Ok(bytes.finish())
-    }
-
-    pub(crate) fn construction_peak_system_memory_bytes(&self) -> Result<u64, String> {
-        self.retained_system_memory_bytes()?
-            .checked_add(device_top1_construction_transient_bytes())
-            .ok_or_else(|| "cohere decoder construction peak overflowed".to_string())
     }
 
     pub(crate) fn activate_decoder_state(
@@ -1159,7 +937,6 @@ impl CohereDecoderGraphRuntime {
                 ),
             });
         }
-        self.cached_positions = 0;
         self.decoder_state
             .cross_attention
             .validate_exact_shape(
@@ -1285,61 +1062,22 @@ impl CohereDecoderGraphRuntime {
 
     fn compute_step_output(
         &mut self,
-        decoder_tokens: &[u32],
+        decode_tokens: &[u32],
+        position_offset: usize,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, CohereDecoderGraphError> {
-        self.compute_step_output_with_mode(decoder_tokens, self.greedy_step_output_mode)
-    }
-
-    fn compute_step_output_with_mode(
-        &mut self,
-        decoder_tokens: &[u32],
-        output_mode: DeviceGreedyStepOutputMode,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, CohereDecoderGraphError> {
-        if self.n_seq != 1 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "single cohere decode step requires n_seq=1".to_string(),
-            });
-        }
-        let total_prefix_tokens = decoder_tokens.len();
-        if total_prefix_tokens == 0 {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: "decoder token_count must be > 0".to_string(),
-            });
-        }
-        let logical_max_positions = self.decoder_state.self_attention.logical_positions;
-        if total_prefix_tokens > logical_max_positions {
-            return Err(CohereDecoderGraphError::InvalidInput {
-                reason: format!(
-                    "decoder token_count {} exceeds max context {}",
-                    total_prefix_tokens, logical_max_positions
-                ),
-            });
-        }
-        let position_offset = self.cached_positions;
-        let single_token;
-        let decode_tokens: &[u32] = if position_offset == 0 {
-            decoder_tokens
-        } else {
-            if total_prefix_tokens != position_offset.saturating_add(1) {
-                return Err(CohereDecoderGraphError::InvalidInput {
-                    reason: format!(
-                        "incremental decoder prefix mismatch: got {} tokens, expected {} cached + 1",
-                        total_prefix_tokens, position_offset
-                    ),
-                });
-            }
-            single_token =
-                [*decoder_tokens
-                    .last()
-                    .ok_or(CohereDecoderGraphError::InvalidInput {
-                        reason: "incremental decoder step is missing last token".to_string(),
-                    })?];
-            &single_token
-        };
+        let output_mode = self.greedy_step_output_mode;
         let token_count = decode_tokens.len();
         let total_token_count = position_offset
             .checked_add(token_count)
             .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
+        if token_count == 0
+            || (position_offset != 0 && token_count != 1)
+            || total_token_count > self.decoder_state.self_attention.logical_positions
+        {
+            return Err(CohereDecoderGraphError::InvalidInput {
+                reason: "invalid Cohere decoder token span".into(),
+            });
+        }
         if position_offset > 0 && token_count == 1 && self.supports_reusable_decode_graph() {
             return self.compute_reused_incremental_step_output(
                 decode_tokens[0],
@@ -1441,20 +1179,6 @@ impl CohereDecoderGraphRuntime {
             self.emb_ln_bias.as_graph_tensor(),
             "decoder_emb_norm",
         )?;
-        let mut prompt_debug_tensors = Some(CoherePromptDebugTensors {
-            token_state,
-            position_state,
-            emb_ln: state,
-            l0_attn_norm: state,
-            l0_q_proj: state,
-            l0_k_proj: state,
-            l0_v_proj: state,
-            h0_after_sa: state,
-            h0_after_ca: state,
-            h0_after_ffn: state,
-            final_state: state,
-        });
-
         state = compose_seq2seq_decoder_layer_stack(
             &mut graph,
             state,
@@ -1470,7 +1194,6 @@ impl CohereDecoderGraphRuntime {
             self_kv_row_indices,
             self_attention_mask,
             &mut uploads,
-            &mut prompt_debug_tensors,
         )?;
 
         state = apply_affine_norm(
@@ -1480,11 +1203,6 @@ impl CohereDecoderGraphRuntime {
             self.out_ln_bias.as_graph_tensor(),
             "decoder_out_norm",
         )?;
-        if position_offset == 0
-            && let Some(debug) = prompt_debug_tensors.as_mut()
-        {
-            debug.final_state = state;
-        }
         let last_state = view_last_token_state(&graph, state, hidden, token_count)?;
         let logits = graph
             .mul_mat(self.output_head_weight.as_graph_tensor(), last_state)
@@ -1505,37 +1223,6 @@ impl CohereDecoderGraphRuntime {
         graph
             .set_output(output_root)
             .map_err(build_err("ggml_set_output(logits)"))?;
-        let debug_prompt_step =
-            std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_some() && position_offset == 0;
-        // When the debug-token dump is enabled, the intermediate taps below must
-        // also be marked as graph outputs (like logits) before
-        // `prepare_outputs_for_upload` runs the gallocr scheduler -- otherwise the
-        // scheduler's liveness-based buffer reuse would recycle their backend
-        // storage as soon as the last consumer inside the first decoder layer
-        // finishes, and the debug read-back below would return reused memory
-        // instead of the tap's actual values.
-        if debug_prompt_step {
-            let debug = prompt_debug_tensors.ok_or(CohereDecoderGraphError::InvalidInput {
-                reason: "missing prompt debug tensors for first decoder layer".to_string(),
-            })?;
-            for tap in [
-                debug.token_state,
-                debug.position_state,
-                debug.emb_ln,
-                debug.l0_attn_norm,
-                debug.l0_q_proj,
-                debug.l0_k_proj,
-                debug.l0_v_proj,
-                debug.h0_after_sa,
-                debug.h0_after_ca,
-                debug.h0_after_ffn,
-                debug.final_state,
-            ] {
-                graph
-                    .set_output(tap)
-                    .map_err(build_err("ggml_set_output(debug_tap)"))?;
-            }
-        }
         // Allocate the decode graph through the scheduler's gallocr for
         // liveness-based buffer reuse before uploading inputs, same ordering as
         // the sibling firered/moonshine decoders.
@@ -1545,59 +1232,13 @@ impl CohereDecoderGraphRuntime {
         for upload in uploads {
             upload.apply(&mut graph)?;
         }
-        let output = if debug_prompt_step {
-            if top1.is_some() {
-                return Err(CohereDecoderGraphError::InvalidInput {
-                    reason: "cohere debug-token output requires full logits".to_string(),
-                });
-            }
-            let debug = prompt_debug_tensors.ok_or(CohereDecoderGraphError::InvalidInput {
-                reason: "missing prompt debug tensors for first decoder layer".to_string(),
-            })?;
-            let outputs = graph
-                .compute_outputs_f32(&[
-                    (logits, self.metadata.vocab_size),
-                    (debug.token_state, hidden * token_count),
-                    (debug.position_state, hidden * token_count),
-                    (debug.emb_ln, hidden * token_count),
-                    (debug.l0_attn_norm, hidden * token_count),
-                    (debug.l0_q_proj, hidden * token_count),
-                    (debug.l0_k_proj, hidden * token_count),
-                    (debug.l0_v_proj, hidden * token_count),
-                    (debug.h0_after_sa, hidden * token_count),
-                    (debug.h0_after_ca, hidden * token_count),
-                    (debug.h0_after_ffn, hidden * token_count),
-                    (debug.final_state, hidden * token_count),
-                ])
-                .map_err(|error| CohereDecoderGraphError::GraphExecutionFailed {
-                    reason: error.to_string(),
-                })?;
-            emit_cohere_debug_prompt_intermediates_if_enabled(&outputs);
-            Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: outputs.into_iter().next().ok_or(
-                    CohereDecoderGraphError::InvalidInput {
-                        reason: "missing logits output".to_string(),
-                    },
-                )?,
-                greedy_token_hint: None,
-            }
-        } else {
-            compute_greedy_step_output_for_graph(
-                &mut graph,
-                logits,
-                top1,
-                self.metadata.vocab_size,
-                &mut self.last_step_compute_evidence,
-            )?
-        };
-        emit_cohere_debug_step_logits_if_enabled(
-            decode_tokens,
-            position_offset,
-            total_token_count,
-            &output.logits,
-        );
-        self.cached_positions = total_token_count;
-        Ok(output)
+        compute_greedy_step_output_for_graph(
+            &mut graph,
+            logits,
+            top1,
+            self.metadata.vocab_size,
+            &mut self.last_step_compute_evidence,
+        )
     }
 
     fn supports_reusable_decode_graph(&self) -> bool {
@@ -1691,7 +1332,6 @@ impl CohereDecoderGraphRuntime {
             self.metadata.vocab_size,
             &mut self.last_step_compute_evidence,
         )?;
-        self.cached_positions = total_tokens;
         Ok(output)
     }
 
@@ -1771,7 +1411,6 @@ impl CohereDecoderGraphRuntime {
             "reuse_decoder_emb_norm",
         )?;
         let mut uploads = Vec::new();
-        let mut prompt_debug_tensors = None;
         state = compose_seq2seq_decoder_layer_stack(
             graph,
             state,
@@ -1787,7 +1426,6 @@ impl CohereDecoderGraphRuntime {
             Some(row_index),
             Some(attention_mask),
             &mut uploads,
-            &mut prompt_debug_tensors,
         )?;
         debug_assert!(uploads.is_empty());
 
@@ -1907,7 +1545,7 @@ impl<'a> DecoderUpload<'a> {
 
 /// Cohere adapter around the shared `nn::decoder::seq2seq_layer_stack` driver.
 /// The family-specific layer body stays in `apply_decoder_layer`, preserving the
-/// exact op sequence, layer-0/prefill debug capture, and deferred upload order.
+/// exact op sequence and deferred upload order.
 #[allow(clippy::too_many_arguments)]
 fn compose_seq2seq_decoder_layer_stack<'a>(
     graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
@@ -1924,7 +1562,6 @@ fn compose_seq2seq_decoder_layer_stack<'a>(
     self_kv_row_indices: Option<crate::ggml_runtime::GgmlCpuTensor<'a>>,
     self_attention_mask: Option<crate::ggml_runtime::GgmlCpuTensor<'a>>,
     uploads: &mut Vec<DecoderUpload<'a>>,
-    prompt_debug_tensors: &mut Option<CoherePromptDebugTensors<'a>>,
 ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereDecoderGraphError> {
     seq2seq_layer_stack(
         graph,
@@ -1938,7 +1575,7 @@ fn compose_seq2seq_decoder_layer_stack<'a>(
                 length.layers, length.cross_layers, length.self_kv_layers
             ),
         },
-        |graph, state, layer_idx, layer_runtime, cross_runtime, self_kv_runtime| {
+        |graph, state, _, layer_runtime, cross_runtime, self_kv_runtime| {
             apply_decoder_layer(
                 graph,
                 state,
@@ -1954,11 +1591,6 @@ fn compose_seq2seq_decoder_layer_stack<'a>(
                 self_kv_row_indices,
                 self_attention_mask,
                 uploads,
-                if layer_idx == 0 && position_offset == 0 {
-                    Some(&mut *prompt_debug_tensors)
-                } else {
-                    None
-                },
             )
         },
     )
@@ -1979,13 +1611,11 @@ fn apply_decoder_layer<'a>(
     self_kv_row_indices: Option<crate::ggml_runtime::GgmlCpuTensor<'a>>,
     self_attention_mask: Option<crate::ggml_runtime::GgmlCpuTensor<'a>>,
     uploads: &mut Vec<DecoderUpload<'a>>,
-    mut prompt_debug_tensors: Option<&mut Option<CoherePromptDebugTensors<'a>>>,
 ) -> Result<crate::ggml_runtime::GgmlCpuTensor<'a>, CohereDecoderGraphError> {
     use crate::nn::decoder::{
         CrossKvHandle, SelfKvHandle, Seq2SeqLayerConfig, Seq2SeqLayerWeights, seq2seq_layer,
     };
 
-    let self_attn_input = state;
     let head_dim = hidden
         .checked_div(attention_heads)
         .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
@@ -2066,47 +1696,7 @@ fn apply_decoder_layer<'a>(
             "cohere_decoder_layer_self_mask",
         ));
     }
-    if let Some(slot) = prompt_debug_tensors.as_mut()
-        && let Some(debug) = slot.as_mut()
-    {
-        debug.emb_ln = self_attn_input;
-        debug.l0_attn_norm = block.taps.self_attn_norm;
-        debug.l0_q_proj = block.taps.q_proj;
-        debug.l0_k_proj = block.taps.k_proj;
-        debug.l0_v_proj = block.taps.v_proj;
-        debug.h0_after_sa = block.taps.after_self_attn;
-        debug.h0_after_ca = block.taps.after_cross_attn;
-        debug.h0_after_ffn = block.taps.after_ffn;
-    }
     Ok(block.output)
-}
-
-fn emit_cohere_debug_prompt_intermediates_if_enabled(outputs: &[Vec<f32>]) {
-    if std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_none() || outputs.len() < 12 {
-        return;
-    }
-    let labels = [
-        "token_state",
-        "position_state",
-        "emb_ln",
-        "l0_attn_norm",
-        "l0_q_proj",
-        "l0_k_proj",
-        "l0_v_proj",
-        "h0_after_sa",
-        "h0_after_ca",
-        "h0_after_ffn",
-        "final_state",
-    ];
-    for (label, values) in labels.iter().zip(outputs.iter().skip(1)) {
-        let preview = values
-            .iter()
-            .take(5)
-            .map(|value| format!("{value:.4}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        eprintln!("openasr cohere step 0 (prompt) {label}: [{preview}]");
-    }
 }
 
 fn validate_decoder_runtime_shapes(
@@ -2155,7 +1745,7 @@ fn validate_encoder_cross_dimensions(
     Ok(())
 }
 
-pub(super) fn decoder_max_generated_tokens_with_env(
+pub(super) fn decoder_max_generated_tokens(
     prompt_tokens: &[u32],
     metadata: CohereTranscribeExecutionMetadata,
     encoder_frame_count: usize,
@@ -2169,130 +1759,6 @@ pub(super) fn decoder_max_generated_tokens_with_env(
     .map_err(|error| CohereDecoderGraphError::InvalidInput {
         reason: error.to_string(),
     })
-}
-
-fn emit_cohere_debug_step_logits_if_enabled(
-    decode_tokens: &[u32],
-    position_offset: usize,
-    total_token_count: usize,
-    logits: &[f32],
-) {
-    if std::env::var_os("OPENASR_COHERE_DEBUG_TOKENS").is_none() || logits.is_empty() {
-        return;
-    }
-    let mut top_token = 0usize;
-    for token_id in 1..logits.len() {
-        if logits[token_id] > logits[top_token] {
-            top_token = token_id;
-        }
-    }
-    eprintln!(
-        "openasr cohere step logits: token_count={} position_offset={} total_token_count={} top_token={} top_logit={:.4} input_tokens={:?}",
-        decode_tokens.len(),
-        position_offset,
-        total_token_count,
-        top_token,
-        logits[top_token],
-        decode_tokens,
-    );
-}
-
-#[cfg(test)]
-fn project_hidden_sequence_with_bias(
-    weight: &CohereMatrixWeight,
-    bias: &CohereVectorWeight,
-    input_rows: &[f32],
-    input_width: usize,
-    row_count: usize,
-) -> Result<Vec<f32>, CohereDecoderGraphError> {
-    if bias.len != weight.rows {
-        return Err(CohereDecoderGraphError::InvalidWeight {
-            reason: format!(
-                "bias width {} does not match output width {} for {}",
-                bias.len, weight.rows, weight.name
-            ),
-        });
-    }
-    let bias_values = vector_values_for_cpu(bias)?;
-    let expected = input_width
-        .checked_mul(row_count)
-        .ok_or(CohereDecoderGraphError::ShapeOverflow)?;
-    if input_rows.len() != expected {
-        return Err(CohereDecoderGraphError::InvalidInput {
-            reason: format!(
-                "projection input length mismatch: got {}, expected {}",
-                input_rows.len(),
-                expected
-            ),
-        });
-    }
-    if weight.cols != input_width {
-        return Err(CohereDecoderGraphError::InvalidWeight {
-            reason: format!(
-                "projection input width mismatch for {}: weight cols={} input={}",
-                weight.name, weight.cols, input_width
-            ),
-        });
-    }
-    let mut out = vec![0.0_f32; row_count * weight.rows];
-    match weight.layout {
-        CohereMatrixLayout::RowsByColumns => {
-            for row_idx in 0..row_count {
-                let input = &input_rows[row_idx * input_width..(row_idx + 1) * input_width];
-                let output = &mut out[row_idx * weight.rows..(row_idx + 1) * weight.rows];
-                output.copy_from_slice(&bias_values);
-                for (out_idx, out_value) in output.iter_mut().enumerate() {
-                    let weight_row =
-                        &weight.values[out_idx * input_width..(out_idx + 1) * input_width];
-                    let mut acc = *out_value;
-                    for input_idx in 0..input_width {
-                        acc += input[input_idx] * weight_row[input_idx];
-                    }
-                    *out_value = acc;
-                }
-            }
-        }
-        CohereMatrixLayout::ColumnsByRows => {
-            if weight.rows == weight.cols {
-                for row_idx in 0..row_count {
-                    let input = &input_rows[row_idx * input_width..(row_idx + 1) * input_width];
-                    let output = &mut out[row_idx * weight.rows..(row_idx + 1) * weight.rows];
-                    output.copy_from_slice(&bias_values);
-                    for (out_idx, out_value) in output.iter_mut().enumerate().take(weight.rows) {
-                        let weight_row =
-                            &weight.values[out_idx * input_width..(out_idx + 1) * input_width];
-                        let mut acc = *out_value;
-                        for (input_idx, input_value) in input.iter().enumerate().take(input_width) {
-                            acc += *input_value * weight_row[input_idx];
-                        }
-                        *out_value = acc;
-                    }
-                }
-            } else {
-                for row_idx in 0..row_count {
-                    let input = &input_rows[row_idx * input_width..(row_idx + 1) * input_width];
-                    let output = &mut out[row_idx * weight.rows..(row_idx + 1) * weight.rows];
-                    output.copy_from_slice(&bias_values);
-                    for (input_idx, input_value) in input.iter().enumerate().take(input_width) {
-                        let weight_row =
-                            &weight.values[input_idx * weight.rows..(input_idx + 1) * weight.rows];
-                        for out_idx in 0..weight.rows {
-                            output[out_idx] += *input_value * weight_row[out_idx];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if out.iter().any(|value| !value.is_finite()) {
-        return Err(CohereDecoderGraphError::InvalidInput {
-            reason: format!(
-                "projection output for '{}' contains non-finite values",
-                weight.name
-            ),
-        });
-    }
-    Ok(out)
 }
 
 fn new_vector_tensor_in_arena(
@@ -3040,44 +2506,6 @@ mod tests {
     }
 
     #[test]
-    fn cross_cache_builds_finite_layer_rows() {
-        let (_runtime_path, preflight) = write_runtime_ready_preflight();
-        let metadata = super::super::runtime_contract::parse_cohere_transcribe_execution_metadata(
-            &preflight.metadata,
-        )
-        .expect("parse metadata");
-        let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
-        let decoder_weights =
-            super::super::decoder_weights::load_cohere_transcribe_decoder_weights_from_reader(
-                &reader, metadata,
-            )
-            .expect("decoder weights");
-        let encoder_output = sample_encoder_output(metadata);
-
-        let cache = build_cohere_cross_attention_cache_from_encoder_output(
-            &decoder_weights,
-            metadata,
-            &encoder_output,
-        )
-        .expect("cross cache");
-
-        assert_eq!(cache.layers.len(), metadata.decoder_layers);
-        assert_eq!(cache.frame_count, encoder_output.frame_count);
-        assert!(
-            cache
-                .layers
-                .iter()
-                .all(|layer| layer.key_rows.iter().all(|value| value.is_finite()))
-        );
-        assert!(
-            cache
-                .layers
-                .iter()
-                .all(|layer| layer.value_rows.iter().all(|value| value.is_finite()))
-        );
-    }
-
-    #[test]
     fn decoder_runtime_emits_finite_step_logits() {
         with_forced_cpu_backend_for_test(|| {
             let (_runtime_path, preflight) = write_runtime_ready_preflight();
@@ -3102,7 +2530,7 @@ mod tests {
             )
             .expect("prompt");
             let encoder_output = sample_encoder_output(metadata);
-            let mut runtime = CohereDecoderGraphRuntime::new(
+            let mut runtime = CohereDecoderGraphRuntime::new_from_preflight(
                 &decoder_weights,
                 metadata,
                 decoder_state(
@@ -3113,6 +2541,8 @@ mod tests {
                 encoder_output.hidden_size,
                 GgmlCpuGraphBackend::Cpu,
                 false,
+                &preflight,
+                GgmlDecodeReuseMode::FreshGraph,
             )
             .expect("decoder runtime");
             runtime
@@ -3120,117 +2550,12 @@ mod tests {
                 .expect("populate cross cache");
 
             let logits = runtime
-                .compute_step_output(&prompt.token_ids)
+                .compute_step_output(&prompt.token_ids, 0)
                 .expect("step logits")
                 .logits;
 
             assert_eq!(logits.len(), metadata.vocab_size);
             assert!(logits.iter().all(|value| value.is_finite()));
-        });
-    }
-
-    #[test]
-    fn device_top1_matches_full_logits_and_builds_reusable_output_root() {
-        with_forced_cpu_backend_for_test(|| {
-            let (_runtime_path, preflight) = write_runtime_ready_preflight();
-            let metadata =
-                super::super::runtime_contract::parse_cohere_transcribe_execution_metadata(
-                    &preflight.metadata,
-                )
-                .expect("parse metadata");
-            let reader = build_runtime_tensor_reader_from_preflight(&preflight).expect("reader");
-            let decoder_weights =
-                super::super::decoder_weights::load_cohere_transcribe_decoder_weights_from_reader(
-                    &reader, metadata,
-                )
-                .expect("decoder weights");
-            let tokenizer = CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata)
-                .expect("tokenizer");
-            let prompt = super::super::prompt::build_cohere_transcribe_decode_prompt(
-                &tokenizer,
-                metadata.decoder_start_token_id,
-                Some("en"),
-                &GgmlAsrExecutionOptions::default(),
-            )
-            .expect("prompt");
-            let encoder_output = sample_encoder_output(metadata);
-            let state = decoder_state(
-                metadata,
-                encoder_output.frame_count,
-                encoder_output.frame_count,
-            );
-            let mut full = CohereDecoderGraphRuntime::new(
-                &decoder_weights,
-                metadata,
-                state,
-                encoder_output.hidden_size,
-                GgmlCpuGraphBackend::Cpu,
-                false,
-            )
-            .expect("full-logits runtime");
-            let mut top1 = CohereDecoderGraphRuntime::new_with_n_seq_impl(
-                &decoder_weights,
-                metadata,
-                state,
-                encoder_output.hidden_size,
-                GgmlCpuGraphBackend::Cpu,
-                false,
-                1,
-                CohereDecoderWeightSource::Uploaded,
-                DeviceGreedyStepOutputMode::DeviceTop1,
-                GgmlDecodeReuseMode::FreshGraph,
-            )
-            .expect("device-top1 runtime");
-            full.populate_cross_attention_cache(&encoder_output)
-                .expect("populate full cross cache");
-            top1.populate_cross_attention_cache(&encoder_output)
-                .expect("populate top1 cross cache");
-
-            let first_logits = full
-                .compute_step_output(&prompt.token_ids)
-                .expect("fresh full logits")
-                .logits;
-            let first_expected = first_logits
-                .iter()
-                .enumerate()
-                .fold(0, |best, (index, value)| {
-                    if *value > first_logits[best] {
-                        index
-                    } else {
-                        best
-                    }
-                }) as u32;
-            let first_top1 = top1
-                .compute_step_output(&prompt.token_ids)
-                .expect("fresh device top1");
-            assert!(first_top1.logits.is_empty());
-            assert_eq!(first_top1.greedy_token_hint, Some(first_expected));
-
-            let mut next_prefix = prompt.token_ids.clone();
-            next_prefix.push(first_expected);
-            let next_logits = full
-                .compute_step_output(&next_prefix)
-                .expect("reused full logits")
-                .logits;
-            let next_expected = next_logits
-                .iter()
-                .enumerate()
-                .fold(0, |best, (index, value)| {
-                    if *value > next_logits[best] {
-                        index
-                    } else {
-                        best
-                    }
-                }) as u32;
-            let next_top1 = top1
-                .compute_step_output(&next_prefix)
-                .expect("second fresh device top1");
-            assert!(next_top1.logits.is_empty());
-            assert_eq!(next_top1.greedy_token_hint, Some(next_expected));
-
-            top1.build_reusable_decode_graph(DeviceGreedyStepOutputMode::DeviceTop1)
-                .expect("device top1 reusable graph");
-            assert!(top1.reuse.as_ref().and_then(|reuse| reuse.top1).is_some());
         });
     }
 
@@ -3269,13 +2594,15 @@ mod tests {
             };
             let initial_state =
                 decoder_state(metadata, small_encoder_output.frame_count, big_frame_count);
-            let mut runtime = CohereDecoderGraphRuntime::new(
+            let mut runtime = CohereDecoderGraphRuntime::new_from_preflight(
                 &decoder_weights,
                 metadata,
                 initial_state,
                 small_encoder_output.hidden_size,
                 GgmlCpuGraphBackend::Cpu,
                 false,
+                &preflight,
+                GgmlDecodeReuseMode::FreshGraph,
             )
             .expect("decoder runtime");
             let resident_capacity = runtime.cross_capacity_frames;
@@ -3311,7 +2638,7 @@ mod tests {
             )
             .expect("prompt");
             let logits = runtime
-                .compute_step_output(&prompt.token_ids)
+                .compute_step_output(&prompt.token_ids, 0)
                 .expect("step logits after logical shape change")
                 .logits;
             assert_eq!(logits.len(), metadata.vocab_size);
@@ -3354,7 +2681,7 @@ mod tests {
             )
             .expect("prompt");
             let encoder_output = sample_encoder_output(metadata);
-            let mut runtime = CohereDecoderGraphRuntime::new(
+            let mut runtime = CohereDecoderGraphRuntime::new_from_preflight(
                 &decoder_weights,
                 metadata,
                 decoder_state(
@@ -3365,6 +2692,8 @@ mod tests {
                 encoder_output.hidden_size,
                 GgmlCpuGraphBackend::Cpu,
                 false,
+                &preflight,
+                GgmlDecodeReuseMode::FreshGraph,
             )
             .expect("decoder runtime");
             runtime
@@ -3372,22 +2701,23 @@ mod tests {
                 .expect("populate cross cache");
 
             let prefill_logits = runtime
-                .compute_step_output(&prompt.token_ids)
+                .compute_step_output(&prompt.token_ids, 0)
                 .expect("prefill logits")
                 .logits;
             assert!(prefill_logits.iter().all(|value| value.is_finite()));
-            assert_eq!(runtime.cached_positions, prompt.token_ids.len());
 
             let mut next_prefix = prompt.token_ids.clone();
             next_prefix.push(0);
             let incremental_logits = runtime
-                .compute_step_output(&next_prefix)
+                .compute_step_output(
+                    &next_prefix[prompt.token_ids.len()..],
+                    prompt.token_ids.len(),
+                )
                 .expect("incremental logits")
                 .logits;
 
             assert_eq!(incremental_logits.len(), metadata.vocab_size);
             assert!(incremental_logits.iter().all(|value| value.is_finite()));
-            assert_eq!(runtime.cached_positions, next_prefix.len());
             assert!(lifecycle.snapshot().events.iter().any(|event| matches!(
                 event.kind,
                 crate::GgmlGraphLifecycleEventKind::KvWriteCommitted { .. }
@@ -3420,7 +2750,7 @@ mod tests {
             )
             .expect("prompt");
             let encoder_output = sample_encoder_output(metadata);
-            let mut incremental_runtime = CohereDecoderGraphRuntime::new(
+            let mut incremental_runtime = CohereDecoderGraphRuntime::new_from_preflight(
                 &decoder_weights,
                 metadata,
                 decoder_state(
@@ -3431,22 +2761,27 @@ mod tests {
                 encoder_output.hidden_size,
                 GgmlCpuGraphBackend::Cpu,
                 false,
+                &preflight,
+                GgmlDecodeReuseMode::FreshGraph,
             )
             .expect("incremental runtime");
             incremental_runtime
                 .populate_cross_attention_cache(&encoder_output)
                 .expect("populate cross cache");
             incremental_runtime
-                .compute_step_output(&prompt.token_ids)
+                .compute_step_output(&prompt.token_ids, 0)
                 .expect("prefill logits");
             let mut next_prefix = prompt.token_ids.clone();
             next_prefix.push(0);
             let incremental_logits = incremental_runtime
-                .compute_step_output(&next_prefix)
+                .compute_step_output(
+                    &next_prefix[prompt.token_ids.len()..],
+                    prompt.token_ids.len(),
+                )
                 .expect("incremental logits")
                 .logits;
 
-            let mut full_runtime = CohereDecoderGraphRuntime::new(
+            let mut full_runtime = CohereDecoderGraphRuntime::new_from_preflight(
                 &decoder_weights,
                 metadata,
                 decoder_state(
@@ -3457,13 +2792,15 @@ mod tests {
                 encoder_output.hidden_size,
                 GgmlCpuGraphBackend::Cpu,
                 false,
+                &preflight,
+                GgmlDecodeReuseMode::FreshGraph,
             )
             .expect("full runtime");
             full_runtime
                 .populate_cross_attention_cache(&encoder_output)
                 .expect("populate cross cache");
             let full_logits = full_runtime
-                .compute_step_output(&next_prefix)
+                .compute_step_output(&next_prefix, 0)
                 .expect("full-prefix logits")
                 .logits;
 
@@ -3499,8 +2836,14 @@ mod tests {
                 loaded
                     .populate_cross_attention_cache(&encoder_output)
                     .unwrap();
-                loaded.compute_step_output(&prompt.token_ids).unwrap();
-                let actual = loaded.compute_step_output(&next_prefix).unwrap().logits;
+                loaded.compute_step_output(&prompt.token_ids, 0).unwrap();
+                let actual = loaded
+                    .compute_step_output(
+                        &next_prefix[prompt.token_ids.len()..],
+                        prompt.token_ids.len(),
+                    )
+                    .unwrap()
+                    .logits;
                 assert!(actual.iter().all(|value| value.is_finite()));
                 assert_logits_select_same_token(&actual, &full_logits, "loaded reusable");
             }

@@ -74,13 +74,6 @@ impl HostNeutralPreparedRuntime for BuiltinPreparedRuntime {
 }
 
 impl BuiltinPreparedRuntime {
-    pub(crate) fn as_cohere_transcribe(&self) -> Option<&CoherePreparedRuntime> {
-        match self {
-            Self::CohereTranscribe(runtime) => Some(runtime),
-            _ => None,
-        }
-    }
-
     pub(crate) fn as_qwen3_asr(&self) -> Option<&Qwen3AsrPreparedRuntime> {
         match self {
             Self::Qwen3Asr(runtime) => Some(runtime),
@@ -432,7 +425,10 @@ mod tests {
             .expect("runtime b");
 
         assert!(Arc::ptr_eq(&runtime_a, &runtime_b));
-        assert!(runtime_a.as_ref().as_cohere_transcribe().is_some());
+        assert!(matches!(
+            &**runtime_a.as_ref(),
+            BuiltinPreparedRuntime::CohereTranscribe(_)
+        ));
     }
 
     #[test]
@@ -470,7 +466,10 @@ mod tests {
             !Arc::ptr_eq(&runtime_a, &runtime_b),
             "clear() must evict the cached runtime so the next call rebuilds it"
         );
-        assert!(runtime_b.as_ref().as_cohere_transcribe().is_some());
+        assert!(matches!(
+            &**runtime_b.as_ref(),
+            BuiltinPreparedRuntime::CohereTranscribe(_)
+        ));
 
         // After the rebuild, the cache is warm again: a third call reuses it.
         let runtime_c = build(&cache);

@@ -284,12 +284,6 @@ pub(crate) fn load_cohere_transcribe_encoder_weights_from_reader(
             out_norm_bias: vector(&names.out_norm_bias, enc_d_model)?,
         };
         fold_conformer_conv_batchnorm_into_depthwise(&mut layer, enc_d_model)?;
-        if layer_idx == 0 && std::env::var_os("OPENASR_COHERE_DEBUG_CONV_DIMS").is_some() {
-            eprintln!(
-                "openasr cohere conv dims: pw1={:?} dw={:?} pw2={:?}",
-                layer.conv_pw1_weight.dims, layer.conv_dw_weight.dims, layer.conv_pw2_weight.dims
-            );
-        }
         layers.push(layer);
     }
 
@@ -353,22 +347,6 @@ fn fold_conformer_conv_batchnorm_into_depthwise(
             gamma / (var + COHERE_ENCODER_CONV_BN_EPSILON).sqrt()
         })
         .collect::<Vec<_>>();
-    if std::env::var_os("OPENASR_COHERE_DEBUG_BN_FOLD").is_some() {
-        let mut scale_min = f32::INFINITY;
-        let mut scale_max = f32::NEG_INFINITY;
-        for value in &per_channel_scale {
-            scale_min = scale_min.min(*value);
-            scale_max = scale_max.max(*value);
-        }
-        eprintln!(
-            "openasr cohere bn-fold: tensor='{}' dims={:?} channel_axis={} scale_min={:.6} scale_max={:.6}",
-            layer.conv_dw_weight.name,
-            layer.conv_dw_weight.dims,
-            channel_axis,
-            scale_min,
-            scale_max
-        );
-    }
     for (index, value) in layer.conv_dw_weight.values.iter_mut().enumerate() {
         let channel = index_to_axis_coordinate(index, &layer.conv_dw_weight.dims, channel_axis)?;
         *value *= per_channel_scale[channel];

@@ -270,7 +270,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
         "models/native_execution_services/session.rs",
         "try_allocate_transaction",
     ),
-    ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
     ("models/firered_punc/runtime.rs", "try_allocate_transaction"),
     ("models/granite_speech/decode_session.rs", "try_allocate"),
     (
@@ -416,14 +415,9 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         })
         .collect();
     for (path, symbol) in [
-        ("models/cohere/ggml_executor.rs", "CohereDecoderRuntimePool"),
-        ("models/cohere/ggml_executor.rs", "CohereEncoderRuntimePool"),
-        ("models/cohere/ggml_executor.rs", "CohereUnifiedRuntimePool"),
         (
             "models/cohere_v2/weight_owner.rs",
             "CohereV2WeightOwnerActorPool",
-        ),
-        (
         ),
         (
             "models/whisper/ggml_executor.rs",

@@ -1,18 +1,10 @@
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::Arc;
 use thiserror::Error;
 
 use super::decoder_weights::CohereTranscribeDecoderWeights;
 use super::encoder_weights::CohereTranscribeEncoderWeights;
-use super::prompt::{
-    CohereTranscribeDecodePrompt, CohereTranscribeDecodePromptError,
-    build_cohere_transcribe_decode_prompt,
-};
-use super::runtime_contract::CohereTranscribeExecutionMetadata;
 use crate::audio::nemo_filterbank::{FE_MEL_FB, FE_WINDOW, NemoFilterbankPlan, load_frontend_plan};
-use crate::device::pack_weight_residency::PackWeightResidencyHandle;
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
-use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
 use crate::models::native_execution_services::session::LoadedModel;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::nn::cohere_bpe::CohereTranscribeTokenizer;
@@ -28,14 +20,10 @@ pub(crate) type CoherePreparedRuntime = LoadedModel<CoherePreparedWeights>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CoherePreparedWeights {
-    pub metadata: CohereTranscribeExecutionMetadata,
     pub tokenizer: Arc<CohereTranscribeTokenizer>,
     pub frontend_plan: NemoFilterbankPlan,
     pub encoder_weights: Arc<CohereTranscribeEncoderWeights>,
     pub decoder_weights: Arc<CohereTranscribeDecoderWeights>,
-    // CPU sessions join this file-backed charge. Tearing down a session must
-    // not release the cached model's mapping or refund its residency.
-    cpu_weight_residency: OnceLock<PackWeightResidencyHandle>,
 }
 
 impl CoherePreparedRuntime {
@@ -74,21 +62,6 @@ impl CoherePreparedRuntime {
         quote.finish()
     }
 
-    pub(crate) fn retain_cpu_weight_residency(&self) -> Result<(), String> {
-        use crate::models::native_execution_services::session::acquire_sealed_pack_weight_residency;
-
-        if self.cpu_weight_residency.get().is_some() {
-            return Ok(());
-        }
-        let residency = acquire_sealed_pack_weight_residency(
-            self.preflight.runtime_source(),
-            "cohere_weight_residency",
-        )?;
-        // Concurrent initializers join the same broker charge.
-        let _ = self.cpu_weight_residency.set(residency);
-        Ok(())
-    }
-
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         bytes.add(
@@ -117,6 +90,40 @@ impl CoherePreparedRuntime {
         )?;
         Ok(bytes.finish())
     }
+}
+
+pub(super) fn stage_quote(
+    proof: &GgufRuntimeSourcePreflight,
+    prefix: &str,
+    peak: u64,
+    retained: u64,
+) -> Result<
+    crate::models::system_memory_owner::SystemMemoryAllocationQuote,
+    crate::models::system_memory_owner::SystemMemoryOwnerError,
+> {
+    use crate::models::prepared_runtime_cache::PreparedRuntimeQuoteBuilder;
+    use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
+    let id = format!("cohere-{prefix}{}", proof.runtime_source().content_id());
+    let mut scratch = PreparedRuntimeQuoteBuilder::new::<CoherePreparedRuntime>(&id);
+    for tensor in proof
+        .tensor_index()
+        .tensors()
+        .iter()
+        .filter(|tensor| tensor.name.starts_with(prefix))
+    {
+        add_cohere_owned_payload_metadata(&mut scratch, tensor)?;
+        if cohere_tensor_materializes_f32(&tensor.name) {
+            scratch.add_tensor_f32(proof.tensor_index(), &tensor.name)?;
+        }
+    }
+    let bytes = scratch
+        .finish()?
+        .peak_bytes
+        .checked_add(peak)
+        .ok_or_else(|| {
+            SystemMemoryOwnerError::capacity_failure("cohere stage", "stage peak overflow")
+        })?;
+    SystemMemoryAllocationQuote::new(id, bytes, retained)
 }
 
 fn add_cohere_owned_payload_metadata(
@@ -184,21 +191,6 @@ fn cohere_tensor_materializes_f32(name: &str) -> bool {
             || name.ends_with("conv.dw.weight"))
 }
 
-impl CoherePreparedRuntime {
-    pub(crate) fn decode_prompt(
-        &self,
-        language: Option<&str>,
-        options: &GgmlAsrExecutionOptions,
-    ) -> Result<CohereTranscribeDecodePrompt, CohereTranscribeDecodePromptError> {
-        build_cohere_transcribe_decode_prompt(
-            &self.tokenizer,
-            self.metadata.decoder_start_token_id,
-            language,
-            options,
-        )
-    }
-}
-
 #[derive(Debug, Error)]
 pub(crate) enum CoherePreparedRuntimeError {
     #[error("cohere-transcribe runtime contract check failed: {reason}")]
@@ -236,21 +228,12 @@ pub(crate) fn build_cohere_prepared_runtime(
             reason: error.to_string(),
         }
     })?;
-    let debug_timings = std::env::var_os("OPENASR_COHERE_DEBUG_TIMINGS").is_some();
-    let tokenizer_start = Instant::now();
     let tokenizer =
         CohereTranscribeTokenizer::from_gguf_metadata(&preflight.metadata).map_err(|error| {
             CoherePreparedRuntimeError::TokenizerBuildFailed {
                 reason: error.to_string(),
             }
         })?;
-    if debug_timings {
-        eprintln!(
-            "openasr cohere prepared-runtime: stage=tokenizer elapsed_ms={:.2}",
-            tokenizer_start.elapsed().as_secs_f64() * 1000.0
-        );
-    }
-    let frontend_start = Instant::now();
     let frontend_plan = load_frontend_plan(
         &tensor_reader,
         metadata.n_fft,
@@ -264,13 +247,6 @@ pub(crate) fn build_cohere_prepared_runtime(
             reason: error.to_string(),
         },
     )?;
-    if debug_timings {
-        eprintln!(
-            "openasr cohere prepared-runtime: stage=frontend_plan elapsed_ms={:.2}",
-            frontend_start.elapsed().as_secs_f64() * 1000.0
-        );
-    }
-    let weights_start = Instant::now();
     let encoder_weights =
         load_cohere_transcribe_encoder_weights_from_reader(&tensor_reader, metadata).map_err(
             |error| CoherePreparedRuntimeError::EncoderWeightsBuildFailed {
@@ -284,21 +260,13 @@ pub(crate) fn build_cohere_prepared_runtime(
                     reason: error.to_string(),
                 },
             )?;
-    if debug_timings {
-        eprintln!(
-            "openasr cohere prepared-runtime: stage=weights elapsed_ms={:.2}",
-            weights_start.elapsed().as_secs_f64() * 1000.0
-        );
-    }
     Ok(LoadedModel {
         preflight: preflight.clone(),
         weights: CoherePreparedWeights {
-            metadata,
             tokenizer: Arc::new(tokenizer),
             frontend_plan,
             encoder_weights: Arc::new(encoder_weights),
             decoder_weights: Arc::new(decoder_weights),
-            cpu_weight_residency: OnceLock::new(),
         },
     })
 }
@@ -306,7 +274,6 @@ pub(crate) fn build_cohere_prepared_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
     use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
     use crate::validate_ggml_runtime_source_path;
     use crate::{
@@ -346,7 +313,6 @@ mod tests {
         )
         .expect("prepared runtime");
 
-        assert_eq!(runtime.metadata.encoder_layers, 2);
         assert_eq!(runtime.frontend_plan.n_mels, 32);
         assert_eq!(runtime.frontend_plan.window.len(), 400);
         assert_eq!(runtime.frontend_plan.mel_filters.len(), 32 * 201);
@@ -356,22 +322,6 @@ mod tests {
             runtime.tokenizer.token_id_by_content("<|endoftext|>"),
             Some(8)
         );
-    }
-
-    #[test]
-    fn prepared_runtime_builds_default_decode_prompt() {
-        let (_runtime_path, preflight) = write_runtime_ready_preflight();
-        let runtime = build_cohere_prepared_runtime(
-            &preflight,
-            crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
-        )
-        .expect("prepared runtime");
-        let prompt = runtime
-            .decode_prompt(Some("en"), &GgmlAsrExecutionOptions::default())
-            .expect("prompt");
-
-        assert_eq!(prompt.token_ids, vec![0, 1, 2, 3, 3, 4, 5, 6, 7]);
-        assert_eq!(prompt.eos_token_id, Some(8));
     }
 
     #[test]

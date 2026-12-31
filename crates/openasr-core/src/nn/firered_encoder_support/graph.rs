@@ -169,15 +169,6 @@ impl FireRedEncoderGraphRuntime {
         self.runner.loaded_weight_binding_identity(&self._loaded)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new(
-        preflight: &GgufRuntimeSourcePreflight,
-        metadata: impl Into<FireRedEncoderMetadata>,
-        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
-    ) -> Result<Self, FireRedEncoderError> {
-        Self::new_from_preflight(preflight, metadata, backend)
-    }
-
     pub(crate) fn new_from_preflight(
         preflight: &GgufRuntimeSourcePreflight,
         metadata: impl Into<FireRedEncoderMetadata>,

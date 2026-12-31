@@ -286,22 +286,8 @@ pub(crate) struct Seq2SeqLayerWeights<'a> {
     pub ffn_down_bias: GgmlCpuTensor<'a>,
 }
 
-/// Residual-boundary / projection taps matching cohere's first-layer prompt
-/// debug capture.
-#[derive(Clone, Copy)]
-pub(crate) struct Seq2SeqLayerTaps<'a> {
-    pub self_attn_norm: GgmlCpuTensor<'a>,
-    pub q_proj: GgmlCpuTensor<'a>,
-    pub k_proj: GgmlCpuTensor<'a>,
-    pub v_proj: GgmlCpuTensor<'a>,
-    pub after_self_attn: GgmlCpuTensor<'a>,
-    pub after_cross_attn: GgmlCpuTensor<'a>,
-    pub after_ffn: GgmlCpuTensor<'a>,
-}
-
 pub(crate) struct Seq2SeqLayerOutput<'a> {
     pub output: GgmlCpuTensor<'a>,
-    pub taps: Seq2SeqLayerTaps<'a>,
     /// `Some((mask, bits))` when `token_count > 1`. The caller must defer this
     /// f16 upload to after `set_output`, preserving the original ordering.
     pub deferred_self_mask: Option<(GgmlCpuTensor<'a>, Arc<[u16]>)>,
@@ -970,7 +956,6 @@ where
     let state = graph
         .add(self_attn_input, self_attn)
         .map_err(|source| map_err("ggml_add(self_residual)", source))?;
-    let after_self_attn = state;
 
     // ----- Cross-attention (queries from state, K/V from precomputed cache) -----
     let cross_attn_input = state;
@@ -1052,7 +1037,6 @@ where
     let state = graph
         .add(cross_attn_input, cross_attn)
         .map_err(|source| map_err("ggml_add(cross_residual)", source))?;
-    let after_cross_attn = state;
 
     // ----- Feed-forward (ReLU) -----
     let ffn_input = state;
@@ -1102,19 +1086,9 @@ where
     let state = graph
         .add(ffn_input, ff)
         .map_err(|source| map_err("ggml_add(ffn_residual)", source))?;
-    let after_ffn = state;
 
     Ok(Seq2SeqLayerOutput {
         output: state,
-        taps: Seq2SeqLayerTaps {
-            self_attn_norm: attn_norm,
-            q_proj,
-            k_proj,
-            v_proj,
-            after_self_attn,
-            after_cross_attn,
-            after_ffn,
-        },
         deferred_self_mask,
     })
 }
