@@ -315,6 +315,94 @@ fn cpu_stream_sessions_share_one_accounted_model() {
     );
 }
 
+#[test]
+fn silent_stream_limit_does_not_block_cpu_file() {
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrStreamingExecutor, GgmlAsrStreamingSessionRequest,
+    };
+    use crate::models::native_execution_services::{
+        ActivationReservationContext, install_activation_reservation_context,
+        install_resolved_execution_lane,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let loose = temp.path().join("model.oasr");
+    write_fixture(&loose);
+    let root = temp.path().join("store");
+    let installed = admit_file(&loose, &root, |_| Ok(())).unwrap();
+    let lease = open_declared_lease(&root, &installed.digest, installed.size_bytes).unwrap();
+    let pack = PackVerifier.verify_admission_lease(&lease).unwrap();
+    crate::test_process_env::with_test_process_env(
+        [("OPENASR_MODELS_DIR", Some(root.into_os_string()))],
+        || {
+            let services = test_native_execution_services();
+            let _services = install_native_execution_services(&services);
+            let _cohort =
+                install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+            let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
+                Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+                AutoGpuPolicy::Never,
+            );
+            let lane = current_execution_lane_key(resolved_runtime.backend());
+            let family = builtin_adapter_descriptor(XASR_ZIPFORMER_GGML_ARCHITECTURE_ID);
+            let request = GgmlAsrStreamingSessionRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack: pack.clone(),
+                selected_family: family.clone(),
+                request_options: Default::default(),
+                configured_diarize: false,
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime,
+                execution_lane: lane.clone(),
+                final_text_processor: None,
+                session_context: crate::NativeAsrSessionContext::new("silent-limit"),
+                session_config: crate::NativeAsrStreamingSessionConfig::new().into(),
+            };
+            let executor = XasrZipformerGgmlExecutor::default();
+            let streams = (0..4)
+                .map(|_| executor.start_streaming_session(&request).unwrap())
+                .collect::<Vec<_>>();
+            let control = Arc::new(crate::TranscriptionControl::new());
+            let file = GgmlAsrExecutionViewRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack: pack.clone(),
+                selected_family: family,
+                prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(vec![0.0; 3200]),
+                request_options: Default::default(),
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime,
+                execution_context: Arc::new(crate::RequestExecutionContext::new(
+                    None,
+                    Arc::clone(&control),
+                )),
+            };
+            std::thread::scope(|scope| {
+                let (tx, rx) = mpsc::channel();
+                let executor = &executor;
+                let services = &services;
+                scope.spawn(move || {
+                    let _services = install_native_execution_services(services);
+                    let _lane = install_resolved_execution_lane(lane);
+                    let _cohort = install_activation_reservation_context(Some(
+                        ActivationReservationContext::files(1),
+                    ));
+                    let _threads = install_request_inference_threads_override(Some(1));
+                    tx.send(executor.execute_view(&file)).unwrap();
+                });
+                let result = rx.recv_timeout(Duration::from_secs(15));
+                if result.is_err() {
+                    control.request_cancel();
+                }
+                drop(streams);
+                result
+                    .expect("silent streams blocked CPU file")
+                    .expect("CPU file failed");
+            });
+        },
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn replacing_a_sealed_object_rejects_the_old_generation_even_with_identical_bytes() {
