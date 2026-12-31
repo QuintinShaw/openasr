@@ -46,4 +46,29 @@ The frontend converts audio into features. Families compose [shared neural block
 
 A family may use shared blocks, but not another family's private modules. The neural, audio, ggml, device, capacity and pack storage layers do not import concrete families. Model selection belongs to the registry and API routing layers; diarization and punctuation can call their auxiliary models.
 
+## Where model code goes
+
+New and migrated families follow four rules:
+
+1. One decode loop. A single request is a batch of width one.
+2. Decoder KV lives once, on the compute backend, and belongs to the request.
+3. Cancellation, phrase bias, timestamps, truncation and progress are implemented once, in shared code.
+4. Family code never names a backend, reads an environment variable, or checks a model ID or pack digest. It declares capabilities in its architecture row and consumes resolved ones.
+
+| To change | Go to |
+| --- | --- |
+| What a family is and supports | its row in `arch/` |
+| Metadata, tensor names, frontend, prompt, text cleanup | `models/<family>/` |
+| Greedy decoding, stop rules, repetition guard | `models/seq2seq_greedy_decode.rs` |
+| Causal LLM decoding: prefill, steps, KV | `nn/causal_lm/session.rs` |
+| Attention, convolution, encoder and decoder layers | `nn/` |
+| Model reuse, concurrency, CPU thread budget | `models/native_execution_services/session.rs` |
+| Verified CPU reuse across requests | `models/sealed_cpu_session.rs` |
+| Memory admission | `models/system_memory_owner.rs` |
+| Backend and device choice | `device/` |
+| Long audio windows and stitching | `longform/` |
+| Downloads and installs | `pull/` |
+
+Paths are relative to `crates/openasr-core/src/`. Cohere v2 is the smallest complete family to copy from: one weight owner, with decoder state created per request.
+
 For changes, start with [model onboarding](MODEL_ONBOARDING.md), [GPU plugins](RELEASING.md#windows-gpu-plugins) or [contributor checks](../.github/CONTRIBUTING.md).
