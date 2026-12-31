@@ -5,20 +5,10 @@
 //! builder turns one verified source and execution candidate into a topology;
 //! backend code later materializes that topology as a host import or a device
 //! copy.
-#![allow(dead_code)]
 
 use crate::device::execution_policy::{ExecutionCandidate, ExecutionIntent};
 use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::pack_verifier::VerifiedPack;
-
-/// The semantic placement partition of a resident component.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ResidentPartition {
-    /// The component is not tied to a physical execution lane.
-    HostNeutral,
-    /// The component owns state on one physical execution lane.
-    DeviceOwning,
-}
 
 /// Backend-neutral representation alternatives declared by a component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +27,13 @@ pub(crate) enum ResidentPlacementVariant {
 /// Lifecycle phase in which a resident component is materialized or used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ResidentPhase {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "native execution services match Load when filtering resident components"
+        )
+    )]
     Load,
     Prepare,
     Execute,
@@ -46,7 +43,6 @@ pub(crate) enum ResidentPhase {
 /// Lifetime boundary of a resident component.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ResidentLifetime {
-    Process,
     ExecutionScope,
     Request,
     Session,
@@ -202,9 +198,7 @@ impl ResidentArchitectureId {
     }
 }
 
-/// Inputs are private to the architecture module. In production the preflight
-/// is always borrowed from the proof; the test-only alternate constructor exists
-/// solely to prove generation mismatch rejection.
+/// Preflight is always borrowed from the verified pack.
 pub(super) struct ResidentTopologyInputs<'a> {
     verified_pack: &'a VerifiedPack,
     preflight: &'a GgufRuntimeSourcePreflight,
@@ -231,24 +225,6 @@ impl<'a> ResidentTopologyInputs<'a> {
             allow_unified_runtime,
         }
     }
-
-    #[cfg(test)]
-    fn with_preflight_for_test(
-        verified_pack: &'a VerifiedPack,
-        preflight: &'a GgufRuntimeSourcePreflight,
-        candidate: &'a ExecutionCandidate,
-        intent: &'a ExecutionIntent,
-        session: &'a ResidentSessionEnvelope,
-    ) -> Self {
-        Self {
-            verified_pack,
-            preflight,
-            candidate,
-            intent,
-            session,
-            allow_unified_runtime: false,
-        }
-    }
 }
 
 /// Dynamic request envelope used only for semantic session planning.
@@ -261,31 +237,6 @@ pub(crate) struct ResidentSessionEnvelope {
 }
 
 impl ResidentSessionEnvelope {
-    const fn new(
-        decoder_capacity: ResidentDecoderCapacity,
-        active_slots: u16,
-        max_sessions: u16,
-    ) -> Self {
-        Self {
-            decoder_capacity,
-            active_slots,
-            max_sessions,
-            deferred_dynamic_session: false,
-        }
-    }
-
-    pub(crate) const fn decoder_capacity(self) -> ResidentDecoderCapacity {
-        self.decoder_capacity
-    }
-
-    pub(crate) const fn active_slots(self) -> u16 {
-        self.active_slots
-    }
-
-    pub(crate) const fn max_sessions(self) -> u16 {
-        self.max_sessions
-    }
-
     /// Envelope for Prepare/Load quoting. Request/session components are not
     /// reserved here; they stay JIT behind the prepared topology.
     pub(crate) const fn activation_prepare() -> Self {
@@ -326,47 +277,22 @@ impl ResidentSessionEnvelope {
 /// Owner keys accept this token instead of arbitrary component/path strings.
 #[derive(Debug)]
 pub(crate) struct VerifiedResidentComponent<'a> {
-    architecture: &'static str,
     spec: &'static ResidentComponentSpec,
-    verified_pack: &'a VerifiedPack,
+    // Bind the token lifetime to the verified source.
+    _verified_pack: &'a VerifiedPack,
     /// The topology variant resolved by the descriptor from the execution shape.
     /// Representation alternatives remain unresolved until a backend reports the
     /// actual host-import or device-copy outcome.
     resolved_variant: ResidentPlacementVariant,
-    session: &'a ResidentSessionEnvelope,
 }
 
 impl<'a> VerifiedResidentComponent<'a> {
-    pub(crate) fn architecture(&self) -> &'static str {
-        self.architecture
-    }
-
     pub(crate) fn spec(&self) -> &'static ResidentComponentSpec {
         self.spec
     }
 
-    pub(crate) fn verified_pack(&self) -> &'a VerifiedPack {
-        self.verified_pack
-    }
-
-    pub(crate) fn preflight(&self) -> &'a GgufRuntimeSourcePreflight {
-        self.verified_pack.preflight()
-    }
-
     pub(crate) const fn resolved_variant(&self) -> ResidentPlacementVariant {
         self.resolved_variant
-    }
-
-    pub(crate) const fn session(&self) -> ResidentSessionEnvelope {
-        *self.session
-    }
-
-    pub(crate) fn dependencies(&self) -> &'static [&'static str] {
-        self.spec.dependencies()
-    }
-
-    pub(crate) fn component_session(&self) -> Option<SessionFootprintSpec> {
-        self.spec.session()
     }
 }
 
@@ -462,7 +388,7 @@ impl ResidentFootprintFacet {
     }
 
     pub(crate) fn validate(self) -> Result<(), ResidentFootprintValidationError> {
-        if self.components.is_empty() {
+        if self.components().is_empty() {
             return Err(ResidentFootprintValidationError::EmptyComponents);
         }
         for (index, component) in self.components.iter().enumerate() {
@@ -480,7 +406,7 @@ impl ResidentFootprintFacet {
             if component.representations.is_empty() {
                 return Err(ResidentFootprintValidationError::EmptyRepresentations);
             }
-            if component.placement_variants.is_empty() {
+            if component.placement_variants().is_empty() {
                 return Err(ResidentFootprintValidationError::EmptyPlacementVariants);
             }
             if component.checkout.max_instances() == 0 {
@@ -489,7 +415,7 @@ impl ResidentFootprintFacet {
             if component.checkout.is_serialized() && component.checkout.max_instances() != 1 {
                 return Err(ResidentFootprintValidationError::SerializedCheckoutMustBeOne);
             }
-            if let Some(session) = component.session {
+            if let Some(session) = component.session() {
                 session.validate()?;
             }
             for (dependency_index, dependency) in component.dependencies.iter().enumerate() {
@@ -580,11 +506,9 @@ impl ResidentFootprintFacet {
                 validate_session_envelope_for_component(inputs.session, component_session)?;
             }
             components.push(VerifiedResidentComponent {
-                architecture: architecture.as_str(),
                 spec,
-                verified_pack: inputs.verified_pack,
+                _verified_pack: inputs.verified_pack,
                 resolved_variant,
-                session: inputs.session,
             });
         }
         Ok(ResidentTopology {
@@ -789,116 +713,118 @@ pub(crate) const FIRERED_LLM_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
 pub(crate) const OMNILINGUAL_LLM_FIXTURE_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
     EXECUTION_STATE_FOOTPRINT;
 
-const STREAM_VAD_EMBEDDED: ResidentComponentSpec = ResidentComponentSpec::new(
-    "embedded-model",
-    "v1",
-    ResidentPhase::Load,
-    ResidentLifetime::ExecutionScope,
-    NO_DEPENDENCIES,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::serialized(),
-    None,
-);
-const STREAM_VAD_EMBEDDED_DEPENDENCY: &[&str] = &["embedded-model"];
-const STREAM_VAD_HOST_SESSION: ResidentComponentSpec = ResidentComponentSpec::new(
-    "host-session",
-    "v1",
-    ResidentPhase::Stream,
-    ResidentLifetime::Session,
-    STREAM_VAD_EMBEDDED_DEPENDENCY,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::serialized(),
-    Some(STREAM_SESSION),
-);
-const STREAM_VAD_ACCELERATED_ACTOR: ResidentComponentSpec = ResidentComponentSpec::new(
-    "accelerated-actor",
-    "v1",
-    ResidentPhase::Stream,
-    ResidentLifetime::ExecutionScope,
-    STREAM_VAD_EMBEDDED_DEPENDENCY,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::bounded(2),
-    None,
-);
-pub(crate) const FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[
-        STREAM_VAD_EMBEDDED,
-        STREAM_VAD_HOST_SESSION,
-        STREAM_VAD_ACCELERATED_ACTOR,
-    ]);
-
-const FORCED_ALIGNER_PREPARED_ASSETS: ResidentComponentSpec = ResidentComponentSpec::new(
-    "prepared-assets",
-    "v1",
-    ResidentPhase::Prepare,
-    ResidentLifetime::ExecutionScope,
-    NO_DEPENDENCIES,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::serialized(),
-    None,
-);
-const FORCED_ALIGNER_ASSETS_DEPENDENCY: &[&str] = &["prepared-assets"];
-const FORCED_ALIGNER_AUDIO_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
-    "audio-runtime",
-    "v1",
-    ResidentPhase::Execute,
-    ResidentLifetime::Request,
-    FORCED_ALIGNER_ASSETS_DEPENDENCY,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::bounded(4),
-    None,
-);
-const FORCED_ALIGNER_DECODER_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
-    "decoder-runtime",
-    "v1",
-    ResidentPhase::Execute,
-    ResidentLifetime::Request,
-    FORCED_ALIGNER_ASSETS_DEPENDENCY,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::bounded(4),
-    None,
-);
-const FORCED_ALIGNER_LOGITS_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
-    "logits-runtime",
-    "v1",
-    ResidentPhase::Execute,
-    ResidentLifetime::Request,
-    FORCED_ALIGNER_ASSETS_DEPENDENCY,
-    BOTH_BINDINGS,
-    UNIFIED_AND_SPLIT,
-    ResidentCheckout::bounded(4),
-    None,
-);
-pub(crate) const QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
-    ResidentFootprintFacet::new(&[
-        FORCED_ALIGNER_PREPARED_ASSETS,
-        FORCED_ALIGNER_AUDIO_RUNTIME,
-        FORCED_ALIGNER_DECODER_RUNTIME,
-        FORCED_ALIGNER_LOGITS_RUNTIME,
-    ]);
-
 #[cfg(test)]
-pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)] = &[
-    ("firered-stream-vad", FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT),
-    ("redimnet2", EXECUTION_STATE_FOOTPRINT),
-    ("pyannote-segmentation", EXECUTION_STATE_FOOTPRINT),
-    ("diarizen-segmentation", EXECUTION_STATE_FOOTPRINT),
-    (
-        crate::diarize::nemotron::pack::FAMILY,
-        EXECUTION_STATE_FOOTPRINT,
-    ),
-    ("firered-punc", EXECUTION_STATE_FOOTPRINT),
-    (
-        "qwen3-forced-aligner",
-        QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT,
-    ),
-];
+pub(crate) const AUXILIARY_RESIDENT_FOOTPRINTS: &[(&str, ResidentFootprintFacet)] = {
+    const STREAM_VAD_EMBEDDED: ResidentComponentSpec = ResidentComponentSpec::new(
+        "embedded-model",
+        "v1",
+        ResidentPhase::Load,
+        ResidentLifetime::ExecutionScope,
+        NO_DEPENDENCIES,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::serialized(),
+        None,
+    );
+    const STREAM_VAD_EMBEDDED_DEPENDENCY: &[&str] = &["embedded-model"];
+    const STREAM_VAD_HOST_SESSION: ResidentComponentSpec = ResidentComponentSpec::new(
+        "host-session",
+        "v1",
+        ResidentPhase::Stream,
+        ResidentLifetime::Session,
+        STREAM_VAD_EMBEDDED_DEPENDENCY,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::serialized(),
+        Some(STREAM_SESSION),
+    );
+    const STREAM_VAD_ACCELERATED_ACTOR: ResidentComponentSpec = ResidentComponentSpec::new(
+        "accelerated-actor",
+        "v1",
+        ResidentPhase::Stream,
+        ResidentLifetime::ExecutionScope,
+        STREAM_VAD_EMBEDDED_DEPENDENCY,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::bounded(2),
+        None,
+    );
+    const FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+        ResidentFootprintFacet::new(&[
+            STREAM_VAD_EMBEDDED,
+            STREAM_VAD_HOST_SESSION,
+            STREAM_VAD_ACCELERATED_ACTOR,
+        ]);
+
+    const FORCED_ALIGNER_PREPARED_ASSETS: ResidentComponentSpec = ResidentComponentSpec::new(
+        "prepared-assets",
+        "v1",
+        ResidentPhase::Prepare,
+        ResidentLifetime::ExecutionScope,
+        NO_DEPENDENCIES,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::serialized(),
+        None,
+    );
+    const FORCED_ALIGNER_ASSETS_DEPENDENCY: &[&str] = &["prepared-assets"];
+    const FORCED_ALIGNER_AUDIO_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
+        "audio-runtime",
+        "v1",
+        ResidentPhase::Execute,
+        ResidentLifetime::Request,
+        FORCED_ALIGNER_ASSETS_DEPENDENCY,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::bounded(4),
+        None,
+    );
+    const FORCED_ALIGNER_DECODER_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
+        "decoder-runtime",
+        "v1",
+        ResidentPhase::Execute,
+        ResidentLifetime::Request,
+        FORCED_ALIGNER_ASSETS_DEPENDENCY,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::bounded(4),
+        None,
+    );
+    const FORCED_ALIGNER_LOGITS_RUNTIME: ResidentComponentSpec = ResidentComponentSpec::new(
+        "logits-runtime",
+        "v1",
+        ResidentPhase::Execute,
+        ResidentLifetime::Request,
+        FORCED_ALIGNER_ASSETS_DEPENDENCY,
+        BOTH_BINDINGS,
+        UNIFIED_AND_SPLIT,
+        ResidentCheckout::bounded(4),
+        None,
+    );
+    const QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
+        ResidentFootprintFacet::new(&[
+            FORCED_ALIGNER_PREPARED_ASSETS,
+            FORCED_ALIGNER_AUDIO_RUNTIME,
+            FORCED_ALIGNER_DECODER_RUNTIME,
+            FORCED_ALIGNER_LOGITS_RUNTIME,
+        ]);
+
+    &[
+        ("firered-stream-vad", FIRERED_STREAM_VAD_RESIDENT_FOOTPRINT),
+        ("redimnet2", EXECUTION_STATE_FOOTPRINT),
+        ("pyannote-segmentation", EXECUTION_STATE_FOOTPRINT),
+        ("diarizen-segmentation", EXECUTION_STATE_FOOTPRINT),
+        (
+            crate::diarize::nemotron::pack::FAMILY,
+            EXECUTION_STATE_FOOTPRINT,
+        ),
+        ("firered-punc", EXECUTION_STATE_FOOTPRINT),
+        (
+            "qwen3-forced-aligner",
+            QWEN_FORCED_ALIGNER_RESIDENT_FOOTPRINT,
+        ),
+    ]
+};
 
 #[cfg(test)]
 pub(crate) const TEST_RESIDENT_FOOTPRINT: ResidentFootprintFacet =
@@ -911,9 +837,6 @@ pub(crate) enum ResidentDecoderCapacity {
     TokenPositions {
         self_attention: usize,
         cross_attention: usize,
-    },
-    FrameCount {
-        frames: usize,
     },
 }
 
@@ -1004,7 +927,7 @@ mod tests {
             topology.dependency_order(),
             &["model-binding", "execution-state", "decoder-state"]
         );
-        assert!(topology.components()[2].component_session().is_some());
+        assert!(topology.components()[2].spec().session().is_some());
         let firered_split = FIRERED_LLM_RESIDENT_FOOTPRINT
             .build_topology(
                 ResidentArchitectureId::from_descriptor("firered-llm-conformer-adapter-qwen2"),
@@ -1133,20 +1056,18 @@ mod tests {
             validate_session_envelope_for_component(&bad, DECODER_SESSION),
             Err(ResidentTopologyError::SessionEnvelopeMismatch)
         );
-        let bad_capacity =
-            ResidentSessionEnvelope::new(ResidentDecoderCapacity::FrameCount { frames: 1 }, 1, 4);
+        let bad_capacity = ResidentSessionEnvelope {
+            decoder_capacity: ResidentDecoderCapacity::None,
+            ..ResidentSessionEnvelope::test_cohere()
+        };
         assert_eq!(
             validate_session_envelope_for_component(&bad_capacity, DECODER_SESSION),
             Err(ResidentTopologyError::SessionEnvelopeMismatch)
         );
-        let bad_active_slots = ResidentSessionEnvelope::new(
-            ResidentDecoderCapacity::TokenPositions {
-                self_attention: 0,
-                cross_attention: 0,
-            },
-            2,
-            4,
-        );
+        let bad_active_slots = ResidentSessionEnvelope {
+            active_slots: 2,
+            ..ResidentSessionEnvelope::test_cohere()
+        };
         assert_eq!(
             validate_session_envelope_for_component(&bad_active_slots, DECODER_SESSION),
             Err(ResidentTopologyError::SessionEnvelopeMismatch)
@@ -1186,7 +1107,11 @@ mod tests {
             Err(ResidentFootprintValidationError::ActiveSlotsExceedSessions)
         );
         assert_eq!(
-            ResidentSessionEnvelope::new(ResidentDecoderCapacity::None, 0, 1).validate(),
+            ResidentSessionEnvelope {
+                active_slots: 0,
+                ..ResidentSessionEnvelope::activation_prepare()
+            }
+            .validate(),
             Err(ResidentTopologyError::InvalidSessionEnvelope(
                 ResidentFootprintValidationError::ZeroSessionLimit
             ))

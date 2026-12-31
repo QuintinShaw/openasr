@@ -475,14 +475,11 @@ pub(crate) fn ggml_type_name_checked(raw: i32) -> Result<*const c_char, InvalidG
 }
 
 pub(crate) const GGML_LSTM_GATE_ORDER_IOFC: c_int = 0;
-pub(crate) const GGML_LSTM_GATE_ORDER_IFGO: c_int = 1;
 
-#[allow(dead_code)]
 pub(crate) const GGML_ROPE_TYPE_NEOX: c_int = 2;
 
 /// GPT-J / interleaved RoPE layout (rotates adjacent pairs x[2i], x[2i+1]).
 /// Matches HuggingFace `repeat_interleave(2)` rotary embedding (e.g. Moonshine).
-#[allow(dead_code)]
 pub(crate) const GGML_ROPE_TYPE_NORMAL: c_int = 0;
 
 #[repr(C)]
@@ -692,11 +689,6 @@ unsafe extern "C" {
         backend: GgmlBackendRaw,
         flags: u64,
     ) -> c_int;
-    pub(crate) fn ggml_backend_memory_api_quarantine_v1(
-        api: *const GgmlBackendMemoryApiV1,
-        backend: GgmlBackendRaw,
-        request: *const GgmlBackendMemoryQuarantineV1,
-    ) -> c_int;
     pub(crate) fn ggml_backend_sched_graph_compute(
         sched: GgmlBackendSchedRaw,
         cgraph: GgmlCgraphRaw,
@@ -826,7 +818,6 @@ unsafe extern "C" {
     pub(crate) fn ggml_blck_size(type_: c_int) -> i64;
     pub(crate) fn ggml_type_size(type_: c_int) -> usize;
     pub(crate) fn ggml_row_size(type_: c_int, ne: i64) -> usize;
-    #[allow(dead_code)]
     pub(crate) fn ggml_is_quantized(type_: c_int) -> bool;
     pub(crate) fn ggml_get_type_traits(type_: c_int) -> *const GgmlTypeTraits;
     pub(crate) fn ggml_quantize_chunk(
@@ -911,13 +902,11 @@ unsafe extern "C" {
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)] // last-max binding; unused until a native last-max lane is authorized
     pub(crate) fn ggml_argmax(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_argmax_first(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     #[cfg(test)]
     pub(crate) fn ggml_top_k(ctx: GgmlContextRaw, a: GgmlTensorRaw, k: c_int) -> GgmlTensorRaw;
     pub(crate) fn ggml_scale(ctx: GgmlContextRaw, a: GgmlTensorRaw, s: f32) -> GgmlTensorRaw;
-    pub(crate) fn ggml_sum(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_sum_rows(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_mean(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_norm(ctx: GgmlContextRaw, a: GgmlTensorRaw, eps: f32) -> GgmlTensorRaw;
@@ -936,15 +925,12 @@ unsafe extern "C" {
         b: GgmlTensorRaw,
         dim: c_int,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_rms_norm(ctx: GgmlContextRaw, a: GgmlTensorRaw, eps: f32) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_repeat(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_repeat_4d(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -983,13 +969,11 @@ unsafe extern "C" {
         mask: GgmlTensorRaw,
         scale: f32,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_ssm_conv(
         ctx: GgmlContextRaw,
         sx: GgmlTensorRaw,
         c: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_lstm_seq(
         ctx: GgmlContextRaw,
         x: GgmlTensorRaw,
@@ -1018,8 +1002,6 @@ unsafe extern "C" {
         shift: f32,
         linear_scale: f32,
     ) -> GgmlTensorRaw;
-    pub(crate) fn ggml_exp(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_im2col(
         ctx: GgmlContextRaw,
         kernel: GgmlTensorRaw,
@@ -1043,7 +1025,6 @@ unsafe extern "C" {
     ) -> GgmlTensorRaw;
     pub(crate) fn ggml_swiglu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_silu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_cast(ctx: GgmlContextRaw, a: GgmlTensorRaw, type_: c_int) -> GgmlTensorRaw;
     pub(crate) fn ggml_cont(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_nelements(tensor: GgmlTensorRaw) -> i64;
@@ -1097,7 +1078,6 @@ unsafe extern "C" {
         nb2: usize,
         offset: usize,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_view_4d(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -1115,7 +1095,6 @@ unsafe extern "C" {
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_set_rows(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -1180,7 +1159,6 @@ unsafe extern "C" {
         dilation0: c_int,
         dilation1: c_int,
     ) -> GgmlTensorRaw;
-    #[allow(dead_code)]
     pub(crate) fn ggml_rope_ext(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,

@@ -21,46 +21,52 @@ pub(crate) struct BackendDeviceProof {
 }
 
 #[derive(Debug, Error)]
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "Windows discovery failure codes remain a stable machine protocol on every host"
-    )
-)]
 pub(crate) enum BackendDeviceProbeError {
+    #[cfg(windows)]
     #[error("target-scoped discovery is unsupported for this provider")]
     UnsupportedProvider,
+    #[cfg(windows)]
     #[error("the {provider} driver is unavailable: {message}")]
     DriverUnavailable {
         provider: &'static str,
         message: String,
     },
+    #[cfg(any(windows, test))]
     #[error("the signed provider discovery runtime is unavailable: {0}")]
     DiscoveryRuntimeUnavailable(String),
+    #[cfg(any(windows, test))]
     #[error("{0} reported no supported GPU")]
     NoDevice(&'static str),
+    #[cfg(any(windows, test))]
     #[error("the provider reported an invalid target: {0}")]
     UnknownTarget(String),
+    #[cfg(windows)]
     #[error("the {provider} driver query failed: {message}")]
     DriverQueryFailed {
         provider: &'static str,
         message: String,
     },
+    #[cfg(not(windows))]
     #[error("target-scoped provider discovery is currently supported only on Windows")]
-    #[cfg_attr(windows, allow(dead_code))]
     UnsupportedPlatform,
 }
 
 impl BackendDeviceProbeError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
+            #[cfg(windows)]
             Self::UnsupportedProvider => "provider_discovery_unsupported",
+            #[cfg(windows)]
             Self::DriverUnavailable { .. } => "driver_unavailable",
+            #[cfg(any(windows, test))]
             Self::DiscoveryRuntimeUnavailable(_) => "discovery_runtime_unavailable",
+            #[cfg(any(windows, test))]
             Self::NoDevice(_) => "no_device",
+            #[cfg(any(windows, test))]
             Self::UnknownTarget(_) => "unknown_target",
+            #[cfg(windows)]
             Self::DriverQueryFailed { .. } => "driver_query_failed",
+            #[cfg(not(windows))]
             Self::UnsupportedPlatform => "platform_unsupported",
         }
     }

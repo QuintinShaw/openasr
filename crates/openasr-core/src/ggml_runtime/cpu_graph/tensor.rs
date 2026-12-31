@@ -472,12 +472,10 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                     "ggml_sqrt input" => "ggml_sqrt input must be f32",
                     "ggml_log input" => "ggml_log input must be f32",
                     "ggml_scale input" => "ggml_scale input must be f32",
-                    "ggml_sum input" => "ggml_sum input must be f32",
                     "ggml_sum_rows input" => "ggml_sum_rows input must be f32",
                     "ggml_mean input" => "ggml_mean input must be f32",
                     "ggml_norm input" => "ggml_norm input must be f32",
                     "ggml_rms_norm input" => "ggml_rms_norm input must be f32",
-                    "ggml_exp input" => "ggml_exp input must be f32",
                     "ggml_silu input" => "ggml_silu input must be f32",
                     "ggml_repeat input" => "ggml_repeat input must be f32",
                     "ggml_repeat target" => "ggml_repeat target must be f32",
@@ -570,7 +568,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         })
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_supported_storage_type(
         &self,
         type_: i32,
@@ -724,7 +721,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_cpy_compatible(
         &self,
         src: GgmlCpuTensor<'a>,
@@ -750,7 +746,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_set_rows_compatible(
         &self,
         dst: GgmlCpuTensor<'a>,
@@ -788,7 +783,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_rope_ext_compatible(
         &self,
         input: GgmlCpuTensor<'a>,
@@ -840,7 +834,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(super) fn ensure_ssm_conv_compatible(
         &self,
         state_and_input: GgmlCpuTensor<'a>,

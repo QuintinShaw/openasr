@@ -132,11 +132,6 @@ impl RedimNetFrontend {
         }
     }
 
-    /// Number of mel bins (`72`).
-    pub(crate) fn n_mels(&self) -> usize {
-        N_MELS
-    }
-
     pub(crate) fn persistent_host_commitment_bytes(
         &self,
     ) -> Result<u64, super::super::weights::WeightsError> {

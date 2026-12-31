@@ -11,7 +11,6 @@
 //! stale-output defect. Production compact authorization requires independent
 //! native-only cases C and D compared against a host oracle from a separate
 //! full-logits run.
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    GgmlCpuGraphBackend, GgmlCpuGraphBuilder, GgmlCpuGraphConfig, GgmlCpuGraphError,
-    GgmlCpuGraphRunner, GgmlCpuTensor, GgmlDecodeOutputPlan, GgmlDecodeReuseMode,
-    GgmlGraphLifecycleCollector, GgmlGraphLifecycleSnapshot, GgmlGraphRebuildReason,
-    GgmlPersistentGraphSession, RequestBackendPreference, install_request_backend_override,
+    GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlCpuTensor,
+    GgmlDecodeOutputPlan, GgmlDecodeReuseMode, GgmlGraphLifecycleCollector,
+    GgmlGraphLifecycleSnapshot, GgmlGraphRebuildReason, GgmlPersistentGraphSession,
+    RequestBackendPreference, install_request_backend_override,
 };
 use crate::device::execution_route::{ExecutionProvider, ResolvedExecutionRoute};
 
@@ -202,26 +201,6 @@ pub enum DiagnosticDecoderGraphMode {
 pub enum DiagnosticDecodeSelection {
     CompleteLogitsHostFirstMax,
     NativeArgmaxFirst,
-}
-
-/// One diagnostic dual-output execution. Agreement here is not compact
-/// authorization.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DiagnosticDualOutputConformanceResult {
-    pub logits: Vec<f32>,
-    pub device_token: i32,
-    pub host_first_max_token: i32,
-    pub tokens_match: bool,
-    pub top2: DiagnosticTop2,
-}
-
-impl DiagnosticDualOutputConformanceResult {
-    /// Dual-output agreement is diagnostic only. This never authorizes a
-    /// production compact token path.
-    pub const fn authorizes_production_compact(&self) -> bool {
-        let _ = self;
-        false
-    }
 }
 
 /// Ranked top-2 finite values from one logits row.
@@ -647,278 +626,6 @@ pub enum EncoderKernelStageClass {
     InsufficientEvidence,
 }
 
-/// Bit-exact SHA-256 pair (`diagnostic_logits_sha256` hex) for one tap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EncoderKernelStageChecksumPair<'a> {
-    pub cpu: &'a str,
-    pub accel: &'a str,
-}
-
-impl EncoderKernelStageChecksumPair<'_> {
-    fn differs(self) -> bool {
-        self.cpu != self.accel
-    }
-}
-
-/// Per-layer checksums for encoder kernel-stage classification.
-///
-/// Values are hex SHA-256 strings, not family tensor types, so the classifier
-/// can sit in the shared diagnostic module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EncoderKernelStageLayerChecksums<'a> {
-    pub layer_index: usize,
-    pub ffn1_out: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub attn_out: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv_out: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub ffn2_out: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub block_out: Option<EncoderKernelStageChecksumPair<'a>>,
-}
-
-/// Ordered test-only FireRed Conv2d-subsampling checkpoints.
-///
-/// A classifier may name a subsample seam only when every checkpoint through
-/// that seam is present. This prevents a partial diagnostic dump from being
-/// promoted to an operator-level conclusion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EncoderKernelStageStemChecksums<'a> {
-    pub mel_4d: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv1_raw: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv1_bias: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv1_relu: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv2_raw: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv2_bias: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub conv2_relu: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub after_permute: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub after_cont: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub flat_2d: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub out_matmul: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub subsample_out: Option<EncoderKernelStageChecksumPair<'a>>,
-}
-
-/// Checksum-string input for [`classify_encoder_kernel_stage`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EncoderKernelStageClassificationInput<'a> {
-    pub stem: Option<EncoderKernelStageStemChecksums<'a>>,
-    pub subsample: Option<EncoderKernelStageChecksumPair<'a>>,
-    pub layers: &'a [EncoderKernelStageLayerChecksums<'a>],
-    pub encoder_output: Option<EncoderKernelStageChecksumPair<'a>>,
-}
-
-/// Class plus the first diverging layer/tap, when the evidence names one.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncoderKernelStageClassification {
-    pub class: EncoderKernelStageClass,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_divergent_layer: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_divergent_tap: Option<String>,
-}
-
-fn encoder_kernel_stage_result(
-    class: EncoderKernelStageClass,
-    layer: Option<usize>,
-    tap: Option<&'static str>,
-) -> EncoderKernelStageClassification {
-    EncoderKernelStageClassification {
-        class,
-        first_divergent_layer: layer,
-        first_divergent_tap: tap.map(str::to_string),
-    }
-}
-
-/// Classify the first CPU-vs-accelerator encoder kernel-stage divergence.
-///
-/// Checksums are opaque hex strings; the caller must hash with the same
-/// bit-exact `f32::to_bits` little-endian SHA-256 as
-/// [`diagnostic_logits_sha256`].
-pub fn classify_encoder_kernel_stage(
-    input: EncoderKernelStageClassificationInput<'_>,
-) -> EncoderKernelStageClassification {
-    if let Some(stem) = input.stem {
-        let ordered = [
-            (
-                stem.mel_4d,
-                EncoderKernelStageClass::SubsampleInput,
-                "mel_4d",
-            ),
-            (
-                stem.conv1_raw,
-                EncoderKernelStageClass::SubsampleConvolution,
-                "conv1_raw",
-            ),
-            (
-                stem.conv1_bias,
-                EncoderKernelStageClass::SubsampleBias,
-                "conv1_bias",
-            ),
-            (
-                stem.conv1_relu,
-                EncoderKernelStageClass::SubsampleRelu,
-                "conv1_relu",
-            ),
-            (
-                stem.conv2_raw,
-                EncoderKernelStageClass::SubsampleConvolution,
-                "conv2_raw",
-            ),
-            (
-                stem.conv2_bias,
-                EncoderKernelStageClass::SubsampleBias,
-                "conv2_bias",
-            ),
-            (
-                stem.conv2_relu,
-                EncoderKernelStageClass::SubsampleRelu,
-                "conv2_relu",
-            ),
-            (
-                stem.after_permute,
-                EncoderKernelStageClass::SubsampleLayout,
-                "after_permute",
-            ),
-            (
-                stem.after_cont,
-                EncoderKernelStageClass::SubsampleLayout,
-                "after_cont",
-            ),
-            (
-                stem.flat_2d,
-                EncoderKernelStageClass::SubsampleLayout,
-                "flat_2d",
-            ),
-            (
-                stem.out_matmul,
-                EncoderKernelStageClass::SubsampleOutputProjection,
-                "out_matmul",
-            ),
-            (
-                stem.subsample_out,
-                EncoderKernelStageClass::SubsampleOutputProjection,
-                "subsample_out",
-            ),
-        ];
-        for (tap, class, name) in ordered {
-            let Some(tap) = tap else {
-                return encoder_kernel_stage_result(
-                    EncoderKernelStageClass::InsufficientEvidence,
-                    None,
-                    Some(name),
-                );
-            };
-            if tap.differs() {
-                return encoder_kernel_stage_result(class, None, Some(name));
-            }
-        }
-    }
-
-    if input
-        .subsample
-        .is_some_and(EncoderKernelStageChecksumPair::differs)
-    {
-        return encoder_kernel_stage_result(
-            EncoderKernelStageClass::InsufficientEvidence,
-            None,
-            Some("subsample_out"),
-        );
-    }
-
-    let mut first_block_divergence: Option<&EncoderKernelStageLayerChecksums<'_>> = None;
-    for layer in input.layers {
-        if let Some(block_out) = layer.block_out
-            && block_out.differs()
-        {
-            first_block_divergence = Some(layer);
-            break;
-        }
-    }
-
-    if let Some(layer) = first_block_divergence {
-        let Some(ffn1) = layer.ffn1_out else {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::InsufficientEvidence,
-                Some(layer.layer_index),
-                Some("block_out"),
-            );
-        };
-        let Some(attn) = layer.attn_out else {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::InsufficientEvidence,
-                Some(layer.layer_index),
-                Some("block_out"),
-            );
-        };
-        let Some(conv) = layer.conv_out else {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::InsufficientEvidence,
-                Some(layer.layer_index),
-                Some("block_out"),
-            );
-        };
-        let Some(ffn2) = layer.ffn2_out else {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::InsufficientEvidence,
-                Some(layer.layer_index),
-                Some("block_out"),
-            );
-        };
-
-        if ffn1.differs() {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::InsufficientEvidence,
-                Some(layer.layer_index),
-                Some("ffn1_out"),
-            );
-        }
-        if attn.differs() {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::RelativePositionAttention,
-                Some(layer.layer_index),
-                Some("attn_out"),
-            );
-        }
-        if conv.differs() {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::DepthwiseConvolution,
-                Some(layer.layer_index),
-                Some("conv_out"),
-            );
-        }
-        if ffn2.differs() {
-            return encoder_kernel_stage_result(
-                EncoderKernelStageClass::InsufficientEvidence,
-                Some(layer.layer_index),
-                Some("ffn2_out"),
-            );
-        }
-        let tap = if layer
-            .block_out
-            .is_some_and(EncoderKernelStageChecksumPair::differs)
-        {
-            "block_out"
-        } else {
-            "encoder_output"
-        };
-        return encoder_kernel_stage_result(
-            EncoderKernelStageClass::EncoderReadback,
-            Some(layer.layer_index),
-            Some(tap),
-        );
-    }
-
-    if input
-        .encoder_output
-        .is_some_and(EncoderKernelStageChecksumPair::differs)
-    {
-        return encoder_kernel_stage_result(
-            EncoderKernelStageClass::EncoderReadback,
-            None,
-            Some("encoder_output"),
-        );
-    }
-
-    encoder_kernel_stage_result(EncoderKernelStageClass::InsufficientEvidence, None, None)
-}
-
 /// Host first-max oracle: the lowest finite index wins exact ties.
 pub fn diagnostic_host_first_max_token(logits: &[f32]) -> Option<i32> {
     let mut best_index = None;
@@ -933,17 +640,6 @@ pub fn diagnostic_host_first_max_token(logits: &[f32]) -> Option<i32> {
         }
     }
     best_index
-}
-
-/// Host last-max oracle used only to document XASR's current family policy.
-pub fn diagnostic_host_last_max_token(logits: &[f32]) -> Option<i32> {
-    logits
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, value)| value.is_finite())
-        .max_by(|(_, left), (_, right)| left.total_cmp(right))
-        .and_then(|(index, _)| i32::try_from(index).ok())
 }
 
 pub fn diagnostic_top2(logits: &[f32]) -> Option<DiagnosticTop2> {
@@ -983,94 +679,6 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
-}
-
-/// Same-graph dual-output diagnostic: one logits producer, two marked outputs.
-///
-/// The returned agreement must not be treated as production compact evidence.
-pub fn run_diagnostic_dual_output_conformance(
-    rows: &[&[f32]],
-) -> Result<Vec<DiagnosticDualOutputConformanceResult>, GgmlCpuGraphError> {
-    if rows.is_empty() {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "diagnostic dual-output requires at least one logits row",
-        });
-    }
-    let vocab = rows[0].len();
-    if vocab == 0 || rows.iter().any(|row| row.len() != vocab) {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "diagnostic dual-output rows must share a non-empty vocab width",
-        });
-    }
-
-    let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())?;
-    let mut session = runner.start_persistent_graph_session(1024 * 1024)?;
-    let (logits, token) = build_diagnostic_dual_output_graph(session.builder(), vocab)?;
-
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        session
-            .builder()
-            .set_f32_slice(logits, row, "diagnostic_dual_output_logits")?;
-        let (logits_out, tokens_out) = session
-            .builder()
-            .compute_outputs_f32_i32(&[(logits, vocab)], &[(token, 1)])?;
-        results.push(diagnostic_dual_output_result(
-            &logits_out[0],
-            tokens_out[0][0],
-        )?);
-    }
-    Ok(results)
-}
-
-fn build_diagnostic_dual_output_graph<'a>(
-    graph: &mut GgmlCpuGraphBuilder<'a>,
-    vocab: usize,
-) -> Result<(GgmlCpuTensor<'a>, GgmlCpuTensor<'a>), GgmlCpuGraphError> {
-    let logits = graph.new_tensor_2d_f32(vocab, 1, "diagnostic_dual_output_logits")?;
-    graph.set_input(logits)?;
-    graph.set_output(logits)?;
-    let token = graph.top1_argmax_first_max(logits)?;
-    graph.set_output(token)?;
-    graph.prepare_outputs_for_upload(&[logits, token])?;
-    Ok((logits, token))
-}
-
-fn diagnostic_dual_output_result(
-    logits: &[f32],
-    device_token: i32,
-) -> Result<DiagnosticDualOutputConformanceResult, GgmlCpuGraphError> {
-    let host_first_max_token =
-        diagnostic_host_first_max_token(logits).ok_or(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "diagnostic dual-output host first-max found no finite logit",
-        })?;
-    let top2 = diagnostic_top2(logits).ok_or(GgmlCpuGraphError::UnsupportedInputs {
-        reason: "diagnostic dual-output top-2 found no finite logit",
-    })?;
-    Ok(DiagnosticDualOutputConformanceResult {
-        logits: logits.to_vec(),
-        device_token,
-        host_first_max_token,
-        tokens_match: device_token == host_first_max_token,
-        top2,
-    })
-}
-
-/// Fresh/reuse four-quadrant probe on bounded logits fixtures.
-///
-/// Every quadrant owns an independent runtime instance so neither KV/storage
-/// state nor output topology can leak between complete and compact cases. Cases
-/// C/D are omitted when the family must stay on a host oracle (XASR last-max,
-/// MiMo RVQ first-max scores, SenseVoice full frames).
-pub fn run_diagnostic_four_quadrant_cpu_probe(
-    steps: &[&[f32]],
-    family_policy: DiagnosticFamilyCompactPolicy,
-) -> Result<DiagnosticFourQuadrantReport, GgmlCpuGraphError> {
-    run_diagnostic_four_quadrant_exact_route_probe(
-        ResolvedExecutionRoute::cpu(),
-        steps,
-        family_policy,
-    )
 }
 
 pub const GPU_DECODE_CONFORMANCE_SCHEMA: &str = "openasr.gpu-decode-conformance.v1";
@@ -2047,45 +1655,6 @@ pub fn classify_four_quadrant_first_divergence(
     DecodeFirstDivergenceClass::NoneObserved
 }
 
-/// CPU-only encoder/decoder split record. Other lanes exist as typed variants
-/// but are not executed in this batch.
-pub fn synthetic_cpu_encoder_decoder_split_record(
-    encoder_row: &[f32],
-    decoder_logits_steps: &[&[f32]],
-) -> Result<EncoderDecoderSplitProbeRecord, GgmlCpuGraphError> {
-    if decoder_logits_steps.is_empty()
-        || decoder_logits_steps.len() > SHORT_AUDIO_RECEIPT_MAX_DECODE_STEPS
-    {
-        return Err(GgmlCpuGraphError::UnsupportedInputs {
-            reason: "synthetic encoder/decoder split step count is empty or unbounded",
-        });
-    }
-    let mut host_token_ids = Vec::with_capacity(decoder_logits_steps.len());
-    let mut step_logits_hashes = Vec::with_capacity(decoder_logits_steps.len());
-    for row in decoder_logits_steps {
-        let token =
-            diagnostic_host_first_max_token(row).ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "synthetic encoder/decoder split host first-max found no finite logit",
-            })?;
-        host_token_ids.push(token);
-        step_logits_hashes.push(diagnostic_logits_sha256(row));
-    }
-    Ok(EncoderDecoderSplitProbeRecord {
-        lane: EncoderDecoderSplitLane::CpuEncoderCpuDecoder,
-        encoder_row_shape: vec![encoder_row.len() as u64],
-        encoder_checksum: Some(diagnostic_logits_sha256(encoder_row)),
-        layer_tap_tolerance: None,
-        cross_kv_checksum: Some(diagnostic_logits_sha256(encoder_row)),
-        step_logits_hashes,
-        host_token_ids: host_token_ids.clone(),
-        device_token_ids: host_token_ids,
-        reusable_row_indices: vec![0],
-        reusable_positions: vec![0],
-        mask_hashes: Vec::new(),
-        graph_rebuilt: true,
-    })
-}
-
 fn run_fresh_complete_logits(
     runner: &mut GgmlCpuGraphRunner,
     steps: &[&[f32]],
@@ -2300,53 +1869,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn diagnostic_dual_output_tie_fixture_and_scalar_refresh() {
-        let results = run_diagnostic_dual_output_conformance(&[
-            &DIAGNOSTIC_FIRST_MAX_TIE_LOGITS,
-            &DIAGNOSTIC_FIRST_MAX_REFRESH_LOGITS,
-        ])
-        .expect("diagnostic dual-output should execute");
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].device_token, DIAGNOSTIC_FIRST_MAX_TIE_TOKEN);
-        assert_eq!(
-            results[0].host_first_max_token,
-            DIAGNOSTIC_FIRST_MAX_TIE_TOKEN
-        );
-        assert!(results[0].tokens_match);
-        assert_eq!(results[0].top2.first_index, DIAGNOSTIC_FIRST_MAX_TIE_TOKEN);
-        assert_eq!(results[0].top2.first_value, 5.0);
-        assert_eq!(results[0].top2.second_index, Some(3));
-        assert_eq!(results[0].top2.margin, Some(0.0));
-        assert_eq!(results[1].device_token, DIAGNOSTIC_FIRST_MAX_REFRESH_TOKEN);
-        assert_eq!(
-            results[1].host_first_max_token,
-            DIAGNOSTIC_FIRST_MAX_REFRESH_TOKEN
-        );
-        assert_ne!(results[0].device_token, results[1].device_token);
-        assert!(!results[0].authorizes_production_compact());
-        assert!(!results[1].authorizes_production_compact());
-    }
-
-    #[test]
-    fn diagnostic_dual_output_never_authorizes_production_compact() {
-        let result = DiagnosticDualOutputConformanceResult {
-            logits: DIAGNOSTIC_FIRST_MAX_TIE_LOGITS.to_vec(),
-            device_token: DIAGNOSTIC_FIRST_MAX_TIE_TOKEN,
-            host_first_max_token: DIAGNOSTIC_FIRST_MAX_TIE_TOKEN,
-            tokens_match: true,
-            top2: diagnostic_top2(&DIAGNOSTIC_FIRST_MAX_TIE_LOGITS).expect("top2"),
-        };
-        assert!(!result.authorizes_production_compact());
-    }
-
-    #[test]
     fn diagnostic_four_quadrant_cpu_synthetic_agrees() {
         let steps: [&[f32]; 3] = [
             &DIAGNOSTIC_FIRST_MAX_TIE_LOGITS,
             &DIAGNOSTIC_FIRST_MAX_REFRESH_LOGITS,
             &[1.0, 4.0, 3.0, 0.0],
         ];
-        let report = run_diagnostic_four_quadrant_cpu_probe(
+        let report = run_diagnostic_four_quadrant_exact_route_probe(
+            ResolvedExecutionRoute::cpu(),
             &steps,
             DiagnosticFamilyCompactPolicy::NativeArgmaxFirstEligible,
         )
@@ -2612,8 +2142,12 @@ mod tests {
             DiagnosticFamilyCompactPolicy::FirstMaxScoreOracleOnly,
             DiagnosticFamilyCompactPolicy::FullFrameLogitsOnly,
         ] {
-            let report = run_diagnostic_four_quadrant_cpu_probe(&steps, policy)
-                .expect("A/B-only four-quadrant probe");
+            let report = run_diagnostic_four_quadrant_exact_route_probe(
+                ResolvedExecutionRoute::cpu(),
+                &steps,
+                policy,
+            )
+            .expect("A/B-only four-quadrant probe");
             assert!(report.case_c.is_none());
             assert!(report.case_d.is_none());
             assert_eq!(
@@ -2682,237 +2216,6 @@ mod tests {
             }),
             DecodeFirstDivergenceClass::EncoderCrossKvAllQuadrants
         );
-    }
-
-    const SAME: EncoderKernelStageChecksumPair<'static> = EncoderKernelStageChecksumPair {
-        cpu: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        accel: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    };
-    const DIFF: EncoderKernelStageChecksumPair<'static> = EncoderKernelStageChecksumPair {
-        cpu: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        accel: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    };
-
-    fn kernel_stage_layer(
-        layer_index: usize,
-        intra: Option<(
-            EncoderKernelStageChecksumPair<'static>,
-            EncoderKernelStageChecksumPair<'static>,
-            EncoderKernelStageChecksumPair<'static>,
-            EncoderKernelStageChecksumPair<'static>,
-        )>,
-        block_out: EncoderKernelStageChecksumPair<'static>,
-    ) -> EncoderKernelStageLayerChecksums<'static> {
-        let (ffn1_out, attn_out, conv_out, ffn2_out) = match intra {
-            Some((ffn1, attn, conv, ffn2)) => (Some(ffn1), Some(attn), Some(conv), Some(ffn2)),
-            None => (None, None, None, None),
-        };
-        EncoderKernelStageLayerChecksums {
-            layer_index,
-            ffn1_out,
-            attn_out,
-            conv_out,
-            ffn2_out,
-            block_out: Some(block_out),
-        }
-    }
-
-    fn stem_checksums(
-        first_difference: Option<&'static str>,
-    ) -> EncoderKernelStageStemChecksums<'static> {
-        let pair = |name| {
-            if first_difference == Some(name) {
-                Some(DIFF)
-            } else {
-                Some(SAME)
-            }
-        };
-        EncoderKernelStageStemChecksums {
-            mel_4d: pair("mel_4d"),
-            conv1_raw: pair("conv1_raw"),
-            conv1_bias: pair("conv1_bias"),
-            conv1_relu: pair("conv1_relu"),
-            conv2_raw: pair("conv2_raw"),
-            conv2_bias: pair("conv2_bias"),
-            conv2_relu: pair("conv2_relu"),
-            after_permute: pair("after_permute"),
-            after_cont: pair("after_cont"),
-            flat_2d: pair("flat_2d"),
-            out_matmul: pair("out_matmul"),
-            subsample_out: pair("subsample_out"),
-        }
-    }
-
-    #[test]
-    fn classify_encoder_kernel_stage_names_first_bounded_stem_seam() {
-        for (tap, class) in [
-            ("mel_4d", EncoderKernelStageClass::SubsampleInput),
-            ("conv1_raw", EncoderKernelStageClass::SubsampleConvolution),
-            ("conv1_bias", EncoderKernelStageClass::SubsampleBias),
-            ("conv1_relu", EncoderKernelStageClass::SubsampleRelu),
-            ("conv2_raw", EncoderKernelStageClass::SubsampleConvolution),
-            ("conv2_bias", EncoderKernelStageClass::SubsampleBias),
-            ("conv2_relu", EncoderKernelStageClass::SubsampleRelu),
-            ("after_permute", EncoderKernelStageClass::SubsampleLayout),
-            ("after_cont", EncoderKernelStageClass::SubsampleLayout),
-            ("flat_2d", EncoderKernelStageClass::SubsampleLayout),
-            (
-                "out_matmul",
-                EncoderKernelStageClass::SubsampleOutputProjection,
-            ),
-            (
-                "subsample_out",
-                EncoderKernelStageClass::SubsampleOutputProjection,
-            ),
-        ] {
-            let result = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-                stem: Some(stem_checksums(Some(tap))),
-                subsample: Some(DIFF),
-                layers: &[],
-                encoder_output: Some(DIFF),
-            });
-            assert_eq!(result.class, class, "tap={tap}");
-            assert_eq!(result.first_divergent_tap.as_deref(), Some(tap));
-            assert_eq!(result.first_divergent_layer, None);
-        }
-    }
-
-    #[test]
-    fn classify_encoder_kernel_stage_rejects_incomplete_stem_evidence() {
-        let mut stem = stem_checksums(None);
-        stem.conv2_bias = None;
-        let result = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: Some(stem),
-            subsample: Some(DIFF),
-            layers: &[],
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(result.class, EncoderKernelStageClass::InsufficientEvidence);
-        assert_eq!(result.first_divergent_tap.as_deref(), Some("conv2_bias"));
-    }
-
-    #[test]
-    fn classify_encoder_kernel_stage_contract_cases() {
-        let missing_intra = [kernel_stage_layer(0, None, DIFF)];
-        let missing = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &missing_intra,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(missing.class, EncoderKernelStageClass::InsufficientEvidence);
-        assert_eq!(missing.first_divergent_layer, Some(0));
-
-        let subsample_layers = [kernel_stage_layer(0, Some((SAME, DIFF, SAME, SAME)), DIFF)];
-        let subsample = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(DIFF),
-            layers: &subsample_layers,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(
-            subsample.class,
-            EncoderKernelStageClass::InsufficientEvidence
-        );
-        assert_eq!(
-            subsample.first_divergent_tap.as_deref(),
-            Some("subsample_out")
-        );
-
-        let layer0_same = kernel_stage_layer(0, Some((SAME, SAME, SAME, SAME)), SAME);
-        let attn_layers = [
-            layer0_same,
-            kernel_stage_layer(1, Some((SAME, DIFF, SAME, SAME)), DIFF),
-        ];
-        let attn = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &attn_layers,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(
-            attn.class,
-            EncoderKernelStageClass::RelativePositionAttention
-        );
-        assert_eq!(attn.first_divergent_layer, Some(1));
-        assert_eq!(attn.first_divergent_tap.as_deref(), Some("attn_out"));
-
-        let conv_layers = [kernel_stage_layer(0, Some((SAME, SAME, DIFF, SAME)), DIFF)];
-        let conv = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &conv_layers,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(conv.class, EncoderKernelStageClass::DepthwiseConvolution);
-        assert_eq!(conv.first_divergent_tap.as_deref(), Some("conv_out"));
-
-        let ffn1_layers = [kernel_stage_layer(0, Some((DIFF, DIFF, SAME, SAME)), DIFF)];
-        let ffn1 = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &ffn1_layers,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(ffn1.class, EncoderKernelStageClass::InsufficientEvidence);
-        assert_eq!(ffn1.first_divergent_tap.as_deref(), Some("ffn1_out"));
-
-        let ffn2_layers = [kernel_stage_layer(0, Some((SAME, SAME, SAME, DIFF)), DIFF)];
-        let ffn2 = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &ffn2_layers,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(ffn2.class, EncoderKernelStageClass::InsufficientEvidence);
-        assert_eq!(ffn2.first_divergent_tap.as_deref(), Some("ffn2_out"));
-
-        let readback_block_layers = [kernel_stage_layer(0, Some((SAME, SAME, SAME, SAME)), DIFF)];
-        let readback_block = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &readback_block_layers,
-            encoder_output: Some(DIFF),
-        });
-        assert_eq!(
-            readback_block.class,
-            EncoderKernelStageClass::EncoderReadback
-        );
-        assert_eq!(
-            readback_block.first_divergent_tap.as_deref(),
-            Some("block_out")
-        );
-
-        let matching_layers = [kernel_stage_layer(0, Some((SAME, SAME, SAME, SAME)), SAME)];
-        let readback_output =
-            classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-                stem: None,
-                subsample: Some(SAME),
-                layers: &matching_layers,
-                encoder_output: Some(DIFF),
-            });
-        assert_eq!(
-            readback_output.class,
-            EncoderKernelStageClass::EncoderReadback
-        );
-        assert_eq!(readback_output.first_divergent_layer, None);
-        assert_eq!(
-            readback_output.first_divergent_tap.as_deref(),
-            Some("encoder_output")
-        );
-
-        let all_same = classify_encoder_kernel_stage(EncoderKernelStageClassificationInput {
-            stem: None,
-            subsample: Some(SAME),
-            layers: &matching_layers,
-            encoder_output: Some(SAME),
-        });
-        assert_eq!(
-            all_same.class,
-            EncoderKernelStageClass::InsufficientEvidence
-        );
-        assert_eq!(all_same.first_divergent_layer, None);
-        assert_eq!(all_same.first_divergent_tap, None);
     }
 
     #[test]
@@ -3089,11 +2392,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_host_oracles_keep_family_tie_policies() {
-        assert_eq!(
-            diagnostic_host_last_max_token(&[3.0, 7.0, 7.0, 2.0]),
-            Some(2)
-        );
+    fn diagnostic_host_first_max_keeps_first_tie() {
         assert_eq!(
             diagnostic_host_first_max_token(&[3.0, 7.0, 7.0, 2.0]),
             Some(1)
@@ -3106,18 +2405,20 @@ mod tests {
 
     #[test]
     fn synthetic_encoder_decoder_split_serializes_into_receipt() {
-        let split = synthetic_cpu_encoder_decoder_split_record(
-            &[0.25, 0.5, 0.75],
-            &[
-                &DIAGNOSTIC_FIRST_MAX_TIE_LOGITS,
-                &DIAGNOSTIC_FIRST_MAX_REFRESH_LOGITS,
-            ],
-        )
-        .expect("synthetic CPU split");
-        assert_eq!(split.lane, EncoderDecoderSplitLane::CpuEncoderCpuDecoder);
-        assert_eq!(split.host_token_ids, vec![2, 0]);
-        assert_eq!(split.device_token_ids, split.host_token_ids);
-
+        let split = EncoderDecoderSplitProbeRecord {
+            lane: EncoderDecoderSplitLane::CpuEncoderCpuDecoder,
+            encoder_row_shape: vec![3],
+            encoder_checksum: None,
+            layer_tap_tolerance: None,
+            cross_kv_checksum: None,
+            step_logits_hashes: vec![diagnostic_logits_sha256(&DIAGNOSTIC_FIRST_MAX_TIE_LOGITS)],
+            host_token_ids: vec![2],
+            device_token_ids: vec![2],
+            reusable_row_indices: vec![0],
+            reusable_positions: vec![0],
+            mask_hashes: Vec::new(),
+            graph_rebuilt: true,
+        };
         let receipt = sample_receipt_with_diagnostics(ShortAudioReceiptDecodeDiagnostics {
             output_plan: ShortAudioReceiptOutputPlan::FullLogits,
             reuse_mode: ShortAudioReceiptReuseMode::FreshGraph,

@@ -59,10 +59,11 @@ struct StaticHandles {
 }
 
 #[derive(Clone)]
-#[cfg_attr(not(test), allow(dead_code))]
 struct TraceTensor {
+    #[cfg(test)]
     name: String,
     tensor: GgmlCpuTensor<'static>,
+    #[cfg(test)]
     len: usize,
 }
 
@@ -87,7 +88,7 @@ struct DiariZenPersistentGraph {
     session: GgmlPersistentGraphSession,
     pcm: GgmlCpuTensor<'static>,
     logits: GgmlCpuTensor<'static>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     traces: Vec<TraceTensor>,
 }
 
@@ -490,6 +491,7 @@ fn build_persistent_graph(
         session,
         pcm,
         logits,
+        #[cfg(test)]
         traces,
     })
 }
@@ -630,8 +632,10 @@ fn build_graph(
         .map_err(graph_error("wavlm_feature_mask"))?;
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "wavlm_feature_extractor".to_string(),
             tensor: state,
+            #[cfg(test)]
             len: frames * CONV_CHANNELS[6],
         });
     }
@@ -664,8 +668,10 @@ fn build_graph(
     )?;
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "wavlm_feature_projection".to_string(),
             tensor: state,
+            #[cfg(test)]
             len: frames * HIDDEN_SIZE,
         });
     }
@@ -674,8 +680,10 @@ fn build_graph(
         positional_convolution(graph, weights, state, frames, positional_conv_element_width)?;
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "wavlm_positional_conv".to_string(),
             tensor: positional,
+            #[cfg(test)]
             len: frames * HIDDEN_SIZE,
         });
     }
@@ -688,8 +696,10 @@ fn build_graph(
     // directly and never applies the outer transformer's final LayerNorm.
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "wavlm_transformer_preprocessed".to_string(),
             tensor: state,
+            #[cfg(test)]
             len: frames * HIDDEN_SIZE,
         });
     }
@@ -702,8 +712,10 @@ fn build_graph(
         state = wavlm_layer(graph, weights, arena, static_handles, state, frames, layer)?;
         if trace {
             traces.push(TraceTensor {
+                #[cfg(test)]
                 name: format!("wavlm_layer_{layer:02}"),
                 tensor: state,
+                #[cfg(test)]
                 len: frames * HIDDEN_SIZE,
             });
         }
@@ -717,8 +729,10 @@ fn build_graph(
     }
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "weighted_layer_sum_raw".to_string(),
             tensor: mixed,
+            #[cfg(test)]
             len: frames * HIDDEN_SIZE,
         });
     }
@@ -732,8 +746,10 @@ fn build_graph(
     )?;
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "projection_raw".to_string(),
             tensor: projection_raw,
+            #[cfg(test)]
             len: frames * CONFORMER_DIM,
         });
     }
@@ -746,13 +762,15 @@ fn build_graph(
     )?;
     if trace {
         traces.push(TraceTensor {
+            #[cfg(test)]
             name: "projection_norm".to_string(),
             tensor: state,
+            #[cfg(test)]
             len: frames * CONFORMER_DIM,
         });
     }
 
-    for (layer, &trace_name) in CONFORMER_TRACE_NAMES.iter().enumerate() {
+    for (layer, &_trace_name) in CONFORMER_TRACE_NAMES.iter().enumerate() {
         state = conformer_layer(
             graph,
             weights,
@@ -764,8 +782,10 @@ fn build_graph(
         )?;
         if trace {
             traces.push(TraceTensor {
-                name: trace_name.to_string(),
+                #[cfg(test)]
+                name: _trace_name.to_string(),
                 tensor: state,
+                #[cfg(test)]
                 len: frames * CONFORMER_DIM,
             });
         }

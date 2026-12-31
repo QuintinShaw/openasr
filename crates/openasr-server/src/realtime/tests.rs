@@ -329,20 +329,10 @@ fn backend_job_for_test(id: &str) -> BackendJob {
     }
 }
 
-/// Structural proof that `RealtimeBackendWorkItem::execution_context` is
-/// required, not optional: this only compiles because the field's type is
-/// the concrete `Arc<RequestExecutionContext>`. Never called; exists purely
-/// so `cargo check`/`clippy` re-verify the contract on every build.
-#[allow(dead_code)]
-fn require_concrete_execution_context(_: Arc<openasr_core::RequestExecutionContext>) {}
-
-#[allow(dead_code)]
-fn assert_realtime_backend_work_item_requires_execution_context(item: RealtimeBackendWorkItem) {
-    let RealtimeBackendWorkItem {
-        execution_context, ..
-    } = item;
-    require_concrete_execution_context(execution_context);
-}
+// Require a concrete request context on every work item.
+const _: fn(RealtimeBackendWorkItem) = |item| {
+    let _: Arc<openasr_core::RequestExecutionContext> = item.execution_context;
+};
 
 fn work_item_for_test(session_key: &str, id: &str) -> RealtimeBackendWorkItem {
     let (result_sender, _result_receiver) = mpsc::channel(4);

@@ -424,7 +424,6 @@ pub(crate) struct GgmlCpuTensor<'a> {
     /// cannot use a tensor borrowed from another builder or a static arena.
     /// `None` denotes an externally owned input/weight tensor, never a valid
     /// graph-local output declaration.
-    #[allow(dead_code)]
     owner_context: Option<NonNull<c_void>>,
     _marker: PhantomData<&'a ()>,
 }

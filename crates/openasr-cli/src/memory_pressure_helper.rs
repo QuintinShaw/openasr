@@ -35,11 +35,24 @@ const FLOOR_GUARD_BYTES: u64 = 256 * MIB;
 const MAX_ALLOCATION_FRACTION_DENOMINATOR: u64 = 2;
 
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub(crate) struct PressureHelperOptions {
     pub(crate) parent_pid: u32,
     pub(crate) candidate_required_bytes: u64,
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(
+            dead_code,
+            reason = "the shared CLI constructs this Windows-only safety limit on every host"
+        )
+    )]
     pub(crate) absolute_floor_bytes: u64,
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(
+            dead_code,
+            reason = "the shared CLI constructs this Windows-only safety limit on every host"
+        )
+    )]
     pub(crate) proportional_floor_basis_points: u16,
     pub(crate) timeout_seconds: u64,
 }

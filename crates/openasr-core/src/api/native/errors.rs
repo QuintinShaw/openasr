@@ -46,7 +46,6 @@ impl NativeAsrError {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn session_backpressure(message: impl Into<String>) -> Self {
         Self::SessionFailed {
             message: format!(

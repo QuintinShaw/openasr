@@ -864,7 +864,7 @@ pub(crate) fn arena_context_bytes() -> usize {
 /// before its native tensor context and backend buffer.
 struct RedimNetResidentWeights {
     weights: RedimNetBackboneWeights<'static>,
-    arena: GgmlStaticTensorArena,
+    _arena: GgmlStaticTensorArena,
 }
 
 /// One thread-confined resident runtime. `resident` drops before `runner`, so
@@ -891,8 +891,6 @@ impl RedimNetResidentRuntime {
         backend: GgmlCpuGraphBackend,
         placement: crate::device::execution_policy::ExecutionPlacement,
     ) -> Result<Self, RedimNetBackboneError> {
-        #[cfg(test)]
-        REDIMNET_RUNTIME_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let runner =
             GgmlCpuGraphRunner::new(runner_config_with_threads(n_threads, backend, placement))?;
         let arena = runner.start_static_tensor_arena(arena_context_bytes())?;
@@ -922,7 +920,7 @@ impl RedimNetResidentRuntime {
             graph: None,
             resident: RedimNetResidentWeights {
                 weights: loaded,
-                arena,
+                _arena: arena,
             },
             runner,
             n_threads,
@@ -974,15 +972,6 @@ impl RedimNetResidentRuntime {
     }
 }
 
-#[cfg(test)]
-static REDIMNET_RUNTIME_BUILDS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) fn resident_runtime_build_count() -> usize {
-    REDIMNET_RUNTIME_BUILDS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
 /// Parsed weights are shared across instances, while each worker reuses a
 /// content-keyed ggml runner, one uploaded f32 arena, and the prepared graph
 /// for the current frame geometry. A shape change or poisoned compute rebuilds
@@ -990,7 +979,6 @@ pub(crate) fn resident_runtime_build_count() -> usize {
 /// remain outside the hot path.
 pub(crate) struct RedimNet2Model {
     weights: Arc<Weights>,
-    pack_content_id: String,
 }
 
 impl RedimNet2Model {
@@ -1005,12 +993,7 @@ impl RedimNet2Model {
     ) -> Result<Self, RedimNetBackboneError> {
         Ok(Self {
             weights: Arc::new(Weights::from_preflight(preflight)?),
-            pack_content_id: preflight.runtime_source.content_id().to_string(),
         })
-    }
-
-    pub(crate) fn pack_content_id(&self) -> &str {
-        &self.pack_content_id
     }
 
     pub(crate) fn persistent_host_commitment_bytes(&self) -> Result<u64, RedimNetBackboneError> {
@@ -1024,10 +1007,6 @@ impl RedimNet2Model {
     ) -> Result<u64, RedimNetBackboneError> {
         Weights::quoted_persistent_host_commitment_bytes(tensor_index)
             .map_err(RedimNetBackboneError::from)
-    }
-
-    pub(crate) fn embedding_dim(&self) -> usize {
-        config::EMBED_DIM
     }
 
     pub(crate) fn shared_weights(&self) -> Arc<Weights> {

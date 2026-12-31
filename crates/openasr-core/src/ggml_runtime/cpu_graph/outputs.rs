@@ -7,11 +7,6 @@ use super::{
 
 type MixedOutputs = (Vec<Vec<f32>>, Vec<Vec<i32>>);
 
-enum IndexReadback {
-    Independent,
-    GreedyInputs,
-}
-
 /// A graph output paired with proof minted only after the corresponding
 /// native compute completed and its output readback succeeded. Evidence is
 /// absent when no request-local graph lifecycle collector is installed.
@@ -487,20 +482,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         Ok(compute_evidence.and_then(|evidence| evidence.selection(0, 1)))
     }
 
-    /// Outputs may be persistent external state taps that ggml intentionally
-    /// does not mark as outputs. This method still
-    /// validates every requested type/byte width before one graph compute and
-    /// never exposes a raw readback operation.
-    pub(crate) fn compute_outputs_f32_i32(
-        &mut self,
-        f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
-        i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
-    ) -> Result<(Vec<Vec<f32>>, Vec<Vec<i32>>), GgmlCpuGraphError> {
-        Ok(self
-            .compute_mixed_outputs(f32_outputs, i32_outputs, IndexReadback::Independent)?
-            .value)
-    }
-
     /// Bind each vocabulary row to the compute that produced it. The
     /// auxiliary indices are the actual inputs selected inside that graph.
     pub(crate) fn compute_greedy_block(
@@ -517,11 +498,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             .ok_or(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "greedy block logit count overflow",
             })?;
-        let output = self.compute_mixed_outputs(
-            &[(logits, length)],
-            &[(inputs, count)],
-            IndexReadback::GreedyInputs,
-        )?;
+        let output = self.compute_mixed_outputs(&[(logits, length)], &[(inputs, count)])?;
         let ((mut rows, mut ids), evidence) = output.into_raw_parts();
         if self.lifecycle.is_some() && evidence.is_none() {
             return Err(
@@ -542,7 +519,6 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
         &mut self,
         f32_outputs: &[(GgmlCpuTensor<'a>, usize)],
         i32_outputs: &[(GgmlCpuTensor<'a>, usize)],
-        index_readback: IndexReadback,
     ) -> Result<GgmlComputeOutput<MixedOutputs>, GgmlCpuGraphError> {
         self.ensure_not_poisoned()?;
         if f32_outputs.is_empty() && i32_outputs.is_empty() {
@@ -642,12 +618,7 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
                 )
             };
             // Greedy IDs are decoder inputs. Only the logits are a selection buffer.
-            match index_readback {
-                IndexReadback::Independent => {
-                    self.finish_output_read(status, output_nbytes)?;
-                }
-                IndexReadback::GreedyInputs => self.finish_readback_status(status)?,
-            }
+            self.finish_readback_status(status)?;
             i32_results.push(values);
         }
 

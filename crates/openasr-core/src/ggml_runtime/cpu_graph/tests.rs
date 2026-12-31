@@ -3306,63 +3306,6 @@ fn resolve_family_runtime_backend_except_metal_gates_only_metal() {
 }
 
 #[test]
-fn mixed_outputs_compute_once_and_return_both_types() {
-    reset_test_compute_gate_attempt_count();
-    reset_test_native_graph_submission_count();
-    let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-        .expect("runner should initialize");
-    let mut graph = runner.start_graph();
-    let input = graph.new_tensor_1d_f32(3, "input").expect("input");
-    graph.set_input(input).expect("input flag");
-    let doubled = graph.add(input, input).expect("doubled output");
-    let winner = graph.top1_argmax(input).expect("i32 output");
-    graph.set_output(doubled).expect("f32 output flag");
-    graph.set_output(winner).expect("i32 output flag");
-    graph
-        .set_f32_slice(input, &[1.0, 3.0, 2.0], "input")
-        .expect("input upload");
-
-    let outputs = graph
-        .compute_outputs_f32_i32(&[(doubled, 3)], &[(winner, 1)])
-        .expect("one heterogeneous graph compute");
-
-    assert_eq!(test_compute_gate_attempt_count(), 1);
-    assert_eq!(test_native_graph_submission_count(), 1);
-    assert_eq!(outputs, (vec![vec![2.0, 6.0, 4.0]], vec![vec![1]]));
-}
-
-#[test]
-fn mixed_outputs_reject_wrong_type_or_size_before_compute() {
-    // Keep each builder in its own scope: the test seam proves validation
-    // failures have not reached the native compute submission.
-    for case in ["type", "size"] {
-        reset_test_compute_gate_attempt_count();
-        let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
-            .expect("runner should initialize");
-        let mut graph = runner.start_graph();
-        let input = graph.new_tensor_1d_f32(2, "input").expect("input");
-        graph.set_input(input).expect("input flag");
-        let output = graph.add(input, input).expect("output");
-        graph.set_output(output).expect("output flag");
-        graph
-            .set_f32_slice(input, &[1.0, 2.0], "input")
-            .expect("input upload");
-
-        let result = match case {
-            "type" => graph.compute_outputs_f32_i32(&[], &[(output, 2)]),
-            "size" => graph.compute_outputs_f32_i32(&[(output, 1)], &[]),
-            _ => unreachable!(),
-        };
-        assert!(result.is_err(), "{case} declaration must fail");
-        assert_eq!(
-            test_compute_gate_attempt_count(),
-            0,
-            "{case} must not compute"
-        );
-    }
-}
-
-#[test]
 fn output_terminal_failure_poison_prevents_recompute() {
     reset_test_compute_gate_attempt_count();
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default())
@@ -3440,8 +3383,7 @@ fn extended_unary_math_ops_compute_expected_values() {
     let sqr = graph.sqr(input).expect("sqr should build");
     let sqrt = graph.sqrt(input).expect("sqrt should build");
     let log = graph.log(input).expect("log should build");
-    let exp = graph.exp(input).expect("exp should build");
-    for output in [sqr, sqrt, log, exp] {
+    for output in [sqr, sqrt, log] {
         graph
             .set_output(output)
             .expect("set_output should succeed before allocation");
@@ -3456,14 +3398,12 @@ fn extended_unary_math_ops_compute_expected_values() {
             (sqr, values.len()),
             (sqrt, values.len()),
             (log, values.len()),
-            (exp, values.len()),
         ])
         .expect("extended unary graph should compute");
 
     assert_f32_close(&outputs[0], &values.map(|value| value * value), 1.0e-6);
     assert_f32_close(&outputs[1], &values.map(f32::sqrt), 1.0e-6);
     assert_f32_close(&outputs[2], &values.map(f32::ln), 1.0e-6);
-    assert_f32_close(&outputs[3], &values.map(f32::exp), 1.0e-5);
 }
 
 #[test]
@@ -3607,10 +3547,9 @@ fn extended_reduction_and_binary_ops_compute_expected_values() {
 
     let sub = graph.sub(input, scalar).expect("sub should build");
     let div = graph.div(input, scalar).expect("div should build");
-    let sum = graph.sum(input).expect("sum should build");
     let sum_rows = graph.sum_rows(input).expect("sum_rows should build");
     let mean_rows = graph.mean_rows(input).expect("mean_rows should build");
-    for output in [sub, div, sum, sum_rows, mean_rows] {
+    for output in [sub, div, sum_rows, mean_rows] {
         graph
             .set_output(output)
             .expect("set_output should succeed before allocation");
@@ -3624,14 +3563,13 @@ fn extended_reduction_and_binary_ops_compute_expected_values() {
         .set_f32_slice(scalar, &[2.0], "scalar")
         .expect("scalar upload should succeed");
     let outputs = graph
-        .compute_outputs_f32(&[(sub, 6), (div, 6), (sum, 1), (sum_rows, 2), (mean_rows, 2)])
+        .compute_outputs_f32(&[(sub, 6), (div, 6), (sum_rows, 2), (mean_rows, 2)])
         .expect("extended reduction graph should compute");
 
     assert_f32_close(&outputs[0], &[-1.0, 0.0, 1.0, 2.0, 3.0, 4.0], 1.0e-6);
     assert_f32_close(&outputs[1], &[0.5, 1.0, 1.5, 2.0, 2.5, 3.0], 1.0e-6);
-    assert_f32_close(&outputs[2], &[21.0], 1.0e-6);
-    assert_f32_close(&outputs[3], &[6.0, 15.0], 1.0e-6);
-    assert_f32_close(&outputs[4], &[2.0, 5.0], 1.0e-6);
+    assert_f32_close(&outputs[2], &[6.0, 15.0], 1.0e-6);
+    assert_f32_close(&outputs[3], &[2.0, 5.0], 1.0e-6);
 }
 
 #[test]
@@ -8037,40 +7975,6 @@ fn greedy_block_binds_only_the_score_buffer_and_checks_the_ids() {
 }
 
 #[test]
-fn independent_mixed_outputs_keep_their_readbacks() {
-    let collector = GgmlGraphLifecycleCollector::new();
-    let _guard = collector.install();
-    let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::conservative_default()).unwrap();
-    let mut g = runner.start_graph();
-    let scores = g.new_tensor_2d_f32(2, 1, "scores").unwrap();
-    g.set_input(scores).unwrap();
-    let ids = g.top1_argmax_first_max(scores).unwrap();
-    g.set_output(scores).unwrap();
-    g.set_output(ids).unwrap();
-    g.prepare_outputs_for_upload(&[scores, ids]).unwrap();
-    g.set_f32_slice(scores, &[1.0, 2.0], "scores").unwrap();
-    let (values, indices) = g
-        .compute_outputs_f32_i32(&[(scores, 2)], &[(ids, 1)])
-        .unwrap();
-    assert_eq!(values, [vec![1.0, 2.0]]);
-    assert_eq!(indices, [vec![1]]);
-    assert_eq!(
-        g.compute_outputs_f32_i32(&[], &[(ids, 1)]).unwrap().1,
-        [vec![1]]
-    );
-    let bytes: Vec<_> = collector
-        .snapshot()
-        .events
-        .iter()
-        .filter_map(|e| match e.kind {
-            GgmlGraphLifecycleEventKind::OutputRead { bytes, .. } => Some(bytes),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(bytes, [8, 4, 4]);
-}
-
-#[test]
 fn greedy_block_returns_separate_score_rows_and_their_device_inputs() {
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default()).unwrap();
     let mut g = runner.start_graph();
@@ -8715,7 +8619,7 @@ fn ssm_conv_rejects_invalid_type_and_shape_before_native_assertions() {
 }
 
 #[test]
-fn lstm_seq_builds_real_seg3_layer_shapes_for_both_gate_orders_and_directions() {
+fn lstm_seq_builds_real_seg3_layer_shapes_for_both_directions() {
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
         .expect("cpu graph runner should initialize");
     let graph = runner.start_graph();
@@ -8739,8 +8643,8 @@ fn lstm_seq_builds_real_seg3_layer_shapes_for_both_gate_orders_and_directions() 
         .lstm_seq(x, w, r, input_bias, GgmlLstmGateOrder::Iofc, false)
         .expect("IOFC forward LSTM graph should build");
     let reverse = graph
-        .lstm_seq(x, w, r, recurrent_bias, GgmlLstmGateOrder::Ifgo, true)
-        .expect("IFGO reverse LSTM graph should build");
+        .lstm_seq(x, w, r, recurrent_bias, GgmlLstmGateOrder::Iofc, true)
+        .expect("IOFC reverse LSTM graph should build");
     assert_eq!(
         graph
             .tensor_shape_4d(forward)
@@ -8777,7 +8681,7 @@ fn lstm_seq_builds_real_seg3_layer_shapes_for_both_gate_orders_and_directions() 
 }
 
 #[test]
-fn lstm_seq_rust_ffi_executes_ifgo_reverse_with_recurrent_bias() {
+fn lstm_seq_rust_ffi_executes_iofc_reverse_with_recurrent_bias() {
     let mut runner = GgmlCpuGraphRunner::new(GgmlCpuGraphConfig::default())
         .expect("cpu graph runner should initialize");
     let mut graph = runner.start_graph();
@@ -8794,21 +8698,21 @@ fn lstm_seq_rust_ffi_executes_ifgo_reverse_with_recurrent_bias() {
         .new_tensor_1d_f32(8, "lstm_e2e_b")
         .expect("recurrent bias allocation should succeed");
     let output = graph
-        .lstm_seq(x, w, r, b, GgmlLstmGateOrder::Ifgo, true)
-        .expect("reverse IFGO graph should build");
+        .lstm_seq(x, w, r, b, GgmlLstmGateOrder::Iofc, true)
+        .expect("reverse IOFC graph should build");
     graph.set_input(x).expect("mark x as input");
     graph.set_input(w).expect("mark w as input");
     graph.set_input(r).expect("mark r as input");
     graph.set_input(b).expect("mark b as input");
     graph.set_output(output).expect("mark output");
 
-    // IFGO weights: only the candidate gate reads x. Both halves of the
+    // IOFC weights: only the candidate gate reads x. Both halves of the
     // 8H bias are non-zero so this also verifies Wb + Rb semantics.
     graph
         .set_f32_slice(x, &[1.0, 2.0], "lstm_e2e_x")
         .expect("upload input");
     graph
-        .set_f32_slice(w, &[0.0, 0.0, 1.0, 0.0], "lstm_e2e_w")
+        .set_f32_slice(w, &[0.0, 0.0, 0.0, 1.0], "lstm_e2e_w")
         .expect("upload input weights");
     graph
         .set_f32_slice(r, &[0.0; 4], "lstm_e2e_r")
@@ -8816,7 +8720,7 @@ fn lstm_seq_rust_ffi_executes_ifgo_reverse_with_recurrent_bias() {
     graph
         .set_f32_slice(
             b,
-            &[0.1, -0.1, 0.2, -0.2, 0.1, -0.2, 0.2, 0.3],
+            &[0.1, -0.2, -0.1, 0.2, 0.1, 0.3, -0.2, 0.2],
             "lstm_e2e_b",
         )
         .expect("upload recurrent bias");

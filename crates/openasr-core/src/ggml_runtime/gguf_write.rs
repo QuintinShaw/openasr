@@ -76,11 +76,7 @@ pub(crate) enum GgufWriteValue {
     U64(u64),
     // The reader parses native f32/bool KV entries (external pack tooling
     // bakes hparams that way), so the write choke point can spell them too.
-    // No Rust importer selects them yet -- available until one does (same
-    // precedent as the reserved Q5_K/Q6_K tensor types below).
-    #[allow(dead_code)]
     F32(f32),
-    #[allow(dead_code)]
     Bool(bool),
     StringArray(Vec<String>),
     U32Array(Vec<u32>),
@@ -98,13 +94,15 @@ pub(crate) enum GgufWriteTensorType {
     // kernels — no GPU-specialization). q5_K/q6_K are the quality-recovery rungs.
     Q3_K,
     Q4_K,
-    // Reserved quality-recovery rungs: fully wired (ggml_type + quantize allowlist)
-    // and ready for per-model quant selection during onboarding, but no importer
-    // currently picks them (q3_k/q4_k/q8/fp16 cover the live rungs). Not dead —
-    // available; allow until an importer selects them.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "models::pack_quant_audit matches the Q5_K writer tag"
+    )]
     Q5_K,
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "models::pack_quant_audit matches the Q6_K writer tag"
+    )]
     Q6_K,
 }
 

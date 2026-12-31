@@ -35,19 +35,9 @@ impl GgmlKvElementType {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) const fn is_quantized(self) -> bool {
-        matches!(self, Self::Q8_0)
-    }
-
     pub(crate) fn block_size(self) -> usize {
         let blck = unsafe { ffi::ggml_blck_size(self.ggml_type()) };
         usize::try_from(blck).unwrap_or(0)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn type_size(self) -> usize {
-        unsafe { ffi::ggml_type_size(self.ggml_type()) }
     }
 
     /// Bytes for one logical row of `head_dim` values (one KV head at one position).
@@ -243,7 +233,6 @@ mod tests {
     fn q8_0_row_layout_matches_ggml_block_geometry() {
         let head_dim = 128;
         assert_eq!(GgmlKvElementType::Q8_0.block_size(), 32);
-        assert_eq!(GgmlKvElementType::Q8_0.type_size(), 34);
         assert_eq!(
             GgmlKvElementType::Q8_0.row_nbytes(head_dim).expect("row"),
             136
@@ -290,8 +279,5 @@ mod tests {
         assert!(GgmlKvElementType::Q8_0.supports_backend(GgmlCpuGraphBackend::Metal));
         assert!(!GgmlKvElementType::Q8_0.supports_backend(GgmlCpuGraphBackend::Gpu));
         assert!(GgmlKvElementType::F16.supports_backend(GgmlCpuGraphBackend::Gpu));
-        assert!(GgmlKvElementType::Q8_0.is_quantized());
-        assert!(!GgmlKvElementType::F32.is_quantized());
-        assert_eq!(GgmlKvElementType::Q8_0.type_size(), 34);
     }
 }

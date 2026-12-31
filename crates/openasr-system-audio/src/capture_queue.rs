@@ -66,7 +66,7 @@ pub(crate) fn capture_queue_with_capacity(
 }
 
 impl CaptureQueueProducer {
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
         let _ = self.chunker.push_bytes(bytes, |frame| {
             self.sender.try_push_frame(frame);
@@ -74,7 +74,7 @@ impl CaptureQueueProducer {
         });
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(crate) fn push_deque(&mut self, bytes: &mut std::collections::VecDeque<u8>) {
         let _ = self.chunker.push_deque(bytes, |frame| {
             self.sender.try_push_frame(frame);
@@ -82,7 +82,7 @@ impl CaptureQueueProducer {
         });
     }
 
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn push_samples(&mut self, samples: &[i16]) {
         let _ = self.chunker.push_samples(samples, |frame| {
             self.sender.try_push_frame(frame);
@@ -101,7 +101,7 @@ impl CaptureQueueProducer {
         self.sender.try_push_frame(frame);
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(target_os = "macos")]
     pub(crate) fn drop_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.sender.dropped)
     }
@@ -189,7 +189,7 @@ pub(crate) fn run_capture_consumer(
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn forward_capture_events(
     mut on_frame: impl FnMut(Vec<i16>) -> Result<(), String>,
     mut on_diagnostic: impl FnMut(&str) -> Result<(), String>,
@@ -214,7 +214,7 @@ fn emit_pending_drops(
     on_event(CaptureConsumerEvent::Diagnostic(&message))
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn wait_for_stop_with_trailing(stop: &AtomicBool, mut abort: impl FnMut() -> bool) {
     while !stop.load(Ordering::SeqCst) && !abort() {
         thread::sleep(CONSUMER_POLL);

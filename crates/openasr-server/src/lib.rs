@@ -3224,10 +3224,9 @@ pub(crate) enum DefaultModelActivationState {
 /// Wire name for `POST /v1/audio/precise-timeline` JSON bodies. Runtime
 /// responses use `openasr_core::Transcription`; this export keeps the
 /// committed http-wire set covering the alignment endpoint.
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export_to = "generated/http-wire/"))]
-#[allow(dead_code)]
+#[cfg(test)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export_to = "generated/http-wire/")]
 struct PreciseTimeline {
     text: String,
     language: Option<String>,
@@ -3235,10 +3234,9 @@ struct PreciseTimeline {
     words: Vec<PreciseTimelineWord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export_to = "generated/http-wire/"))]
-#[allow(dead_code)]
+#[cfg(test)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export_to = "generated/http-wire/")]
 struct PreciseTimelineSegment {
     start: f32,
     end: f32,
@@ -3246,10 +3244,9 @@ struct PreciseTimelineSegment {
     words: Vec<PreciseTimelineWord>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export_to = "generated/http-wire/"))]
-#[allow(dead_code)]
+#[cfg(test)]
+#[derive(Serialize, ts_rs::TS)]
+#[ts(export_to = "generated/http-wire/")]
 struct PreciseTimelineWord {
     word: String,
     start: f32,

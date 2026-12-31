@@ -47,7 +47,6 @@ impl GgmlStaticTensorArenaUsage {
     }
 }
 
-#[allow(dead_code)]
 pub(super) enum GgmlWeightMaterialization {
     HostImported {
         source_identity: crate::ggml_runtime::StrongFileIdentity,
@@ -60,14 +59,12 @@ pub(super) enum GgmlWeightMaterialization {
     },
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum GgmlWeightMaterializationKind {
     HostImported,
     DeviceCopied,
 }
 
-#[allow(dead_code)]
 impl GgmlWeightMaterialization {
     fn kind(&self) -> GgmlWeightMaterializationKind {
         match self {
@@ -113,7 +110,6 @@ impl GgmlWeightMaterialization {
 }
 
 pub(super) struct GgmlLoadedWeightContextInner {
-    #[allow(dead_code)]
     pub(super) materialization: GgmlWeightMaterialization,
     pub(super) _context: GgmlContextGuard,
     tensors: HashMap<String, GgmlLoadedTensor>,
@@ -733,7 +729,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_2d_typed(ne0, ne1, ffi::GGML_TYPE_F32, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_3d_f32(
         &self,
         ne0: usize,
@@ -744,7 +739,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_3d_typed(ne0, ne1, ne2, ffi::GGML_TYPE_F32, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_3d_f16(
         &self,
         ne0: usize,
@@ -755,7 +749,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_3d_typed(ne0, ne1, ne2, ffi::GGML_TYPE_F16, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_3d_typed(
         &self,
         ne0: usize,
@@ -784,7 +777,6 @@ impl GgmlStaticTensorArena {
         )
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_from_weight_payload(
         &self,
         payload: &GgufWeightTensorPayload<'_>,
@@ -838,7 +830,6 @@ impl GgmlStaticTensorArena {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_4d_f32(
         &self,
         ne0: usize,
@@ -850,7 +841,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_4d_typed(ne0, ne1, ne2, ne3, ffi::GGML_TYPE_F32, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_4d_f16(
         &self,
         ne0: usize,
@@ -862,7 +852,6 @@ impl GgmlStaticTensorArena {
         self.new_tensor_4d_typed(ne0, ne1, ne2, ne3, ffi::GGML_TYPE_F16, tensor_name)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn new_tensor_4d_typed(
         &self,
         ne0: usize,
@@ -1343,7 +1332,6 @@ impl GgmlStaticTensorArena {
         Ok(values)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_weight_tensor_from_payload(
         &mut self,
         tensor: GgmlStaticTensor,

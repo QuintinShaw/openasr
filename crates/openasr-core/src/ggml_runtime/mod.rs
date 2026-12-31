@@ -90,6 +90,9 @@ pub(crate) use cpu_graph::{
     encoder_same_shape_reuse_is_enabled, exact_discrete_gpu_unified_owner_is_proven,
     proven_discrete_gpu_provider,
 };
+pub(crate) use decode_conformance::diagnostic_logits_sha256;
+#[cfg(test)]
+pub(crate) use decode_conformance::diagnostic_top2;
 pub use decode_conformance::{
     DecodeFirstDivergenceClass, DiagnosticDecodeConformanceSuite, DiagnosticDecodeSelection,
     DiagnosticDecoderGraphMode, DiagnosticFamilyCompactPolicy, DiagnosticFourQuadrantReport,
@@ -100,16 +103,6 @@ pub use decode_conformance::{
     ShortAudioReceiptDecodeStep, ShortAudioReceiptOutputPlan, ShortAudioReceiptReuseMode,
     run_diagnostic_decode_conformance_suite, run_diagnostic_four_quadrant_exact_route_probe,
     run_diagnostic_layer1_exact_route_probe, run_diagnostic_layer2_exact_route_probe,
-};
-#[allow(unused_imports)]
-pub(crate) use decode_conformance::{
-    DiagnosticFourQuadrantClassificationInput, EncoderKernelStageChecksumPair,
-    EncoderKernelStageClassification, EncoderKernelStageClassificationInput,
-    EncoderKernelStageLayerChecksums, EncoderKernelStageStemChecksums,
-    classify_encoder_kernel_stage, classify_four_quadrant_first_divergence,
-    diagnostic_host_first_max_token, diagnostic_logits_sha256, diagnostic_top2,
-    run_diagnostic_dual_output_conformance, run_diagnostic_four_quadrant_cpu_probe,
-    synthetic_cpu_encoder_decoder_split_record,
 };
 pub(crate) use env_flags::env_var_truthy;
 pub use execution_telemetry::{

@@ -18,14 +18,6 @@
 //!     (`OPENASR_REDIMNET_PACK` / installed-dir hint, `super::pack`), and a
 //!     dedicated calibration profile (`REDIMNET_CALIBRATION`).
 
-// A handful of `config`/`frontend` items (e.g. `StageConfig::{sf,st}`,
-// `RedimNetFrontend::n_mels`) are checkpoint-structural fields kept for
-// parity-table readability and cross-checking against the checkpoint even
-// though the current graph builder derives its shapes from the pack's own
-// tensor shapes instead of reading them back. `backbone` itself has no
-// remaining dead code now that `RedimNet2Model` wires the full forward path.
-#![allow(dead_code)]
-
 pub(crate) mod backbone;
 pub(crate) mod config;
 pub(crate) mod frontend;

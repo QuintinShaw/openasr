@@ -17,12 +17,6 @@
 //! `ArenaAllocError` / the `bind_loaded` error string into its own error enum,
 //! so every existing call site in those files is unchanged -- only the
 //! function *bodies* moved here.
-//!
-//! `models/parakeet_tdt/encoder_graph.rs` has no legacy no-pack arena
-//! fallback, so it never constructs `WeightSlot::Arena` (see that module for
-//! why); the type stays shared regardless since the fallback variant existing
-//! but unused is exactly the same "kept for parity" convention already used
-//! by `models/moonshine`.
 
 use super::{
     GGML_TYPE_F16, GGML_TYPE_F32, GgmlCpuGraphError, GgmlCpuTensor, GgmlLoadedTensor,
@@ -34,12 +28,6 @@ use super::{
 /// q4_K/f16/f32, no host copy + no arena upload).
 #[derive(Clone, Copy)]
 pub(crate) enum WeightSlot {
-    // No current family constructs this variant (every bindable weight's
-    // host payload is dropped, or never materialized, at load, so binding
-    // failure always fails closed rather than falling back) -- kept for
-    // parity with a possible future non-mmap fallback, same rationale
-    // `models::moonshine` already documents for its own (now-replaced) copy.
-    #[allow(dead_code)]
     Arena(GgmlStaticTensor),
     Loaded(GgmlLoadedTensor),
 }

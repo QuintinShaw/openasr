@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 pub(super) const TARGET_SAMPLE_RATE_HZ: usize = 16_000;
-#[allow(dead_code)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) const TARGET_CHANNELS: usize = 1;
 pub(super) const TARGET_FRAME_DURATION_MS: usize = 20;
 pub(super) const TARGET_FRAME_SAMPLES: usize =
@@ -18,7 +18,7 @@ impl Pcm16FrameChunker {
         }
     }
 
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn push_bytes(
         &mut self,
         bytes: &[u8],
@@ -28,7 +28,7 @@ impl Pcm16FrameChunker {
         self.emit_complete_frames(&mut on_frame)
     }
 
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg(any(windows, test))]
     pub(super) fn push_deque(
         &mut self,
         bytes: &mut VecDeque<u8>,
@@ -38,9 +38,7 @@ impl Pcm16FrameChunker {
         self.emit_complete_frames(&mut on_frame)
     }
 
-    // Used by the macOS CoreAudio consumer (macos.rs) and the unit test; not part of
-    // the Linux/Windows lib build graph, so allow dead_code only there.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn push_samples(
         &mut self,
         samples: &[i16],
