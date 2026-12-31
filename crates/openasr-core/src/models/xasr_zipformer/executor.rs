@@ -407,7 +407,7 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
         };
         let resolved = request.resolved_runtime;
         let stages = XasrStages::new(resolved);
-        let cpu = SessionRequest::cpu_file_stages(resolved.backend(), [stages.config; 2]);
+        let graph_configs = [stages.config; 2];
         let duration = pcm_duration_seconds(&request.prepared_audio.samples_f32);
         let control = Arc::clone(&request.execution_context.control);
         let progress = request
@@ -417,7 +417,7 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
         let timestamps = request.request_options.word_timestamps;
         let (session, features) = self
             .executor
-            .checkout_file(request, stages, cpu, || {
+            .checkout_file(request, stages, graph_configs, || {
                 XasrZipformerPreparedRuntime::prepare_features(&request.prepared_audio.samples_f32)
                     .map_err(XasrError::Runtime)
             })

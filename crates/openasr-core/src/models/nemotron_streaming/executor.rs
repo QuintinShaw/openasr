@@ -247,10 +247,9 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
         let fail = |reason: String| GgmlAsrExecutionError::executor_failed(FILE, ADAPTER, reason);
         let backend = request.resolved_runtime.backend();
         let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
-        let cpu = SessionRequest::cpu_file_stages(backend, [config; 2]);
         let (session, (mut stream, samples)) = self
             .executor
-            .checkout_file(request, NemotronStages(backend), cpu, || {
+            .checkout_file(request, NemotronStages(backend), [config; 2], || {
                 #[cfg(test)]
                 tests::on_preparing();
                 let stream = Stream::new(request.request_options.language.as_deref())?;

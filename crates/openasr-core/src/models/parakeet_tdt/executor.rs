@@ -586,10 +586,10 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         let resolved = request.resolved_runtime;
         let stages = ParakeetStages::new(request.runtime_source_preflight(), resolved.backend())
             .map_err(&fail)?;
-        let cpu = SessionRequest::cpu_file_stages(resolved.backend(), [stages.config; 2]);
+        let graph_configs = [stages.config; 2];
         let (session, ()) = self
             .executor
-            .checkout_file(request, stages, cpu, || Ok(()))
+            .checkout_file(request, stages, graph_configs, || Ok(()))
             .map_err(|e| fail(e.to_string()))?;
         transcribe(&session, request).map_err(|e| fail(e.to_string()))
     }
@@ -872,10 +872,10 @@ mod tests {
             resolved_runtime.backend(),
         )
         .unwrap();
-        let cpu = stages.cpu(resolved_runtime);
+        let graph_configs = [stages.config; 2];
         let (held_file, ()) = executor
             .executor
-            .checkout_file(&held_request, stages, cpu, || Ok(()))
+            .checkout_file(&held_request, stages, graph_configs, || Ok(()))
             .unwrap();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();

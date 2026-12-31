@@ -374,9 +374,11 @@ where
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
         stages: S,
-        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        graph_configs: [GgmlCpuGraphConfig; 2],
         prepare: impl FnOnce() -> Result<I, S::Error>,
     ) -> Result<(ModelSession<S>, I), S::Error> {
+        let cpu =
+            SessionRequest::cpu_file_stages(request.resolved_runtime.backend(), graph_configs);
         self.prepare_file(request, stages, cpu, false, || {
             let input = prepare()?;
             Ok(|_: &S::ModelData, _: &mut S| Ok(input))
@@ -810,6 +812,140 @@ mod tests {
             return false;
         }
         true
+    }
+
+    #[test]
+    fn combined_file_checkout_uses_only_the_cpu_file_budget_and_preserves_stage_grants() {
+        use crate::ggml_runtime::RequestBackendPreference;
+        use crate::models::ggml_asr_executor::{
+            GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrPreparedAudioView,
+        };
+        use crate::models::graph_runtime_config::request_inference_threads_override;
+        use crate::models::native_execution_services::session::{
+            test_active_cpu_file_sessions, test_cpu_preparing_count,
+        };
+
+        if !in_isolated_store() {
+            return;
+        }
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let _cohort =
+            install_activation_reservation_context(Some(ActivationReservationContext::mint()));
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("fixture.oasr");
+        write_tiny_gguf_runtime_source(
+            &loose,
+            &TinyGgufFixtureSpec::new(Default::default()).with_tensor_shape("test", vec![8]),
+        )
+        .unwrap();
+        let cpu = ResolvedFamilyRuntimeInput::resolve(
+            Some(RequestBackendPreference::CpuOnly),
+            AutoGpuPolicy::Never,
+        );
+        let gpu = ResolvedFamilyRuntimeInput::resolve(
+            Some(RequestBackendPreference::Accelerated),
+            AutoGpuPolicy::Never,
+        );
+        assert!(gpu.backend().is_gpu_class());
+        let mut request = GgmlAsrExecutionViewRequest {
+            execution_services: Arc::clone(&services),
+            decoder_state: GgmlAsrDecoderState::NoPersistentState,
+            verified_pack: fixture_pack(&loose),
+            selected_family: crate::arch::builtin_adapter_descriptor(ARCH),
+            prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(vec![]),
+            request_options: Default::default(),
+            backend_preference: GgmlAsrBackendPreference::CpuOnly,
+            resolved_runtime: cpu,
+            execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
+                "file admission",
+            )),
+        };
+        let executor =
+            ModelExecutor::new("file-admission-test", SessionPoolLimits::new(1, 1024, 1));
+        let encoder = GgmlCpuGraphConfig {
+            backend: cpu.backend(),
+            n_threads: Some(2),
+            use_scheduler: true,
+            ..GgmlCpuGraphConfig::conservative_default()
+        };
+        let configs = [
+            encoder,
+            GgmlCpuGraphConfig {
+                n_threads: Some(1),
+                ..encoder
+            },
+        ];
+        let grant = || {
+            (
+                test_active_cpu_file_sessions(),
+                request_inference_threads_override(),
+            )
+        };
+        let encode =
+            move |_: &mut (thread::ThreadId, Arc<memmap2::Mmap>), _: &Binding, ()| Ok(grant());
+        let decode = move |_: &mut (), _: &Binding, first| Ok((first, grant()));
+
+        assert_eq!(grant(), (0, None));
+        let baseline = executor
+            .execute(
+                &request,
+                FixtureStages,
+                Some(configs),
+                false,
+                || Ok(()),
+                encode,
+                decode,
+            )
+            .unwrap();
+        {
+            let (file, ()) = executor
+                .checkout_file(&request, FixtureStages, configs, || {
+                    assert_eq!(test_cpu_preparing_count(), 1);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(test_cpu_preparing_count(), 0);
+            assert_eq!(file.run((), encode, decode).unwrap(), baseline);
+            for (files, threads) in [baseline.0, baseline.1] {
+                assert_eq!(files, 1);
+                assert!(threads.is_some_and(|n| n > 0));
+            }
+        }
+        assert_eq!(grant(), (0, None));
+        let stream = executor
+            .checkout(
+                &request.verified_pack,
+                cpu,
+                FixtureStages,
+                None,
+                Arc::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            stream.run((), encode, decode).unwrap(),
+            ((0, None), (0, None))
+        );
+        drop(stream);
+
+        // The fixture has no device kernels, so this checks accelerated admission
+        // even on hosts without an accelerator.
+        request.resolved_runtime = gpu;
+        request.backend_preference = GgmlAsrBackendPreference::Accelerated;
+        let config = GgmlCpuGraphConfig {
+            backend: gpu.backend(),
+            ..encoder
+        };
+        let (file, ()) = executor
+            .checkout_file(&request, FixtureStages, [config; 2], || {
+                assert_eq!(test_cpu_preparing_count(), 0);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            file.run((), encode, decode).unwrap(),
+            ((0, None), (0, None))
+        );
     }
 
     #[test]
