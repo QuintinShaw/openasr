@@ -32,6 +32,17 @@ use crate::device::{
 use crate::ggml_runtime::AutoGpuPolicy;
 use crate::{GgufMetadata, GgufTensorIndex};
 
+// Installed capability selection belongs to the auxiliary registry, not the
+// model implementation. Keep these identities aligned with the catalog.
+pub(crate) const FIRERED_PUNC_PACK_PREFERENCE: crate::capability_pack::CapabilityPackPreference =
+    crate::capability_pack::CapabilityPackPreference::new("firered-punc", "firered-punc", "fp16");
+pub(crate) const FORCED_ALIGNER_PACK_PREFERENCE: crate::capability_pack::CapabilityPackPreference =
+    crate::capability_pack::CapabilityPackPreference::new(
+        "qwen3-forced-aligner-0.6b",
+        "forced-aligner",
+        "q4_k",
+    );
+
 /// Runtime placement contract for a non-ASR model stage.
 ///
 /// Auxiliary packs deliberately do not masquerade as ASR architecture

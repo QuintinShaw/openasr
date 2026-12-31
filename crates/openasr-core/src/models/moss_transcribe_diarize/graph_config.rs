@@ -16,6 +16,7 @@ use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlCpuGraphConfig};
 use crate::ggml_runtime::{RequestBackendPreference, request_backend_override};
 use crate::models::graph_runtime_config::{
     ModelMetalRuntimeOverrides, configure_model_runtime_graph_config_from_env,
+    has_explicit_scheduler_override,
 };
 use crate::nn::causal_lm::qwen_decoder_graph_config;
 
@@ -38,9 +39,7 @@ fn current_exact_provider() -> Option<ExecutionProvider> {
 }
 
 fn scheduler_override_from_env() -> Option<bool> {
-    std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV)
-        .is_some()
-        .then(GgmlCpuGraphConfig::resolve_runtime_scheduler_usage)
+    has_explicit_scheduler_override().then(GgmlCpuGraphConfig::resolve_runtime_scheduler_usage)
 }
 
 pub(crate) fn moss_td_runtime_graph_config(backend: GgmlCpuGraphBackend) -> GgmlCpuGraphConfig {

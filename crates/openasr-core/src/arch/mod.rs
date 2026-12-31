@@ -1,4 +1,5 @@
 pub(crate) mod block_stack;
+pub(crate) mod family_integration;
 pub(crate) mod hparams;
 pub(crate) mod runtime_footprint;
 pub(crate) mod shape_orchestrator;
@@ -96,6 +97,18 @@ pub const COHERE_V2_TOKENIZER_ID: &str = "cohere-transcribe-v2.spm.v1";
 pub const COHERE_V2_DECODE_POLICY_ID: &str = "cohere-transcribe-v2.greedy.seq2seq.v1";
 pub(crate) const COHERE_V2_RUNTIME_TENSOR_CONTRACT_ID: &str =
     "cohere-transcribe-v2.runtime-tensors.v1";
+
+// These content identities qualify the specialized sealed CPU session path;
+// unknown packs must continue through the ordinary execution path.
+pub(crate) fn cohere_v2_cpu_session_content_qualified(id: &str) -> bool {
+    matches!(
+        id,
+        "sha256:b8949482487afdc729f876f8bbedaed59bbb8e2e9c9847fa8e10964aa3524279"
+            | "sha256:4861ecb52e7f2f1f168579e5269c7ee4bf5a01c680dc486c4a3e4de4f21a8e6d"
+            | "sha256:35a3ac53bec2da85098ddae21690a57f54d5338cab9162bbc663cf1854a0f9cf"
+            | "sha256:91b9bf389b51363e135440d11e8f738644c5ef798c779271a4687a36ff025828"
+    )
+}
 
 pub const WHISPER_GGML_ARCHITECTURE_ID: &str = "whisper-encoder-decoder";
 pub const WHISPER_GGML_ADAPTER_ID: &str = "ggml-family-whisper-runtime-v1";
@@ -3370,7 +3383,7 @@ mod tests {
 
     #[test]
     fn native_family_integration_audit_covers_builtins() {
-        crate::models::family_integration_audit::source_tree_audit::audit_builtin_native_family_integrations()
+        crate::arch::family_integration::source_tree_audit::audit_builtin_native_family_integrations()
             .expect("builtin native families must satisfy the integration audit");
     }
 

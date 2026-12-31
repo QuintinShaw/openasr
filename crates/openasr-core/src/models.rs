@@ -14,7 +14,6 @@ pub(crate) mod device_greedy_token;
 pub(crate) mod diarize_pack_import;
 pub(crate) mod dolphin;
 pub(crate) mod executor_component_registry;
-pub(crate) mod family_integration_audit;
 #[cfg(test)]
 mod family_source_gates;
 pub(crate) mod fastconformer;
@@ -60,8 +59,6 @@ pub(crate) mod prepared_runtime_cache;
 pub(crate) mod pyannote;
 pub mod qwen;
 pub mod request_execution_receipt;
-#[cfg(test)]
-mod resident_runtime_audit;
 pub(crate) mod runtime_cache_coordinator;
 pub(crate) mod runtime_contract;
 pub(crate) mod runtime_memory;
@@ -75,8 +72,6 @@ pub(crate) mod sentencepiece_word_timestamps;
 pub(crate) mod seq2seq_decoder_state;
 pub(crate) mod seq2seq_greedy_decode;
 pub(crate) mod seq2seq_word_timestamps;
-#[cfg(test)]
-mod source_preflight_audit;
 pub(crate) mod spm_decoder;
 pub(crate) mod streaming_partial_cadence;
 pub(crate) mod system_memory_owner;

@@ -25,6 +25,9 @@ pub(super) struct ProductionSyntax {
     unsafe_impl_traits: BTreeSet<String>,
     seq2seq_step_evidence: Vec<bool>,
     provider_name_parses: BTreeSet<String>,
+    environment_access: BTreeSet<String>,
+    package_digests: BTreeSet<String>,
+    model_id_literals: BTreeSet<String>,
     architecture_literals: BTreeSet<String>,
     descriptor_updates: BTreeSet<String>,
     block_stack_none: bool,
@@ -72,6 +75,13 @@ impl ProductionSyntax {
 impl<'ast> Visit<'ast> for ProductionSyntax {
     fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
         if !is_test_only(&node.attrs) {
+            let name = node.ident.to_string();
+            if (name.ends_with("MODEL_ID") || name.ends_with("MODEL_ID_HINT"))
+                && let Expr::Lit(value) = node.expr.as_ref()
+                && let syn::Lit::Str(value) = &value.lit
+            {
+                self.model_id_literals.insert(value.value());
+            }
             visit::visit_item_const(self, node);
         }
     }
@@ -117,9 +127,26 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
         }
     }
 
-    fn visit_item_use(&mut self, _node: &'ast ItemUse) {
-        // Imports alone do not prove that production code uses a contract or
-        // primitive. Any real type, value, or call site is visited separately.
+    fn visit_item_use(&mut self, node: &'ast ItemUse) {
+        fn imports_environment(tree: &syn::UseTree, in_std: bool) -> bool {
+            match tree {
+                syn::UseTree::Path(path) => {
+                    (in_std && path.ident == "env")
+                        || imports_environment(&path.tree, in_std || path.ident == "std")
+                }
+                syn::UseTree::Name(name) => in_std && name.ident == "env",
+                syn::UseTree::Rename(name) => in_std && name.ident == "env",
+                syn::UseTree::Group(group) => group
+                    .items
+                    .iter()
+                    .any(|item| imports_environment(item, in_std)),
+                syn::UseTree::Glob(_) => false,
+            }
+        }
+        if !is_test_only(&node.attrs) && imports_environment(&node.tree, false) {
+            self.environment_access.insert("std::env import".into());
+        }
+        // Other imports do not prove a contract or primitive is used.
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
@@ -129,6 +156,17 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
+        if path.segments.iter().any(|segment| segment.ident == "env")
+            && path.segments.last().is_some_and(|last| {
+                matches!(
+                    last.ident.to_string().as_str(),
+                    "var" | "var_os" | "vars" | "vars_os"
+                )
+            })
+        {
+            self.environment_access
+                .insert("environment function".into());
+        }
         self.identifiers.extend(
             path.segments
                 .iter()
@@ -142,6 +180,18 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
             && let Some(last) = function.path.segments.last()
         {
             self.calls.insert(last.ident.to_string());
+            if function
+                .path
+                .segments
+                .iter()
+                .any(|segment| segment.ident == "env")
+                && matches!(
+                    last.ident.to_string().as_str(),
+                    "var" | "var_os" | "vars" | "vars_os"
+                )
+            {
+                self.environment_access.insert(last.ident.to_string());
+            }
             if last.ident == "create"
                 && function
                     .path
@@ -157,13 +207,30 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
     }
 
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        if policy_subject(&node.expr).as_deref() == Some("model_architecture") {
+        let subject = policy_subject(&node.expr);
+        if matches!(
+            subject.as_deref(),
+            Some("model_architecture" | "model_id" | "provider_name" | "backend_name")
+        ) {
             for arm in &node.arms {
                 let mut record = |pat: &syn::Pat| {
                     if let syn::Pat::Lit(value) = pat
                         && let syn::Lit::Str(value) = &value.lit
                     {
-                        self.architecture_literals.insert(value.value());
+                        match subject.as_deref() {
+                            Some("model_architecture") => {
+                                self.architecture_literals.insert(value.value());
+                            }
+                            Some("model_id") => {
+                                self.model_id_literals.insert(value.value());
+                            }
+                            Some("provider_name" | "backend_name")
+                                if is_provider_label(&value.value()) =>
+                            {
+                                self.provider_name_parses.insert(value.value());
+                            }
+                            _ => {}
+                        }
                     }
                 };
                 match &arm.pat {
@@ -187,6 +254,9 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
                 match policy_subject(subject).as_deref() {
                     Some("model_architecture") => {
                         self.architecture_literals.insert(value.value());
+                    }
+                    Some("model_id") => {
+                        self.model_id_literals.insert(value.value());
                     }
                     Some("provider_name" | "backend_name") if is_provider_label(&value.value()) => {
                         self.provider_name_parses.insert(value.value());
@@ -216,7 +286,85 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
         visit::visit_expr_method_call(self, node);
     }
 
+    fn visit_lit_str(&mut self, node: &'ast syn::LitStr) {
+        let value = node.value();
+        let digest = value.strip_prefix("sha256:").unwrap_or(&value);
+        if digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            self.package_digests.insert(value);
+        }
+    }
+
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        if node.mac.path.is_ident("env") || node.mac.path.is_ident("option_env") {
+            self.environment_access.insert("environment macro".into());
+        }
+        if node.mac.path.is_ident("matches") {
+            use syn::parse::Parser;
+            let parse = |input: syn::parse::ParseStream<'_>| {
+                let subject: Expr = input.parse()?;
+                input.parse::<Token![,]>()?;
+                let pattern = syn::Pat::parse_multi_with_leading_vert(input)?;
+                if input.peek(Token![if]) {
+                    input.parse::<Token![if]>()?;
+                    let _: Expr = input.parse()?;
+                }
+                if input.peek(Token![,]) {
+                    input.parse::<Token![,]>()?;
+                }
+                Ok((subject, pattern))
+            };
+            if let Ok((subject, pattern)) = parse.parse2(node.mac.tokens.clone()) {
+                let subject_name = policy_subject(&subject);
+                let mut record = |pattern: &syn::Pat| {
+                    if let syn::Pat::Lit(value) = pattern
+                        && let syn::Lit::Str(value) = &value.lit
+                    {
+                        match subject_name.as_deref() {
+                            Some("model_id") => {
+                                self.model_id_literals.insert(value.value());
+                            }
+                            Some("provider_name" | "backend_name")
+                                if is_provider_label(&value.value()) =>
+                            {
+                                self.provider_name_parses.insert(value.value());
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                match &pattern {
+                    syn::Pat::Or(or) => or.cases.iter().for_each(record),
+                    pat => record(pat),
+                }
+            }
+        }
+        // Macro bodies are opaque to syn's expression visitor. Inspect their
+        // token stream as well so a matches! arm cannot hide a pack digest.
+        let tokens = node.mac.tokens.to_string();
+        if ["env :: var", "env :: vars"]
+            .iter()
+            .any(|needle| tokens.contains(needle))
+        {
+            self.environment_access
+                .insert("environment function in macro".into());
+        }
+        for word in tokens.split(|character: char| !character.is_ascii_hexdigit()) {
+            if word.len() == 64 {
+                self.package_digests.insert(word.to_owned());
+            }
+        }
+        visit::visit_expr_macro(self, node);
+    }
+
     fn visit_expr_struct(&mut self, node: &'ast ExprStruct) {
+        for field in &node.fields {
+            if matches!(&field.member, Member::Named(name) if name == "model_id")
+                && let Expr::Lit(value) = &field.expr
+                && let syn::Lit::Str(value) = &value.lit
+            {
+                self.model_id_literals.insert(value.value());
+            }
+        }
         if node.rest.is_some()
             && let Some(part) = node.path.segments.last()
             && matches!(
@@ -241,7 +389,17 @@ fn policy_subject(expr: &Expr) -> Option<String> {
             Member::Named(name) => name,
             Member::Unnamed(_) => return None,
         },
+        Expr::MethodCall(call)
+            if matches!(
+                call.method.to_string().as_str(),
+                "as_str" | "as_ref" | "trim"
+            ) =>
+        {
+            return policy_subject(&call.receiver);
+        }
         Expr::MethodCall(call) => &call.method,
+        Expr::Reference(reference) => return policy_subject(&reference.expr),
+        Expr::Paren(paren) => return policy_subject(&paren.expr),
         _ => return None,
     };
     Some(name.to_string())
@@ -265,7 +423,7 @@ fn expr_is_request_output_pack(expr: &Expr) -> bool {
     }
 }
 
-fn is_test_only(attrs: &[Attribute]) -> bool {
+pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attribute| {
         if attribute.path().is_ident("test") {
             return true;
@@ -364,6 +522,7 @@ struct FamilyImports {
     model_roots: BTreeSet<String>,
     paths: Vec<Vec<String>>,
     targets: BTreeSet<String>,
+    files: BTreeSet<PathBuf>,
 }
 
 impl FamilyImports {
@@ -376,6 +535,7 @@ impl FamilyImports {
             model_roots: BTreeSet::new(),
             paths: Vec::new(),
             targets: BTreeSet::new(),
+            files: BTreeSet::new(),
         }
     }
 
@@ -513,8 +673,10 @@ impl<'ast> Visit<'ast> for FamilyImports {
                 }
             };
             child.path_attr_directory = path.parent().unwrap().to_owned();
+            child.files.insert(path.clone());
             child.visit_file(&parse_source(&path));
         }
+        self.files.extend(std::mem::take(&mut child.files));
         self.targets.extend(child.finish());
     }
 
@@ -552,6 +714,20 @@ fn concrete_model_families(root: &Path, models: &syn::File) -> BTreeSet<String> 
             .then_some(name)
         })
         .collect()
+}
+
+fn production_family_files(root: &Path) -> BTreeSet<PathBuf> {
+    let families = concrete_model_families(root, &parse_source(&root.with_extension("rs")));
+    let mut files = BTreeSet::new();
+    for family in families {
+        let dir = root.join(&family);
+        let entry = dir.join("mod.rs");
+        let mut visitor = FamilyImports::new(dir, 2, true);
+        visitor.visit_file(&parse_source(&entry));
+        files.insert(entry);
+        files.extend(visitor.files);
+    }
+    files
 }
 
 fn production_family_imports_do_not_gain_private_peers() {
@@ -864,6 +1040,63 @@ fn production_family_policy_does_not_parse_backend_provider_names() {
         "family policy must consume typed backend kinds/capabilities; raw provider-name parsing belongs in shared runtime code:\n{}",
         violations.join("\n")
     );
+}
+
+fn family_policy_is_independent_of_process_and_package_identity() {
+    let root = models_root();
+    let mut violations = Vec::new();
+    for path in production_family_files(&root) {
+        let syntax = ProductionSyntax::collect(&path);
+        if !syntax.environment_access.is_empty()
+            || !syntax.package_digests.is_empty()
+            || !syntax.model_id_literals.is_empty()
+            || syntax.parses_provider_names()
+        {
+            violations.push(format!(
+                "{}: environment={:?}, digests={:?}, model_ids={:?}, providers={:?}",
+                path.strip_prefix(&root).unwrap_or(&path).display(),
+                syntax.environment_access,
+                syntax.package_digests,
+                syntax.model_id_literals,
+                syntax.provider_name_parses,
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "family policy depends on process configuration or package identity:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn family_policy_rejects_environment_ids_and_digests_but_not_test_code() {
+    let mut syntax = ProductionSyntax::default();
+    syntax.visit_file(&syn::parse_quote! {
+        const BAD_MODEL_ID: &str = "test-identity";
+        const BAD_DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        fn bad(model_id: &str, provider_name: &str) {
+            let _ = std::env::var("OPENASR_TEST");
+            if model_id == "another-model" {}
+            let _ = matches!(model_id, "third-model");
+            if provider_name == "cuda" {}
+        }
+        #[cfg(test)] fn fixture() { let _ = std::env::var("allowed-test"); }
+    });
+    assert_eq!(
+        syntax.environment_access,
+        BTreeSet::from(["var".into(), "environment function".into()])
+    );
+    assert_eq!(
+        syntax.model_id_literals,
+        BTreeSet::from([
+            "test-identity".into(),
+            "another-model".into(),
+            "third-model".into()
+        ])
+    );
+    assert_eq!(syntax.package_digests.len(), 1);
+    assert!(syntax.parses_provider_names());
 }
 
 fn qwen_shaped_families_quote_only_through_the_bound_decoder_contract() {
@@ -1430,6 +1663,7 @@ fn production_source_boundaries() {
     production_model_importers_cannot_call_the_raw_gguf_writer();
     public_runtime_pack_imports_carry_the_writer_proof();
     production_family_policy_does_not_parse_backend_provider_names();
+    family_policy_is_independent_of_process_and_package_identity();
     qwen_shaped_families_quote_only_through_the_bound_decoder_contract();
     qwen_shaped_family_constructors_keep_the_bound_plan_tail_compile_chain();
     resident_model_actor_keys_exclude_request_capacity();
@@ -1441,6 +1675,1655 @@ fn production_source_boundaries() {
     decode_drivers_forward_request_scoped_work_progress();
     production_seq2seq_step_executors_mint_compute_evidence();
     auxiliary_progress_is_explicit_and_request_scoped();
-    super::resident_runtime_audit::check_source_ownership();
-    super::source_preflight_audit::production_runtime_construction_cannot_bypass_gguf_preflight();
+    resident_runtime_audit::check_source_ownership();
+    source_preflight_audit::production_runtime_construction_cannot_bypass_gguf_preflight();
+}
+
+mod resident_runtime_audit {
+    //! Model-agnostic integration gates for runtime-cost invariants that used
+    //! to be enforced only by prose in `docs/MODEL_ONBOARDING.md` plus a human's
+    //! eyes on the published model card -- which is exactly how families slipped
+    //! through rebuilding their whole runtime per request (mimo-asr) or (in earlier
+    //! incidents) dequantizing weights to host f32.
+    //!
+    //! These are **source-tree audits** (tests only; nothing here ships in a
+    //! release binary), the same lever `family_integration_audit`'s test-only
+    //! checks use to lock an SSOT list against the on-disk tree. They read the
+    //! repository source under `CARGO_MANIFEST_DIR`, so they run in CI with no
+    //! model packs and no inference, and they fail closed the moment a NEW family's
+    //! source is added without meeting the invariant -- catching the next family at
+    //! integration time instead of after publishing.
+    //!
+    //! - **K1 (keep quantized):** [`k1_host_f32_loader_sites_match_inventory`] locks
+    //!   the set of source files that materialize a tensor to a host `Vec<f32>`
+    //!   (via the reader's `host_tensor_f32_copy*` helpers) against the committed
+    //!   inventory `crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt`. A new host-f32
+    //!   loader site turns CI red until it is added to the inventory -- which is the
+    //!   point of human review: the reviewer certifies it loads only tensors that
+    //!   legitimately stay f32/f16 (norms, biases, conv kernels, get_rows
+    //!   embeddings, positional tables), NOT a rank-2 `mul_mat` weight, which must
+    //!   bind natively (`weight_tensor_payload_by_name` + `new_matmul_weight_2d_typed`;
+    //!   see `dolphin::executor::insert_pool_tensor` classifying per tensor). This
+    //!   is the structural complement to the pack-header quant floor
+    //!   (`pack_quant_audit`) and the model card's RAM-ordering self-check.
+    //!
+    //! - **K2 (resident reuse):** [`k2_every_ggml_executor_family_is_registered`]
+    //!   and [`k2_registered_families_reference_a_resident_cache`] derive the
+    //!   expected family set from required architecture facets. Prepared-runtime
+    //!   ownership and reuse are universal execution-module invariants, not
+    //!   family-selectable claims. A dedicated ggml-executor directory
+    //!   (`models/<module_slug>/executor.rs` or `ggml_executor.rs`) must have a
+    //!   descriptor row; there is no hand-maintained classification table or
+    //!   exemption path. Every derived family must reference a resident
+    //!   runtime-cache primitive in its own module (so a per-request `Runtime::new()`
+    //!   rebuild has somewhere to be cached). The byte-identity of a cache HIT vs a
+    //!   fresh build is proved per family by that family's own dev-pack e2e test,
+    //!   which this static gate backstops.
+    //!
+    //! - **K3 (physical-lane identity):**
+    //!   [`k3_registered_families_reference_physical_execution_lane_identity`]
+    //!   requires every inventory-derived resident family to derive native-owner keys through
+    //!   `ExecutionLaneKey`, not the historical coarse CPU-vs-GPU enum. The lane
+    //!   identity includes provider, physical device, placement and graph backend,
+    //!   so a runtime built on one card/candidate cannot be handed to another.
+    //!
+    //! - **K4 (owner-bound lifetime):** process-resident state must use an admitted
+    //!   host owner, prepared-runtime owner, or dedicated pinned actor. Family-local
+    //!   `unsafe impl Send` wrappers and retired thread-affine checkout shapes are
+    //!   forbidden.
+    //!
+    //! - **Resident footprint:** [`resident_footprint_inventory_is_complete`] locks every
+    //!   live descriptor to a validated, backend-neutral topology with both binding
+    //!   alternatives, explicit split/unified variants, and bounded checkout/session
+    //!   limits. Construction/publication contracts are tested below.
+
+    #![cfg(test)]
+
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    use super::{ProductionSyntax, rust_files_below as collect_rs_files};
+    use crate::arch::OpenAsrArchitectureRegistry;
+    use crate::arch::runtime_footprint::ResidentRepresentation;
+
+    /// The committed K1 inventory (see the file's own header for the contract).
+    const HOST_F32_LOADER_SITES_INVENTORY: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/host_f32_loader_sites.txt"
+    ));
+
+    /// Reader helpers that materialize a tensor into a host `Vec<f32>`. Any source
+    /// file calling one of these is a "host-f32 loader site" for K1.
+    const HOST_F32_LOADER_CALLS: &[&str] = &[
+        "host_tensor_f32_copy_dequantized_by_name",
+        "host_tensor_f32_copy_by_name",
+        "host_tensor_f32_copy_by_id",
+    ];
+
+    /// Pooled file execution relies on the exclusive same-key wait and rollback
+    /// behavior of this session pool. A prepared-data cache alone cannot provide it.
+    const OFFLINE_SESSION_POOL: &str = "SessionPool";
+
+    /// Construction/publication surfaces are explicit so adding a new owner path
+    /// requires an inventory row and a reviewable symbol, rather than merely adding a
+    /// word to a denylist.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum ResidentSurface {
+        Models,
+        GgmlRuntime,
+        Auxiliary,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ResidentSiteStatus {
+        Active,
+    }
+
+    const RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY: &[(
+        ResidentSurface,
+        &str,
+        &str,
+        ResidentSiteStatus,
+    )] = &[
+        (
+            ResidentSurface::Models,
+            "models/admitted_host_object_cache.rs",
+            "AdmittedHostObjectCache",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Models,
+            "models/native_execution_services/session.rs",
+            "SessionPool",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Models,
+            "models/native_execution_services/session.rs",
+            "SharedSessionPool",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Models,
+            "models/native_execution_services/session.rs",
+            "SessionCheckout",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Models,
+            "models/native_execution_services/session.rs",
+            "SealedModelCache",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Models,
+            "models/prepared_runtime_cache.rs",
+            "PreparedRuntimeCache",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/backend_memory.rs",
+            "BackendMemoryAbi",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/backend_memory_admission.rs",
+            "NativeMemoryAllocationTransaction",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/cpu_graph/weights.rs",
+            "GgmlLoadedWeightContext",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/cpu_graph/weights.rs",
+            "LoadedWeightOwnerCache",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/cpu_graph/weights.rs",
+            "LOADED_WEIGHT_OWNER_SLOTS",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/cpu_graph/backend.rs",
+            "THREAD_BACKEND_CACHE_BY_KIND",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::GgmlRuntime,
+            "ggml_runtime/cpu_graph/runner.rs",
+            "GgmlCpuStepBufferPool",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "models/policy_resolved_aux_runtime.rs",
+            "AuxiliaryRuntimeOwnerCache",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "models/policy_resolved_aux_runtime.rs",
+            "AuxiliaryPinnedRuntimeCacheKey",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "models/policy_resolved_aux_runtime.rs",
+            "AuxiliaryRuntimeCacheKey",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "diarize/embed/policy_family.rs",
+            "AuxiliaryRuntimeCacheKey",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "diarize/nemotron/policy.rs",
+            "SessionWorker",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "diarize/segment/policy_runtime.rs",
+            "AuxiliaryRuntimeCacheKey",
+            ResidentSiteStatus::Active,
+        ),
+        (
+            ResidentSurface::Auxiliary,
+            "diarize/vad/firered_stream/realtime_runtime.rs",
+            "SessionCheckout",
+            ResidentSiteStatus::Active,
+        ),
+    ];
+
+    /// Owner-layer lease construction seams. Broker `try_reserve_batch` is not
+    /// listed: families must enter through these functions so receipts attach.
+    const LEASE_CONSTRUCTION_METHODS: &[&str] = &[
+        "try_allocate",
+        "try_allocate_transaction",
+        "try_reserve_invocation",
+        "attach_receipt",
+    ];
+
+    const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
+        ("diarize/embed/policy_family.rs", "try_allocate"),
+        ("diarize/external.rs", "try_reserve_invocation"),
+        ("diarize/nemotron/mod.rs", "try_reserve_invocation"),
+        ("diarize/nemotron/policy.rs", "try_reserve_invocation"),
+        ("diarize/nemotron/policy.rs", "try_allocate_transaction"),
+        ("diarize/nemotron/streaming.rs", "try_reserve_invocation"),
+        (
+            "diarize/segment/diarizen/runtime.rs",
+            "try_allocate_transaction",
+        ),
+        (
+            "diarize/segment/policy_runtime.rs",
+            "try_allocate_transaction",
+        ),
+        (
+            "diarize/vad/firered_stream/realtime_runtime.rs",
+            "try_allocate_transaction",
+        ),
+        ("diarize/vad/firered_stream/mod.rs", "try_allocate"),
+        ("diarize/vad/firered_stream/streaming.rs", "try_allocate"),
+        ("ggml_runtime/backend_memory_admission.rs", "attach_receipt"),
+        ("ggml_runtime/cpu_graph/memory.rs", "try_reserve_invocation"),
+        ("device/execution_memory.rs", "attach_receipt"),
+        ("device/pack_weight_residency.rs", "attach_receipt"),
+        ("models/native_execution_services.rs", "attach_receipt"),
+        (
+            "models/native_execution_services/session.rs",
+            "try_allocate_transaction",
+        ),
+        ("models/firered_punc/runtime.rs", "try_allocate_transaction"),
+        ("models/granite_speech/decode_session.rs", "try_allocate"),
+        (
+            "models/prepared_runtime_cache.rs",
+            "try_allocate_transaction",
+        ),
+        (
+            "models/qwen/forced_aligner_runtime.rs",
+            "try_allocate_transaction",
+        ),
+        ("models/system_memory_owner.rs", "try_allocate"),
+        ("models/system_memory_owner.rs", "try_allocate_transaction"),
+    ];
+
+    /// The dedicated-executor file names that mark a `models/<family>/` directory
+    /// as a ggml-executor family.
+    const GGML_EXECUTOR_FILE_NAMES: &[&str] = &["executor.rs", "ggml_executor.rs"];
+
+    fn models_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models")
+    }
+
+    /// Recursively collects every `.rs` file under `dir`.
+    fn parse_inventory(inventory: &str) -> BTreeSet<String> {
+        inventory
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Keep the loader and owner gates aligned when frontends or decoders move
+    /// out of a family. Existing model inventory entries are relative to models/.
+    fn model_and_shared_sources() -> impl Iterator<Item = (String, PathBuf)> {
+        let models = models_dir();
+        let src = models.parent().unwrap().to_path_buf();
+        let mut files = Vec::new();
+        collect_rs_files(&models, &mut files);
+        collect_rs_files(&src.join("audio"), &mut files);
+        collect_rs_files(&src.join("nn/causal_lm"), &mut files);
+        files.into_iter().map(move |file| {
+            let root = if file.starts_with(&models) {
+                &models
+            } else {
+                &src
+            };
+            (source_relative(root, &file), file)
+        })
+    }
+
+    fn source_relative(src_root: &Path, file: &Path) -> String {
+        file.strip_prefix(src_root)
+            .expect("file under src root")
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn resident_symbol_class(symbol: &str) -> Option<&'static str> {
+        let lower = symbol.to_ascii_lowercase();
+        if lower.starts_with("test") || lower.contains("profile") {
+            return None;
+        }
+        if matches!(
+            symbol,
+            "BackendMemoryAbi"
+                | "GgmlLoadedWeightContext"
+                | "LoadedWeightOwnerCache"
+                | "GgmlCpuStepBufferPool"
+                | "LOADED_WEIGHT_OWNER_SLOTS"
+                | "THREAD_BACKEND_CACHE_BY_KIND"
+        ) {
+            return Some(match symbol {
+                "BackendMemoryAbi" => "backend-memory",
+                "GgmlLoadedWeightContext" => "loaded-weight-context",
+                "LoadedWeightOwnerCache" => "resident-owner",
+                "GgmlCpuStepBufferPool" => "step-buffer-pool",
+                "LOADED_WEIGHT_OWNER_SLOTS" | "THREAD_BACKEND_CACHE_BY_KIND" => "tls-cache",
+                _ => unreachable!(),
+            });
+        }
+        if lower.contains("residentcache") {
+            Some("resident-cache")
+        } else if lower.contains("runtimecache")
+            && !lower.contains("cachekey")
+            && !lower.contains("error")
+        {
+            Some("runtime-cache")
+        } else if matches!(
+            symbol,
+            "SessionPool" | "SharedSessionPool" | "SessionCheckout" | "SealedModelCache"
+        ) {
+            Some("resident-owner")
+        } else if lower.ends_with("runtimepool")
+            || lower.ends_with("runtimeownerpool")
+            || lower.ends_with("actorpool")
+        {
+            Some("actor-pool")
+        } else if lower.ends_with("actorcheckout") {
+            Some("actor-checkout")
+        } else if lower == "admittedhostobjectcache"
+            || lower == "builtinpreparedruntimecache"
+            || lower == "preparedruntimecache"
+            || lower == "auxiliaryruntimeownercache"
+            || lower == "auxiliarypinnedruntimecachekey"
+            || lower == "auxiliaryruntimecachekey"
+            || lower == "residentcheckoutpool"
+            || lower == "nativememoryallocationtransaction"
+        {
+            Some("resident-owner")
+        } else {
+            None
+        }
+    }
+
+    fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
+        let mut inventory: BTreeSet<_> = RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY
+            .iter()
+            .filter(|(_, path, symbol, _)| {
+                !matches!(
+                    (*path, *symbol),
+                    ("diarize/embed/policy_family.rs", "AuxiliaryRuntimeCacheKey")
+                        | (
+                            "diarize/segment/policy_runtime.rs",
+                            "AuxiliaryRuntimeCacheKey"
+                        )
+                        | (
+                            "diarize/vad/firered_stream/realtime_runtime.rs",
+                            "SessionCheckout"
+                        )
+                )
+            })
+            .filter_map(|(_, path, symbol, _)| {
+                resident_symbol_class(symbol).map(|class| {
+                    (
+                        (*path).to_string(),
+                        (*symbol).to_string(),
+                        class.to_string(),
+                    )
+                })
+            })
+            .collect();
+        inventory.insert((
+            "models/cohere_v2/weight_owner.rs".to_string(),
+            "CohereV2WeightOwnerActorPool".to_string(),
+            "actor-pool".to_string(),
+        ));
+        inventory
+    }
+
+    fn declared_symbols(source: &str) -> impl Iterator<Item = String> + '_ {
+        source.lines().filter_map(|line| {
+            let mut line = line.trim();
+            for prefix in ["pub(crate) ", "pub(super) ", "pub ", "unsafe "] {
+                line = line.strip_prefix(prefix).unwrap_or(line);
+            }
+            for keyword in ["struct ", "enum ", "type ", "static ", "const ", "impl "] {
+                let Some(rest) = line.strip_prefix(keyword) else {
+                    continue;
+                };
+                let symbol: String = rest
+                    .chars()
+                    .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+                    .collect();
+                if !symbol.is_empty() {
+                    return Some(symbol);
+                }
+            }
+            None
+        })
+    }
+
+    /// Inventory-independent machine discovery. It scans declarations and TLS/static
+    /// publication shapes across the supplied Rust source tree, classifies only
+    /// resident-shaped symbols, and returns `(path, symbol, class)` identities.
+    fn discover_resident_construction_inventory(
+        src_root: &Path,
+    ) -> BTreeSet<(String, String, String)> {
+        let mut files = Vec::new();
+        collect_rs_files(src_root, &mut files);
+        let mut discovered = BTreeSet::new();
+        for file in files {
+            let relative = source_relative(src_root, &file);
+            let source = std::fs::read_to_string(&file)
+                .unwrap_or_else(|error| panic!("read resident source {}: {error}", file.display()));
+            for symbol in declared_symbols(&source) {
+                let Some(class) = resident_symbol_class(&symbol) else {
+                    continue;
+                };
+                discovered.insert((relative.clone(), symbol, class.to_string()));
+            }
+        }
+        discovered
+    }
+
+    /// K1: the on-disk set of host-f32 loader sites must equal the committed
+    /// inventory. A new file that materializes a tensor to host f32 (the load-time
+    /// dequant pitfall for a bulk weight) turns this red until reviewed and added.
+    fn k1_host_f32_loader_sites_match_inventory() {
+        let mut on_disk = BTreeSet::new();
+        for (relative, file) in model_and_shared_sources() {
+            // This audit module names the loader helpers in string constants; it is
+            // not itself a loader site.
+            if relative == "family_source_gates.rs" {
+                continue;
+            }
+            let syntax = ProductionSyntax::collect(&file);
+            if HOST_F32_LOADER_CALLS
+                .iter()
+                .any(|call| syntax.calls_or_invokes_method(call))
+            {
+                on_disk.insert(relative);
+            }
+        }
+
+        let inventory = parse_inventory(HOST_F32_LOADER_SITES_INVENTORY);
+
+        let unlisted: Vec<_> = on_disk.difference(&inventory).cloned().collect();
+        let stale: Vec<_> = inventory.difference(&on_disk).cloned().collect();
+
+        assert!(
+            unlisted.is_empty(),
+            "K1 keep-quantized gate: these source files materialize a tensor to host \
+         f32 but are NOT in crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt. Add each \
+         after certifying it loads only sanctioned f32/f16 tensors (norms, biases, \
+         conv kernels, get_rows embeddings, positional tables) -- NEVER a rank-2 \
+         mul_mat weight (bind those natively; see MODEL_ONBOARDING.md): {unlisted:?}"
+        );
+        assert!(
+            stale.is_empty(),
+            "K1 keep-quantized gate: these inventory entries no longer call a host-f32 \
+         loader; remove the stale lines from crates/openasr-core/tests/fixtures/host_f32_loader_sites.txt: \
+         {stale:?}"
+        );
+    }
+
+    /// Discovers the `models/<family>/` directories that carry a dedicated ggml
+    /// executor file.
+    fn on_disk_ggml_executor_families(models_dir: &Path) -> BTreeSet<String> {
+        let mut files = Vec::new();
+        collect_rs_files(models_dir, &mut files);
+        files
+            .into_iter()
+            .filter_map(|path| {
+                let relative = path.strip_prefix(models_dir).ok()?;
+                let mut parts = relative.components();
+                let family = parts.next()?.as_os_str().to_str()?;
+                let file = parts.next()?.as_os_str().to_str()?;
+                (parts.next().is_none() && GGML_EXECUTOR_FILE_NAMES.contains(&file))
+                    .then(|| family.to_owned())
+            })
+            .collect()
+    }
+
+    /// Derives the resident-executor family set from the canonical architecture
+    /// inventory. The physical Rust directory is an explicit identity facet
+    /// (`module_slug`); the conformance profile remains the public/audit name.
+    /// Ownership, content-id eviction and graph reuse are supplied by the shared
+    /// execution module and therefore are not repeated as self-certified family
+    /// fields.
+    fn registered_ggml_executor_families() -> BTreeSet<String> {
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        registry.validate_references().unwrap_or_else(|error| {
+            panic!("canonical architecture inventory is invalid: {error:?}")
+        });
+        registry
+            .descriptors()
+            .iter()
+            .map(|descriptor| descriptor.identity.module_slug.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn resident_footprint_inventory_is_complete() {
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        let descriptors = registry.descriptors();
+        assert_eq!(
+            descriptors.len(),
+            16,
+            "the live ASR inventory must have one resident footprint row per architecture"
+        );
+
+        let mut module_slugs = BTreeSet::new();
+        for descriptor in descriptors {
+            assert!(
+                module_slugs.insert(descriptor.identity.module_slug),
+                "resident footprint inventory has a duplicate module slug: {}",
+                descriptor.identity.module_slug
+            );
+            descriptor
+                .resident_footprint
+                .validate()
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "resident footprint for {} is invalid: {error:?}",
+                        descriptor.identity.model_architecture
+                    )
+                });
+            assert!(
+                descriptor.resident_footprint.component_count() > 0,
+                "resident footprint for {} is empty",
+                descriptor.identity.model_architecture
+            );
+
+            for component in descriptor.resident_footprint.components() {
+                assert!(
+                    component
+                        .representations()
+                        .contains(&ResidentRepresentation::HostImportedBinding),
+                    "{} component {} must declare host-import representation alternative",
+                    descriptor.identity.model_architecture,
+                    component.component()
+                );
+                assert!(
+                    component
+                        .representations()
+                        .contains(&ResidentRepresentation::DeviceCopiedBinding),
+                    "{} component {} must declare device-copy representation alternative",
+                    descriptor.identity.model_architecture,
+                    component.component()
+                );
+                assert!(
+                    component.checkout().max_instances() > 0,
+                    "{} component {} has an unbounded/zero checkout maximum",
+                    descriptor.identity.model_architecture,
+                    component.component()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auxiliary_resident_footprints_are_complete() {
+        use crate::arch::runtime_footprint::AUXILIARY_RESIDENT_FOOTPRINTS;
+        assert!(
+            !AUXILIARY_RESIDENT_FOOTPRINTS.is_empty(),
+            "non-ASR auxiliary owners must have resident footprint rows"
+        );
+        let mut names = BTreeSet::new();
+        for (name, facet) in AUXILIARY_RESIDENT_FOOTPRINTS {
+            assert!(
+                names.insert(*name),
+                "duplicate auxiliary resident footprint: {name}"
+            );
+            facet.validate().unwrap_or_else(|error| {
+                panic!("auxiliary resident footprint {name} is invalid: {error:?}")
+            });
+            assert!(
+                facet.component_count() > 0,
+                "auxiliary resident footprint {name} is empty"
+            );
+        }
+        for required in [
+            "firered-stream-vad",
+            "redimnet2",
+            "pyannote-segmentation",
+            "diarizen-segmentation",
+            "nemotron-diarization",
+            "firered-punc",
+            "qwen3-forced-aligner",
+        ] {
+            assert!(
+                names.contains(required),
+                "auxiliary resident footprint missing {required}"
+            );
+        }
+    }
+
+    fn firered_llm_split_request_runtimes_enter_system_memory_owner() {
+        let root = models_dir();
+        let shared = ProductionSyntax::collect(&root.join("model_executor.rs"));
+        let fire_red = ProductionSyntax::collect(&root.join("firered_llm/executor.rs"));
+        assert!(shared.calls_or_invokes_method("allocate_session"));
+        assert!(fire_red.references_identifier("ModelExecutor"));
+        assert!(fire_red.calls_or_invokes_method("system_memory_quote"));
+        assert!(
+            fire_red.calls_or_invokes_method("allocate_session"),
+            "the adapter constructed after encoder teardown still requires admission"
+        );
+    }
+
+    fn resident_construction_publication_inventory_is_complete() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut surfaces = BTreeSet::new();
+        for (surface, relative, symbol, _status) in RESIDENT_CONSTRUCTION_PUBLICATION_INVENTORY {
+            let path = root.join(relative);
+            assert!(
+                path.is_file(),
+                "resident inventory path is missing: {relative}"
+            );
+            surfaces.insert(*surface);
+            let syntax = ProductionSyntax::collect(&path);
+            assert!(
+                syntax.references_identifier(symbol) || syntax.calls_or_invokes_method(symbol),
+                "resident inventory path {relative} does not expose canonical symbol {symbol}"
+            );
+        }
+        assert!(surfaces.contains(&ResidentSurface::Models));
+        assert!(surfaces.contains(&ResidentSurface::GgmlRuntime));
+        assert!(surfaces.contains(&ResidentSurface::Auxiliary));
+    }
+
+    fn lease_construction_sites_match_inventory_both_directions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files);
+        let mut discovered = BTreeSet::new();
+        for file in files {
+            let relative = source_relative(&root, &file);
+            if relative == "models/family_source_gates.rs" {
+                continue;
+            }
+            let syntax = ProductionSyntax::collect(&file);
+            for method in LEASE_CONSTRUCTION_METHODS {
+                if syntax.calls_or_invokes_method(method) {
+                    discovered.insert((relative.clone(), (*method).to_string()));
+                }
+            }
+        }
+        let inventory: BTreeSet<(String, String)> = LEASE_CONSTRUCTION_INVENTORY
+            .iter()
+            .map(|(path, method)| ((*path).to_string(), (*method).to_string()))
+            .collect();
+        let unlisted: Vec<_> = discovered.difference(&inventory).cloned().collect();
+        let stale: Vec<_> = inventory.difference(&discovered).cloned().collect();
+        assert!(
+            unlisted.is_empty(),
+            "lease construction sites are not inventoried: {unlisted:?}"
+        );
+        assert!(
+            stale.is_empty(),
+            "lease construction inventory has stale sites: {stale:?}"
+        );
+        for (relative, method) in LEASE_CONSTRUCTION_INVENTORY {
+            let path = root.join(relative);
+            assert!(
+                path.is_file(),
+                "lease inventory path is missing: {relative}"
+            );
+            let syntax = ProductionSyntax::collect(&path);
+            assert!(
+                syntax.calls_or_invokes_method(method),
+                "lease inventory {relative} does not call {method}"
+            );
+        }
+    }
+
+    fn k5_machine_discovery_matches_resident_construction_inventory_both_directions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let discovered = discover_resident_construction_inventory(&root);
+        let inventory = resident_inventory_set();
+        let unlisted: Vec<_> = discovered.difference(&inventory).cloned().collect();
+        let stale: Vec<_> = inventory.difference(&discovered).cloned().collect();
+        assert!(
+            unlisted.is_empty(),
+            "K5 resident construction discovery found unlisted surfaces: {unlisted:?}"
+        );
+        assert!(
+            stale.is_empty(),
+            "K5 resident construction inventory has stale surfaces: {stale:?}"
+        );
+
+        let fixture_root = tempfile::tempdir().expect("K5 fixture root");
+        std::fs::write(
+            fixture_root.path().join("fixture.rs"),
+            "struct FooResidentCache;\n",
+        )
+        .expect("write K5 resident fixture");
+        let fixture = (
+            "fixture.rs".to_string(),
+            "FooResidentCache".to_string(),
+            "resident-cache".to_string(),
+        );
+        let fixture_discovered = discover_resident_construction_inventory(fixture_root.path());
+        assert!(
+            fixture_discovered.contains(&fixture),
+            "K5 fixture must be discovered from real Rust syntax"
+        );
+        assert!(
+            fixture_discovered
+                .difference(&inventory)
+                .any(|row| row == &fixture),
+            "K5 fixture must fail the unlisted-side difference"
+        );
+    }
+
+    fn thread_affine_backend_cache_is_scoped_and_receipted() {
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph/backend.rs");
+        let source = std::fs::read_to_string(path).expect("read cpu graph source");
+        assert!(source.contains("struct CachedBackendKey"));
+        assert!(source.contains("current_native_execution_scope_id"));
+        let admission = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/ggml_runtime/backend_memory_admission.rs");
+        assert!(
+            ProductionSyntax::collect(&admission)
+                .calls_or_invokes_method("current_native_execution_scope_id")
+        );
+        assert!(
+            !source.contains(
+                "scope_id: crate::models::native_execution_services::NativeExecutionScopeId"
+            ),
+            "GPU backend contexts are thread+device state; request scopes must not split them"
+        );
+        assert!(source.contains(
+            "_receipt_owner: Option<crate::models::runtime_receipts::RuntimeOwnerGuard>"
+        ));
+        assert!(source.contains("impl Drop for GgmlBackendLifetime"));
+        assert!(source.contains("ggml_backend_free_status(self.raw.as_ptr())"));
+    }
+
+    fn production_loaded_weight_publication_does_not_use_tls_owner_table() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/ggml_runtime/cpu_graph");
+        let mut files = vec![root.with_extension("rs")];
+        collect_rs_files(&root, &mut files);
+        for path in files {
+            let syntax = ProductionSyntax::collect(&path);
+            assert!(
+                !syntax.references_identifier("LOADED_WEIGHT_CONTEXT_BY_KEY"),
+                "production loaded-weight publication must not use LOADED_WEIGHT_CONTEXT_BY_KEY in {}",
+                path.display()
+            );
+        }
+        let syntax = ProductionSyntax::collect(&root.join("weights.rs"));
+        assert!(
+            syntax.references_identifier("LoadedWeightOwnerCache"),
+            "production loaded-weight publication must enter the NES-owned owner cache"
+        );
+        assert!(
+            syntax.calls_or_invokes_method("current_loaded_weight_owners"),
+            "production load_gguf_weight_context must receive the installed NES owner cache"
+        );
+    }
+
+    fn footprint_construction_is_arch_private() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/arch/runtime_footprint.rs");
+        let source = std::fs::read_to_string(path).expect("read footprint source");
+        for forbidden in [
+            "pub(crate) struct ResidentTopologyInputs",
+            "pub(crate) const fn new(components",
+            "pub(crate) const fn new(\n        component:",
+        ] {
+            assert!(
+                !source.contains(forbidden),
+                "family/model code must not receive a public footprint construction seam: {forbidden}"
+            );
+        }
+        assert!(source.contains("pub(super) struct ResidentTopologyInputs"));
+        assert!(source.contains("pub(super) const fn new(components"));
+        assert!(!source.contains("    pub(crate) architecture:"));
+        assert!(!source.contains("    pub(crate) spec:"));
+        assert!(!source.contains("    pub(crate) verified_pack:"));
+    }
+
+    /// K2 completeness lock: the inventory-derived family set must equal the
+    /// on-disk set of dedicated ggml-executor families. A new executor file with no
+    /// descriptor row (or a removed family with a stale descriptor) fails here.
+    fn k2_every_ggml_executor_family_is_registered() {
+        let models_dir = models_dir();
+        let on_disk = on_disk_ggml_executor_families(&models_dir);
+        let registered = registered_ggml_executor_families();
+
+        let unregistered: Vec<_> = on_disk.difference(&registered).cloned().collect();
+        let stale: Vec<_> = registered.difference(&on_disk).cloned().collect();
+
+        assert!(
+            unregistered.is_empty(),
+            "K2 resident-runtime gate: these families have a dedicated ggml executor but \
+         no canonical architecture descriptor/module_slug: {unregistered:?}"
+        );
+        assert!(
+            stale.is_empty(),
+            "K2 resident-runtime gate: these registered module_slugs have no dedicated \
+         ggml executor on disk: {stale:?}"
+        );
+    }
+
+    /// K2 checks production code in every registered family. Throughput and
+    /// peak memory still need a mixed-duration run on the target backend.
+    fn k2_registered_families_reference_a_resident_cache() {
+        let models_dir = models_dir();
+        let shared = ProductionSyntax::collect(&models_dir.join("model_executor.rs"));
+        assert!(shared.references_identifier(OFFLINE_SESSION_POOL));
+        assert!(shared.calls_or_invokes_method("checkout_session_scoped"));
+        for family in registered_ggml_executor_families() {
+            let family_dir = models_dir.join(&family);
+            let mut rs_files = Vec::new();
+            collect_rs_files(&family_dir, &mut rs_files);
+            let mut actor = false;
+            let mut uses_shared_owner = false;
+            let mut capacity_key = false;
+            let mut common_shape = false;
+            for file in rs_files {
+                let production = ProductionSyntax::collect(&file);
+                actor |= production.references_identifier(OFFLINE_SESSION_POOL);
+                uses_shared_owner |= production.references_identifier("ModelExecutor");
+                capacity_key |= production.references_identifier("Seq2SeqResidentCapacity");
+                common_shape |= production.references_identifier("CapacityKeyed")
+                    || production.references_identifier("SharedDecoder");
+            }
+            assert!(
+                actor ^ uses_shared_owner,
+                "K2 resident-runtime gate: family '{family}' must use exactly one of its own \
+             exclusive session pool and the shared model executor for offline weight reuse"
+            );
+            assert!(
+                !capacity_key || common_shape,
+                "K2 resident-runtime gate: family '{family}' must share an offline envelope \
+             when its actor key contains the decoder capacity"
+            );
+        }
+    }
+
+    /// K3: a resident native owner is valid only on the exact execution lane that
+    /// built it. The source token check complements the Rust key type itself:
+    /// the cache owner, whether shared or family-local, derives its key through
+    /// the central lane resolver.
+    fn k3_registered_families_reference_physical_execution_lane_identity() {
+        let models_dir = models_dir();
+        let shared = ProductionSyntax::collect(&models_dir.join("model_executor.rs"));
+        assert!(shared.references_identifier("ExecutionLaneKey"));
+        assert!(shared.calls_or_invokes_method("current_execution_lane_key"));
+        for family in registered_ggml_executor_families() {
+            let family_dir = models_dir.join(&family);
+            let mut rs_files = Vec::new();
+            collect_rs_files(&family_dir, &mut rs_files);
+            let mut references_lane_key = false;
+            let mut derives_lane_key = false;
+            let mut uses_shared_owner = false;
+            for file in rs_files {
+                let syntax = ProductionSyntax::collect(&file);
+                // The auxiliary forced aligner is not a Qwen ASR executor. It
+                // has a distinct resident owner whose per-stage lanes still
+                // have to go through the same central resolver.
+                if file == models_dir.join("qwen/forced_aligner_runtime.rs") {
+                    assert!(!syntax.references_identifier("ModelExecutor"));
+                    assert!(syntax.references_identifier("ExecutionLaneKey"));
+                    assert!(syntax.calls_or_invokes_method("current_execution_lane_key"));
+                    continue;
+                }
+                uses_shared_owner |= syntax.references_identifier("ModelExecutor");
+                references_lane_key |= syntax.references_identifier("ExecutionLaneKey");
+                derives_lane_key |= syntax.calls_or_invokes_method("current_execution_lane_key")
+                    || syntax.calls_or_invokes_method("native_execution_lane");
+            }
+            if uses_shared_owner {
+                assert!(
+                    !references_lane_key && !derives_lane_key,
+                    "K3 execution-lane gate: family '{family}' must leave lane keys to its shared owner"
+                );
+                continue;
+            }
+            assert!(
+                references_lane_key && derives_lane_key,
+                "K3 execution-lane gate: resident family '{family}' does not derive its \
+             backend-owner cache identity through ExecutionLaneKey and the explicit request lane \
+             (or the shared current_execution_lane_key adapter). \
+             A coarse GgmlCpuGraphBackend key aliases providers and physical cards."
+            );
+        }
+    }
+
+    fn k4_family_modules_do_not_bypass_owner_bound_runtime_primitives() {
+        let forbidden_symbols = [
+            "checkout_thread_affine_admitted_object",
+            "ThreadAffineAdmittedObjectCache",
+            "take_generation_tagged",
+            "with_thread_local_cached_mut_by_key",
+            "UnloadGenerationGated",
+            "BoundedRuntimeCache",
+            "DOLPHIN_WEIGHTS_POOL",
+        ];
+        let mut violations = Vec::new();
+        for (relative, file) in model_and_shared_sources() {
+            if matches!(
+                relative.as_str(),
+                "family_source_gates.rs" | "admitted_thread_affine_object_cache.rs"
+            ) {
+                continue;
+            }
+            let syntax = ProductionSyntax::collect(&file);
+            for symbol in forbidden_symbols {
+                if syntax.references_identifier(symbol) || syntax.calls_or_invokes_method(symbol) {
+                    violations.push(format!("{relative}: {symbol}"));
+                }
+            }
+            for trait_name in ["Send", "Sync"] {
+                if syntax.has_unsafe_impl_for(trait_name) {
+                    violations.push(format!("{relative}: unsafe impl {trait_name}"));
+                }
+            }
+        }
+        assert!(
+            violations.is_empty(),
+            "K4 owner-bound lifetime gate: family code bypasses admitted owner/pinned actor primitives: {violations:?}"
+        );
+    }
+
+    fn k4_persistent_auxiliary_families_reference_their_declared_owner_shape() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (relative, required) in [
+            ("diarize/embed/policy_family.rs", "AuxiliaryRuntimeCacheKey"),
+            (
+                "diarize/nemotron/policy.rs",
+                "AuxiliaryPinnedRuntimeCacheKey",
+            ),
+            (
+                "diarize/segment/policy_runtime.rs",
+                "AuxiliaryRuntimeCacheKey",
+            ),
+            ("models/firered_punc/policy_runtime.rs", "SessionWorker"),
+            ("models/qwen/forced_aligner_runtime.rs", "SystemMemoryOwner"),
+        ] {
+            let syntax = ProductionSyntax::collect(&root.join(relative));
+            assert!(
+                syntax.references_identifier(required),
+                "K4 auxiliary ownership gate: {relative} does not reference declared owner primitive {required}"
+            );
+        }
+    }
+
+    const CANDIDATE_PROTOCOL_SYMBOLS: &[&str] = &[
+        "ExecutionCacheJournalScope",
+        "CandidateAdmission",
+        "attest_and_commit",
+    ];
+
+    const CANDIDATE_PROTOCOL_PRODUCTION_SITES: &[&str] = &[
+        "models/default_model_activation.rs",
+        "models/native_execution_services.rs",
+    ];
+
+    fn discover_candidate_protocol_sites(src_root: &Path) -> BTreeSet<(String, String)> {
+        let mut files = Vec::new();
+        collect_rs_files(src_root, &mut files);
+        let mut discovered = BTreeSet::new();
+        for file in files {
+            let relative = source_relative(src_root, &file);
+            if relative == "models/family_source_gates.rs" {
+                continue;
+            }
+            let syntax = ProductionSyntax::collect(&file);
+            for symbol in CANDIDATE_PROTOCOL_SYMBOLS {
+                if syntax.references_identifier(symbol) {
+                    discovered.insert((relative.clone(), (*symbol).to_string()));
+                }
+            }
+        }
+        discovered
+    }
+
+    fn candidate_protocol_production_sites_match_inventory_both_directions() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let discovered = discover_candidate_protocol_sites(&root);
+        let mut inventory = BTreeSet::new();
+        for path in CANDIDATE_PROTOCOL_PRODUCTION_SITES {
+            let syntax = ProductionSyntax::collect(&root.join(path));
+            for symbol in CANDIDATE_PROTOCOL_SYMBOLS {
+                if syntax.references_identifier(symbol) {
+                    inventory.insert(((*path).to_string(), (*symbol).to_string()));
+                }
+            }
+        }
+        let unlisted: Vec<_> = discovered.difference(&inventory).cloned().collect();
+        let stale: Vec<_> = inventory.difference(&discovered).cloned().collect();
+        assert!(
+            unlisted.is_empty(),
+            "handwritten candidate retry/publication protocol used outside run_execution_candidate_attempt / set-default transaction sites: {unlisted:?}"
+        );
+        assert!(
+            stale.is_empty(),
+            "candidate protocol inventory has stale sites: {stale:?}"
+        );
+        let nes = ProductionSyntax::collect(&root.join("models/native_execution_services.rs"));
+        assert!(
+            nes.references_identifier("CandidateAdmission")
+                && nes.references_identifier("ExecutionCacheJournalScope"),
+            "candidate attempts must own an admission and publication journal"
+        );
+    }
+
+    #[test]
+    fn handwritten_candidate_retry_publication_bypass_fails_source_audit() {
+        let fixture_root = tempfile::tempdir().expect("candidate bypass fixture root");
+        std::fs::write(
+            fixture_root.path().join("family_local_retry.rs"),
+            r#"
+            fn family_local_retry(plan: ExecutionPlan) {
+                for candidate in plan.candidates() {
+                    let _scope = ExecutionCacheJournalScope::begin();
+                    let _ = CandidateAdmission { journal, reservation };
+                }
+            }
+        "#,
+        )
+        .expect("write handwritten bypass fixture");
+        let discovered = discover_candidate_protocol_sites(fixture_root.path());
+        assert!(
+            discovered.iter().any(|(path, symbol)| {
+                path == "family_local_retry.rs"
+                    && (symbol == "ExecutionCacheJournalScope" || symbol == "CandidateAdmission")
+            }),
+            "source audit must fail closed on a new handwritten candidate retry/publication loop, got {discovered:?}"
+        );
+    }
+
+    fn candidate_retry_publication_without_attempt_is_forbidden() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        collect_rs_files(&root, &mut files);
+        let mut discovered = Vec::new();
+        for file in files {
+            let relative = source_relative(&root, &file);
+            if relative == "models/family_source_gates.rs"
+                || relative == "models/default_model_activation.rs"
+                || relative == "models/native_execution_services.rs"
+            {
+                continue;
+            }
+            let syntax = ProductionSyntax::collect(&file);
+            let inspects_plan = syntax.calls_or_invokes_method("candidates");
+            let publishes = syntax.references_identifier("ExecutionCacheJournalScope")
+                || syntax.calls_or_invokes_method("stage_execution_cache_commit")
+                || syntax.references_identifier("CandidateAdmission")
+                || syntax.calls_or_invokes_method("attest_and_commit");
+            if inspects_plan
+                && publishes
+                && !syntax.calls_or_invokes_method("run_execution_candidate_attempt")
+            {
+                discovered.push(relative);
+            }
+        }
+        assert!(
+            discovered.is_empty(),
+            "handwritten candidate retry/publication loop bypasses run_execution_candidate_attempt: {discovered:?}"
+        );
+
+        let fixture_root = tempfile::tempdir().expect("retry publication fixture root");
+        std::fs::write(
+            fixture_root.path().join("bypass.rs"),
+            r#"
+            fn handwritten(plan: ExecutionPlan) {
+                for candidate in plan.candidates() {
+                    stage_execution_cache_commit(|| {});
+                }
+            }
+        "#,
+        )
+        .expect("write retry publication fixture");
+        let fixture = ProductionSyntax::collect(&fixture_root.path().join("bypass.rs"));
+        assert!(
+            fixture.calls_or_invokes_method("candidates")
+                && fixture.calls_or_invokes_method("stage_execution_cache_commit")
+                && !fixture.calls_or_invokes_method("run_execution_candidate_attempt"),
+            "source audit must fail closed on a new handwritten candidate retry/publication loop"
+        );
+    }
+
+    fn family_modules_do_not_own_candidate_retry_loops() {
+        let models = models_dir();
+        for family in on_disk_ggml_executor_families(&models) {
+            let family_dir = models.join(&family);
+            let mut rs_files = Vec::new();
+            collect_rs_files(&family_dir, &mut rs_files);
+            for file in rs_files {
+                let syntax = ProductionSyntax::collect(&file);
+                assert!(
+                    !syntax.calls_or_invokes_method("candidates"),
+                    "family {} must not hand-write a candidate retry/publication loop; production retries belong in run_execution_candidate_attempt callers ({})",
+                    family,
+                    file.display()
+                );
+                for symbol in CANDIDATE_PROTOCOL_SYMBOLS {
+                    assert!(
+                        !syntax.references_identifier(symbol),
+                        "family {family} must not construct CandidateAdmission / cache journals directly ({symbol})"
+                    );
+                }
+            }
+        }
+    }
+
+    fn production_activation_reserve_does_not_use_placeholder_bytes() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("src/models/native_execution_services.rs");
+        let source = std::fs::read_to_string(&path).expect("read NES source");
+        let quote = source
+            .split("fn quote_and_reserve_current_candidate_activation")
+            .nth(1)
+            .expect("quote_and_reserve_current_candidate_activation")
+            .split("pub(crate) fn run_execution_candidate_attempt")
+            .next()
+            .expect("quote function body");
+        let production = source
+            .split("pub(crate) fn quote_and_reserve_candidate_activation")
+            .next()
+            .expect("production quote helpers precede the candidate activation function");
+        assert!(
+            !quote.contains("4096") && !quote.contains("HOST_IMPORT_GATE"),
+            "activation quote must not use a placeholder page: {quote}"
+        );
+        assert!(
+            !quote.contains("peak_bytes: 0,"),
+            "activation quote must not reserve unknown domains as zero: {quote}"
+        );
+        let plan = production
+            .split("fn quote_activation_group")
+            .nth(1)
+            .expect("quote_activation_group")
+            .split("pub(crate) fn quote_and_reserve_candidate_activation")
+            .next()
+            .expect("plan body");
+        assert!(
+            plan.contains("NativeMemoryAdmissionPlan") && plan.contains("NativeQuotedBackendGroup"),
+            "activation quote must go through NativeMemoryAdmissionPlan / ggml: {plan}"
+        );
+        assert!(
+            !plan.contains("peak_bytes: 0,"),
+            "activation plan must not emit zero-byte domain rows: {plan}"
+        );
+        assert!(
+            !production.contains("candidate-activation-device-copy")
+                && !production.contains("quote_discrete_activation_group")
+                && !production.contains("candidate-activation-host-copy")
+                && !production.contains("resource_id.contains"),
+            "activation must not forecast mmap bytes as a discrete GPU buffer: {production}"
+        );
+        assert!(
+            production.contains("reserve_pack_mapping")
+                && production.contains("open_mapping_envelope")
+                && !production.contains("observed_peak_bytes == Some(0)"),
+            "pack activation must open the mapping envelope directly: {production}"
+        );
+        let pack_plan = source
+            .split("fn quote_pack_activation_plan")
+            .nth(1)
+            .expect("quote_pack_activation_plan")
+            .split("fn admission_plan_from_quoted_groups")
+            .next()
+            .expect("pack plan body");
+        assert!(
+            pack_plan.contains("HOST_IMPORT")
+                && pack_plan.contains("candidate-activation-host-import")
+                && pack_plan.contains("PackMappingQuote")
+                && pack_plan.contains("requested_bytes")
+                && !pack_plan.contains("GGML_BACKEND_MEMORY_REQUEST_BUFFER")
+                && !pack_plan.contains("already_open_file_backed")
+                && !pack_plan.contains("or_else"),
+            "activation must quote only the already-open pack mapping as host-import: {pack_plan}"
+        );
+        assert!(
+            plan.contains("HOST_IMPORT") && plan.contains("candidate-activation-host-import"),
+            "activation must quote the already-open pack mapping as host-import: {plan}"
+        );
+        assert!(
+            !quote.contains("verified_pack_from_preflight_for_test")
+                && !quote.contains("leaked_tiny_runtime_source_preflight")
+                && !quote.contains("#[cfg(test)]"),
+            "production quote must not depend on a test-only fake pack: {quote}"
+        );
+        assert!(
+            quote.contains("CandidateActivationQuoteSource::Pack")
+                && quote.contains("CandidateActivationQuoteSource::Declared")
+                && quote.contains("quote_and_reserve_declared_host_resident"),
+            "current activation quote must select pack vs declared owner bytes: {quote}"
+        );
+        assert!(
+            !quote.contains("declared_stream_vad_resident_quote")
+                && !quote.contains("FireRedStreamVadModel::system_memory_quote"),
+            "packless attempts must not default to the Stream-VAD blob: {quote}"
+        );
+    }
+
+    fn forced_aligner_owner_cannot_reintroduce_unpriced_live_resources() {
+        let source = std::fs::read_to_string(models_dir().join("qwen/forced_aligner_runtime.rs"))
+            .expect("read owner source")
+            .replace("\r\n", "\n");
+        let production = source
+            .split("#[cfg(test)]\nmod tests")
+            .next()
+            .expect("production source prefix");
+        assert!(
+            !production.contains("unpriced_resource_descriptor")
+                && !production.contains("NotPricedLegacy"),
+            "forced aligner reintroduced an unpriced live resource"
+        );
+    }
+
+    fn candidate_admission_precedes_execution_and_attestation_precedes_publication() {
+        let source =
+            std::fs::read_to_string(models_dir().join("native_execution_services.rs")).unwrap();
+        let body = source
+            .split_once("pub(crate) fn run_execution_candidate_attempt")
+            .unwrap()
+            .1
+            .split_once("pub enum NativeExecutionServicesError")
+            .unwrap()
+            .0;
+        let ordered = [
+            "ExecutionCacheJournalScope::begin()",
+            "quote_and_reserve_current_candidate_activation(",
+            "admission.reservation = Some(reservation)",
+            "let result = operation()",
+            "failure_sink.failure()",
+            "observed_placement_violation(",
+            "admission.reservation.is_some()",
+            "admission.journal.finish(committed)",
+            "drop(admission.reservation)",
+        ];
+        let mut remaining = body;
+        for step in ordered {
+            remaining = remaining
+                .split_once(step)
+                .unwrap_or_else(|| {
+                    panic!("missing or out-of-order candidate admission step: {step}")
+                })
+                .1;
+        }
+    }
+
+    pub(super) fn check_source_ownership() {
+        k1_host_f32_loader_sites_match_inventory();
+        firered_llm_split_request_runtimes_enter_system_memory_owner();
+        resident_construction_publication_inventory_is_complete();
+        lease_construction_sites_match_inventory_both_directions();
+        k5_machine_discovery_matches_resident_construction_inventory_both_directions();
+        thread_affine_backend_cache_is_scoped_and_receipted();
+        production_loaded_weight_publication_does_not_use_tls_owner_table();
+        footprint_construction_is_arch_private();
+        k2_every_ggml_executor_family_is_registered();
+        k2_registered_families_reference_a_resident_cache();
+        k3_registered_families_reference_physical_execution_lane_identity();
+        k4_family_modules_do_not_bypass_owner_bound_runtime_primitives();
+        k4_persistent_auxiliary_families_reference_their_declared_owner_shape();
+        candidate_protocol_production_sites_match_inventory_both_directions();
+        candidate_retry_publication_without_attempt_is_forbidden();
+        family_modules_do_not_own_candidate_retry_loops();
+        production_activation_reserve_does_not_use_placeholder_bytes();
+        forced_aligner_owner_cannot_reintroduce_unpriced_live_resources();
+        candidate_admission_precedes_execution_and_attestation_precedes_publication();
+    }
+}
+
+mod source_preflight_audit {
+    //! Source-level architecture gate for the GGUF runtime provenance boundary.
+    //!
+    //! Rust's type system enforces preflight once a constructor accepts the typed
+    //! value. This audit closes the remaining escape hatches: a new family must
+    //! not call an unpreflighted tensor-reader or bare-source native weight loader
+    //! from production runtime code. Import/conversion boundaries and test-only
+    //! modules deliberately remain able to inspect arbitrary GGUF sources.
+
+    use super::{is_test_only, parse_source, rust_files_below};
+    use std::path::{Path, PathBuf};
+
+    use syn::visit::{self, Visit};
+    use syn::{
+        Expr, ExprMethodCall, ExprPath, ExprStruct, ImplItemFn, ItemFn, ItemImpl, ItemMod, Member,
+    };
+
+    const UNPREFLIGHTED_READER_METHODS: &[&str] =
+        &["from_path", "from_runtime_source", "from_preflight_parts"];
+    const DIRECT_METADATA_FUNCTIONS: &[&str] = &[
+        "read_gguf_metadata",
+        "read_gguf_metadata_from_runtime_source",
+        "read_gguf_metadata_from_context",
+        "read_gguf_tensor_index",
+        "read_gguf_tensor_index_from_runtime_source",
+        "read_gguf_tensor_index_from_context",
+        "load_gguf_metadata_and_tensor_index_with_c_parser_sandbox",
+    ];
+
+    #[derive(Debug)]
+    struct Violation {
+        path: PathBuf,
+        operation: String,
+    }
+
+    struct ProductionRuntimeVisitor<'a> {
+        path: &'a Path,
+        family_source: bool,
+        source_import_function: bool,
+        violations: Vec<Violation>,
+    }
+
+    impl ProductionRuntimeVisitor<'_> {
+        fn reject(&mut self, operation: impl Into<String>) {
+            self.violations.push(Violation {
+                path: self.path.to_path_buf(),
+                operation: operation.into(),
+            });
+        }
+    }
+
+    impl<'ast> Visit<'ast> for ProductionRuntimeVisitor<'_> {
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if !is_test_only(&node.attrs) {
+                visit::visit_item_mod(self, node);
+            }
+        }
+
+        fn visit_item_fn(&mut self, node: &'ast ItemFn) {
+            if !is_test_only(&node.attrs) {
+                let previous = self.source_import_function;
+                let name = node.sig.ident.to_string();
+                self.source_import_function = (self.path.ends_with("models/whisper/tokenizer.rs")
+                        && matches!(name.as_str(), "load_whisper_hf_tokenizer_import_v0" | "read_json_file"))
+                    // These inspect a pack without executing it: quantization audit and
+                    // the pull pre-replacement identity snapshot, respectively.
+                    || (self.path.ends_with("models/pack_quant_audit.rs") && name == "audit_local_pack_quant_floor")
+                    || (self.path.ends_with("models/runtime_cache_coordinator.rs") && name == "pack_content_id_for_path_before_replace");
+                visit::visit_item_fn(self, node);
+                self.source_import_function = previous;
+            }
+        }
+
+        fn visit_item_impl(&mut self, node: &'ast ItemImpl) {
+            if !is_test_only(&node.attrs) {
+                visit::visit_item_impl(self, node);
+            }
+        }
+
+        fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
+            if !is_test_only(&node.attrs) {
+                visit::visit_impl_item_fn(self, node);
+            }
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
+            fn is_open_options(expr: &Expr) -> bool {
+                match expr {
+                    Expr::MethodCall(call) => is_open_options(&call.receiver),
+                    Expr::Call(call) => {
+                        matches!(call.func.as_ref(), Expr::Path(path) if path.path.segments.iter().any(|part| part.ident == "OpenOptions"))
+                    }
+                    Expr::Reference(reference) => is_open_options(&reference.expr),
+                    Expr::Paren(paren) => is_open_options(&paren.expr),
+                    _ => false,
+                }
+            }
+            if self.family_source
+                && !self.source_import_function
+                && node.method == "open"
+                && is_open_options(&node.receiver)
+            {
+                self.reject("direct family file access OpenOptions::open");
+            }
+            if node.method == "load_gguf_weight_context" {
+                self.reject("bare-source load_gguf_weight_context");
+            }
+            if node.method == "ok"
+                && let Expr::Call(call) = node.receiver.as_ref()
+                && let Expr::Path(function) = call.func.as_ref()
+                && function.path.segments.last().is_some_and(|segment| {
+                    segment.ident == "load_gguf_weight_context_from_preflight"
+                })
+            {
+                self.reject("suppressed load_gguf_weight_context_from_preflight error");
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+            let segments: Vec<_> = node
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if !self.source_import_function && segments.len() >= 2 {
+                let parent = segments[segments.len() - 2].as_str();
+                let name = segments[segments.len() - 1].as_str();
+                if (parent == "File" && name == "open")
+                    || (self.family_source
+                        && parent == "fs"
+                        && matches!(name, "read" | "read_to_string"))
+                {
+                    self.reject(format!("direct family file access {parent}::{name}"));
+                }
+            }
+            if segments
+                .last()
+                .is_some_and(|name| name == "write_gguf_file_v0")
+                && !self.path.ends_with("models/oasr_metadata.rs")
+            {
+                self.reject("direct raw GGUF writer");
+            }
+            if segments.len() >= 2
+                && segments[segments.len() - 2] == "GgufTensorDataReader"
+                && UNPREFLIGHTED_READER_METHODS
+                    .iter()
+                    .any(|method| segments.last().is_some_and(|last| last == method))
+            {
+                self.reject(format!(
+                    "unpreflighted tensor reader {}",
+                    segments.last().expect("non-empty path")
+                ));
+            }
+            if let Some(last) = segments.last()
+                && DIRECT_METADATA_FUNCTIONS
+                    .iter()
+                    .any(|function| last == function)
+            {
+                self.reject(format!("direct GGUF header read {last}"));
+            }
+            visit::visit_expr_path(self, node);
+        }
+
+        fn visit_expr_struct(&mut self, node: &'ast ExprStruct) {
+            for field in &node.fields {
+                let Member::Named(member) = &field.member else {
+                    continue;
+                };
+                if member == "runtime_source_preflight"
+                    && matches!(
+                        &field.expr,
+                        syn::Expr::Path(path)
+                            if path.path.segments.last().is_some_and(|segment| segment.ident == "None")
+                    )
+                {
+                    self.reject("production request constructed without runtime preflight");
+                }
+            }
+            visit::visit_expr_struct(self, node);
+        }
+    }
+
+    fn is_model_package_import_boundary(path: &Path) -> bool {
+        if path.file_name().and_then(|name| name.to_str()) != Some("package_import.rs") {
+            return false;
+        }
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+
+        // Every model family owns its import/conversion seam in a package_import.rs
+        // module. Match that shape instead of requiring a central family list.
+        path.ancestors()
+            .skip(1)
+            .any(|ancestor| ancestor.ends_with(Path::new("src/models")) && ancestor != parent)
+    }
+
+    fn is_explicit_import_boundary(path: &Path) -> bool {
+        const IMPORT_BOUNDARIES: &[&str] = &[
+            // Non-standard import/conversion seams that are not named
+            // `src/models/<family>/package_import.rs`.
+            "src/models/diarize_pack_import.rs",
+            "src/models/local_source_import.rs",
+            "src/models/qwen/forced_aligner_import.rs",
+            // Standalone public inspection ingress: it has no existing execution
+            // preflight to reuse and returns only model identity.
+            "src/api/backend/native_model_id.rs",
+        ];
+        is_model_package_import_boundary(path)
+            || IMPORT_BOUNDARIES
+                .iter()
+                .any(|boundary| path.ends_with(boundary))
+    }
+
+    fn is_test_source(path: &Path) -> bool {
+        path.components()
+            .any(|component| component.as_os_str() == "tests")
+            || path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem == "tests" || stem.ends_with("_tests") || stem.ends_with("_bench")
+                })
+    }
+
+    fn audit_file(
+        path: &Path,
+        family_sources: &std::collections::BTreeSet<PathBuf>,
+    ) -> Vec<Violation> {
+        if is_explicit_import_boundary(path) || is_test_source(path) {
+            return Vec::new();
+        }
+        let mut visitor = ProductionRuntimeVisitor {
+            path,
+            family_source: family_sources.contains(path),
+            source_import_function: false,
+            violations: Vec::new(),
+        };
+        visitor.visit_file(&parse_source(path));
+        visitor.violations
+    }
+
+    pub(super) fn production_runtime_construction_cannot_bypass_gguf_preflight() {
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let roots = [
+            crate_root.join("src/models"),
+            crate_root.join("src/diarize"),
+            crate_root.join("src/api/backend"),
+        ];
+        let mut sources = Vec::new();
+        for root in roots {
+            rust_files_below(&root, &mut sources);
+        }
+
+        let family_sources = super::production_family_files(&super::models_root());
+        let violations: Vec<_> = sources
+            .iter()
+            .flat_map(|path| audit_file(path, &family_sources))
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "production GGUF runtime construction bypassed GgufRuntimeSourcePreflight:\n{}",
+            violations
+                .iter()
+                .map(|violation| format!("- {}: {}", violation.path.display(), violation.operation))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn family_file_open_is_rejected_but_test_code_is_ignored() {
+            let path = Path::new("src/models/example/runtime.rs");
+            let mut visitor = ProductionRuntimeVisitor {
+                path,
+                family_source: true,
+                source_import_function: false,
+                violations: Vec::new(),
+            };
+            visitor.visit_file(&syn::parse_quote! {
+                fn production() { let _ = std::fs::File::open("pack.oasr"); }
+                #[cfg(test)] fn fixture() { let _ = std::fs::read("fixture"); }
+            });
+            assert_eq!(visitor.violations.len(), 1);
+            assert_eq!(
+                visitor.violations[0].operation,
+                "direct family file access File::open"
+            );
+        }
+
+        #[test]
+        fn any_model_family_package_import_is_an_import_boundary() {
+            assert!(is_model_package_import_boundary(Path::new(
+                "crates/openasr-core/src/models/new_family/package_import.rs"
+            )));
+            assert!(is_model_package_import_boundary(Path::new(
+                "src/models/new_family/variant/package_import.rs"
+            )));
+        }
+
+        #[test]
+        fn import_boundary_shape_is_fail_closed() {
+            assert!(!is_model_package_import_boundary(Path::new(
+                "crates/openasr-core/src/models/package_import.rs"
+            )));
+            assert!(!is_model_package_import_boundary(Path::new(
+                "crates/openasr-core/src/models/new_family/import.rs"
+            )));
+            assert!(!is_model_package_import_boundary(Path::new(
+                "crates/openasr-core/src/model_sources/new_family/package_import.rs"
+            )));
+        }
+
+        #[test]
+        fn non_standard_import_boundaries_remain_explicit_exceptions() {
+            assert!(is_explicit_import_boundary(Path::new(
+                "src/models/diarize_pack_import.rs"
+            )));
+            assert!(is_explicit_import_boundary(Path::new(
+                "src/models/local_source_import.rs"
+            )));
+            assert!(is_explicit_import_boundary(Path::new(
+                "src/models/qwen/forced_aligner_import.rs"
+            )));
+            assert!(is_explicit_import_boundary(Path::new(
+                "src/api/backend/native_model_id.rs"
+            )));
+        }
+    }
 }
