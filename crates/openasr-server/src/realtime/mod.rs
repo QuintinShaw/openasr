@@ -54,8 +54,8 @@ use super::{
     ApiError, DistributionContext, ServerAuth, ServerRuntime,
     apply_remote_compute_client_request_policy, blocking_request,
     native_hardware_target_from_execution_target, parse_transcription_multipart,
-    realtime_capabilities_for_runtime_and_distribution, record_file_transcription_history,
-    transcribe_parsed_file, transcribe_with_runtime,
+    realtime_capabilities_for_runtime_and_distribution, record_file_job_operator_run,
+    record_file_transcription_history, transcribe_file_with_runtime, transcribe_with_runtime,
 };
 
 mod native_worker;
@@ -214,21 +214,35 @@ pub(crate) async fn stream_transcription(
         ));
     }
     let record_history = !remote_compute_client;
-    let model_id = parsed.request.model_id.clone();
     let stream_started_at = Instant::now();
+    let (job, request, _) = parsed.into_file_job(runtime.clone(), distribution.clone(), None, None);
+    let model_id = request.model_id.clone();
+    let history_request = request.clone();
+    let run_started = Instant::now();
     // One-shot file jobs finish before SSE starts. Any error is already
     // determined, so fail closed with HTTP 4xx/409/429 instead of a 200
     // event-stream that hides pack, admission, and diarization refusals.
-    let outcome = transcribe_parsed_file(
-        runtime,
-        headers,
-        auth,
-        distribution.clone(),
-        parsed,
-        None,
-        None,
+    let run = job
+        .run(&auth, &headers, |execution_context| {
+            transcribe_file_with_runtime(
+                runtime.clone(),
+                request,
+                execution_context,
+                distribution.clone(),
+            )
+        })
+        .await;
+    record_file_job_operator_run(
+        &runtime,
+        &distribution,
+        &auth,
+        &headers,
+        run_started,
+        run.admitted,
+        &run.result,
     )
-    .await?;
+    .await;
+    let transcription = run.result?;
 
     let (sender, receiver) =
         mpsc::channel::<Result<Event, Infallible>>(OUTGOING_EVENT_QUEUE_CAPACITY);
@@ -238,7 +252,8 @@ pub(crate) async fn stream_transcription(
         record_history,
         model_id,
         stream_started_at,
-        Ok(outcome),
+        transcription,
+        history_request,
     )
     .await;
 
@@ -253,11 +268,11 @@ async fn emit_one_shot_file_stream_events(
     record_history: bool,
     model_id: String,
     stream_started_at: Instant,
-    outcome: Result<super::FileTranscriptionOutcome, ApiError>,
+    transcription: openasr_core::Transcription,
+    history_request: openasr_core::TranscriptionRequest,
 ) {
     let mut controller = one_shot_controller(&model_id);
     let mut protocol_event_seq = 1_u64;
-    let mut protocol_status = "ok";
     let mut first_final_latency_ms: Option<u64> = None;
     send_sse(sender, controller.session_created_event(timestamp_now())).await;
     if let Ok(configured) =
@@ -270,136 +285,101 @@ async fn emit_one_shot_file_stream_events(
         send_sse(sender, started).await;
     }
 
-    match outcome {
-        Ok(outcome) => {
-            let transcription = outcome.transcription;
-            let end_ms = transcription_end_ms(&transcription);
-            let history_transcription = transcription.clone();
-            let words = realtime_words_from_transcription(&transcription);
-            let update = TranscriptUpdate {
-                utterance_id: TranscriptUtteranceId("utt_file_000001".to_string()),
-                segment_id: TranscriptSegmentId("seg_file_000001".to_string()),
-                revision: 1,
-                text: transcription.text,
-                start_ms: 0,
-                end_ms,
-                language: None,
-                speaker: None,
-                speaker_label: None,
-                speaker_person_id: None,
-                speaker_snapshot_label: None,
-                words,
-                revises_event_id: None,
-            };
+    let end_ms = transcription_end_ms(&transcription);
+    let history_transcription = transcription.clone();
+    let words = realtime_words_from_transcription(&transcription);
+    let update = TranscriptUpdate {
+        utterance_id: TranscriptUtteranceId("utt_file_000001".to_string()),
+        segment_id: TranscriptSegmentId("seg_file_000001".to_string()),
+        revision: 1,
+        text: transcription.text,
+        start_ms: 0,
+        end_ms,
+        language: None,
+        speaker: None,
+        speaker_label: None,
+        speaker_person_id: None,
+        speaker_snapshot_label: None,
+        words,
+        revises_event_id: None,
+    };
+    send_sse_named(
+        sender,
+        "segment_start",
+        protocol_event_id(protocol_event_seq),
+        json!({
+            "utteranceId": update.utterance_id.0,
+            "segmentId": update.segment_id.0,
+            "startMs": update.start_ms
+        }),
+    )
+    .await;
+    protocol_event_seq += 1;
+    if let TranscriptLifecycleResult::Event(event) = controller.transcript.apply_final(update, None)
+    {
+        let final_segment = match &event {
+            RealtimeTranscriptEvent::Final(final_event) => Some((
+                final_event.utterance_id.clone(),
+                final_event.segment_id.clone(),
+                final_event.revision,
+            )),
+            _ => None,
+        };
+        if let Ok(envelope) = controller.transcript_event(event, timestamp_now()) {
+            if let Some((utterance_id, segment_id, revision)) = final_segment {
+                controller.transcript.record_final_event_id(
+                    &utterance_id,
+                    &segment_id,
+                    revision,
+                    envelope.event_id.clone(),
+                );
+            }
+            send_sse(sender, envelope).await;
             send_sse_named(
                 sender,
-                "segment_start",
+                "final",
                 protocol_event_id(protocol_event_seq),
                 json!({
-                    "utteranceId": update.utterance_id.0,
-                    "segmentId": update.segment_id.0,
-                    "startMs": update.start_ms
+                    "utteranceId": "utt_file_000001",
+                    "segmentId": "seg_file_000001",
+                    "startMs": 0,
+                    "endMs": end_ms
+                }),
+            )
+            .await;
+            if first_final_latency_ms.is_none() {
+                first_final_latency_ms = Some(stream_started_at.elapsed().as_millis() as u64);
+            }
+            protocol_event_seq += 1;
+            send_sse_named(
+                sender,
+                "segment_end",
+                protocol_event_id(protocol_event_seq),
+                json!({
+                    "utteranceId": "utt_file_000001",
+                    "segmentId": "seg_file_000001",
+                    "endMs": end_ms
                 }),
             )
             .await;
             protocol_event_seq += 1;
-            if let TranscriptLifecycleResult::Event(event) =
-                controller.transcript.apply_final(update, None)
-            {
-                let final_segment = match &event {
-                    RealtimeTranscriptEvent::Final(final_event) => Some((
-                        final_event.utterance_id.clone(),
-                        final_event.segment_id.clone(),
-                        final_event.revision,
-                    )),
-                    _ => None,
-                };
-                if let Ok(envelope) = controller.transcript_event(event, timestamp_now()) {
-                    if let Some((utterance_id, segment_id, revision)) = final_segment {
-                        controller.transcript.record_final_event_id(
-                            &utterance_id,
-                            &segment_id,
-                            revision,
-                            envelope.event_id.clone(),
-                        );
-                    }
-                    send_sse(sender, envelope).await;
-                    send_sse_named(
-                        sender,
-                        "final",
-                        protocol_event_id(protocol_event_seq),
-                        json!({
-                            "utteranceId": "utt_file_000001",
-                            "segmentId": "seg_file_000001",
-                            "startMs": 0,
-                            "endMs": end_ms
-                        }),
-                    )
-                    .await;
-                    if first_final_latency_ms.is_none() {
-                        first_final_latency_ms =
-                            Some(stream_started_at.elapsed().as_millis() as u64);
-                    }
-                    protocol_event_seq += 1;
-                    send_sse_named(
-                        sender,
-                        "segment_end",
-                        protocol_event_id(protocol_event_seq),
-                        json!({
-                            "utteranceId": "utt_file_000001",
-                            "segmentId": "seg_file_000001",
-                            "endMs": end_ms
-                        }),
-                    )
-                    .await;
-                    protocol_event_seq += 1;
-                }
-            }
-            if record_history {
-                let distribution = distribution.clone();
-                if let Err(error) = blocking_request(move || {
-                    record_file_transcription_history(
-                        &distribution,
-                        &outcome.history_request,
-                        &history_transcription,
-                        ResponseFormat::Text,
-                    )
-                })
-                .await
-                {
-                    eprintln!(
-                        "openasr-server: could not record streaming transcription history (continuing): {error}"
-                    );
-                }
-            }
         }
-        Err(error) => {
-            protocol_status = "error";
-            if let Ok(envelope) = controller.error_event(
-                RealtimeErrorEvent {
-                    code: realtime_error_code_for_api_error(&error),
-                    message: error.to_string(),
-                    recoverable: matches!(
-                        error,
-                        ApiError::ModelSessionCapacity(_)
-                            | ApiError::Busy(_)
-                            | ApiError::Conflict(_)
-                    ),
-                },
-                timestamp_now(),
-            ) {
-                send_sse(sender, envelope).await;
-            }
-            send_sse_named(
-                sender,
-                "error",
-                protocol_event_id(protocol_event_seq),
-                json!({
-                    "message": error.to_string()
-                }),
+    }
+    if record_history {
+        let distribution = distribution.clone();
+        if let Err(error) = blocking_request(move || {
+            record_file_transcription_history(
+                &distribution,
+                &history_request,
+                &history_transcription,
+                ResponseFormat::Text,
             )
-            .await;
-            protocol_event_seq += 1;
+        })
+        .await
+        {
+            eprintln!(
+                "openasr-server: could not record streaming transcription history (continuing): {error}"
+            );
         }
     }
 
@@ -429,7 +409,7 @@ async fn emit_one_shot_file_stream_events(
         "done",
         protocol_event_id(protocol_event_seq),
         json!({
-            "status": protocol_status,
+            "status": "ok",
             "firstFinalLatencyMs": first_final_latency_ms,
             "totalLatencyMs": stream_started_at.elapsed().as_millis() as u64
         }),

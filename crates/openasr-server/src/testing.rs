@@ -47,6 +47,23 @@ impl LoopbackTlsServer {
     pub async fn wait_for_running_file_job(&self) {
         wait_for_running_file_job(&self.runtime).await;
     }
+
+    pub async fn wait_for_no_running_file_job(&self) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while self
+                .runtime
+                .native_execution
+                .remote_policy()
+                .file_running()
+                .is_some()
+                || self.runtime.native_execution.has_active_sessions()
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("aborted loopback file request must release its running slot");
+    }
 }
 
 /// Wait for real handler admission, not an assumed upload/TLS duration.

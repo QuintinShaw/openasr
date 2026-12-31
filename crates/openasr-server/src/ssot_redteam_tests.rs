@@ -1084,6 +1084,24 @@ async fn precise_timeline_uses_shared_fifo_and_cancel_cleanup() {
         if disconnect {
             task.abort();
             assert!(task.await.unwrap_err().is_cancelled());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while runtime
+                .native_execution
+                .remote_policy()
+                .is_file_queued("timeline-queued")
+                || runtime
+                    .native_execution
+                    .remote_policy()
+                    .file_running()
+                    .as_deref()
+                    == Some("timeline-queued")
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "disconnected timeline job must leave the FIFO"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         } else {
             let cancel = app
                 .clone()
@@ -1225,6 +1243,93 @@ async fn ssot_22_aborting_a_queued_file_job_releases_the_fifo() {
     drop(permit);
     let admitted = post_transcription(app, "/v1/audio/transcriptions", Some("after-abort")).await;
     assert_eq!(admitted.status(), StatusCode::OK);
+}
+
+/// Dropping a request at multiple points during admission wait must release
+/// both its id registration and its FIFO slot without waiting for any
+/// background closure to finish.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_admission_waiters_never_leaks_registration_or_fifo() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let runtime = ServerRuntime::default();
+    let permit = runtime
+        .native_execution
+        .try_acquire("hold-native-slot")
+        .unwrap();
+    let app = policy_app(runtime.clone(), home);
+
+    let mut last_id = String::new();
+    for index in 0..12_u64 {
+        let id = format!("admission-drop-{index}");
+        let (content_type, body) = sample_multipart(Some(&id), false);
+        let task = tokio::spawn({
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/audio/transcriptions")
+                        .header(header::CONTENT_TYPE, content_type)
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !runtime.native_execution.remote_policy().is_file_queued(&id) {
+            assert!(
+                !task.is_finished(),
+                "job exited before entering admission wait"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "job never entered admission wait"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis((index % 4) * 4)).await;
+        task.abort();
+        let joined = task.await;
+        assert!(joined.is_err_and(|error| error.is_cancelled()));
+        let policy = runtime.native_execution.remote_policy();
+        assert!(!policy.is_file_queued(&id), "aborted id stayed queued");
+        assert!(policy.file_running().is_none(), "aborted id stayed running");
+        last_id = id;
+    }
+    let cancel = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/audio/transcriptions/{last_id}/cancel"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel.status(),
+        StatusCode::NOT_FOUND,
+        "aborted id must be removed from the transcription registry"
+    );
+
+    drop(permit);
+    for id in [last_id.as_str(), "fresh-id-after-admission-drop"] {
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            post_transcription(app.clone(), "/v1/audio/transcriptions", Some(id)),
+        )
+        .await
+        .expect("post-abort request must not queue behind a leaked entry");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
 }
 
 /// SSOT 22: aborting a running mock file job must call finish_file so the
@@ -1410,46 +1515,52 @@ async fn ssot_21_device_cannot_cancel_another_device_file_job() {
     let second_json: serde_json::Value = serde_json::from_slice(&second.body).unwrap();
     let second_token = second_json["bearer_token"].as_str().unwrap().to_string();
 
-    let _delay =
-        openasr_core::testing::MockTranscribeDelayGuard::new(std::time::Duration::from_secs(2));
-    let (content_type, body) = sample_multipart(Some("owner-job"), false);
     let first_auth = bearer_auth_header(&first.bearer_token);
-    let first_job = {
-        let addr = server.addr;
-        let auth = first_auth.clone();
-        let content_type = content_type.clone();
-        tokio::spawn(async move {
-            https_request(
-                addr,
-                "POST",
-                "/v1/audio/transcriptions",
-                &[
-                    ("Authorization", auth.as_str()),
-                    ("X-OpenASR-Remote-Compute", "client"),
-                    ("Content-Type", content_type.as_str()),
-                ],
-                body,
-            )
-            .await
-        })
-    };
-    server.wait_for_running_file_job().await;
     let second_auth = bearer_auth_header(&second_token);
-    let cancel = https_request(
-        server.addr,
-        "POST",
-        "/v1/audio/transcriptions/owner-job/cancel",
-        &[("Authorization", second_auth.as_str())],
-        Vec::new(),
-    )
-    .await;
-    assert_eq!(
-        cancel.status,
-        403,
-        "peer device must not control another device's job: {}",
-        String::from_utf8_lossy(&cancel.body)
-    );
-    first_job.abort();
+    for (owner_auth, peer_auth, job_id) in [
+        (first_auth.clone(), second_auth.clone(), "owner-job"),
+        (second_auth.clone(), first_auth.clone(), "peer-job"),
+    ] {
+        let _delay =
+            openasr_core::testing::MockTranscribeDelayGuard::new(std::time::Duration::from_secs(2));
+        let (content_type, body) = sample_multipart(Some(job_id), false);
+        let job = {
+            let addr = server.addr;
+            let auth = owner_auth.clone();
+            let content_type = content_type.clone();
+            tokio::spawn(async move {
+                https_request(
+                    addr,
+                    "POST",
+                    "/v1/audio/transcriptions",
+                    &[
+                        ("Authorization", auth.as_str()),
+                        ("X-OpenASR-Remote-Compute", "client"),
+                        ("Content-Type", content_type.as_str()),
+                    ],
+                    body,
+                )
+                .await
+            })
+        };
+        server.wait_for_running_file_job().await;
+        let cancel = https_request(
+            server.addr,
+            "POST",
+            &format!("/v1/audio/transcriptions/{job_id}/cancel"),
+            &[("Authorization", peer_auth.as_str())],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(
+            cancel.status,
+            403,
+            "peer device must not control another device's job: {}",
+            String::from_utf8_lossy(&cancel.body)
+        );
+        job.abort();
+        server.wait_for_no_running_file_job().await;
+    }
 }
 
 /// SSOT 20: DELETE /v1/runtime/runs must actually empty the operator log.
