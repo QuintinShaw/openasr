@@ -551,109 +551,6 @@ impl XasrZipformerEncoderGraph {
         })
     }
 
-    /// Stack0 slice from already-computed embed rows. `valid_left_context` is the
-    /// original feature-frame span represented by this chunk; for the first
-    /// 480ms X-ASR oracle chunk this is 61 while stack0 sees 24 embed frames.
-    #[cfg(test)]
-    fn encode_stack0_from_embed_rows(
-        &self,
-        rows: &[f32],
-        frames: usize,
-        dim: usize,
-        valid_left_context: usize,
-    ) -> Result<XasrEncoderGraphOutput, XasrEncoderGraphError> {
-        let stack = self.stack0()?;
-        if dim != stack.dim {
-            return Err(XasrEncoderGraphError::Shape {
-                reason: format!(
-                    "stack0 input dim {dim} does not match stack dim {}",
-                    stack.dim
-                ),
-            });
-        }
-        validate_rows_len(rows, frames, dim, "stack0 input")?;
-        if valid_left_context == 0 {
-            return Err(XasrEncoderGraphError::Shape {
-                reason: "stack0 valid_left_context must be > 0".to_string(),
-            });
-        }
-
-        let mut runner = map_ggml_stage(
-            "stack0_runner_init",
-            GgmlCpuGraphRunner::new(self.ggml_config),
-        )?;
-        let weight_arena = map_ggml_stage(
-            "stack0_weight_arena_init",
-            build_xasr_weight_arena(&runner, &self.weights),
-        )?;
-        let stack_arena =
-            weight_arena
-                .stacks
-                .get(stack.stack)
-                .ok_or_else(|| XasrEncoderGraphError::Shape {
-                    reason: format!("weight arena missing stack{}", stack.stack),
-                })?;
-        let mut graph = runner.start_graph();
-        let input = map_ggml_stage(
-            "stack0_input_alloc",
-            graph.new_tensor_2d_f32(dim, frames, "stack0_input"),
-        )?;
-        map_ggml_stage("stack0_set_input", graph.set_input(input))?;
-
-        let mut state = input;
-        let mut bindings = Vec::with_capacity(stack.layers.len());
-        for (layer_index, layer) in stack.layers.iter().enumerate() {
-            let layer_arena = stack_arena.layers.get(layer_index).ok_or_else(|| {
-                XasrEncoderGraphError::Shape {
-                    reason: format!(
-                        "weight arena missing stack{} layer{layer_index}",
-                        stack.stack
-                    ),
-                }
-            })?;
-            let binding = map_ggml_stage(
-                "stack0_layer_alloc",
-                XasrZipformerLayerGraphBinding::new(
-                    &mut graph,
-                    layer,
-                    dim,
-                    frames,
-                    self.metadata.left_context_len[0],
-                    self.metadata.num_heads[0],
-                    self.metadata.query_head_dims[0],
-                    layer_arena,
-                    None,
-                ),
-            )?;
-            binding.set_inputs(&mut graph)?;
-            let output = map_ggml_stage(
-                "stack0_layer_graph",
-                apply_zipformer_layer_graph(&graph, state, binding.tensors(), binding.shape()),
-            )?;
-            state = output.rows;
-            bindings.push(binding);
-        }
-
-        map_ggml_stage("stack0_set_output", graph.set_output(state))?;
-        map_ggml_stage(
-            "stack0_upload_input",
-            graph.set_f32_slice(input, rows, "stack0_input"),
-        )?;
-        for (binding, layer) in bindings.iter().zip(&stack.layers) {
-            binding.upload(&mut graph, layer, valid_left_context, None)?;
-        }
-
-        let mut outputs = map_ggml_stage(
-            "stack0_compute",
-            graph.compute_outputs_f32(&[(state, rows.len())]),
-        )?;
-        Ok(XasrEncoderGraphOutput {
-            frames,
-            dim,
-            rows: outputs.remove(0),
-        })
-    }
-
     fn encode_from_embed_rows_ggml_full_with_cache_capture(
         &self,
         rows: &[f32],
@@ -6162,7 +6059,10 @@ mod tests {
         };
         let mut expected = Vec::with_capacity(DIM * FRAMES);
         for frame in input_values.chunks_exact(DIM) {
-            let projected = linear.apply(frame, Some(&bias_values)).expect("linear");
+            let mut projected = vec![0.0_f32; linear.output_dim];
+            linear
+                .apply_into(frame, Some(&bias_values), &mut projected)
+                .expect("linear");
             for c in 0..DIM {
                 expected.push(projected[c] * sigmoid_reference(projected[DIM + c]));
             }

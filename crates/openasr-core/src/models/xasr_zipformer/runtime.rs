@@ -17,9 +17,8 @@ use super::encoder_graph::{
 };
 use super::encoder_weights::load_xasr_encoder_weights;
 use super::frontend::{XASR_FINAL_FLUSH_TAIL_PAD_SAMPLES, XasrFbankFeatures, XasrFbankFrontend};
-use super::graph_config::{
-    xasr_zipformer_encoder_graph_config, xasr_zipformer_speculative_blank_batch,
-};
+#[cfg(test)]
+use super::graph_config::xasr_zipformer_encoder_graph_config;
 use super::greedy::{
     DEFAULT_MAX_SYMBOLS_PER_FRAME, DecodeError, XasrGreedyDecodeResult,
     greedy_decode_frames_incremental, greedy_decode_frames_incremental_with_backend,
@@ -372,35 +371,6 @@ pub(super) fn xasr_runtime_system_memory_quote(
 }
 
 impl XasrZipformerPreparedRuntime {
-    pub(super) fn from_reader_metadata(
-        reader: &GgufTensorDataReader,
-        gguf_metadata: &GgufMetadata,
-        backend: GgmlCpuGraphBackend,
-    ) -> Result<Self, String> {
-        let speculative_blank_batch = xasr_zipformer_speculative_blank_batch(backend);
-        Self::from_reader_metadata_with_speculation(
-            reader,
-            gguf_metadata,
-            backend,
-            speculative_blank_batch,
-        )
-    }
-
-    fn from_reader_metadata_with_speculation(
-        reader: &GgufTensorDataReader,
-        gguf_metadata: &GgufMetadata,
-        backend: GgmlCpuGraphBackend,
-        speculative_blank_batch: bool,
-    ) -> Result<Self, String> {
-        let graph_config = xasr_zipformer_encoder_graph_config(backend);
-        Self::from_reader_metadata_with_graph_config(
-            reader,
-            gguf_metadata,
-            graph_config,
-            XasrHeadPlan::for_request(backend, speculative_blank_batch),
-        )
-    }
-
     pub(super) fn from_reader_metadata_with_graph_config(
         reader: &GgufTensorDataReader,
         gguf_metadata: &GgufMetadata,
@@ -453,17 +423,6 @@ impl XasrZipformerPreparedRuntime {
             encoder,
             retained_system_memory_bytes,
         })
-    }
-
-    pub(super) fn transcribe(
-        &mut self,
-        samples: &[f32],
-        is_canceled: &dyn Fn() -> bool,
-        decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
-    ) -> Result<XasrGreedyDecodeResult, String> {
-        let features = Self::prepare_features(samples)?;
-        self.transcribe_features(&features, is_canceled, decode_work_progress)
-            .map_err(|e| e.to_string())
     }
 
     pub(super) fn prepare_features(samples: &[f32]) -> Result<XasrFbankFeatures, String> {
@@ -833,11 +792,12 @@ mod tests {
             .expect("X-ASR resident pack preflight");
         let reader = build_runtime_tensor_reader_from_preflight(&preflight)
             .expect("X-ASR resident pack reader");
-        let mut runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_speculation(
+        let backend = GgmlCpuGraphBackend::Gpu;
+        let mut runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_graph_config(
             &reader,
             &preflight.metadata,
-            GgmlCpuGraphBackend::Gpu,
-            true,
+            xasr_zipformer_encoder_graph_config(backend),
+            XasrHeadPlan::for_request(backend, true),
         )
         .expect("X-ASR exact resident runtime");
         let wav = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/jfk.wav");
@@ -848,8 +808,10 @@ mod tests {
         )
         .expect("JFK fixture should load");
 
+        let features = XasrZipformerPreparedRuntime::prepare_features(&samples)
+            .expect("first X-ASR resident features");
         let first = runtime
-            .transcribe(&samples, &|| false, None)
+            .transcribe_features(&features, &|| false, None)
             .expect("first X-ASR resident request");
         let first_state = runtime
             .encoder
@@ -867,8 +829,10 @@ mod tests {
             .encoder
             .embed_persistent_graph_for_test()
             .expect("encoder-embed persistent graph must be observable");
+        let features = XasrZipformerPreparedRuntime::prepare_features(&samples)
+            .expect("second X-ASR resident features");
         let second = runtime
-            .transcribe(&samples, &|| false, None)
+            .transcribe_features(&features, &|| false, None)
             .expect("second X-ASR resident request");
         let second_state = runtime
             .encoder

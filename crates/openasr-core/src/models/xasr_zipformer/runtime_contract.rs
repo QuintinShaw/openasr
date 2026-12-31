@@ -522,7 +522,7 @@ impl XasrRuntimeTensorContract {
         })
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
         self.by_pack_name.keys()
     }
@@ -781,6 +781,7 @@ fn joiner_requirements(
 /// small valid placeholder. The runtime-ready test fixture stamps exactly this
 /// set, so fixture and admission validator agree on the required tensors
 /// through one enumeration.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn xasr_zipformer_minimal_runtime_tensors(
     metadata: &XasrZipformerExecutionMetadata,
 ) -> Vec<(String, Vec<u64>)> {
@@ -819,7 +820,6 @@ pub(crate) fn xasr_zipformer_minimal_runtime_tensors(
 /// exactly this set, runs the real loaders, and proves their read set equals
 /// the requirement set name for name and shape for shape.
 #[cfg(test)]
-#[cfg(any(test, feature = "testing"))]
 pub(crate) fn xasr_zipformer_loader_ready_runtime_tensors(
     metadata: &XasrZipformerExecutionMetadata,
 ) -> Vec<(String, Vec<u64>)> {
@@ -832,7 +832,7 @@ pub(crate) fn xasr_zipformer_loader_ready_runtime_tensors(
         .collect()
 }
 
-#[cfg(any(test, feature = "testing"))]
+#[cfg(test)]
 fn loader_ready_dims(
     metadata: &XasrZipformerExecutionMetadata,
     requirement: &XasrTensorRequirement,

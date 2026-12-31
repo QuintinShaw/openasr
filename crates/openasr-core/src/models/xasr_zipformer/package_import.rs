@@ -1,7 +1,5 @@
 //! Imports X-ASR Zipformer source tensors into an OpenASR pack.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

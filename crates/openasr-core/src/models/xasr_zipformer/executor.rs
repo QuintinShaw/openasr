@@ -92,9 +92,16 @@ pub(crate) fn transcribe_xasr_zipformer_pcm(
     if phrase_bias.is_some() {
         return Err("xasr-zipformer phrase bias is not supported".to_string());
     }
-    let mut runtime =
-        XasrZipformerPreparedRuntime::from_reader_metadata(reader, gguf_metadata, backend)?;
-    let result = runtime.transcribe(samples, &|| false, None)?;
+    let mut runtime = XasrZipformerPreparedRuntime::from_reader_metadata_with_graph_config(
+        reader,
+        gguf_metadata,
+        xasr_zipformer_encoder_graph_config(backend),
+        XasrHeadPlan::for_request(backend, xasr_zipformer_speculative_blank_batch(backend)),
+    )?;
+    let features = XasrZipformerPreparedRuntime::prepare_features(samples)?;
+    let result = runtime
+        .transcribe_features(&features, &|| false, None)
+        .map_err(|e| e.to_string())?;
     transcription_from_decode(
         &runtime,
         result,

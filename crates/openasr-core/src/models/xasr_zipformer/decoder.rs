@@ -176,9 +176,14 @@ mod tests {
         let pre_projected = decoder
             .decode_context(&decoder.initial_context())
             .expect("decode blank context");
-        let output = joiner_weights
+        let mut output = vec![0.0_f32; joiner_weights.decoder_proj_weight.output_dim];
+        joiner_weights
             .decoder_proj_weight
-            .apply(&pre_projected, Some(&joiner_weights.decoder_proj_bias))
+            .apply_into(
+                &pre_projected,
+                Some(&joiner_weights.decoder_proj_bias),
+                &mut output,
+            )
             .expect("decoder projection");
         let expected = [
             0.017111897_f32,

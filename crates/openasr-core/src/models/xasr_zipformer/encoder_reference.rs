@@ -5,6 +5,17 @@ use super::encoder_weights::{
     XasrConv1dWeights, XasrConv2dWeights, XasrConvolutionModuleWeights, XasrLinearPairWeights,
     XasrLinearWithBias, XasrSelfAttentionWeightsWeights,
 };
+use super::weights::StoredLinear;
+
+fn apply_linear(
+    linear: &StoredLinear,
+    input: &[f32],
+    bias: Option<&[f32]>,
+) -> Result<Vec<f32>, String> {
+    let mut output = vec![0.0_f32; linear.output_dim];
+    linear.apply_into(input, bias, &mut output)?;
+    Ok(output)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct XasrConvolutionReferenceOutput {
@@ -44,15 +55,13 @@ pub(crate) fn feed_forward_reference(
     validate_frame_rows(rows, frames, dim, "feed-forward input")?;
     let mut output = Vec::with_capacity(rows.len());
     for frame in rows.chunks_exact(dim) {
-        let mut hidden = weights
-            .in_proj
-            .weight
-            .apply(frame, Some(&weights.in_proj.bias))?;
+        let mut hidden = apply_linear(&weights.in_proj.weight, frame, Some(&weights.in_proj.bias))?;
         apply_swoosh_l(&mut hidden);
-        let projected = weights
-            .out_proj
-            .weight
-            .apply(&hidden, Some(&weights.out_proj.bias))?;
+        let projected = apply_linear(
+            &weights.out_proj.weight,
+            &hidden,
+            Some(&weights.out_proj.bias),
+        )?;
         output.extend_from_slice(&projected);
     }
     Ok(output)
@@ -130,10 +139,7 @@ pub(crate) fn self_attention_weights_streaming_reference(
     let mut current_k = vec![0.0_f32; frames * query_dim];
     let mut p = vec![0.0_f32; frames * pos_output_dim];
     for (t, frame) in rows.chunks_exact(dim).enumerate() {
-        let projected = weights
-            .in_proj
-            .weight
-            .apply(frame, Some(&weights.in_proj.bias))?;
+        let projected = apply_linear(&weights.in_proj.weight, frame, Some(&weights.in_proj.bias))?;
         q[t * query_dim..(t + 1) * query_dim].copy_from_slice(&projected[..query_dim]);
         current_k[t * query_dim..(t + 1) * query_dim]
             .copy_from_slice(&projected[query_dim..2 * query_dim]);
@@ -171,7 +177,7 @@ pub(crate) fn self_attention_weights_streaming_reference(
     let mut projected_pos =
         Vec::with_capacity((left_context_len + 2 * frames - 1) * pos_output_dim);
     for row in pos_embedding.chunks_exact(pos_dim) {
-        let projected = weights.linear_pos.apply(row, None)?;
+        let projected = apply_linear(&weights.linear_pos, row, None)?;
         projected_pos.extend_from_slice(&projected);
     }
 
@@ -225,10 +231,7 @@ pub(crate) fn convolution_module_streaming_reference(
 
     let mut gated = vec![0.0_f32; frames * dim];
     for (t, frame) in rows.chunks_exact(dim).enumerate() {
-        let projected = weights
-            .in_proj
-            .weight
-            .apply(frame, Some(&weights.in_proj.bias))?;
+        let projected = apply_linear(&weights.in_proj.weight, frame, Some(&weights.in_proj.bias))?;
         if projected.len() != 2 * dim {
             return Err(format!(
                 "xasr convolution in_proj produced {}, expected {}",
@@ -327,7 +330,7 @@ fn apply_linear_to_rows(
     validate_frame_rows(rows, frames, input_dim, "linear rows")?;
     let mut output = Vec::with_capacity(frames * weights.weight.output_dim);
     for frame in rows.chunks_exact(input_dim) {
-        let projected = weights.weight.apply(frame, Some(&weights.bias))?;
+        let projected = apply_linear(&weights.weight, frame, Some(&weights.bias))?;
         output.extend_from_slice(&projected);
     }
     Ok(output)
@@ -629,17 +632,6 @@ fn conv2d_nchw(
 }
 
 impl Tensor4 {
-    fn validate_len(&self, name: &str) -> Result<(), String> {
-        let expected = self.n * self.c * self.h * self.w;
-        if self.data.len() == expected {
-            return Ok(());
-        }
-        Err(format!(
-            "xasr tensor '{name}' has {} values, expected {expected}",
-            self.data.len()
-        ))
-    }
-
     fn get(&self, n: usize, c: usize, h: usize, w: usize) -> f32 {
         self.data[((n * self.c + c) * self.h + h) * self.w + w]
     }

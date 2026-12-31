@@ -1,5 +1,4 @@
 //! X-ASR Zipformer encoder and RNN-T decoder.
-#![allow(dead_code)]
 
 #[cfg(test)]
 mod cpu_session_tests;
