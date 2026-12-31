@@ -2448,6 +2448,95 @@ fn packed_layout_survives_when_the_elided_gaps_are_real_room_tone() {
 }
 
 #[test]
+fn fractional_chunk_rounding_never_exceeds_executor_ceiling_on_energy_vad_and_packed_subdivide() {
+    let sample_rate_hz = 16_000u32;
+    let chunk_seconds = 1_048.679_7_f32;
+    let limit = executor_window_limit_samples(
+        chunk_seconds,
+        NonZeroU32::new(sample_rate_hz).expect("non-zero rate"),
+    )
+    .expect("valid ceiling");
+    let total_samples = seconds_to_samples(chunk_seconds, sample_rate_hz);
+    assert!(
+        total_samples > limit,
+        "fixture must hit the f32-round vs exact-ceil gap: {total_samples} <= {limit}"
+    );
+    let samples = vec![0.0_f32; total_samples];
+    let spans = vec![LongFormVadSlice {
+        start_sample: 0,
+        end_sample: total_samples,
+    }];
+    let assert_covered = |slices: &[AudioSlice], path: &str| {
+        assert!(!slices.is_empty(), "{path}: expected slices");
+        assert_eq!(slices[0].start_sample, 0, "{path}: start");
+        let mut covered = 0usize;
+        let mut content_covered = 0usize;
+        for slice in slices {
+            assert!(
+                slice.duration_samples() <= limit,
+                "{path}: slice duration {} exceeds ceiling {limit}: {slice:?}",
+                slice.duration_samples()
+            );
+            assert!(
+                slice.start_sample <= covered,
+                "{path}: window gap before {slice:?} (covered={covered})"
+            );
+            covered = covered.max(slice.end_sample);
+            assert!(
+                slice.content_start_sample <= content_covered,
+                "{path}: content gap before {slice:?} (covered={content_covered})"
+            );
+            content_covered = content_covered.max(slice.content_end_sample);
+        }
+        assert_eq!(covered, total_samples, "{path}: window coverage");
+        assert_eq!(content_covered, total_samples, "{path}: content coverage");
+    };
+
+    let mut energy_options = options_with_mode(LongFormMode::Energy);
+    energy_options.chunk_seconds = chunk_seconds;
+    energy_options.max_chunk_seconds = chunk_seconds;
+    assert_covered(
+        &plan_energy_slices(&samples, sample_rate_hz, &energy_options),
+        "energy",
+    );
+
+    let mut vad_options = options_with_mode(LongFormMode::Vad);
+    vad_options.chunk_seconds = chunk_seconds;
+    vad_options.max_chunk_seconds = chunk_seconds;
+    assert_covered(
+        &plan_vad_slices_from_speech_spans(&samples, sample_rate_hz, &vad_options, spans.clone()),
+        "vad",
+    );
+
+    let mut packed_options = options_with_mode(LongFormMode::Auto);
+    packed_options.chunk_seconds = chunk_seconds;
+    packed_options.max_chunk_seconds = chunk_seconds;
+    let subdivided = subdivide_processed_spans_silence_aware(
+        &spans,
+        sample_rate_hz,
+        &packed_options,
+        &samples,
+        &TimelineMap::identity(),
+    );
+    assert!(!subdivided.is_empty(), "packed: expected subdivided spans");
+    assert_eq!(subdivided[0].start_sample, 0, "packed: start");
+    let mut covered = 0usize;
+    for span in &subdivided {
+        let len = span.end_sample.saturating_sub(span.start_sample);
+        assert!(
+            len <= limit,
+            "packed: subdivided span {span:?} duration {len} exceeds ceiling {limit}"
+        );
+        assert!(
+            span.start_sample <= covered,
+            "packed: gap before {span:?} (covered={covered})"
+        );
+        covered = covered.max(span.end_sample);
+    }
+    assert_eq!(covered, total_samples, "packed: coverage");
+}
+
+#[test]
 fn longform_en_zh_fixture_energy_slices_overlap_at_seams() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/longform_en_zh.wav");

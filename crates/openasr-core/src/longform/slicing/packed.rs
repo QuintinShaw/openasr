@@ -6,8 +6,8 @@ use super::modes::{choose_forced_cut, coalesce_gap_samples, coalesce_vad_slices}
 use super::{
     AudioSlice, AudioSliceKind, LongFormOptions, LongFormPlanningLayout, LongFormSliceError,
     LongFormVadProvider, LongFormVadSlice, PackedAudioMaterializationPlan, advance_window_start,
-    check_planning_canceled, map_vad_provider_error, max_chunk_samples, seconds_to_samples,
-    silence_threshold_linear,
+    check_planning_canceled, executor_window_end, map_vad_provider_error, max_chunk_samples,
+    seconds_to_samples, silence_threshold_linear,
 };
 
 pub(super) fn plan_packed_energy_layout(
@@ -84,6 +84,9 @@ pub(super) fn plan_packed_layout_from_speech_spans(
             content_end_sample: window.end_sample,
         })
         .collect();
+    if slices.is_empty() {
+        return None;
+    }
     Some(LongFormPlanningLayout {
         slices,
         packed_audio_plan: Some(processed_audio),
@@ -212,6 +215,9 @@ pub(super) fn pack_processed_spans_into_windows(
     // max_chunk-ceiling rules as the identity path.
     let subdivided =
         subdivide_processed_spans_silence_aware(spans, sample_rate_hz, options, samples, timeline);
+    if subdivided.is_empty() {
+        return Vec::new();
+    }
     let limit = subdivided
         .last()
         .expect("non-empty subdivided spans")
@@ -335,11 +341,19 @@ pub(super) fn subdivide_processed_spans_silence_aware(
             let hard_end = (start + max_chunk_samples).min(span.end_sample);
             let desired = (start + chunk_samples).min(span.end_sample);
             if desired >= span.end_sample {
+                let end = executor_window_end(start, desired, span.end_sample, max_chunk_samples);
+                if end <= start {
+                    break;
+                }
                 out.push(LongFormVadSlice {
                     start_sample: start,
-                    end_sample: span.end_sample,
+                    end_sample: end,
                 });
-                break;
+                if end >= span.end_sample {
+                    break;
+                }
+                start = end;
+                continue;
             }
             let floor = (start + min_chunk_samples).min(hard_end);
             let (original_split, _forced) = choose_forced_cut(

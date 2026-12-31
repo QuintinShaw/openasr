@@ -106,15 +106,23 @@ pub(super) fn extend_energy_slices_for_span(
         let hard_end = (start + max_chunk_samples).min(limit);
         let desired = (start + chunk_samples).min(limit);
         if desired == limit {
+            let end = executor_window_end(start, desired, limit, max_chunk_samples);
+            if end <= start {
+                break;
+            }
             slices.push(AudioSlice {
                 index: slices.len(),
                 kind: AudioSliceKind::Energy,
                 start_sample: start,
-                end_sample: limit,
+                end_sample: end,
                 content_start_sample: start,
-                content_end_sample: limit,
+                content_end_sample: end,
             });
-            break;
+            if end >= limit {
+                break;
+            }
+            start = advance_window_start(start, end, overlap_samples);
+            continue;
         }
         let search_start = desired
             .saturating_sub(search_samples)
@@ -252,8 +260,21 @@ pub(super) fn extend_vad_slices_for_span(
         let hard_end = (start + max_chunk_samples).min(span_end);
         let desired = (start + chunk_samples).min(span_end);
         if desired >= span_end {
-            slices.push(vad_slice(slices.len(), start, span_end));
-            break;
+            let end = executor_window_end(start, desired, span_end, max_chunk_samples);
+            if end <= start {
+                break;
+            }
+            slices.push(vad_slice(slices.len(), start, end));
+            if end >= span_end {
+                break;
+            }
+            start = advance_window_start(start, end, forced_overlap_samples);
+            if let Some(last) = slices.last()
+                && start <= last.content_start_sample
+            {
+                start = last.content_end_sample;
+            }
+            continue;
         }
         let floor = (start + min_chunk_samples).min(hard_end);
         let (split, forced) = choose_forced_cut(
