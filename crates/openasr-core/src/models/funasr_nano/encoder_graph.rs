@@ -9,8 +9,6 @@
 //! `tp.norm` (no CTC head) -- it outputs hidden states, not `[vocab, frames]`
 //! CTC logits.
 
-#![allow(dead_code)]
-
 use crate::ggml_runtime::{
     ArenaAllocError, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner,
     GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena, GgufTensorDataReadError,
