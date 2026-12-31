@@ -561,12 +561,6 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         crate::arch::PARAKEET_TDT_EXECUTOR_COMPONENT_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        // The TDT greedy loop does not apply vocab-logit boosts yet (the
-        // xasr transducer precedent); keep the capability honest.
-        false
-    }
-
     fn decoder_state_contract(
         &self,
         _selected_family: &crate::GgmlFamilyAdapterDescriptor,

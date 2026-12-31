@@ -362,10 +362,6 @@ impl GgmlAsrViewExecutor for FireRedAedGgmlExecutor {
         EXECUTOR_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        false
-    }
-
     fn decoder_state_contract(
         &self,
         _: &crate::GgmlFamilyAdapterDescriptor,

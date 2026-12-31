@@ -291,25 +291,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn builtin_inventory_matches_executor_phrase_bias_contracts() {
-        let scope = BuiltinStatefulExecutorScope::new().expect("executor scope");
-
-        for descriptor in OpenAsrArchitectureRegistry::with_builtins().descriptors() {
-            let model_architecture = descriptor.identity.model_architecture;
-            let executor = scope
-                .view(model_architecture)
-                .unwrap_or_else(|| panic!("missing executor for {model_architecture}"));
-            let expected = descriptor
-                .execution_contract
-                .phrase_bias
-                .is_structurally_supported();
-            assert_eq!(
-                executor.supports_phrase_bias(),
-                expected,
-                "{model_architecture} executor phrase-bias support must match the inventory"
-            );
-        }
-    }
 }

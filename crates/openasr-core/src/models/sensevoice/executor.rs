@@ -456,10 +456,6 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
         SENSEVOICE_EXECUTOR_COMPONENT_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
     fn decoder_state_contract(
         &self,
         _: &crate::GgmlFamilyAdapterDescriptor,

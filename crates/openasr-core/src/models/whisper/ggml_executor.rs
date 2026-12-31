@@ -3139,10 +3139,6 @@ impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
         crate::arch::WHISPER_EXECUTOR_COMPONENT_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
     fn decoder_state_contract(
         &self,
         _selected_family: &GgmlFamilyAdapterDescriptor,

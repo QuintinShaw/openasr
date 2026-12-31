@@ -4356,10 +4356,6 @@ impl GgmlAsrViewExecutor for TypedCandidateFailureStubExecutor {
         "typed-candidate-failure-stub"
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
     fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}
 
     fn decoder_state_contract(

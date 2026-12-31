@@ -1259,10 +1259,6 @@ pub(crate) trait GgmlAsrViewExecutor: Send + Sync {
     ) -> OfflineBatching {
         OfflineBatching::Pooled
     }
-    // Inventory conformance exercises this method in tests. Keep it until the
-    // trait and all family implementations can be gated together.
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn supports_phrase_bias(&self) -> bool;
     fn decoder_state_contract(
         &self,
         selected_family: &GgmlFamilyAdapterDescriptor,
@@ -2295,10 +2291,6 @@ mod tests {
         impl GgmlAsrViewExecutor for ViewExecutor {
             fn executor_id(&self) -> &'static str {
                 "view-executor"
-            }
-
-            fn supports_phrase_bias(&self) -> bool {
-                false
             }
 
             fn evict_prepared_runtime_content_id(&self, _pack_content_id: &str) {}

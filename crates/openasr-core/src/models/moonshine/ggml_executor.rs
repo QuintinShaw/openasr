@@ -305,10 +305,6 @@ impl GgmlAsrViewExecutor for MoonshineGgmlExecutor {
         EXECUTOR_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
     fn decoder_state_contract(
         &self,
         _: &crate::GgmlFamilyAdapterDescriptor,

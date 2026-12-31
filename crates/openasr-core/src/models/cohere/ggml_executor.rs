@@ -508,9 +508,6 @@ impl GgmlAsrViewExecutor for CohereTranscribeGgmlExecutor {
     fn executor_id(&self) -> &'static str {
         EXECUTOR_ID
     }
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
     fn decoder_state_contract(
         &self,
         _: &crate::GgmlFamilyAdapterDescriptor,

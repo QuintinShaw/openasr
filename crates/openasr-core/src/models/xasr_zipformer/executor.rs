@@ -374,10 +374,6 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
         crate::arch::XASR_ZIPFORMER_EXECUTOR_COMPONENT_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        false
-    }
-
     fn decoder_state_contract(
         &self,
         _selected_family: &crate::GgmlFamilyAdapterDescriptor,

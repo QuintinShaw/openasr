@@ -970,10 +970,6 @@ impl GgmlAsrViewExecutor for MossTdGgmlExecutor {
         MOSS_TD_EXECUTOR_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
-
     fn decoder_state_contract(
         &self,
         _selected_family: &crate::GgmlFamilyAdapterDescriptor,

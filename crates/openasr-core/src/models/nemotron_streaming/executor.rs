@@ -230,9 +230,6 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
     fn executor_id(&self) -> &'static str {
         FILE
     }
-    fn supports_phrase_bias(&self) -> bool {
-        false
-    }
     fn decoder_state_contract(
         &self,
         _selected_family: &crate::GgmlFamilyAdapterDescriptor,

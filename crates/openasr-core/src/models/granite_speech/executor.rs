@@ -634,14 +634,6 @@ impl GgmlAsrViewExecutor for GraniteSpeechGgmlExecutor {
         GRANITE_SPEECH_EXECUTOR_ID
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        // Native KWB via the prompt convention above -- not the shared
-        // decode-time phrase_bias_decode logit-boost mechanism (unused here,
-        // matching AGENTS.md's per-family explicit-declaration rule: a family
-        // states its own true/false, it never inherits a default).
-        true
-    }
-
     fn decoder_state_contract(
         &self,
         _selected_family: &crate::GgmlFamilyAdapterDescriptor,

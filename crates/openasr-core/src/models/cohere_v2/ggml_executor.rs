@@ -344,9 +344,6 @@ impl GgmlAsrViewExecutor for CohereV2Executor {
         }
     }
 
-    fn supports_phrase_bias(&self) -> bool {
-        true
-    }
     fn decoder_state_contract(
         &self,
         _family: &GgmlFamilyAdapterDescriptor,
