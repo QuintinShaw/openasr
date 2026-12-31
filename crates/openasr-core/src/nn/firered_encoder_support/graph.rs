@@ -19,8 +19,8 @@
 use thiserror::Error;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedWeightBindingIdentity,
-    GgmlLoadedWeightContext, GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight,
+    GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedWeightContext,
+    GgmlStaticTensor, GgmlStaticTensorArena, GgufRuntimeSourcePreflight,
 };
 use crate::models::native_execution_services::{
     current_execution_cache_attempt_id, current_execution_lane_key, current_runtime_receipts,
@@ -159,14 +159,6 @@ impl FireRedEncoderGraphRuntime {
 
     pub(crate) fn retained_system_memory_bytes(&self) -> Result<u64, String> {
         self.weights.retained_system_memory_bytes()
-    }
-
-    pub(crate) fn graph_lane(&self) -> (crate::ggml_runtime::GgmlCpuGraphBackend, bool) {
-        (self.runner.backend_kind(), self.runner.uses_scheduler())
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(&self) -> GgmlLoadedWeightBindingIdentity {
-        self.runner.loaded_weight_binding_identity(&self._loaded)
     }
 
     pub(crate) fn new_from_preflight(

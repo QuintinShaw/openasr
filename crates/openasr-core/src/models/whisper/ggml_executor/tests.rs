@@ -890,6 +890,121 @@ fn public_dispatch_rejects_invalid_whisper_input_and_pack() {
 }
 
 #[test]
+fn public_dispatch_reuses_decoder_arena_for_large_small_large() {
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrDecoderStatePlanningInput,
+        GgmlAsrExecutionDispatch, GgmlAsrExecutionRequest, GgmlAsrPreparedAudio,
+    };
+    use crate::models::native_execution_services::{
+        test_native_execution_services, with_test_cpu_candidate,
+    };
+    use crate::models::runtime_preflight::verified_pack_from_preflight_for_test;
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("whisper.gguf");
+    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_graph_ready_for_tokenizer_fail_closed(
+        "whisper-fixture",
+    )
+    .with_whisper_minimal_tokenizer();
+    write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+    let models = dir.path().join("models");
+    let sealed = crate::content_store::admit_file(&path, &models, |_| Ok(()))
+        .unwrap()
+        .object_path;
+    crate::test_process_env::with_test_process_env(
+        [
+            ("OPENASR_HOME", Some(dir.path().into())),
+            ("OPENASR_MODELS_DIR", Some(models.into_os_string())),
+        ],
+        || {
+            let proof = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&sealed)
+                .unwrap();
+            let services = test_native_execution_services();
+            let receipts = services.runtime_receipts();
+            let arena_owner = receipts
+                .host_neutral_owner_descriptor(
+                    "system-memory-owner",
+                    None,
+                    Some("ggml.static-tensor-arena-context"),
+                )
+                .unwrap();
+            let dispatch = GgmlAsrExecutionDispatch::default().with_view_executor_for_adapter(
+                WHISPER_GGML_ADAPTER_ID,
+                Arc::new(WhisperGgmlExecutor::default()),
+            );
+            let audio = GgmlAsrPreparedAudio::mono_16khz(vec![0.0; 16_000]);
+            let mut ids = Vec::new();
+            let mut capacities = Vec::new();
+            for is_large in [true, false, true] {
+                let options = GgmlAsrExecutionOptions {
+                    prompt_token_ids: is_large.then(|| vec![1; 64]),
+                    ..Default::default()
+                };
+                let planning = GgmlAsrDecoderStatePlanningInput::for_offline_request(
+                    &proof,
+                    &audio,
+                    &options,
+                    GgmlCpuGraphBackend::Cpu,
+                )
+                .unwrap();
+                let plan = super::super::capacity::plan_whisper_decoder_state(&planning).unwrap();
+                let state = GgmlAsrDecoderState::planned_for_test(plan, planning.envelope);
+                capacities.push(
+                    Seq2SeqDecoderState::from_request_state(
+                        &state,
+                        super::super::capacity::WHISPER_DECODER_STATE_IDS,
+                    )
+                    .unwrap()
+                    .self_attention
+                    .resident_positions,
+                );
+                let arch = crate::arch::WHISPER_GGML_ARCHITECTURE_ID;
+                let request = GgmlAsrExecutionRequest {
+                    execution_services: Arc::clone(&services),
+                    decoder_state: state,
+                    verified_pack: verified_pack_from_preflight_for_test(proof.clone(), arch),
+                    selected_family: crate::arch::builtin_adapter_descriptor(arch),
+                    prepared_audio: audio.clone(),
+                    request_options: options,
+                    backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                    resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
+                        Some(RequestBackendPreference::CpuOnly),
+                        crate::ggml_runtime::AutoGpuPolicy::AllBackends,
+                    ),
+                    execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
+                        "fixture",
+                    )),
+                };
+                with_test_cpu_candidate(&services, &request.verified_pack, || {
+                    dispatch.execute(&request)
+                })
+                .unwrap();
+                let snapshot = receipts.snapshot();
+                assert!(snapshot.completeness.live_state_complete);
+                ids.push(
+                    snapshot
+                        .live_owners
+                        .iter()
+                        .filter(|owner| owner.descriptor == arena_owner)
+                        .map(|owner| owner.id)
+                        .collect::<BTreeSet<_>>(),
+                );
+            }
+            assert!(capacities[0] > capacities[1], "{capacities:?}");
+            assert_eq!(capacities[0], capacities[2]);
+            assert!(
+                ids[0].len() >= 3,
+                "expected encoder, prelude and decoder arenas: {:?}",
+                ids[0]
+            );
+            assert_eq!(ids[0], ids[1], "small request replaced a persistent arena");
+            assert_eq!(ids[0], ids[2], "large request replaced a persistent arena");
+        },
+    );
+}
+
+#[test]
 fn decode_generated_token_step_cap_is_bounded() {
     let cap =
         decode_generated_token_step_cap(448, 4).expect("cap should be derived from ctx budget");
