@@ -516,11 +516,6 @@ pub(crate) struct IncrementalStreamingTranscriptDriver {
     /// utterance-complete endpoint-silence hint; FINAL never consults it for
     /// audio contents.
     partial_granularity: StreamingPartialGranularity,
-    /// Instrumentation: terminal finalizes served from the reuse cache vs a full
-    /// re-decode. Read by the driver's tests; the fast/slow accounting is not
-    /// consumed in production builds.
-    finalize_reuse_hits: u64,
-    finalize_reuse_misses: u64,
 }
 
 impl IncrementalStreamingTranscriptDriver {
@@ -556,8 +551,6 @@ impl IncrementalStreamingTranscriptDriver {
             minimum_encodable_samples: None,
             finalize_reuse: None,
             partial_granularity: StreamingPartialGranularity::RevisableSnapshot,
-            finalize_reuse_hits: 0,
-            finalize_reuse_misses: 0,
         };
         driver.utterance_id_prefix = driver.revisions.utterance_id.clone();
         driver.segment_id_prefix = driver.revisions.segment_id.clone();
@@ -950,17 +943,12 @@ impl GgmlAsrStreamingTranscriptDriver for IncrementalStreamingTranscriptDriver {
         // Otherwise (new tail audio, a drain, or a prompt change) fall back to the
         // full re-decode, which keeps the terminal FINAL byte-identical to batch.
         let raw_text = match self.take_reusable_finalize_text(prompt.as_deref()) {
-            Some(cached) => {
-                self.finalize_reuse_hits = self.finalize_reuse_hits.saturating_add(1);
-                cached
-            }
-            None => {
-                self.finalize_reuse_misses = self.finalize_reuse_misses.saturating_add(1);
-                self.decode_full_buffer(prompt.as_deref())?
-                    .text
-                    .trim()
-                    .to_string()
-            }
+            Some(cached) => cached,
+            None => self
+                .decode_full_buffer(prompt.as_deref())?
+                .text
+                .trim()
+                .to_string(),
         };
         // The drain safety margin (plus the proportional cut's acoustic
         // slack) leaves a sliver of the last committed sentence's audio in
@@ -1448,8 +1436,6 @@ mod tests {
             1,
             "finalize must reuse the cached whole-buffer decode, not re-decode"
         );
-        assert_eq!(driver.finalize_reuse_hits, 1);
-        assert_eq!(driver.finalize_reuse_misses, 0);
     }
 
     #[test]
@@ -1473,8 +1459,6 @@ mod tests {
             2,
             "new tail audio must force a full re-decode at finalize"
         );
-        assert_eq!(driver.finalize_reuse_hits, 0);
-        assert_eq!(driver.finalize_reuse_misses, 1);
     }
 
     #[test]
@@ -1490,7 +1474,7 @@ mod tests {
         }
         let _ = reuse_driver.poll_updates().unwrap();
         let reused = reuse_driver.finish_updates().unwrap();
-        assert_eq!(reuse_driver.finalize_reuse_hits, 1);
+        assert_eq!(reuse_calls.load(Ordering::SeqCst), 1);
 
         let redecode_calls = Arc::new(AtomicUsize::new(0));
         let mut redecode_driver = counting_windowed_driver(30_000, Arc::clone(&redecode_calls))
@@ -1500,7 +1484,7 @@ mod tests {
         }
         let _ = redecode_driver.poll_updates().unwrap();
         let redecoded = redecode_driver.finish_updates().unwrap();
-        assert_eq!(redecode_driver.finalize_reuse_misses, 1);
+        assert_eq!(redecode_calls.load(Ordering::SeqCst), 1);
 
         assert_eq!(text_of(&reused[0]).0, text_of(&redecoded[0]).0);
     }
@@ -1927,7 +1911,6 @@ mod tests {
         assert_eq!(text_of(&partial[0]), ("hello", 1, false));
         let final_ = driver.finish_updates().unwrap();
         assert_eq!(text_of(&final_[0]), ("hello", 2, true));
-        assert_eq!(driver.finalize_reuse_hits, 0);
 
         let recorded_kinds = kinds.lock().expect("kind mutex").clone();
         let recorded_lengths = lengths.lock().expect("length mutex").clone();
