@@ -76,7 +76,7 @@ sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":
                  'OPENASR_SEQ2SEQ_TRACE_PROVIDER', 'OPENASR_SEQ2SEQ_TRACE_DEVICE', 'OPENASR_WHISPER_GGML_TRACE',
                  'OPENASR_WHISPER_GGML_TRACE_TOPK', 'OPENASR_WHISPER_GGML_TRACE_PRELUDE',
                  'OPENASR_WHISPER_GGML_TRACE_ENCODER', 'OPENASR_WHISPER_GGML_TRACE_ENCODER_LAYER0',
-                 'OPENASR_WHISPER_MEL_TRACE')
+                 'OPENASR_WHISPER_MEL_TRACE', 'OPENASR_XASR_PROFILE')
         with patch.dict(os.environ, dict.fromkeys(timers + other, '0')):
             for enabled in (False, True):
                 with self.subTest(profile=enabled):
