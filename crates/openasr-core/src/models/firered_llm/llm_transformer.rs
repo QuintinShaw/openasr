@@ -31,7 +31,7 @@
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
 use crate::nn::causal_lm::audio_decoder::{
-    AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
+    AudioDecoderError, AudioDecoderMetadata, LegacyAudioDecoderMetadata, QwenAudioDecoder,
 };
 use crate::nn::causal_lm::{
     QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
@@ -79,14 +79,17 @@ pub(crate) type FireRedLlmDecoderRuntime = QwenAudioDecoder<FireRedLlmDecoderMet
 impl AudioDecoderMetadata for FireRedLlmDecoderMetadata {
     const FAMILY: &'static str = "firered-llm";
     const COMPONENT: &'static str = "firered-llm decoder";
+
+    fn rope_theta(&self) -> f32 {
+        FIRERED_LLM_ROPE_THETA
+    }
+}
+
+impl LegacyAudioDecoderMetadata for FireRedLlmDecoderMetadata {
     const HOST_KV_LABEL: &'static str = "firered-llm.decoder.self-kv.host";
 
     fn geometry(&self) -> QwenDecoderContractGeometry {
         super::runtime_contract::firered_llm_qwen_decoder_geometry(self)
-    }
-
-    fn rope_theta(&self) -> f32 {
-        FIRERED_LLM_ROPE_THETA
     }
 }
 

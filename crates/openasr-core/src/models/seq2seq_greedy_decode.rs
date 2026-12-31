@@ -285,7 +285,8 @@ pub(crate) trait Seq2SeqGreedyDecodeStepExecutor {
     }
 }
 
-impl<M: crate::nn::causal_lm::audio_decoder::AudioDecoderMetadata> Seq2SeqGreedyDecodeStepExecutor
+impl<M: crate::nn::causal_lm::audio_decoder::LegacyAudioDecoderMetadata>
+    Seq2SeqGreedyDecodeStepExecutor
     for crate::nn::causal_lm::audio_decoder::AudioGreedySteps<'_, M>
 {
     fn decode_step_logits(

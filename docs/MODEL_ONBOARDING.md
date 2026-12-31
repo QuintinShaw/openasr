@@ -22,10 +22,11 @@ Families are onboarded across several orchestration shapes:
   regression gate), Cohere Transcribe (data-driven composer), Moonshine
   (dedicated executor), FireRedASR-AED (Conformer encoder + Transformer
   decoder, no CTC branch, dedicated executor).
-- `LlmDecoder` — Qwen3-ASR (data-driven composer). One backend KV buffer backs
-  the serial session, with a growing or fixed span selected by the admitted
-  graph policy. Serve batching and forced alignment remain separate. Qwen3-ASR
-  places request context in the system turn and keeps the user turn audio-only.
+- `LlmDecoder` — Qwen3-ASR and FunASR-Nano share a serial session and a
+  single backend KV buffer per sequence. The admitted graph policy selects a
+  growing or fixed span; each family retains its prompt and decode policy.
+  Serve batching and forced alignment remain separate. Qwen3-ASR places
+  request context in the system turn and keeps the user turn audio-only.
   Each slice reuses the request context, not the transcript of any previous
   slice. Rumble-2-Flash retains its own control tokens and prompt policy.
 - `Ctc` (non-autoregressive encoder + CTC head) — SenseVoice (SAN-M/DFSMN

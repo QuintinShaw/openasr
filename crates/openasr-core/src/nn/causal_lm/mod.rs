@@ -4,17 +4,22 @@ mod compile;
 mod config;
 mod contract;
 mod execution_policy;
-pub(crate) use execution_policy::QwenSerialPrefill;
+pub(crate) use execution_policy::LlmSerialPrefill;
 mod kv;
 mod kv_seed;
 mod logits;
 mod plan;
 mod prefill;
 mod prompt;
+mod session;
 mod single_slot;
 mod step;
 mod tail;
-pub(crate) use single_slot::{FreshSlotKv, SlotId};
+pub(crate) use session::{SerialDecodeOptions, SerialDecodeSession};
+#[cfg(test)]
+pub(crate) use session::{ensure_prefill_chunk_not_canceled, map_graph_error};
+use single_slot::FreshSlotKv;
+pub(crate) use single_slot::SlotId;
 #[cfg(test)]
 pub(crate) mod test_support;
 

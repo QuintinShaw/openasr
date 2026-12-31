@@ -1,4 +1,4 @@
-use super::{QwenSerialPrefill, resident_prefill_width};
+use super::{LlmSerialPrefill, resident_prefill_width};
 use crate::ggml_runtime::{
     GgmlBackendCapabilities, GgmlCpuGraphBackend as Backend, GgmlDecodeOutputPlan as Output,
     GgmlDecodeReuseMode as Reuse, GgmlNativeGqaCapability as Gqa,
@@ -35,13 +35,13 @@ enum Qkv {
 
 #[test]
 fn serial_session_keeps_hip_chunking_and_non_gqa_bulk_prefill() {
-    let hip = QwenSerialPrefill::resolve(false, Backend::Gpu, Some(8), false, false, true);
+    let hip = LlmSerialPrefill::resolve(false, Some(8), None, true);
     assert_eq!(
         hip.growing_chunks(13).collect::<Vec<_>>(),
         [0..8, 8..12, 12..13]
     );
     assert!(hip.growing_chunks(5).eq(std::iter::once(0..5)));
-    let no_gqa = QwenSerialPrefill::resolve(false, Backend::Gpu, None, false, false, true);
+    let no_gqa = LlmSerialPrefill::resolve(false, None, None, true);
     assert!(no_gqa.growing_chunks(13).eq(std::iter::once(0..13)));
 }
 
@@ -132,15 +132,17 @@ impl LlmExecutionPolicy {
                 limit: host_chunks(),
             }
         } else {
-            match QwenSerialPrefill::resolve(
+            match LlmSerialPrefill::resolve(
                 resident,
-                f.backend,
                 native_gqa.then(host_chunks),
-                split_cpu && split_loaded,
-                f.rumble,
+                if f.rumble {
+                    (f.backend != Backend::Gpu).then_some(128)
+                } else {
+                    (split_cpu && split_loaded).then_some(32)
+                },
                 f.capabilities.multi_query_prefill_width_multiple() > 1,
             ) {
-                QwenSerialPrefill::Resident => Prefill::Resident {
+                LlmSerialPrefill::Resident => Prefill::Resident {
                     limit: resident_prefill_width(
                         f.backend,
                         f.backend == Backend::Cpu,
@@ -148,8 +150,8 @@ impl LlmExecutionPolicy {
                         1,
                     ),
                 },
-                QwenSerialPrefill::Whole => Prefill::HostBulk,
-                QwenSerialPrefill::Chunked { limit, .. } => Prefill::HostChunks { limit },
+                LlmSerialPrefill::Whole => Prefill::HostBulk,
+                LlmSerialPrefill::Chunked { limit, .. } => Prefill::HostChunks { limit },
             }
         };
         Self {

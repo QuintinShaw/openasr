@@ -913,8 +913,10 @@ fn decode_with_decoder(
     };
 
     let mut step_executor = decoder
-        .greedy_steps(prompt_input, kv_capacity, Arc::clone(control))
-        .map_err(|reason| FunasrNanoExecutorError::DecoderFailed { reason })?;
+        .serial_session(prompt_input, kv_capacity, control)
+        .map_err(|error| FunasrNanoExecutorError::DecoderFailed {
+            reason: error.to_string(),
+        })?;
     let config = BuiltinSeq2SeqDecodePolicyConfigInput {
         initial_prompt_tokens: decode_prompt.token_ids.clone(),
         eot_token_id: tokenizer.chatml_im_end_token_id,

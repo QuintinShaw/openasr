@@ -11,7 +11,7 @@
 
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufTensorDataReader, ResolvedFamilyRuntimeInput};
 use crate::nn::causal_lm::audio_decoder::{
-    AudioDecoderError, AudioDecoderMetadata, QwenAudioDecoder,
+    AudioDecoderError, AudioDecoderMetadata, LegacyAudioDecoderMetadata, QwenAudioDecoder,
 };
 use crate::nn::causal_lm::{
     QwenDecoderContractGeometry, QwenDecoderTail, QwenPreparedDecoderGraphCompileRequest,
@@ -35,14 +35,17 @@ pub(crate) type MimoLlmDecoderRuntime = QwenAudioDecoder<MimoLlmMetadata>;
 impl AudioDecoderMetadata for MimoLlmMetadata {
     const FAMILY: &'static str = "mimo-asr";
     const COMPONENT: &'static str = "mimo-asr backbone";
+
+    fn rope_theta(&self) -> f32 {
+        self.rope_theta
+    }
+}
+
+impl LegacyAudioDecoderMetadata for MimoLlmMetadata {
     const HOST_KV_LABEL: &'static str = "mimo-asr.decoder.self-kv.host";
 
     fn geometry(&self) -> QwenDecoderContractGeometry {
         super::runtime_contract::mimo_asr_qwen_decoder_geometry(self)
-    }
-
-    fn rope_theta(&self) -> f32 {
-        self.rope_theta
     }
 }
 

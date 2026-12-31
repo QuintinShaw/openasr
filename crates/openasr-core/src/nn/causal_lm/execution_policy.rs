@@ -1,4 +1,4 @@
-//! Single-sequence Qwen graph shapes. Backend and capability evidence come
+//! Single-sequence causal decoder graph shapes. Backend and capability evidence come
 //! from the admitted decoder; this policy does not authorize reuse or GQA.
 
 use std::ops::Range;
@@ -8,32 +8,24 @@ use super::{CpuPrefill, Qwen3AsrLlmWholeDecoderGraphExecutor};
 use crate::ggml_runtime::GgmlCpuGraphBackend as Backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum QwenSerialPrefill {
+pub(crate) enum LlmSerialPrefill {
     Resident,
     Whole,
     Chunked { limit: usize, even: bool },
 }
 
-impl QwenSerialPrefill {
+impl LlmSerialPrefill {
     fn resolve(
         reusable: bool,
-        backend: Backend,
         host_width: Option<usize>,
-        split_cpu: bool,
-        rumble: bool,
+        chunk_override: Option<usize>,
         even: bool,
     ) -> Self {
         match (reusable, host_width) {
             (true, _) => Self::Resident,
             (false, None) => Self::Whole,
             (false, Some(width)) => Self::Chunked {
-                limit: if rumble {
-                    if backend == Backend::Gpu { width } else { 128 }
-                } else if split_cpu {
-                    32
-                } else {
-                    width
-                },
+                limit: chunk_override.unwrap_or(width),
                 even,
             },
         }
@@ -42,15 +34,12 @@ impl QwenSerialPrefill {
     pub(crate) fn for_decoder(
         decoder: &Qwen3AsrLlmWholeDecoderGraphExecutor,
         tokens: usize,
-        split_cpu: bool,
-        rumble: bool,
+        chunk_override: Option<usize>,
     ) -> Self {
         Self::resolve(
             decoder.supports_graph_reuse(),
-            decoder.runner.backend_kind(),
             decoder.safe_host_cache_prefill_chunk_size_for(tokens),
-            split_cpu,
-            rumble,
+            chunk_override,
             decoder.prefill_chunks_require_even_width(),
         )
     }

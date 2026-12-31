@@ -5,14 +5,16 @@
 //! Prompt assembly, policy choice and tokenization stay with each family.
 
 use super::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
+    LlmSerialPrefill, Qwen3AsrHostKvCacheOwner, Qwen3AsrHostKvMode, Qwen3AsrKvCacheCapacity,
     Qwen3AsrLayerKvCacheState, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime,
     Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptEmbeddings, Qwen3AsrPromptTokenInput,
-    QwenDecoderContractGeometry, QwenDecoderTailLoadError,
-    build_qwen3_prompt_embeddings_with_audio_positions,
+    QwenDecoderContractGeometry, QwenDecoderTailLoadError, SerialDecodeOptions,
+    SerialDecodeSession, build_qwen3_prompt_embeddings_with_audio_positions,
 };
+use crate::api::backend::TranscriptionControl;
 use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlSelectionEvidenceRef};
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
+use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeError;
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -37,14 +39,14 @@ pub(crate) fn cpu_split_weights(resident: bool, tensor_types: impl Iterator<Item
 pub(crate) trait AudioDecoderMetadata {
     const FAMILY: &'static str;
     const COMPONENT: &'static str;
+
+    fn rope_theta(&self) -> f32;
+}
+
+pub(crate) trait LegacyAudioDecoderMetadata: AudioDecoderMetadata {
     const HOST_KV_LABEL: &'static str;
 
     fn geometry(&self) -> QwenDecoderContractGeometry;
-    fn rope_theta(&self) -> f32;
-
-    fn kv_write_error(_layer: usize, _position: usize, reason: String) -> String {
-        reason
-    }
 }
 
 #[derive(Debug, Error)]
@@ -154,21 +156,33 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         })
     }
 
-    pub(crate) fn greedy_steps(
-        &mut self,
-        prompt_input: Qwen3AsrPromptTokenInput,
-        kv_capacity: Qwen3AsrKvCacheCapacity,
-        control: Arc<crate::api::backend::TranscriptionControl>,
-    ) -> Result<AudioGreedySteps<'_, M>, String> {
-        let layer_kv_caches = self.new_kv_caches(kv_capacity)?;
-        Ok(AudioGreedySteps {
-            decoder: self,
-            layer_kv_caches,
-            kv_capacity,
-            cache_prompt_tokens: prompt_input.token_ids.len(),
-            prompt_input: Some(prompt_input),
+    pub(crate) fn serial_session<'a>(
+        &'a mut self,
+        prompt: Qwen3AsrPromptTokenInput,
+        capacity: Qwen3AsrKvCacheCapacity,
+        control: &'a TranscriptionControl,
+    ) -> Result<SerialDecodeSession<'a>, Seq2SeqGreedyDecodeError> {
+        let prefill = if self.whole_decoder.supports_graph_reuse() {
+            LlmSerialPrefill::Resident
+        } else {
+            // Preserve the original single wide prompt compute on fresh lanes.
+            LlmSerialPrefill::Whole
+        };
+        SerialDecodeSession::new(
+            &mut self.whole_decoder,
+            &self.logits_head,
+            &mut self.logits_runtime,
+            &self.token_embedding,
+            prompt,
+            capacity,
             control,
-        })
+            SerialDecodeOptions {
+                rope_theta: self.metadata.rope_theta(),
+                prefill,
+                allow_top1: true,
+                profile: None,
+            },
+        )
     }
 
     pub(crate) fn backend_label(&self) -> String {
@@ -225,6 +239,25 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
     /// Drop per-session CPU scratch before a decoder returns to the actor pool.
     pub(crate) fn release_session_scoped_buffers(&mut self) {
         self.whole_decoder.release_session_scoped_buffers();
+    }
+}
+
+impl<M: LegacyAudioDecoderMetadata> QwenAudioDecoder<M> {
+    pub(crate) fn greedy_steps(
+        &mut self,
+        prompt_input: Qwen3AsrPromptTokenInput,
+        kv_capacity: Qwen3AsrKvCacheCapacity,
+        control: Arc<TranscriptionControl>,
+    ) -> Result<AudioGreedySteps<'_, M>, String> {
+        let layer_kv_caches = self.new_kv_caches(kv_capacity)?;
+        Ok(AudioGreedySteps {
+            decoder: self,
+            layer_kv_caches,
+            kv_capacity,
+            cache_prompt_tokens: prompt_input.token_ids.len(),
+            prompt_input: Some(prompt_input),
+            control,
+        })
     }
 
     /// Host history is sized to the current invocation's exact logical bound.
@@ -538,12 +571,7 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
                 })?;
                 layer_kv_caches[layer_index]
                     .write(absolute_position, key_row, value_row)
-                    .map_err(|reason| {
-                        AudioDecoderError::KvCacheFailed(
-                            M::COMPONENT,
-                            M::kv_write_error(layer_index, absolute_position, reason),
-                        )
-                    })?;
+                    .map_err(|reason| AudioDecoderError::KvCacheFailed(M::COMPONENT, reason))?;
             }
         }
         Ok(())
@@ -560,7 +588,7 @@ pub(crate) struct AudioGreedySteps<'a, M> {
     control: Arc<crate::api::backend::TranscriptionControl>,
 }
 
-impl<M: AudioDecoderMetadata> AudioGreedySteps<'_, M> {
+impl<M: LegacyAudioDecoderMetadata> AudioGreedySteps<'_, M> {
     pub(crate) fn next_logits(
         &mut self,
         generated_tokens: &[u32],

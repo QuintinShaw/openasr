@@ -553,7 +553,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         n_seq: usize,
         max_positions: usize,
         rope_theta: f32,
-        control: &std::sync::Arc<crate::api::backend::TranscriptionControl>,
+        control: &crate::api::backend::TranscriptionControl,
     ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
         if token_count == 0 {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
