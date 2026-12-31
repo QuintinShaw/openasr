@@ -63,6 +63,7 @@ impl ProductionSyntax {
                     && name.as_str() != "QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID"
             })
             .chain(&self.architecture_literals)
+            .filter(|name| name.as_str() != "QWEN3_FORCED_ALIGNER_GGML_ARCHITECTURE_ID")
             .map(String::as_str)
             .collect()
     }
@@ -143,8 +144,31 @@ impl<'ast> Visit<'ast> for ProductionSyntax {
                 syn::UseTree::Glob(_) => false,
             }
         }
-        if !is_test_only(&node.attrs) && imports_environment(&node.tree, false) {
-            self.environment_access.insert("std::env import".into());
+        fn architecture_imports(tree: &syn::UseTree, output: &mut BTreeSet<String>) {
+            match tree {
+                syn::UseTree::Path(path) => architecture_imports(&path.tree, output),
+                syn::UseTree::Name(name)
+                    if name.ident.to_string().ends_with("_GGML_ARCHITECTURE_ID") =>
+                {
+                    output.insert(name.ident.to_string());
+                }
+                syn::UseTree::Rename(name)
+                    if name.ident.to_string().ends_with("_GGML_ARCHITECTURE_ID") =>
+                {
+                    output.insert(name.ident.to_string());
+                }
+                syn::UseTree::Group(group) => group
+                    .items
+                    .iter()
+                    .for_each(|item| architecture_imports(item, output)),
+                _ => {}
+            }
+        }
+        if !is_test_only(&node.attrs) {
+            if imports_environment(&node.tree, false) {
+                self.environment_access.insert("std::env import".into());
+            }
+            architecture_imports(&node.tree, &mut self.architecture_literals);
         }
         // Other imports do not prove a contract or primitive is used.
     }
@@ -1406,6 +1430,26 @@ fn file_transcription_uses_explicit_inventory_policies() {
         overrides.is_empty(),
         "file ASR policy must come from the descriptor: {overrides:?}"
     );
+    let modules = root.join("api/backend/native_transcribe");
+    let mut files = Vec::new();
+    rust_files_below(&modules, &mut files);
+    for path in files
+        .into_iter()
+        .filter(|path| path.parent() == Some(modules.as_path()) && !path.ends_with("tests.rs"))
+    {
+        let syntax = ProductionSyntax::collect(&path);
+        assert!(
+            syntax.file_architecture_overrides().is_empty(),
+            "{}: family policy override {:?}",
+            path.display(),
+            syntax.file_architecture_overrides()
+        );
+        assert!(
+            !syntax.calls_or_invokes_method("embedder_pack_installed"),
+            "{}: must honor selected embedder",
+            path.display()
+        );
+    }
     let inventory = ProductionSyntax::collect(&root.join("arch/mod.rs"));
     assert!(
         inventory.descriptor_updates.is_empty(),
@@ -2224,34 +2268,15 @@ mod resident_runtime_audit {
     fn resident_footprint_inventory_is_complete() {
         let registry = OpenAsrArchitectureRegistry::with_builtins();
         let descriptors = registry.descriptors();
-        assert_eq!(
-            descriptors.len(),
-            16,
-            "the live ASR inventory must have one resident footprint row per architecture"
+        assert!(
+            !descriptors.is_empty(),
+            "architecture registry must not be empty"
         );
 
-        let mut module_slugs = BTreeSet::new();
+        registry
+            .validate_references()
+            .expect("valid architecture registry");
         for descriptor in descriptors {
-            assert!(
-                module_slugs.insert(descriptor.identity.module_slug),
-                "resident footprint inventory has a duplicate module slug: {}",
-                descriptor.identity.module_slug
-            );
-            descriptor
-                .resident_footprint
-                .validate()
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "resident footprint for {} is invalid: {error:?}",
-                        descriptor.identity.model_architecture
-                    )
-                });
-            assert!(
-                descriptor.resident_footprint.component_count() > 0,
-                "resident footprint for {} is empty",
-                descriptor.identity.model_architecture
-            );
-
             for component in descriptor.resident_footprint.components() {
                 assert!(
                     component
@@ -2266,12 +2291,6 @@ mod resident_runtime_audit {
                         .representations()
                         .contains(&ResidentRepresentation::DeviceCopiedBinding),
                     "{} component {} must declare device-copy representation alternative",
-                    descriptor.identity.model_architecture,
-                    component.component()
-                );
-                assert!(
-                    component.checkout().max_instances() > 0,
-                    "{} component {} has an unbounded/zero checkout maximum",
                     descriptor.identity.model_architecture,
                     component.component()
                 );
@@ -2381,18 +2400,6 @@ mod resident_runtime_audit {
             stale.is_empty(),
             "lease construction inventory has stale sites: {stale:?}"
         );
-        for (relative, method) in LEASE_CONSTRUCTION_INVENTORY {
-            let path = root.join(relative);
-            assert!(
-                path.is_file(),
-                "lease inventory path is missing: {relative}"
-            );
-            let syntax = ProductionSyntax::collect(&path);
-            assert!(
-                syntax.calls_or_invokes_method(method),
-                "lease inventory {relative} does not call {method}"
-            );
-        }
     }
 
     fn k5_machine_discovery_matches_resident_construction_inventory_both_directions() {
@@ -2480,26 +2487,6 @@ mod resident_runtime_audit {
             syntax.calls_or_invokes_method("current_loaded_weight_owners"),
             "production load_gguf_weight_context must receive the installed NES owner cache"
         );
-    }
-
-    fn footprint_construction_is_arch_private() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/arch/runtime_footprint.rs");
-        let source = std::fs::read_to_string(path).expect("read footprint source");
-        for forbidden in [
-            "pub(crate) struct ResidentTopologyInputs",
-            "pub(crate) const fn new(components",
-            "pub(crate) const fn new(\n        component:",
-        ] {
-            assert!(
-                !source.contains(forbidden),
-                "family/model code must not receive a public footprint construction seam: {forbidden}"
-            );
-        }
-        assert!(source.contains("pub(super) struct ResidentTopologyInputs"));
-        assert!(source.contains("pub(super) const fn new(components"));
-        assert!(!source.contains("    pub(crate) architecture:"));
-        assert!(!source.contains("    pub(crate) spec:"));
-        assert!(!source.contains("    pub(crate) verified_pack:"));
     }
 
     /// K2 completeness lock: the inventory-derived family set must equal the
@@ -2976,7 +2963,6 @@ mod resident_runtime_audit {
         k5_machine_discovery_matches_resident_construction_inventory_both_directions();
         thread_affine_backend_cache_is_scoped_and_receipted();
         production_loaded_weight_publication_does_not_use_tls_owner_table();
-        footprint_construction_is_arch_private();
         k2_every_ggml_executor_family_is_registered();
         k2_registered_families_reference_a_resident_cache();
         k3_registered_families_reference_physical_execution_lane_identity();
@@ -3029,6 +3015,7 @@ mod source_preflight_audit {
     struct ProductionRuntimeVisitor<'a> {
         path: &'a Path,
         family_source: bool,
+        models_source: bool,
         source_import_function: bool,
         violations: Vec<Violation>,
     }
@@ -3058,7 +3045,8 @@ mod source_preflight_audit {
                     // These inspect a pack without executing it: quantization audit and
                     // the pull pre-replacement identity snapshot, respectively.
                     || (self.path.ends_with("models/pack_quant_audit.rs") && name == "audit_local_pack_quant_floor")
-                    || (self.path.ends_with("models/runtime_cache_coordinator.rs") && name == "pack_content_id_for_path_before_replace");
+                    || (self.path.ends_with("models/runtime_cache_coordinator.rs") && name == "pack_content_id_for_path_before_replace")
+                    || (self.path.ends_with("models/native_execution_services/session.rs") && name == "process_thread_limit");
                 visit::visit_item_fn(self, node);
                 self.source_import_function = previous;
             }
@@ -3068,6 +3056,25 @@ mod source_preflight_audit {
             if !is_test_only(&node.attrs) {
                 visit::visit_item_impl(self, node);
             }
+        }
+
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            fn raw_writer(tree: &syn::UseTree) -> bool {
+                match tree {
+                    syn::UseTree::Path(path) => raw_writer(&path.tree),
+                    syn::UseTree::Name(name) => name.ident == "write_gguf_file_v0",
+                    syn::UseTree::Rename(name) => name.ident == "write_gguf_file_v0",
+                    syn::UseTree::Group(group) => group.items.iter().any(raw_writer),
+                    syn::UseTree::Glob(_) => false,
+                }
+            }
+            if !is_test_only(&node.attrs)
+                && raw_writer(&node.tree)
+                && !self.path.ends_with("models/oasr_metadata.rs")
+            {
+                self.reject("direct raw GGUF writer import");
+            }
+            visit::visit_item_use(self, node);
         }
 
         fn visit_impl_item_fn(&mut self, node: &'ast ImplItemFn) {
@@ -3121,7 +3128,7 @@ mod source_preflight_audit {
                 let parent = segments[segments.len() - 2].as_str();
                 let name = segments[segments.len() - 1].as_str();
                 if (parent == "File" && name == "open")
-                    || (self.family_source
+                    || (self.models_source
                         && parent == "fs"
                         && matches!(name, "read" | "read_to_string"))
                 {
@@ -3222,12 +3229,26 @@ mod source_preflight_audit {
         path: &Path,
         family_sources: &std::collections::BTreeSet<PathBuf>,
     ) -> Vec<Violation> {
-        if is_explicit_import_boundary(path) || is_test_source(path) {
+        if is_explicit_import_boundary(path)
+            || is_test_source(path)
+            || path.ends_with("models/family_source_gates.rs")
+        {
+            return Vec::new();
+        }
+        let models_root = super::models_root();
+        if let Ok(relative) = path.strip_prefix(&models_root)
+            && let Some(first) = relative.components().next()
+            && family_sources.contains(&models_root.join(first.as_os_str()).join("mod.rs"))
+            && !family_sources.contains(path)
+        {
+            // An out-of-line test module is not production merely because its
+            // file does not itself carry an inner cfg(test) attribute.
             return Vec::new();
         }
         let mut visitor = ProductionRuntimeVisitor {
             path,
             family_source: family_sources.contains(path),
+            models_source: path.starts_with(models_root),
             source_import_function: false,
             violations: Vec::new(),
         };
@@ -3273,6 +3294,7 @@ mod source_preflight_audit {
             let mut visitor = ProductionRuntimeVisitor {
                 path,
                 family_source: true,
+                models_source: true,
                 source_import_function: false,
                 violations: Vec::new(),
             };

@@ -300,6 +300,89 @@ pub(crate) mod source_tree_audit {
     }
 
     #[test]
+    fn registry_rejects_an_empty_resident_footprint() {
+        use crate::arch::runtime_footprint::{
+            ResidentFootprintFacet, ResidentFootprintValidationError,
+        };
+        let mut descriptor = base_descriptor();
+        descriptor.resident_footprint = ResidentFootprintFacet::new(&[]);
+        let descriptors = Box::leak(Box::new([descriptor]));
+        assert!(matches!(
+            OpenAsrArchitectureRegistry::with_descriptors_for_test(descriptors)
+                .validate_references(),
+            Err(
+                crate::arch::OpenAsrArchitectureRegistryError::ResidentFootprintInvalid {
+                    reason: ResidentFootprintValidationError::EmptyComponents,
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn every_registered_family_routes_through_the_real_dispatch() {
+        use crate::models::builtin_execution_dispatch::build_builtin_ggml_execution_dispatch;
+        use crate::models::executor_component_registry::BuiltinStatefulExecutorScope;
+        use crate::models::ggml_asr_executor::{GgmlAsrDecoderState, GgmlAsrPreparedAudioView};
+        use crate::{
+            GgmlAsrBackendPreference, GgmlAsrExecutionError, GgmlAsrExecutionOptions,
+            GgmlAsrExecutionViewRequest, RequestExecutionContext, TranscriptionControl,
+        };
+        use std::sync::Arc;
+
+        let scope = BuiltinStatefulExecutorScope::new().expect("build real executor scope");
+        let dispatch = build_builtin_ggml_execution_dispatch(&scope).expect("build real dispatch");
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        assert!(!registry.descriptors().is_empty());
+        for descriptor in registry.descriptors() {
+            let architecture = descriptor.identity.model_architecture;
+            let control = Arc::new(TranscriptionControl::new());
+            control.request_cancel();
+            let mut request = GgmlAsrExecutionViewRequest {
+                execution_services:
+                    crate::models::native_execution_services::test_native_execution_services(),
+                decoder_state: GgmlAsrDecoderState::NoPersistentState,
+                verified_pack:
+                    crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
+                        crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight(),
+                        architecture,
+                    ),
+                selected_family: descriptor.ggml_family_adapter_descriptor(),
+                prepared_audio: GgmlAsrPreparedAudioView::mono_16khz(vec![0.0, 0.1]),
+                request_options: GgmlAsrExecutionOptions::default(),
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
+                    (GgmlAsrBackendPreference::CpuOnly).request_backend_override(),
+                    descriptor.optimization_contract.auto_gpu_policy,
+                ),
+                execution_context: Arc::new(RequestExecutionContext::new(None, control)),
+            };
+            let error = dispatch
+                .execute_view(&request)
+                .expect_err("pre-canceled request must stop");
+            assert!(
+                matches!(error, GgmlAsrExecutionError::ExecutorFailed { executor_id, adapter_id, .. }
+                if executor_id == descriptor.execution_contract.executor_component_id
+                    && adapter_id == descriptor.identity.adapter_id),
+                "{architecture}: wrong dispatch or cancellation: {error:?}"
+            );
+            request.execution_context = Arc::new(RequestExecutionContext::new(
+                None,
+                Arc::new(TranscriptionControl::new()),
+            ));
+            let result = dispatch.execute_view(&request);
+            assert!(
+                !matches!(
+                    result,
+                    Err(GgmlAsrExecutionError::ExecutorUnavailable { .. }
+                        | GgmlAsrExecutionError::VerifiedPackRouteMismatch { .. })
+                ),
+                "{architecture}: actual dispatch did not reach its selected executor: {result:?}"
+            );
+        }
+    }
+
+    #[test]
     fn streaming_granularity_type_is_shared_with_dispatch() {
         use crate::arch::{
             OpenAsrArchitectureDescriptor, OpenAsrDecodeDriverStrategy, OpenAsrExecutionContract,
