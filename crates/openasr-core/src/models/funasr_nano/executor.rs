@@ -285,7 +285,7 @@ impl FunasrNanoGgmlExecutor {
             cpu,
             release_before_decode,
             || stages.frontend(samples),
-            move |encoder, input| stages.encode(encoder, input),
+            move |encoder, _, input| stages.encode(encoder, input),
             move |decoder, tokenizer, (rows, tokens)| {
                 let prompt = build_funasr_nano_decode_prompt(tokenizer, tokens)
                     .map_err(|e| FunasrNanoExecutorError::Prompt(e.to_string()))?;

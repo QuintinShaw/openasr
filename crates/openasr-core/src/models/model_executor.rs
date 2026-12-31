@@ -28,6 +28,11 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     type Decoder: 'static;
     type Error: From<SessionError> + Send + 'static;
 
+    /// Narrow the executor's instance limit when this placement duplicates
+    /// large device buffers per session.
+    fn max_sessions(&self) -> usize {
+        usize::MAX
+    }
     fn load_model(proof: &GgufRuntimeSourcePreflight) -> Result<Self::ModelData, Self::Error>;
     fn build_encoder(
         &self,
@@ -125,7 +130,7 @@ where
         cpu: Option<[GgmlCpuGraphConfig; 2]>,
         release_before_decode: bool,
         prepare: impl FnOnce() -> Result<I, S::Error>,
-        encode: impl FnOnce(&mut S::Encoder, I) -> Result<A, S::Error> + Send + 'static,
+        encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
         decode: impl FnOnce(&mut S::Decoder, &S::ModelData, A) -> Result<O, S::Error> + Send + 'static,
     ) -> Result<O, S::Error>
     where
@@ -230,7 +235,7 @@ where
                 content_id: id,
                 control,
                 cpu,
-                max_sessions: self.max_sessions,
+                max_sessions: self.max_sessions.min(stages.max_sessions()),
             },
             || {
                 check_ticket()?;
@@ -307,7 +312,8 @@ where
         }
         let audio = session
             .run(Stage::Encoder, move |state| {
-                let encoded = encode(state.encoder.as_mut().expect("checked-out encoder"), input);
+                let encoder = state.encoder.as_mut().expect("checked-out encoder");
+                let encoded = encode(encoder, &state.model.weights, input);
                 if release_before_decode {
                     drop(state.encoder.take());
                 }

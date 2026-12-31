@@ -553,8 +553,10 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         let _cancel = crate::ggml_runtime::thread_job_cancel_flag()
             .is_none()
             .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()));
-        let checkout = self.checkout_or_try_build_with(
+        let checkout = self.checkout_bounded(
             key,
+            None,
+            max_sessions,
             || {
                 // Only a cold owner needs a construction quote. The pool
                 // limits retained state; the broker also admits build scratch.
@@ -1499,7 +1501,7 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_or_try_build_with_owner_receipt(key, None, quote, build, map)
+            self.checkout_bounded(key, None, usize::MAX, quote, build, map)
         }
 
         pub(crate) fn checkout_or_try_build_with_owner_receipt<
@@ -1513,6 +1515,19 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
+            self.checkout_bounded(key, owner, usize::MAX, quote, build, map)
+        }
+
+        /// `max_instances` can narrow the pool limit for one placement, never widen it.
+        pub(in super::super) fn checkout_bounded<E: Send + 'static, A: Send + 'static>(
+            &self,
+            key: K,
+            owner: Option<RuntimeOwnerDescriptor>,
+            max_instances: usize,
+            quote: impl FnOnce() -> Result<(u64, A), E>,
+            build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
+            map: impl Fn(Error) -> E,
+        ) -> Result<SessionCheckout<K, R>, E> {
             let pool = &self.0;
             let cancel = thread_job_cancel_flag();
             let offline = in_offline_batch();
@@ -1520,7 +1535,7 @@ mod pool {
             let limit = if offline {
                 1
             } else {
-                pool.limits.max_instances_per_key
+                pool.limits.max_instances_per_key.min(max_instances)
             };
             let poisoned = |_| map(Error::CachePoisoned);
             let (generation, idle) = loop {
@@ -1901,6 +1916,40 @@ mod pool {
                 assert!(pool.0.state.lock().unwrap().entries.is_empty());
                 assert_eq!((usage(), receipts()), before);
             }
+        }
+
+        #[test]
+        fn a_placement_can_narrow_but_not_widen_the_instance_limit() {
+            let pool = TestPool::new("bounded", Limits::new(2, 64, 2));
+            // A checkout over the limit waits, so only the late cancel ends it.
+            let bounded = |max| {
+                let flag = Arc::new(AtomicBool::new(false));
+                let _job = InheritedJobCancelGuard::arm(&flag);
+                let cancel = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(100));
+                    flag.store(true, Ordering::Release);
+                });
+                let result = pool.checkout_bounded(
+                    "k",
+                    None,
+                    max,
+                    || Ok((8, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(1),
+                            8,
+                        ))
+                    },
+                    |error| error.to_string(),
+                );
+                cancel.join().unwrap();
+                result
+            };
+            let first = bounded(1).unwrap();
+            assert!(bounded(1).is_err());
+            let second = bounded(usize::MAX).unwrap();
+            assert!(bounded(usize::MAX).is_err());
+            drop((first, second));
         }
 
         #[test]

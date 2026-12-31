@@ -69,7 +69,7 @@ fn canceled_owner_recovers_and_keeps_both_stages_on_one_thread() {
                     Some([sanm_graph_config(cpu), qwen_decoder_graph_config(cpu)]),
                     release,
                     || Ok(()),
-                    move |(encoder, adapter), ()| {
+                    move |(encoder, adapter), _, ()| {
                         use crate::models::graph_runtime_config::request_inference_threads_override;
                         assert!(request_inference_threads_override().is_some_and(|n| n > 0));
                         assert!(encoder.shares_loaded_weights(adapter.loaded_weights()));
@@ -133,7 +133,7 @@ fn sealed_fresh_graph_reuses_the_owner_but_rejects_a_replaced_mapping() {
                     None,
                     false,
                     || Ok(()),
-                    |_, ()| Ok(std::thread::current().id()),
+                    |_, _, ()| Ok(std::thread::current().id()),
                     |_, _, id| Ok(id),
                 )
             };
