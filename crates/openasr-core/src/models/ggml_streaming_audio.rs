@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 use thiserror::Error;
 
 use crate::{GgmlAsrPreparedAudioView, RealtimeAudioFrame};

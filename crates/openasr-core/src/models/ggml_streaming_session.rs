@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::api::native::NativeStreamingTranscriptEmitter;
 use crate::models::firered_punc::config::PUNC_LABELS;
 use crate::models::ggml_asr_executor::{

@@ -519,9 +519,7 @@ pub(crate) struct IncrementalStreamingTranscriptDriver {
     /// Instrumentation: terminal finalizes served from the reuse cache vs a full
     /// re-decode. Read by the driver's tests; the fast/slow accounting is not
     /// consumed in production builds.
-    #[cfg_attr(not(test), allow(dead_code))]
     finalize_reuse_hits: u64,
-    #[cfg_attr(not(test), allow(dead_code))]
     finalize_reuse_misses: u64,
 }
 
