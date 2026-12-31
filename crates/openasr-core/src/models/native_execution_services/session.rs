@@ -160,10 +160,9 @@ impl SharedSessionPoolLimits {
 }
 
 /// Limits for families that need more than one mutable runtime for the same
-/// content/lane key. `max_instances_per_key` bounds active plus idle actors;
-/// callers beyond that bound wait for an exclusive checkout rather than
-/// serializing all inference calls through one actor or starting an unbounded
-/// build storm.
+/// content/lane key. Device and legacy checkouts share the instance cap.
+/// CPU file and live checkouts have separate active limits, but share idle
+/// actors and the same memory admission and retention budgets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SessionPoolLimits {
     pub(crate) max_idle_entries: usize,
@@ -549,8 +548,15 @@ pub(crate) fn allocate_session<R, E>(
 pub(crate) enum CpuPermitScope {
     // Existing pools without a long-lived checkout keep their admission order.
     LegacySession,
-    Session,
+    Session { cpu_lane: bool },
     Operation { cpu_lane: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum BorrowClass {
+    Shared,
+    CpuFile,
+    CpuLive,
 }
 
 enum CpuAdmission {
@@ -637,7 +643,11 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             key,
             None,
             max_sessions,
-            matches!(scope, CpuPermitScope::Operation { cpu_lane: true }),
+            match scope {
+                CpuPermitScope::Session { cpu_lane: true } => BorrowClass::CpuFile,
+                CpuPermitScope::Operation { cpu_lane: true } => BorrowClass::CpuLive,
+                _ => BorrowClass::Shared,
+            },
             check,
             || {
                 // Reserve the owner slot before taking a CPU permit. Otherwise a
@@ -657,8 +667,8 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         )?;
         drop(build_threads);
         let cpu = match scope {
-            CpuPermitScope::Session | CpuPermitScope::LegacySession => {
-                if permit.is_none() && matches!(scope, CpuPermitScope::Session) {
+            CpuPermitScope::Session { .. } | CpuPermitScope::LegacySession => {
+                if permit.is_none() && matches!(scope, CpuPermitScope::Session { .. }) {
                     permit = acquire()?;
                 }
                 permit.map(|(p, cfg)| CpuAdmission::Reserved(p, cfg))
@@ -1031,7 +1041,8 @@ mod tests {
                         cpu: Some([GgmlCpuGraphConfig::conservative_default(); 2]),
                         max_sessions: 1,
                     },
-                    CpuPermitScope::Session,
+                    // Shared/device admission still waits for the sole owner.
+                    CpuPermitScope::Session { cpu_lane: false },
                     || Ok(()),
                     || unreachable!("the file is waiting for the stream's owner"),
                     || unreachable!(),
@@ -1243,7 +1254,8 @@ mod pool {
     use std::time::Duration;
 
     use super::{
-        SessionError as Error, SessionPoolLimits as Limits, SharedSessionPoolLimits as SharedLimits,
+        BorrowClass, SessionError as Error, SessionPoolLimits as Limits,
+        SharedSessionPoolLimits as SharedLimits,
     };
     use crate::ggml_runtime::{InheritedJobCancelGuard, thread_job_cancel_flag};
     use crate::models::admitted_host_object_cache::{
@@ -1548,6 +1560,7 @@ mod pool {
         building: bool,
         instances: usize,
         live_cpu: usize,
+        file_cpu: usize,
         offline_claims: Vec<ExecutionCacheAttemptId>,
     }
 
@@ -1595,7 +1608,7 @@ mod pool {
             key: &K,
             claim: Option<ExecutionCacheAttemptId>,
             building: bool,
-            live_cpu: bool,
+            class: BorrowClass,
         ) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let entry = state
@@ -1609,7 +1622,8 @@ mod pool {
                 entry.offline_claims.retain(|other| *other != id);
             }
             entry.instances -= 1;
-            entry.live_cpu -= usize::from(live_cpu);
+            entry.live_cpu -= usize::from(matches!(class, BorrowClass::CpuLive));
+            entry.file_cpu -= usize::from(matches!(class, BorrowClass::CpuFile));
             if entry.instances == 0 {
                 state.entries.remove(key);
             }
@@ -1620,7 +1634,7 @@ mod pool {
             for (key, worker) in victims {
                 // GPU teardown must finish without the lock, but inside the cap.
                 drop(worker);
-                self.release(&key, None, false, false);
+                self.release(&key, None, false, BorrowClass::Shared);
             }
         }
     }
@@ -1632,7 +1646,7 @@ mod pool {
         pool: Arc<Pool<K, R>>,
         key: K,
         claim: Option<ExecutionCacheAttemptId>,
-        live_cpu: bool,
+        class: BorrowClass,
         generation: u64,
         retain: bool,
         worker: Option<SessionWorker<R>>,
@@ -1642,8 +1656,7 @@ mod pool {
         fn drop(&mut self) {
             if let Some(worker) = self.worker.take() {
                 drop(worker);
-                self.pool
-                    .release(&self.key, self.claim, false, self.live_cpu);
+                self.pool.release(&self.key, self.claim, false, self.class);
             }
         }
     }
@@ -1665,7 +1678,8 @@ mod pool {
             if let Some(id) = self.claim {
                 entry.offline_claims.retain(|other| *other != id);
             }
-            entry.live_cpu -= usize::from(self.live_cpu);
+            entry.live_cpu -= usize::from(matches!(self.class, BorrowClass::CpuLive));
+            entry.file_cpu -= usize::from(matches!(self.class, BorrowClass::CpuFile));
             let victims = state.make_room(self.pool.limits, bytes);
             state.bytes += bytes;
             state
@@ -1777,7 +1791,16 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_bounded(key, None, usize::MAX, false, || Ok(()), quote, build, map)
+            self.checkout_bounded(
+                key,
+                None,
+                usize::MAX,
+                BorrowClass::Shared,
+                || Ok(()),
+                quote,
+                build,
+                map,
+            )
         }
 
         pub(crate) fn checkout_or_try_build_with_owner_receipt<
@@ -1791,7 +1814,16 @@ mod pool {
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
             map: impl Fn(Error) -> E,
         ) -> Result<SessionCheckout<K, R>, E> {
-            self.checkout_bounded(key, owner, usize::MAX, false, || Ok(()), quote, build, map)
+            self.checkout_bounded(
+                key,
+                owner,
+                usize::MAX,
+                BorrowClass::Shared,
+                || Ok(()),
+                quote,
+                build,
+                map,
+            )
         }
 
         /// `max_instances` can narrow the pool limit for one placement, never widen it.
@@ -1800,7 +1832,7 @@ mod pool {
             key: K,
             owner: Option<RuntimeOwnerDescriptor>,
             max_instances: usize,
-            live_cpu: bool,
+            class: BorrowClass,
             check: impl Fn() -> Result<(), E>,
             quote: impl FnOnce() -> Result<(u64, A), E>,
             build: impl FnOnce(A) -> Result<SystemMemoryOwner<R>, E> + Send + 'static,
@@ -1832,8 +1864,15 @@ mod pool {
                     }));
                 }
                 let generation = entry.generation;
-                // Offline requests can use any warm worker but cannot grow the pool.
-                if let Some(index) = state.idle.iter().rposition(|(k, _)| k == &key) {
+                // CPU live and file borrows have independent active quotas;
+                // idle actors can be reassigned to either class.
+                let available = match class {
+                    BorrowClass::CpuLive => entry.live_cpu < pool.limits.max_instances_per_key,
+                    BorrowClass::CpuFile => entry.file_cpu < limit,
+                    BorrowClass::Shared => true,
+                };
+                // Idle owners are common to both CPU borrowing classes.
+                if available && let Some(index) = state.idle.iter().rposition(|(k, _)| k == &key) {
                     let item = state.take(index);
                     if !item.1.alive() {
                         drop(state);
@@ -1842,19 +1881,27 @@ mod pool {
                     }
                     let entry = state.entries.get_mut(&key).unwrap();
                     entry.offline_claims.extend(claim);
-                    entry.live_cpu += usize::from(live_cpu);
+                    entry.live_cpu += usize::from(matches!(class, BorrowClass::CpuLive));
+                    entry.file_cpu += usize::from(matches!(class, BorrowClass::CpuFile));
                     break (generation, Some(item.1));
                 }
                 let entry = state.entries.get_mut(&key).unwrap();
-                // CPU live checkouts count against the hard cap, not the
-                // offline duplicate-weight cap. Device lanes keep that cap.
-                if !entry.building
-                    && entry.instances < limit
-                    && (!offline || entry.instances == entry.live_cpu)
+                // CPU classes can each grow to their own quota. Device and
+                // legacy callers retain the shared cap and offline policy.
+                if available
+                    && !entry.building
+                    && match class {
+                        BorrowClass::CpuLive | BorrowClass::CpuFile => true,
+                        BorrowClass::Shared => {
+                            entry.instances < limit
+                                && (!offline || entry.instances == entry.live_cpu)
+                        }
+                    }
                 {
                     entry.offline_claims.extend(claim);
                     entry.instances += 1;
-                    entry.live_cpu += usize::from(live_cpu);
+                    entry.live_cpu += usize::from(matches!(class, BorrowClass::CpuLive));
+                    entry.file_cpu += usize::from(matches!(class, BorrowClass::CpuFile));
                     entry.building = true;
                     break (generation, None);
                 }
@@ -1901,11 +1948,11 @@ mod pool {
                         result
                     }
                     Ok(Err(error)) => {
-                        pool.release(&key, claim, true, live_cpu);
+                        pool.release(&key, claim, true, class);
                         return Err(error);
                     }
                     Err(payload) => {
-                        pool.release(&key, claim, true, live_cpu);
+                        pool.release(&key, claim, true, class);
                         return Err(map(Error::PoolFailure {
                             reason: format!(
                                 "exclusive owner build panicked: {}",
@@ -1929,7 +1976,7 @@ mod pool {
                     generation,
                     retain,
                     claim,
-                    live_cpu,
+                    class,
                     worker: Some(worker),
                 }),
             })
@@ -2216,7 +2263,7 @@ mod pool {
                     "k",
                     None,
                     max,
-                    false,
+                    BorrowClass::Shared,
                     || Ok(()),
                     || Ok((8, ())),
                     |()| {
@@ -2345,6 +2392,88 @@ mod pool {
         }
 
         #[test]
+        fn cpu_file_and_live_borrows_have_independent_limits_and_share_idle() {
+            let pool = TestPool::new("cpu-independent", Limits::new(6, 256, 4));
+            let borrow = |class| {
+                pool.checkout_bounded(
+                    "key",
+                    None,
+                    2,
+                    class,
+                    || Ok(()),
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(1),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+            };
+            let live: Vec<_> = (0..4)
+                .map(|_| borrow(BorrowClass::CpuLive).unwrap())
+                .collect();
+            let files: Vec<_> = (0..2)
+                .map(|_| borrow(BorrowClass::CpuFile).unwrap())
+                .collect();
+            assert_eq!(pool.0.state.lock().unwrap().entries[&"key"].instances, 6);
+            for class in [BorrowClass::CpuFile, BorrowClass::CpuLive] {
+                let (wait, waiting) = mpsc::channel();
+                let flag = Arc::new(AtomicBool::new(false));
+                let cancel = Arc::clone(&flag);
+                thread::scope(|scope| {
+                    let borrow = &borrow;
+                    let result = scope.spawn(move || {
+                        let _guard = InheritedJobCancelGuard::arm(&cancel);
+                        NEXT_CHECKOUT_WAIT.set(Some(wait));
+                        borrow(class)
+                    });
+                    let queued = waiting.recv_timeout(Duration::from_secs(5));
+                    flag.store(true, Ordering::Release);
+                    assert!(result.join().unwrap().is_err());
+                    queued.unwrap();
+                });
+            }
+            drop((files, live));
+            let before = pool.0.state.lock().unwrap().entries[&"key"].instances;
+            drop(borrow(BorrowClass::CpuFile).unwrap());
+            drop(borrow(BorrowClass::CpuLive).unwrap());
+            assert_eq!(
+                pool.0.state.lock().unwrap().entries[&"key"].instances,
+                before
+            );
+
+            // The reverse order proves files do not consume the live quota.
+            let pool = TestPool::new("cpu-independent-reverse", Limits::new(6, 256, 4));
+            let borrow = |class| {
+                pool.checkout_bounded(
+                    "key",
+                    None,
+                    2,
+                    class,
+                    || Ok(()),
+                    || Ok((32, ())),
+                    |()| {
+                        Ok(SystemMemoryOwner::with_committed_requested_bytes_for_test(
+                            Rc::new(1),
+                            32,
+                        ))
+                    },
+                    |error| error,
+                )
+            };
+            let files: Vec<_> = (0..2)
+                .map(|_| borrow(BorrowClass::CpuFile).unwrap())
+                .collect();
+            let live: Vec<_> = (0..4)
+                .map(|_| borrow(BorrowClass::CpuLive).unwrap())
+                .collect();
+            assert_eq!(pool.0.state.lock().unwrap().entries[&"key"].instances, 6);
+            drop((files, live));
+        }
+
+        #[test]
         fn offline_build_ignores_only_long_lived_cpu_owners() {
             for live_cpu in [true, false] {
                 let pool = TestPool::new("offline-with-stream", Limits::new(3, 128, 3));
@@ -2353,7 +2482,11 @@ mod pool {
                         "key",
                         None,
                         3,
-                        live_cpu,
+                        if live_cpu {
+                            BorrowClass::CpuLive
+                        } else {
+                            BorrowClass::Shared
+                        },
                         || Ok(()),
                         || Ok((32, ())),
                         |()| {

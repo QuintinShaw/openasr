@@ -35,7 +35,7 @@ use crate::models::prepared_runtime_cache::{
 };
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
-use crate::{NativeAsrSession, PARAKEET_TDT_GGML_ADAPTER_ID, TranscriptionControl};
+use crate::{NativeAsrSession, PARAKEET_TDT_GGML_ADAPTER_ID};
 
 use super::device_decoder_graph::planned_retained_system_memory_bytes as device_decoder_quote_bytes;
 use super::encoder_graph::ParakeetTdtEncoderGraph;
@@ -482,7 +482,7 @@ impl ModelStages for ParakeetStages {
 type ParakeetSession = ModelSession<ParakeetStages>;
 
 pub(crate) struct ParakeetTdtGgmlExecutor {
-    executor: ModelExecutor<ParakeetStages>,
+    executor: Arc<ModelExecutor<ParakeetStages>>,
 }
 
 impl fmt::Debug for ParakeetTdtGgmlExecutor {
@@ -497,10 +497,10 @@ impl Default for ParakeetTdtGgmlExecutor {
     fn default() -> Self {
         let budget = crate::host::host_available_memory_bytes().unwrap_or(u64::MAX);
         Self {
-            executor: ModelExecutor::new(
+            executor: Arc::new(ModelExecutor::new(
                 "openasr-parakeet-tdt-runtime-owner",
                 SessionPoolLimits::new(4, budget, 4),
-            ),
+            )),
         }
     }
 }
@@ -612,35 +612,58 @@ impl GgmlAsrStreamingExecutor for ParakeetTdtGgmlExecutor {
         if request.selected_family.adapter_id != PARAKEET_TDT_GGML_ADAPTER_ID {
             return Err(fail("unexpected parakeet-tdt streaming adapter".to_owned()));
         }
-        let resolved = request.resolved_runtime;
-        let stages = ParakeetStages::new(request.runtime_source_preflight(), resolved.backend())
-            .map_err(fail)?;
-        let cpu = stages.cpu(resolved);
-        let session = self
-            .executor
-            .checkout(
-                &request.verified_pack,
-                resolved,
-                stages,
-                cpu,
-                Arc::new(TranscriptionControl::detached()),
-            )
-            .map_err(|e| fail(e.to_string()))?;
-        // The snapshot driver clones a handle, not the owner. Loose packs
-        // reuse this checkout for partials, never across external requests.
+        ParakeetStages::new(
+            request.runtime_source_preflight(),
+            request.resolved_runtime.backend(),
+        )
+        .map_err(fail)?;
+        let sealed = is_sealed_store_source(request.runtime_source_preflight().runtime_source());
+        // A loose pack is retained only inside this stream and loaded lazily.
+        let state = (
+            Arc::clone(&self.executor),
+            Arc::new(Mutex::new(None)),
+            sealed,
+        );
         build_seq2seq_streaming_session(
-            Arc::new(Mutex::new(session)),
+            state,
             PARAKEET_TDT_STREAMING_EXECUTOR_ID,
             PARAKEET_TDT_GGML_ADAPTER_ID,
             "parakeet-tdt",
             request,
             STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT,
-            |session, request| {
+            |(executor, local, sealed), request| {
                 let fail = request.executor_error(PARAKEET_TDT_STREAMING_EXECUTOR_ID);
-                let session = session
-                    .lock()
-                    .map_err(|_| fail("parakeet-tdt session lock poisoned".to_owned()))?;
-                transcribe(&session, request).map_err(|e| fail(e.to_string()))
+                let checkout = || {
+                    let stages = ParakeetStages::new(
+                        request.runtime_source_preflight(),
+                        request.resolved_runtime.backend(),
+                    )
+                    .map_err(&fail)?;
+                    // Operation admission can start even while file CPU permits are full.
+                    let cpu = stages.cpu(request.resolved_runtime);
+                    executor
+                        .checkout(
+                            &request.verified_pack,
+                            request.resolved_runtime,
+                            stages,
+                            cpu,
+                            Arc::clone(&request.execution_context.control),
+                        )
+                        .map_err(|e| fail(e.to_string()))
+                };
+                if *sealed {
+                    let session = checkout()?;
+                    transcribe(&session, request).map_err(|e| fail(e.to_string()))
+                } else {
+                    let mut session = local
+                        .lock()
+                        .map_err(|_| fail("parakeet-tdt session lock poisoned".to_owned()))?;
+                    if session.is_none() {
+                        *session = Some(checkout()?);
+                    }
+                    transcribe(session.as_ref().expect("initialized"), request)
+                        .map_err(|e| fail(e.to_string()))
+                }
             },
         )
     }
@@ -655,6 +678,234 @@ mod tests {
     use super::*;
     use crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source;
     use std::path::Path;
+
+    #[test]
+    fn snapshot_stream_shares_sealed_owner_without_pinning_it() {
+        use crate::models::native_execution_services::{
+            install_native_execution_services, test_native_execution_services,
+        };
+        use crate::models::runtime_receipts::RuntimeReceiptEvent;
+        use crate::testing::{TinyGgufFixtureSpec, write_tiny_gguf_runtime_source};
+        use std::fs;
+
+        const CHILD: &str = "OPENASR_TEST_PARAKEET_SNAPSHOT";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            assert!(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        std::thread::current().name().unwrap(),
+                        "--nocapture"
+                    ])
+                    .env("OPENASR_HOME", home.path())
+                    .env_remove("OPENASR_MODELS_DIR")
+                    .env(CHILD, "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let services = test_native_execution_services();
+        let _root = install_native_execution_services(&services);
+        let cohort = crate::models::native_execution_services::ActivationReservationContext::mint();
+        let _cohort =
+            crate::models::native_execution_services::install_activation_reservation_context(Some(
+                cohort,
+            ));
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("fixture.oasr");
+        let spec = TinyGgufFixtureSpec::parakeet_tdt_oasr_v1_runtime_ready("snapshot-fixture")
+            .with_string_array_metadata(
+                "tokenizer.ggml.tokens",
+                (0..12).map(|i| format!("token{i}")),
+            );
+        write_tiny_gguf_runtime_source(&loose, &spec).unwrap();
+        let pack = |path: &std::path::Path| {
+            let source = crate::validate_ggml_runtime_source_path(path).unwrap();
+            crate::models::pack_verifier::VerifiedPack::from_unverified_preflight_for_test(
+                GgufRuntimeSourcePreflight::from_runtime_source(&source).unwrap(),
+                crate::PARAKEET_TDT_GGML_ARCHITECTURE_ID,
+            )
+        };
+        let loose_pack = pack(&loose);
+        let models = crate::content_store::default_models_root().unwrap();
+        let object = crate::content_store::object_path(
+            &models,
+            loose_pack.content_id().strip_prefix("sha256:").unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(object.parent().unwrap()).unwrap();
+        fs::copy(&loose, &object).unwrap();
+        crate::content_store::seal_object(&object).unwrap();
+        let verified_pack = pack(&object);
+        let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
+            Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
+            crate::ggml_runtime::AutoGpuPolicy::Never,
+        );
+        let mut request = GgmlAsrStreamingSessionRequest {
+            execution_services: Arc::clone(&services),
+            decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
+            verified_pack: verified_pack.clone(),
+            selected_family: crate::arch::builtin_adapter_descriptor(
+                crate::PARAKEET_TDT_GGML_ARCHITECTURE_ID,
+            ),
+            request_options: Default::default(),
+            configured_diarize: false,
+            backend_preference: crate::models::ggml_asr_executor::GgmlAsrBackendPreference::CpuOnly,
+            resolved_runtime,
+            execution_lane: crate::models::native_execution_services::current_execution_lane_key(
+                resolved_runtime.backend(),
+            ),
+            final_text_processor: None,
+            session_context: crate::NativeAsrSessionContext::new("parakeet-snapshot-test"),
+            session_config: crate::NativeAsrStreamingSessionConfig::new()
+                .with_partial_results(true)
+                .into(),
+        };
+        let executor = ParakeetTdtGgmlExecutor {
+            executor: Arc::new(ModelExecutor::new(
+                "parakeet-snapshot-test-owner",
+                SessionPoolLimits::new(1, u64::MAX, 1),
+            )),
+        };
+        let mut stream = executor.start_streaming_session(&request).unwrap();
+        let collector = services.runtime_receipts();
+        let desc = collector
+            .owner_descriptor(
+                "pinned-runtime-actor",
+                None,
+                Some("parakeet-snapshot-test-owner"),
+                None,
+            )
+            .unwrap();
+        let owners = |snapshot: &crate::models::runtime_receipts::RuntimeReceiptSnapshot| {
+            snapshot
+                .live_owners
+                .iter()
+                .filter(|owner| {
+                    owner.descriptor.component == desc.component
+                        && owner.descriptor.source == desc.source
+                })
+                .map(|owner| owner.id)
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            owners(&collector.snapshot()).is_empty(),
+            "opening a stream must not build an owner"
+        );
+        stream.warm_up().unwrap();
+        let first = collector.snapshot();
+        let first_owners = owners(&first);
+        assert_eq!(first_owners.len(), 1);
+        // A real file request must borrow the only owner while the stream is idle.
+        let control = Arc::new(crate::TranscriptionControl::new());
+        let file_request = GgmlAsrExecutionViewRequest {
+            execution_services: Arc::clone(&services),
+            decoder_state: request.decoder_state.clone(),
+            verified_pack: verified_pack.clone(),
+            selected_family: request.selected_family.clone(),
+            prepared_audio: crate::models::ggml_asr_executor::GgmlAsrPreparedAudioView::mono_16khz(
+                vec![0.0; 16_000],
+            ),
+            request_options: Default::default(),
+            backend_preference: request.backend_preference,
+            resolved_runtime,
+            execution_context: Arc::new(crate::RequestExecutionContext::new(
+                None,
+                Arc::clone(&control),
+            )),
+        };
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let executor = &executor;
+            let services = &services;
+            let lane = request.execution_lane.clone();
+            scope.spawn(move || {
+                let _root = install_native_execution_services(services);
+                let _lane = crate::models::native_execution_services::install_resolved_execution_lane(lane);
+                let _cohort = crate::models::native_execution_services::install_activation_reservation_context(
+                    Some(crate::models::native_execution_services::ActivationReservationContext::files(1)),
+                );
+                tx.send(executor.execute_view(&file_request).map(|_| ())).unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(30));
+            if result.is_err() {
+                control.request_cancel();
+            }
+            result
+                .expect("idle stream blocked file request")
+                .expect("file request failed");
+        });
+        stream.warm_up().unwrap();
+        let second = collector.snapshot();
+        assert_eq!(owners(&second), first_owners);
+        assert!(second.events.iter().any(|event| matches!(event, RuntimeReceiptEvent::OwnerReused { owner_id, .. } if *owner_id == first_owners[0])));
+        // Hold the only file slot and its CPU permit while the next snapshot
+        // runs. The previous implementation used an independent snapshot actor.
+        let control = Arc::new(crate::TranscriptionControl::new());
+        let held_request = GgmlAsrExecutionViewRequest {
+            execution_services: Arc::clone(&services),
+            decoder_state: request.decoder_state.clone(),
+            verified_pack: verified_pack.clone(),
+            selected_family: request.selected_family.clone(),
+            prepared_audio: crate::models::ggml_asr_executor::GgmlAsrPreparedAudioView::mono_16khz(
+                vec![0.0; 16_000],
+            ),
+            request_options: Default::default(),
+            backend_preference: request.backend_preference,
+            resolved_runtime,
+            execution_context: Arc::new(crate::RequestExecutionContext::new(None, control)),
+        };
+        let _lane = crate::models::native_execution_services::install_resolved_execution_lane(
+            request.execution_lane.clone(),
+        );
+        let stages = ParakeetStages::new(
+            held_request.runtime_source_preflight(),
+            resolved_runtime.backend(),
+        )
+        .unwrap();
+        let cpu = stages.cpu(resolved_runtime);
+        let held_file = executor
+            .executor
+            .checkout_file(&held_request, stages, cpu)
+            .unwrap();
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stream = &mut stream;
+            scope.spawn(move || {
+                let _cohort = crate::models::native_execution_services::install_activation_reservation_context(Some(cohort));
+                tx.send(stream.warm_up()).unwrap();
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(30));
+            drop(held_file);
+            result
+                .expect("snapshot blocked by occupied file CPU slot")
+                .unwrap();
+        });
+        drop(stream);
+        request.verified_pack = loose_pack;
+        let before_loose = owners(&collector.snapshot());
+        let mut loose_stream = executor.start_streaming_session(&request).unwrap();
+        assert_eq!(owners(&collector.snapshot()), before_loose);
+        loose_stream.warm_up().unwrap();
+        let loose_owners = owners(&collector.snapshot());
+        assert_eq!(loose_owners.len(), before_loose.len() + 1);
+        loose_stream.warm_up().unwrap();
+        assert_eq!(owners(&collector.snapshot()), loose_owners);
+        drop(loose_stream);
+        assert_eq!(owners(&collector.snapshot()), before_loose);
+        let mut new_stream = executor.start_streaming_session(&request).unwrap();
+        assert_eq!(owners(&collector.snapshot()), before_loose);
+        new_stream.warm_up().unwrap();
+        let new_owners = owners(&collector.snapshot());
+        assert_eq!(new_owners.len(), before_loose.len() + 1);
+        assert_ne!(
+            new_owners, loose_owners,
+            "loose owners must not survive their stream"
+        );
+    }
 
     fn transcribe_fixture(
         pack: &crate::models::pack_verifier::VerifiedPack,

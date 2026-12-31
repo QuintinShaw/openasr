@@ -278,7 +278,10 @@ where
             request.resolved_runtime,
             stages,
             cpu,
-            CpuPermitScope::Session,
+            CpuPermitScope::Session {
+                cpu_lane: request.resolved_runtime.backend()
+                    == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            },
             release_before_decode,
             Arc::clone(control),
         )?;
@@ -330,7 +333,10 @@ where
             request.resolved_runtime,
             stages,
             cpu,
-            CpuPermitScope::Session,
+            CpuPermitScope::Session {
+                cpu_lane: request.resolved_runtime.backend()
+                    == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+            },
             false,
             Arc::clone(control),
         )
@@ -770,7 +776,8 @@ mod tests {
                             resolved,
                             FixtureStages,
                             cpu,
-                            CpuPermitScope::Session,
+                            // Shared/device admission retains the original single cap.
+                            CpuPermitScope::Session { cpu_lane: false },
                             false,
                             control,
                         )

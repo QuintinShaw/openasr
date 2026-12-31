@@ -64,7 +64,7 @@ use crate::models::mapped_token_embedding::{
 };
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    SessionError, SessionPoolLimits, SessionRequest,
+    SessionError, SessionPoolLimits, SessionRequest, is_sealed_store_source,
 };
 use crate::models::runtime_memory::checked_bytes;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
@@ -699,33 +699,47 @@ impl crate::models::ggml_asr_executor::GgmlAsrStreamingExecutor for GraniteSpeec
                 found: request.selected_family.adapter_id.to_string(),
             }));
         }
-        let stages = GraniteStages(request.resolved_runtime);
-        let cpu = stages.cpu();
-        let session = self
-            .executor
-            .checkout(
-                &request.verified_pack,
-                request.resolved_runtime,
-                stages,
-                cpu,
-                Arc::new(crate::TranscriptionControl::detached()),
-            )
-            .map_err(fail)?;
+        let sealed = is_sealed_store_source(request.runtime_source_preflight().runtime_source());
         crate::models::incremental_streaming_driver::build_seq2seq_streaming_session(
-            (self.clone(), Arc::new(Mutex::new(session))),
+            (self.clone(), Arc::new(Mutex::new(None)), sealed),
             GRANITE_SPEECH_STREAMING_EXECUTOR_ID,
             GRANITE_SPEECH_GGML_ADAPTER_ID,
             "granite-speech",
             request,
             crate::models::incremental_streaming_driver::STREAMING_PARTIAL_TUNING_HEAVY_SEQ2SEQ,
-            |(executor, session), request| {
+            |(executor, local, sealed), request| {
                 let fail = request.executor_error(GRANITE_SPEECH_STREAMING_EXECUTOR_ID);
-                let session = session
-                    .lock()
-                    .map_err(|_| fail("granite streaming session lock poisoned".to_owned()))?;
-                executor
-                    .execute_inner(request, Some(&session))
-                    .map_err(|e| fail(e.to_string()))
+                let checkout = || {
+                    let stages = GraniteStages(request.resolved_runtime);
+                    let cpu = stages.cpu();
+                    executor
+                        .executor
+                        .checkout(
+                            &request.verified_pack,
+                            request.resolved_runtime,
+                            stages,
+                            // Operation admission does not wait for batch CPU permits.
+                            cpu,
+                            Arc::clone(&request.execution_context.control),
+                        )
+                        .map_err(|e| fail(e.to_string()))
+                };
+                if *sealed {
+                    let session = checkout()?;
+                    executor
+                        .execute_inner(request, Some(&session))
+                        .map_err(|e| fail(e.to_string()))
+                } else {
+                    let mut session = local
+                        .lock()
+                        .map_err(|_| fail("granite streaming session lock poisoned".to_owned()))?;
+                    if session.is_none() {
+                        *session = Some(checkout()?);
+                    }
+                    executor
+                        .execute_inner(request, session.as_ref())
+                        .map_err(|e| fail(e.to_string()))
+                }
             },
         )
     }
@@ -748,6 +762,45 @@ mod tests {
     use crate::models::ggml_asr_executor::GgmlAsrBackendPreference;
     use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeStopReason;
     use crate::{LongFormMode, LongFormOptions};
+
+    #[test]
+    fn streaming_start_does_not_load_granite_model() {
+        use crate::models::ggml_asr_executor::GgmlAsrStreamingExecutor;
+        let resolved_runtime = ResolvedFamilyRuntimeInput::resolve(
+            GgmlAsrBackendPreference::CpuOnly.request_backend_override(),
+            crate::ggml_runtime::AutoGpuPolicy::AllBackends,
+        );
+        let request = crate::models::ggml_asr_executor::GgmlAsrStreamingSessionRequest {
+            execution_services:
+                crate::models::native_execution_services::test_native_execution_services(),
+            decoder_state: crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
+            verified_pack: crate::models::runtime_preflight::verified_pack_from_preflight_for_test(
+                crate::models::runtime_preflight::leaked_tiny_runtime_source_preflight(),
+                crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
+            ),
+            selected_family: builtin_adapter_descriptor(
+                crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
+            ),
+            request_options: Default::default(),
+            configured_diarize: false,
+            backend_preference: GgmlAsrBackendPreference::CpuOnly,
+            resolved_runtime,
+            execution_lane: crate::models::native_execution_services::current_execution_lane_key(
+                resolved_runtime.backend(),
+            ),
+            final_text_processor: None,
+            session_context: crate::NativeAsrSessionContext::new("granite_lazy_start"),
+            session_config: crate::NativeAsrStreamingSessionConfig::new()
+                .with_partial_results(true)
+                .into(),
+        };
+        let result = GraniteSpeechGgmlExecutor::default().start_streaming_session(&request);
+        assert!(
+            result.is_ok(),
+            "starting should not load the intentionally invalid model: {:?}",
+            result.err()
+        );
+    }
 
     #[test]
     fn granite_uses_the_shared_output_and_reuse_sensitive_key() {
