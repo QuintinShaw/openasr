@@ -863,3 +863,16 @@ fn retired_embedder_preference_preserves_config_and_saved_value() {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     assert_eq!(saved["preferences"]["voice_id_embedder"], "wespeaker");
 }
+
+#[test]
+fn unprepared_legacy_retention_keeps_the_custom_models_dir() {
+    let home = tempfile::tempdir().unwrap();
+    let models = home.path().join("elsewhere");
+    let contents = serde_json::json!({
+        "models_dir": models,
+        "preferences": { "history_retention": "never" },
+    });
+    std::fs::write(config_path(home.path()), contents.to_string()).unwrap();
+    let config = load_config(home.path()).unwrap();
+    assert_eq!(models_dir(home.path(), &config), models);
+}

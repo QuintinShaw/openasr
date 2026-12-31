@@ -112,7 +112,14 @@ mod tests {
             include_bytes!("../tests/fixtures/user-data/config-v0.1.6.json"),
         )
         .unwrap();
-        assert!(load_config_document(home).is_err());
+        // Embedders may read before startup preparation, which alone rewrites the file.
+        assert_eq!(
+            load_config_document(home)
+                .unwrap()
+                .preferences
+                .history_retention,
+            HistoryRetentionPolicy::Forever
+        );
         prepare_user_data(home).unwrap();
         let prepared = load_config_document(home).unwrap();
         assert_eq!(

@@ -646,12 +646,6 @@ pub fn load_config_document(
     let Some(mut value) = read_disk_config(home)? else {
         return Ok(OpenAsrConfigDocument::default());
     };
-    if has_legacy_retention(&value) {
-        return Err(ConfigError::InvalidPreference {
-            field: "history_retention",
-            reason: "run startup preparation before reading old preferences".into(),
-        });
-    }
     if let Some(fields) = value.as_object_mut() {
         fields.remove("default_model");
     }
