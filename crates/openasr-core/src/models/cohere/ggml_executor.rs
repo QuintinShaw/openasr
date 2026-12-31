@@ -351,6 +351,37 @@ impl Default for CohereTranscribeGgmlExecutor {
     }
 }
 
+/// The already qualified CPU file owner did not depend on the Linux defaults.
+fn qualified_cpu_file(proof: &GgufRuntimeSourcePreflight) -> bool {
+    use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q8_0};
+    use crate::models::native_execution_services::session::is_sealed_store_source;
+
+    let tier = match proof.metadata().get_string("openasr.model.id") {
+        Some("cohere-transcribe-03-2026") => None,
+        Some(id) => match id.split_once(':') {
+            Some(("cohere-transcribe-03-2026", tag)) => match crate::canonical_quant_tag(tag) {
+                "fp16" => Some(GGML_TYPE_F16),
+                "q8_0" => Some(GGML_TYPE_Q8_0),
+                _ => return false,
+            },
+            _ => return false,
+        },
+        None => return false,
+    };
+    let mut actual = GGML_TYPE_F32;
+    for tensor in proof.tensor_index().tensors() {
+        match tensor.ggml_type {
+            GGML_TYPE_Q8_0 => actual = GGML_TYPE_Q8_0,
+            GGML_TYPE_F16 if actual == GGML_TYPE_F32 => actual = GGML_TYPE_F16,
+            GGML_TYPE_F32 | GGML_TYPE_F16 => (),
+            _ => return false,
+        }
+    }
+    actual != GGML_TYPE_F32
+        && tier.is_none_or(|tier| tier == actual)
+        && is_sealed_store_source(proof.runtime_source())
+}
+
 impl CohereTranscribeGgmlExecutor {
     fn execute_inner(
         &self,
@@ -385,12 +416,16 @@ impl CohereTranscribeGgmlExecutor {
             direct_pack,
             output,
         };
-        let cpu = SessionRequest::cpu_stages(
-            backend,
-            cohere_encoder_graph_config(backend),
-            cohere_decoder_graph_config(backend, false),
-            resolved.reuse_mode(),
-        );
+        let encoder = cohere_encoder_graph_config(backend);
+        let decoder = cohere_decoder_graph_config(backend, false);
+        let cpu = SessionRequest::cpu_stages(backend, encoder, decoder, resolved.reuse_mode())
+            .or_else(|| {
+                let stages = SessionRequest::cpu_file_stages(backend, [encoder, decoder])?;
+                (!streaming
+                    && resolved.reuse_mode() == GgmlDecodeReuseMode::FreshGraph
+                    && qualified_cpu_file(&proof))
+                .then_some(stages)
+            });
         let audio = GgmlAsrPreparedAudioView {
             samples_f32: request
                 .prepared_audio

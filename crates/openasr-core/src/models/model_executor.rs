@@ -323,24 +323,8 @@ where
         I: Send + 'static,
         P: FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
     {
-        let control = &request.execution_context.control;
-        check_cancel::<S::Error>(control)?;
-        let _cancel = arm_cancel(control);
-        let demand = cpu.is_some().then(CpuSessionDemand::preparing);
-        let prepare = prepare()?;
-        let (session, input) = self.checkout_with_scope(
-            &request.verified_pack,
-            request.resolved_runtime,
-            stages,
-            cpu,
-            CpuPermitScope::Session {
-                cpu_lane: request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu,
-            },
-            release_before_decode,
-            Arc::clone(control),
-            prepare,
-        )?;
-        drop(demand);
+        let (session, input) =
+            self.prepare_file(request, stages, cpu, release_before_decode, prepare)?;
         session.run(input, encode, decode)
     }
 
@@ -377,28 +361,46 @@ where
     }
 
     /// A file using one combined runtime keeps its batch CPU permit for the job.
-    pub(crate) fn checkout_file(
+    pub(crate) fn checkout_file<I>(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
         stages: S,
         cpu: Option<[GgmlCpuGraphConfig; 2]>,
-    ) -> Result<ModelSession<S>, S::Error> {
+        prepare: impl FnOnce() -> Result<I, S::Error>,
+    ) -> Result<(ModelSession<S>, I), S::Error> {
+        self.prepare_file(request, stages, cpu, false, || {
+            let input = prepare()?;
+            Ok(|_: &S::ModelData, _: &mut S| Ok(input))
+        })
+    }
+
+    fn prepare_file<I, P>(
+        &self,
+        request: &GgmlAsrExecutionViewRequest<'_>,
+        stages: S,
+        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        release_before_decode: bool,
+        prepare: impl FnOnce() -> Result<P, S::Error>,
+    ) -> Result<(ModelSession<S>, I), S::Error>
+    where
+        P: FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
+    {
         let control = &request.execution_context.control;
         check_cancel::<S::Error>(control)?;
+        let _cancel = arm_cancel(control);
+        let _demand = cpu.is_some().then(CpuSessionDemand::preparing);
         self.checkout_with_scope(
             &request.verified_pack,
             request.resolved_runtime,
             stages,
             cpu,
             CpuPermitScope::Session {
-                cpu_lane: request.resolved_runtime.backend()
-                    == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
+                cpu_lane: request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu,
             },
-            false,
+            release_before_decode,
             Arc::clone(control),
-            |_, _| Ok(()),
+            prepare()?,
         )
-        .map(|(session, ())| session)
     }
 
     pub(super) fn session_key(

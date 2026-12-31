@@ -23,7 +23,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages, SourceBinding};
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
@@ -407,11 +407,7 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
         };
         let resolved = request.resolved_runtime;
         let stages = XasrStages::new(resolved);
-        let cpu = (resolved.backend() == GgmlCpuGraphBackend::Cpu).then_some([stages.config; 2]);
-        let demand = cpu.is_some().then(CpuSessionDemand::preparing);
-        let features =
-            XasrZipformerPreparedRuntime::prepare_features(&request.prepared_audio.samples_f32)
-                .map_err(fail)?;
+        let cpu = SessionRequest::cpu_file_stages(resolved.backend(), [stages.config; 2]);
         let duration = pcm_duration_seconds(&request.prepared_audio.samples_f32);
         let control = Arc::clone(&request.execution_context.control);
         let progress = request
@@ -419,11 +415,13 @@ impl GgmlAsrViewExecutor for XasrZipformerGgmlExecutor {
             .decode_work_progress_observer()
             .cloned();
         let timestamps = request.request_options.word_timestamps;
-        let session = self
+        let (session, features) = self
             .executor
-            .checkout_file(request, stages, cpu)
+            .checkout_file(request, stages, cpu, || {
+                XasrZipformerPreparedRuntime::prepare_features(&request.prepared_audio.samples_f32)
+                    .map_err(XasrError::Runtime)
+            })
             .map_err(|e| fail(e.to_string()))?;
-        drop(demand);
         let output = session
             .run_encoder(move |runtime, _| {
                 let result = runtime

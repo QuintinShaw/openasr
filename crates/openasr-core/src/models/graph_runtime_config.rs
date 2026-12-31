@@ -150,6 +150,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qualified_cpu_files_keep_scheduled_stages_in_process_admission() {
+        use crate::models::native_execution_services::session::SessionRequest;
+        use GgmlCpuGraphBackend::{Cpu, Metal};
+
+        let encoder = GgmlCpuGraphConfig {
+            backend: Cpu,
+            n_threads: Some(2),
+            ..Default::default()
+        };
+        let decoder = GgmlCpuGraphConfig {
+            use_scheduler: true,
+            n_threads: Some(3),
+            ..encoder
+        };
+        let [encoder, decoder] = SessionRequest::cpu_file_stages(Cpu, [encoder, decoder]).unwrap();
+        assert_eq!(encoder.n_threads, Some(2));
+        assert_eq!(decoder.n_threads, Some(3));
+        assert!(decoder.use_scheduler);
+        let metal = GgmlCpuGraphConfig {
+            backend: Metal,
+            ..decoder
+        };
+        assert!(SessionRequest::cpu_file_stages(Cpu, [encoder, metal]).is_none());
+        assert!(SessionRequest::cpu_file_stages(Metal, [metal; 2]).is_none());
+    }
+
+    #[test]
     fn session_requires_two_cpu_stages_and_preserves_request_budgets() {
         use crate::ggml_runtime::GgmlDecodeReuseMode::{FreshGraph, ReusableGraph};
         use crate::models::native_execution_services::session::SessionRequest;

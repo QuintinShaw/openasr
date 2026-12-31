@@ -522,24 +522,33 @@ pub(crate) struct SessionRequest<'a> {
 }
 
 impl SessionRequest<'_> {
-    /// One CPU owner can resize its team between serial stages. A scheduled
-    /// persistent decoder or a different placement needs its own owner.
+    /// A qualified CPU file route participates in process admission regardless of
+    /// platform or operator thread/scheduler settings. Scheduled CPU runners
+    /// also apply the request's thread grant before compute (CPU and BLAS).
+    pub(crate) fn cpu_file_stages(
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        stages: [GgmlCpuGraphConfig; 2],
+    ) -> Option<[GgmlCpuGraphConfig; 2]> {
+        (backend == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
+            && stages.iter().all(|stage| stage.backend == backend))
+        .then_some(stages)
+    }
+
+    /// Eligibility for the default shared CPU owner, not file admission for
+    /// routes that already use a CPU owner independently of these defaults.
     pub(crate) fn cpu_stages(
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
         reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
     ) -> Option<[GgmlCpuGraphConfig; 2]> {
-        use crate::ggml_runtime::{GgmlCpuGraphBackend, GgmlDecodeReuseMode};
-        if backend != GgmlCpuGraphBackend::Cpu
-            || encoder.backend != backend
-            || decoder.backend != backend
-            || (reuse != GgmlDecodeReuseMode::FreshGraph && decoder.use_scheduler)
+        use crate::ggml_runtime::GgmlDecodeReuseMode;
+        if (reuse != GgmlDecodeReuseMode::FreshGraph && decoder.use_scheduler)
             || !crate::models::graph_runtime_config::default_cpu_owners_enabled()
         {
             return None;
         }
-        Some([encoder, decoder])
+        Self::cpu_file_stages(backend, [encoder, decoder])
     }
 }
 

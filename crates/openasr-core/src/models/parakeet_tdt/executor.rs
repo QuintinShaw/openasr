@@ -23,7 +23,7 @@ use crate::models::incremental_streaming_driver::{
 };
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
     acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::parakeet_runtime_memory::{
@@ -586,13 +586,11 @@ impl GgmlAsrViewExecutor for ParakeetTdtGgmlExecutor {
         let resolved = request.resolved_runtime;
         let stages = ParakeetStages::new(request.runtime_source_preflight(), resolved.backend())
             .map_err(&fail)?;
-        let cpu = (resolved.backend() == GgmlCpuGraphBackend::Cpu).then_some([stages.config; 2]);
-        let demand = cpu.is_some().then(CpuSessionDemand::preparing);
-        let session = self
+        let cpu = SessionRequest::cpu_file_stages(resolved.backend(), [stages.config; 2]);
+        let (session, ()) = self
             .executor
-            .checkout_file(request, stages, cpu)
+            .checkout_file(request, stages, cpu, || Ok(()))
             .map_err(|e| fail(e.to_string()))?;
-        drop(demand);
         transcribe(&session, request).map_err(|e| fail(e.to_string()))
     }
 
@@ -875,9 +873,9 @@ mod tests {
         )
         .unwrap();
         let cpu = stages.cpu(resolved_runtime);
-        let held_file = executor
+        let (held_file, ()) = executor
             .executor
-            .checkout_file(&held_request, stages, cpu)
+            .checkout_file(&held_request, stages, cpu, || Ok(()))
             .unwrap();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();

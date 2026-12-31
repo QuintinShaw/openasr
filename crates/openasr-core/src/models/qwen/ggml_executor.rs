@@ -330,15 +330,16 @@ impl Qwen3AsrGgmlExecutor {
         let backend = runtime.backend();
         let resident_cpu = backend == GgmlCpuGraphBackend::Cpu
             && runtime.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph;
-        let cpu = SessionRequest::cpu_stages(
-            backend,
-            qwen_encoder_graph_config(backend),
-            qwen_decoder_graph_config(backend),
-            runtime.reuse_mode(),
-        );
         let preference = request_backend_override();
         let placement = current_execution_placement();
         let preflight = request.runtime_source_preflight();
+        let encoder = qwen_encoder_graph_config(backend);
+        let decoder = qwen_decoder_graph_config(backend);
+        let cpu = if preflight.metadata().get_string("openasr.model.id") == Some("qwen3-asr-0.6b") {
+            SessionRequest::cpu_file_stages(backend, [encoder, decoder])
+        } else {
+            SessionRequest::cpu_stages(backend, encoder, decoder, runtime.reuse_mode())
+        };
         let split_cpu = cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && resident_cpu
             && crate::nn::causal_lm::audio_decoder::cpu_split_weights(
@@ -1620,6 +1621,51 @@ mod tests {
             }
             other => panic!("unexpected error {other:?}"),
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Qwen 0.6B pack and a WAV fixture; run in isolation"]
+    fn qwen_resident_cpu_file_holds_a_permit_during_decode() {
+        use crate::api::backend::WorkProgressObserver;
+        use crate::models::native_execution_services::session::test_active_cpu_file_sessions;
+        use crate::models::native_execution_services::with_test_cpu_candidate;
+
+        let pack = PathBuf::from(std::env::var_os("OPENASR_QWEN_TEST_PACK").expect("Qwen pack"));
+        let clip = PathBuf::from(std::env::var_os("OPENASR_QWEN_TEST_WAV").expect("WAV fixture"));
+        let mut request = qwen_request(pack);
+        request.prepared_audio = GgmlAsrPreparedAudioView::mono_16khz(
+            crate::api::audio_io::load_wav_16khz_mono_f32_v0(clip, "qwen CPU admission", "fixture")
+                .expect("load WAV fixture"),
+        );
+        request.resolved_runtime = request.resolved_runtime.for_serial_cpu_resident_kv();
+        assert_eq!(request.resolved_runtime.backend(), GgmlCpuGraphBackend::Cpu);
+        assert!(qwen_decoder_graph_config(GgmlCpuGraphBackend::Cpu).use_scheduler);
+        plan_qwen_request_decoder_state(&mut request);
+        let observed = Arc::new(AtomicUsize::new(0));
+        request.execution_context = Arc::new(
+            request
+                .execution_context
+                .with_decode_work_progress_observer(WorkProgressObserver::new({
+                    let observed = Arc::clone(&observed);
+                    move |_, _| {
+                        observed.fetch_max(test_active_cpu_file_sessions(), Ordering::Relaxed);
+                    }
+                })),
+        );
+        assert_eq!(test_active_cpu_file_sessions(), 0);
+        let executor = Qwen3AsrGgmlExecutor::default();
+        let result =
+            with_test_cpu_candidate(&request.execution_services, &request.verified_pack, || {
+                executor.execute_view(&request)
+            })
+            .expect("transcribe");
+        assert!(!result.transcription.text.trim().is_empty());
+        assert_eq!(
+            observed.load(Ordering::Relaxed),
+            1,
+            "CPU file permit during decode"
+        );
+        assert_eq!(test_active_cpu_file_sessions(), 0);
     }
 
     #[test]

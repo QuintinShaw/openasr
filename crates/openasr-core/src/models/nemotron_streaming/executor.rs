@@ -22,7 +22,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::ggml_streaming_session::GgmlAsrStreamingTranscriptSession;
 use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
     acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
@@ -245,29 +245,20 @@ impl GgmlAsrViewExecutor for NemotronStreamingGgmlExecutor {
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         check_request(FILE, &request.selected_family, &request.request_options)?;
         let fail = |reason: String| GgmlAsrExecutionError::executor_failed(FILE, ADAPTER, reason);
-        let demand = (request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu)
-            .then(CpuSessionDemand::preparing);
-        #[cfg(test)]
-        tests::on_preparing();
-        let mut stream = Stream::new(request.request_options.language.as_deref()).map_err(fail)?;
-        let samples = request.prepared_audio.samples_f32.to_vec();
+        let backend = request.resolved_runtime.backend();
+        let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
+        let cpu = SessionRequest::cpu_file_stages(backend, [config; 2]);
+        let (session, (mut stream, samples)) = self
+            .executor
+            .checkout_file(request, NemotronStages(backend), cpu, || {
+                #[cfg(test)]
+                tests::on_preparing();
+                let stream = Stream::new(request.request_options.language.as_deref())?;
+                Ok((stream, request.prepared_audio.samples_f32.to_vec()))
+            })
+            .map_err(|error| fail(error.to_string()))?;
         let timestamps = request.request_options.word_timestamps;
         let control = Arc::clone(&request.execution_context.control);
-        let resolved = request.resolved_runtime;
-        let session = self
-            .executor
-            .checkout_file(
-                request,
-                NemotronStages(resolved.backend()),
-                (resolved.backend() == GgmlCpuGraphBackend::Cpu).then(|| {
-                    let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(
-                        resolved.backend(),
-                    );
-                    [config; 2]
-                }),
-            )
-            .map_err(|error| fail(error.to_string()))?;
-        drop(demand);
         let progress = request
             .execution_context
             .decode_work_progress_observer()
