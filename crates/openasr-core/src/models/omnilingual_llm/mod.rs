@@ -10,8 +10,9 @@
 //! Facets that the pack chain does not read are explicit test stubs.
 //! The fixture makes no production language claim: `recognized_languages`
 //! is empty, so `validate_references` must not be called on this registry.
-//! The language prompt, the tokenizer, and the decoder are deferred to a
-//! later production change.
+//! The tokenizer import lives in `tokenizer`; the language prompt, the
+//! decoder, and the production descriptor are deferred to later production
+//! changes.
 
 use crate::arch::{
     DEFAULT_ENCODER_SAFE_CHUNK_SECONDS, OpenAsrArchitectureDescriptor, OpenAsrArchitectureRegistry,
@@ -31,6 +32,7 @@ use crate::models::pack_quant::{QuantizedAxis, TensorQuantizationContract, Tenso
 pub(crate) mod conformance;
 pub(crate) mod encoder_graph;
 pub(crate) mod package_import;
+pub(crate) mod tokenizer;
 
 /// Approved real names for the family. The values are the production names;
 /// the fixture marking comes from the `cfg(test)` compilation of this
