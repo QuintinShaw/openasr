@@ -87,6 +87,8 @@ impl SystemMemoryMaterialization for LoadedModel<NemotronModel> {
 pub(super) struct NemotronStages(GgmlCpuGraphBackend);
 
 impl ModelStages for NemotronStages {
+    const CANCEL_BETWEEN_DEVICE_GRAPHS: bool = true;
+
     type ModelData = NemotronModel;
     type Encoder = Runtime;
     type Decoder = ();

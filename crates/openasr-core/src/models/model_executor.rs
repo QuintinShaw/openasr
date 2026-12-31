@@ -37,6 +37,10 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     type Decoder: 'static;
     type Error: From<SessionError> + Send + 'static;
 
+    /// Set for models that run many short graphs per request. Cancellation is
+    /// then observed between device graphs instead of at every dispatch.
+    const CANCEL_BETWEEN_DEVICE_GRAPHS: bool = false;
+
     /// Narrow the executor's instance limit when this placement duplicates
     /// large device buffers per session.
     fn max_sessions(&self) -> usize {
@@ -240,6 +244,10 @@ fn arm_cancel(
     thread_job_cancel_flag()
         .is_none()
         .then(|| crate::ggml_runtime::InheritedJobCancelGuard::arm(&control.cancel_flag()))
+}
+
+fn cancel_scope<S: ModelStages>() -> Option<crate::ggml_runtime::CancelBetweenDeviceGraphs> {
+    S::CANCEL_BETWEEN_DEVICE_GRAPHS.then(crate::ggml_runtime::CancelBetweenDeviceGraphs::install)
 }
 
 impl<S: ModelStages> ModelExecutor<S>
@@ -704,6 +712,7 @@ impl<S: ModelStages> ModelSession<S> {
         let release_before_decode = self.release_before_decode;
         self.session
             .run(Stage::Encoder, move |state| {
+                let _cancel = cancel_scope::<S>();
                 let encoder = state.encoder.as_mut().expect("checked-out encoder");
                 let result = op(encoder, &state.model.weights);
                 if release_before_decode {
@@ -726,6 +735,7 @@ impl<S: ModelStages> ModelSession<S> {
         let (resolved, stages) = (self.resolved, Arc::clone(&self.stages));
         self.session
             .run(Stage::Decoder, move |state| {
+                let _cancel = cancel_scope::<S>();
                 let model = &state.model;
                 if let Some(decoder) = &mut state.decoder {
                     if let Some(select) = S::output_selector() {

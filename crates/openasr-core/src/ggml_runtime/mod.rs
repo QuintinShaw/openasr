@@ -160,8 +160,9 @@ pub(crate) use graph_lifecycle::{
 #[cfg(test)]
 pub(crate) use job_cancel::thread_job_cancel_flag_data;
 pub(crate) use job_cancel::{
-    InheritedJobCancelGuard, arm_thread_job_cancel_flag, cancel_flag_requested_from_data,
-    disarm_thread_job_cancel_flag_if_current, thread_job_cancel_flag, thread_job_cancel_requested,
+    CancelBetweenDeviceGraphs, InheritedJobCancelGuard, arm_thread_job_cancel_flag,
+    cancel_flag_requested_from_data, disarm_thread_job_cancel_flag_if_current,
+    thread_job_cancel_flag, thread_job_cancel_requested,
 };
 pub(crate) use kv_element::GgmlKvElementType;
 #[cfg(test)]

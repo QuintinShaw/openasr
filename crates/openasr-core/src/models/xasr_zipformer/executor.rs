@@ -228,6 +228,8 @@ impl SystemMemoryMaterialization for LoadedModel<XasrModel> {
 }
 
 impl ModelStages for XasrStages {
+    const CANCEL_BETWEEN_DEVICE_GRAPHS: bool = true;
+
     type ModelData = XasrModel;
     type Encoder = XasrZipformerPreparedRuntime;
     type Decoder = ();

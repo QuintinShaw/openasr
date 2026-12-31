@@ -837,7 +837,12 @@ impl<'a> GgmlCpuGraphBuilder<'a> {
             .lifecycle
             .as_mut()
             .map(GgmlGraphLifecycleState::compute_started);
-        let compute = compute_graph_with_current_job_cancel(self.backend, self.scheduler, graph);
+        let compute = compute_graph_with_current_job_cancel(
+            self.backend,
+            self.scheduler,
+            graph,
+            self.backend_kind.is_gpu_class(),
+        );
         let result = self.finish_compute_result(compute);
         if result.is_ok()
             && self.lifecycle.is_some()
@@ -1271,6 +1276,7 @@ fn compute_graph_with_current_job_cancel(
     backend: NonNull<c_void>,
     scheduler: Option<NonNull<c_void>>,
     graph: NonNull<c_void>,
+    device: bool,
 ) -> Result<c_int, GgmlCpuGraphError> {
     #[cfg(test)]
     if let Some(status) = take_test_graph_compute_status_override() {
@@ -1280,7 +1286,7 @@ fn compute_graph_with_current_job_cancel(
         // instead of a separate later completion signal.
         return Ok(status);
     }
-    let Some(flag) = crate::ggml_runtime::thread_job_cancel_flag() else {
+    let Some(flag) = crate::ggml_runtime::job_cancel::graph_abort_flag(device) else {
         return Ok(unsafe {
             scheduler.map_or_else(
                 || {
