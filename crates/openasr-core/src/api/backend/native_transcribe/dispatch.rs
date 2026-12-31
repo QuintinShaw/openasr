@@ -331,7 +331,7 @@ pub(super) fn run_dispatch_once(
         | crate::arch::OpenAsrDecoderReuse::SerialCpuLlmAndReusableCompact => {
             if resolved_runtime.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu
                 && resolved_runtime.native_gqa_capability().is_validated()
-                && crate::nn::causal_lm::audio_decoder::cpu_split_weights(true, tensor_types())
+                && decoder_reuse.admits_cpu_resident_kv(tensor_types())
             {
                 resolved_runtime.for_serial_cpu_resident_kv()
             } else {

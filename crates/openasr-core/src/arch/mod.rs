@@ -833,8 +833,32 @@ pub(crate) struct OpenAsrTopologyContract {
 pub(crate) enum OpenAsrDecoderReuse {
     #[default]
     ProviderDefault,
+    /// One resident KV graph on CPU for F16 and Q8 packs.
     SerialCpuLlm,
+    /// The same for F16, Q8 and Q4_K packs, plus reusable compact GPU output.
     SerialCpuLlmAndReusableCompact,
+}
+
+impl OpenAsrDecoderReuse {
+    /// Whether a pack with these tensor types may keep one KV graph on CPU.
+    pub(crate) fn admits_cpu_resident_kv(self, tensor_types: impl Iterator<Item = i32>) -> bool {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        let q4 = match self {
+            Self::ProviderDefault => return false,
+            Self::SerialCpuLlm => false,
+            Self::SerialCpuLlmAndReusableCompact => true,
+        };
+        let mut has_weight = false;
+        for tensor_type in tensor_types {
+            match tensor_type {
+                GGML_TYPE_F16 | GGML_TYPE_Q8_0 => has_weight = true,
+                GGML_TYPE_Q4_K if q4 => has_weight = true,
+                GGML_TYPE_F32 => (),
+                _ => return false,
+            }
+        }
+        has_weight
+    }
 }
 
 /// Required strategy and deep runtime optimization facts for one native family.
@@ -3050,6 +3074,34 @@ mod tests {
                 decode_policy.to_string(),
             ),
         ])
+    }
+
+    #[test]
+    fn cpu_resident_kv_admits_each_family_qualified_quants() {
+        use crate::ggml_runtime::{GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0};
+        let registry = OpenAsrArchitectureRegistry::with_builtins();
+        let admits = |architecture, types: &[i32]| {
+            registry
+                .find_by_model_architecture(architecture)
+                .expect("builtin architecture")
+                .optimization_contract
+                .decoder_reuse
+                .admits_cpu_resident_kv(types.iter().copied())
+        };
+        let nano = crate::arch::FUNASR_NANO_GGML_ARCHITECTURE_ID;
+        for weight in [GGML_TYPE_F16, GGML_TYPE_Q8_0] {
+            assert!(admits(
+                QWEN3_ASR_GGML_ARCHITECTURE_ID,
+                &[GGML_TYPE_F32, weight]
+            ));
+            assert!(admits(nano, &[GGML_TYPE_F32, weight]));
+        }
+        assert!(admits(
+            QWEN3_ASR_GGML_ARCHITECTURE_ID,
+            &[GGML_TYPE_Q8_0, GGML_TYPE_Q4_K]
+        ));
+        assert!(!admits(nano, &[GGML_TYPE_Q8_0, GGML_TYPE_Q4_K]));
+        assert!(!admits(QWEN3_ASR_GGML_ARCHITECTURE_ID, &[GGML_TYPE_F32]));
     }
 
     #[test]
