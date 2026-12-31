@@ -18,14 +18,14 @@ use super::{
     QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
     QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
     quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
-    qwen_llm_graph_context_bytes, qwen_llm_stack_config, qwen_llm_uses_resident_kv_graph,
+    qwen_llm_graph_context_bytes, qwen_llm_uses_resident_kv_graph,
     resolve_qwen_family_production_kv_cache_policy,
 };
 use crate::GgmlRuntimeSource;
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlDecodeOutputPlan,
-    GgmlFlashAttentionPrecision, GgmlRopeExtParams, GgmlStaticTensor, GgmlStaticTensorArena,
-    GgufTensorDataReadError, GgufTensorDataReader, ResolvedFamilyRuntimeInput,
+    GgmlFlashAttentionPrecision, GgmlStaticTensor, GgmlStaticTensorArena, GgufTensorDataReadError,
+    GgufTensorDataReader, ResolvedFamilyRuntimeInput,
 };
 use crate::models::tensor_binding::render_shape;
 use crate::nn::decoder::{LlmKvCacheSpec, build_fixed_kv_attention_mask_bits_for_query_rows};

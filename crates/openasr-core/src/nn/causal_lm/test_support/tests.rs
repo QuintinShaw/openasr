@@ -298,48 +298,11 @@ fn resident_prefill_masks_use_absolute_positions_across_chunks_and_tail() {
     for (offset, width) in [(0, 32), (32, 128), (384, 21), (4095, 1)] {
         let positions = (offset..offset + width).collect::<Vec<_>>();
         let mask =
-            build_fixed_kv_attention_mask_bits_for_query_rows(capacity, width, 1, &positions)
-                .unwrap();
+            build_fixed_kv_attention_mask_bits_for_query_rows(capacity, width, &positions).unwrap();
         assert_eq!(mask.len(), capacity * width);
         for (row, position) in mask.chunks_exact(capacity).zip(positions) {
             assert!(row[..=position].iter().all(|&bit| bit == 0));
             assert!(row[position + 1..].iter().all(|&bit| bit == 0xfc00));
-        }
-    }
-}
-
-#[test]
-fn resident_prefill_chunk_preserves_each_sequence_token_span() {
-    const D_MODEL: usize = 2;
-    for n_seq in [2, 3] {
-        for token_count in [1, 255, 256, 257, 513] {
-            let values = (0..n_seq * token_count * D_MODEL)
-                .map(|value| value as f32)
-                .collect::<Vec<_>>();
-            for position_offset in (0..token_count).step_by(256) {
-                let chunk_tokens = (token_count - position_offset).min(256);
-                let actual = LlmWholeDecoderGraphExecutor::sequence_major_prefill_chunk(
-                    &values,
-                    token_count,
-                    n_seq,
-                    D_MODEL,
-                    position_offset,
-                    chunk_tokens,
-                )
-                .expect("valid sequence-major chunk");
-                let expected = (0..n_seq)
-                    .flat_map(|sequence_index| {
-                        let start = (sequence_index * token_count + position_offset) * D_MODEL;
-                        values[start..start + chunk_tokens * D_MODEL]
-                            .iter()
-                            .copied()
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    actual, expected,
-                    "n_seq={n_seq}, token_count={token_count}, offset={position_offset}"
-                );
-            }
         }
     }
 }
@@ -457,33 +420,6 @@ fn even_prefill_chunk_len_trims_odd_multi_token_widths() {
 }
 
 #[test]
-fn qwen_llm_stack_config_never_promotes_multi_sequence_native_gqa() {
-    let dims = LlmDecodeDims {
-        d_model: 8,
-        q_width: 8,
-        k_width: 4,
-        v_width: 4,
-        head_dim: 4,
-        q_heads: 2,
-        kv_heads: 1,
-    };
-    let rope = GgmlRopeExtParams::qwen_neox(4, 8, 1_000_000.0).expect("rope");
-    let config = qwen_llm_stack_config(
-        dims,
-        rope,
-        false,
-        DEFAULT_RMS_NORM_EPSILON,
-        1,
-        2,
-        true,
-        GgmlFlashAttentionPrecision::Default,
-        LlmKvCacheSpec::DEFAULT,
-        false,
-    );
-    assert!(!config.use_native_gqa);
-}
-
-#[test]
 fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
     let config = GgmlCpuGraphConfig::default();
     let mut runner = GgmlCpuGraphRunner::new(config).expect("cpu graph runner should initialize");
@@ -529,7 +465,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
         .new_tensor_2d_f32(2, 1, "synthetic_state")
         .expect("state tensor should allocate");
     graph.set_input(state).expect("state should be input");
-    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state, 1)
+    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state)
         .expect("fused top1 should build");
     graph.set_output(top1).expect("top1 should be output");
     graph
@@ -637,7 +573,7 @@ fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
             .new_tensor_2d_f32(D_MODEL, 1, "synthetic_state")
             .expect("state tensor should allocate");
         graph.set_input(state).expect("state should be input");
-        let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state, 1)
+        let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state)
             .expect("fused top1 should build");
         graph.set_output(top1).expect("top1 should be output");
         graph
@@ -698,7 +634,7 @@ fn fused_logits_top1_rejects_vocab_hidden_output_layout() {
         .new_tensor_2d_f32(2, 1, "synthetic_state")
         .expect("state");
     graph.set_input(state).expect("state input");
-    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state, 1)
+    let top1 = build_fused_logits_top1(&arena, &handles, &mut graph, state)
         .expect("vocab-hidden fused top1 should build");
     graph.set_output(top1).expect("top1 output");
     graph

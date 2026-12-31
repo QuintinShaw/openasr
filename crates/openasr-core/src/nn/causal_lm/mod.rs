@@ -236,7 +236,6 @@ fn qwen_llm_stack_config(
     use_native_gqa: bool,
     rms_norm_epsilon: f32,
     token_count: usize,
-    n_seq: usize,
     use_flash_attention: bool,
     flash_attention_precision: GgmlFlashAttentionPrecision,
     kv_cache_spec: LlmKvCacheSpec,
@@ -251,12 +250,8 @@ fn qwen_llm_stack_config(
         k_width: dims.k_width,
         v_width: dims.v_width,
         token_count,
-        n_seq,
         rms_norm_epsilon,
         rope,
-        // Multi-sequence callers are validated before graph composition. Never
-        // turn native GQA on here: doing so bypasses the typed provider gate and
-        // corrupts output on HIP/RDNA4.
         use_native_gqa,
         use_flash_attention,
         flash_attention_precision,
@@ -389,15 +384,6 @@ impl fmt::Debug for LlmWholeDecoderGraphExecutor {
 }
 
 impl LlmWholeDecoderGraphExecutor {
-    fn require_native_gqa_for_multi_sequence(&self, n_seq: usize) -> Result<(), GgmlCpuGraphError> {
-        if n_seq > 1 && !self.use_native_gqa {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder multi-sequence execution requires a validated native GQA lane",
-            });
-        }
-        Ok(())
-    }
-
     /// Set the host/resident KV element-type policy for this decoder.
     ///
     /// Production constructors already call this once via
@@ -491,7 +477,6 @@ impl LlmWholeDecoderGraphExecutor {
 
     fn reused_graph_matches_input(
         &self,
-        n_seq: usize,
         max_positions: usize,
         input_kind: QwenReusableDecodeInputKind,
     ) -> bool {
@@ -499,7 +484,6 @@ impl LlmWholeDecoderGraphExecutor {
             .as_ref()
             .map(|reuse| {
                 !reuse.is_poisoned()
-                    && reuse.n_seq == n_seq
                     && reuse.max_positions == max_positions
                     && reuse.uses_token_ids()
                         == matches!(input_kind, QwenReusableDecodeInputKind::TokenIds)

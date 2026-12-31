@@ -98,7 +98,6 @@ impl LlmWholeDecoderGraphExecutor {
                 self.use_native_gqa,
                 self.rms_norm_epsilon,
                 queries,
-                1,
                 use_flash,
                 self.flash_attention_precision,
                 slot.spec,
@@ -120,7 +119,7 @@ impl LlmWholeDecoderGraphExecutor {
         let last = last_token_hidden_view(&graph, stack.state, dims.d_model, queries)?;
         let primary = if let Some(head) = head {
             (
-                super::step::build_fused_full_logits(&self.arena, head, &mut graph, last, 1)?,
+                super::step::build_fused_full_logits(&self.arena, head, &mut graph, last)?,
                 head.vocab_size,
             )
         } else {
@@ -139,7 +138,7 @@ impl LlmWholeDecoderGraphExecutor {
         if let Some(mask) = mask {
             let rows: Vec<usize> = (start..end).collect();
             let bits = crate::nn::decoder::build_fixed_kv_attention_mask_bits_for_query_rows(
-                end, queries, 1, &rows,
+                end, queries, &rows,
             )?;
             graph.set_f16_bits_slice(mask, &bits, "causal_llm_mask")?;
         }

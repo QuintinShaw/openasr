@@ -159,7 +159,6 @@ impl LlmWholeDecoderGraphExecutor {
                 audio_positions_in_chunk: audio_positions,
             },
             token_ids.len(),
-            1,
             max_positions,
             rope_theta,
             control,
@@ -298,83 +297,6 @@ impl LlmWholeDecoderGraphExecutor {
         self.stateless_prefill_graph(token_major_hidden, token_count, rope_theta)
     }
 
-    pub(super) fn sequence_major_prefill_chunk(
-        sequence_major_hidden: &[f32],
-        token_count: usize,
-        n_seq: usize,
-        d_model: usize,
-        position_offset: usize,
-        chunk_tokens: usize,
-    ) -> Result<Vec<f32>, GgmlCpuGraphError> {
-        let chunk_end = position_offset.checked_add(chunk_tokens).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder resident prefill chunk position overflow",
-            },
-        )?;
-        if n_seq == 0 || chunk_tokens == 0 || chunk_end > token_count {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder resident prefill chunk span is invalid",
-            });
-        }
-        let per_sequence =
-            token_count
-                .checked_mul(d_model)
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill sequence width overflow",
-                })?;
-        let expected =
-            per_sequence
-                .checked_mul(n_seq)
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill hidden width overflow",
-                })?;
-        if sequence_major_hidden.len() != expected {
-            return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder resident prefill hidden width mismatch",
-            });
-        }
-        let chunk_width =
-            chunk_tokens
-                .checked_mul(d_model)
-                .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill chunk width overflow",
-                })?;
-        let mut chunk = Vec::with_capacity(chunk_width.checked_mul(n_seq).ok_or(
-            GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder resident prefill chunk allocation overflow",
-            },
-        )?);
-        for sequence_index in 0..n_seq {
-            let sequence_start = sequence_index.checked_mul(per_sequence).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill sequence offset overflow",
-                },
-            )?;
-            let token_start = position_offset.checked_mul(d_model).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill token offset overflow",
-                },
-            )?;
-            let start = sequence_start.checked_add(token_start).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill chunk start overflow",
-                },
-            )?;
-            let end =
-                start
-                    .checked_add(chunk_width)
-                    .ok_or(GgmlCpuGraphError::UnsupportedInputs {
-                        reason: "whole-decoder resident prefill chunk end overflow",
-                    })?;
-            chunk.extend_from_slice(sequence_major_hidden.get(start..end).ok_or(
-                GgmlCpuGraphError::UnsupportedInputs {
-                    reason: "whole-decoder resident prefill chunk slice is out of bounds",
-                },
-            )?);
-        }
-        Ok(chunk)
-    }
-
     pub(super) fn with_single_prompt_prefill(mut self) -> Self {
         self.cpu_prefill = CpuPrefill::SinglePrompt;
         self
@@ -391,22 +313,22 @@ impl LlmWholeDecoderGraphExecutor {
 
     pub(crate) fn run_prefill_into_reused_batched(
         &mut self,
-        sequence_major_hidden: &[f32],
+        hidden: &[f32],
         token_count: usize,
         n_seq: usize,
         max_positions: usize,
         rope_theta: f32,
         control: &crate::api::backend::TranscriptionControl,
     ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
-        if token_count == 0 {
+        if n_seq != 1 {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
-                reason: "whole-decoder resident prefill token count must be positive",
+                reason: "whole-decoder resident prefill requires one sequence",
             });
         }
+        self.validate_prefill_inputs(token_count, 0, max_positions, Some(hidden.len()))?;
         self.run_resident_prefill_chunks(
-            QwenResidentPrefillInput::Hidden(sequence_major_hidden),
+            QwenResidentPrefillInput::Hidden(hidden),
             token_count,
-            n_seq,
             max_positions,
             rope_theta,
             control,
@@ -417,7 +339,6 @@ impl LlmWholeDecoderGraphExecutor {
         &mut self,
         input: QwenResidentPrefillInput<'_>,
         token_count: usize,
-        n_seq: usize,
         max_positions: usize,
         rope_theta: f32,
         control: &crate::api::backend::TranscriptionControl,
@@ -431,19 +352,13 @@ impl LlmWholeDecoderGraphExecutor {
             let chunk_tokens = rows.len();
             let position_offset = rows.start;
             let chunk_end = rows.end;
-            let chunk_hidden;
             let chunk_audio_positions;
             let chunk = match &input {
                 QwenResidentPrefillInput::Hidden(hidden) => {
-                    chunk_hidden = Self::sequence_major_prefill_chunk(
-                        hidden,
-                        token_count,
-                        n_seq,
-                        self.dims.d_model,
-                        position_offset,
-                        chunk_tokens,
-                    )?;
-                    QwenResidentPrefillInput::Hidden(&chunk_hidden)
+                    let d_model = self.dims.d_model;
+                    QwenResidentPrefillInput::Hidden(
+                        &hidden[rows.start * d_model..rows.end * d_model],
+                    )
                 }
                 QwenResidentPrefillInput::TokenIds {
                     token_ids,
@@ -488,10 +403,9 @@ impl LlmWholeDecoderGraphExecutor {
                 }
             };
             let is_final_chunk = chunk_end == token_count;
-            let step = self.run_prefill_chunk_into_reused_batched(
+            let step = self.run_prefill_chunk_into_reused(
                 chunk,
                 chunk_tokens,
-                n_seq,
                 position_offset,
                 max_positions,
                 rope_theta,
@@ -516,12 +430,10 @@ impl LlmWholeDecoderGraphExecutor {
     fn validate_prefill_inputs(
         &self,
         token_count: usize,
-        n_seq: usize,
         position_offset: usize,
         kv_span: usize,
         hidden_len: Option<usize>,
-    ) -> Result<(usize, usize), GgmlCpuGraphError> {
-        self.require_native_gqa_for_multi_sequence(n_seq)?;
+    ) -> Result<usize, GgmlCpuGraphError> {
         macro_rules! invalid {
             ($detail:literal) => {
                 GgmlCpuGraphError::UnsupportedInputs {
@@ -532,52 +444,42 @@ impl LlmWholeDecoderGraphExecutor {
         if token_count == 0 {
             return Err(invalid!("token count must be positive"));
         }
-        if n_seq == 0 {
-            return Err(invalid!("n_seq must be positive"));
-        }
         let chunk_end = position_offset
             .checked_add(token_count)
             .ok_or(invalid!("position span overflow"))?;
         if kv_span < chunk_end {
             return Err(invalid!("max-position span is too small"));
         }
-        let output_tokens = token_count
-            .checked_mul(n_seq)
-            .ok_or(invalid!("token/sequence count overflow"))?;
         let expected_hidden = self
             .dims
             .d_model
-            .checked_mul(output_tokens)
+            .checked_mul(token_count)
             .ok_or(invalid!("hidden width overflow"))?;
         if hidden_len.is_some_and(|len| len != expected_hidden) {
             return Err(invalid!("hidden width mismatch"));
         }
-        Ok((output_tokens, expected_hidden))
+        Ok(expected_hidden)
     }
 
     fn prefill_positions(
         token_count: usize,
-        n_seq: usize,
         position_offset: usize,
         resident: bool,
     ) -> Result<(Vec<i32>, Vec<usize>), GgmlCpuGraphError> {
-        // The span and batch product were checked before graph preparation.
         // Cache indices and NeoX positions are the same absolute rows.
-        let mut positions = Vec::with_capacity(token_count * n_seq);
-        let mut mask_rows = Vec::with_capacity(token_count * n_seq);
-        for _ in 0..n_seq {
-            for position in position_offset..position_offset + token_count {
-                mask_rows.push(position);
-                positions.push(i32::try_from(position).map_err(|_| {
-                    GgmlCpuGraphError::UnsupportedInputs {
-                        reason: if resident {
-                            "whole-decoder resident prefill cache index exceeds ggml int boundary"
-                        } else {
-                            "whole-decoder prefill cache index exceeds ggml int boundary"
-                        },
-                    }
-                })?);
-            }
+        let mut positions = Vec::with_capacity(token_count);
+        let mut mask_rows = Vec::with_capacity(token_count);
+        for position in position_offset..position_offset + token_count {
+            mask_rows.push(position);
+            positions.push(i32::try_from(position).map_err(|_| {
+                GgmlCpuGraphError::UnsupportedInputs {
+                    reason: if resident {
+                        "whole-decoder resident prefill cache index exceeds ggml int boundary"
+                    } else {
+                        "whole-decoder prefill cache index exceeds ggml int boundary"
+                    },
+                }
+            })?);
         }
         Ok((positions, mask_rows))
     }
@@ -596,13 +498,13 @@ impl LlmWholeDecoderGraphExecutor {
 
     fn prefill_position_inputs<'a>(
         graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
-        [token_count, n_seq, kv_span]: [usize; 3],
+        [token_count, kv_span]: [usize; 2],
         [rows, positions, mask]: [&'static str; 3],
     ) -> Result<[GgmlCpuTensor<'a>; 3], GgmlCpuGraphError> {
         Ok([
-            graph.new_tensor_4d_i32(token_count, 1, n_seq, 1, rows)?,
-            graph.new_tensor_1d_i32(token_count * n_seq, positions)?,
-            graph.new_tensor_4d_f16(kv_span, token_count, 1, n_seq, mask)?,
+            graph.new_tensor_4d_i32(token_count, 1, 1, 1, rows)?,
+            graph.new_tensor_1d_i32(token_count, positions)?,
+            graph.new_tensor_4d_f16(kv_span, token_count, 1, 1, mask)?,
         ])
     }
 
@@ -612,24 +514,19 @@ impl LlmWholeDecoderGraphExecutor {
         [rows, rope, mask]: [&'static str; 3],
         positions: &[i32],
         mask_rows: &[usize],
-        [token_count, n_seq, kv_span]: [usize; 3],
+        [token_count, kv_span]: [usize; 2],
     ) -> Result<(), GgmlCpuGraphError> {
         graph.set_i32_slice(row_tensor, positions, rows)?;
         graph.set_i32_slice(position_tensor, positions, rope)?;
-        let mask_bits = build_fixed_kv_attention_mask_bits_for_query_rows(
-            kv_span,
-            token_count,
-            n_seq,
-            mask_rows,
-        )?;
+        let mask_bits =
+            build_fixed_kv_attention_mask_bits_for_query_rows(kv_span, token_count, mask_rows)?;
         graph.set_f16_bits_slice(attention_mask, &mask_bits, mask)
     }
 
-    fn run_prefill_chunk_into_reused_batched(
+    fn run_prefill_chunk_into_reused(
         &mut self,
         input: QwenResidentPrefillInput<'_>,
         token_count: usize,
-        n_seq: usize,
         position_offset: usize,
         max_positions: usize,
         rope_theta: f32,
@@ -640,13 +537,7 @@ impl LlmWholeDecoderGraphExecutor {
             QwenResidentPrefillInput::Hidden(hidden) => Some(hidden.len()),
             QwenResidentPrefillInput::TokenIds { .. } => None,
         };
-        let (output_tokens, _) = self.validate_prefill_inputs(
-            token_count,
-            n_seq,
-            position_offset,
-            max_positions,
-            hidden_len,
-        )?;
+        self.validate_prefill_inputs(token_count, position_offset, max_positions, hidden_len)?;
         // Prefill writes the arena through its own graph. Prepare the decode
         // input the caller will actually submit, rather than rebuilding a
         // hidden-input graph before each token-ID prompt and discarding it
@@ -658,7 +549,7 @@ impl LlmWholeDecoderGraphExecutor {
                 audio_rows,
                 audio_positions_in_chunk,
             } => {
-                if n_seq != 1 || token_ids.len() != token_count {
+                if token_ids.len() != token_count {
                     return Err(GgmlCpuGraphError::UnsupportedInputs {
                         reason: "whole-decoder token prefill requires one token-id row per token",
                     });
@@ -706,9 +597,9 @@ impl LlmWholeDecoderGraphExecutor {
         {
             self.reuse = None;
         }
-        let reset = position_offset == 0 && self.reuse.is_some() && n_seq == 1;
-        if !self.reused_graph_matches_input(n_seq, max_positions, input_kind) {
-            self.rebuild_reused_batched_graph(n_seq, max_positions, rope_theta, input_kind)?;
+        let reset = position_offset == 0 && self.reuse.is_some();
+        if !self.reused_graph_matches_input(max_positions, input_kind) {
+            self.rebuild_reused_graph(max_positions, rope_theta, input_kind)?;
         }
         if reset {
             // A shorter follow-up request must not inherit even masked values
@@ -721,8 +612,7 @@ impl LlmWholeDecoderGraphExecutor {
         }
         let use_flash_attention = self.llm_prefill_uses_flash_attention(token_count, max_positions);
 
-        let (positions, mask_rows) =
-            Self::prefill_positions(token_count, n_seq, position_offset, true)?;
+        let (positions, mask_rows) = Self::prefill_positions(token_count, position_offset, true)?;
 
         let mut reuse = self
             .reuse
@@ -741,7 +631,7 @@ impl LlmWholeDecoderGraphExecutor {
                 QwenResidentPrefillInput::Hidden(hidden) => {
                     let hidden_tensor = graph.new_tensor_2d_f32(
                         dims.d_model,
-                        output_tokens,
+                        token_count,
                         "qwen_llm_prefill_resident_hidden",
                     )?;
                     graph.set_input(hidden_tensor)?;
@@ -810,7 +700,7 @@ impl LlmWholeDecoderGraphExecutor {
                     }
                 }
             };
-            let shape = [token_count, n_seq, max_positions];
+            let shape = [token_count, max_positions];
             let position_inputs =
                 Self::prefill_position_inputs(&mut graph, shape, Self::RESIDENT_PREFILL_NAMES)?;
             let [row_indices_tensor, positions_tensor, attention_mask] = position_inputs;
@@ -827,7 +717,6 @@ impl LlmWholeDecoderGraphExecutor {
                     self.use_native_gqa,
                     self.rms_norm_epsilon,
                     token_count,
-                    n_seq,
                     use_flash_attention,
                     self.flash_attention_precision,
                     self.kv_cache_spec,
@@ -847,7 +736,7 @@ impl LlmWholeDecoderGraphExecutor {
                 |_step, source| source,
             )?;
             let state = stack.state;
-            let (output_state, output_len) = if materialize_last_hidden && n_seq == 1 {
+            let (output_state, output_len) = if materialize_last_hidden {
                 let final_hidden_offset = token_count
                     .checked_sub(1)
                     .and_then(|position| position.checked_mul(dims.d_model))
@@ -944,15 +833,15 @@ impl LlmWholeDecoderGraphExecutor {
         rope_theta: f32,
     ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
-        let (_, expected_hidden) =
-            self.validate_prefill_inputs(token_count, 1, 0, token_count, Some(hidden.len()))?;
-        let (positions, mask_rows) = Self::prefill_positions(token_count, 1, 0, false)?;
+        let expected_hidden =
+            self.validate_prefill_inputs(token_count, 0, token_count, Some(hidden.len()))?;
+        let (positions, mask_rows) = Self::prefill_positions(token_count, 0, false)?;
         let rope = GgmlRopeExtParams::qwen_neox(dims.head_dim, token_count, rope_theta)?;
         let use_flash = self.llm_prefill_uses_flash_attention(token_count, token_count);
         let mut graph = self.runner.start_graph();
         let input =
             graph.new_tensor_2d_f32(dims.d_model, token_count, "qwen_llm_prefill_hidden")?;
-        let shape = [token_count, 1, token_count];
+        let shape = [token_count, token_count];
         let position_inputs =
             Self::prefill_position_inputs(&mut graph, shape, Self::HOST_PREFILL_NAMES)?;
         let [row_indices, rope_positions, attention_mask] = position_inputs;
@@ -968,7 +857,6 @@ impl LlmWholeDecoderGraphExecutor {
                 self.use_native_gqa,
                 self.rms_norm_epsilon,
                 token_count,
-                1,
                 use_flash,
                 self.flash_attention_precision,
                 self.kv_cache_spec,
