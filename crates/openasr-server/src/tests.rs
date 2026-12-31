@@ -443,7 +443,7 @@ fn catalog_local_override_takes_precedence_over_catalog_url() {
 }
 
 #[test]
-fn startup_migration_precedes_server_default_resolution() {
+fn startup_ignores_retired_model_layout_and_keeps_files() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     assert!(env::var_os("OPENASR_MODELS_DIR").is_none());
@@ -468,12 +468,12 @@ fn startup_migration_precedes_server_default_resolution() {
     assert!(pack.path.exists());
 
     let startup = ServerStartup::prepare_at(home.to_path_buf()).unwrap();
-    let installed = openasr_core::default_selection::resolve_with_catalog(startup.home(), None)
-        .unwrap()
-        .into_installed_pack()
-        .unwrap();
-    assert_eq!(installed.sha256, pack.sha256);
-    assert!(!pack.path.exists());
+    assert!(matches!(
+        openasr_core::default_selection::resolve_with_catalog(startup.home(), None).unwrap(),
+        openasr_core::default_selection::DefaultModelResolution::Unset
+    ));
+    assert!(pack.path.exists());
+    assert!(legacy.join("installed.json").is_file());
 }
 
 fn write_valid_installed_pack_for_test(
@@ -2156,10 +2156,10 @@ fn record_file_transcription_history_round_trips_structured_metadata() {
         ..Default::default()
     };
 
+    openasr_core::prepare_user_data(temp.path()).unwrap();
     record_file_transcription_history(&distribution, &request, &transcription, ResponseFormat::Vtt)
         .unwrap();
 
-    openasr_core::prepare_user_data(temp.path()).unwrap();
     let store = DaemonHistoryStore::open(temp.path());
     let entries = store.list().unwrap();
     assert_eq!(entries.len(), 1);

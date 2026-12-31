@@ -147,7 +147,7 @@ fn run_provider(
         ));
     }
 
-    crate::migrate_model_store_once();
+    crate::prepare_cli_user_data(false)?;
     let pulse = driver_watchdog(as_json, matches!(command, BackendCommand::Install { .. }));
     let refresh = matches!(command, BackendCommand::Plan { refresh: true, .. });
     anyhow::ensure!(

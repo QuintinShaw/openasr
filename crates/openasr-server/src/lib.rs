@@ -320,20 +320,9 @@ impl ServerStartup {
     }
 
     fn prepare_at(home: PathBuf) -> anyhow::Result<Self> {
-        for warning in openasr_core::prepare_user_data(&home)? {
+        let prepared = openasr_core::prepare_user_data(&home)?;
+        for warning in prepared.warnings.into_iter().chain(prepared.legacy_notices) {
             eprintln!("openasr-server: {warning}");
-        }
-        match openasr_core::migrate_model_store_at_startup(&home) {
-            Ok(report) => {
-                for failure in report.failures {
-                    eprintln!(
-                        "openasr-server: model store migration deferred for '{}': {}",
-                        failure.path.display(),
-                        failure.reason
-                    );
-                }
-            }
-            Err(error) => eprintln!("openasr-server: model store migration deferred: {error}"),
         }
         Ok(Self { home })
     }
@@ -401,7 +390,11 @@ async fn serve_inner(
     );
     let home = match startup {
         Some(prepared) => prepared.home,
-        None => ServerStartup::prepare()?.home,
+        None => {
+            tokio::task::spawn_blocking(ServerStartup::prepare)
+                .await??
+                .home
+        }
     };
     let stage_started = Instant::now();
     let listener = TcpListener::bind(addr).await?;

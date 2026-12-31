@@ -1,6 +1,6 @@
 //! Reclamation and accounting for the content-addressed model store.
 //!
-//! The store has three writers (install, resumed download, legacy migration) and
+//! The store has three writers (install and resumed download) and
 //! until now no reader ever removed anything, so every interrupted or superseded
 //! write stayed on disk forever. This module is the single exit.
 //!
@@ -511,40 +511,43 @@ fn remove_staging_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Bytes still held by unmigrated `<models>/<model>/<quant>/` trees.
+/// Retired installation records are recognized for diagnostics, never for
+/// model resolution or removal.
+pub(crate) fn legacy_install_dirs(root: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    crate::pull::reject_symlink(root)
+        .ok()
+        .and_then(|()| fs::read_dir(root).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|t| t.is_dir())
+                && !matches!(
+                    entry.file_name().to_str(),
+                    Some("objects" | "refs" | STAGING_DIR_NAME | "locks")
+                )
+        })
+        .filter_map(|entry| fs::read_dir(entry.path()).ok())
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|t| t.is_dir())
+                && fs::symlink_metadata(entry.path().join("installed.json"))
+                    .is_ok_and(|m| m.is_file())
+        })
+}
+
 fn legacy_copy_totals(root: &Path) -> (u64, usize) {
-    let mut bytes = 0;
+    let mut bytes = 0_u64;
     let mut count = 0;
-    let Ok(model_dirs) = fs::read_dir(root) else {
-        return (bytes, count);
-    };
-    for model_dir in model_dirs.flatten() {
-        if matches!(
-            model_dir.file_name().to_str(),
-            Some("objects" | "refs" | STAGING_DIR_NAME | "locks")
-        ) {
-            continue;
-        }
-        let Ok(quant_dirs) = fs::read_dir(model_dir.path()) else {
-            continue;
-        };
-        for quant_dir in quant_dirs.flatten() {
-            if !quant_dir.path().join("installed.json").is_file() {
-                continue;
-            }
-            count += 1;
-            if let Ok(entries) = fs::read_dir(quant_dir.path()) {
-                for entry in entries.flatten() {
-                    bytes += entry
-                        .metadata()
-                        .map(|metadata| {
-                            if metadata.is_file() {
-                                metadata.len()
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
+    for dir in legacy_install_dirs(root) {
+        count += 1;
+        if let Ok(entries) = fs::read_dir(dir.path()) {
+            for entry in entries.flatten() {
+                if let Ok(metadata) = fs::symlink_metadata(entry.path())
+                    && metadata.is_file()
+                {
+                    bytes = bytes.saturating_add(metadata.len());
                 }
             }
         }

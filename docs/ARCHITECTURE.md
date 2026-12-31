@@ -40,6 +40,32 @@ Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [arch
 - Weight accounting deduplicates only handles proven to share the same mapping. Equal content IDs alone do not let two independent mappings or device allocations share a charge.
 - Backend plugin schema 4 retains `ggml_revision` in the descriptor for older readers. ABI compatibility uses the compiled `ggml_host_surface_sha256`; the revision is provenance, not the compatibility key.
 
+### User-data startup
+
+CLI and daemon startups prepare the Core home before using home-backed stores.
+Rust embedders that open those stores must call `openasr_core::prepare_user_data`
+first on a blocking thread and surface its warnings. Show legacy-artifact
+notices on service startup or inventory/diagnostics, not on each command. A plain server router constructor does not
+prepare a home; `ServerStartup` does so for the daemon. Explicit pack-only
+interfaces continue to verify their pack without preparing unrelated stores.
+
+`default-selection.json` V2 is the only default-model authority. An older
+selection without V2 is reset once, without deleting the old files. The public
+config field is derived from V2, not written back to disk. Valid settings and
+content-addressed model refs stay in place, including an alternate model root.
+Pre-CAS installations are reported for re-download, not moved or deleted.
+
+Daemon history upgrades in a SQLite transaction, including the published JSON
+index/text format, and reports conflicting IDs or malformed rows without
+replacing their source data. The old `never` retention value becomes `forever`;
+startup itself does not prune history. Current Voice ID databases are kept.
+A legacy `voiceprints.json` stays untouched and prompts re-enrollment.
+Unavailable history or Voice ID does not stop startup; their operations still
+reject unsupported versions without writing the store. Config and selection
+errors stop preparation. A malformed stored history timeline is unavailable for
+reading or editing, but does not hide the transcript or its list entry. Downgrade using a separate home or a pre-upgrade copy. Incompatible GPU
+selectors do not activate plugins; trust state and dedicated archives are not reset.
+
 ## 3. Graph execution
 
 The frontend converts audio into features. Families compose [shared neural blocks](../crates/openasr-core/src/nn/) for attention, convolution, normalization and feed-forward layers. The ggml runtime schedules the graph on the selected device. Shared decode drivers turn its outputs into tokens and handle cancellation. A failed stage returns a typed error, never a fabricated transcript or an implicit remote retry.

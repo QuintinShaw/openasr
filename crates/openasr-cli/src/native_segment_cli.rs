@@ -947,7 +947,7 @@ pub(super) async fn serve(
     security: ServeSecurityOptions,
     parent_shutdown: Option<parent_watchdog::ParentShutdown>,
 ) -> Result<()> {
-    let startup = openasr_server::ServerStartup::prepare()?;
+    let startup = tokio::task::spawn_blocking(openasr_server::ServerStartup::prepare).await??;
     let home = startup.home().to_path_buf();
     // Read the config document once: `config` and `idle_unload` (used below
     // for `idle_unload_after`) both live on it, so reading it a second time
@@ -2421,6 +2421,12 @@ mod tests {
                 source: None,
             };
             std::fs::write(reference, serde_json::to_vec(&pack).unwrap()).unwrap();
+            openasr_core::default_selection::persist(
+                home,
+                &pack,
+                openasr_core::QuantPreference::Auto,
+            )
+            .unwrap();
 
             let resolved =
                 resolve_serve_model_source(None, BackendKind::Native, None, false, &config)

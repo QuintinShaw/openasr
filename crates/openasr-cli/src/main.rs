@@ -177,14 +177,10 @@ async fn main() {
     }
 }
 
-/// Whether this command resolves, lists, or writes installed model packs.
-///
-/// Only these need the store converted first. Keeping the list explicit avoids
-/// paying a directory scan (and, on a first upgrade, a full verification pass)
-/// in commands like `config` or the manifest-signing helpers that never look at
-/// installed models. `serve` prepares its store via `ServerStartup` before
-/// resolving its launch pack, just once for the CLI and server combined.
-fn command_needs_cli_store_migration(command: &Command) -> bool {
+/// Home-backed commands prepare once. `serve` does this in ServerStartup
+/// before launch-pack resolution; explicit corrupt-selection recovery has its
+/// own version guard and must not be blocked by the normal startup check.
+fn command_needs_user_data(command: &Command) -> bool {
     matches!(
         command,
         Command::List { .. }
@@ -202,51 +198,13 @@ fn command_needs_cli_store_migration(command: &Command) -> bool {
     )
 }
 
-/// Convert a pre-content-store model directory once, before any command reads
-/// it.
-///
-/// The store has exactly one readable layout, so this is what makes an upgrading
-/// user's packs visible at all. It is idempotent and costs a directory scan once
-/// converted, so running it ahead of every command is cheaper than teaching each
-/// command that touches models to remember.
-///
-/// Never fatal. A record that cannot be converted keeps its bytes on disk
-/// untouched; the only consequence is that it is not listed, and staying silent
-/// about that is what would make it look like data loss.
-fn migrate_model_store_once() {
-    let Ok(home) = openasr_home() else {
-        return;
-    };
-    let report = match openasr_core::migrate_model_store_at_startup(&home) {
-        Ok(report) => report,
-        Err(error) => {
-            eprintln!("warning: could not convert the model store: {error}");
-            return;
-        }
-    };
-    if !report.migrated.is_empty() {
-        eprintln!(
-            "Converted {} model pack(s) to content-addressed storage.",
-            report.migrated.len()
-        );
-    }
-    if report.reclaimed_bytes > 0 {
-        eprintln!(
-            "Reclaimed {} bytes of superseded model copies.",
-            report.reclaimed_bytes
-        );
-    }
-    for failure in &report.failures {
-        eprintln!(
-            "warning: model store migration deferred for '{}': {}",
-            failure.path.display(),
-            failure.reason
-        );
-    }
-}
-
-fn prepare_cli_user_data() -> Result<()> {
-    for warning in openasr_core::prepare_user_data(&openasr_home()?)? {
+fn prepare_cli_user_data(show_legacy_notices: bool) -> Result<()> {
+    let prepared = openasr_core::prepare_user_data(&openasr_home()?)?;
+    let notices = show_legacy_notices
+        .then_some(prepared.legacy_notices)
+        .into_iter()
+        .flatten();
+    for warning in prepared.warnings.into_iter().chain(notices) {
         eprintln!("openasr: {warning}");
     }
     Ok(())
@@ -380,7 +338,7 @@ async fn run() -> Result<()> {
                 cli_args::BackendPluginCommand::DescribeProvider { .. }
                     | cli_args::BackendPluginCommand::PrepareProvider { .. }
             ) {
-                migrate_model_store_once();
+                tokio::task::spawn_blocking(|| prepare_cli_user_data(false)).await??;
             }
             // Backend-pack installation uses the blocking catalog/download
             // client by design: the same implementation is shared with the
@@ -399,7 +357,7 @@ async fn run() -> Result<()> {
         }
         command => command,
     };
-    if command_needs_cli_store_migration(&command)
+    if command_needs_user_data(&command)
         || matches!(
             command,
             Command::Config {
@@ -410,7 +368,8 @@ async fn run() -> Result<()> {
             }
         )
     {
-        prepare_cli_user_data()?;
+        let show_legacy = matches!(command, Command::List { .. } | Command::Doctor);
+        tokio::task::spawn_blocking(move || prepare_cli_user_data(show_legacy)).await??;
     }
     let native_execution_services = Arc::new(
         NativeExecutionServices::for_local_process()
@@ -425,9 +384,6 @@ async fn run() -> Result<()> {
     // own error to the terminal that invoked them.
     if matches!(command, Command::Serve { .. }) {
         panic_hook::install();
-    }
-    if command_needs_cli_store_migration(&command) {
-        migrate_model_store_once();
     }
     match command {
         Command::Archive(_) | Command::Skill { .. } => {
@@ -897,15 +853,11 @@ fn config_command(command: ConfigCommand) -> Result<()> {
     if matches!(&command, ConfigCommand::RecoverDefault) {
         let outcome = openasr_core::default_selection::recover_corrupt_v2_detailed(&home)
             .context("Could not recover the corrupt V2 default selection")?;
-        match outcome {
-            openasr_core::default_selection::DefaultSelectionRecoveryOutcome::Committed {
-                record,
-                ..
-            } => println!(
-                "Recovered default selection to {:?} (generation {}).",
-                record.status, record.selection_generation
-            ),
-        }
+        let record = outcome.into_record();
+        println!(
+            "Recovered default selection to {:?} (generation {}).",
+            record.status, record.selection_generation
+        );
         return Ok(());
     }
     let mut config = load_config(&home)?;
@@ -1239,7 +1191,14 @@ fn print_quant_preference_doctor(
     let Ok(document) = openasr_core::load_config_document(home) else {
         return;
     };
-    let preference = &document.preferences.quant_preference;
+    let selection = openasr_core::default_selection::read_active_model_selection_v2(home)
+        .ok()
+        .flatten();
+    let preference = selection
+        .as_ref()
+        .map_or(&document.preferences.quant_preference, |record| {
+            &record.quant_preference
+        });
     let preference_label = match preference {
         openasr_core::QuantPreference::Auto => "auto".to_string(),
         openasr_core::QuantPreference::Pinned { quant } => format!("pinned ({quant})"),
@@ -2046,18 +2005,13 @@ mod tests {
     }
 
     #[test]
-    fn resolves_default_transcribe_model_from_config() {
+    fn resolves_default_transcribe_model_from_v2() {
         let cards = vec![
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-small".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-small");
         let card = resolve_transcribe_model(&cards, None, home.path()).unwrap();
 
         assert_eq!(card.id, "whisper-small");
@@ -2110,11 +2064,13 @@ mod tests {
         let source = |s| openasr_core::DownloadSourcePref::parse_env_value(s).unwrap();
         for saved in [false, true] {
             let config = OpenAsrConfig {
-                default_model: saved.then(|| "whisper-tiny".to_string()),
                 download_source: source(if saved { "hf" } else { "auto" }),
                 ..OpenAsrConfig::default()
             };
             save_config(home, &config).unwrap();
+            if saved {
+                openasr_core::testing::write_uninstalled_selection_fixture(home, "whisper-tiny");
+            }
             let snapshot = || {
                 ["config.json", "default.json", "default-selection.json"]
                     .map(|name| std::fs::read(home.join(name)).map_err(|err| err.kind()))
@@ -2201,13 +2157,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-small".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-small");
         let card =
             resolve_transcribe_model(&cards, Some("whisper-large-v3-turbo"), home.path()).unwrap();
 
@@ -2220,13 +2171,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-tiny".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-tiny");
         let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
         assert!(error.to_string().contains("Unknown model: whisper-tiny"));
     }
@@ -2237,13 +2183,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("whisper-tiny.en".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "whisper-tiny.en");
         let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
         assert!(error.to_string().contains("Unknown model: whisper-tiny.en"));
     }
@@ -2259,12 +2200,9 @@ mod tests {
             "unknown-family:q5",
             "unknown-family:onnx",
         ] {
-            let config = OpenAsrConfig {
-                default_model: Some(alias.to_string()),
-                ..OpenAsrConfig::default()
-            };
             let home = tempfile::tempdir().unwrap();
-            save_config(home.path(), &config).unwrap();
+            let model = alias.split_once(':').unwrap().0;
+            openasr_core::testing::write_uninstalled_selection_fixture(home.path(), model);
             let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
             assert!(error.to_string().contains("Unknown model"), "{alias}");
         }
@@ -2276,13 +2214,8 @@ mod tests {
             test_card("whisper-small"),
             test_card("whisper-large-v3-turbo"),
         ];
-        let config = OpenAsrConfig {
-            default_model: Some("not-a-model".to_string()),
-            ..OpenAsrConfig::default()
-        };
-
         let home = tempfile::tempdir().unwrap();
-        save_config(home.path(), &config).unwrap();
+        openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "not-a-model");
         let error = resolve_transcribe_model(&cards, None, home.path()).unwrap_err();
         assert!(error.to_string().contains("Unknown model: not-a-model"));
     }

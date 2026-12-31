@@ -561,9 +561,9 @@ fn startup_preserves_old_files_and_reports_reset_only_once() {
     fs::write(&pointer, b"old pointer").unwrap();
     let config = fs::read(config_path(home)).unwrap();
     assert_eq!(resolve(home, None).unwrap(), DefaultModelResolution::Unset);
-    assert_eq!(crate::prepare_user_data(home).unwrap().len(), 1);
+    assert_eq!(crate::prepare_user_data(home).unwrap().warnings.len(), 1);
     let selection = fs::read(default_selection_v2_path(home)).unwrap();
-    assert!(crate::prepare_user_data(home).unwrap().is_empty());
+    assert!(crate::prepare_user_data(home).unwrap().warnings.is_empty());
     assert_eq!(
         fs::read(default_selection_v2_path(home)).unwrap(),
         selection

@@ -88,16 +88,15 @@ fn voice_id_capability_probe_sees_a_content_addressed_embedder_pack() {
          meeting as 11-17 speakers"
     );
 
-    // A legacy install of the same pack must keep working too, so an upgrading
-    // home does not lose the capability between install and migration.
+    // A loose copy in the retired layout must not be discovered as installed.
     let legacy_home = tempfile::tempdir().unwrap();
     let legacy_dir = legacy_home.path().join("models/redimnet2-b6-cn/fp16");
     fs::create_dir_all(&legacy_dir).unwrap();
     fs::write(legacy_dir.join("redimnet2-b6-cn-fp16.oasr"), b"GGUF-legacy").unwrap();
     unsafe { std::env::set_var("OPENASR_HOME", legacy_home.path()) };
     assert!(
-        openasr_core::diarize::vad_diarization_available(),
-        "the legacy layout must stay discoverable until migration has run"
+        !openasr_core::diarize::vad_diarization_available(),
+        "the legacy layout is not an installation source"
     );
 
     unsafe { std::env::remove_var("OPENASR_HOME") };

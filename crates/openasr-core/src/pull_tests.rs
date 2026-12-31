@@ -2218,15 +2218,15 @@ fn pull_rejects_path_traversal_target_before_downloading() {
 
 #[cfg(unix)]
 #[test]
-fn pull_rejects_symlinked_model_storage_dir_before_downloading() {
+fn pull_rejects_symlinked_model_ref_dir_before_downloading() {
     let bytes = tiny_pack_bytes();
     let resolved = resolved_for(&bytes);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let outside = temp.path().join("outside");
-    fs::create_dir_all(home.join("models")).unwrap();
+    fs::create_dir_all(home.join("models/refs")).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    symlink(&outside, home.join("models").join("moonshine-tiny")).unwrap();
+    symlink(&outside, home.join("models/refs/moonshine-tiny")).unwrap();
     let mut client = FakeClient::default();
 
     let error = pull_model_pack_with_client(
@@ -2245,16 +2245,16 @@ fn pull_rejects_symlinked_model_storage_dir_before_downloading() {
 
 #[cfg(unix)]
 #[test]
-fn pull_rejects_symlinked_quant_storage_dir_before_downloading() {
+fn pull_rejects_symlinked_object_dir_before_downloading() {
     let bytes = tiny_pack_bytes();
     let resolved = resolved_for(&bytes);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
-    let model_dir = home.join("models").join("moonshine-tiny");
+    let object_dir = home.join("models/objects/sha256");
     let outside = temp.path().join("outside");
-    fs::create_dir_all(&model_dir).unwrap();
+    fs::create_dir_all(&object_dir).unwrap();
     fs::create_dir_all(&outside).unwrap();
-    symlink(&outside, model_dir.join("q8_0")).unwrap();
+    symlink(&outside, object_dir.join(&resolved.sha256)).unwrap();
     let mut client = FakeClient::default();
 
     let error = pull_model_pack_with_client(
@@ -2932,7 +2932,7 @@ fn remove_model_pack_deletes_installed_quant() {
 }
 
 #[test]
-fn remove_model_pack_deletes_empty_model_dir() {
+fn remove_model_pack_deletes_empty_ref_dir() {
     let bytes = tiny_pack_bytes();
     let resolved = resolved_for(&bytes);
     let temp = tempfile::tempdir().unwrap();
@@ -2948,7 +2948,7 @@ fn remove_model_pack_deletes_empty_model_dir() {
         |_| {},
     )
     .unwrap();
-    let model_dir = temp.path().join("models").join(&installed.model_id);
+    let model_dir = temp.path().join("models/refs").join(&installed.model_id);
     assert!(
         model_dir.exists(),
         "fixture setup: model dir must exist before removal"
@@ -2958,9 +2958,7 @@ fn remove_model_pack_deletes_empty_model_dir() {
         .unwrap()
         .unwrap();
 
-    // Removing the only installed quant must also clean up the now-empty
-    // <models>/<model_id>/ directory, not just the <quant>/ subdirectory --
-    // otherwise uninstall leaves a stale empty `models/<id>/` behind.
+    // Only the empty CAS ref directory is removed.
     assert!(
         !model_dir.exists(),
         "empty model dir must be removed once its last quant is uninstalled"
@@ -2973,7 +2971,7 @@ fn remove_model_pack_keeps_model_dir_when_sibling_quant_remains() {
     let resolved = resolved_for(&bytes);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
-    let model_dir = home.join("models").join("moonshine-tiny");
+    let legacy_model_dir = home.join("models/moonshine-tiny");
 
     let mut client = FakeClient::with_responses(vec![ResponseSpec {
         status: 200,
@@ -3027,7 +3025,7 @@ fn remove_model_pack_keeps_model_dir_when_sibling_quant_remains() {
         "shared content must survive while another ref names it"
     );
     assert!(
-        !model_dir.exists(),
+        !legacy_model_dir.exists(),
         "no legacy per-quant tree is created by an install"
     );
     let remaining = list_installed_packs(home).unwrap();
@@ -5980,56 +5978,36 @@ fn download_client_does_not_kill_a_slow_but_steadily_progressing_transfer() {
 // successfully replace.
 // ---------------------------------------------------------------------------
 
-/// Write a complete legacy install at `<models>/<model>/<quant>/`.
-///
-/// `recorded_sha` lets a test plant the stale digest a real upgrading store can
-/// carry, so migration is forced to prove it recomputes rather than trusts it.
-fn write_legacy_install(
-    home: &Path,
-    models_root_dir: &Path,
-    model_id: &str,
-    quant: &str,
-    recorded_sha: Option<&str>,
-) -> (PathBuf, Vec<u8>) {
-    let _ = home;
-    let dir = models_root_dir.join(model_id).join(quant);
-    fs::create_dir_all(&dir).unwrap();
-    // Per-model bytes, so a fixture with two models exercises two distinct
-    // objects rather than silently deduplicating into one.
-    let bytes = {
-        let temp = tempfile::tempdir().unwrap();
-        let source = temp.path().join("tiny.oasr");
-        let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer(model_id)
-            .with_whisper_minimal_tokenizer();
-        write_tiny_gguf_runtime_source(&source, &spec).unwrap();
-        fs::read(source).unwrap()
-    };
-    let filename = format!("{model_id}-{quant}.oasr");
-    let path = dir.join(&filename);
+fn seed_cas_fixture(models: &Path, model_id: &str, quant: &str) -> Vec<u8> {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("tiny.oasr");
+    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer(model_id)
+        .with_whisper_minimal_tokenizer();
+    write_tiny_gguf_runtime_source(&source, &spec).unwrap();
+    let bytes = fs::read(source).unwrap();
+    let sha256 = sha256_hex(&bytes);
+    let path = object_path_for(models, &sha256);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, &bytes).unwrap();
     let pack = InstalledPack {
-        model_id: model_id.to_string(),
-        display_name: model_id.to_string(),
-        quant: quant.to_string(),
-        suffix: "q8".to_string(),
+        model_id: model_id.into(),
+        display_name: model_id.into(),
+        quant: quant.into(),
+        suffix: "q8".into(),
         pull: format!("{model_id}:q8"),
-        filename,
-        path: path.clone(),
-        url: "https://example.invalid/model.oasr".to_string(),
-        hf_revision: "test".to_string(),
-        sha256: recorded_sha
-            .map(str::to_string)
-            .unwrap_or_else(|| sha256_hex(&bytes)),
+        filename: format!("{model_id}-{quant}.oasr"),
+        path,
+        sha256,
+        url: "https://example.invalid/model.oasr".into(),
+        hf_revision: "test".into(),
         size_bytes: bytes.len() as u64,
         installed_at_unix_seconds: 1,
         source: None,
     };
-    fs::write(
-        dir.join("installed.json"),
-        serde_json::to_string_pretty(&pack).unwrap(),
-    )
-    .unwrap();
-    (path, bytes)
+    let reference = models.join(format!("refs/{model_id}/{quant}.json"));
+    fs::create_dir_all(reference.parent().unwrap()).unwrap();
+    fs::write(reference, serde_json::to_vec(&pack).unwrap()).unwrap();
+    bytes
 }
 
 fn object_path_for(models_root_dir: &Path, digest: &str) -> PathBuf {
@@ -6059,411 +6037,7 @@ fn tree_bytes(root: &Path) -> u64 {
 }
 
 #[test]
-fn migration_converts_a_legacy_install_and_leaves_exactly_one_copy() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let (legacy_path, bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    let digest = sha256_hex(&bytes);
-    let before = tree_bytes(&models);
-
-    let report = migrate_legacy_model_store(home.path()).unwrap();
-    assert_eq!(report.migrated, vec!["moonshine-tiny:q8".to_string()]);
-    assert!(report.failures.is_empty(), "{:?}", report.failures);
-
-    // The legacy tree is gone in full -- record *and* pack bytes. Leaving the
-    // `.oasr` behind is what made a converted store carry two copies of every
-    // model.
-    assert!(!legacy_path.exists());
-    assert!(!models.join("moonshine-tiny").exists());
-
-    let object = object_path_for(&models, &digest);
-    assert!(object.is_file());
-    assert_eq!(fs::read(&object).unwrap(), bytes);
-    assert!(models.join("refs/moonshine-tiny/q8_0.json").is_file());
-
-    // One copy on disk, not two. Converting a store that already held a single
-    // copy only swaps `installed.json` for a ref, so the totals differ by
-    // metadata; what must never happen is the pack's own bytes appearing twice.
-    let after = tree_bytes(&models);
-    let pack_len = bytes.len() as u64;
-    assert!(
-        after >= pack_len && after < before + pack_len,
-        "exactly one copy of the pack must survive (before {before}, after {after}, pack {pack_len})"
-    );
-
-    let packs = list_installed_packs(home.path()).unwrap();
-    assert_eq!(packs.len(), 1);
-    assert_eq!(packs[0].pull, "moonshine-tiny:q8");
-    assert_eq!(packs[0].path, object);
-    assert_eq!(packs[0].sha256, digest);
-}
-
-#[test]
-fn migration_seals_the_object_it_lands() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let (_, bytes) = write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-
-    migrate_legacy_model_store(home.path()).unwrap();
-
-    let object = object_path_for(&models, &sha256_hex(&bytes));
-    assert!(
-        fs::metadata(&object).unwrap().permissions().readonly(),
-        "a migrated object must be sealed like an admitted one"
-    );
-}
-
-#[test]
-fn migration_recomputes_the_digest_instead_of_trusting_the_legacy_record() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let stale = "b".repeat(64);
-    let (_, bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", Some(&stale));
-
-    migrate_legacy_model_store(home.path()).unwrap();
-
-    let real = sha256_hex(&bytes);
-    assert!(object_path_for(&models, &real).is_file());
-    assert!(
-        !models.join("objects/sha256").join(&stale).exists(),
-        "a stale recorded digest must never name an object"
-    );
-    let packs = list_installed_packs(home.path()).unwrap();
-    assert_eq!(packs[0].sha256, real);
-}
-
-#[test]
-fn migration_reclaims_a_legacy_copy_whose_ref_already_exists() {
-    // A previous run published the ref and died before cleanup, so the legacy
-    // tree is pure duplication. This is the 4.9G of redundant copies measured on
-    // a real upgraded store.
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let (_, bytes) = write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    migrate_legacy_model_store(home.path()).unwrap();
-
-    // Re-create the legacy copy beside the now-authoritative ref.
-    let (legacy_path, _) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    assert!(legacy_path.is_file());
-    let before = tree_bytes(&models);
-
-    let report = migrate_legacy_model_store(home.path()).unwrap();
-    assert!(
-        report.migrated.is_empty(),
-        "nothing new is published; the ref already exists"
-    );
-    assert!(report.reclaimed_bytes >= bytes.len() as u64);
-    assert!(!legacy_path.exists());
-    assert!(!models.join("moonshine-tiny").exists());
-    assert_eq!(tree_bytes(&models), before - report.reclaimed_bytes);
-
-    // The surviving pack is still fully usable.
-    let packs = list_installed_packs(home.path()).unwrap();
-    assert_eq!(packs.len(), 1);
-    assert_eq!(fs::read(&packs[0].path).unwrap(), bytes);
-}
-
-#[test]
-fn startup_migration_does_not_guess_a_root_when_config_is_invalid() {
-    let home = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let models = home.path().join("models");
-    let (legacy, bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    fs::write(home.path().join("config.json"), "{").unwrap();
-    assert!(matches!(
-        migrate_model_store_at_startup(home.path()),
-        Err(PullError::Config(_))
-    ));
-    assert_eq!(fs::read(legacy).unwrap(), bytes);
-    assert!(!models.join("refs").exists());
-}
-
-#[test]
-fn startup_migration_keeps_legacy_bytes_when_a_ref_is_corrupt() {
-    let home = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let models = home.path().join("models");
-    let (legacy, bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    let reference = models.join("refs/moonshine-tiny/q8_0.json");
-    fs::create_dir_all(reference.parent().unwrap()).unwrap();
-    fs::write(&reference, "invalid").unwrap();
-
-    let report = migrate_model_store_at_startup(home.path()).unwrap();
-    assert_eq!(report.failures.len(), 1);
-    assert_eq!(fs::read(&legacy).unwrap(), bytes);
-    assert!(legacy.with_file_name("installed.json").is_file());
-    assert_eq!(fs::read_to_string(reference).unwrap(), "invalid");
-}
-
-#[test]
-fn concurrent_startup_migrations_publish_one_complete_pack() {
-    let home = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let models = home.path().join("models");
-    let (_, bytes) = write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    let start = std::sync::Barrier::new(2);
-    let migrate = || {
-        start.wait();
-        migrate_model_store_at_startup(home.path()).unwrap()
-    };
-    let (first, second) = std::thread::scope(|scope| {
-        let peer = scope.spawn(migrate);
-        (migrate(), peer.join().unwrap())
-    });
-    assert_eq!(first.migrated.len() + second.migrated.len(), 1);
-    let packs = list_installed_packs(home.path()).unwrap();
-    assert_eq!(packs.len(), 1);
-    assert_eq!(fs::read(&packs[0].path).unwrap(), bytes);
-}
-
-#[test]
-fn startup_migration_defers_a_busy_variant_and_preserves_unrelated_files() {
-    let home = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let models = home.path().join("models");
-    let (legacy, bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    let note = legacy.with_file_name("notes.txt");
-    fs::write(&note, "keep").unwrap();
-    fs::create_dir_all(models.join("staging")).unwrap();
-    let lock = PullLock::acquire(&models.join("staging/moonshine-tiny-q8_0.lock")).unwrap();
-    let busy = migrate_model_store_at_startup(home.path()).unwrap();
-    assert_eq!(busy.failures.len(), 1);
-    assert_eq!(fs::read(&legacy).unwrap(), bytes);
-    assert!(!models.join("refs").exists());
-    drop(lock);
-
-    let retry = migrate_model_store_at_startup(home.path()).unwrap();
-    assert_eq!(retry.migrated.len(), 1);
-    assert!(!legacy.exists());
-    assert_eq!(fs::read_to_string(note).unwrap(), "keep");
-    assert!(
-        migrate_model_store_at_startup(home.path())
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[test]
-fn startup_migration_reports_unwritable_staging_without_removing_the_source() {
-    let home = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let models = home.path().join("models");
-    let (legacy, bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    // Deterministic even as root, unlike chmod on the temporary directory.
-    fs::write(models.join("staging"), "not a directory").unwrap();
-    let report = migrate_model_store_at_startup(home.path()).unwrap();
-    assert_eq!(report.failures.len(), 1);
-    assert_eq!(fs::read(&legacy).unwrap(), bytes);
-    assert!(legacy.with_file_name("installed.json").is_file());
-}
-
-#[test]
-fn migration_is_idempotent() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-
-    let first = migrate_legacy_model_store(home.path()).unwrap();
-    assert_eq!(first.migrated.len(), 1);
-    let settled = tree_bytes(&models);
-
-    let second = migrate_legacy_model_store(home.path()).unwrap();
-    assert!(second.is_empty(), "{second:?}");
-    assert_eq!(tree_bytes(&models), settled);
-    assert_eq!(list_installed_packs(home.path()).unwrap().len(), 1);
-}
-
-#[test]
-fn migration_happens_in_place_under_a_custom_models_dir() {
-    let home = tempfile::tempdir().unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
-    fs::write(
-        home.path().join("config.json"),
-        serde_json::json!({ "models_dir": elsewhere.path() }).to_string(),
-    )
-    .unwrap();
-    let (_, bytes) = write_legacy_install(
-        home.path(),
-        elsewhere.path(),
-        "moonshine-tiny",
-        "q8_0",
-        None,
-    );
-
-    let report = migrate_legacy_model_store(home.path()).unwrap();
-    assert_eq!(report.migrated.len(), 1);
-
-    // Converted inside the user's chosen directory, with nothing created in the
-    // default location.
-    assert!(object_path_for(elsewhere.path(), &sha256_hex(&bytes)).is_file());
-    assert!(
-        elsewhere
-            .path()
-            .join("refs/moonshine-tiny/q8_0.json")
-            .is_file()
-    );
-    assert!(
-        !home.path().join("models").exists(),
-        "migration must never relocate a redirected store to the default root"
-    );
-    assert_eq!(
-        list_installed_packs(home.path()).unwrap()[0].path,
-        object_path_for(elsewhere.path(), &sha256_hex(&bytes))
-    );
-}
-
-#[test]
-fn migration_leaves_an_unconvertible_record_and_its_bytes_in_place() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let (legacy_path, _) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    // Truncate the pack so the record no longer matches its file: the reader
-    // already refuses this, and migration must refuse it too rather than admit
-    // garbage or delete the operator's bytes.
-    fs::write(&legacy_path, b"not a pack").unwrap();
-
-    let report = migrate_legacy_model_store(home.path()).unwrap();
-    assert!(report.migrated.is_empty());
-    assert_eq!(report.failures.len(), 1);
-    assert!(legacy_path.is_file(), "failing records keep their bytes");
-    assert!(!models.join("refs").exists());
-}
-
-#[test]
-fn migration_converts_every_quant_of_a_model_independently() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    let (broken, _) = write_legacy_install(home.path(), &models, "moonshine-tiny", "q4_k", None);
-    fs::write(&broken, b"not a pack").unwrap();
-
-    let report = migrate_legacy_model_store(home.path()).unwrap();
-    assert_eq!(report.migrated, vec!["moonshine-tiny:q8".to_string()]);
-    assert_eq!(report.failures.len(), 1);
-    // The healthy quant converted; the broken sibling kept its directory, so the
-    // shared model directory survives with only the unconverted quant in it.
-    assert!(!models.join("moonshine-tiny/q8_0").exists());
-    assert!(models.join("moonshine-tiny/q4_k").is_dir());
-    assert_eq!(list_installed_packs(home.path()).unwrap().len(), 1);
-}
-
-#[test]
-fn startup_migration_is_the_same_operation() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-
-    let report = migrate_model_store_at_startup(home.path()).unwrap();
-    assert_eq!(report.migrated, vec!["moonshine-tiny:q8".to_string()]);
-    assert_eq!(list_installed_packs(home.path()).unwrap().len(), 1);
-}
-
-#[test]
-fn startup_migration_does_not_resurrect_an_uninstalled_conflicting_variant() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path();
-    let models = home.join("models");
-    let id = "whisper-tiny";
-    write_legacy_install(home, &models, id, "q8_0", None);
-    migrate_model_store_at_startup(home).unwrap();
-    let installed = list_installed_packs(home).unwrap().pop().unwrap();
-    let (path, _) = write_legacy_install(home, &models, id, "q8_0", None);
-    let record = path.with_file_name("installed.json");
-    let spec = TinyGgufFixtureSpec::whisper_oasr_v1_encoder_graph_one_layer(id)
-        .with_whisper_minimal_tokenizer()
-        .with_metadata("general.description", "older revision");
-    write_tiny_gguf_runtime_source(&path, &spec).unwrap();
-    let bytes = fs::read(&path).unwrap();
-    let mut legacy = read_legacy_record(&record).unwrap().unwrap();
-    legacy.size_bytes = bytes.len() as u64;
-    legacy.sha256 = sha256_hex(&bytes);
-    assert_ne!(legacy.sha256, installed.sha256);
-    fs::write(&record, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    crate::installed_model_store::validate_legacy_record(&legacy, path.parent().unwrap()).unwrap();
-    assert_eq!(
-        migrate_model_store_at_startup(home).unwrap().failures.len(),
-        1
-    );
-    {
-        let _lock = lock_installed_pack(home, &installed).unwrap();
-        let result = remove_locked(home, installed.clone(), None, || {
-            Err(PullError::UnsafeStoragePath {
-                path: record.clone(),
-            })
-        });
-        assert!(result.is_err());
-        assert_eq!(read_legacy_record(&record).unwrap(), Some(legacy));
-        assert_eq!(list_installed_packs(home).unwrap(), vec![installed.clone()]);
-    }
-    remove_model_pack(home, &installed.pull).unwrap().unwrap();
-    assert!(!record.exists());
-    assert!(migrate_model_store_at_startup(home).unwrap().is_empty());
-    assert!(list_installed_packs(home).unwrap().is_empty());
-    assert_eq!(fs::read(path).unwrap(), bytes);
-}
-
-#[test]
-fn startup_migration_broken_legacy_record_does_not_block_uninstall() {
-    let home = tempfile::tempdir().unwrap();
-    let home = home.path();
-    let models = home.join("models");
-    let (path, bytes) = write_legacy_install(home, &models, "whisper-tiny", "q8_0", None);
-    migrate_model_store_at_startup(home).unwrap();
-    let record = path.with_file_name("installed.json");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, &bytes).unwrap();
-    fs::write(&record, b"invalid").unwrap();
-    remove_model_pack(home, "whisper-tiny:q8").unwrap().unwrap();
-    assert_eq!(
-        migrate_model_store_at_startup(home).unwrap().failures.len(),
-        1
-    );
-    assert!(list_installed_packs(home).unwrap().is_empty());
-    assert_eq!(fs::read(record).unwrap(), b"invalid");
-    assert_eq!(fs::read(path).unwrap(), bytes);
-}
-
-#[test]
-fn removing_a_migrated_pack_frees_its_object() {
-    let home = tempfile::tempdir().unwrap();
-    let models = home.path().join("models");
-    let (_, bytes) = write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    migrate_legacy_model_store(home.path()).unwrap();
-    let occupied = tree_bytes(&models);
-
-    let removed = remove_model_pack(home.path(), "moonshine-tiny:q8")
-        .unwrap()
-        .expect("pack is installed");
-    assert_eq!(removed.pull, "moonshine-tiny:q8");
-
-    // Deleting a model must return the space, not just unlink a few hundred
-    // bytes of JSON.
-    let remaining = tree_bytes(&models);
-    assert!(
-        remaining < occupied - (bytes.len() as u64 / 2),
-        "removal freed {} of {occupied} bytes",
-        occupied - remaining
-    );
-    assert!(!object_path_for(&models, &sha256_hex(&bytes)).exists());
-    assert!(list_installed_packs(home.path()).unwrap().is_empty());
-}
-
-/// End-to-end: an upgraded store that carries every leak class at once.
-///
-/// This mirrors the shape measured on a real machine -- superseded legacy
-/// copies, transaction files from a retry loop whose process is long gone, and
-/// unreferenced content -- and proves that one migration plus one collection
-/// returns the store to exactly its live data, with every ref still resolvable.
-#[test]
-fn model_store_lifecycle_converts_and_reclaims_a_leaking_store() {
+fn model_store_lifecycle_keeps_installed_and_reclaims_orphans() {
     use crate::model_store_gc::{
         ORPHAN_OBJECT_GRACE, collect_model_store_garbage, model_store_usage, verify_model_store,
     };
@@ -6484,10 +6058,8 @@ fn model_store_lifecycle_converts_and_reclaims_a_leaking_store() {
     let home = tempfile::tempdir().unwrap();
     let models = home.path().join("models");
 
-    // Two healthy legacy installs, still in the pre-content-store layout.
-    let (_, alpha_bytes) =
-        write_legacy_install(home.path(), &models, "moonshine-tiny", "q8_0", None);
-    let (_, beta_bytes) = write_legacy_install(home.path(), &models, "whisper-small", "q4_k", None);
+    let alpha_bytes = seed_cas_fixture(&models, "moonshine-tiny", "q8_0");
+    let beta_bytes = seed_cas_fixture(&models, "whisper-small", "q4_k");
 
     // Transaction files from a retry loop whose process exited: 3 x 2 MiB.
     let staging = models.join("staging");
@@ -6538,19 +6110,8 @@ fn model_store_lifecycle_converts_and_reclaims_a_leaking_store() {
         usage_before.reclaimable_bytes
     );
 
-    // Nothing is visible yet: the store has one readable layout, and these packs
-    // are not in it.
-    assert!(list_installed_packs(home.path()).unwrap().is_empty());
-    assert_eq!(usage_before.legacy_copy_count, 2);
+    assert_eq!(usage_before.entries.len(), 2);
     assert_eq!(usage_before.dead_staging_bytes, dead_staging_bytes);
-
-    let migration = migrate_model_store_at_startup(home.path()).unwrap();
-    println!("--- migration ---");
-    println!("migrated:  {:?}", migration.migrated);
-    println!("reclaimed: {} bytes", migration.reclaimed_bytes);
-    println!("failures:  {:?}", migration.failures);
-    assert_eq!(migration.migrated.len(), 2);
-    assert!(migration.failures.is_empty());
 
     let gc = collect_model_store_garbage(home.path()).unwrap();
     println!("--- collection ---");

@@ -15,7 +15,6 @@ mod http_download;
 mod locks;
 mod model_download;
 mod model_install;
-mod model_migration;
 mod model_store;
 mod parallel_download;
 mod segment_worker;
@@ -53,10 +52,6 @@ pub use model_install::{
     install_catalog_model_pack_from_path_with_execution_services, install_model_pack_from_path,
     install_model_pack_from_path_with_execution_services, preflight_model_pack_for_install,
     preflight_model_pack_with_receipt, resolve_catalog_model_pack_from_path,
-};
-pub use model_migration::{
-    LegacyMigrationFailure, LegacyMigrationReport, migrate_legacy_model_store,
-    migrate_model_store_at_startup,
 };
 pub use model_store::{
     list_installed_packs, open_installed_content_lease, remove_model_pack,
@@ -148,8 +143,6 @@ use model_install::{
     ensure_catalog_family_matches, installed_matches, verify_partial_and_install,
     write_installed_record,
 };
-#[cfg(test)]
-use model_migration::read_legacy_record;
 #[cfg(test)]
 use model_store::find_installed_pack;
 #[cfg(test)]

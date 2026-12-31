@@ -174,24 +174,33 @@ fn referenced_object_is_never_collected() {
 }
 
 #[test]
-fn object_named_only_by_the_default_pointer_is_kept() {
+fn object_named_only_by_the_v2_selection_is_kept() {
     let home = TempDir::new().unwrap();
     let bytes = b"default-pointer-bytes";
     let digest = write_object(home.path(), bytes);
     age_object(home.path(), &digest, ORPHAN_OBJECT_GRACE * 10);
-    let pointer = serde_json::json!({
-        "model_id": "xasr-zh-en",
-        "quant": "q8_0",
-        "suffix": "q8",
-        "pull": "xasr-zh-en:q8",
-        "path": object_content_path(home.path(), &digest),
-        "sha256": digest,
-        "size_bytes": bytes.len(),
-        "updated_at_unix_seconds": 1,
-    });
-    fs::write(
-        home.path().join("default.json"),
-        serde_json::to_string(&pointer).unwrap(),
+    use crate::default_selection::{
+        ActiveModelSelectionStatus, ActiveModelSelectionV2, ExpectedPackIdentityV2,
+        persist_v2_record,
+    };
+    persist_v2_record(
+        home.path(),
+        ActiveModelSelectionV2 {
+            schema_version: 2,
+            selection_generation: 0,
+            status: ActiveModelSelectionStatus::Installed,
+            pull: Some("xasr-zh-en:q8".into()),
+            model_id: Some("xasr-zh-en".into()),
+            quant: Some("q8_0".into()),
+            architecture_id: None,
+            expected_pack: Some(ExpectedPackIdentityV2 {
+                sha256: digest.clone(),
+                size_bytes: bytes.len() as u64,
+            }),
+            quant_preference: crate::QuantPreference::Auto,
+            execution_intent: "auto".into(),
+            checksum: String::new(),
+        },
     )
     .unwrap();
 

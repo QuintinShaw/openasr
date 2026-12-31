@@ -1025,15 +1025,15 @@ async fn config_endpoint_reports_malformed_stored_config_as_server_error() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), b"{not json").unwrap();
     let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
-            openasr_home: Some(home),
+            openasr_home: Some(home.clone()),
             catalog_url: None,
             catalog_local_override: None,
         },
     );
+    std::fs::write(home.join("config.json"), b"{not json").unwrap();
 
     let response = app
         .oneshot(
@@ -1056,15 +1056,15 @@ async fn transcription_degrades_to_defaults_when_stored_config_is_malformed() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.json"), b"{not json").unwrap();
     let app = prepared_app(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
-            openasr_home: Some(home),
+            openasr_home: Some(home.clone()),
             catalog_url: None,
             catalog_local_override: None,
         },
     );
+    std::fs::write(home.join("config.json"), b"{not json").unwrap();
 
     // A malformed daemon config must NOT fail a well-formed transcription: the
     // request succeeds with default preferences. (The /v1/config endpoint still
@@ -1276,7 +1276,7 @@ async fn transcription_succeeds_when_history_cannot_be_recorded() {
     // exercising the history-write-failure path regardless of CI uid.
     let home = temp.path().join("home-as-file");
     std::fs::write(&home, b"not a directory").unwrap();
-    let app = prepared_app(
+    let app = openasr_server::app_with_runtime_and_distribution(
         openasr_server::ServerRuntime::default(),
         openasr_server::DistributionRuntime {
             openasr_home: Some(home),
@@ -1615,9 +1615,11 @@ async fn content_addressed_refs_drive_local_and_default_model_endpoints() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let object = write_content_addressed_moonshine_ref(&home);
-    std::fs::write(
-        home.join("config.json"),
-        r#"{"default_model":"moonshine-tiny"}"#,
+    let installed = openasr_core::list_installed_packs(&home).unwrap().remove(0);
+    openasr_core::default_selection::persist(
+        &home,
+        &installed,
+        openasr_core::QuantPreference::Auto,
     )
     .unwrap();
     let app = prepared_app(
@@ -1831,9 +1833,7 @@ async fn default_model_endpoint_marks_local_pack_and_clears_default_on_delete() 
     assert!(parsed["default_pull"].is_null());
     assert!(parsed["pack"].is_null());
 
-    let config: Value =
-        serde_json::from_slice(&std::fs::read(home.join("config.json")).unwrap()).unwrap();
-    assert!(config["default_model"].is_null());
+    assert!(!home.join("config.json").exists());
     assert!(!home.join("default.json").exists());
 }
 
@@ -4696,7 +4696,6 @@ async fn history_routes_report_errors_for_corrupt_database_without_crashing() {
     let home = temp.path().join("home");
     let history_dir = home.join("history");
     std::fs::create_dir_all(&history_dir).unwrap();
-    std::fs::write(history_dir.join("history.db"), b"not a sqlite database").unwrap();
 
     let app = prepared_app(
         openasr_server::ServerRuntime::default(),
@@ -4706,6 +4705,7 @@ async fn history_routes_report_errors_for_corrupt_database_without_crashing() {
             catalog_local_override: None,
         },
     );
+    std::fs::write(history_dir.join("history.db"), b"not a sqlite database").unwrap();
 
     // History endpoints answer with a structured error instead of taking the
     // daemon down.
@@ -5901,7 +5901,7 @@ async fn stream_transcription_succeeds_when_history_cannot_be_recorded() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home-as-file");
     std::fs::write(&home, b"not a directory").unwrap();
-    let app = prepared_app(
+    let app = openasr_server::app_with_runtime_and_distribution(
         openasr_server::ServerRuntime {
             backend: openasr_core::BackendKind::Mock,
             native_execution: openasr_server::NativeExecutionSupervisor::default(),

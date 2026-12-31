@@ -685,8 +685,7 @@ pub(crate) fn matching_installed_pack(
 }
 
 // Default-model resolution/persistence is NOT reimplemented here: it is owned
-// by `openasr_core::default_selection` (fail-closed: config.default_model wins,
-// the default.json pointer is a fallback only, and a configured-but-uninstalled
+// by `openasr_core::default_selection` (V2 is the sole authority, and an uninstalled
 // default never silently substitutes a different installed pack). This module
 // stays a thin delegate so the server, the CLI, and (eventually) the desktop
 // shell all read the same resolver.

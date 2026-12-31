@@ -459,7 +459,7 @@ fn agent_backend_status_is_local_and_install_requires_a_plan_even_with_assume_ye
 }
 
 #[test]
-fn agent_list_json_discovers_a_pack_from_a_pre_content_store_install() {
+fn agent_list_json_leaves_pre_content_store_install_untouched() {
     let home = tempfile::tempdir().unwrap();
     let model = "whisper-runtime";
     let dir = home.path().join("models").join(model).join("q8_0");
@@ -487,17 +487,23 @@ fn agent_list_json_discovers_a_pack_from_a_pre_content_store_install() {
     let result = openasr_with_home(home.path())
         .args(["list", "--json"])
         .assert()
-        .success();
+        .success()
+        .stderr(predicate::str::contains("legacy model installation"));
     let packs: Vec<openasr_core::InstalledPack> =
         serde_json::from_slice(&result.get_output().stdout).unwrap();
-    assert_eq!(packs.len(), 1);
-    assert_eq!(packs[0].pull, "whisper-runtime:q8");
-    assert!(
-        packs[0]
-            .path
-            .starts_with(home.path().join("models/objects"))
-    );
-    assert!(packs[0].path.is_file());
+    assert!(packs.is_empty());
+    assert_eq!(std::fs::read(pack).unwrap(), bytes);
+    assert!(dir.join("installed.json").is_file());
+    openasr_with_home(home.path())
+        .args(["config", "list"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("legacy model installation").not());
+    openasr_with_home(home.path())
+        .arg("doctor")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("legacy model installation"));
 }
 
 #[test]
@@ -1782,37 +1788,6 @@ fn serve_model_pack_loose_file_does_not_listen() {
 }
 
 #[test]
-fn startup_migration_runs_before_serve_resolves_its_pack() {
-    let temp = tempfile::tempdir().unwrap();
-    assert!(std::env::var_os("OPENASR_MODELS_DIR").is_none());
-    let home = temp.path();
-    install_default_moonshine_pack(home);
-    let mut pack = openasr_core::list_installed_packs(home).unwrap().remove(0);
-    let dir = home.join("models/moonshine-tiny/q8_0");
-    std::fs::create_dir_all(&dir).unwrap();
-    let object = pack.path.clone();
-    pack.path = dir.join(&pack.filename);
-    std::fs::rename(&object, &pack.path).unwrap();
-    std::fs::remove_file(home.join("models/refs/moonshine-tiny/q8_0.json")).unwrap();
-    std::fs::write(
-        dir.join("installed.json"),
-        serde_json::to_vec(&pack).unwrap(),
-    )
-    .unwrap();
-
-    // The explicit path is absent until migration. Resolving it before the
-    // startup pass would fail before the server ever binds.
-    let (mut child, _) = spawn_serve_with_extra_args_and_wait_until_listening(
-        home,
-        &["--model-pack", object.to_str().unwrap()],
-    );
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(object.is_file());
-    assert!(!pack.path.exists());
-}
-
-#[test]
 fn serve_model_pack_retains_durable_selection_and_listens() {
     let temp = tempfile::tempdir().unwrap();
     install_default_fixture_pack(
@@ -1871,6 +1846,15 @@ fn spawn_serve_with_extra_args_and_wait_until_listening(
     home: &Path,
     extra_args: &[&str],
 ) -> (std::process::Child, String) {
+    spawn_serve_with_backend_and_wait_until_listening(home, "native", extra_args)
+}
+
+#[allow(clippy::zombie_processes)]
+fn spawn_serve_with_backend_and_wait_until_listening(
+    home: &Path,
+    backend: &str,
+    extra_args: &[&str],
+) -> (std::process::Child, String) {
     // `--addr 127.0.0.1:0` asks the OS for an ephemeral port; `serve` reports
     // back the listener's actual bound address (not the `:0` it was given
     // verbatim), so the real port is parsed straight from that banner line
@@ -1883,7 +1867,7 @@ fn spawn_serve_with_extra_args_and_wait_until_listening(
         .env_remove("OPENASR_ADDR")
         .env_remove("OPENASR_ASSUME_YES")
         .env_remove("OPENASR_OFFLINE")
-        .args(["serve", "--backend", "native", "--addr", "127.0.0.1:0"])
+        .args(["serve", "--backend", backend, "--addr", "127.0.0.1:0"])
         .args(extra_args)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2390,6 +2374,57 @@ fn transcriptions_via_daemon_with_no_installed_model_return_clear_400() {
 
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[test]
+fn future_history_does_not_block_serve_or_transcription() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    openasr_core::prepare_user_data(home).unwrap();
+    let path = home.join("history/history.db");
+    let mut future = std::fs::read(&path).unwrap();
+    assert_eq!(&future[..16], b"SQLite format 3\0");
+    // SQLite stores PRAGMA user_version at header offset 60, big endian.
+    future[60..64].copy_from_slice(&71_u32.to_be_bytes());
+    std::fs::write(&path, &future).unwrap();
+    let voices = home.join("diarize/voice-id.db");
+    std::fs::write(&voices, b"intentionally unreadable voice library").unwrap();
+
+    openasr_with_home(home)
+        .args(["list", "--json"])
+        .assert()
+        .success();
+    let (mut child, addr) = spawn_serve_with_backend_and_wait_until_listening(home, "mock", &[]);
+    let boundary = "openasr-future-history-boundary";
+    let wav = valid_temp_input_wav();
+    let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+    body.extend(std::fs::read(wav.path()).unwrap());
+    body.extend(format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen3-asr-0.6b\r\n--{boundary}--\r\n").as_bytes());
+    let mut request = format!("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    request.extend(body);
+    let transcription = raw_http_request(&addr, &request);
+    let history = raw_http_request(
+        &addr,
+        format!("GET /v1/history HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+    );
+    let _ = child.kill();
+    let logs = child.wait_with_output().unwrap();
+    assert!(transcription.starts_with("HTTP/1.1 200"), "{transcription}");
+    assert!(transcription.contains("OpenASR mock transcription"));
+    assert!(history.starts_with("HTTP/1.1 500"), "{history}");
+    assert!(
+        history.contains("Unsupported history SQLite schema 71"),
+        "{history}"
+    );
+    assert!(
+        String::from_utf8_lossy(&logs.stderr)
+            .contains("could not record file transcription history (continuing)")
+    );
+    assert_eq!(std::fs::read(path).unwrap(), future);
+    assert_eq!(
+        std::fs::read(voices).unwrap(),
+        b"intentionally unreadable voice library"
+    );
 }
 
 #[test]
@@ -3872,6 +3907,7 @@ fn transcribe_rejects_the_removed_adapter_option_during_argument_parsing() {
 #[test]
 fn transcribe_rejects_unknown_saved_default_model_value() {
     let home = temp_home();
+    openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "not-a-model");
     std::fs::write(
         home.path().join("config.json"),
         r#"{
@@ -3895,6 +3931,7 @@ fn transcribe_rejects_unknown_saved_default_model_value() {
 #[test]
 fn transcribe_rejects_saved_default_model_when_unknown_family_ref_is_present() {
     let home = temp_home();
+    openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "no-such-model-xyz");
     std::fs::write(
         home.path().join("config.json"),
         r#"{
@@ -4022,6 +4059,7 @@ fn doctor_marks_sensevoice_cpp_saved_default_backend_as_legacy() {
 #[test]
 fn doctor_marks_unknown_saved_default_model_as_unknown() {
     let home = temp_home();
+    openasr_core::testing::write_uninstalled_selection_fixture(home.path(), "no-such-model-xyz");
     std::fs::write(
         home.path().join("config.json"),
         r#"{

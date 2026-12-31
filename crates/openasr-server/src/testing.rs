@@ -163,6 +163,11 @@ async fn spawn_loopback_pairing_server_with_sans_and_catalog_url(
     subject_alt_names: &[String],
     catalog_url: Option<String>,
 ) -> LoopbackTlsServer {
+    let prepare_home = home.to_path_buf();
+    tokio::task::spawn_blocking(move || openasr_core::prepare_user_data(&prepare_home))
+        .await
+        .unwrap()
+        .unwrap();
     let identity = self_signed_tls_identity(subject_alt_names).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

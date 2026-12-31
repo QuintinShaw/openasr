@@ -1,29 +1,5 @@
 //! Generic resolution of an installed optional capability-pack file (a
-//! `.oasr`/`.safetensors` support model that augments a family's own decode
-//! path, e.g. the ReDimNet2-B6 speaker-embedder, the pyannote segmenter, the
-//! Qwen3-ForcedAligner word-timestamp refiner, or FireRedPunc) from the resolved
-//! model-pack storage root (see `config::models_dir` -- honors an
-//! `OPENASR_MODELS_DIR`/`config.models_dir` override, defaulting to
-//! `openasr_home()/models/`). Extracted from `diarize::pack` so each
-//! capability-pack family does not duplicate the same lookup -- infrastructure
-//! that decides where an installed pack lives stays model-agnostic; only the env
-//! var name and the model-id hint are per-feature.
-//!
-//! # Which layout is authoritative
-//!
-//! Installed packs live as `refs/<model_id>/<quant>.json` naming an object under
-//! `objects/sha256/`. That is the only layout an install writes, so it is what
-//! this module consults first, through the same `InstalledModelStore` reader the
-//! rest of the codebase uses -- there is deliberately no second scanner here.
-//!
-//! The pre-content-store layout (`<models>/<model_id>/<quant>/<pack>.oasr`) stays
-//! recognized as a *fallback*, because capability-pack discovery must not die
-//! before `pull::migrate_legacy_model_store` has actually converted a given home.
-//! That migration runs at CLI startup, but a server or an embedding host can
-//! resolve capability packs without ever having gone through it, and a capability
-//! that silently turns itself off is far worse than one extra directory scan:
-//! this exact gap is what made Voice ID a no-op on every content-addressed
-//! install while reporting no error at all.
+//! Automatic discovery reads only installed CAS refs.
 
 use std::path::{Path, PathBuf};
 
@@ -58,7 +34,7 @@ impl CapabilityPackPreference {
 /// Resolve a capability-pack path.
 ///
 /// In priority order: a non-empty `env_var` override, the content-addressed
-/// object selected by `preference`, then the legacy per-quant directory layout.
+/// object selected by `preference` from the installed model store.
 /// The explicit path is returned even when it is missing or not a regular file
 /// so the capability's verified runtime ingress fails closed instead of
 /// silently substituting a different installed pack.
@@ -76,17 +52,11 @@ pub(crate) fn resolve_installed_capability_pack(
 /// The layout half of [`resolve_installed_capability_pack`], against an explicit
 /// home so it is testable without touching process environment.
 ///
-/// Content-addressed refs first (what every install writes), legacy per-quant
-/// directories second (what an unconverted home still has).
 pub(crate) fn resolve_installed_capability_pack_in(
     home: &Path,
     preference: CapabilityPackPreference,
 ) -> Option<PathBuf> {
-    if let Some(path) = installed_capability_pack(home, preference) {
-        return Some(path);
-    }
-    let config = crate::config::load_config(home).unwrap_or_default();
-    find_pack(&crate::config::models_dir(home, &config), preference)
+    installed_capability_pack(home, preference)
 }
 
 /// The object of an installed pack whose model id matches `model_id_hint`.
@@ -145,122 +115,11 @@ pub(crate) fn is_gguf_capability_pack(path: &Path) -> bool {
         && &magic == b"GGUF"
 }
 
-/// Legacy fallback: the first pack under a `models/*` directory whose *name*
-/// contains the hint. Superseded by [`installed_capability_pack`] and kept only
-/// until a home has been through `migrate_legacy_model_store`.
-///
-/// Retirement condition (not yet met, so do not delete this on a timer alone):
-/// safe to remove once every process that resolves a capability pack -- not
-/// just the CLI's `migrate_model_store_once` -- unconditionally runs
-/// `migrate_legacy_model_store` before the first resolution, so no home can
-/// reach here with an unconverted legacy layout. Today only the CLI does
-/// that; `openasr serve` and an embedding host do not. Deleting this before
-/// that gap closes would silently reintroduce the exact Voice-ID-goes-quiet
-/// failure mode this module's header doc describes, for those callers.
-fn find_pack(root: &Path, preference: CapabilityPackPreference) -> Option<PathBuf> {
-    let mut model_dirs: Vec<PathBuf> = std::fs::read_dir(root)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir()
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .map(|name| name.to_ascii_lowercase().contains(preference.model_id_hint))
-                    .unwrap_or(false)
-        })
-        .collect();
-    model_dirs.sort_by_key(|path| {
-        (
-            path.file_name().and_then(|name| name.to_str()) != Some(preference.model_id),
-            path.clone(),
-        )
-    });
-    model_dirs
-        .iter()
-        .find_map(|dir| preferred_pack_file(dir, preference.preferred_quant))
-}
-
-/// Resolve the preferred quant below a legacy model directory before any
-/// unqualified/direct or alternate-quant development copy.
-fn preferred_pack_file(dir: &Path, preferred_quant: &str) -> Option<PathBuf> {
-    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    subdirs.sort_by_key(|path| {
-        (
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_none_or(|name| {
-                    crate::canonical_quant_tag(name) != crate::canonical_quant_tag(preferred_quant)
-                }),
-            path.clone(),
-        )
-    });
-
-    if let Some(path) = subdirs.iter().find_map(|sub| best_pack_in_dir(sub)) {
-        return Some(path);
-    }
-    best_pack_in_dir(dir)
-}
-
-/// Find a pack file directly in `dir` or one quant subdirectory, preferring the
-/// `.oasr` catalog/pull format over a raw `.safetensors` (the dev fast path) when
-/// both are present -- so a pulled pack wins over a leftover dev safetensors.
-#[cfg(test)]
-fn first_pack_file(dir: &Path) -> Option<PathBuf> {
-    if let Some(path) = best_pack_in_dir(dir) {
-        return Some(path);
-    }
-    let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    subdirs.sort();
-    subdirs.iter().find_map(|sub| best_pack_in_dir(sub))
-}
-
-/// The highest-priority pack file directly in `dir`: `.oasr` (priority 0) beats
-/// `.safetensors` (priority 1); ties broken by name for determinism.
-fn best_pack_in_dir(dir: &Path) -> Option<PathBuf> {
-    let priority = |path: &Path| match path.extension().and_then(|ext| ext.to_str()) {
-        Some("oasr") => Some(0u8),
-        Some("safetensors") => Some(1u8),
-        _ => None,
-    };
-    let mut best: Option<(u8, PathBuf)> = None;
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(rank) = priority(&path) else {
-            continue;
-        };
-        let better = match &best {
-            None => true,
-            Some((best_rank, best_path)) => {
-                rank < *best_rank || (rank == *best_rank && path < *best_path)
-            }
-        };
-        if better {
-            best = Some((rank, path));
-        }
-    }
-    best.map(|(_, path)| path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        CapabilityPackPreference, best_pack_in_dir, first_pack_file, is_gguf_capability_pack,
-        resolve_installed_capability_pack, resolve_installed_capability_pack_in,
+        CapabilityPackPreference, is_gguf_capability_pack, resolve_installed_capability_pack,
+        resolve_installed_capability_pack_in,
     };
     use crate::InstalledPack;
     use sha2::Digest;
@@ -356,28 +215,6 @@ mod tests {
                 "capability pack '{}' (hint '{}') must resolve",
                 preference.model_id,
                 preference.model_id_hint,
-            );
-        }
-    }
-
-    #[test]
-    fn every_capability_pack_still_resolves_from_the_legacy_layout() {
-        // Discovery must not die before `migrate_legacy_model_store` has run:
-        // a server or embedding host can resolve capability packs without ever
-        // having gone through CLI startup.
-        for preference in SUPPORTED_CAPABILITY_PACKS {
-            let home = tempfile::tempdir().unwrap();
-            let legacy = install_legacy(
-                home.path(),
-                preference.model_id,
-                preference.preferred_quant,
-                b"GGUFlegacy",
-            );
-            assert_eq!(
-                resolve_installed_capability_pack_in(home.path(), *preference).as_deref(),
-                Some(legacy.as_path()),
-                "legacy capability pack '{}' must stay discoverable",
-                preference.model_id,
             );
         }
     }
@@ -496,29 +333,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_store_prefers_the_catalog_quant() {
-        let home = tempfile::tempdir().unwrap();
-        let stale_fp16 = install_legacy(
-            home.path(),
-            "qwen3-forced-aligner-0.6b",
-            "fp16",
-            b"GGUFstale-fp16",
-        );
-        let production_q4 = install_legacy(
-            home.path(),
-            "qwen3-forced-aligner-0.6b",
-            "q4_k",
-            b"GGUFproduction-q4",
-        );
-        let preference =
-            CapabilityPackPreference::new("qwen3-forced-aligner-0.6b", "forced-aligner", "q4_k");
-
-        let resolved = resolve_installed_capability_pack_in(home.path(), preference).unwrap();
-        assert_eq!(resolved, production_q4);
-        assert_ne!(resolved, stale_fp16);
-    }
-
-    #[test]
     fn content_addressed_pack_wins_over_a_leftover_legacy_copy() {
         let home = tempfile::tempdir().unwrap();
         let object = install_content_addressed(
@@ -570,54 +384,6 @@ mod tests {
             None,
             "an unrelated installed ASR model must not satisfy a capability probe"
         );
-    }
-
-    /// Direct A/B of the two resolution strategies against one real-layout home.
-    ///
-    /// `find_pack` is the legacy-layout-only strategy, so running both over the
-    /// same fixture demonstrates why a content-addressed install was invisible.
-    #[test]
-    fn before_after_content_addressed_capability_pack_discovery() {
-        let home = tempfile::tempdir().unwrap();
-        let object =
-            install_content_addressed(home.path(), "redimnet2-b6-cn", "fp16", b"GGUFredimnet");
-        let models = home.path().join("models");
-
-        let preference = CapabilityPackPreference::new("redimnet2-b6-cn", "redimnet", "fp16");
-        let legacy_only = super::find_pack(&models, preference);
-        let fixed = resolve_installed_capability_pack_in(home.path(), preference);
-
-        println!("layout on disk:");
-        println!(
-            "  models/*redimnet* dirs : {}",
-            fs::read_dir(&models)
-                .unwrap()
-                .flatten()
-                .filter(|e| e.file_name().to_string_lossy().contains("redimnet"))
-                .count()
-        );
-        println!(
-            "  models/refs/ entries   : {:?}",
-            fs::read_dir(models.join("refs"))
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        );
-        println!("BEFORE (directory-name scan): {legacy_only:?}");
-        println!("AFTER  (installed-ref lookup): {fixed:?}");
-        println!(
-            "embedder_pack_installed() would be: before={} after={}",
-            legacy_only.is_some(),
-            fixed.is_some()
-        );
-
-        assert_eq!(
-            legacy_only, None,
-            "pre-fix behaviour: a content-addressed install is invisible to a \
-             directory-name scan, which is why Voice ID silently no-opped"
-        );
-        assert_eq!(fixed.as_deref(), Some(object.as_path()));
     }
 
     #[test]
@@ -677,44 +443,5 @@ mod tests {
         assert!(!is_gguf_capability_pack(&safetensors));
 
         assert!(!is_gguf_capability_pack(&dir.path().join("missing")));
-    }
-
-    #[test]
-    fn first_pack_file_prefers_oasr_over_safetensors() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("model.safetensors"), b"st").unwrap();
-        fs::write(dir.path().join("model.oasr"), b"GGUF").unwrap();
-        let found = first_pack_file(dir.path()).unwrap();
-        assert_eq!(found.extension().unwrap(), "oasr");
-    }
-
-    #[test]
-    fn first_pack_file_falls_back_to_safetensors_and_subdirs() {
-        let only_st = tempfile::tempdir().unwrap();
-        fs::write(only_st.path().join("model.safetensors"), b"st").unwrap();
-        assert_eq!(
-            first_pack_file(only_st.path())
-                .unwrap()
-                .extension()
-                .unwrap(),
-            "safetensors"
-        );
-
-        let nested = tempfile::tempdir().unwrap();
-        let quant = nested.path().join("q8_0");
-        fs::create_dir(&quant).unwrap();
-        fs::write(quant.join("model.oasr"), b"GGUF").unwrap();
-        assert_eq!(
-            first_pack_file(nested.path()).unwrap().extension().unwrap(),
-            "oasr"
-        );
-    }
-
-    #[test]
-    fn best_pack_in_dir_ignores_non_pack_files() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("readme.txt"), b"x").unwrap();
-        fs::write(dir.path().join("config.json"), b"{}").unwrap();
-        assert!(best_pack_in_dir(dir.path()).is_none());
     }
 }

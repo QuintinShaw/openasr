@@ -5,14 +5,6 @@
 //! is the single authority that makes them visible to CLI, server, and runtime
 //! selection, and it never writes.
 //!
-//! Packs used to be recorded instead as `<models>/<model>/<quant>/installed.json`
-//! beside their `.oasr`. That layout is no longer *read*: it is converted once,
-//! at process start, by `pull::migrate_legacy_model_store`, which still uses
-//! [`validate_legacy_record`] here to decide what is eligible. Keeping two
-//! readable layouts would mean two code paths, doubled test surface, and a
-//! precedence rule whose only job is to be wrong eventually -- and, as shipped,
-//! it let a converted store keep a full duplicate of every pack forever.
-
 use std::{
     collections::HashSet,
     fs, io,
@@ -276,40 +268,6 @@ fn real_path_under(root: &Path, relative: PathBuf) -> bool {
     false
 }
 
-/// Shared with the pull path's legacy-record migration: only a record that this
-/// reader would accept is eligible to be re-admitted into the content store.
-pub(crate) fn validate_legacy_record(pack: &InstalledPack, quant_dir: &Path) -> Result<(), String> {
-    validate_safe_relative_path("model id", &pack.model_id)?;
-    validate_safe_relative_path("quant", &pack.quant)?;
-    validate_safe_relative_path("filename", &pack.filename)?;
-    if pack.filename.contains('/')
-        || pack.filename.contains('\\')
-        || !crate::has_openasr_runtime_pack_extension(&pack.filename)
-    {
-        return Err("legacy filename is not an .oasr basename".to_string());
-    }
-    let Some(model_dir) = quant_dir.parent() else {
-        return Err("legacy quant directory has no model parent".to_string());
-    };
-    if file_name(model_dir) != Some(pack.model_id.as_str())
-        || file_name(quant_dir) != Some(pack.quant.as_str())
-        || pack.path != quant_dir.join(&pack.filename)
-    {
-        return Err("legacy record does not match its directory".to_string());
-    }
-    let metadata =
-        fs::symlink_metadata(&pack.path).map_err(|_| "legacy pack file is missing".to_string())?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-        return Err("legacy pack is not a regular file".to_string());
-    }
-    if metadata.len() != pack.size_bytes {
-        return Err("legacy pack size does not match record".to_string());
-    }
-    crate::verify_native_runtime_model_pack_path(&pack.path)
-        .map_err(|error| format!("legacy pack fails runtime validation: {error}"))?;
-    Ok(())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -433,17 +391,16 @@ pub(crate) mod tests {
 
     #[test]
     fn legacy_layout_is_not_a_discovery_source() {
-        // The reader knows exactly one layout. An unconverted legacy tree is
-        // invisible here by design; `migrate_legacy_model_store` is what makes
-        // it visible, and it runs at startup.
+        // The reader knows exactly one layout. A legacy tree is
+        // invisible here by design; only a new installation makes
+        // it visible.
         let home = TempDir::new().unwrap();
         let legacy_path = write_legacy_pack(home.path(), "xasr-zh-en", "q4_k");
         assert!(legacy_path.is_file());
 
         let store = InstalledModelStore::read(home.path()).unwrap();
         assert!(store.packs().is_empty());
-        // Not an error either: an unconverted tree is a pending migration, not a
-        // corrupt store.
+        // An old tree is not a corrupt CAS store.
         assert!(store.diagnostics().is_empty());
     }
 
@@ -457,11 +414,12 @@ pub(crate) mod tests {
             "abababababababababababababababababababababababababababababababab",
             7,
         );
-        fs::write(
-            home.path().join("config.json"),
-            r#"{"default_model":"xasr-zh-en"}"#,
-        )
-        .unwrap();
+        let pack = InstalledModelStore::read(home.path())
+            .unwrap()
+            .into_packs()
+            .remove(0);
+        crate::default_selection::persist(home.path(), &pack, crate::QuantPreference::Auto)
+            .unwrap();
 
         let resolved = crate::default_selection::resolve_with_catalog(home.path(), None).unwrap();
         assert!(matches!(

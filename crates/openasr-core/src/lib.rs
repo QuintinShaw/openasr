@@ -439,19 +439,18 @@ pub use output::{
 };
 pub use pull::{
     BackendFileFormat, BackendPackDownloadPlan, BackendStoreGcReport, InstalledBackend,
-    InstalledPack, LegacyMigrationFailure, LegacyMigrationReport, ModelPackPreflightReceipt,
-    PullError, PullModelPackRequest, PullProgress, available_disk_space_bytes,
-    backend_artifact_fingerprint, backend_pack_download_plan, gc_backend_store,
-    install_backend_pack, install_backend_pack_from_local_path,
+    InstalledPack, ModelPackPreflightReceipt, PullError, PullModelPackRequest, PullProgress,
+    available_disk_space_bytes, backend_artifact_fingerprint, backend_pack_download_plan,
+    gc_backend_store, install_backend_pack, install_backend_pack_from_local_path,
     install_catalog_model_pack_from_path,
     install_catalog_model_pack_from_path_with_execution_services, install_model_pack_from_path,
     install_model_pack_from_path_with_execution_services, installed_backend_protected_bytes,
-    list_installed_backend_packs, list_installed_packs, migrate_legacy_model_store,
-    migrate_model_store_at_startup, open_installed_content_lease, preflight_model_pack_for_install,
-    preflight_model_pack_with_receipt, pull_model_pack, remove_model_pack,
-    remove_model_pack_with_execution_services, resolve_catalog_model_pack_from_path,
-    resolve_installed_pack_path, resolve_installed_pack_reference,
-    resolve_installed_pack_reference_with_catalog, uninstall_backend_packs_for_vendor,
+    list_installed_backend_packs, list_installed_packs, open_installed_content_lease,
+    preflight_model_pack_for_install, preflight_model_pack_with_receipt, pull_model_pack,
+    remove_model_pack, remove_model_pack_with_execution_services,
+    resolve_catalog_model_pack_from_path, resolve_installed_pack_path,
+    resolve_installed_pack_reference, resolve_installed_pack_reference_with_catalog,
+    uninstall_backend_packs_for_vendor,
 };
 pub use realtime::{
     BufferedUtterance, CaptureBackpressureQueue, CaptureEngine, CaptureEngineError,
@@ -518,4 +517,4 @@ pub use transport::{
 };
 
 mod user_data;
-pub use user_data::{UserDataError, prepare_user_data};
+pub use user_data::{UserDataError, UserDataPreparation, prepare_user_data};
