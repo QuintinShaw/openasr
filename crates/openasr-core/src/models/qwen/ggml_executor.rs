@@ -62,10 +62,9 @@ use crate::models::seq2seq_word_timestamps::seq2seq_word_timestamps_from_generat
 use crate::models::serve_batch_env::ServeBatchPolicy;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwner};
 use crate::nn::causal_lm::{
-    LlmSerialPrefill, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrLlmLogitsHead,
-    Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptTokenInput,
-    QwenQkvExecutionMode, SerialDecodeOptions, SerialDecodeSession, qwen_decoder_graph_config,
-    qwen_runtime_graph_config,
+    LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmLogitsHead, LlmLogitsHeadRuntime,
+    LlmPromptTokenInput, LlmSerialPrefill, LlmWholeDecoderGraphExecutor, QwenQkvExecutionMode,
+    SerialDecodeOptions, SerialDecodeSession, qwen_decoder_graph_config, qwen_runtime_graph_config,
 };
 use crate::{
     GgmlAsrExecutionError, GgmlAsrExecutionResult, GgmlAsrExecutionViewRequest,
@@ -119,9 +118,9 @@ impl std::fmt::Debug for Qwen3AsrAudioEncoderRuntimeActorState {
 }
 
 struct Qwen3AsrDecoderRuntimeActorState {
-    whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
-    logits_head: Arc<Qwen3AsrLlmLogitsHead>,
-    logits_head_runtime: Qwen3AsrLlmLogitsHeadRuntime,
+    whole_decoder: LlmWholeDecoderGraphExecutor,
+    logits_head: Arc<LlmLogitsHead>,
+    logits_head_runtime: LlmLogitsHeadRuntime,
     model: PreparedRuntimeHandle<BuiltinPreparedRuntime>,
 }
 
@@ -144,10 +143,7 @@ pub(super) struct Qwen3AsrRuntimeOwnerState {
 impl Qwen3AsrRuntimeOwnerState {
     pub(super) fn batch_decoder(
         &mut self,
-    ) -> (
-        &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        &mut Qwen3AsrLlmLogitsHeadRuntime,
-    ) {
+    ) -> (&mut LlmWholeDecoderGraphExecutor, &mut LlmLogitsHeadRuntime) {
         (
             &mut self.decoder.whole_decoder,
             &mut self.decoder.logits_head_runtime,
@@ -175,7 +171,7 @@ impl Qwen3AsrDecoderRuntimeActorState {
             .ok_or_else(|| Qwen3AsrGgmlExecutorError::RuntimeContractViolation {
                 reason: "decoder received a non-qwen prepared runtime".to_string(),
             })?;
-        let whole_decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
+        let whole_decoder = LlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
             &prepared_runtime.decoder_plan,
             preflight,
             prepared_runtime.logits_head.fused_top1_spec(),
@@ -473,7 +469,7 @@ enum Qwen3AsrGgmlExecutorError {
     #[error("qwen3-asr decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
-        source: Qwen3AsrKvCacheCapacityError,
+        source: LlmKvCacheCapacityError,
     },
     #[error("qwen3-asr llm logits head failed: {reason}")]
     LlmLogitsHeadFailed { reason: String },
@@ -667,7 +663,7 @@ impl Qwen3AsrGgmlExecutor {
             })?;
         // Only decoder layer handles are unique Rust heap. The shared model
         // and all native allocations have separate admission and receipts.
-        let retained = Qwen3AsrLlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(
+        let retained = LlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(
             model.decoder_plan.layer_count(),
         )
         .map_err(|reason| Qwen3AsrGgmlExecutorError::RuntimeOwnershipFailed {
@@ -910,7 +906,7 @@ impl Qwen3AsrGgmlExecutor {
                     reason: "audio pad position overflowed".to_string(),
                 },
             )?;
-        let prompt_token_input = Qwen3AsrPromptTokenInput {
+        let prompt_token_input = LlmPromptTokenInput {
             token_ids: decode_prompt.token_ids.clone(),
             audio_rows: audio_embeddings.rows,
             audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
@@ -937,7 +933,7 @@ impl Qwen3AsrGgmlExecutor {
             .map_err(|error| Qwen3AsrGgmlExecutorError::DecodeBudgetUnavailable {
                 reason: error.to_string(),
             })?;
-        let kv_capacity = Qwen3AsrKvCacheCapacity::from_decoder_state(
+        let kv_capacity = LlmKvCacheCapacity::from_decoder_state(
             &request.decoder_state,
             super::capacity::QWEN3_SELF_KV_STATE_ID,
         )

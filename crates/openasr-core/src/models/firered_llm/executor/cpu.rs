@@ -194,7 +194,7 @@ impl Cache {
         &self,
         control: &crate::TranscriptionControl,
         runtime: ResolvedFamilyRuntimeInput,
-        capacity: Qwen3AsrKvCacheCapacity,
+        capacity: LlmKvCacheCapacity,
         model: (&PreparedRuntimeHandle<Model>, &SealedModelTicket),
         encoder: FireRedEncoderMetadata,
         decoder: FireRedLlmDecoderMetadata,
@@ -459,7 +459,7 @@ mod tests {
             executor.cpu.checkout(
                 control,
                 runtime,
-                Qwen3AsrKvCacheCapacity::new(64, 128).unwrap(),
+                LlmKvCacheCapacity::new(64, 128).unwrap(),
                 (&model, &ticket),
                 parse_firered_llm_encoder_metadata(p.metadata()).unwrap(),
                 parse_firered_llm_decoder_metadata(p.metadata()).unwrap(),

@@ -1,14 +1,14 @@
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Qwen3AsrDecodePrompt {
+pub(crate) struct LlmDecodePrompt {
     pub token_ids: Vec<u32>,
     pub audio_pad_start_index: usize,
     pub audio_pad_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Qwen3AsrPromptEmbeddings {
+pub(crate) struct LlmPromptEmbeddings {
     pub hidden_size: usize,
     pub token_count: usize,
     // Layout: token-major row-contiguous ([token][hidden]) f32.
@@ -21,14 +21,14 @@ pub(crate) struct Qwen3AsrPromptEmbeddings {
 /// they replace and supports both contiguous Qwen-style spans and MOSS's
 /// sparse marker layout.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Qwen3AsrPromptTokenInput {
+pub(crate) struct LlmPromptTokenInput {
     pub token_ids: Vec<u32>,
     pub audio_rows: Vec<f32>,
     pub audio_positions: Vec<usize>,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub(crate) enum Qwen3AsrPromptEmbeddingError {
+pub(crate) enum LlmPromptEmbeddingError {
     #[error(
         "qwen3-asr prompt embedding token rows shape is invalid: token_count={token_count} hidden_size={hidden_size} values_len={values_len}"
     )]
@@ -68,7 +68,7 @@ pub(crate) enum Qwen3AsrPromptEmbeddingError {
 /// Sparse-position counterpart to
 /// [`build_qwen3_prompt_embeddings_with_audio_splice`]. This is the shared
 /// CPU fallback for device prompt prefill: GPU-class direct graphs consume the
-/// same [`Qwen3AsrPromptTokenInput`] through `get_rows` + `set_rows`, while a
+/// same [`LlmPromptTokenInput`] through `get_rows` + `set_rows`, while a
 /// CPU/scheduler path gathers the canonical token table once and calls here.
 pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
     token_count: usize,
@@ -76,16 +76,16 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
     hidden_size: usize,
     mut token_rows: Vec<f32>,
     audio_rows: &[f32],
-) -> Result<Qwen3AsrPromptEmbeddings, Qwen3AsrPromptEmbeddingError> {
+) -> Result<LlmPromptEmbeddings, LlmPromptEmbeddingError> {
     let expected_token_values = token_count.checked_mul(hidden_size).ok_or(
-        Qwen3AsrPromptEmbeddingError::InvalidTokenRowsShape {
+        LlmPromptEmbeddingError::InvalidTokenRowsShape {
             token_count,
             hidden_size,
             values_len: token_rows.len(),
         },
     )?;
     if hidden_size == 0 || token_rows.len() != expected_token_values {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidTokenRowsShape {
+        return Err(LlmPromptEmbeddingError::InvalidTokenRowsShape {
             token_count,
             hidden_size,
             values_len: token_rows.len(),
@@ -94,10 +94,10 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
     if token_rows.iter().any(|value| !value.is_finite())
         || audio_rows.iter().any(|value| !value.is_finite())
     {
-        return Err(Qwen3AsrPromptEmbeddingError::NonFiniteValues);
+        return Err(LlmPromptEmbeddingError::NonFiniteValues);
     }
     if !audio_rows.len().is_multiple_of(hidden_size) {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidAudioRowsShape {
+        return Err(LlmPromptEmbeddingError::InvalidAudioRowsShape {
             audio_frame_count: audio_positions.len(),
             hidden_size,
             values_len: audio_rows.len(),
@@ -116,7 +116,7 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
                         .is_none_or(|previous| audio_positions[previous] < position)
             });
     if !positions_valid {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidAudioPositions {
+        return Err(LlmPromptEmbeddingError::InvalidAudioPositions {
             positions_len: audio_positions.len(),
             audio_row_count,
             token_count,
@@ -124,14 +124,14 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
     }
     for (audio_index, &token_position) in audio_positions.iter().enumerate() {
         let source_start = audio_index.checked_mul(hidden_size).ok_or(
-            Qwen3AsrPromptEmbeddingError::InvalidAudioPositions {
+            LlmPromptEmbeddingError::InvalidAudioPositions {
                 positions_len: audio_positions.len(),
                 audio_row_count,
                 token_count,
             },
         )?;
         let target_start = token_position.checked_mul(hidden_size).ok_or(
-            Qwen3AsrPromptEmbeddingError::InvalidAudioPositions {
+            LlmPromptEmbeddingError::InvalidAudioPositions {
                 positions_len: audio_positions.len(),
                 audio_row_count,
                 token_count,
@@ -140,7 +140,7 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
         token_rows[target_start..target_start + hidden_size]
             .copy_from_slice(&audio_rows[source_start..source_start + hidden_size]);
     }
-    Ok(Qwen3AsrPromptEmbeddings {
+    Ok(LlmPromptEmbeddings {
         hidden_size,
         token_count,
         token_major_values: token_rows,
@@ -161,13 +161,13 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_positions(
 /// checked span arithmetic, non-finite elements) runs unchanged before the
 /// copy.
 pub(crate) fn build_qwen3_prompt_embeddings_with_audio_splice(
-    decode_prompt: &Qwen3AsrDecodePrompt,
+    decode_prompt: &LlmDecodePrompt,
     hidden_size: usize,
     mut token_rows: Vec<f32>,
     audio_rows: &[f32],
-) -> Result<Qwen3AsrPromptEmbeddings, Qwen3AsrPromptEmbeddingError> {
+) -> Result<LlmPromptEmbeddings, LlmPromptEmbeddingError> {
     if hidden_size == 0 {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidTokenRowsShape {
+        return Err(LlmPromptEmbeddingError::InvalidTokenRowsShape {
             token_count: decode_prompt.token_ids.len(),
             hidden_size,
             values_len: token_rows.len(),
@@ -176,52 +176,52 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_splice(
 
     let token_count = decode_prompt.token_ids.len();
     let expected_token_values = token_count.checked_mul(hidden_size).ok_or(
-        Qwen3AsrPromptEmbeddingError::InvalidTokenRowsShape {
+        LlmPromptEmbeddingError::InvalidTokenRowsShape {
             token_count,
             hidden_size,
             values_len: token_rows.len(),
         },
     )?;
     if token_rows.len() != expected_token_values {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidTokenRowsShape {
+        return Err(LlmPromptEmbeddingError::InvalidTokenRowsShape {
             token_count,
             hidden_size,
             values_len: token_rows.len(),
         });
     }
     if token_rows.iter().any(|value| !value.is_finite()) {
-        return Err(Qwen3AsrPromptEmbeddingError::NonFiniteValues);
+        return Err(LlmPromptEmbeddingError::NonFiniteValues);
     }
 
     let audio_frame_count = decode_prompt.audio_pad_count;
     let expected_audio_values = audio_frame_count.checked_mul(hidden_size).ok_or(
-        Qwen3AsrPromptEmbeddingError::InvalidAudioRowsShape {
+        LlmPromptEmbeddingError::InvalidAudioRowsShape {
             audio_frame_count,
             hidden_size,
             values_len: audio_rows.len(),
         },
     )?;
     if audio_rows.len() != expected_audio_values {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidAudioRowsShape {
+        return Err(LlmPromptEmbeddingError::InvalidAudioRowsShape {
             audio_frame_count,
             hidden_size,
             values_len: audio_rows.len(),
         });
     }
     if audio_rows.iter().any(|value| !value.is_finite()) {
-        return Err(Qwen3AsrPromptEmbeddingError::NonFiniteValues);
+        return Err(LlmPromptEmbeddingError::NonFiniteValues);
     }
 
     let pad_start = decode_prompt.audio_pad_start_index;
     let pad_end = pad_start.checked_add(audio_frame_count).ok_or(
-        Qwen3AsrPromptEmbeddingError::InvalidAudioPadSpan {
+        LlmPromptEmbeddingError::InvalidAudioPadSpan {
             audio_pad_start_index: pad_start,
             audio_pad_count: audio_frame_count,
             token_count,
         },
     )?;
     if pad_end > token_count {
-        return Err(Qwen3AsrPromptEmbeddingError::InvalidAudioPadSpan {
+        return Err(LlmPromptEmbeddingError::InvalidAudioPadSpan {
             audio_pad_start_index: pad_start,
             audio_pad_count: audio_frame_count,
             token_count,
@@ -233,15 +233,16 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_splice(
     // `expected_audio_values == audio_rows.len()` and `pad_end <= token_count`
     // (so the dst span ends within `token_rows`). The checked offsets keep the
     // overflow guard the per-frame loop used to carry.
-    let dst_start = pad_start.checked_mul(hidden_size).ok_or(
-        Qwen3AsrPromptEmbeddingError::InvalidAudioPadSpan {
-            audio_pad_start_index: pad_start,
-            audio_pad_count: audio_frame_count,
-            token_count,
-        },
-    )?;
+    let dst_start =
+        pad_start
+            .checked_mul(hidden_size)
+            .ok_or(LlmPromptEmbeddingError::InvalidAudioPadSpan {
+                audio_pad_start_index: pad_start,
+                audio_pad_count: audio_frame_count,
+                token_count,
+            })?;
     let dst_end = dst_start.checked_add(expected_audio_values).ok_or(
-        Qwen3AsrPromptEmbeddingError::InvalidAudioPadSpan {
+        LlmPromptEmbeddingError::InvalidAudioPadSpan {
             audio_pad_start_index: pad_start,
             audio_pad_count: audio_frame_count,
             token_count,
@@ -249,7 +250,7 @@ pub(crate) fn build_qwen3_prompt_embeddings_with_audio_splice(
     )?;
     token_rows[dst_start..dst_end].copy_from_slice(&audio_rows[..expected_audio_values]);
 
-    Ok(Qwen3AsrPromptEmbeddings {
+    Ok(LlmPromptEmbeddings {
         hidden_size,
         token_count,
         token_major_values: token_rows,
@@ -262,7 +263,7 @@ mod tests {
 
     #[test]
     fn prompt_embedding_splice_replaces_audio_pad_rows_only() {
-        let prompt = Qwen3AsrDecodePrompt {
+        let prompt = LlmDecodePrompt {
             token_ids: vec![1, 2, 2, 3],
             audio_pad_start_index: 1,
             audio_pad_count: 2,
@@ -293,7 +294,7 @@ mod tests {
 
     #[test]
     fn prompt_embedding_splice_rejects_audio_shape_mismatch() {
-        let prompt = Qwen3AsrDecodePrompt {
+        let prompt = LlmDecodePrompt {
             token_ids: vec![1, 2, 2, 3],
             audio_pad_start_index: 1,
             audio_pad_count: 2,
@@ -303,7 +304,7 @@ mod tests {
                 .expect_err("audio shape mismatch must fail");
         assert!(matches!(
             error,
-            Qwen3AsrPromptEmbeddingError::InvalidAudioRowsShape { .. }
+            LlmPromptEmbeddingError::InvalidAudioRowsShape { .. }
         ));
     }
 
@@ -335,7 +336,7 @@ mod tests {
         .expect_err("duplicate positions must fail");
         assert!(matches!(
             error,
-            Qwen3AsrPromptEmbeddingError::InvalidAudioPositions { .. }
+            LlmPromptEmbeddingError::InvalidAudioPositions { .. }
         ));
     }
 }

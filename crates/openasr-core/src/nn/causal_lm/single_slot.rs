@@ -3,8 +3,7 @@
 #[cfg(test)]
 use super::QwenReusableDecodeInputKind;
 use super::{
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, qwen_llm_layer_weights,
-    qwen_llm_stack_config,
+    LlmWholeDecoderGraphExecutor, LlmWholeStepOutput, qwen_llm_layer_weights, qwen_llm_stack_config,
 };
 use crate::ggml_runtime::{GgmlCpuGraphError, GgmlRopeExtParams};
 #[cfg(test)]
@@ -59,7 +58,7 @@ impl FreshSlotKv {
     }
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     pub(crate) fn new_fresh_slot_kv(
         &self,
         id: SlotId,
@@ -99,7 +98,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         hidden: &[f32],
         project_logits: bool,
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         let invalid = || GgmlCpuGraphError::UnsupportedInputs {
             reason: "fresh KV append must match the slot and its written prefix",
@@ -212,7 +211,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         } else {
             (values, None)
         };
-        Ok(Qwen3AsrLlmWholeStepOutput {
+        Ok(LlmWholeStepOutput {
             hidden,
             fused_logits,
             layer_kv: Vec::new(),
@@ -231,7 +230,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         position: usize,
         hidden: &[f32],
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         if id != slot.id
             || position != slot.written
             || position >= slot.limit

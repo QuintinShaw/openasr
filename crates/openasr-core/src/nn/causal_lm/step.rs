@@ -3,10 +3,10 @@ use super::kv_seed::{
     seed_qwen_batched_resident_kv_slot,
 };
 use super::{
-    Qwen3AsrLayerKvCacheState, Qwen3AsrLlmFusedLogitsHeadHandles,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput,
-    Qwen3AsrLlmWholeStepTop1Output, QwenReusableDecodeInput, QwenReusableDecodeInputKind,
-    qwen_llm_graph_context_bytes, qwen_llm_layer_weights, qwen_llm_stack_config,
+    LlmFusedLogitsHeadHandles, LlmLayerKvCacheState, LlmWholeDecoderGraphExecutor,
+    LlmWholeStepOutput, LlmWholeStepTop1Output, QwenReusableDecodeInput,
+    QwenReusableDecodeInputKind, qwen_llm_graph_context_bytes, qwen_llm_layer_weights,
+    qwen_llm_stack_config,
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphError, GgmlCpuTensor, GgmlRopeExtParams, GgmlStaticTensorArena,
@@ -20,7 +20,7 @@ use crate::nn::decoder::{
 
 pub(super) fn build_fused_full_logits<'a>(
     arena: &GgmlStaticTensorArena,
-    logits_head: &Qwen3AsrLlmFusedLogitsHeadHandles,
+    logits_head: &LlmFusedLogitsHeadHandles,
     graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
     state: GgmlCpuTensor<'a>,
     n_seq: usize,
@@ -37,7 +37,7 @@ pub(super) fn build_fused_full_logits<'a>(
 
 pub(super) fn build_fused_logits_top1<'a>(
     arena: &GgmlStaticTensorArena,
-    logits_head: &Qwen3AsrLlmFusedLogitsHeadHandles,
+    logits_head: &LlmFusedLogitsHeadHandles,
     graph: &mut crate::ggml_runtime::GgmlCpuGraphBuilder<'a>,
     state: GgmlCpuTensor<'a>,
     n_seq: usize,
@@ -53,7 +53,7 @@ pub(super) fn validate_fused_top1_token_id(
     device_top1_token_id(token_id, vocab_size)
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     /// Run one decode token through ALL layers in a single graph. Returns the
     /// final hidden state plus each layer's projected (K, V) for the caller to
     /// write back into the host KV caches. `layer_caches[i]` supplies layer i's
@@ -62,9 +62,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         &mut self,
         hidden: &[f32],
         cache_position: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
+        layer_caches: &[LlmLayerKvCacheState],
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         if hidden.len() != dims.d_model {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -173,7 +173,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             let v = outputs.remove(0);
             layer_kv.push((k, v));
         }
-        Ok(Qwen3AsrLlmWholeStepOutput {
+        Ok(LlmWholeStepOutput {
             hidden: hidden_out,
             fused_logits: None,
             layer_kv,
@@ -231,7 +231,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_position: usize,
         rope_theta: f32,
         max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         if self.serial_cpu_resident_kv() {
             self.run_step_reused_batched(hidden, &[cache_position], rope_theta, max_positions)
         } else {
@@ -245,7 +245,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_position: usize,
         rope_theta: f32,
         max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         let n_seq = 1;
         if hidden.len() != dims.d_model {
@@ -330,7 +330,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         let compute_started_at = std::time::Instant::now();
         let hidden_out = graph.compute_output_f32(state, dims.d_model)?;
         let compute_micros = compute_started_at.elapsed().as_micros();
-        Ok(Qwen3AsrLlmWholeStepOutput {
+        Ok(LlmWholeStepOutput {
             hidden: hidden_out,
             fused_logits: None,
             layer_kv: Vec::new(),
@@ -349,7 +349,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_step_reused_batched_inner(
             QwenReusableDecodeInput::Hidden(hidden),
             cache_positions,
@@ -365,7 +365,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_step_reused_batched_inner(
             QwenReusableDecodeInput::TokenIds(token_ids),
             cache_positions,
@@ -379,10 +379,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         &mut self,
         token_ids: &[u32],
         cache_positions: &[usize],
-        seeded_layer_kv_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+        seeded_layer_kv_by_sequence: &[&[LlmLayerKvCacheState]],
         rope_theta: f32,
         max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_step_reused_batched_inner(
             QwenReusableDecodeInput::TokenIds(token_ids),
             cache_positions,
@@ -398,7 +398,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
-    ) -> Result<Qwen3AsrLlmWholeStepTop1Output, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepTop1Output, GgmlCpuGraphError> {
         self.run_step_reused_batched_top1_inner(
             QwenReusableDecodeInput::TokenIds(token_ids),
             cache_positions,
@@ -414,7 +414,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     /// prompt plus every generated token except the current last token.
     pub(crate) fn reset_reused_batched_seeded(
         &mut self,
-        seeded_layer_kv_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+        seeded_layer_kv_by_sequence: &[&[LlmLayerKvCacheState]],
         rope_theta: f32,
         max_positions: usize,
     ) -> Result<(), GgmlCpuGraphError> {
@@ -438,7 +438,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         &mut self,
         slot_index: usize,
         cache_position: usize,
-        layer_kv: &[Qwen3AsrLayerKvCacheState],
+        layer_kv: &[LlmLayerKvCacheState],
         max_positions: usize,
     ) -> Result<(), GgmlCpuGraphError> {
         let dims = self.dims;
@@ -500,7 +500,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         n_seq: usize,
         max_positions: usize,
         rope_theta: f32,
-        seed: Option<(&[usize], &[&[Qwen3AsrLayerKvCacheState]])>,
+        seed: Option<(&[usize], &[&[LlmLayerKvCacheState]])>,
         input_kind: QwenReusableDecodeInputKind,
     ) -> Result<(), GgmlCpuGraphError> {
         self.require_native_gqa_for_multi_sequence(n_seq)?;
@@ -686,7 +686,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
-        seeded_layer_kv_by_sequence: Option<&[&[Qwen3AsrLayerKvCacheState]]>,
+        seeded_layer_kv_by_sequence: Option<&[&[LlmLayerKvCacheState]]>,
     ) -> Result<usize, GgmlCpuGraphError> {
         let dims = self.dims;
         let n_seq = cache_positions.len();
@@ -833,8 +833,8 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
-        seeded_layer_kv_by_sequence: Option<&[&[Qwen3AsrLayerKvCacheState]]>,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+        seeded_layer_kv_by_sequence: Option<&[&[LlmLayerKvCacheState]]>,
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let n_seq = cache_positions.len();
         let expected_hidden = self.prepare_reused_batched_step(
             input,
@@ -870,7 +870,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 )
             };
         let compute_micros = compute_started_at.elapsed().as_micros();
-        Ok(Qwen3AsrLlmWholeStepOutput {
+        Ok(LlmWholeStepOutput {
             hidden: hidden_out,
             fused_logits,
             layer_kv: Vec::new(),
@@ -885,8 +885,8 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         cache_positions: &[usize],
         rope_theta: f32,
         max_positions: usize,
-        seeded_layer_kv_by_sequence: Option<&[&[Qwen3AsrLayerKvCacheState]]>,
-    ) -> Result<Qwen3AsrLlmWholeStepTop1Output, GgmlCpuGraphError> {
+        seeded_layer_kv_by_sequence: Option<&[&[LlmLayerKvCacheState]]>,
+    ) -> Result<LlmWholeStepTop1Output, GgmlCpuGraphError> {
         if self.fused_logits_head.is_none() {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "whole-decoder fused logits head is not configured",
@@ -928,6 +928,6 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 actual: 0,
             })
             .and_then(|token_id| validate_fused_top1_token_id(token_id, vocab_size))?;
-        Ok(Qwen3AsrLlmWholeStepTop1Output { token_id })
+        Ok(LlmWholeStepTop1Output { token_id })
     }
 }

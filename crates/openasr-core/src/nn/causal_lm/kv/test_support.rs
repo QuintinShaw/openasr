@@ -1,14 +1,14 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Qwen3AsrLayerKvCacheSnapshot {
+pub(crate) struct LlmLayerKvCacheSnapshot {
     pub written_positions: usize,
     pub key_width: usize,
     pub value_width: usize,
     pub element_type: GgmlKvElementType,
 }
 
-impl Qwen3AsrHostKvCacheOwner {
+impl LlmHostKvCacheOwner {
     /// Allocate a second admitted owner and copy one written prefix from an
     /// existing owner. The source remains charged while the destination is
     /// pending/committed, so the broker accounts for the real fork peak.
@@ -88,11 +88,11 @@ impl Qwen3AsrHostKvCacheOwner {
 
     pub(crate) fn has_materialized_payload(&self) -> bool {
         self.iter()
-            .all(Qwen3AsrLayerKvCacheState::has_materialized_storage)
+            .all(LlmLayerKvCacheState::has_materialized_storage)
     }
 }
 
-impl Qwen3AsrLayerKvCacheState {
+impl LlmLayerKvCacheState {
     /// Host-F32 convenience constructor for tests and F32-pinned harnesses.
     /// Production whole-decoder paths use [`Self::new_with_element_type`] with
     /// the resolved `kv_cache_spec().host` so Q8 and F32 stay aligned.
@@ -519,8 +519,8 @@ impl Qwen3AsrLayerKvCacheState {
         Ok(())
     }
 
-    pub(crate) fn snapshot_written(&self) -> Result<Qwen3AsrLayerKvCacheSnapshot, String> {
-        Ok(Qwen3AsrLayerKvCacheSnapshot {
+    pub(crate) fn snapshot_written(&self) -> Result<LlmLayerKvCacheSnapshot, String> {
+        Ok(LlmLayerKvCacheSnapshot {
             written_positions: self.written_positions,
             key_width: self.key_width(),
             value_width: self.value_width(),

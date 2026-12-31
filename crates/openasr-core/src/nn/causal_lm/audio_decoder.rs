@@ -1,9 +1,9 @@
 //! Bind shared serial attention to the audio decoder weights and logits head.
 
 use super::{
-    LlmSerialPrefill, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptTokenInput, QwenDecoderTailLoadError,
-    SerialDecodeOptions, SerialDecodeSession,
+    LlmKvCacheCapacity, LlmLogitsHead, LlmLogitsHeadRuntime, LlmPromptTokenInput, LlmSerialPrefill,
+    LlmWholeDecoderGraphExecutor, QwenDecoderTailLoadError, SerialDecodeOptions,
+    SerialDecodeSession,
 };
 use crate::api::backend::TranscriptionControl;
 use crate::ggml_runtime::GgmlCpuGraphBackend;
@@ -49,9 +49,9 @@ pub(crate) enum AudioDecoderError {
 }
 
 pub(crate) struct QwenAudioDecoder<M> {
-    whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
-    logits_head: Qwen3AsrLlmLogitsHead,
-    logits_runtime: Qwen3AsrLlmLogitsHeadRuntime,
+    whole_decoder: LlmWholeDecoderGraphExecutor,
+    logits_head: LlmLogitsHead,
+    logits_runtime: LlmLogitsHeadRuntime,
     token_embedding: MappedTokenEmbeddingTable,
     metadata: M,
 }
@@ -114,8 +114,8 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
     }
 
     pub(crate) fn from_graph(
-        whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_head: Qwen3AsrLlmLogitsHead,
+        whole_decoder: LlmWholeDecoderGraphExecutor,
+        logits_head: LlmLogitsHead,
         token_embedding: MappedTokenEmbeddingTable,
         metadata: M,
         backend: GgmlCpuGraphBackend,
@@ -138,8 +138,8 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
 
     pub(crate) fn serial_session<'a>(
         &'a mut self,
-        prompt: Qwen3AsrPromptTokenInput,
-        capacity: Qwen3AsrKvCacheCapacity,
+        prompt: LlmPromptTokenInput,
+        capacity: LlmKvCacheCapacity,
         control: &'a TranscriptionControl,
     ) -> Result<SerialDecodeSession<'a>, Seq2SeqGreedyDecodeError> {
         let prefill = if self.whole_decoder.supports_graph_reuse() {

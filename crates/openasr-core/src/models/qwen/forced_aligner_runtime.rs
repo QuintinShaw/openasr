@@ -50,11 +50,10 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryOwner, SystemMemoryOwnerError,
 };
-use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::LlmDecodePrompt;
 use crate::nn::causal_lm::{
-    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError, Qwen3AsrLlmWholeDecoderGraphExecutor,
-    Qwen3AsrPromptEmbeddingError, QwenWholeDecoderPlan,
-    build_qwen3_prompt_embeddings_with_audio_splice,
+    LlmLogitsHead, LlmLogitsHeadError, LlmPromptEmbeddingError, LlmWholeDecoderGraphExecutor,
+    QwenWholeDecoderPlan, build_qwen3_prompt_embeddings_with_audio_splice,
 };
 
 /// Same rope theta as the shared qwen3-asr LLM stack (`QWEN_ROPE_THETA` in
@@ -201,13 +200,13 @@ pub(crate) enum Qwen3ForcedAlignerRuntimeError {
     #[error("qwen3-forced-aligner token embedding failed: {0}")]
     TokenEmbeddingFailed(#[from] MappedTokenEmbeddingError),
     #[error("qwen3-forced-aligner prompt embedding failed: {0}")]
-    PromptEmbeddingFailed(#[from] Qwen3AsrPromptEmbeddingError),
+    PromptEmbeddingFailed(#[from] LlmPromptEmbeddingError),
     #[error("qwen3-forced-aligner llm prefill input failed: {0}")]
     LlmPrefillInputFailed(#[from] Qwen3AsrLlmPrefillInputError),
     #[error("qwen3-forced-aligner llm graph failed: {reason}")]
     LlmGraphFailed { reason: String },
     #[error("qwen3-forced-aligner logits head failed: {0}")]
-    LogitsHeadFailed(#[from] Qwen3AsrLlmLogitsHeadError),
+    LogitsHeadFailed(#[from] LlmLogitsHeadError),
     #[error(
         "qwen3-forced-aligner expected {expected} <timestamp> positions (2 per word x {word_count} words), found {found}"
     )]
@@ -221,7 +220,7 @@ pub(crate) enum Qwen3ForcedAlignerRuntimeError {
     #[error("qwen3-forced-aligner GGUF tensor read failed: {0}")]
     TensorRead(#[from] GgufTensorDataReadError),
     #[error("qwen3-forced-aligner llm layer projection load failed: {0}")]
-    LlmTransformerFailed(#[from] crate::nn::causal_lm::Qwen3AsrLlmTransformerError),
+    LlmTransformerFailed(#[from] crate::nn::causal_lm::LlmTransformerError),
     #[error("qwen3-forced-aligner prepared assets admission failed: {reason}")]
     PreparedAssetsAdmissionFailed { reason: String },
     #[error(
@@ -539,7 +538,7 @@ fn resolved_runtime_for_backend(
 /// space" byte-level-BPE segmentation the reference gets from splitting on
 /// added-token boundaries before re-tokenizing.
 ///
-/// Returns the assembled `Qwen3AsrDecodePrompt` (for the shared audio-splice
+/// Returns the assembled `LlmDecodePrompt` (for the shared audio-splice
 /// prompt-embedding builder) plus the ordered list of `<timestamp>` token
 /// positions (two per word: start, end).
 pub(crate) fn build_forced_aligner_decode_prompt(
@@ -548,7 +547,7 @@ pub(crate) fn build_forced_aligner_decode_prompt(
     merge_rank: &std::collections::BTreeMap<String, usize>,
     word_list: &[String],
     audio_frame_count: usize,
-) -> Result<(Qwen3AsrDecodePrompt, Vec<usize>), Qwen3ForcedAlignerRuntimeError> {
+) -> Result<(LlmDecodePrompt, Vec<usize>), Qwen3ForcedAlignerRuntimeError> {
     let encode = |text: &str| -> Result<Vec<u32>, Qwen3ForcedAlignerRuntimeError> {
         encode_prompt_text(text, token_to_id, merge_rank, "Qwen3-ForcedAligner")
             .map_err(Qwen3ForcedAlignerRuntimeError::TokenizerFailed)
@@ -572,7 +571,7 @@ pub(crate) fn build_forced_aligner_decode_prompt(
     }
 
     Ok((
-        Qwen3AsrDecodePrompt {
+        LlmDecodePrompt {
             token_ids,
             audio_pad_start_index,
             audio_pad_count: audio_frame_count,
@@ -592,7 +591,7 @@ pub(crate) struct Qwen3ForcedAlignerPreparedAssets {
     pub mel_frontend_plan: Qwen3AsrMelFrontendPlan,
     pub audio_encoder_weights: Qwen3AsrAudioEncoderWeights,
     pub token_embedding_table: MappedTokenEmbeddingTable,
-    pub logits_head: Qwen3AsrLlmLogitsHead,
+    pub logits_head: LlmLogitsHead,
     pub decoder_plan: QwenWholeDecoderPlan,
 }
 
@@ -918,14 +917,14 @@ fn align_forced_with_stage_backends(
                 reason: "accelerated forced aligner requires a device-bindable token embedding"
                     .to_string(),
             })?;
-        Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_token_embedding(
+        LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_token_embedding(
             &assets.decoder_plan,
             preflight,
             device_embedding,
             backends.decoder,
         )
     } else {
-        Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
+        LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
             &assets.decoder_plan,
             preflight,
             backends.decoder,

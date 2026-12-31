@@ -17,7 +17,7 @@ use crate::models::prepared_runtime_cache::{
 };
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 use crate::nn::causal_lm::{
-    Qwen3AsrLlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError, QwenWholeDecoderPlan,
+    LlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError, QwenWholeDecoderPlan,
     add_qwen_decoder_prepared_runtime_quote, load_qwen_decoder_tail_from_contract,
 };
 
@@ -40,7 +40,7 @@ pub(crate) struct MossTdPreparedRuntime {
     pub(crate) encoder_weights: Arc<MossEncoderWeights>,
     pub(crate) decoder_plan: Arc<QwenWholeDecoderPlan>,
     pub(crate) token_embedding: Arc<MappedTokenEmbeddingTable>,
-    pub(crate) logits_head: Arc<Qwen3AsrLlmLogitsHead>,
+    pub(crate) logits_head: Arc<LlmLogitsHead>,
 }
 
 impl MossTdPreparedRuntime {

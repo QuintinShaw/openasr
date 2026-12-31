@@ -7,10 +7,9 @@ use thiserror::Error;
 use crate::ggml_runtime::ResolvedFamilyRuntimeInput;
 use crate::models::mapped_token_embedding::MappedTokenEmbeddingTable;
 use crate::nn::causal_lm::{
-    LlmSerialPrefill, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadRuntime,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptTokenInput,
-    QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan, SerialDecodeOptions,
-    SerialDecodeSession,
+    LlmKvCacheCapacity, LlmLogitsHead, LlmLogitsHeadRuntime, LlmPromptTokenInput, LlmSerialPrefill,
+    LlmWholeDecoderGraphExecutor, QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
+    SerialDecodeOptions, SerialDecodeSession,
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa,
 };
 
@@ -35,9 +34,9 @@ pub(crate) enum MossTdDecoderError {
 
 /// One prepared decoder owner; the session borrows its compiled graph and tables.
 pub(crate) struct MossTdDecoderRuntime {
-    whole_decoder: Qwen3AsrLlmWholeDecoderGraphExecutor,
-    logits_head: Arc<Qwen3AsrLlmLogitsHead>,
-    logits_runtime: Qwen3AsrLlmLogitsHeadRuntime,
+    whole_decoder: LlmWholeDecoderGraphExecutor,
+    logits_head: Arc<LlmLogitsHead>,
+    logits_runtime: LlmLogitsHeadRuntime,
     token_embedding: Arc<MappedTokenEmbeddingTable>,
 }
 
@@ -67,9 +66,7 @@ impl MossTdDecoderRuntime {
     pub(crate) fn quoted_resident_system_memory_bytes(
         plan: &QwenWholeDecoderPlan,
     ) -> Result<u64, String> {
-        Qwen3AsrLlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(
-            plan.layer_count(),
-        )
+        LlmWholeDecoderGraphExecutor::quoted_retained_system_memory_bytes(plan.layer_count())
     }
 
     pub(crate) fn resident_system_memory_bytes(&self) -> Result<u64, String> {
@@ -79,7 +76,7 @@ impl MossTdDecoderRuntime {
     pub(crate) fn new_with_prepared_state_from_preflight(
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         decoder_plan: Arc<QwenWholeDecoderPlan>,
-        logits_head: Arc<Qwen3AsrLlmLogitsHead>,
+        logits_head: Arc<LlmLogitsHead>,
         token_embedding: Arc<MappedTokenEmbeddingTable>,
         graph_config: crate::ggml_runtime::GgmlCpuGraphConfig,
         resolved_runtime: ResolvedFamilyRuntimeInput,
@@ -155,8 +152,8 @@ impl MossTdDecoderRuntime {
 
     pub(crate) fn serial_session<'a>(
         &'a mut self,
-        prompt: Qwen3AsrPromptTokenInput,
-        capacity: Qwen3AsrKvCacheCapacity,
+        prompt: LlmPromptTokenInput,
+        capacity: LlmKvCacheCapacity,
         control: &'a crate::api::backend::TranscriptionControl,
     ) -> Result<
         SerialDecodeSession<'a>,

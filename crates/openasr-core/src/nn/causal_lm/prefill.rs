@@ -1,7 +1,6 @@
 use super::{
-    CpuPrefill, Qwen3AsrLayerKvCacheState, Qwen3AsrLlmDecodeDims,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, QwenReusableDecodeInputKind,
-    qwen_llm_layer_weights, qwen_llm_stack_config,
+    CpuPrefill, LlmDecodeDims, LlmLayerKvCacheState, LlmWholeDecoderGraphExecutor,
+    LlmWholeStepOutput, QwenReusableDecodeInputKind, qwen_llm_layer_weights, qwen_llm_stack_config,
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphError, GgmlCpuTensor, GgmlKvElementType, GgmlRopeExtParams,
@@ -53,7 +52,7 @@ enum QwenResidentPrefillInput<'a> {
     },
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     /// Native-GQA multi-query prefill chunk width. Root cause of the historical
     /// GPU multi-query prefill divergence: the graph is correct on CPU at every
     /// span (byte-perfect to 256x8), but the ggml CUDA/HIP flash-attn MMA/TILE
@@ -296,7 +295,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         token_major_hidden: &[f32],
         token_count: usize,
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_prefill_with_history(
             token_major_hidden,
             token_count,
@@ -320,7 +319,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         token_major_hidden: &[f32],
         token_count: usize,
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_prefill_with_batched_history(
             token_major_hidden,
             token_count,
@@ -339,9 +338,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         token_count: usize,
         position_offset: usize,
         total_token_count: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
+        layer_caches: &[LlmLayerKvCacheState],
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_prefill_with_history(
             token_major_hidden,
             token_count,
@@ -359,9 +358,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         n_seq: usize,
         position_offset: usize,
         total_token_count: usize,
-        layer_caches_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+        layer_caches_by_sequence: &[&[LlmLayerKvCacheState]],
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         self.run_prefill_with_batched_history(
             sequence_major_hidden,
             token_count,
@@ -473,7 +472,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         max_positions: usize,
         rope_theta: f32,
         control: &crate::api::backend::TranscriptionControl,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         if token_count == 0 {
             return Err(GgmlCpuGraphError::UnsupportedInputs {
                 reason: "whole-decoder resident prefill token count must be positive",
@@ -497,7 +496,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         max_positions: usize,
         rope_theta: f32,
         control: &crate::api::backend::TranscriptionControl,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let width = self.resident_prefill_width(token_count);
         for rows in super::execution_policy::prefill_chunks(token_count, width, false) {
             // Poll at each chunk boundary, before slicing either prompt kind.
@@ -595,7 +594,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         n_seq: usize,
         position_offset: usize,
         kv_span: usize,
-        host_history: Option<&[&[Qwen3AsrLayerKvCacheState]]>,
+        host_history: Option<&[&[LlmLayerKvCacheState]]>,
         hidden_len: Option<usize>,
     ) -> Result<(usize, usize), GgmlCpuGraphError> {
         self.require_native_gqa_for_multi_sequence(n_seq)?;
@@ -736,7 +735,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         max_positions: usize,
         rope_theta: f32,
         materialize_last_hidden: bool,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         let hidden_len = match &input {
             QwenResidentPrefillInput::Hidden(hidden) => Some(hidden.len()),
@@ -1018,7 +1017,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 graph.compute_output_f32(output_state, output_len)?
             };
             let compute_micros = compute_started_at.elapsed().as_micros();
-            Ok(Qwen3AsrLlmWholeStepOutput {
+            Ok(LlmWholeStepOutput {
                 hidden: hidden_out,
                 fused_logits: None,
                 layer_kv: Vec::new(),
@@ -1046,9 +1045,9 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         token_count: usize,
         position_offset: usize,
         total_token_count: usize,
-        layer_caches: &[Qwen3AsrLayerKvCacheState],
+        layer_caches: &[LlmLayerKvCacheState],
         rope_theta: f32,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let layer_caches_by_sequence = [layer_caches];
         self.run_prefill_with_batched_history(
             token_major_hidden,
@@ -1069,10 +1068,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         n_seq: usize,
         position_offset: usize,
         total_token_count: usize,
-        layer_caches_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+        layer_caches_by_sequence: &[&[LlmLayerKvCacheState]],
         rope_theta: f32,
         materialize_layer_kv: bool,
-    ) -> Result<Qwen3AsrLlmWholeStepOutput, GgmlCpuGraphError> {
+    ) -> Result<LlmWholeStepOutput, GgmlCpuGraphError> {
         let dims = self.dims;
         let kv_cache_spec = self.kv_cache_spec;
         let (output_tokens, expected_hidden) = self.validate_prefill_inputs(
@@ -1295,7 +1294,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
                 layer_kv.push((k, v));
             }
         }
-        Ok(Qwen3AsrLlmWholeStepOutput {
+        Ok(LlmWholeStepOutput {
             hidden: hidden_out,
             fused_logits: None,
             layer_kv,
@@ -1306,12 +1305,12 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
 }
 
 fn qwen_prefill_history_inputs_for_layer(
-    dims: Qwen3AsrLlmDecodeDims,
+    dims: LlmDecodeDims,
     kv_span: usize,
     n_seq: usize,
     layer_index: usize,
     prefix_tokens: usize,
-    layer_caches_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+    layer_caches_by_sequence: &[&[LlmLayerKvCacheState]],
 ) -> Result<(Vec<f32>, Vec<f32>), GgmlCpuGraphError> {
     let plane_elems =
         dims.k_width

@@ -1,15 +1,15 @@
-use super::logits::Qwen3AsrLlmFusedLogitsHeadSpec;
+use super::logits::LlmFusedLogitsHeadSpec;
 use super::plan::{
     ProjectionWeightPlan, QwenWholeDecoderLayerPlan, VectorWeightPlan, required_tensor_metadata,
 };
 use super::{
-    CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmWeightHandle,
-    QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE, QkvStorageMode, Qwen3AsrLlmDecodeDims,
-    Qwen3AsrLlmFusedLogitsHeadHandles, Qwen3AsrLlmLayerWeightHandles, Qwen3AsrLlmTransformerError,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, QwenDeviceTokenEmbedding,
-    QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
-    QwenWholeDecoderPlan, qwen_decoder_graph_config, qwen_llm_graph_context_bytes,
-    qwen_llm_uses_resident_kv_graph, resolve_qwen_family_production_kv_cache_policy,
+    CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmDecodeDims,
+    LlmFusedLogitsHeadHandles, LlmLayerWeightHandles, LlmTransformerError, LlmWeightHandle,
+    LlmWholeDecoderGraphExecutor, QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE, QkvStorageMode,
+    QwenDeviceTokenEmbedding, QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode,
+    QwenQkvWeightHandles, QwenWholeDecoderPlan, qwen_decoder_graph_config,
+    qwen_llm_graph_context_bytes, qwen_llm_uses_resident_kv_graph,
+    resolve_qwen_family_production_kv_cache_policy,
 };
 use crate::ggml_runtime::{
     GgmlCpuGraphBackend, GgmlCpuGraphConfig, GgmlCpuGraphError, GgmlCpuGraphRunner,
@@ -44,7 +44,7 @@ pub(super) fn qwen_llm_weight_arena_context_bytes(
 }
 
 impl QwenWholeDecoderLayerPlan {
-    fn dims(&self) -> Result<Qwen3AsrLlmDecodeDims, GgmlCpuGraphError> {
+    fn dims(&self) -> Result<LlmDecodeDims, GgmlCpuGraphError> {
         if self.q.input_width != self.d_model
             || self.k.input_width != self.d_model
             || self.v.input_width != self.d_model
@@ -65,7 +65,7 @@ impl QwenWholeDecoderLayerPlan {
                 reason: "qwen whole-decoder plan has invalid q/kv head ratio",
             });
         }
-        Ok(Qwen3AsrLlmDecodeDims {
+        Ok(LlmDecodeDims {
             d_model: self.d_model,
             q_width: self.q.output_width,
             k_width: self.k.output_width,
@@ -138,7 +138,7 @@ fn allocate_decode_layer_from_plan(
     loaded: Option<&crate::ggml_runtime::GgmlLoadedWeightContext>,
     plan: &QwenWholeDecoderLayerPlan,
     qkv_execution_mode: QwenQkvExecutionMode,
-) -> Result<(Qwen3AsrLlmLayerWeightHandles, Qwen3AsrLlmDecodeDims), GgmlCpuGraphError> {
+) -> Result<(LlmLayerWeightHandles, LlmDecodeDims), GgmlCpuGraphError> {
     let dims = plan.dims()?;
     let has_qk_norm = plan.q_norm.is_some();
     if has_qk_norm != plan.k_norm.is_some() {
@@ -219,7 +219,7 @@ fn allocate_decode_layer_from_plan(
         }
     };
     Ok((
-        Qwen3AsrLlmLayerWeightHandles {
+        LlmLayerWeightHandles {
             attn_norm_weight: attn_norm,
             qkv,
             q_bias,
@@ -366,7 +366,7 @@ fn upload_fused_qkv_from_plan(
 fn upload_decode_layer_from_plan(
     reader: &GgufTensorDataReader,
     arena: &mut GgmlStaticTensorArena,
-    handles: &Qwen3AsrLlmLayerWeightHandles,
+    handles: &LlmLayerWeightHandles,
     plan: &QwenWholeDecoderLayerPlan,
 ) -> Result<usize, GgmlCpuGraphError> {
     let mut peak_staging_bytes = 0usize;
@@ -492,7 +492,7 @@ fn map_tensor_read_error_to_graph(error: GgufTensorDataReadError) -> GgmlCpuGrap
     }
 }
 
-fn map_transformer_error_to_graph(_error: Qwen3AsrLlmTransformerError) -> GgmlCpuGraphError {
+fn map_transformer_error_to_graph(_error: LlmTransformerError) -> GgmlCpuGraphError {
     GgmlCpuGraphError::UnsupportedInputs {
         reason: "qwen whole-decoder tensor metadata changed after planning",
     }
@@ -501,9 +501,9 @@ fn map_transformer_error_to_graph(_error: Qwen3AsrLlmTransformerError) -> GgmlCp
 pub(super) fn allocate_fused_logits_head_tensors(
     arena: &mut GgmlStaticTensorArena,
     loaded: Option<&crate::ggml_runtime::GgmlLoadedWeightContext>,
-    dims: Qwen3AsrLlmDecodeDims,
-    spec: &Qwen3AsrLlmFusedLogitsHeadSpec<'_>,
-) -> Result<Qwen3AsrLlmFusedLogitsHeadHandles, GgmlCpuGraphError> {
+    dims: LlmDecodeDims,
+    spec: &LlmFusedLogitsHeadSpec<'_>,
+) -> Result<LlmFusedLogitsHeadHandles, GgmlCpuGraphError> {
     if spec.d_model != dims.d_model {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "fused logits head hidden width mismatch",
@@ -538,7 +538,7 @@ pub(super) fn allocate_fused_logits_head_tensors(
             )?),
         };
 
-    Ok(Qwen3AsrLlmFusedLogitsHeadHandles {
+    Ok(LlmFusedLogitsHeadHandles {
         vocab_size: spec.vocab_size,
         rms_norm_epsilon: spec.rms_norm_epsilon,
         output_norm_weight,
@@ -548,8 +548,8 @@ pub(super) fn allocate_fused_logits_head_tensors(
 
 pub(super) fn upload_fused_logits_head_weights(
     arena: &mut GgmlStaticTensorArena,
-    handles: &Qwen3AsrLlmFusedLogitsHeadHandles,
-    spec: &Qwen3AsrLlmFusedLogitsHeadSpec<'_>,
+    handles: &LlmFusedLogitsHeadHandles,
+    spec: &LlmFusedLogitsHeadSpec<'_>,
 ) -> Result<(), GgmlCpuGraphError> {
     arena.set_f32_slice(
         handles.output_norm_weight,
@@ -578,7 +578,7 @@ pub(super) fn upload_fused_logits_head_weights(
 /// this function never walks family metadata or tensor-name tables.
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     let graph_config = qwen_decoder_graph_config(request.resolved_runtime.backend());
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config(request, graph_config)
 }
@@ -589,7 +589,7 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan(
 /// infer a provider from a coarse `Gpu` backend or a backend name.
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gqa(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     let graph_config = qwen_decoder_graph_config(request.resolved_runtime.backend());
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa(
         request,
@@ -605,7 +605,7 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_native_gq
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
     graph_config: GgmlCpuGraphConfig,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa(
         request,
         graph_config,
@@ -618,13 +618,13 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config(
 pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_and_native_gqa(
     request: QwenPreparedDecoderGraphCompileRequest<'_>,
     graph_config: GgmlCpuGraphConfig,
-) -> Result<Qwen3AsrLlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
+) -> Result<LlmWholeDecoderGraphExecutor, GgmlCpuGraphError> {
     if graph_config.backend != request.resolved_runtime.backend() {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
             reason: "prepared decoder graph config backend does not match resolved runtime",
         });
     }
-    Qwen3AsrLlmWholeDecoderGraphExecutor::compile_from_plan(
+    LlmWholeDecoderGraphExecutor::compile_from_plan(
         request.plan,
         request.rms_norm_epsilon,
         request.fused_logits_head,
@@ -651,13 +651,13 @@ pub(crate) fn compile_qwen_whole_decoder_graph_from_prepared_plan_with_config_an
     )
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     // Used by aggregate candidate memory quotes.
     pub(crate) fn quoted_retained_system_memory_bytes(layer_count: usize) -> Result<u64, String> {
         let mut bytes = crate::models::system_memory_owner::SystemMemoryCapacity::default();
         bytes.add_usize(
             layer_count
-                .checked_mul(std::mem::size_of::<Qwen3AsrLlmLayerWeightHandles>())
+                .checked_mul(std::mem::size_of::<LlmLayerWeightHandles>())
                 .ok_or_else(|| "qwen decoder layer-handle quote overflowed".to_string())?,
             "qwen resident decoder layer handles",
         )?;
@@ -694,7 +694,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     pub(crate) fn new_from_plan_for_qwen(
         plan: &QwenWholeDecoderPlan,
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
-        fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
+        fused_logits_head: Option<LlmFusedLogitsHeadSpec<'_>>,
         token_embedding: Option<MappedTokenEmbeddingDeviceSpec<'_>>,
         resolved_runtime: ResolvedFamilyRuntimeInput,
         qkv_execution_mode: QwenQkvExecutionMode,
@@ -769,7 +769,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     fn compile_from_plan(
         plan: &QwenWholeDecoderPlan,
         rms_norm_epsilon: f32,
-        fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
+        fused_logits_head: Option<LlmFusedLogitsHeadSpec<'_>>,
         token_embedding: Option<MappedTokenEmbeddingDeviceSpec<'_>>,
         preflight: &crate::ggml_runtime::GgufRuntimeSourcePreflight,
         graph_config: GgmlCpuGraphConfig,

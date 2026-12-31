@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::nn::causal_lm::Qwen3AsrPromptEmbeddings;
+use crate::nn::causal_lm::LlmPromptEmbeddings;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Qwen3AsrLlmPrefillInput {
@@ -34,7 +34,7 @@ pub(crate) enum Qwen3AsrLlmPrefillInputError {
 /// `build_qwen3_prompt_embeddings_with_audio_splice`). Shape and non-finite
 /// validation still runs over the moved buffer before the hand-off.
 pub(crate) fn build_qwen3_llm_prefill_input(
-    prompt_embeddings: Qwen3AsrPromptEmbeddings,
+    prompt_embeddings: LlmPromptEmbeddings,
 ) -> Result<Qwen3AsrLlmPrefillInput, Qwen3AsrLlmPrefillInputError> {
     let token_count = prompt_embeddings.token_count;
     let hidden_size = prompt_embeddings.hidden_size;
@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn llm_prefill_passes_through_token_major_embeddings() {
-        let prompt = Qwen3AsrPromptEmbeddings {
+        let prompt = LlmPromptEmbeddings {
             hidden_size: 2,
             token_count: 3,
             token_major_values: vec![
@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn llm_prefill_rejects_non_finite_embeddings() {
-        let prompt = Qwen3AsrPromptEmbeddings {
+        let prompt = LlmPromptEmbeddings {
             hidden_size: 1,
             token_count: 1,
             token_major_values: vec![f32::NAN],

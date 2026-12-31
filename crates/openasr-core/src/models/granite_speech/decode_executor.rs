@@ -12,7 +12,7 @@
 //! computes Q/K/V for only the newly generated token, appends its K/V, and
 //! attends the single new query against the full cached history (see
 //! `decode_session`). This is the same incremental-decode shape every other
-//! autoregressive family here already uses (qwen `Qwen3AsrLayerKvCacheState`,
+//! autoregressive family here already uses (qwen `LlmLayerKvCacheState`,
 //! firered-llm, cohere), and it replaces the earlier
 //! recompute-the-entire-prefix-every-step path that was `O(n^2)` in decoded
 //! length (~430x realtime for the 2B Granite decoder). The session's outputs are

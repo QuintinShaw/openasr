@@ -12,7 +12,7 @@ fn logits_executor_drops_reusable_session_before_runner() {
     )
     .expect("read logits.rs");
     let struct_body = source
-        .split("struct Qwen3AsrLlmLogitsHeadGraphExecutor {")
+        .split("struct LlmLogitsHeadGraphExecutor {")
         .nth(1)
         .expect("executor struct")
         .split('}')
@@ -136,7 +136,7 @@ fn tied_embedding_and_logits_share_one_mmap_payload_range() {
 
 #[test]
 fn logits_head_hidden_vocab_layout_matches_manual_matmul() {
-    let head = Qwen3AsrLlmLogitsHead {
+    let head = LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 2,
         vocab_size: 3,
@@ -159,7 +159,7 @@ fn logits_head_hidden_vocab_layout_matches_manual_matmul() {
 
 #[test]
 fn logits_head_rejects_wrong_hidden_size() {
-    let head = Qwen3AsrLlmLogitsHead {
+    let head = LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 4,
         vocab_size: 8,
@@ -175,13 +175,13 @@ fn logits_head_rejects_wrong_hidden_size() {
         .expect_err("wrong hidden size must fail");
     assert!(matches!(
         error,
-        Qwen3AsrLlmLogitsHeadError::InvalidHiddenStateShape { .. }
+        LlmLogitsHeadError::InvalidHiddenStateShape { .. }
     ));
 }
 
 #[test]
 fn logits_head_host_batch_matches_concatenated_single_rows() {
-    let head = Qwen3AsrLlmLogitsHead {
+    let head = LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 2,
         vocab_size: 3,
@@ -218,27 +218,27 @@ fn logits_head_batch_rejects_empty_mismatched_and_non_finite_rows() {
         .expect("build explicit logits runtime");
     assert!(matches!(
         runtime.compute_top1_tokens_for_hidden_rows(&head, &[], 0),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_logits_for_hidden_rows(&head, &[], 0),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_top1_tokens_for_hidden_rows(&head, &[1.0, 2.0, 3.0], 2),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_logits_for_hidden_rows(&head, &[1.0, 2.0, 3.0], 2),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidHiddenRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidHiddenRowsShape { .. })
     ));
     assert!(matches!(
         runtime.compute_top1_tokens_for_hidden_rows(&head, &[1.0, f32::NAN, 2.0, 3.0], 2,),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs)
+        Err(LlmLogitsHeadError::NonFiniteInputs)
     ));
     assert!(matches!(
         runtime.compute_logits_for_hidden_rows(&head, &[1.0, f32::NAN, 2.0, 3.0], 2,),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteInputs)
+        Err(LlmLogitsHeadError::NonFiniteInputs)
     ));
 }
 
@@ -246,15 +246,15 @@ fn logits_head_batch_rejects_empty_mismatched_and_non_finite_rows() {
 fn logits_row_postcondition_rejects_wrong_shape_and_non_finite_outputs() {
     assert!(matches!(
         validate_logits_rows(vec![1.0, 2.0], 1, 3),
-        Err(Qwen3AsrLlmLogitsHeadError::InvalidLogitsRowsShape { .. })
+        Err(LlmLogitsHeadError::InvalidLogitsRowsShape { .. })
     ));
     assert!(matches!(
         validate_logits_rows(vec![1.0, f32::NAN, 2.0], 1, 3),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteOutputs)
+        Err(LlmLogitsHeadError::NonFiniteOutputs)
     ));
     assert!(matches!(
         validate_logits_rows(vec![1.0, f32::INFINITY, 2.0], 1, 3),
-        Err(Qwen3AsrLlmLogitsHeadError::NonFiniteOutputs)
+        Err(LlmLogitsHeadError::NonFiniteOutputs)
     ));
 }
 
@@ -288,10 +288,10 @@ fn logits_head_ggml_default_enabled_for_all_backends() {
 #[test]
 fn logits_head_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Qwen3AsrLlmLogitsHead>();
+    assert_send_sync::<LlmLogitsHead>();
 }
 
-fn ggml_logits_head(output_norm_weight: Vec<f32>) -> Qwen3AsrLlmLogitsHead {
+fn ggml_logits_head(output_norm_weight: Vec<f32>) -> LlmLogitsHead {
     // A valid rank-2 [d_model x vocab_size] f32 weight for d_model=2,
     // vocab_size=3, matching the fused-logits fixture in
     // `test_support::tests::fused_logits_top1_selects_first_token_on_equal_logit_tie`.
@@ -300,7 +300,7 @@ fn ggml_logits_head(output_norm_weight: Vec<f32>) -> Qwen3AsrLlmLogitsHead {
         0.3, 0.0, //
         0.3, 0.0,
     ];
-    Qwen3AsrLlmLogitsHead {
+    LlmLogitsHead {
         runtime_identity: next_logits_head_runtime_identity(),
         d_model: 2,
         vocab_size: 3,
@@ -366,7 +366,7 @@ fn explicit_runtime_reuses_one_native_graph_and_rejects_head_aliasing() {
     let distinct_head = ggml_logits_head(vec![1.0, 1.0]);
     assert!(matches!(
         runtime.compute_top1_token_for_last_hidden(&distinct_head, &[1.0, 2.0]),
-        Err(Qwen3AsrLlmLogitsHeadError::RuntimeHeadMismatch)
+        Err(LlmLogitsHeadError::RuntimeHeadMismatch)
     ));
 }
 

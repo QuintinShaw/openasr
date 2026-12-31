@@ -48,9 +48,7 @@ use crate::models::seq2seq_greedy_decode::{Seq2SeqGreedyDecodeError, Seq2SeqGree
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
 };
-use crate::nn::causal_lm::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
+use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput};
 
 use super::audio_tokenizer_graph::{MimoAudiotokEncoderOutput, MimoAudiotokEncoderRuntime};
 use super::decode_prompt::build_mimo_asr_decode_prompt;
@@ -108,7 +106,7 @@ enum MimoAsrExecutorError {
     #[error("mimo-asr decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
-        source: Qwen3AsrKvCacheCapacityError,
+        source: LlmKvCacheCapacityError,
     },
     #[error("mimo-asr backbone decoder failed: {reason}")]
     DecoderFailed { reason: String },
@@ -605,7 +603,7 @@ impl MimoAsrGgmlExecutor {
             });
         }
 
-        let kv_capacity = Qwen3AsrKvCacheCapacity::from_decoder_state(
+        let kv_capacity = LlmKvCacheCapacity::from_decoder_state(
             &request.decoder_state,
             super::capacity::MIMO_ASR_SELF_KV_STATE_ID,
         )
@@ -765,7 +763,7 @@ impl MimoAsrGgmlExecutor {
     fn decode(
         prepared: &mut MimoAsrPreparedRuntime,
         (speech_rows, audio_group_count): (Vec<f32>, usize),
-        kv_capacity: Qwen3AsrKvCacheCapacity,
+        kv_capacity: LlmKvCacheCapacity,
         control: Arc<crate::api::backend::TranscriptionControl>,
         decode_work_progress: Option<crate::api::backend::WorkProgressObserver>,
         unstable_decode_text: Option<crate::api::backend::UnstableDecodeTextObserver>,
@@ -793,7 +791,7 @@ impl MimoAsrGgmlExecutor {
             .ok_or_else(|| MimoAsrExecutorError::PromptEmbeddingFailed {
                 reason: "audio pad position overflowed".to_string(),
             })?;
-        let prompt_input = Qwen3AsrPromptTokenInput {
+        let prompt_input = LlmPromptTokenInput {
             token_ids: decode_prompt.token_ids.clone(),
             audio_rows: speech_rows,
             audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),

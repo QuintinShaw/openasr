@@ -52,9 +52,7 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
 };
 use crate::nn::causal_lm::qwen_decoder_graph_config;
-use crate::nn::causal_lm::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
+use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput};
 use crate::nn::sanm_support::frontend::{SanmFbankFrontend, apply_lfr};
 use crate::nn::sanm_support::input::{SanmEncoderInput, build_sanm_encoder_input};
 use crate::nn::sanm_support::sanm_graph_config;
@@ -168,7 +166,7 @@ enum FunasrNanoExecutorError {
     #[error("funasr-nano decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
-        source: Qwen3AsrKvCacheCapacityError,
+        source: LlmKvCacheCapacityError,
     },
     #[error("funasr-nano decoder failed: {reason}")]
     DecoderFailed { reason: String },
@@ -832,7 +830,7 @@ impl FunasrNanoGgmlExecutor {
                 decoder_metadata.max_positions,
             )
             .map_err(contract_error)?;
-        let kv_capacity = Qwen3AsrKvCacheCapacity::from_decoder_state(
+        let kv_capacity = LlmKvCacheCapacity::from_decoder_state(
             &request.decoder_state,
             super::capacity::FUNASR_NANO_SELF_KV_STATE_ID,
         )
@@ -892,10 +890,10 @@ impl FunasrNanoGgmlExecutor {
 fn decode_with_decoder(
     decoder: &mut FunasrNanoDecoderRuntime,
     decoder_metadata: &FunasrNanoDecoderMetadata,
-    decode_prompt: &crate::nn::causal_lm::Qwen3AsrDecodePrompt,
+    decode_prompt: &crate::nn::causal_lm::LlmDecodePrompt,
     speech_rows: &[f32],
     tokenizer: &FunasrNanoTokenizer,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
+    kv_capacity: LlmKvCacheCapacity,
     control: &Arc<crate::api::backend::TranscriptionControl>,
     decode_work_progress: Option<&crate::api::backend::WorkProgressObserver>,
     unstable_decode_text: Option<&crate::api::backend::UnstableDecodeTextObserver>,
@@ -906,7 +904,7 @@ fn decode_with_decoder(
         .ok_or_else(|| FunasrNanoExecutorError::PromptEmbeddingFailed {
             reason: "audio pad position overflowed".to_string(),
         })?;
-    let prompt_input = Qwen3AsrPromptTokenInput {
+    let prompt_input = LlmPromptTokenInput {
         token_ids: decode_prompt.token_ids.clone(),
         audio_rows: speech_rows.to_vec(),
         audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
@@ -1389,7 +1387,7 @@ mod tests {
                 &decode_prompt,
                 &speech_rows,
                 &tokenizer,
-                Qwen3AsrKvCacheCapacity::new(
+                LlmKvCacheCapacity::new(
                     decode_prompt.token_ids.len() + FUNASR_NANO_MAX_GENERATED_TOKENS,
                     decode_prompt.token_ids.len() + FUNASR_NANO_MAX_GENERATED_TOKENS,
                 )

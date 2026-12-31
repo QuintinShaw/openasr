@@ -202,7 +202,7 @@ fn run_qwen2_scheduler_parity_fixture(
     use_scheduler: bool,
     hidden: &[f32],
     token_count: usize,
-) -> Qwen3AsrLlmWholeStepOutput {
+) -> LlmWholeStepOutput {
     crate::test_process_env::with_test_process_env(
         [
             ("OPENASR_GGML_BACKEND", Some("cpu".into())),
@@ -325,7 +325,7 @@ fn resident_prefill_chunk_preserves_each_sequence_token_span() {
                 .collect::<Vec<_>>();
             for position_offset in (0..token_count).step_by(256) {
                 let chunk_tokens = (token_count - position_offset).min(256);
-                let actual = Qwen3AsrLlmWholeDecoderGraphExecutor::sequence_major_prefill_chunk(
+                let actual = LlmWholeDecoderGraphExecutor::sequence_major_prefill_chunk(
                     &values,
                     token_count,
                     n_seq,
@@ -465,7 +465,7 @@ fn even_prefill_chunk_len_trims_odd_multi_token_widths() {
 
 #[test]
 fn qwen_llm_stack_config_never_promotes_multi_sequence_native_gqa() {
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: 8,
         q_width: 8,
         k_width: 4,
@@ -497,7 +497,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
     let mut arena = runner
         .start_static_tensor_arena(config.context_bytes)
         .expect("static arena should allocate");
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: 2,
         q_width: 2,
         k_width: 2,
@@ -515,7 +515,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    let spec = Qwen3AsrLlmFusedLogitsHeadSpec {
+    let spec = LlmFusedLogitsHeadSpec {
         can_bind_token_embedding: false,
         d_model: 2,
         vocab_size: 3,
@@ -557,7 +557,7 @@ fn fused_logits_top1_selects_first_token_on_equal_logit_tie() {
 /// mul -> [d_model x vocab] projection -> first-max argmax), across many
 /// deterministic pseudo-random hidden rows. The host reference below is
 /// computed independently in-test, mirroring
-/// `logits_head::Qwen3AsrLlmLogitsHead`'s `VocabHidden` fallback math.
+/// `logits_head::LlmLogitsHead`'s `VocabHidden` fallback math.
 #[test]
 fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
     const D_MODEL: usize = 8;
@@ -585,7 +585,7 @@ fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
     let mut arena = runner
         .start_static_tensor_arena(config.context_bytes)
         .expect("static arena should allocate");
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: D_MODEL,
         q_width: D_MODEL,
         k_width: D_MODEL,
@@ -594,7 +594,7 @@ fn fused_logits_top1_matches_host_logits_argmax_over_many_hiddens() {
         q_heads: 1,
         kv_heads: 1,
     };
-    let spec = Qwen3AsrLlmFusedLogitsHeadSpec {
+    let spec = LlmFusedLogitsHeadSpec {
         can_bind_token_embedding: false,
         d_model: D_MODEL,
         vocab_size: VOCAB,
@@ -670,7 +670,7 @@ fn fused_logits_top1_rejects_vocab_hidden_output_layout() {
     let mut arena = runner
         .start_static_tensor_arena(config.context_bytes)
         .expect("static arena should allocate");
-    let dims = Qwen3AsrLlmDecodeDims {
+    let dims = LlmDecodeDims {
         d_model: 2,
         q_width: 2,
         k_width: 2,
@@ -685,7 +685,7 @@ fn fused_logits_top1_rejects_vocab_hidden_output_layout() {
         .iter()
         .flat_map(|value| value.to_le_bytes())
         .collect::<Vec<_>>();
-    let spec = Qwen3AsrLlmFusedLogitsHeadSpec {
+    let spec = LlmFusedLogitsHeadSpec {
         can_bind_token_embedding: false,
         d_model: 2,
         vocab_size: 3,
@@ -853,17 +853,17 @@ fn qwen_batched_resident_kv_seed_packs_sequence_planes() {
     .expect("resident kv arena should allocate");
     // Host planes follow each request's logical bound and may be narrower
     // than the shared resident span.
-    let mut seq0 = Qwen3AsrLayerKvCacheState::new(2, 1, 2);
+    let mut seq0 = LlmLayerKvCacheState::new(2, 1, 2);
     seq0.write(0, &[1.0, 2.0], &[10.0, 20.0])
         .expect("seq0 row0");
     seq0.write(1, &[3.0, 4.0], &[30.0, 40.0])
         .expect("seq0 row1");
-    let mut seq1 = Qwen3AsrLayerKvCacheState::new(1, 1, 2);
+    let mut seq1 = LlmLayerKvCacheState::new(1, 1, 2);
     seq1.write(0, &[5.0, 6.0], &[50.0, 60.0])
         .expect("seq1 row0");
     let seq0_layers = vec![seq0];
     let seq1_layers = vec![seq1];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 2] = [&seq0_layers, &seq1_layers];
+    let seeds: [&[LlmLayerKvCacheState]; 2] = [&seq0_layers, &seq1_layers];
 
     seed_qwen_batched_resident_kv_arena(
         &mut resident,
@@ -916,7 +916,7 @@ fn qwen_batched_resident_kv_slot_seed_and_zero_touch_one_plane() {
     .expect("resident kv arena should allocate");
     // The active slot's logical host plane is narrower than the stable
     // three-position resident plane.
-    let mut seq1 = Qwen3AsrLayerKvCacheState::new(2, 1, 2);
+    let mut seq1 = LlmLayerKvCacheState::new(2, 1, 2);
     seq1.write(0, &[1.0, 2.0], &[10.0, 20.0])
         .expect("seq1 row0");
     seq1.write(1, &[3.0, 4.0], &[30.0, 40.0])
@@ -976,7 +976,7 @@ fn qwen_batched_resident_kv_q8_seed_checks_prefix_before_slot_upload() {
     let mut resident =
         allocate_zeroed_llm_resident_kv_arena(&runner, 1, 32, 3, 2, 2, "test_qwen_q8_seed", spec)
             .unwrap();
-    let mut cache = Qwen3AsrLayerKvCacheState::new_with_element_type(2, 2, 32, spec.host).unwrap();
+    let mut cache = LlmLayerKvCacheState::new_with_element_type(2, 2, 32, spec.host).unwrap();
     cache.write(0, &[1.0; 64], &[2.0; 64]).unwrap();
     let layers = [cache];
     seed_qwen_batched_resident_kv_arena(
@@ -1014,11 +1014,11 @@ fn qwen_batched_resident_kv_seed_rejects_prefix_mismatch() {
         LlmKvCacheSpec::DEFAULT,
     )
     .expect("resident kv arena should allocate");
-    let mut seq0 = Qwen3AsrLayerKvCacheState::new(3, 1, 2);
+    let mut seq0 = LlmLayerKvCacheState::new(3, 1, 2);
     seq0.write(0, &[1.0, 2.0], &[10.0, 20.0])
         .expect("seq0 row0");
     let seq0_layers = vec![seq0];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 1] = [&seq0_layers];
+    let seeds: [&[LlmLayerKvCacheState]; 1] = [&seq0_layers];
 
     let error = seed_qwen_batched_resident_kv_arena(
         &mut resident,
@@ -1040,31 +1040,31 @@ fn qwen_batched_resident_kv_seed_rejects_prefix_mismatch() {
 
 #[test]
 fn qwen_batched_seed_written_prefix_lengths_reads_matching_layers() {
-    let mut seq0_layer0 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
+    let mut seq0_layer0 = LlmLayerKvCacheState::new(4, 1, 2);
     seq0_layer0
         .write(0, &[1.0, 2.0], &[10.0, 20.0])
         .expect("seq0 layer0 row0");
     seq0_layer0
         .write(1, &[3.0, 4.0], &[30.0, 40.0])
         .expect("seq0 layer0 row1");
-    let mut seq0_layer1 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
+    let mut seq0_layer1 = LlmLayerKvCacheState::new(4, 1, 2);
     seq0_layer1
         .write(0, &[5.0, 6.0], &[50.0, 60.0])
         .expect("seq0 layer1 row0");
     seq0_layer1
         .write(1, &[7.0, 8.0], &[70.0, 80.0])
         .expect("seq0 layer1 row1");
-    let mut seq1_layer0 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
+    let mut seq1_layer0 = LlmLayerKvCacheState::new(4, 1, 2);
     seq1_layer0
         .write(0, &[9.0, 10.0], &[90.0, 100.0])
         .expect("seq1 layer0 row0");
-    let mut seq1_layer1 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
+    let mut seq1_layer1 = LlmLayerKvCacheState::new(4, 1, 2);
     seq1_layer1
         .write(0, &[11.0, 12.0], &[110.0, 120.0])
         .expect("seq1 layer1 row0");
     let seq0_layers = vec![seq0_layer0, seq0_layer1];
     let seq1_layers = vec![seq1_layer0, seq1_layer1];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 2] = [&seq0_layers, &seq1_layers];
+    let seeds: [&[LlmLayerKvCacheState]; 2] = [&seq0_layers, &seq1_layers];
 
     let prefix_lengths = qwen_batched_seed_written_prefix_lengths(&seeds).expect("prefix lengths");
     assert_eq!(prefix_lengths, vec![2, 1]);
@@ -1072,11 +1072,11 @@ fn qwen_batched_seed_written_prefix_lengths_reads_matching_layers() {
 
 #[test]
 fn qwen_batched_seed_written_prefix_lengths_rejects_layer_mismatch() {
-    let mut seq0_layer0 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
+    let mut seq0_layer0 = LlmLayerKvCacheState::new(4, 1, 2);
     seq0_layer0
         .write(0, &[1.0, 2.0], &[10.0, 20.0])
         .expect("seq0 layer0 row0");
-    let mut seq0_layer1 = Qwen3AsrLayerKvCacheState::new(4, 1, 2);
+    let mut seq0_layer1 = LlmLayerKvCacheState::new(4, 1, 2);
     seq0_layer1
         .write(0, &[3.0, 4.0], &[30.0, 40.0])
         .expect("seq0 layer1 row0");
@@ -1084,7 +1084,7 @@ fn qwen_batched_seed_written_prefix_lengths_rejects_layer_mismatch() {
         .write(1, &[5.0, 6.0], &[50.0, 60.0])
         .expect("seq0 layer1 row1");
     let seq0_layers = vec![seq0_layer0, seq0_layer1];
-    let seeds: [&[Qwen3AsrLayerKvCacheState]; 1] = [&seq0_layers];
+    let seeds: [&[LlmLayerKvCacheState]; 1] = [&seq0_layers];
 
     let error = qwen_batched_seed_written_prefix_lengths(&seeds)
         .expect_err("layer prefix mismatch must fail closed");
@@ -1103,7 +1103,7 @@ fn segmented_rms_norm_rejects_mismatched_width() {
         apply_segmented_rms_norm_with_weight(&mut values, &[1.0, 2.0], 1e-6).expect_err("mismatch");
     assert!(matches!(
         error,
-        Qwen3AsrLlmTransformerError::QkNormWidthMismatch { .. }
+        LlmTransformerError::QkNormWidthMismatch { .. }
     ));
 }
 
@@ -1111,5 +1111,5 @@ fn segmented_rms_norm_rejects_mismatched_width() {
 fn dense_projection_weight_is_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<DenseProjectionWeight>();
-    assert_send_sync::<Qwen3AsrLlmLayerAttentionProjection>();
+    assert_send_sync::<LlmLayerAttentionProjection>();
 }

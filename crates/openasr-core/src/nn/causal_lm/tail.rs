@@ -16,8 +16,7 @@ use crate::models::tensor_binding::validate_tensor_binding_descriptors;
 
 use super::contract::QwenDecoderContract;
 use super::logits::{
-    Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
-    load_llm_logits_head_from_reader_with_tensor_names,
+    LlmLogitsHead, LlmLogitsHeadError, load_llm_logits_head_from_reader_with_tensor_names,
 };
 use crate::models::mapped_token_embedding::{
     MappedTokenEmbeddingError, MappedTokenEmbeddingTable,
@@ -27,7 +26,7 @@ use crate::models::mapped_token_embedding::{
 /// Final RMSNorm + logits head + token embedding loaded from one contract tail.
 #[derive(Debug)]
 pub(crate) struct QwenDecoderTail {
-    pub logits_head: Qwen3AsrLlmLogitsHead,
+    pub logits_head: LlmLogitsHead,
     pub token_embedding: MappedTokenEmbeddingTable,
 }
 
@@ -36,7 +35,7 @@ pub(crate) enum QwenDecoderTailLoadError {
     #[error("qwen decoder tail contract failed: {reason}")]
     Contract { reason: String },
     #[error(transparent)]
-    LogitsHead(#[from] Qwen3AsrLlmLogitsHeadError),
+    LogitsHead(#[from] LlmLogitsHeadError),
     #[error(transparent)]
     TokenEmbedding(#[from] MappedTokenEmbeddingError),
 }

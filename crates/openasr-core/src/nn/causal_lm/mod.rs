@@ -50,12 +50,11 @@ pub(crate) use contract::{
     QwenDecoderVariant, QwenFamilyDecoderProfile, QwenFamilyLlmLayerTensorNames,
 };
 pub(crate) use kv::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrLayerKvCacheState,
+    LlmHostKvCacheOwner, LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmLayerKvCacheState,
 };
 pub(crate) use logits::{
-    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLogitsHead, Qwen3AsrLlmLogitsHeadError,
-    Qwen3AsrLlmLogitsHeadRuntime, load_llm_logits_head_from_reader_with_tensor_names,
+    DEFAULT_RMS_NORM_EPSILON, LlmLogitsHead, LlmLogitsHeadError, LlmLogitsHeadRuntime,
+    load_llm_logits_head_from_reader_with_tensor_names,
 };
 pub(crate) use plan::{
     QwenPreparedDecoderGraphCompileRequest, QwenWholeDecoderPlan,
@@ -63,8 +62,8 @@ pub(crate) use plan::{
 };
 pub(crate) use prefill::even_prefill_chunk_len;
 pub(crate) use prompt::{
-    Qwen3AsrDecodePrompt, Qwen3AsrPromptEmbeddingError, Qwen3AsrPromptEmbeddings,
-    Qwen3AsrPromptTokenInput, build_qwen3_prompt_embeddings_with_audio_positions,
+    LlmDecodePrompt, LlmPromptEmbeddingError, LlmPromptEmbeddings, LlmPromptTokenInput,
+    build_qwen3_prompt_embeddings_with_audio_positions,
     build_qwen3_prompt_embeddings_with_audio_splice,
 };
 use std::fmt;
@@ -73,7 +72,7 @@ pub(crate) use tail::{
 };
 #[cfg(test)]
 pub(crate) use test_support::{
-    Qwen3AsrLlmLayerAttentionProjection, Qwen3AsrLlmLayerAttentionProjectionGeneric,
+    LlmLayerAttentionProjection, LlmLayerAttentionProjectionGeneric,
     load_qwen_family_llm_layer_attention_projection_generic,
 };
 use thiserror::Error;
@@ -96,7 +95,7 @@ enum DenseProjectionLayout {
 }
 
 #[derive(Debug, Error)]
-pub(crate) enum Qwen3AsrLlmTransformerError {
+pub(crate) enum LlmTransformerError {
     #[cfg(test)]
     #[error("qwen3-asr llm transformer tensor read failed: {reason}")]
     TensorReadFailed { reason: String },
@@ -193,7 +192,7 @@ enum QwenQkvWeightHandles {
     },
 }
 
-struct Qwen3AsrLlmLayerWeightHandles {
+struct LlmLayerWeightHandles {
     attn_norm_weight: GgmlStaticTensor,
     qkv: QwenQkvWeightHandles,
     /// `Some` only for a Qwen2-shaped projection (attention bias); Qwen3-ASR
@@ -212,7 +211,7 @@ struct Qwen3AsrLlmLayerWeightHandles {
     down_weight: LlmWeightHandle,
 }
 
-struct Qwen3AsrLlmFusedLogitsHeadHandles {
+struct LlmFusedLogitsHeadHandles {
     vocab_size: usize,
     rms_norm_epsilon: f32,
     output_norm_weight: GgmlStaticTensor,
@@ -220,7 +219,7 @@ struct Qwen3AsrLlmFusedLogitsHeadHandles {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Qwen3AsrLlmDecodeDims {
+struct LlmDecodeDims {
     d_model: usize,
     q_width: usize,
     k_width: usize,
@@ -231,7 +230,7 @@ struct Qwen3AsrLlmDecodeDims {
 }
 
 fn qwen_llm_stack_config(
-    dims: Qwen3AsrLlmDecodeDims,
+    dims: LlmDecodeDims,
     rope: GgmlRopeExtParams,
     use_native_gqa: bool,
     rms_norm_epsilon: f32,
@@ -266,7 +265,7 @@ fn qwen_llm_stack_config(
 }
 
 fn qwen_llm_layer_weights<'a>(
-    layer: &Qwen3AsrLlmLayerWeightHandles,
+    layer: &LlmLayerWeightHandles,
     arena: &GgmlStaticTensorArena,
 ) -> LlmLayerWeights<'a> {
     LlmLayerWeights {
@@ -296,7 +295,7 @@ fn qwen_llm_layer_weights<'a>(
     }
 }
 
-pub(crate) struct Qwen3AsrLlmWholeStepOutput {
+pub(crate) struct LlmWholeStepOutput {
     pub hidden: Vec<f32>,
     /// Full-vocab logits produced by the same reusable decode compute when the
     /// fused lm-head is resident. `None` means the caller must run the separate
@@ -309,7 +308,7 @@ pub(crate) struct Qwen3AsrLlmWholeStepOutput {
     pub compute_micros: u128,
 }
 
-pub(crate) struct Qwen3AsrLlmWholeStepTop1Output {
+pub(crate) struct LlmWholeStepTop1Output {
     pub token_id: u32,
 }
 
@@ -318,7 +317,7 @@ pub(crate) struct Qwen3AsrLlmWholeStepTop1Output {
 /// dispatches per token to 1+1. One runner, one arena holding all layers'
 /// resident weights, one compute requesting the final hidden plus every layer's
 /// projected K/V.
-pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
+pub(crate) struct LlmWholeDecoderGraphExecutor {
     // The graph borrows all three owners. Arena descriptors can alias `loaded`,
     // and both weight owners need the runner's backend to outlive them.
     reuse: Option<LlmReusableDecodeGraph>,
@@ -327,11 +326,11 @@ pub(crate) struct Qwen3AsrLlmWholeDecoderGraphExecutor {
     // Holds the mmap behind bound tensors until after reuse and arena teardown.
     loaded: Option<crate::ggml_runtime::GgmlLoadedWeightContext>,
     runner: GgmlCpuGraphRunner,
-    layers: Vec<Qwen3AsrLlmLayerWeightHandles>,
-    fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadHandles>,
+    layers: Vec<LlmLayerWeightHandles>,
+    fused_logits_head: Option<LlmFusedLogitsHeadHandles>,
     resolved_runtime: ResolvedFamilyRuntimeInput,
     cpu_prefill: CpuPrefill,
-    dims: Qwen3AsrLlmDecodeDims,
+    dims: LlmDecodeDims,
     use_native_gqa: bool,
     rms_norm_epsilon: f32,
     kv_cache_spec: LlmKvCacheSpec,
@@ -378,9 +377,9 @@ impl QwenReusableDecodeInput<'_> {
     }
 }
 
-impl fmt::Debug for Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl fmt::Debug for LlmWholeDecoderGraphExecutor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Qwen3AsrLlmWholeDecoderGraphExecutor")
+        f.debug_struct("LlmWholeDecoderGraphExecutor")
             .field("layers", &self.layers.len())
             .field("d_model", &self.dims.d_model)
             .field("q_heads", &self.dims.q_heads)
@@ -389,7 +388,7 @@ impl fmt::Debug for Qwen3AsrLlmWholeDecoderGraphExecutor {
     }
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     fn require_native_gqa_for_multi_sequence(&self, n_seq: usize) -> Result<(), GgmlCpuGraphError> {
         if n_seq > 1 && !self.use_native_gqa {
             return Err(GgmlCpuGraphError::UnsupportedInputs {

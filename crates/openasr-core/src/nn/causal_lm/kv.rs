@@ -29,13 +29,13 @@ fn host_kv_allocation_failure(detail: String) -> String {
 /// validated separately. `resident_positions` is the stable physical-write
 /// envelope shared by every legal chunk in the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Qwen3AsrKvCacheCapacity {
+pub(crate) struct LlmKvCacheCapacity {
     logical_positions: usize,
     resident_positions: usize,
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-pub(crate) enum Qwen3AsrKvCacheCapacityError {
+pub(crate) enum LlmKvCacheCapacityError {
     #[error("causal decoder request carries no planned persistent state")]
     DecoderStateNotPlanned,
     #[error("causal decoder state axis '{state}' is invalid: {source}")]
@@ -62,20 +62,20 @@ pub(crate) enum Qwen3AsrKvCacheCapacityError {
     },
 }
 
-impl Qwen3AsrKvCacheCapacity {
+impl LlmKvCacheCapacity {
     pub(crate) fn from_decoder_state(
         state: &crate::models::ggml_asr_executor::GgmlAsrDecoderState,
         state_id: &'static str,
-    ) -> Result<Self, Qwen3AsrKvCacheCapacityError> {
+    ) -> Result<Self, LlmKvCacheCapacityError> {
         let crate::models::ggml_asr_executor::GgmlAsrDecoderState::Planned(plan) = state else {
-            return Err(Qwen3AsrKvCacheCapacityError::DecoderStateNotPlanned);
+            return Err(LlmKvCacheCapacityError::DecoderStateNotPlanned);
         };
         let axis = plan
             .position_axis(
                 state_id,
                 crate::capacity::topology::StateKind::SelfAttentionKv,
             )
-            .map_err(|source| Qwen3AsrKvCacheCapacityError::InvalidStateAxis {
+            .map_err(|source| LlmKvCacheCapacityError::InvalidStateAxis {
                 state: state_id,
                 source,
             })?;
@@ -85,12 +85,12 @@ impl Qwen3AsrKvCacheCapacity {
     pub(crate) fn new(
         logical_positions: usize,
         resident_positions: usize,
-    ) -> Result<Self, Qwen3AsrKvCacheCapacityError> {
+    ) -> Result<Self, LlmKvCacheCapacityError> {
         if logical_positions == 0 {
-            return Err(Qwen3AsrKvCacheCapacityError::ZeroLogicalPositions);
+            return Err(LlmKvCacheCapacityError::ZeroLogicalPositions);
         }
         if resident_positions < logical_positions {
-            return Err(Qwen3AsrKvCacheCapacityError::ResidentDoesNotCoverLogical {
+            return Err(LlmKvCacheCapacityError::ResidentDoesNotCoverLogical {
                 logical_positions,
                 resident_positions,
             });
@@ -116,9 +116,9 @@ impl Qwen3AsrKvCacheCapacity {
     pub(crate) fn validate_measured_logical_positions(
         self,
         measured_positions: usize,
-    ) -> Result<Self, Qwen3AsrKvCacheCapacityError> {
+    ) -> Result<Self, LlmKvCacheCapacityError> {
         if measured_positions != self.logical_positions {
-            return Err(Qwen3AsrKvCacheCapacityError::LogicalPositionMismatch {
+            return Err(LlmKvCacheCapacityError::LogicalPositionMismatch {
                 planned_positions: self.logical_positions,
                 measured_positions,
             });
@@ -133,7 +133,7 @@ impl Qwen3AsrKvCacheCapacity {
 /// `q8_0` stores native ggml q8_0 rows so host and resident paths share the
 /// same packed layout without a full f32 staging buffer.
 #[derive(Debug)]
-pub(crate) struct Qwen3AsrLayerKvCacheState {
+pub(crate) struct LlmLayerKvCacheState {
     max_positions: usize,
     kv_heads: usize,
     head_dim: usize,
@@ -183,7 +183,7 @@ impl HostKvStorage {
     }
 }
 
-pub(crate) struct Qwen3AsrLayerKvCacheHistory<'a> {
+pub(crate) struct LlmLayerKvCacheHistory<'a> {
     pub max_positions: usize,
     pub kv_heads: usize,
     pub head_dim: usize,
@@ -202,13 +202,13 @@ pub(crate) struct Qwen3AsrLayerKvCacheHistory<'a> {
 /// A single owner/lease covers the complete batch of K/V Vec allocations; no
 /// layer can commit independently and leave a partially-accounted decoder.
 #[derive(Debug)]
-pub(crate) struct Qwen3AsrHostKvCacheOwner(SystemMemoryOwner<Vec<Qwen3AsrLayerKvCacheState>>);
+pub(crate) struct LlmHostKvCacheOwner(SystemMemoryOwner<Vec<LlmLayerKvCacheState>>);
 
-impl Qwen3AsrHostKvCacheOwner {
+impl LlmHostKvCacheOwner {
     pub(crate) fn try_new(
         resource_id: &'static str,
         layer_count: usize,
-        capacity: Qwen3AsrKvCacheCapacity,
+        capacity: LlmKvCacheCapacity,
         kv_heads: usize,
         head_dim: usize,
         element_type: GgmlKvElementType,
@@ -221,7 +221,7 @@ impl Qwen3AsrHostKvCacheOwner {
             head_dim,
             element_type,
         )?;
-        let allocate_layers = || -> Result<(Vec<Qwen3AsrLayerKvCacheState>, u64), String> {
+        let allocate_layers = || -> Result<(Vec<LlmLayerKvCacheState>, u64), String> {
             let mut layers = build_empty_layers(
                 layer_count,
                 logical_positions,
@@ -255,15 +255,15 @@ impl Qwen3AsrHostKvCacheOwner {
     }
 }
 
-impl Deref for Qwen3AsrHostKvCacheOwner {
-    type Target = Vec<Qwen3AsrLayerKvCacheState>;
+impl Deref for LlmHostKvCacheOwner {
+    type Target = Vec<LlmLayerKvCacheState>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl DerefMut for Qwen3AsrHostKvCacheOwner {
+impl DerefMut for LlmHostKvCacheOwner {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.0
     }
@@ -275,7 +275,7 @@ fn build_empty_layers(
     kv_heads: usize,
     head_dim: usize,
     element_type: GgmlKvElementType,
-) -> Result<Vec<Qwen3AsrLayerKvCacheState>, String> {
+) -> Result<Vec<LlmLayerKvCacheState>, String> {
     let mut layers = Vec::new();
     layers.try_reserve_exact(layer_count).map_err(|error| {
         host_kv_allocation_failure(format!(
@@ -283,7 +283,7 @@ fn build_empty_layers(
         ))
     })?;
     for _ in 0..layer_count {
-        layers.push(Qwen3AsrLayerKvCacheState::new_with_element_type(
+        layers.push(LlmLayerKvCacheState::new_with_element_type(
             max_positions,
             kv_heads,
             head_dim,
@@ -308,7 +308,7 @@ pub(crate) fn qwen_host_kv_quoted_bytes(
         .and_then(|value| value.checked_mul(row_bytes))
         .ok_or_else(|| "qwen-shaped host KV quoted payload bytes overflowed".to_string())?;
     let table = layer_count
-        .checked_mul(std::mem::size_of::<Qwen3AsrLayerKvCacheState>())
+        .checked_mul(std::mem::size_of::<LlmLayerKvCacheState>())
         .ok_or_else(|| "qwen-shaped host KV layer table bytes overflowed".to_string())?;
     u64::try_from(
         payload
@@ -319,11 +319,11 @@ pub(crate) fn qwen_host_kv_quoted_bytes(
 }
 
 fn qwen_host_kv_actual_capacity_bytes(
-    layers: &[Qwen3AsrLayerKvCacheState],
+    layers: &[LlmLayerKvCacheState],
     layer_table_capacity: usize,
 ) -> Result<u64, String> {
     let table = layer_table_capacity
-        .checked_mul(std::mem::size_of::<Qwen3AsrLayerKvCacheState>())
+        .checked_mul(std::mem::size_of::<LlmLayerKvCacheState>())
         .ok_or_else(|| "qwen-shaped host KV actual layer table bytes overflowed".to_string())?;
     let mut bytes = u64::try_from(table)
         .map_err(|_| "qwen-shaped host KV actual table bytes exceed u64".to_string())?;
@@ -335,7 +335,7 @@ fn qwen_host_kv_actual_capacity_bytes(
     Ok(bytes)
 }
 
-impl Qwen3AsrLayerKvCacheState {
+impl LlmLayerKvCacheState {
     pub(crate) fn new_with_element_type(
         max_positions: usize,
         kv_heads: usize,
@@ -643,7 +643,7 @@ impl Qwen3AsrLayerKvCacheState {
         self.max_positions
     }
 
-    pub(crate) fn full_history_storage(&self) -> Result<Qwen3AsrLayerKvCacheHistory<'_>, String> {
+    pub(crate) fn full_history_storage(&self) -> Result<LlmLayerKvCacheHistory<'_>, String> {
         match self.element_type {
             GgmlKvElementType::F32 => {
                 let expected_len = self
@@ -660,7 +660,7 @@ impl Qwen3AsrLayerKvCacheState {
                         expected_len
                     ));
                 }
-                Ok(Qwen3AsrLayerKvCacheHistory {
+                Ok(LlmLayerKvCacheHistory {
                     max_positions: self.max_positions,
                     kv_heads: self.kv_heads,
                     head_dim: self.head_dim,
@@ -690,7 +690,7 @@ impl Qwen3AsrLayerKvCacheState {
                         expected_len
                     ));
                 }
-                Ok(Qwen3AsrLayerKvCacheHistory {
+                Ok(LlmLayerKvCacheHistory {
                     max_positions: self.max_positions,
                     kv_heads: self.kv_heads,
                     head_dim: self.head_dim,
@@ -726,7 +726,7 @@ impl Qwen3AsrLayerKvCacheState {
                 .is_some()
         {
             return Err(host_kv_allocation_failure(
-                "qwen-shaped host KV attempted lazy allocation inside a native execution scope; construct an admitted Qwen3AsrHostKvCacheOwner first"
+                "qwen-shaped host KV attempted lazy allocation inside a native execution scope; construct an admitted LlmHostKvCacheOwner first"
                     .to_string(),
             ));
         }

@@ -14,7 +14,7 @@ use crate::models::native_execution_services::session::LoadedModel;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
 use crate::models::tokenizer_component_registry::materialize_builtin_tokenizer_for_architecture;
 use crate::nn::causal_lm::{
-    DEFAULT_RMS_NORM_EPSILON, Qwen3AsrLlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError,
+    DEFAULT_RMS_NORM_EPSILON, LlmLogitsHead, QwenDecoderTail, QwenDecoderTailLoadError,
     QwenWholeDecoderPlan, load_qwen_decoder_tail_from_contract,
 };
 
@@ -27,7 +27,7 @@ pub(crate) struct Qwen3AsrWeights {
     pub mel_frontend_plan: Qwen3AsrMelFrontendPlan,
     pub audio_encoder_weights: Qwen3AsrAudioEncoderWeights,
     pub token_embedding_table: Arc<MappedTokenEmbeddingTable>,
-    pub logits_head: Arc<Qwen3AsrLlmLogitsHead>,
+    pub logits_head: Arc<LlmLogitsHead>,
     pub decoder_plan: Arc<QwenWholeDecoderPlan>,
 }
 

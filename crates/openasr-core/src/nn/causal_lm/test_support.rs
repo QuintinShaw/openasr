@@ -8,21 +8,21 @@ use super::kv_seed::{
     qwen_batched_seed_written_prefix_lengths, seed_qwen_batched_resident_kv_arena,
     seed_qwen_batched_resident_kv_slot,
 };
-use super::logits::Qwen3AsrLlmFusedLogitsHeadSpec;
+use super::logits::LlmFusedLogitsHeadSpec;
 use super::prefill::{
     qwen_llm_prefill_uses_flash_attention_for_backend,
     qwen_llm_safe_gpu_prefill_query_tokens_for_backend,
 };
 use super::step::{build_fused_logits_top1, validate_fused_top1_token_id};
 use super::{
-    CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmWeightHandle,
-    QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE, QkvStorageMode, Qwen3AsrLayerKvCacheState,
-    Qwen3AsrLlmDecodeDims, Qwen3AsrLlmLayerWeightHandles, Qwen3AsrLlmTransformerError,
-    Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrLlmWholeStepOutput, QwenDecoderContract,
-    QwenDecoderContractGeometry, QwenFamilyLlmLayerTensorNames,
-    QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode, QwenQkvWeightHandles,
-    QwenWholeDecoderPlan, compile_qwen_whole_decoder_graph_from_prepared_plan,
-    even_prefill_chunk_len, quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
+    CpuPrefill, DEFAULT_RMS_NORM_EPSILON, DenseProjectionLayout, LlmDecodeDims,
+    LlmLayerKvCacheState, LlmLayerWeightHandles, LlmTransformerError, LlmWeightHandle,
+    LlmWholeDecoderGraphExecutor, LlmWholeStepOutput, QWEN3_LLM_WHOLE_DECODE_GRAPH_SIZE,
+    QkvStorageMode, QwenDecoderContract, QwenDecoderContractGeometry,
+    QwenFamilyLlmLayerTensorNames, QwenPreparedDecoderGraphCompileRequest, QwenQkvExecutionMode,
+    QwenQkvWeightHandles, QwenWholeDecoderPlan,
+    compile_qwen_whole_decoder_graph_from_prepared_plan, even_prefill_chunk_len,
+    quoted_qwen_decoder_system_memory_bytes, qwen_decoder_graph_config,
     qwen_llm_graph_context_bytes, qwen_llm_stack_config, qwen_llm_uses_resident_kv_graph,
     resolve_qwen_family_production_kv_cache_policy,
 };
@@ -64,18 +64,18 @@ struct FusedQkvProjectionWeight {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum Qwen3AsrLlmLayerAttentionProjection {
-    Generic(Qwen3AsrLlmLayerAttentionProjectionGeneric),
+pub(crate) enum LlmLayerAttentionProjection {
+    Generic(LlmLayerAttentionProjectionGeneric),
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct Qwen3AsrLlmLayerAttentionProjectionGeneric {
+pub(crate) struct LlmLayerAttentionProjectionGeneric {
     /// Explicit head width, since it can no longer always be inferred from
     /// `q_norm_weight.len()` (Qwen2-shaped projections have none).
     head_dim: usize,
     attn_output_name: String,
     /// Native (zero-copy-bindable) pack names for gate/up/down, needed at
-    /// `Qwen3AsrLlmWholeDecoderGraphExecutor` construction time to re-bind
+    /// `LlmWholeDecoderGraphExecutor` construction time to re-bind
     /// these tensors zero-copy from a freshly-reopened `GgmlLoadedWeightContext`
     /// (see `bind_or_arena_llm`). Their host payload is dropped after load
     /// (`dropped_projection_payload`), so the pack name is the ONLY way to
@@ -114,16 +114,16 @@ impl DenseProjectionWeight {
         dims: &[u64],
         values: Vec<f32>,
         expected_input_width: usize,
-    ) -> Result<Self, Qwen3AsrLlmTransformerError> {
+    ) -> Result<Self, LlmTransformerError> {
         if dims.len() != 2 {
-            return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+            return Err(LlmTransformerError::InvalidTensorShape {
                 tensor_name: tensor_name.to_string(),
                 shape: render_shape(dims),
                 reason: "expected rank-2 matrix".to_string(),
             });
         }
         if values.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmTransformerError::NonFiniteTensorValues {
+            return Err(LlmTransformerError::NonFiniteTensorValues {
                 tensor_name: tensor_name.to_string(),
             });
         }
@@ -150,7 +150,7 @@ impl DenseProjectionWeight {
                 None,
             );
         }
-        Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: render_shape(dims),
             reason: format!("expected one dimension to equal hidden_size={expected_input_width}"),
@@ -164,9 +164,9 @@ impl DenseProjectionWeight {
         values: Vec<f32>,
         layout: DenseProjectionLayout,
         raw_ggml: Option<OwnedGgmlProjectionWeight>,
-    ) -> Result<Self, Qwen3AsrLlmTransformerError> {
+    ) -> Result<Self, LlmTransformerError> {
         if !values.is_empty() && values.iter().any(|value| !value.is_finite()) {
-            return Err(Qwen3AsrLlmTransformerError::NonFiniteTensorValues {
+            return Err(LlmTransformerError::NonFiniteTensorValues {
                 tensor_name: tensor_name.to_string(),
             });
         }
@@ -183,9 +183,9 @@ impl DenseProjectionWeight {
         &self,
         input: &[f32],
         tensor_name: &str,
-    ) -> Result<Vec<f32>, Qwen3AsrLlmTransformerError> {
+    ) -> Result<Vec<f32>, LlmTransformerError> {
         if input.len() != self.input_width {
-            return Err(Qwen3AsrLlmTransformerError::InvalidHiddenStateShape {
+            return Err(LlmTransformerError::InvalidHiddenStateShape {
                 got: input.len(),
                 expected: self.input_width,
             });
@@ -197,14 +197,14 @@ impl DenseProjectionWeight {
         &self,
         input: &[f32],
         tensor_name: &str,
-    ) -> Result<Vec<f32>, Qwen3AsrLlmTransformerError> {
+    ) -> Result<Vec<f32>, LlmTransformerError> {
         let expected_values_len = self.input_width.checked_mul(self.output_width).ok_or(
-            Qwen3AsrLlmTransformerError::AllocationOverflow {
+            LlmTransformerError::AllocationOverflow {
                 tensor_name: tensor_name.to_string(),
             },
         )?;
         if self.values.len() != expected_values_len {
-            return Err(Qwen3AsrLlmTransformerError::ProjectionValuesUnavailable {
+            return Err(LlmTransformerError::ProjectionValuesUnavailable {
                 tensor_name: tensor_name.to_string(),
             });
         }
@@ -213,7 +213,7 @@ impl DenseProjectionWeight {
             DenseProjectionLayout::InputByOutput => {
                 for (input_idx, input_value) in input.iter().copied().enumerate() {
                     let row_start = input_idx.checked_mul(self.output_width).ok_or(
-                        Qwen3AsrLlmTransformerError::AllocationOverflow {
+                        LlmTransformerError::AllocationOverflow {
                             tensor_name: tensor_name.to_string(),
                         },
                     )?;
@@ -226,7 +226,7 @@ impl DenseProjectionWeight {
             DenseProjectionLayout::OutputByInput => {
                 for (out_idx, out_value) in out.iter_mut().enumerate() {
                     let row_start = out_idx.checked_mul(self.input_width).ok_or(
-                        Qwen3AsrLlmTransformerError::AllocationOverflow {
+                        LlmTransformerError::AllocationOverflow {
                             tensor_name: tensor_name.to_string(),
                         },
                     )?;
@@ -349,8 +349,8 @@ fn allocate_decode_layer_tensors(
     ffn_down_tensor_name: &str,
 ) -> Result<
     (
-        Qwen3AsrLlmLayerWeightHandles,
-        Qwen3AsrLlmDecodeDims,
+        LlmLayerWeightHandles,
+        LlmDecodeDims,
         Option<FusedQkvProjectionWeight>,
     ),
     GgmlCpuGraphError,
@@ -505,7 +505,7 @@ fn allocate_decode_layer_tensors(
     )?;
 
     Ok((
-        Qwen3AsrLlmLayerWeightHandles {
+        LlmLayerWeightHandles {
             attn_norm_weight: attn_norm,
             qkv,
             q_bias: q_bias_tensor,
@@ -519,7 +519,7 @@ fn allocate_decode_layer_tensors(
             up_weight: up_weight_tensor,
             down_weight: down_weight_tensor,
         },
-        Qwen3AsrLlmDecodeDims {
+        LlmDecodeDims {
             d_model,
             q_width: q_weight.output_width,
             k_width: k_weight.output_width,
@@ -567,7 +567,7 @@ fn bind_or_arena_llm(
 #[allow(clippy::too_many_arguments)]
 fn upload_decode_layer_weights(
     arena: &mut GgmlStaticTensorArena,
-    handles: &Qwen3AsrLlmLayerWeightHandles,
+    handles: &LlmLayerWeightHandles,
     fused_qkv_weight: Option<&FusedQkvProjectionWeight>,
     attn_norm_weight: &[f32],
     q_weight: &DenseProjectionWeight,
@@ -668,13 +668,13 @@ fn upload_decode_layer_weights(
     Ok(())
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     pub(crate) fn resolved_runtime(&self) -> ResolvedFamilyRuntimeInput {
         self.resolved_runtime
     }
 
     pub(crate) fn new(
-        projections: &[Qwen3AsrLlmLayerAttentionProjection],
+        projections: &[LlmLayerAttentionProjection],
         runtime_source: Option<&GgmlRuntimeSource>,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, GgmlCpuGraphError> {
@@ -696,10 +696,10 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
     /// pack, so identity and weight bytes cannot come from different file
     /// generations.
     pub(crate) fn new_with_rms_norm_epsilon_and_fused_logits_head(
-        projections: &[Qwen3AsrLlmLayerAttentionProjection],
+        projections: &[LlmLayerAttentionProjection],
         runtime_source: Option<&GgmlRuntimeSource>,
         rms_norm_epsilon: f32,
-        fused_logits_head: Option<Qwen3AsrLlmFusedLogitsHeadSpec<'_>>,
+        fused_logits_head: Option<LlmFusedLogitsHeadSpec<'_>>,
         backend: GgmlCpuGraphBackend,
     ) -> Result<Self, GgmlCpuGraphError> {
         if projections.is_empty() {
@@ -733,11 +733,11 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
             .start_static_tensor_arena(qwen_llm_weight_arena_context_bytes(projections.len())?)?;
         let mut layers = Vec::with_capacity(projections.len());
         let mut fused_qkvs = Vec::with_capacity(projections.len());
-        let mut dims: Option<Qwen3AsrLlmDecodeDims> = None;
+        let mut dims: Option<LlmDecodeDims> = None;
         // Pass 1: allocate ALL layers' tensors first — the first upload freezes
         // the arena's backend buffer, after which no new tensors may be created.
         for projection in projections.iter() {
-            let Qwen3AsrLlmLayerAttentionProjection::Generic(inner) = projection;
+            let LlmLayerAttentionProjection::Generic(inner) = projection;
             // Zero-copy re-bind names MUST come from the loaded projection's own
             // recorded pack names (`inner.attn_output_name`/`ffn_*_name`), not a
             // family-fixed scheme like `llm_layer_tensor_names` -- the latter only
@@ -798,7 +798,7 @@ impl Qwen3AsrLlmWholeDecoderGraphExecutor {
         };
         // Pass 2: upload all layers' weight data into the allocated handles.
         for (layer_index, projection) in projections.iter().enumerate() {
-            let Qwen3AsrLlmLayerAttentionProjection::Generic(inner) = projection;
+            let LlmLayerAttentionProjection::Generic(inner) = projection;
             upload_decode_layer_weights(
                 &mut arena,
                 &layers[layer_index],
@@ -1001,7 +1001,7 @@ pub(crate) fn load_qwen_family_llm_layer_attention_projection_generic(
     n_kv_heads: usize,
     head_dim: usize,
     materialize_qkv: bool,
-) -> Result<Qwen3AsrLlmLayerAttentionProjectionGeneric, Qwen3AsrLlmTransformerError> {
+) -> Result<LlmLayerAttentionProjectionGeneric, LlmTransformerError> {
     let attn_norm_weight = load_vector_weight(reader, &names.attn_norm_name, d_model)?;
     let q_norm_weight = match &names.q_norm_name {
         Some(name) => load_non_empty_vector_weight(reader, name)?,
@@ -1031,7 +1031,7 @@ pub(crate) fn load_qwen_family_llm_layer_attention_projection_generic(
     // written reversed by an older importer, which would otherwise silently
     // produce garbage tokens rather than fail.
     if q_weight.layout != DenseProjectionLayout::OutputByInput {
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: names.attn_q_name.clone(),
             shape: format!("[output={q_output_width}, input={d_model}]"),
             reason: "qwen-family projection weights must use the ggml [in, out] dim order; \
@@ -1079,7 +1079,7 @@ pub(crate) fn load_qwen_family_llm_layer_attention_projection_generic(
     let ffn_gate_weight = load_projection_weight(reader, &names.ffn_gate_name, d_model)?;
     let ffn_up_weight = load_projection_weight(reader, &names.ffn_up_name, d_model)?;
     if ffn_gate_weight.output_width != ffn_up_weight.output_width {
-        return Err(Qwen3AsrLlmTransformerError::FfnProjectionWidthMismatch {
+        return Err(LlmTransformerError::FfnProjectionWidthMismatch {
             gate_width: ffn_gate_weight.output_width,
             up_width: ffn_up_weight.output_width,
         });
@@ -1092,7 +1092,7 @@ pub(crate) fn load_qwen_family_llm_layer_attention_projection_generic(
         false,
     )?;
 
-    Ok(Qwen3AsrLlmLayerAttentionProjectionGeneric {
+    Ok(LlmLayerAttentionProjectionGeneric {
         head_dim,
         attn_output_name: names.attn_output_name,
         ffn_gate_name: names.ffn_gate_name,
@@ -1137,9 +1137,9 @@ fn load_projection_weight(
     reader: &GgufTensorDataReader,
     tensor_name: &str,
     d_model: usize,
-) -> Result<DenseProjectionWeight, Qwen3AsrLlmTransformerError> {
+) -> Result<DenseProjectionWeight, LlmTransformerError> {
     let metadata = reader.tensor_index().get(tensor_name).ok_or_else(|| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: "[]".to_string(),
             reason: "tensor is missing from GGUF tensor index".to_string(),
@@ -1178,9 +1178,9 @@ fn load_projection_weight_with_input_output(
     input_width: usize,
     output_width: usize,
     materialize_if_raw: bool,
-) -> Result<DenseProjectionWeight, Qwen3AsrLlmTransformerError> {
+) -> Result<DenseProjectionWeight, LlmTransformerError> {
     let metadata = reader.tensor_index().get(tensor_name).ok_or_else(|| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: "[]".to_string(),
             reason: "tensor is missing from GGUF tensor index".to_string(),
@@ -1188,7 +1188,7 @@ fn load_projection_weight_with_input_output(
     })?;
     let dims = metadata.dims.clone();
     if dims.len() != 2 {
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: render_shape(&dims),
             reason: "expected rank-2 matrix".to_string(),
@@ -1233,7 +1233,7 @@ fn load_projection_weight_with_input_output(
             None,
         );
     }
-    Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+    Err(LlmTransformerError::InvalidTensorShape {
         tensor_name: tensor_name.to_string(),
         shape: render_shape(&dims),
         reason: format!(
@@ -1243,13 +1243,10 @@ fn load_projection_weight_with_input_output(
     })
 }
 
-fn projection_output_width(
-    heads: usize,
-    head_dim: usize,
-) -> Result<usize, Qwen3AsrLlmTransformerError> {
+fn projection_output_width(heads: usize, head_dim: usize) -> Result<usize, LlmTransformerError> {
     heads
         .checked_mul(head_dim)
-        .ok_or_else(|| Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        .ok_or_else(|| LlmTransformerError::InvalidTensorShape {
             tensor_name: "<qkv projection>".to_string(),
             shape: format!("heads={heads} head_dim={head_dim}"),
             reason: "qkv projection output width overflow".to_string(),
@@ -1271,9 +1268,9 @@ fn load_projection_weight_with_layout(
     output_width: usize,
     layout: DenseProjectionLayout,
     materialize_if_raw: bool,
-) -> Result<DenseProjectionWeight, Qwen3AsrLlmTransformerError> {
+) -> Result<DenseProjectionWeight, LlmTransformerError> {
     let metadata = reader.tensor_index().get(tensor_name).ok_or_else(|| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: "[]".to_string(),
             reason: "tensor is missing from GGUF tensor index".to_string(),
@@ -1281,7 +1278,7 @@ fn load_projection_weight_with_layout(
     })?;
     let dims = metadata.dims.clone();
     if dims.len() != 2 {
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: render_shape(&dims),
             reason: "expected rank-2 matrix".to_string(),
@@ -1292,7 +1289,7 @@ fn load_projection_weight_with_layout(
         DenseProjectionLayout::InputByOutput => [output_width as u64, input_width as u64],
     };
     if dims.as_slice() != expected {
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: render_shape(&dims),
             reason: format!("expected {expected:?} for the layer's resolved projection layout"),
@@ -1326,9 +1323,9 @@ fn parse_projection_shape_for_input(
     tensor_name: &str,
     dims: &[u64],
     expected_input_width: usize,
-) -> Result<(usize, usize, DenseProjectionLayout), Qwen3AsrLlmTransformerError> {
+) -> Result<(usize, usize, DenseProjectionLayout), LlmTransformerError> {
     if dims.len() != 2 {
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: render_shape(dims),
             reason: "expected rank-2 matrix".to_string(),
@@ -1350,7 +1347,7 @@ fn parse_projection_shape_for_input(
             DenseProjectionLayout::InputByOutput,
         ));
     }
-    Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+    Err(LlmTransformerError::InvalidTensorShape {
         tensor_name: tensor_name.to_string(),
         shape: render_shape(dims),
         reason: format!("expected one dimension to equal hidden_size={expected_input_width}"),
@@ -1363,7 +1360,7 @@ fn load_direct_projection_weight_payload(
     input_width: usize,
     output_width: usize,
     layout: DenseProjectionLayout,
-) -> Result<Option<OwnedGgmlProjectionWeight>, Qwen3AsrLlmTransformerError> {
+) -> Result<Option<OwnedGgmlProjectionWeight>, LlmTransformerError> {
     if layout != DenseProjectionLayout::OutputByInput {
         return Ok(None);
     }
@@ -1384,13 +1381,13 @@ fn load_vector_weight(
     reader: &GgufTensorDataReader,
     tensor_name: &str,
     expected_len: usize,
-) -> Result<Vec<f32>, Qwen3AsrLlmTransformerError> {
+) -> Result<Vec<f32>, LlmTransformerError> {
     let dims = vec![expected_len as u64];
     let values = reader
         .host_tensor_f32_copy_dequantized_by_name(tensor_name, &dims)
         .map_err(map_tensor_read_error)?;
     if values.iter().any(|value| !value.is_finite()) {
-        return Err(Qwen3AsrLlmTransformerError::NonFiniteTensorValues {
+        return Err(LlmTransformerError::NonFiniteTensorValues {
             tensor_name: tensor_name.to_string(),
         });
     }
@@ -1400,16 +1397,16 @@ fn load_vector_weight(
 fn load_non_empty_vector_weight(
     reader: &GgufTensorDataReader,
     tensor_name: &str,
-) -> Result<Vec<f32>, Qwen3AsrLlmTransformerError> {
+) -> Result<Vec<f32>, LlmTransformerError> {
     let metadata = reader.tensor_index().get(tensor_name).ok_or_else(|| {
-        Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: "[]".to_string(),
             reason: "tensor is missing from GGUF tensor index".to_string(),
         }
     })?;
     if metadata.dims.len() != 1 || metadata.dims[0] == 0 {
-        return Err(Qwen3AsrLlmTransformerError::InvalidTensorShape {
+        return Err(LlmTransformerError::InvalidTensorShape {
             tensor_name: tensor_name.to_string(),
             shape: render_shape(&metadata.dims),
             reason: "expected non-empty rank-1 vector".to_string(),
@@ -1419,7 +1416,7 @@ fn load_non_empty_vector_weight(
         .host_tensor_f32_copy_dequantized_by_name(tensor_name, &metadata.dims)
         .map_err(map_tensor_read_error)?;
     if values.iter().any(|value| !value.is_finite()) {
-        return Err(Qwen3AsrLlmTransformerError::NonFiniteTensorValues {
+        return Err(LlmTransformerError::NonFiniteTensorValues {
             tensor_name: tensor_name.to_string(),
         });
     }
@@ -1430,10 +1427,10 @@ fn apply_segmented_rms_norm_with_weight(
     values: &mut [f32],
     weight: &[f32],
     epsilon: f32,
-) -> Result<(), Qwen3AsrLlmTransformerError> {
+) -> Result<(), LlmTransformerError> {
     let norm_width = weight.len();
     if norm_width == 0 || !values.len().is_multiple_of(norm_width) {
-        return Err(Qwen3AsrLlmTransformerError::QkNormWidthMismatch {
+        return Err(LlmTransformerError::QkNormWidthMismatch {
             vector_width: values.len(),
             norm_width,
         });
@@ -1451,8 +1448,8 @@ fn apply_segmented_rms_norm_with_weight(
     Ok(())
 }
 
-fn map_tensor_read_error(error: GgufTensorDataReadError) -> Qwen3AsrLlmTransformerError {
-    Qwen3AsrLlmTransformerError::TensorReadFailed {
+fn map_tensor_read_error(error: GgufTensorDataReadError) -> LlmTransformerError {
+    LlmTransformerError::TensorReadFailed {
         reason: error.to_string(),
     }
 }
@@ -1491,13 +1488,12 @@ pub(crate) fn check_cancel_and_recovery(source: &GgmlRuntimeSource, plan: QwenWh
         crate::ggml_runtime::AutoGpuPolicy::AllBackends,
     )
     .for_serial_cpu_resident_kv();
-    let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
-        &plan, &preflight, runtime,
-    )
-    .unwrap();
+    let mut decoder =
+        LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(&plan, &preflight, runtime)
+            .unwrap();
     let control = std::sync::Arc::new(crate::api::backend::TranscriptionControl::new());
     let hidden = deterministic_prefill_hidden(16, 4);
-    let prefill = |decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor, count, control| {
+    let prefill = |decoder: &mut LlmWholeDecoderGraphExecutor, count, control| {
         decoder.run_prefill_into_reused_batched(
             &hidden[..16 * count],
             count,
@@ -1557,7 +1553,7 @@ pub(crate) fn check_materialization_peak(source: &GgmlRuntimeSource, plan: QwenW
                 source,
             )
             .expect("decoder fixture preflight");
-    let executor = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
+    let executor = LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight(
         &plan,
         &preflight,
         ResolvedFamilyRuntimeInput::resolve(
@@ -1611,7 +1607,7 @@ pub(crate) fn check_split_qkv_parity(
         Some(crate::ggml_runtime::RequestBackendPreference::CpuOnly),
         crate::ggml_runtime::AutoGpuPolicy::AllBackends,
     );
-    let mut fused = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
+    let mut fused = LlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
         &plan,
         &preflight,
         None,
@@ -1620,7 +1616,7 @@ pub(crate) fn check_split_qkv_parity(
         QwenQkvExecutionMode::FusedArena,
     )
     .expect("fused decoder");
-    let mut split = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
+    let mut split = LlmWholeDecoderGraphExecutor::new_from_plan_for_qwen(
         &plan,
         &preflight,
         None,
@@ -1720,7 +1716,7 @@ pub(crate) fn deterministic_prefill_hidden(d_model: usize, token_count: usize) -
     values
 }
 
-impl Qwen3AsrLlmWholeDecoderGraphExecutor {
+impl LlmWholeDecoderGraphExecutor {
     pub(crate) fn reuse_for_test(&self) -> Option<&LlmReusableDecodeGraph> {
         self.reuse.as_ref()
     }

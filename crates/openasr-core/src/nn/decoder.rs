@@ -78,7 +78,7 @@ pub(crate) fn last_token_hidden_view<'a>(
 /// `Q8_0` is the phase-1 shared quantized path (CPU/Metal, native-GQA,
 /// flash-only). Production selection lives in
 /// [`resolve_production_llm_kv_cache_policy`]; whole-decoder construction
-/// applies it via `Qwen3AsrLlmWholeDecoderGraphExecutor::set_kv_cache_policy`.
+/// applies it via `LlmWholeDecoderGraphExecutor::set_kv_cache_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub(crate) enum LlmKvCachePolicy {
     #[default]

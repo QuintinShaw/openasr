@@ -1,4 +1,4 @@
-use super::Qwen3AsrLayerKvCacheState;
+use super::LlmLayerKvCacheState;
 use crate::ggml_runtime::{GgmlCpuGraphError, GgmlKvElementType};
 use crate::nn::decoder::LlmResidentKvArena;
 use crate::nn::half::f32_slice_to_f16_bits;
@@ -9,7 +9,7 @@ pub(super) fn seed_qwen_batched_resident_kv_arena(
     max_positions: usize,
     kv_heads: usize,
     prefix_lengths: &[usize],
-    layer_kv_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+    layer_kv_by_sequence: &[&[LlmLayerKvCacheState]],
     resident_element_type: GgmlKvElementType,
 ) -> Result<(), GgmlCpuGraphError> {
     if prefix_lengths.is_empty() {
@@ -35,7 +35,7 @@ pub(super) fn seed_qwen_batched_resident_kv_arena(
 }
 
 pub(super) fn qwen_batched_seed_written_prefix_lengths(
-    layer_kv_by_sequence: &[&[Qwen3AsrLayerKvCacheState]],
+    layer_kv_by_sequence: &[&[LlmLayerKvCacheState]],
 ) -> Result<Vec<usize>, GgmlCpuGraphError> {
     if layer_kv_by_sequence.is_empty() {
         return Err(GgmlCpuGraphError::UnsupportedInputs {
@@ -93,7 +93,7 @@ pub(super) fn seed_qwen_batched_resident_kv_slot(
     kv_heads: usize,
     slot_index: usize,
     cache_position: usize,
-    layer_kv: &[Qwen3AsrLayerKvCacheState],
+    layer_kv: &[LlmLayerKvCacheState],
     resident_element_type: GgmlKvElementType,
 ) -> Result<(), GgmlCpuGraphError> {
     seed_qwen_resident_kv_planes(
@@ -116,7 +116,7 @@ fn seed_qwen_resident_kv_planes(
     max_positions: usize,
     kv_heads: usize,
     prefixes: &[usize],
-    sequences: &[&[Qwen3AsrLayerKvCacheState]],
+    sequences: &[&[LlmLayerKvCacheState]],
     resident_type: GgmlKvElementType,
     slot: Option<usize>,
 ) -> Result<(), GgmlCpuGraphError> {
@@ -281,7 +281,7 @@ impl SeedLayout {
         self,
         layer_index: usize,
         prefixes: &[usize],
-        sequences: &[&[Qwen3AsrLayerKvCacheState]],
+        sequences: &[&[LlmLayerKvCacheState]],
     ) -> Result<Planes, GgmlCpuGraphError> {
         use GgmlCpuGraphError::UnsupportedInputs;
         let Self {
@@ -437,8 +437,8 @@ mod tests {
         let host = GgmlKvElementType::Q8_0;
         let row = host.row_nbytes(32).unwrap();
         let plane_len = 2 * 3 * row;
-        let mut a = Qwen3AsrLayerKvCacheState::new_with_element_type(2, 2, 32, host).unwrap();
-        let mut b = Qwen3AsrLayerKvCacheState::new_with_element_type(2, 2, 32, host).unwrap();
+        let mut a = LlmLayerKvCacheState::new_with_element_type(2, 2, 32, host).unwrap();
+        let mut b = LlmLayerKvCacheState::new_with_element_type(2, 2, 32, host).unwrap();
         let values = |x: f32| std::array::from_fn::<_, 64, _>(|i| x + i as f32);
         a.write(0, &values(1.), &values(2.)).unwrap();
         b.write(0, &values(3.), &values(4.)).unwrap();

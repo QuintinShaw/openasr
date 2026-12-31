@@ -1,9 +1,9 @@
 //! One autoregressive sequence over the admitted decoder and its KV policy.
 
 use super::{
-    FreshSlotKv, LlmSerialPrefill, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead,
-    Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor, Qwen3AsrPromptTokenInput,
-    SlotId, build_qwen3_prompt_embeddings_with_audio_positions,
+    FreshSlotKv, LlmKvCacheCapacity, LlmLogitsHead, LlmLogitsHeadRuntime, LlmPromptTokenInput,
+    LlmSerialPrefill, LlmWholeDecoderGraphExecutor, SlotId,
+    build_qwen3_prompt_embeddings_with_audio_positions,
 };
 use crate::api::backend::TranscriptionControl;
 use crate::ggml_runtime::{GgmlCpuGraphError, GgmlSelectionEvidenceRef};
@@ -23,13 +23,13 @@ pub(crate) struct SerialDecodeOptions {
 }
 
 pub(crate) struct SerialDecodeSession<'a> {
-    decoder: &'a mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-    head: &'a Qwen3AsrLlmLogitsHead,
-    logits: &'a mut Qwen3AsrLlmLogitsHeadRuntime,
+    decoder: &'a mut LlmWholeDecoderGraphExecutor,
+    head: &'a LlmLogitsHead,
+    logits: &'a mut LlmLogitsHeadRuntime,
     embedding: &'a MappedTokenEmbeddingTable,
-    prompt: Option<Qwen3AsrPromptTokenInput>,
+    prompt: Option<LlmPromptTokenInput>,
     prompt_len: usize,
-    capacity: Qwen3AsrKvCacheCapacity,
+    capacity: LlmKvCacheCapacity,
     fresh_kv: Option<FreshSlotKv>,
     control: &'a TranscriptionControl,
     options: SerialDecodeOptions,
@@ -38,12 +38,12 @@ pub(crate) struct SerialDecodeSession<'a> {
 impl<'a> SerialDecodeSession<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        decoder: &'a mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        head: &'a Qwen3AsrLlmLogitsHead,
-        logits: &'a mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &'a mut LlmWholeDecoderGraphExecutor,
+        head: &'a LlmLogitsHead,
+        logits: &'a mut LlmLogitsHeadRuntime,
         embedding: &'a MappedTokenEmbeddingTable,
-        prompt: Qwen3AsrPromptTokenInput,
-        capacity: Qwen3AsrKvCacheCapacity,
+        prompt: LlmPromptTokenInput,
+        capacity: LlmKvCacheCapacity,
         control: &'a TranscriptionControl,
         options: SerialDecodeOptions,
     ) -> Result<Self, Seq2SeqGreedyDecodeError> {
@@ -68,7 +68,7 @@ impl<'a> SerialDecodeSession<'a> {
 
     fn prefill_hidden(
         &mut self,
-        prompt: Qwen3AsrPromptTokenInput,
+        prompt: LlmPromptTokenInput,
     ) -> Result<Vec<f32>, Seq2SeqGreedyDecodeError> {
         let theta = self.options.rope_theta;
         let span = self.capacity.resident_positions();

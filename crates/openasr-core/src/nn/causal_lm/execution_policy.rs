@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use super::prefill::even_prefill_chunk_len;
-use super::{CpuPrefill, Qwen3AsrLlmWholeDecoderGraphExecutor};
+use super::{CpuPrefill, LlmWholeDecoderGraphExecutor};
 use crate::ggml_runtime::GgmlCpuGraphBackend as Backend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,7 @@ impl LlmSerialPrefill {
     }
 
     pub(crate) fn for_decoder(
-        decoder: &Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &LlmWholeDecoderGraphExecutor,
         tokens: usize,
         chunk_override: Option<usize>,
     ) -> Self {

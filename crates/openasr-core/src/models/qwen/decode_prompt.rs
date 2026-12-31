@@ -4,7 +4,7 @@ use super::runtime_contract::Qwen3AsrExecutionMetadata;
 use super::tokenizer::Qwen3AsrTokenizer;
 use crate::models::ggml_asr_executor::GgmlAsrExecutionOptions;
 
-use crate::nn::causal_lm::Qwen3AsrDecodePrompt;
+use crate::nn::causal_lm::LlmDecodePrompt;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum Qwen3AsrDecodePromptError {
@@ -95,7 +95,7 @@ pub(crate) fn build_qwen3_decode_prompt(
     tokenizer: Option<&Qwen3AsrTokenizer>,
     audio_frame_count: usize,
     request_options: &GgmlAsrExecutionOptions,
-) -> Result<Qwen3AsrDecodePrompt, Qwen3AsrDecodePromptError> {
+) -> Result<LlmDecodePrompt, Qwen3AsrDecodePromptError> {
     if metadata.audio_start_token_id == super::rumble::AUDIO_START && tokenizer.is_none() {
         return Err(Qwen3AsrDecodePromptError::UnsupportedRequestOption {
             option: "tokenizer",
@@ -171,7 +171,7 @@ pub(crate) fn build_qwen3_decode_prompt(
         let audio_pad_start_index = token_ids.len();
         token_ids.extend(std::iter::repeat_n(audio_pad_token_id, audio_frame_count));
         token_ids.extend(suffix_ids.iter().copied());
-        return Ok(Qwen3AsrDecodePrompt {
+        return Ok(LlmDecodePrompt {
             token_ids,
             audio_pad_start_index,
             audio_pad_count: audio_frame_count,
@@ -190,7 +190,7 @@ pub(crate) fn build_qwen3_decode_prompt(
     token_ids.extend(std::iter::repeat_n(audio_pad_token_id, audio_frame_count));
     token_ids.push(audio_end_token_id);
 
-    Ok(Qwen3AsrDecodePrompt {
+    Ok(LlmDecodePrompt {
         token_ids,
         audio_pad_start_index: 1,
         audio_pad_count: audio_frame_count,

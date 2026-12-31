@@ -59,8 +59,7 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
 use crate::nn::causal_lm::{
-    Qwen3AsrDecodePrompt, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput,
+    LlmDecodePrompt, LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput,
 };
 use crate::nn::firered_encoder_support::FireRedEncoderMetadata;
 use crate::nn::firered_encoder_support::frontend::{FireRedFbankFrontend, apply_cmvn};
@@ -308,7 +307,7 @@ enum FireRedLlmExecutorError {
     #[error("firered-llm decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
-        source: Qwen3AsrKvCacheCapacityError,
+        source: LlmKvCacheCapacityError,
     },
     #[error("firered-llm decoder failed: {reason}")]
     DecoderFailed { reason: String },
@@ -534,9 +533,9 @@ impl Default for FireRedLlmGgmlExecutor {
 #[allow(clippy::too_many_arguments)]
 fn run_firered_llm_decode_with_runtime(
     decoder: &mut FireRedLlmDecoderRuntime,
-    decode_prompt: Qwen3AsrDecodePrompt,
+    decode_prompt: LlmDecodePrompt,
     speech_rows: Vec<f32>,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
+    kv_capacity: LlmKvCacheCapacity,
     config: BuiltinSeq2SeqDecodePolicyConfigInput,
     tokenizer: Arc<FireRedLlmTokenizer>,
     control: Arc<crate::api::backend::TranscriptionControl>,
@@ -557,7 +556,7 @@ fn run_firered_llm_decode_with_runtime(
         .ok_or_else(|| FireRedLlmExecutorError::PromptEmbeddingFailed {
             reason: "audio pad position overflowed".to_string(),
         })?;
-    let prompt_input = Qwen3AsrPromptTokenInput {
+    let prompt_input = LlmPromptTokenInput {
         token_ids: decode_prompt.token_ids,
         audio_rows: speech_rows,
         audio_positions: (decode_prompt.audio_pad_start_index..audio_pad_end).collect(),
@@ -864,7 +863,7 @@ impl FireRedLlmGgmlExecutor {
         let backend_preference = request_backend_override();
         let placement = current_execution_placement();
         let planned_capacity = || {
-            Qwen3AsrKvCacheCapacity::from_decoder_state(
+            LlmKvCacheCapacity::from_decoder_state(
                 &request.decoder_state,
                 super::capacity::FIRERED_LLM_SELF_KV_STATE_ID,
             )

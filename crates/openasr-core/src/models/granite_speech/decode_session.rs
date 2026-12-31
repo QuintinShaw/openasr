@@ -9,7 +9,7 @@
 //!
 //! This session removes that quadratic by giving Granite the same incremental
 //! KV cache every other autoregressive family here already has (qwen's
-//! `Qwen3AsrLayerKvCacheState`, firered-llm, cohere, ...): the prompt is
+//! `LlmLayerKvCacheState`, firered-llm, cohere, ...): the prompt is
 //! prefilled once, each layer's post-RoPE K/V is persisted, and every
 //! subsequent step computes Q/K/V for **only the new token**, appends its K/V
 //! to the cache, and attends the single new query against the full cached

@@ -1,4 +1,4 @@
-use super::test_support::Qwen3AsrLayerKvCacheSnapshot;
+use super::test_support::LlmLayerKvCacheSnapshot;
 use super::*;
 use crate::ggml_runtime::dequantize_q8_0_rows;
 
@@ -8,8 +8,8 @@ fn materialized_owner_commits_actual_vec_capacities_until_drop() {
     let _scope = crate::models::native_execution_services::install_native_execution_services(
         services.as_ref(),
     );
-    let capacity = Qwen3AsrKvCacheCapacity::new(4, 8).unwrap();
-    let owner = Qwen3AsrHostKvCacheOwner::try_new(
+    let capacity = LlmKvCacheCapacity::new(4, 8).unwrap();
+    let owner = LlmHostKvCacheOwner::try_new(
         "test.qwen.materialized",
         2,
         capacity,
@@ -43,8 +43,8 @@ fn admitted_owner_fork_accounts_for_overlap_and_preserves_prefix() {
     let _scope = crate::models::native_execution_services::install_native_execution_services(
         services.as_ref(),
     );
-    let capacity = Qwen3AsrKvCacheCapacity::new(4, 4).unwrap();
-    let mut source = Qwen3AsrHostKvCacheOwner::try_new(
+    let capacity = LlmKvCacheCapacity::new(4, 4).unwrap();
+    let mut source = LlmHostKvCacheOwner::try_new(
         "test.qwen.fork-source",
         1,
         capacity,
@@ -62,8 +62,7 @@ fn admitted_owner_fork_accounts_for_overlap_and_preserves_prefix() {
     let source_bytes = qwen_host_kv_actual_capacity_bytes(&source, source.capacity()).unwrap();
 
     let fork =
-        Qwen3AsrHostKvCacheOwner::try_fork_prefix("test.qwen.fork-destination", &source, 2, 6)
-            .unwrap();
+        LlmHostKvCacheOwner::try_fork_prefix("test.qwen.fork-destination", &source, 2, 6).unwrap();
     let fork_bytes = qwen_host_kv_actual_capacity_bytes(&fork, fork.capacity()).unwrap();
     assert_eq!(
         services
@@ -98,10 +97,10 @@ fn admitted_owner_reuses_destination_capacity_for_prefix_copy() {
     let _scope = crate::models::native_execution_services::install_native_execution_services(
         services.as_ref(),
     );
-    let mut source = Qwen3AsrHostKvCacheOwner::try_new(
+    let mut source = LlmHostKvCacheOwner::try_new(
         "test.qwen.copy-source",
         1,
-        Qwen3AsrKvCacheCapacity::new(4, 4).unwrap(),
+        LlmKvCacheCapacity::new(4, 4).unwrap(),
         1,
         2,
         GgmlKvElementType::F32,
@@ -109,10 +108,10 @@ fn admitted_owner_reuses_destination_capacity_for_prefix_copy() {
     .unwrap();
     source[0].write(0, &[1.0, 2.0], &[10.0, 20.0]).unwrap();
     source[0].write(1, &[3.0, 4.0], &[30.0, 40.0]).unwrap();
-    let mut destination = Qwen3AsrHostKvCacheOwner::try_new(
+    let mut destination = LlmHostKvCacheOwner::try_new(
         "test.qwen.copy-destination",
         1,
-        Qwen3AsrKvCacheCapacity::new(6, 6).unwrap(),
+        LlmKvCacheCapacity::new(6, 6).unwrap(),
         1,
         2,
         GgmlKvElementType::F32,
@@ -146,22 +145,22 @@ fn production_scope_rejects_unadmitted_lazy_host_kv_allocation() {
     let _scope = crate::models::native_execution_services::install_native_execution_services(
         services.as_ref(),
     );
-    let mut cache = Qwen3AsrLayerKvCacheState::new(2, 1, 32);
+    let mut cache = LlmLayerKvCacheState::new(2, 1, 32);
     let row = vec![0.0_f32; 32];
     let error = cache.write(0, &row, &row).unwrap_err();
-    assert!(error.contains("admitted Qwen3AsrHostKvCacheOwner"));
+    assert!(error.contains("admitted LlmHostKvCacheOwner"));
 }
 
 #[test]
 fn planned_capacity_keeps_logical_and_resident_spans_distinct() {
-    let capacity = Qwen3AsrKvCacheCapacity::new(1_290, 2_367).expect("capacity");
+    let capacity = LlmKvCacheCapacity::new(1_290, 2_367).expect("capacity");
     assert_eq!(capacity.logical_positions(), 1_290);
     assert_eq!(capacity.resident_positions(), 2_367);
     assert_eq!(
         capacity
             .validate_measured_logical_positions(1_289)
             .expect_err("runtime/planner drift must fail closed"),
-        Qwen3AsrKvCacheCapacityError::LogicalPositionMismatch {
+        LlmKvCacheCapacityError::LogicalPositionMismatch {
             planned_positions: 1_290,
             measured_positions: 1_289,
         }
@@ -171,8 +170,8 @@ fn planned_capacity_keeps_logical_and_resident_spans_distinct() {
 #[test]
 fn planned_capacity_rejects_resident_span_below_logical_span() {
     assert_eq!(
-        Qwen3AsrKvCacheCapacity::new(2_367, 1_290).expect_err("reserve below logical must fail"),
-        Qwen3AsrKvCacheCapacityError::ResidentDoesNotCoverLogical {
+        LlmKvCacheCapacity::new(2_367, 1_290).expect_err("reserve below logical must fail"),
+        LlmKvCacheCapacityError::ResidentDoesNotCoverLogical {
             logical_positions: 2_367,
             resident_positions: 1_290,
         }
@@ -182,18 +181,18 @@ fn planned_capacity_rejects_resident_span_below_logical_span() {
 #[test]
 fn planned_capacity_requires_request_plan() {
     assert_eq!(
-        Qwen3AsrKvCacheCapacity::from_decoder_state(
+        LlmKvCacheCapacity::from_decoder_state(
             &crate::models::ggml_asr_executor::GgmlAsrDecoderState::NoPersistentState,
             "qwen3.decoder.self_kv",
         )
         .expect_err("causal runtime must not invent a fallback capacity"),
-        Qwen3AsrKvCacheCapacityError::DecoderStateNotPlanned,
+        LlmKvCacheCapacityError::DecoderStateNotPlanned,
     );
 }
 
 #[test]
 fn host_kv_cache_tracks_written_prefix() {
-    let mut cache = Qwen3AsrLayerKvCacheState::new(8, 1, 2);
+    let mut cache = LlmLayerKvCacheState::new(8, 1, 2);
     cache
         .write(0, &[0.1, 0.2], &[0.3, 0.4])
         .expect("write row 0");
@@ -204,7 +203,7 @@ fn host_kv_cache_tracks_written_prefix() {
     let snapshot = cache.snapshot_written().expect("snapshot");
     assert_eq!(
         snapshot,
-        Qwen3AsrLayerKvCacheSnapshot {
+        LlmLayerKvCacheSnapshot {
             written_positions: 2,
             key_width: 2,
             value_width: 2,
@@ -215,7 +214,7 @@ fn host_kv_cache_tracks_written_prefix() {
 
 #[test]
 fn host_kv_cache_resize_preserves_written_head_major_prefix() {
-    let mut cache = Qwen3AsrLayerKvCacheState::new(3, 2, 2);
+    let mut cache = LlmLayerKvCacheState::new(3, 2, 2);
     cache
         .write(0, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0])
         .expect("row 0");
@@ -246,7 +245,7 @@ fn host_kv_cache_resize_preserves_written_head_major_prefix() {
 
 #[test]
 fn host_kv_cache_forks_and_truncates_written_prefix() {
-    let mut cache = Qwen3AsrLayerKvCacheState::new(4, 2, 2);
+    let mut cache = LlmLayerKvCacheState::new(4, 2, 2);
     cache
         .write(0, &[1.0, 2.0, 3.0, 4.0], &[10.0, 20.0, 30.0, 40.0])
         .expect("row 0");
@@ -278,7 +277,7 @@ fn host_kv_cache_forks_and_truncates_written_prefix() {
 fn host_q8_kv_cache_write_resize_fork_preserve_logical_prefix() {
     let head_dim = 32;
     let mut cache =
-        Qwen3AsrLayerKvCacheState::new_with_element_type(3, 2, head_dim, GgmlKvElementType::Q8_0)
+        LlmLayerKvCacheState::new_with_element_type(3, 2, head_dim, GgmlKvElementType::Q8_0)
             .expect("q8 cache");
     let mut row0 = vec![0.0_f32; head_dim * 2];
     let mut row1 = vec![0.0_f32; head_dim * 2];
@@ -320,7 +319,7 @@ fn host_q8_kv_cache_write_resize_fork_preserve_logical_prefix() {
 
 #[test]
 fn host_q8_kv_cache_rejects_misaligned_head_dim() {
-    let err = Qwen3AsrLayerKvCacheState::new_with_element_type(4, 1, 30, GgmlKvElementType::Q8_0)
+    let err = LlmLayerKvCacheState::new_with_element_type(4, 1, 30, GgmlKvElementType::Q8_0)
         .expect_err("head_dim 30 must fail");
     assert!(err.contains("block_size"), "{err}");
 }

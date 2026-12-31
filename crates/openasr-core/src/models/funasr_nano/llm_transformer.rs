@@ -175,7 +175,7 @@ mod trace_tests {
             Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
             Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStopReason,
         };
-        use crate::nn::causal_lm::{Qwen3AsrKvCacheCapacity, Qwen3AsrPromptTokenInput};
+        use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmPromptTokenInput};
         use std::sync::Arc;
 
         let temp = tempfile::tempdir().expect("temp dir");
@@ -194,12 +194,12 @@ mod trace_tests {
         let mut decoder =
             FunasrNanoDecoderRuntime::new_from_preflight(&preflight, decoder, resolved_runtime)
                 .expect("combo pack must load through whole-decoder weight context");
-        let prompt = Qwen3AsrPromptTokenInput {
+        let prompt = LlmPromptTokenInput {
             token_ids: vec![3, 4],
             audio_rows: Vec::new(),
             audio_positions: Vec::new(),
         };
-        let capacity = Qwen3AsrKvCacheCapacity::new(4, 4).unwrap();
+        let capacity = LlmKvCacheCapacity::new(4, 4).unwrap();
         let ready = Arc::new(TranscriptionControl::new());
         let mut steps = decoder
             .serial_session(prompt.clone(), capacity, &ready)

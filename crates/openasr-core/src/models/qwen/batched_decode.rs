@@ -41,14 +41,14 @@ use crate::models::serve_batch_env::{
     serve_batch_select_and_apply_greedy_step, serve_batch_vram_capped_max_batch,
 };
 #[cfg(test)]
-use crate::nn::causal_lm::Qwen3AsrLlmLayerAttentionProjection;
-use crate::nn::causal_lm::Qwen3AsrPromptTokenInput;
+use crate::nn::causal_lm::LlmLayerAttentionProjection;
+use crate::nn::causal_lm::LlmPromptTokenInput;
 #[cfg(test)]
 use crate::nn::causal_lm::qwen_runtime_graph_config;
 use crate::nn::causal_lm::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrLlmLogitsHead,
-    Qwen3AsrLlmLogitsHeadRuntime, Qwen3AsrLlmWholeDecoderGraphExecutor, QwenQkvExecutionMode,
-    QwenWholeDecoderPlan, resolve_qwen_family_production_kv_cache_policy,
+    LlmHostKvCacheOwner, LlmKvCacheCapacity, LlmLogitsHead, LlmLogitsHeadRuntime,
+    LlmWholeDecoderGraphExecutor, QwenQkvExecutionMode, QwenWholeDecoderPlan,
+    resolve_qwen_family_production_kv_cache_policy,
 };
 use crate::{GgmlAsrExecutionResult, Segment, Transcription};
 
@@ -61,7 +61,7 @@ pub(super) struct Qwen3AsrServeBatchConfig(ServeBatchConfig);
 #[derive(Debug, Clone)]
 pub(super) enum Qwen3AsrServeBatchPromptInput {
     Host(Qwen3AsrLlmPrefillInput),
-    TokenIds(Qwen3AsrPromptTokenInput),
+    TokenIds(LlmPromptTokenInput),
 }
 
 impl Qwen3AsrServeBatchPromptInput {
@@ -113,7 +113,7 @@ pub(super) struct Qwen3AsrServeBatchJob {
     /// Current invocation's exact host span plus the stable resident envelope.
     /// The resident half is part of the engine key, so one owner never mixes
     /// incompatible reusable graph shapes.
-    pub kv_capacity: Qwen3AsrKvCacheCapacity,
+    pub kv_capacity: LlmKvCacheCapacity,
     pub decode_config: Seq2SeqGreedyDecodeConfig,
     pub text_postprocess_kind: BuiltinDecodePolicySeq2SeqTextPostprocessKind,
     pub word_timestamps: bool,
@@ -139,7 +139,7 @@ pub(super) enum Qwen3AsrServeBatchPreparedAssets {
     Fixture {
         tokenizer: Option<Qwen3AsrTokenizer>,
         token_embedding_table: Arc<MappedTokenEmbeddingTable>,
-        logits_head: Arc<Qwen3AsrLlmLogitsHead>,
+        logits_head: Arc<LlmLogitsHead>,
         decoder_plan: Arc<QwenWholeDecoderPlan>,
     },
 }
@@ -147,7 +147,7 @@ pub(super) enum Qwen3AsrServeBatchPreparedAssets {
 struct Qwen3AsrServeBatchPreparedRef<'a> {
     tokenizer: Option<&'a Qwen3AsrTokenizer>,
     token_embedding_table: &'a Arc<MappedTokenEmbeddingTable>,
-    logits_head: &'a Arc<Qwen3AsrLlmLogitsHead>,
+    logits_head: &'a Arc<LlmLogitsHead>,
     decoder_plan: &'a Arc<QwenWholeDecoderPlan>,
 }
 
@@ -297,8 +297,8 @@ type Qwen3AsrServeBatchEnvelope =
 type Qwen3AsrServeBatchEngine = ServeBatchWorker<Qwen3AsrServeBatchEnvelope>;
 
 struct Qwen3AsrOwnerThreadState {
-    decoder: Option<Qwen3AsrLlmWholeDecoderGraphExecutor>,
-    logits_runtime: Option<Qwen3AsrLlmLogitsHeadRuntime>,
+    decoder: Option<LlmWholeDecoderGraphExecutor>,
+    logits_runtime: Option<LlmLogitsHeadRuntime>,
     runtime_receipts: Vec<RuntimeResourceGuard>,
     receipt_context: Option<ServeBatchReceiptContext>,
 }
@@ -313,7 +313,7 @@ struct Qwen3AsrPrefillSlotRef<'a> {
 
 struct Qwen3AsrBatchSlot {
     job: Qwen3AsrServeBatchJob,
-    layer_kv_caches: Qwen3AsrHostKvCacheOwner,
+    layer_kv_caches: LlmHostKvCacheOwner,
     stop_token_ids: Vec<u32>,
     generated_tokens: Vec<u32>,
     /// Per-token softmax probability, parallel to `generated_tokens`.
@@ -537,8 +537,8 @@ impl Qwen3AsrOwnerThreadState {
             &Qwen3AsrBatchSlot,
         ) -> Result<
             (
-                &'a mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-                &'a mut Qwen3AsrLlmLogitsHeadRuntime,
+                &'a mut LlmWholeDecoderGraphExecutor,
+                &'a mut LlmLogitsHeadRuntime,
             ),
             Qwen3AsrServeBatchError,
         >,
@@ -941,7 +941,7 @@ impl Qwen3AsrOwnerThreadState {
     fn dummy_seed_layers_for_inactive_slots(
         slots: &[Option<Qwen3AsrActiveBatchSlot>],
         max_positions: usize,
-    ) -> Result<Vec<Option<Qwen3AsrHostKvCacheOwner>>, Qwen3AsrServeBatchError> {
+    ) -> Result<Vec<Option<LlmHostKvCacheOwner>>, Qwen3AsrServeBatchError> {
         let (template, backend) = slots
             .iter()
             .find_map(|slot| {
@@ -966,8 +966,8 @@ impl Qwen3AsrOwnerThreadState {
     }
 
     fn prefill_and_select_slot_entries(
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         entries: &mut [Qwen3AsrPrefillSlotRef<'_>],
     ) -> Vec<(usize, Qwen3AsrServeBatchError)> {
         let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -1041,8 +1041,8 @@ impl Qwen3AsrOwnerThreadState {
     }
 
     fn prefill_and_select_batched_group(
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         entries: &mut [Qwen3AsrPrefillSlotRef<'_>],
         group: &mut Vec<usize>,
         chunk_size: usize,
@@ -1197,8 +1197,8 @@ impl Qwen3AsrOwnerThreadState {
 
     fn refill_free_slots(
         slots: &mut [Option<Qwen3AsrActiveBatchSlot>],
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         max_positions: usize,
         receiver: &Receiver<Qwen3AsrServeBatchEnvelope>,
         deferred: &mut VecDeque<Qwen3AsrServeBatchEnvelope>,
@@ -1291,8 +1291,8 @@ impl Qwen3AsrOwnerThreadState {
 
     fn try_rebucket_active_slots(
         slots: &mut Vec<Option<Qwen3AsrActiveBatchSlot>>,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         max_positions: usize,
         receiver: &Receiver<Qwen3AsrServeBatchEnvelope>,
         deferred: &mut VecDeque<Qwen3AsrServeBatchEnvelope>,
@@ -1392,7 +1392,7 @@ impl Qwen3AsrOwnerThreadState {
 
     fn try_shrink_active_slots(
         slots: &mut Vec<Option<Qwen3AsrActiveBatchSlot>>,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
         max_positions: usize,
         max_batch: usize,
         trace_batches: bool,
@@ -1410,7 +1410,7 @@ impl Qwen3AsrOwnerThreadState {
 
     fn reseed_rebucketed_slots(
         slots: &mut [Option<Qwen3AsrActiveBatchSlot>],
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
         max_positions: usize,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         // The old slot indices are no longer valid after compaction. Rebuild
@@ -1512,7 +1512,7 @@ impl Qwen3AsrOwnerThreadState {
     fn finish_slot(
         slots: &mut [Option<Qwen3AsrActiveBatchSlot>],
         slot_index: usize,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
         max_positions: usize,
         graph_initialized: bool,
     ) {
@@ -1532,7 +1532,7 @@ impl Qwen3AsrOwnerThreadState {
     fn fail_slot(
         entry: &mut Option<Qwen3AsrActiveBatchSlot>,
         slot_index: usize,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
         max_positions: usize,
         graph_initialized: bool,
         error: Qwen3AsrServeBatchError,
@@ -1552,7 +1552,7 @@ impl Qwen3AsrOwnerThreadState {
 
     fn send_result_after_optional_zero(
         reply: &Sender<Result<GgmlAsrExecutionResult, Qwen3AsrServeBatchError>>,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
         slot_index: usize,
         max_positions: usize,
         graph_initialized: bool,
@@ -1598,10 +1598,7 @@ impl Qwen3AsrOwnerThreadState {
         &mut self,
         slot: &Qwen3AsrBatchSlot,
     ) -> Result<
-        (
-            &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-            &mut Qwen3AsrLlmLogitsHeadRuntime,
-        ),
+        (&mut LlmWholeDecoderGraphExecutor, &mut LlmLogitsHeadRuntime),
         Qwen3AsrServeBatchError,
     > {
         if self.decoder.is_none() && self.logits_runtime.is_none() {
@@ -1613,7 +1610,7 @@ impl Qwen3AsrOwnerThreadState {
                     reason: "qwen serve batch requires canonical device token embedding"
                         .to_string(),
                 })?;
-            let decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_token_embedding_for_qwen(
+            let decoder = LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_token_embedding_for_qwen(
                 prepared_runtime.decoder_plan.as_ref(),
                 &slot.job.runtime_source_preflight,
                 token_embedding,
@@ -1713,7 +1710,7 @@ impl Qwen3AsrBatchSlot {
         )
         .to_spec()
         .host;
-        let layer_kv_caches = Qwen3AsrHostKvCacheOwner::try_new(
+        let layer_kv_caches = LlmHostKvCacheOwner::try_new(
             "qwen3-asr.serve-batch.slot.self-kv.host",
             job.metadata.llm_layers,
             job.kv_capacity,
@@ -1744,7 +1741,7 @@ impl Qwen3AsrBatchSlot {
         metadata: Qwen3AsrExecutionMetadata,
         backend: GgmlCpuGraphBackend,
         resident_positions: usize,
-    ) -> Result<Qwen3AsrHostKvCacheOwner, Qwen3AsrServeBatchError> {
+    ) -> Result<LlmHostKvCacheOwner, Qwen3AsrServeBatchError> {
         if metadata.llm_layers == 0 {
             return Err(Qwen3AsrServeBatchError::DecodeFailed {
                 reason: "qwen serve batch dummy seed requires at least one llm layer".to_string(),
@@ -1766,12 +1763,12 @@ impl Qwen3AsrBatchSlot {
             });
         }
         // Inactive slots seed one admitted zero row, not the resident span.
-        let capacity = Qwen3AsrKvCacheCapacity::new(1, resident_positions).map_err(|error| {
+        let capacity = LlmKvCacheCapacity::new(1, resident_positions).map_err(|error| {
             Qwen3AsrServeBatchError::DecodeFailed {
                 reason: error.to_string(),
             }
         })?;
-        let mut layers = Qwen3AsrHostKvCacheOwner::try_new(
+        let mut layers = LlmHostKvCacheOwner::try_new(
             "qwen3-asr.serve-batch.dummy-seed.self-kv.host",
             metadata.llm_layers,
             capacity,
@@ -1790,7 +1787,7 @@ impl Qwen3AsrBatchSlot {
 
     fn ensure_device_prompt_materialized(
         &mut self,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         let Qwen3AsrServeBatchPromptInput::TokenIds(input) = &self.job.prompt_input else {
             return Ok(());
@@ -1817,8 +1814,8 @@ impl Qwen3AsrBatchSlot {
 
     fn run_prefill(
         &mut self,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         self.ensure_device_prompt_materialized(decoder)?;
         let token_count = self.job.prompt_input.token_count();
@@ -1840,8 +1837,8 @@ impl Qwen3AsrBatchSlot {
 
     fn run_prefill_chunked(
         &mut self,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         chunk_size: usize,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         if chunk_size == 0 {
@@ -1920,8 +1917,8 @@ impl Qwen3AsrBatchSlot {
 
     fn run_prefill_serial(
         &mut self,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         let token_count = self.job.prompt_input.token_count();
         let mut final_hidden = None;
@@ -1962,8 +1959,8 @@ impl Qwen3AsrBatchSlot {
     fn write_prefill_step_outputs(
         &mut self,
         token_count: usize,
-        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        step: crate::nn::causal_lm::LlmWholeStepOutput,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         let final_hidden = self.write_prefill_chunk_outputs(0, token_count, step)?;
         self.cache_prompt_tokens = token_count;
@@ -1981,7 +1978,7 @@ impl Qwen3AsrBatchSlot {
         &mut self,
         position_offset: usize,
         token_count: usize,
-        step: crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
+        step: crate::nn::causal_lm::LlmWholeStepOutput,
     ) -> Result<Vec<f32>, Qwen3AsrServeBatchError> {
         self.write_batched_prefill_chunk_outputs(0, 1, position_offset, token_count, &step)
     }
@@ -1992,7 +1989,7 @@ impl Qwen3AsrBatchSlot {
         n_seq: usize,
         position_offset: usize,
         token_count: usize,
-        step: &crate::nn::causal_lm::Qwen3AsrLlmWholeStepOutput,
+        step: &crate::nn::causal_lm::LlmWholeStepOutput,
     ) -> Result<Vec<f32>, Qwen3AsrServeBatchError> {
         if sequence_index >= n_seq {
             return Err(Qwen3AsrServeBatchError::DecodeFailed {
@@ -2116,8 +2113,8 @@ impl Qwen3AsrBatchSlot {
 
     fn run_prefill_and_select(
         &mut self,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         self.run_prefill(decoder, logits_runtime)?;
         let logits =
@@ -2141,7 +2138,7 @@ impl Qwen3AsrBatchSlot {
 
     fn ensure_generated_host_kv_replayed(
         &mut self,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
     ) -> Result<(), Qwen3AsrServeBatchError> {
         if decoder.layer_count() != self.layer_kv_caches.len() {
             return Err(Qwen3AsrServeBatchError::DecodeFailed {
@@ -2532,9 +2529,9 @@ mod tests {
         runtime_source_preflight: crate::GgufRuntimeSourcePreflight,
         metadata: Qwen3AsrExecutionMetadata,
         token_embedding_table: MappedTokenEmbeddingTable,
-        logits_head: Qwen3AsrLlmLogitsHead,
+        logits_head: LlmLogitsHead,
         decoder_plan: Arc<QwenWholeDecoderPlan>,
-        layer_attention_projections: Arc<Vec<Qwen3AsrLlmLayerAttentionProjection>>,
+        layer_attention_projections: Arc<Vec<LlmLayerAttentionProjection>>,
         prompt_tokens: Vec<u32>,
     }
 
@@ -2706,12 +2703,12 @@ mod tests {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn qwen_tiny_device_token_decoder(
         fixture: &Qwen3AsrServeBatchFixture,
-    ) -> Qwen3AsrLlmWholeDecoderGraphExecutor {
+    ) -> LlmWholeDecoderGraphExecutor {
         let token_embedding = fixture
             .token_embedding_table
             .device_graph_spec()
             .expect("tiny qwen fixture should expose canonical device token embeddings");
-        Qwen3AsrLlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_token_embedding(
+        LlmWholeDecoderGraphExecutor::new_from_plan_with_preflight_and_token_embedding(
             &fixture.decoder_plan,
             &fixture.runtime_source_preflight,
             token_embedding,
@@ -2924,7 +2921,7 @@ mod tests {
                 &fixture.token_embedding_table,
                 &fixture.prompt_tokens,
             )),
-            kv_capacity: Qwen3AsrKvCacheCapacity::new(logical_positions, resident_positions)
+            kv_capacity: LlmKvCacheCapacity::new(logical_positions, resident_positions)
                 .expect("fixture KV capacity"),
             decode_config: Seq2SeqGreedyDecodeConfig {
                 initial_prompt_tokens: fixture.prompt_tokens.clone(),
@@ -2974,7 +2971,7 @@ mod tests {
             let (_dir, fixture) = write_qwen_tiny_serve_batch_fixture();
             let (first, first_rx) = qwen_fixture_envelope(&fixture, 1);
             let (second, second_rx) = qwen_fixture_envelope(&fixture, 1);
-            let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+            let mut decoder = LlmWholeDecoderGraphExecutor::new(
                 fixture.layer_attention_projections.as_slice(),
                 Some(&fixture.runtime_source),
                 GgmlCpuGraphBackend::Cpu,
@@ -3120,8 +3117,8 @@ mod tests {
 
     fn qwen_prefilled_active_slot(
         fixture: &Qwen3AsrServeBatchFixture,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         max_positions: usize,
     ) -> Qwen3AsrActiveBatchSlot {
         qwen_prefilled_active_slot_with_token_cap(
@@ -3135,8 +3132,8 @@ mod tests {
 
     fn qwen_prefilled_active_slot_with_token_cap(
         fixture: &Qwen3AsrServeBatchFixture,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         max_positions: usize,
         max_generated_tokens: usize,
     ) -> Qwen3AsrActiveBatchSlot {
@@ -3151,8 +3148,8 @@ mod tests {
 
     fn qwen_prefilled_active_slot_with_token_cap_and_resident(
         fixture: &Qwen3AsrServeBatchFixture,
-        decoder: &mut Qwen3AsrLlmWholeDecoderGraphExecutor,
-        logits_runtime: &mut Qwen3AsrLlmLogitsHeadRuntime,
+        decoder: &mut LlmWholeDecoderGraphExecutor,
+        logits_runtime: &mut LlmLogitsHeadRuntime,
         max_generated_tokens: usize,
         resident_positions: usize,
     ) -> Qwen3AsrActiveBatchSlot {
@@ -3178,7 +3175,7 @@ mod tests {
             4,
         )
         .expect("fixture decode schedule");
-        let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+        let mut decoder = LlmWholeDecoderGraphExecutor::new(
             fixture.layer_attention_projections.as_slice(),
             Some(&fixture.runtime_source),
             GgmlCpuGraphConfig::runtime_default().backend,
@@ -3252,7 +3249,7 @@ mod tests {
             4,
         )
         .expect("fixture decode schedule");
-        let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+        let mut decoder = LlmWholeDecoderGraphExecutor::new(
             fixture.layer_attention_projections.as_slice(),
             Some(&fixture.runtime_source),
             GgmlCpuGraphConfig::runtime_default().backend,
@@ -3315,7 +3312,7 @@ mod tests {
             4,
         )
         .expect("fixture decode schedule");
-        let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+        let mut decoder = LlmWholeDecoderGraphExecutor::new(
             fixture.layer_attention_projections.as_slice(),
             Some(&fixture.runtime_source),
             GgmlCpuGraphConfig::runtime_default().backend,
@@ -3394,7 +3391,7 @@ mod tests {
             4,
         )
         .expect("fixture decode schedule");
-        let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+        let mut decoder = LlmWholeDecoderGraphExecutor::new(
             fixture.layer_attention_projections.as_slice(),
             Some(&fixture.runtime_source),
             GgmlCpuGraphConfig::runtime_default().backend,
@@ -3473,7 +3470,7 @@ mod tests {
     fn canceled_group_member_does_not_cancel_peer_prefill() {
         with_qwen_direct_cpu_backend_for_test(|| {
             let (_temp, fixture) = write_qwen_tiny_serve_batch_fixture();
-            let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+            let mut decoder = LlmWholeDecoderGraphExecutor::new(
                 &fixture.layer_attention_projections,
                 Some(&fixture.runtime_source),
                 GgmlCpuGraphBackend::Cpu,
@@ -3523,7 +3520,7 @@ mod tests {
         with_qwen_direct_cpu_backend_for_test(|| {
             let (_temp, fixture) = write_qwen_tiny_serve_batch_fixture();
             let backend = GgmlCpuGraphBackend::Cpu;
-            let mut decoder = Qwen3AsrLlmWholeDecoderGraphExecutor::new(
+            let mut decoder = LlmWholeDecoderGraphExecutor::new(
                 &fixture.layer_attention_projections,
                 Some(&fixture.runtime_source),
                 backend,

@@ -57,9 +57,7 @@ use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
-use crate::nn::causal_lm::{
-    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
-};
+use crate::nn::causal_lm::{LlmKvCacheCapacity, LlmKvCacheCapacityError, LlmPromptTokenInput};
 
 pub(super) mod cpu;
 use super::adaptor_graph::MossAdaptorWeights;
@@ -152,7 +150,7 @@ enum MossTdExecutorError {
     #[error("moss-transcribe-diarize decoder-state capacity contract failed: {source}")]
     DecoderStateCapacity {
         #[source]
-        source: Qwen3AsrKvCacheCapacityError,
+        source: LlmKvCacheCapacityError,
     },
     #[error("moss-transcribe-diarize greedy decode failed: {reason}")]
     GreedyDecodeFailed { reason: String },
@@ -782,7 +780,7 @@ struct MossTdDecodeOutput {
 fn run_moss_td_decoder_with_runtime(
     decoder: &mut MossTdDecoderRuntime,
     decoder_metadata: MossTdDecoderMetadata,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
+    kv_capacity: LlmKvCacheCapacity,
     max_generated_tokens: usize,
     decode_prompt_token_ids: &[u32],
     audio_pad_positions: &[usize],
@@ -801,7 +799,7 @@ fn run_moss_td_decoder_with_runtime(
         );
     }
 
-    let prompt_input = Qwen3AsrPromptTokenInput {
+    let prompt_input = LlmPromptTokenInput {
         token_ids: decode_prompt_token_ids.to_vec(),
         audio_rows: audio_rows.to_vec(),
         audio_positions: audio_pad_positions.to_vec(),
@@ -853,7 +851,7 @@ fn run_moss_td_decoder_with_runtime(
 fn run_moss_td_decoder_with_cached_runtime(
     actor: &MossTdDecoderRuntimeActor,
     decoder_metadata: MossTdDecoderMetadata,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
+    kv_capacity: LlmKvCacheCapacity,
     max_generated_tokens: usize,
     decode_prompt_token_ids: &[u32],
     audio_pad_positions: &[usize],
@@ -1423,7 +1421,7 @@ impl MossTdGgmlExecutor {
                 / 60.0)
                 .max(0.0),
         })?;
-        let kv_capacity_plan = Qwen3AsrKvCacheCapacity::from_decoder_state(
+        let kv_capacity_plan = LlmKvCacheCapacity::from_decoder_state(
             &request.decoder_state,
             super::capacity::MOSS_TD_SELF_KV_STATE_ID,
         )
