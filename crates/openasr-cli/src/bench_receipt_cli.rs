@@ -728,8 +728,8 @@ pub(crate) fn bench_receipt_short_audio(
         },
         metrics: ShortAudioReceiptMetrics {
             wer_or_cer: None,
+            rtf_median: openasr_core::median_f64(&rtf_samples),
             rtf_samples,
-            rtf_median: None,
             ttft_s: None,
             peak_rss_bytes: memory_after_model.peak_rss_bytes,
             peak_rss_before_model_bytes: memory_before_model.peak_rss_bytes,
@@ -766,7 +766,7 @@ pub(crate) fn bench_receipt_short_audio(
         execution,
         scope: options.scope.to_string(),
         notes,
-        decode_diagnostics: Some(decode_diagnostics),
+        decode_diagnostics,
     })
     .context("Constructed short-audio receipt failed validation")?;
 
@@ -2259,10 +2259,7 @@ mod tests {
         assert_eq!(receipt.run.backend, "mock");
         assert_eq!(receipt.run.device, "cpu");
         assert_eq!(receipt.placement, "cpu");
-        let diagnostics = receipt
-            .decode_diagnostics
-            .as_ref()
-            .expect("decode diagnostics are required");
+        let diagnostics = &receipt.decode_diagnostics;
         let expected = project_decode_diagnostics(
             Some(resolved_runtime_for_mock_receipt("cpu").expect("cpu mock runtime")),
             None,

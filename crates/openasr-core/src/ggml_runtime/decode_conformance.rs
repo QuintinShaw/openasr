@@ -124,11 +124,8 @@ pub struct ShortAudioReceiptDecodeStep {
 pub struct ShortAudioReceiptDecodeDiagnostics {
     pub output_plan: ShortAudioReceiptOutputPlan,
     pub reuse_mode: ShortAudioReceiptReuseMode,
-    /// Planner-internal typed evidence revision that produced the immutable
-    /// output/reuse decision. Legacy diagnostics may omit it; new release
-    /// evidence binds it explicitly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capability_evidence_revision: Option<u64>,
+    /// Revision of the evidence behind the immutable output/reuse decision.
+    pub capability_evidence_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<ShortAudioReceiptDecodeStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3124,7 +3121,7 @@ mod tests {
         let receipt = sample_receipt_with_diagnostics(ShortAudioReceiptDecodeDiagnostics {
             output_plan: ShortAudioReceiptOutputPlan::FullLogits,
             reuse_mode: ShortAudioReceiptReuseMode::FreshGraph,
-            capability_evidence_revision: Some(1),
+            capability_evidence_revision: 1,
             steps: vec![ShortAudioReceiptDecodeStep {
                 step: 0,
                 token_id: Some(2),
@@ -3137,7 +3134,7 @@ mod tests {
         });
         let json = receipt.to_pretty_json().expect("serialize receipt");
         let loaded = ShortAudioReceipt::from_json_str(&json).expect("reload receipt");
-        let diagnostics = loaded.decode_diagnostics.expect("diagnostics present");
+        let diagnostics = loaded.decode_diagnostics;
         assert_eq!(
             diagnostics.first_divergence,
             Some(DecodeFirstDivergenceClass::NoneObserved)
@@ -3240,10 +3237,10 @@ mod tests {
             actual_stable_device_id: None,
             actual_device: None,
             evidence: None,
-            execution: None,
+            execution: Some(crate::short_audio_receipt::qualifying_execution()),
             scope: SHORT_AUDIO_RECEIPT_DEFAULT_SCOPE.to_string(),
             notes: Vec::new(),
-            decode_diagnostics: Some(decode_diagnostics),
+            decode_diagnostics,
         })
         .expect("diagnostic receipt")
     }

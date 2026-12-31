@@ -170,6 +170,11 @@ class BackendHardwareEvidenceTests(unittest.TestCase):
             nonce = f"{index + 1:032x}"
             receipt = {
                 "schema": "openasr.short-audio-receipt.v0",
+                "decode_diagnostics": {
+                    "output_plan": "full_logits",
+                    "reuse_mode": "fresh_graph",
+                    "capability_evidence_revision": 1,
+                },
                 "scope": f"backend-hardware-evidence/{nonce}",
                 "pack": {"content_sha256": value["model_pack_sha256"]},
                 "audio": {"sha256": value["workload_sha256"]},
