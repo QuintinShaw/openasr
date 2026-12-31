@@ -17,43 +17,6 @@ fn models_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("src/models")
 }
 
-fn assert_tuple_alias_components(path: &Path, alias: &str, expected: &[&str]) {
-    let file = parse_source(path);
-    let item = file
-        .items
-        .iter()
-        .find_map(|item| match item {
-            Item::Type(item) if item.ident == alias => Some(item),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("{} must declare type alias {alias}", path.display()));
-    let Type::Tuple(tuple) = item.ty.as_ref() else {
-        panic!("{}::{alias} must be a tuple alias", path.display());
-    };
-    let actual = tuple
-        .elems
-        .iter()
-        .map(|component| match component {
-            Type::Path(path) => path
-                .path
-                .segments
-                .last()
-                .map(|segment| segment.ident.to_string())
-                .unwrap_or_else(|| "<empty-path>".to_string()),
-            _ => panic!(
-                "{}::{alias} contains a non-path key component",
-                path.display()
-            ),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        actual,
-        expected,
-        "{}::{alias} must contain immutable resident-runtime identity only; request capacity belongs to session state",
-        path.display()
-    );
-}
-
 #[derive(Default)]
 pub(super) struct ProductionSyntax {
     identifiers: BTreeSet<String>,

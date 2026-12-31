@@ -544,3 +544,91 @@ impl GgmlAsrStreamingExecutor for CohereTranscribeGgmlExecutor {
         self.0.clear();
     }
 }
+
+#[cfg(test)]
+mod migration_behavior_tests {
+    use super::*;
+    use crate::ggml_runtime::{
+        AutoGpuPolicy, GgmlCpuGraphBackend, RequestBackendPreference, ResolvedFamilyRuntimeInput,
+    };
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrDecoderStatePlanningInput,
+        GgmlAsrExecutionDispatch, GgmlAsrExecutionOptions, GgmlAsrExecutionRequest,
+        GgmlAsrPreparedAudio,
+    };
+    use crate::models::native_execution_services::{
+        test_native_execution_services, with_test_cpu_candidate,
+    };
+    use crate::models::runtime_preflight::verified_pack_from_preflight_for_test;
+
+    #[test]
+    fn public_dispatch_cohere_carry_truncates_and_respects_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cohere.gguf");
+        let spec =
+            crate::testing::TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("cohere-fixture");
+        crate::testing::write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let proof =
+            crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path).unwrap();
+        let services = test_native_execution_services();
+        let dispatch = GgmlAsrExecutionDispatch::default().with_view_executor_for_adapter(
+            COHERE_TRANSCRIBE_GGML_ADAPTER_ID,
+            Arc::new(CohereTranscribeGgmlExecutor::default()),
+        );
+        let audio = GgmlAsrPreparedAudio::mono_16khz(vec![0.0; 16_000]);
+        for enabled in [true, false] {
+            let options = GgmlAsrExecutionOptions {
+                prompt_token_ids: Some(vec![7; 80]),
+                longform: Some(crate::LongFormOptions {
+                    carry_prompt_across_slices: enabled,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let input = GgmlAsrDecoderStatePlanningInput::for_offline_request(
+                &proof,
+                &audio,
+                &options,
+                GgmlCpuGraphBackend::Cpu,
+            )
+            .unwrap();
+            let plan = super::super::capacity::plan_cohere_decoder_state(&input).unwrap();
+            let state = GgmlAsrDecoderState::planned_for_test(plan, input.envelope);
+            let request = GgmlAsrExecutionRequest {
+                execution_services: Arc::clone(&services),
+                decoder_state: state,
+                verified_pack: verified_pack_from_preflight_for_test(
+                    proof.clone(),
+                    COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+                ),
+                selected_family: crate::arch::builtin_adapter_descriptor(
+                    COHERE_TRANSCRIBE_GGML_ARCHITECTURE_ID,
+                ),
+                prepared_audio: audio.clone(),
+                request_options: options,
+                backend_preference: GgmlAsrBackendPreference::CpuOnly,
+                resolved_runtime: ResolvedFamilyRuntimeInput::resolve(
+                    Some(RequestBackendPreference::CpuOnly),
+                    AutoGpuPolicy::AllBackends,
+                ),
+                execution_context: Arc::new(crate::RequestExecutionContext::uncancellable(
+                    "fixture",
+                )),
+            };
+            let result = with_test_cpu_candidate(&services, &request.verified_pack, || {
+                dispatch.execute(&request)
+            })
+            .unwrap();
+            let carry = result
+                .carry_context
+                .and_then(|context| context.prompt_token_ids);
+            if enabled {
+                let tokens = carry.expect("enabled carry");
+                assert_eq!(tokens.len(), COHERE_LONGFORM_PROMPT_TOKEN_TAIL_LIMIT);
+                assert_eq!(tokens[0], 7);
+            } else {
+                assert!(carry.is_none());
+            }
+        }
+    }
+}

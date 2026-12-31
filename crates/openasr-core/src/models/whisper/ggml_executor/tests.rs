@@ -791,6 +791,105 @@ fn decoder_logits_match_across_resident_kv_capacities() {
 }
 
 #[test]
+fn public_dispatch_rejects_invalid_whisper_input_and_pack() {
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrDecoderStatePlanningInput,
+        GgmlAsrExecutionDispatch, GgmlAsrExecutionError, GgmlAsrExecutionRequest,
+        GgmlAsrPreparedAudio,
+    };
+    use crate::models::native_execution_services::{
+        test_native_execution_services, with_test_cpu_candidate,
+    };
+    use crate::models::runtime_preflight::verified_pack_from_preflight_for_test;
+
+    let temp = tempfile::tempdir().unwrap();
+    let make_spec = || {
+        TinyGgufFixtureSpec::whisper_oasr_v1_graph_ready_for_tokenizer_fail_closed(
+            "whisper-fixture",
+        )
+        .with_whisper_minimal_tokenizer()
+    };
+    let valid = temp.path().join("valid.gguf");
+    write_tiny_gguf_runtime_source(&valid, &make_spec()).unwrap();
+    let valid_proof =
+        crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&valid).unwrap();
+    let options = GgmlAsrExecutionOptions::default();
+    let audio = GgmlAsrPreparedAudio::mono_16khz(vec![0.0; 16_000]);
+    let input = GgmlAsrDecoderStatePlanningInput::for_offline_request(
+        &valid_proof,
+        &audio,
+        &options,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .unwrap();
+    let plan = super::super::capacity::plan_whisper_decoder_state(&input).unwrap();
+    let state = GgmlAsrDecoderState::planned_for_test(plan, input.envelope);
+    let services = test_native_execution_services();
+    let dispatch = GgmlAsrExecutionDispatch::default().with_view_executor_for_adapter(
+        WHISPER_GGML_ADAPTER_ID,
+        Arc::new(WhisperGgmlExecutor::default()),
+    );
+    let arch = crate::arch::WHISPER_GGML_ARCHITECTURE_ID;
+    let mut cases = Vec::new();
+    let mut missing = make_spec();
+    missing.metadata.remove("whisper.encoder.block_count");
+    cases.push(("missing", missing, audio.clone(), "metadata"));
+    cases.push((
+        "shape",
+        make_spec().with_tensor_shape("model.encoder.conv1.weight", [3, 3, 8]),
+        audio.clone(),
+        "shape",
+    ));
+    cases.push((
+        "type",
+        make_spec().with_tensor_type(
+            "model.encoder.conv1.bias",
+            26, // GGML_TYPE_I32
+        ),
+        audio.clone(),
+        "type",
+    ));
+    let mut bad_rate = audio.clone();
+    bad_rate.sample_rate_hz = 8_000;
+    cases.push(("rate", make_spec(), bad_rate, "sample_rate"));
+    let mut nan = audio;
+    nan.samples_f32[0] = f32::NAN;
+    cases.push(("nan", make_spec(), nan, "finite"));
+    for (name, spec, audio, expected) in cases {
+        let path = temp.path().join(format!("{name}.gguf"));
+        write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+        let proof =
+            crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path).unwrap();
+        let request = GgmlAsrExecutionRequest {
+            execution_services: Arc::clone(&services),
+            decoder_state: state.clone(),
+            verified_pack: verified_pack_from_preflight_for_test(proof, arch),
+            selected_family: crate::arch::builtin_adapter_descriptor(arch),
+            prepared_audio: audio,
+            request_options: options.clone(),
+            backend_preference: GgmlAsrBackendPreference::CpuOnly,
+            resolved_runtime: crate::ggml_runtime::ResolvedFamilyRuntimeInput::resolve(
+                Some(RequestBackendPreference::CpuOnly),
+                crate::ggml_runtime::AutoGpuPolicy::AllBackends,
+            ),
+            execution_context: Arc::new(crate::RequestExecutionContext::uncancellable("fixture")),
+        };
+        let error = with_test_cpu_candidate(&services, &request.verified_pack, || {
+            dispatch.execute(&request)
+        })
+        .expect_err(&format!("{name} must be rejected"));
+        assert!(
+            matches!(error, GgmlAsrExecutionError::ExecutorFailed { .. }),
+            "{name}: {error}"
+        );
+        assert!(
+            error.to_string().to_lowercase().contains(expected),
+            "{name}: {error}"
+        );
+    }
+}
+
+#[test]
 fn decode_generated_token_step_cap_is_bounded() {
     let cap =
         decode_generated_token_step_cap(448, 4).expect("cap should be derived from ctx budget");

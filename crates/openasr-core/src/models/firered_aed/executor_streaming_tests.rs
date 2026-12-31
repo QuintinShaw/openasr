@@ -97,3 +97,39 @@ fn streaming_short_tail_skips_decode_until_the_encoder_can_accept_it() {
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(frame_count == 5));
     }
 }
+
+#[test]
+fn oversized_window_is_rejected_by_shared_dispatch_planner() {
+    use crate::ggml_runtime::GgmlCpuGraphBackend;
+    use crate::models::ggml_asr_executor::{
+        GgmlAsrDecoderStatePlanningError, GgmlAsrDecoderStatePlanningInput,
+        GgmlAsrExecutionDispatch, GgmlAsrExecutionOptions, GgmlAsrPreparedAudio,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("aed.gguf");
+    let spec =
+        crate::testing::TinyGgufFixtureSpec::firered_aed_oasr_v1_runtime_ready("firered-aed");
+    crate::testing::write_tiny_gguf_runtime_source(&path, &spec).unwrap();
+    let proof = crate::ggml_runtime::load_runtime_source_metadata_and_tensor_index(&path).unwrap();
+    let audio = GgmlAsrPreparedAudio::mono_16khz(vec![0.0; 210 * 16_000]);
+    let options = GgmlAsrExecutionOptions::default();
+    let input = GgmlAsrDecoderStatePlanningInput::for_offline_request(
+        &proof,
+        &audio,
+        &options,
+        GgmlCpuGraphBackend::Cpu,
+    )
+    .unwrap();
+    let dispatch = GgmlAsrExecutionDispatch::default().with_view_executor_for_adapter(
+        FIRERED_AED_GGML_ADAPTER_ID,
+        Arc::new(FireRedAedGgmlExecutor::default()),
+    );
+    let family =
+        crate::arch::builtin_adapter_descriptor(crate::arch::FIRERED_AED_GGML_ARCHITECTURE_ID);
+    assert!(matches!(
+        dispatch.plan_decoder_state(&family, &input),
+        Err(GgmlAsrExecutionError::DecoderStatePlanning(
+            GgmlAsrDecoderStatePlanningError::Topology { .. }
+        ))
+    ));
+}
