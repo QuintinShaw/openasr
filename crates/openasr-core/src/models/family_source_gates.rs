@@ -1115,7 +1115,6 @@ fn resident_model_actor_keys_exclude_request_capacity() {
     for (relative, alias) in [
         ("model_executor.rs", "StagesKey"),
         ("mimo_asr/executor.rs", "MimoAsrPreparedRuntimeCacheKey"),
-        ("firered_llm/executor.rs", "FireRedLlmDecoderCacheKey"),
         (
             "moss_transcribe_diarize/executor.rs",
             "MossTdDecoderRuntimeCacheKey",

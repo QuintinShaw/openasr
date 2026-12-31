@@ -445,13 +445,6 @@ impl LlmWholeDecoderGraphExecutor {
         self.runner.release_cpu_step_buffer_pool();
     }
 
-    /// Human-readable provider identity for diagnostics only. Executable
-    /// policy in this family consumes the runner's typed backend kind or
-    /// capabilities; callers must not parse this label.
-    pub(crate) fn backend_label(&self) -> String {
-        self.runner.backend_label()
-    }
-
     /// Graph reuse is authorized only by the immutable planner reuse_mode.
     /// Backend placement alone is not proof of reusable execution.
     pub(crate) fn supports_graph_reuse(&self) -> bool {

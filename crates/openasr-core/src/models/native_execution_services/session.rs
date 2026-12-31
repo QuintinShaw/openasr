@@ -1272,6 +1272,7 @@ mod pool {
             receive(self.submit(operation, Result::is_ok)?)
         }
 
+        #[cfg(test)]
         pub(crate) fn call_mut_then_terminate<O: Send + 'static>(
             &self,
             operation: impl FnOnce(&mut R) -> O + Send + 'static,

@@ -165,24 +165,6 @@ impl<M: AudioDecoderMetadata> QwenAudioDecoder<M> {
         )
     }
 
-    pub(crate) fn backend_label(&self) -> String {
-        self.whole_decoder.backend_label()
-    }
-
-    pub(crate) fn graph_lane(&self) -> (GgmlCpuGraphBackend, bool) {
-        self.whole_decoder.graph_lane()
-    }
-
-    pub(crate) fn uses_native_gqa(&self) -> bool {
-        self.whole_decoder.uses_native_gqa()
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(
-        &self,
-    ) -> Option<crate::ggml_runtime::GgmlLoadedWeightBindingIdentity> {
-        self.whole_decoder.loaded_weight_binding_identity()
-    }
-
     /// Exact post-build Rust container capacity retained by the resident
     /// decoder actor. Native backend arenas are intentionally excluded: their
     /// graph constructors own admission for the concrete device/lane.

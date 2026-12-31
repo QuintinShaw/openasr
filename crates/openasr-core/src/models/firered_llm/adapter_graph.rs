@@ -40,8 +40,7 @@
 use thiserror::Error;
 
 use crate::ggml_runtime::{
-    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedTensor, GgmlLoadedWeightBindingIdentity,
-    GgmlLoadedWeightContext,
+    GgmlCpuGraphError, GgmlCpuGraphRunner, GgmlLoadedTensor, GgmlLoadedWeightContext,
 };
 use crate::models::runtime_receipts::RuntimeOwnerGuard;
 use crate::nn::firered_encoder_support::graph::start_firered_component_receipt;
@@ -119,14 +118,6 @@ impl FireRedLlmAdapterGraphRuntime {
         // Native runner/context allocations are admitted by the backend. The
         // Rust owner retains only four Copy tensor descriptors.
         0
-    }
-
-    pub(crate) fn graph_lane(&self) -> (crate::ggml_runtime::GgmlCpuGraphBackend, bool) {
-        (self.runner.backend_kind(), self.runner.uses_scheduler())
-    }
-
-    pub(crate) fn loaded_weight_binding_identity(&self) -> GgmlLoadedWeightBindingIdentity {
-        self.runner.loaded_weight_binding_identity(&self._loaded)
     }
 
     pub(crate) fn release_transient_compute_memory(

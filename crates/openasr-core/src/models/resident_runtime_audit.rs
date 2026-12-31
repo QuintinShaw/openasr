@@ -272,7 +272,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ),
     ("models/cohere/ggml_executor.rs", "try_allocate_transaction"),
     ("models/firered_aed/executor.rs", "try_allocate_transaction"),
-    ("models/firered_llm/executor.rs", "try_allocate_transaction"),
     ("models/firered_punc/runtime.rs", "try_allocate_transaction"),
     ("models/granite_speech/decode_session.rs", "try_allocate"),
     (
@@ -457,14 +456,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         (
             "models/firered_aed/executor.rs",
             "FireRedAedRuntimeOwnerPool",
-        ),
-        (
-            "models/firered_llm/executor.rs",
-            "FireRedLlmDecoderRuntimePool",
-        ),
-        (
-            "models/firered_llm/executor.rs",
-            "FireRedLlmUnifiedRuntimePool",
         ),
         (
             "models/granite_speech/executor.rs",
@@ -764,35 +755,15 @@ fn auxiliary_resident_footprints_are_complete() {
 }
 
 fn firered_llm_split_request_runtimes_enter_system_memory_owner() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/models/firered_llm/executor.rs");
-    let source = std::fs::read_to_string(&path).expect("read firered-llm executor");
+    let root = models_dir();
+    let shared = ProductionSyntax::collect(&root.join("model_executor.rs"));
+    let fire_red = ProductionSyntax::collect(&root.join("firered_llm/executor.rs"));
+    assert!(shared.calls_or_invokes_method("allocate_session"));
+    assert!(fire_red.references_identifier("ModelExecutor"));
+    assert!(fire_red.calls_or_invokes_method("system_memory_quote"));
     assert!(
-        source.contains("fn allocate_split_encoder_runtime_owner"),
-        "FireRed LLM split encoder must enter SystemMemoryOwner"
-    );
-    assert!(
-        source.contains("fn allocate_split_adapter_runtime_owner"),
-        "FireRed LLM split adapter must enter SystemMemoryOwner"
-    );
-    let Some((_, execute)) = source.split_once("fn execute_inner_with_runtime_mode") else {
-        panic!("FireRed LLM execute_inner_with_runtime_mode is missing");
-    };
-    let execute = execute.split("fn ").next().expect("execute_inner body");
-    assert!(
-        execute.contains("allocate_split_encoder_runtime_owner"),
-        "split encoder path must call the owner allocator"
-    );
-    assert!(
-        execute.contains("allocate_split_adapter_runtime_owner"),
-        "split adapter path must call the owner allocator"
-    );
-    assert!(
-        !execute.contains("FireRedEncoderGraphRuntime::new_from_preflight"),
-        "split encoder JIT publication must not remain beside SystemMemoryOwner"
-    );
-    assert!(
-        !execute.contains("FireRedLlmAdapterGraphRuntime::new_from_preflight"),
-        "split adapter JIT publication must not remain beside SystemMemoryOwner"
+        fire_red.calls_or_invokes_method("allocate_session"),
+        "the adapter constructed after encoder teardown still requires admission"
     );
 }
 

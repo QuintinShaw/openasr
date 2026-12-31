@@ -328,6 +328,7 @@ impl GgmlCpuGraphRunner {
             cpu_threads,
             backend,
             backend_kind: config.backend,
+            #[cfg(test)]
             backend_name,
             backend_capabilities,
             backend_graph_lifecycle,
@@ -408,6 +409,7 @@ impl GgmlCpuGraphRunner {
     /// Human-readable backend identity for diagnostics only. Family code gets
     /// no raw provider-name accessor; executable decisions must use typed
     /// capabilities so platform spelling cannot leak back into graph policy.
+    #[cfg(test)]
     pub(crate) fn backend_label(&self) -> String {
         format!("{:?}:{}", self.backend_kind, self.backend_name)
     }

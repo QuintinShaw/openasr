@@ -396,6 +396,7 @@ pub struct GgmlCpuGraphRunner {
     context_bytes: usize,
     backend: GgmlBackendGuard,
     backend_kind: GgmlCpuGraphBackend,
+    #[cfg(test)]
     backend_name: String,
     backend_capabilities: GgmlBackendCapabilities,
     backend_graph_lifecycle: super::backend_graph_lifecycle::BackendGraphLifecycleBinding,
