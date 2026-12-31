@@ -31,7 +31,7 @@ Verify the [pack](format/OASR_PACKAGE_CONTRACT_V1.md) before dispatch. The [arch
 
 `SealedModelCache` coordinates construction and eviction. A `LoadedModel` holds immutable state that can outlive one request. Reuse depends on verified content and execution lane, not a filename. The memory broker charges shared mappings once and separate device allocations independently.
 
-`SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. See [Granite Speech's CPU session](../crates/openasr-core/src/models/granite_speech/cpu_session.rs) for an example.
+`SessionPool` bounds concurrent access to mutable state on owner threads. A request holds its checkout through commit or rollback. Scratch buffers and decoder history belong to the session, not the shared model. FunASR-Nano uses [`ModelExecutor`](../crates/openasr-core/src/models/sealed_cpu_session.rs) for both file and streaming views: one thread runs the stages, sharing compatible native bindings. A stage policy can release the encoder and its admission before constructing the decoder. Unsealed packs execute on the same path without idle reuse.
 
 ### Session invariants
 
@@ -90,7 +90,7 @@ New and migrated families follow four rules:
 | Causal LLM decoding: prefill, steps, KV | `nn/causal_lm/session.rs` |
 | Attention, convolution, encoder and decoder layers | `nn/` |
 | Model reuse, concurrency, CPU thread budget | `models/native_execution_services/session.rs` |
-| Verified CPU reuse across requests | `models/sealed_cpu_session.rs` |
+| Verified reuse and native stage ownership | `models/sealed_cpu_session.rs` |
 | Memory admission | `models/system_memory_owner.rs` |
 | Backend and device choice | `device/` |
 | Long audio windows and stitching | `longform/` |

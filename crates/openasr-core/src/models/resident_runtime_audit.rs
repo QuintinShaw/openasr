@@ -275,7 +275,6 @@ const LEASE_CONSTRUCTION_INVENTORY: &[(&str, &str)] = &[
     ("models/firered_aed/executor.rs", "try_allocate_transaction"),
     ("models/firered_llm/executor.rs", "try_allocate_transaction"),
     ("models/firered_punc/runtime.rs", "try_allocate_transaction"),
-    ("models/funasr_nano/executor.rs", "try_allocate_transaction"),
     ("models/granite_speech/decode_session.rs", "try_allocate"),
     (
         "models/granite_speech/executor.rs",
@@ -469,18 +468,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
         (
             "models/firered_llm/executor.rs",
             "FireRedLlmUnifiedRuntimePool",
-        ),
-        (
-            "models/funasr_nano/executor.rs",
-            "FunasrNanoDecoderRuntimePool",
-        ),
-        (
-            "models/funasr_nano/executor.rs",
-            "FunasrNanoEncoderAdapterRuntimePool",
-        ),
-        (
-            "models/funasr_nano/executor.rs",
-            "FunasrNanoUnifiedRuntimePool",
         ),
         (
             "models/granite_speech/executor.rs",
