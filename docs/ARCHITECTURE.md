@@ -59,7 +59,8 @@ New and migrated families follow four rules:
 | --- | --- |
 | What a family is and supports | its row in `arch/` |
 | Metadata, tensor names, frontend, prompt, text cleanup | `models/<family>/` |
-| Greedy decoding, stop rules, repetition guard | `models/seq2seq_greedy_decode.rs` |
+| Greedy sequence decoding, stop rules, repetition guard | `models/seq2seq_greedy_decode.rs` |
+| Frame-synchronous transducer search and streaming transcript delivery | `models/frame_sync_streaming_driver.rs` |
 | Causal LLM decoding: prefill, steps, KV | `nn/causal_lm/session.rs` |
 | Attention, convolution, encoder and decoder layers | `nn/` |
 | Model reuse, concurrency, CPU thread budget | `models/native_execution_services/session.rs` |
@@ -68,6 +69,12 @@ New and migrated families follow four rules:
 | Backend and device choice | `device/` |
 | Long audio windows and stitching | `longform/` |
 | Downloads and installs | `pull/` |
+
+Transducer search shares the frame cursor, progress, cancellation checks, and
+per-frame symbol budget. X-ASR and Nemotron feed the same search from offline
+and live encoder chunks. Parakeet TDT predicts its frame advance from the
+joint head and feeds one complete encoder result per decode, including each
+streaming snapshot. Predictor and acoustic history stay request-local.
 
 Paths are relative to `crates/openasr-core/src/`. Cohere v2 is the smallest complete family to copy from: one weight owner, with decoder state created per request.
 

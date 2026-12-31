@@ -20,8 +20,9 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT, build_seq2seq_streaming_session,
 };
 use crate::models::native_execution_services::session::{
-    CpuSessionDemand, LoadedModel, SealedModelCache, SealedModelTicket, SessionCheckout,
-    SessionPool, SessionPoolLimits, SessionRequest, Stage, acquire_sealed_pack_weight_residency,
+    CpuSessionDemand, LoadedModel, SealedModelCache, SessionCheckout, SessionPool,
+    SessionPoolLimits, SessionRequest, Stage, acquire_sealed_pack_weight_residency,
+    is_sealed_store_source,
 };
 use crate::models::native_execution_services::{ExecutionLaneKey, current_execution_lane_key};
 use crate::models::parakeet_runtime_memory::{
@@ -29,8 +30,8 @@ use crate::models::parakeet_runtime_memory::{
     plan_fastconformer_system_memory, tokenizer_quote_bytes,
 };
 use crate::models::prepared_runtime_cache::{
-    HostNeutralPreparedRuntime, PreparedRuntimeHandle, PreparedRuntimeQuoteContext,
-    SystemMemoryMaterialization,
+    HostNeutralPreparedRuntime, PreparedRuntimeCache, PreparedRuntimeHandle,
+    PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::runtime_preflight::build_runtime_tensor_reader_from_preflight;
@@ -46,7 +47,7 @@ use super::encoder_weights::{
     ParakeetTdtLstmLayerWeights, load_parakeet_tdt_encoder_weights,
     load_parakeet_tdt_joint_weights, load_parakeet_tdt_predictor_weights,
 };
-use super::graph_config::TdtHeadPlan;
+use super::graph_config::{TdtHeadPlan, has_q8_encoder, supports_cpu_graph};
 use super::greedy::{
     ParakeetTdtJoint, tdt_greedy_decode_with_backend, tdt_greedy_decode_with_progress,
 };
@@ -119,7 +120,7 @@ fn checkout_parakeet_tdt_prepared_runtime(
         resolved_backend,
     );
     let backend = config.backend;
-    let head = TdtHeadPlan::for_request(config, preflight.runtime_source.content_id())?;
+    let head = TdtHeadPlan::for_request(config, has_q8_encoder(&preflight.tensor_index))?;
     let key = (
         PackContentKey::for_runtime_source(&preflight.runtime_source),
         current_execution_lane_key(backend),
@@ -429,23 +430,13 @@ fn transcribe_parakeet_tdt_pcm_cached(
         .map_err(|error| error.to_string())?
 }
 
-// The public Q4_K and Q8_0 packs have identical sizes and tensor types.
-// Only the two qualified v3 artifacts may use the offline CPU sessions.
-fn qualified_cpu_pack(content_id: &str) -> bool {
-    matches!(
-        content_id,
-        "sha256:fde514b45dbeabd17b24bd3cdcba8b65b4bbc1be4b04efe085cb43d7eebe32a9"
-            | super::graph_config::V3_Q8_0
-    )
-}
-
 type CpuModel = LoadedModel<CpuWeights>;
 type CpuSessionKey = (PackContentKey, crate::StrongFileIdentity, ExecutionLaneKey);
 
 struct CpuWeights {
     resources: TdtResources,
     // Keep the mapping charged even when the last session is retired.
-    _residency: PackWeightResidencyHandle,
+    _residency: Option<PackWeightResidencyHandle>,
 }
 struct CpuSession {
     graph: ParakeetTdtEncoderGraph,
@@ -498,47 +489,81 @@ impl ParakeetTdtGgmlExecutor {
     fn transcribe_cpu(
         &self,
         request: &GgmlAsrExecutionViewRequest,
-        ticket: &SealedModelTicket,
     ) -> Result<ParakeetTdtTranscription, String> {
         let demand = CpuSessionDemand::preparing();
         let preflight = request.runtime_source_preflight();
         let source = &preflight.runtime_source;
         let backend = GgmlCpuGraphBackend::Cpu;
-        let model = self.models.get_or_try_insert_with(
-            ticket,
-            || request.execution_context.control.is_canceled(),
-            PreparedRuntimeQuoteContext {
-                model_architecture: request.selected_family.model_architecture,
-                metadata: &preflight.metadata,
-                tensor_index: &preflight.tensor_index,
-                backend,
-            },
-            || {
-                let residency =
-                    acquire_sealed_pack_weight_residency(source, "parakeet_tdt_weight_residency")?;
-                let metadata = parse_parakeet_tdt_execution_metadata(&preflight.metadata)
-                    .map_err(|error| error.to_string())?;
-                let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
-                Ok(LoadedModel {
-                    preflight: preflight.clone(),
-                    weights: CpuWeights {
-                        resources: TdtResources {
-                            metadata,
-                            tokenizer,
-                            decoder: ParakeetTdtDecoderRuntime::Device,
-                        },
-                        _residency: residency,
+        let quote_context = PreparedRuntimeQuoteContext {
+            model_architecture: request.selected_family.model_architecture,
+            metadata: &preflight.metadata,
+            tensor_index: &preflight.tensor_index,
+            backend,
+        };
+        let ticket = self.models.ticket(source, ()).map_err(|e| e.to_string())?;
+        let sealed = is_sealed_store_source(source);
+        let build_model = |residency| {
+            let metadata = parse_parakeet_tdt_execution_metadata(&preflight.metadata)
+                .map_err(|error| error.to_string())?;
+            let tokenizer = ParakeetTokenizer::from_metadata(&preflight.metadata)?;
+            Ok(LoadedModel {
+                preflight: preflight.clone(),
+                weights: CpuWeights {
+                    resources: TdtResources {
+                        metadata,
+                        tokenizer,
+                        decoder: ParakeetTdtDecoderRuntime::Device,
                     },
-                })
-            },
-            |error| error.to_string(),
-            |error| error.to_string(),
-        )?;
+                    _residency: residency,
+                },
+            })
+        };
+        let local_pool;
+        let (model, sessions) = if sealed {
+            let model = self.models.get_or_try_insert_with(
+                &ticket,
+                || request.execution_context.control.is_canceled(),
+                quote_context,
+                || {
+                    let residency = acquire_sealed_pack_weight_residency(
+                        source,
+                        "parakeet_tdt_weight_residency",
+                    )?;
+                    build_model(Some(residency))
+                },
+                |error| error.to_string(),
+                |error| error.to_string(),
+            )?;
+            (model, self.sessions.as_ref())
+        } else {
+            let id = source.content_id();
+            let quote =
+                CpuModel::system_memory_quote(quote_context, id).map_err(|e| e.to_string())?;
+            let model = PreparedRuntimeCache::<CpuModel>::allocate_once(
+                id,
+                quote,
+                || build_model(None),
+                &|| "parakeet-tdt local model load panicked".into(),
+                &|error| error.to_string(),
+                " cache=skip_unsealed_source",
+            )?;
+            local_pool = SessionPool::new(
+                "openasr-parakeet-tdt-local-cpu",
+                SessionPoolLimits::new(0, 0, CPU_SESSIONS),
+            );
+            (model, &local_pool)
+        };
+        let check_generation = || {
+            if sealed {
+                ticket.check().map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(())
+        };
         let config = super::graph_config::parakeet_tdt_encoder_graph_config(backend);
         let metadata = model.resources.metadata;
         let control = Arc::clone(&request.execution_context.control);
         let content_id = source.content_id();
-        let session = self.sessions.checkout_session(
+        let session = sessions.checkout_session(
             (
                 PackContentKey::for_runtime_source(source),
                 source.strong_file_identity(),
@@ -551,7 +576,7 @@ impl ParakeetTdtGgmlExecutor {
                 max_sessions: CPU_SESSIONS,
             },
             || {
-                ticket.check().map_err(|error| error.to_string())?;
+                check_generation()?;
                 let plan = encoder_memory_plan(&preflight.tensor_index, metadata)
                     .map_err(|error| error.to_string())?;
                 let decoder = device_decoder_quote_bytes(metadata, false)?;
@@ -589,7 +614,7 @@ impl ParakeetTdtGgmlExecutor {
             |session| session.graph.retained_system_memory_bytes(),
             |error| error.to_string(),
         )?;
-        ticket.check().map_err(|error| error.to_string())?;
+        check_generation()?;
         drop(demand);
         let samples = request.prepared_audio.samples_f32.to_vec();
         let word_timestamps = request.request_options.word_timestamps;
@@ -709,29 +734,26 @@ impl ParakeetTdtGgmlExecutor {
         // cached prepared-runtime path against that same open source -- never
         // reopen or reparse a path inside the executor.
         let preflight = request.runtime_source_preflight();
-        let ticket = if offline
+        let source = &preflight.runtime_source;
+        let output = if offline
             && request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu
             && !request.request_options.serve_batch.enabled()
             && !crate::models::native_execution_services::selection_evidence_requested()
             && crate::ggml_runtime::GgmlCpuGraphConfig::resolve_runtime_scheduler_usage()
+            && supports_cpu_graph(&preflight.tensor_index)
         {
-            let source = &preflight.runtime_source;
-            let ticket = self
-                .models
-                .ticket(source, ())
-                .map_err(|e| fail(e.to_string()))?;
-            // The two catalog digests also qualify when opened directly.
-            let qualified = qualified_cpu_pack(source.content_id());
-            ticket.check().map_err(|e| fail(e.to_string()))?;
-            qualified.then_some(ticket)
+            self.transcribe_cpu(request)
         } else {
-            None
-        };
-        let output = if let Some(ticket) = ticket {
-            self.transcribe_cpu(request, &ticket)
-        } else {
+            // Streaming already has a request-local pool for loose packs.
+            let local;
+            let pool = if offline && !is_sealed_store_source(source) {
+                local = new_parakeet_tdt_runtime_pool();
+                &local
+            } else {
+                &self.runtime_pool
+            };
             transcribe_parakeet_tdt_pcm_cached(
-                &self.runtime_pool,
+                pool,
                 &request.prepared_audio.samples_f32,
                 preflight,
                 request.request_options.word_timestamps,
@@ -767,10 +789,16 @@ impl GgmlAsrStreamingExecutor for ParakeetTdtGgmlExecutor {
         &self,
         request: &GgmlAsrStreamingSessionRequest,
     ) -> Result<Box<dyn NativeAsrSession>, GgmlAsrExecutionError> {
-        // Both partials and FINAL stay on the original streaming re-decode
-        // path. The pooled CPU graph head is qualified for offline use only.
+        // The encoder sees the full snapshot, not a causal stream. A loose
+        // pack can reuse its graph across partials, but never across sessions.
+        let executor =
+            if is_sealed_store_source(request.runtime_source_preflight().runtime_source()) {
+                self.clone()
+            } else {
+                Self::default()
+            };
         build_seq2seq_streaming_session(
-            self.clone(),
+            executor,
             PARAKEET_TDT_STREAMING_EXECUTOR_ID,
             PARAKEET_TDT_GGML_ADAPTER_ID,
             "parakeet-tdt",
@@ -790,37 +818,6 @@ mod tests {
     use super::*;
     use crate::models::runtime_preflight::load_runtime_source_metadata_and_tensor_index_from_source;
     use std::path::Path;
-
-    #[test]
-    fn qualified_cpu_packs_match_public_tdt_v3_catalog() {
-        let catalog: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../model-registry/catalog.public.json"
-        )))
-        .unwrap();
-        let model = catalog["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == "parakeet-tdt-0.6b-v3")
-            .unwrap();
-        let quants = model["quants"].as_array().unwrap();
-        for (quant, expected) in [("fp16", true), ("q8_0", true), ("q4_k", false)] {
-            let entry = quants.iter().find(|q| q["quant"] == quant).unwrap();
-            let sha = entry["sha256"].as_str().unwrap();
-            assert_eq!(
-                format!("sha256:{sha}") == super::super::graph_config::V3_Q8_0,
-                quant == "q8_0"
-            );
-            assert_eq!(
-                qualified_cpu_pack(&format!("sha256:{sha}")),
-                expected,
-                "{quant}"
-            );
-            assert!(!qualified_cpu_pack(sha));
-        }
-        assert!(!qualified_cpu_pack(&format!("sha256:{}", "0".repeat(64))));
-    }
 
     fn read_wav_mono_16k(path: &Path) -> Option<Vec<f32>> {
         let bytes = std::fs::read(path).ok()?;

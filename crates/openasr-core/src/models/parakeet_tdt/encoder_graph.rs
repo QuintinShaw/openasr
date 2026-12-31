@@ -103,7 +103,7 @@ impl ParakeetTdtEncoderGraph {
         })
     }
 
-    /// Only the offline CPU session has passed the exact pack qualification gate.
+    /// The offline CPU route narrows the GLU only on supported tensor layouts.
     pub(super) fn with_f16_glu(mut self) -> Self {
         self.allow_f16_glu = true;
         self

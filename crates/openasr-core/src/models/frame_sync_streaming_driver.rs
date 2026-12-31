@@ -356,6 +356,48 @@ mod tests {
     use super::*;
     use crate::{RealtimeAudioFormat, RealtimeAudioFrame};
 
+    #[test]
+    fn splitting_encoder_frames_preserves_transducer_emissions() {
+        #[derive(Default)]
+        struct Search(Vec<(usize, u32)>);
+
+        impl TransducerStepExecutor for Search {
+            const POLL_EACH_SYMBOL: bool = true;
+
+            fn step(&mut self, frame: usize) -> Result<TransducerStep, String> {
+                // Emit once on even frames and let blank advance all frames.
+                let id =
+                    u32::from(frame.is_multiple_of(2) && self.0.last().map(|e| e.0) != Some(frame));
+                Ok(TransducerStep::rnnt(id, 1.0, 0))
+            }
+
+            fn accept_token(
+                &mut self,
+                frame: usize,
+                id: u32,
+                _: f32,
+                _: usize,
+            ) -> Result<(), String> {
+                self.0.push((frame, id));
+                Ok(())
+            }
+        }
+
+        let mut state = FrameSyncDecodeState::default();
+        let mut whole = Search::default();
+        state.decode(5, 8, &mut whole, &|| false, |_| {}).unwrap();
+        let mut state = FrameSyncDecodeState::default();
+        let mut chunks = Search::default();
+        for frames in [1, 0, 3, 1] {
+            state
+                .decode(frames, 8, &mut chunks, &|| false, |_| {})
+                .unwrap();
+        }
+        assert_eq!(state.frame, 5);
+        assert_eq!(whole.0, [(0, 1), (2, 1), (4, 1)]);
+        assert_eq!(chunks.0, whole.0);
+    }
+
     #[derive(Default)]
     struct ScriptDecoder {
         accept_deltas: VecDeque<&'static str>,
