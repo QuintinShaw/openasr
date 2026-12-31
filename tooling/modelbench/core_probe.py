@@ -61,12 +61,17 @@ def probe(args):
         home.mkdir()
         env = os.environ.copy()
         env.update(OPENASR_HOME=str(home), OPENASR_GGML_BACKEND=args.backend)
-        # Cohere and FireRed check presence, so even an inherited '0' enables logging.
+        # Old binaries still read legacy switches, even when their value is '0'.
         profile = getattr(args, 'profile', False)
-        for name in PROFILE_FLAGS + BLOCKED_DIAGNOSTICS:
-            env.pop(name, None)
+        for name in tuple(env):
+            if (name in PROFILE_FLAGS + BLOCKED_DIAGNOSTICS or name == 'OPENASR_DIAGNOSTICS'
+                    or name.startswith(('OPENASR_COHERE_DEBUG_', 'OPENASR_SEQ2SEQ_TRACE_',
+                                        'OPENASR_WHISPER_GGML_TRACE'))
+                    or name in ('OPENASR_LOG_GGML_BACKEND_INIT', 'OPENASR_LOG_GGML_CONTEXTS',
+                                'OPENASR_RECEIPT_MEMORY_NOTES', 'OPENASR_DIARIZE_DEBUG')):
+                env.pop(name, None)
         if profile:
-            env.update(dict.fromkeys(PROFILE_FLAGS, '1'))
+            env['OPENASR_DIAGNOSTICS'] = 'timing'
         result = subprocess.run(command, env=env, cwd=temp, capture_output=True,
                                 encoding="utf-8", check=False)
         if result.returncode:

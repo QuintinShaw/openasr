@@ -77,14 +77,19 @@ sys.stdout.buffer.write(("__OASR_BENCH_ENTRY__ " + json.dumps({"schema_version":
                  'OPENASR_WHISPER_GGML_TRACE_TOPK', 'OPENASR_WHISPER_GGML_TRACE_PRELUDE',
                  'OPENASR_WHISPER_GGML_TRACE_ENCODER', 'OPENASR_WHISPER_GGML_TRACE_ENCODER_LAYER0',
                  'OPENASR_WHISPER_MEL_TRACE', 'OPENASR_XASR_PROFILE')
-        with patch.dict(os.environ, dict.fromkeys(timers + other, '0')):
+        inherited = dict.fromkeys(timers + other + ('OPENASR_LOG_GGML_BACKEND_INIT',
+                    'OPENASR_LOG_GGML_CONTEXTS', 'OPENASR_RECEIPT_MEMORY_NOTES',
+                    'OPENASR_DIARIZE_DEBUG', 'OPENASR_COHERE_DEBUG_FUTURE'), '0')
+        inherited['OPENASR_DIAGNOSTICS'] = 'tokens,tensors,graph'
+        with patch.dict(os.environ, inherited):
             for enabled in (False, True):
                 with self.subTest(profile=enabled):
                     self.args.profile = enabled
                     output = self.invoke(f'''
 import json, os, sys
-assert all(os.environ.get(k) == {('1' if enabled else None)!r} for k in {timers!r})
-assert not any(k in os.environ for k in {other!r})
+assert os.environ.get('OPENASR_DIAGNOSTICS') == {('timing' if enabled else None)!r}
+assert not any(k in os.environ for k in {timers + other!r})
+assert not any(k in os.environ for k in ('OPENASR_LOG_GGML_BACKEND_INIT', 'OPENASR_LOG_GGML_CONTEXTS', 'OPENASR_RECEIPT_MEMORY_NOTES', 'OPENASR_DIARIZE_DEBUG', 'OPENASR_COHERE_DEBUG_FUTURE'))
 print('openasr cohere timing: stage=encoder elapsed_ms=12.34 frames=50 hidden=8', file=sys.stderr)
 print('openasr cohere decoded text: PRIVATE', file=sys.stderr)
 m = dict(id='probe', family={self.args.family!r}, quant='q', elapsed_ms=50, transcription_text='PRIVATE')

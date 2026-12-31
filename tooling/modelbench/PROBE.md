@@ -28,18 +28,15 @@ capture support of the chosen CLI; other versions may fail.
 ## Optional stage diagnostics
 
 Use `quick --profile` (or `core_probe.py --profile`) in a separate job, never
-for qualification. The probe clears inherited timing flags before enabling
-`OPENASR_TIMING` and these family timers only on request:
-
-- `OPENASR_COHERE_DEBUG_TIMINGS`: `openasr_cohere_timing.*` and nested
-  `openasr_cohere_prepared_runtime.*` steps (`elapsed_ms`).
-- `OPENASR_FIRERED_LLM_PROFILE`: `openasr_firered_llm_profile.adapter` (`ms`),
-  not the backend announcement.
-- `OPENASR_QWEN_ENCODER_PROFILE` and `OPENASR_QWEN_DECODE_PROFILE`: encoder
-  setup and compute, decode stages and token counters (microseconds converted to ms).
+for qualification. The probe clears inherited diagnostics, including legacy
+flags used by older binaries, and sets `OPENASR_DIAGNOSTICS=timing` only on
+request. The current Qwen encoder timing reports setup and compute in
+microseconds converted to milliseconds. Families not yet migrated do not
+produce their legacy detailed timings through this switch.
 
 The probe strips inherited seq2seq and Whisper traces even with `--profile`:
-these can expose tokens or tensor values. For existing sanitized logs, offline
+these can expose tokens or tensor values. It does not enable the independent
+`tokens` or `tensors` diagnostic categories. For existing sanitized logs, offline
 `bench.py profile` accepts only Whisper `encoder_graph` and `decoder_graph`
 `event=detail status=ok` timings. `total_ms` includes `graph_build_ms`,
 `upload_ms` and `compute_ms`. Samples count graph observations, not tokens.
