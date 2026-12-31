@@ -288,11 +288,8 @@ fn open_without_following_final_link(path: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{Read as _, Write as _},
-        net::TcpListener,
-        thread,
-    };
+    use std::io::Read as _;
+    use tokio::net::TcpListener;
 
     use tempfile::tempdir;
 
@@ -455,41 +452,99 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_daemon_client_never_follows_redirects() {
-        let production = include_str!("local_trust.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
-        assert!(production.contains(".no_proxy()"));
-        assert!(production.contains(".redirect(reqwest::redirect::Policy::none())"));
+    async fn managed_daemon_client_ignores_proxy_environment() {
+        const CHILD: &str = "OPENASR_TEST_DAEMON_PORT";
+        if let Ok(port) = std::env::var(CHILD) {
+            let port = port.parse::<u16>().unwrap();
+            let response = managed_daemon_http_client()
+                .unwrap()
+                .get(format!("http://127.0.0.1:{port}/media"))
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            return;
+        }
 
-        let target = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        target.set_nonblocking(true).unwrap();
-        let target_address = target.local_addr().unwrap();
-        let redirect = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let redirect_address = redirect.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = redirect.accept().unwrap();
-            let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request).unwrap();
-            write!(
-                stream,
-                "HTTP/1.1 302 Found\r\nLocation: http://{target_address}/capture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-        });
-
-        let response = managed_daemon_http_client()
-            .unwrap()
-            .get(format!("http://{redirect_address}/source"))
-            .send()
+        // Keep process-wide proxy discovery (including any cached result) out of
+        // the test runner. Both candidate destinations are loopback listeners.
+        let origin = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
-        server.join().unwrap();
-        assert!(matches!(
-            target.accept(),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-        ));
+        let proxy = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "local_trust::tests::managed_daemon_client_ignores_proxy_environment",
+            ])
+            .env(CHILD, origin.local_addr().unwrap().port().to_string())
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("REQUEST_METHOD");
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, &proxy_url);
+        }
+        let status = tokio::task::spawn_blocking(move || child.status().unwrap());
+        let direct = serve_direct_request(origin, "204 No Content");
+        tokio::select! {
+            _ = proxy.accept() => panic!("managed request reached proxy"),
+            (_, result) = async { tokio::join!(direct, status) } => assert!(result.unwrap().success()),
+        }
+    }
+
+    async fn serve_direct_request(origin: TcpListener, response: &str) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut socket, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), origin.accept())
+                .await
+                .expect("no managed request")
+                .unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        while !lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("request headers")
+            .is_empty()
+        {}
+        socket
+            .write_all(
+                format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_daemon_client_never_follows_redirects() {
+        let target = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let redirect = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/source", redirect.local_addr().unwrap());
+        let location = format!(
+            "302 Found\r\nLocation: http://{}/capture",
+            target.local_addr().unwrap()
+        );
+        let request = managed_daemon_http_client()
+            .unwrap()
+            .get(url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send();
+        let direct = serve_direct_request(redirect, &location);
+        tokio::select! {
+            _ = target.accept() => panic!("managed request followed redirect"),
+            (_, response) = async { tokio::join!(direct, request) } => {
+                assert_eq!(response.unwrap().status(), reqwest::StatusCode::FOUND);
+            }
+        }
     }
 }
