@@ -1118,7 +1118,17 @@ pub(crate) struct FileTranscriptionJob {
     request_receipt: Option<openasr_core::NativeExecutionReceiptCollector>,
     execution_context: Option<Arc<openasr_core::RequestExecutionContext>>,
     cleanup: Option<ActiveTranscriptionCleanup>,
+    /// Stops an unregistered request when its client disconnects.
+    cancel_on_drop: Option<Arc<openasr_core::TranscriptionControl>>,
     upload: Arc<tempfile::TempPath>,
+}
+
+impl Drop for FileTranscriptionJob {
+    fn drop(&mut self) {
+        if let Some(control) = self.cancel_on_drop.take() {
+            control.request_cancel();
+        }
+    }
 }
 
 impl FileTranscriptionJob {
@@ -1138,6 +1148,7 @@ impl FileTranscriptionJob {
             request_receipt,
             execution_context: None,
             cleanup: None,
+            cancel_on_drop: None,
             upload: Arc::new(upload),
         }
     }
@@ -1172,10 +1183,10 @@ impl FileTranscriptionJob {
             if file_slot_occupied(&self.runtime, None) {
                 return Err(ApiError::Busy(SERVER_BUSY_MESSAGE.to_string()));
             }
+            let control = Arc::new(openasr_core::TranscriptionControl::new());
+            self.cancel_on_drop = Some(Arc::clone(&control));
             let execution_context = self.configure_execution_context(
-                openasr_core::RequestExecutionContext::uncancellable(
-                    "client did not register a transcription id",
-                ),
+                openasr_core::RequestExecutionContext::new(None, control),
             );
             self.execution_context = Some(Arc::clone(&execution_context));
             return Ok(execution_context);
@@ -1208,6 +1219,7 @@ impl FileTranscriptionJob {
             .execution_context
             .as_ref()
             .is_some_and(|execution_context| execution_context.is_canceled());
+        self.cancel_on_drop = None;
         if let Some(cleanup) = self.cleanup.as_mut() {
             cleanup.disarm();
         }
@@ -2876,6 +2888,42 @@ mod file_transcription_job_tests {
                 "disconnect left file job resources behind"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn unregistered_job_cancels_only_when_dropped_before_completion() {
+        for disconnect in [true, false] {
+            let job = FileTranscriptionJob::new(
+                ServerRuntime::default(),
+                distribution_for_test(),
+                write_upload_temp_file(b"mock wav bytes", ".wav").unwrap(),
+                None,
+                None,
+                None,
+            );
+            let (context_tx, context_rx) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                job.run(
+                    &ServerAuth::disabled(),
+                    &Default::default(),
+                    |context| async move {
+                        let _ = context_tx.send(context);
+                        if disconnect {
+                            std::future::pending::<()>().await;
+                        }
+                        Err(ApiError::BadRequest("finished".into()))
+                    },
+                )
+                .await
+            });
+            let context = context_rx.await.unwrap();
+            assert!(!context.is_canceled());
+            if disconnect {
+                task.abort();
+            }
+            let _ = task.await;
+            assert_eq!(context.is_canceled(), disconnect);
         }
     }
 }
