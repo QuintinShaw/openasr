@@ -44,10 +44,10 @@ use std::ptr;
 use std::sync::{Arc, OnceLock};
 
 use openasr_core::{
-    NativeAsrExecutor, NativeAsrHardwareTarget, NativeAsrModelPackRef, NativeAsrOfflineRequest,
-    NativeBackendExecutor, NativeExecutionServices, NativeRuntimeModelAdapter, RequestSource,
-    StreamingConfig, StreamingEvent, StreamingEventKind, StreamingSession, Transcription,
-    native_runtime_model_adapter_for_path,
+    NATIVE_RUNTIME_MODEL_ID_AUTO, NativeAsrExecutor, NativeAsrHardwareTarget,
+    NativeAsrModelPackRef, NativeAsrOfflineRequest, NativeBackendExecutor, NativeExecutionServices,
+    NativeRuntimeModelAdapter, RequestSource, StreamingConfig, StreamingEvent, StreamingEventKind,
+    StreamingSession, Transcription, native_runtime_model_adapter_for_path,
 };
 
 /// Model-market C ABI: fetch/verify the signed catalog, pull (download +
@@ -475,11 +475,14 @@ unsafe fn open_model_with_services(
                 ),
             }
         })?;
-        let model_pack = adapter.model_pack_ref("native-ffi").map_err(|error| {
-            openasr_core::BackendError::NativeModelPackPathRejected {
-                reason: error.to_string(),
-            }
-        })?;
+        // The caller chose this pack by path, so there is no model id to match.
+        let model_pack = adapter
+            .model_pack_ref(NATIVE_RUNTIME_MODEL_ID_AUTO)
+            .map_err(
+                |error| openasr_core::BackendError::NativeModelPackPathRejected {
+                    reason: error.to_string(),
+                },
+            )?;
         Ok::<_, openasr_core::BackendError>((adapter, model_pack))
     })() {
         Ok((adapter, model_pack)) => {
@@ -1364,8 +1367,9 @@ mod tests {
 
     fn test_pack_cstring(temp: &tempfile::TempDir) -> StdCString {
         let pack_path = temp.path().join("ffi-test-model.oasr");
-        let spec =
-            openasr_core::testing::TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready("native-ffi");
+        let spec = openasr_core::testing::TinyGgufFixtureSpec::cohere_oasr_v1_runtime_ready(
+            "cohere-ffi-fixture",
+        );
         openasr_core::testing::write_tiny_gguf_runtime_source(&pack_path, &spec).unwrap();
         StdCString::new(pack_path.to_str().unwrap()).unwrap()
     }
@@ -1432,6 +1436,10 @@ mod tests {
         assert!(
             !error.contains("staging file") && !error.contains("stage PCM"),
             "in-memory PCM must never report a disk staging failure: {error}"
+        );
+        assert!(
+            !error.contains("does not match local runtime source model id"),
+            "a pack opened by path must not be rejected by model id: {error}"
         );
         if status == OpenAsrStatus::Ok {
             // SAFETY: `result` is a live handle returned by the call above.
