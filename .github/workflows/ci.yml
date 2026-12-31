@@ -133,11 +133,9 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git show HEAD^1:model-registry/catalog.public.json > "$RUNNER_TEMP/previous-catalog.json"
-          if ! python3 tooling/release-manifest/backend_catalog.py verify-compatibility \
+          python3 tooling/release-manifest/backend_catalog.py verify-compatibility \
             --previous "$RUNNER_TEMP/previous-catalog.json" \
-            --candidate model-registry/catalog.public.json; then
-            bash scripts/gate-backend-catalog-compatibility.sh verify-recovery HEAD^1
-          fi
+            --candidate model-registry/catalog.public.json
       - name: GPU weight placement gate
         run: scripts/gpu-weight-placement-gate.sh
       - name: Verify preinstalled Python test dependencies
