@@ -1,15 +1,11 @@
 use crate::ggml_runtime::{GgmlCpuGraphBuilder, GgmlCpuGraphError, GgmlCpuTensor};
 
-/// Shared conv activation vocabulary for `nn::conv`. The full set is the
-/// reusable `nn/` building-block surface; not every variant is exercised by a
-/// current model, but each is a supported option for new architectures.
+/// Shared conv activation vocabulary for `nn::conv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum ConvActivation {
     Gelu,
     GeluErf,
     Relu,
-    Silu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +231,6 @@ where
         ConvActivation::Gelu => graph.gelu(input),
         ConvActivation::GeluErf => graph.gelu_erf(input),
         ConvActivation::Relu => graph.relu(input),
-        ConvActivation::Silu => graph.silu(input),
     }
     .map_err(|source| map_err(step, source))
 }

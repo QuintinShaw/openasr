@@ -84,7 +84,13 @@ fn qwen_llm_graph_context_bytes() -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DenseProjectionLayout {
-    #[allow(dead_code)]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "reference projection fixtures cover this layout without a production route"
+        )
+    )]
     InputByOutput,
     OutputByInput,
 }
