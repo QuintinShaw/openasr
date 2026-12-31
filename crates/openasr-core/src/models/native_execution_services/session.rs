@@ -2,8 +2,7 @@
 //! The existing prepared cache owns the model; a failed checkout only retires
 //! the session. Never put a request, KV state or a backend handle in the model.
 use crate::models::system_memory_owner::{
-    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
-    SystemMemoryAllocationTransactionError, SystemMemoryOwner,
+    SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote, SystemMemoryOwner,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
@@ -544,10 +543,7 @@ pub(crate) fn allocate_session<R, E>(
         let actual = measure(&state).map_err(failure)?;
         Ok(SystemMemoryAllocationOutcome::new(state, actual, actual))
     })
-    .map_err(|error| match error {
-        SystemMemoryAllocationTransactionError::Allocation(e) => e,
-        SystemMemoryAllocationTransactionError::Capacity(e) => failure(e.to_string()),
-    })
+    .map_err(crate::models::runtime_memory::transaction_error(failure))
 }
 
 pub(crate) enum CpuPermitScope {

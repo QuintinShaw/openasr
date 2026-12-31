@@ -1,30 +1,26 @@
 use std::sync::OnceLock;
 
-use super::super::decode_session::decoder_graph_config;
-use super::{
-    GraniteSpeechGgmlExecutorError, GraniteSpeechTokenizer, capacity_error, encoder_graph_config,
-};
+use super::executor::{GraniteSpeechGgmlExecutorError, capacity_error, tokenizer_error};
+use super::tokenizer::GraniteSpeechTokenizer;
 use crate::device::pack_weight_residency::PackWeightResidencyHandle;
-use crate::ggml_runtime::{GgmlCpuGraphBackend, GgufRuntimeSourcePreflight};
-use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
-use crate::models::native_execution_services::selection_evidence_requested;
+use crate::ggml_runtime::GgufRuntimeSourcePreflight;
 use crate::models::native_execution_services::session::{
     LoadedModel, acquire_sealed_pack_weight_residency, is_sealed_store_source,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
-use crate::models::seq2seq_greedy_decode::Seq2SeqGreedyDecodeError;
 use crate::models::system_memory_owner::{SystemMemoryAllocationQuote, SystemMemoryOwnerError};
 
 // The admitted proof, its mmap residency lease, and immutable BPE tables
 // outlive individual graph owners, without retaining any backend handles.
 pub(super) struct Model {
-    pub(super) loaded: LoadedModel<PackWeightResidencyHandle>,
+    _residency: Option<PackWeightResidencyHandle>,
     pub(super) tokenizer: GraniteSpeechTokenizer,
+    pub(super) default_prompt_tokens: OnceLock<usize>,
 }
 
-impl HostNeutralPreparedRuntime for Model {
+impl HostNeutralPreparedRuntime for LoadedModel<Model> {
     const RETAINS_SOURCE_MAPPING: bool = true;
 
     fn system_memory_quote(
@@ -46,10 +42,15 @@ impl HostNeutralPreparedRuntime for Model {
     }
 }
 
-impl SystemMemoryMaterialization for Model {
+impl SystemMemoryMaterialization for LoadedModel<Model> {
     fn retained_system_memory_bytes(&self) -> Result<u64, String> {
+        let p = &self.preflight;
         model_bytes(
-            self.loaded.retained_system_memory_bytes()?,
+            Self::binding_bytes(
+                p.metadata(),
+                p.tensor_index(),
+                p.runtime_source().content_id(),
+            )?,
             self.tokenizer.retained_system_memory_bytes()?,
         )
     }
@@ -65,70 +66,19 @@ impl Model {
     pub(super) fn load(
         preflight: &GgufRuntimeSourcePreflight,
     ) -> Result<Self, GraniteSpeechGgmlExecutorError> {
-        let weights =
-            acquire_sealed_pack_weight_residency(&preflight.runtime_source, "granite-speech-model")
-                .map_err(capacity_error)?;
+        let source = preflight.runtime_source();
+        let _residency = is_sealed_store_source(source)
+            .then(|| acquire_sealed_pack_weight_residency(source, "granite-speech-model"))
+            .transpose()
+            .map_err(capacity_error)?;
         let tokenizer =
-            GraniteSpeechTokenizer::from_preflight(&preflight.metadata).map_err(|error| {
-                GraniteSpeechGgmlExecutorError::TokenizerFailed {
-                    reason: error.to_string(),
-                }
-            })?;
+            GraniteSpeechTokenizer::from_preflight(&preflight.metadata).map_err(tokenizer_error)?;
         Ok(Self {
-            loaded: LoadedModel {
-                preflight: preflight.clone(),
-                weights,
-            },
+            _residency,
             tokenizer,
+            default_prompt_tokens: OnceLock::new(),
         })
     }
-}
-
-// Each immutable tokenizer has one measured default prompt length. No
-// request text, model handles or runtime state are retained here.
-fn default_prompt_size(content_id: &str) -> Option<&'static OnceLock<usize>> {
-    static FP16: OnceLock<usize> = OnceLock::new();
-    static Q8: OnceLock<usize> = OnceLock::new();
-    match content_id {
-        "sha256:56ff48fd309c7219c416492ef71ff56bbf6cc836a5c6e0176f0800b3062080e0" => Some(&FP16),
-        "sha256:7368242e65f8f907bae8002a609f966a25fcb32af6575b1baae6057c48e6566c" => Some(&Q8),
-        _ => None,
-    }
-}
-
-// A memoized digest does not make a loose file immutable. Only the
-// read-only object under the configured store may outlive this request.
-pub(in crate::models::granite_speech) fn qualified_source(
-    source: &crate::GgmlRuntimeSource,
-) -> Option<&'static OnceLock<usize>> {
-    let slot = default_prompt_size(source.content_id())?;
-    is_sealed_store_source(source).then_some(slot)
-}
-
-pub(super) fn eligible(request: &GgmlAsrExecutionViewRequest) -> bool {
-    let runtime = request.resolved_runtime;
-    let backend = runtime.backend();
-    backend == GgmlCpuGraphBackend::Cpu
-        && !selection_evidence_requested()
-        && qualified_source(&request.runtime_source_preflight().runtime_source).is_some()
-        && crate::models::native_execution_services::session::SessionRequest::cpu_stages(
-            backend,
-            encoder_graph_config(backend),
-            decoder_graph_config(backend),
-            runtime.reuse_mode(),
-        )
-        .is_some()
-}
-
-pub(super) fn check_cancel(
-    control: &crate::TranscriptionControl,
-) -> Result<(), GraniteSpeechGgmlExecutorError> {
-    if control.is_canceled() {
-        return Err(GraniteSpeechGgmlExecutorError::DecodeFailed {
-            reason: Seq2SeqGreedyDecodeError::Canceled.to_string(),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -164,9 +114,9 @@ fn model_quote_charges_preflight_binding_and_materialized_tokenizer() {
         model_architecture: crate::arch::GRANITE_SPEECH_GGML_ARCHITECTURE_ID,
         metadata: &metadata,
         tensor_index: &index,
-        backend: GgmlCpuGraphBackend::Cpu,
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend::Cpu,
     };
-    let quote = Model::system_memory_quote(context, id).unwrap();
+    let quote = LoadedModel::<Model>::system_memory_quote(context, id).unwrap();
     let binding =
         LoadedModel::<PackWeightResidencyHandle>::binding_bytes(&metadata, &index, id).unwrap();
     let tokenizer = GraniteSpeechTokenizer::from_preflight(&std::sync::Arc::new(metadata)).unwrap();
@@ -212,49 +162,4 @@ fn replacing_the_display_path_does_not_seal_the_held_generation() {
         current.content_id()
     ));
     assert!(!matches_sealed_generation(&root, &held, held.content_id()));
-}
-
-#[cfg(test)]
-#[test]
-fn a_read_only_lookalike_outside_the_store_cannot_enable_shared_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let digest = "56ff48fd309c7219c416492ef71ff56bbf6cc836a5c6e0176f0800b3062080e0";
-    let path = dir
-        .path()
-        .join("objects/sha256")
-        .join(digest)
-        .join("content");
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, b"GGUFexternal-object").unwrap();
-    let original = std::fs::metadata(&path).unwrap().permissions();
-    let mut sealed = original.clone();
-    sealed.set_readonly(true);
-    std::fs::set_permissions(&path, sealed).unwrap();
-    let source = crate::ggml_runtime::validate_ggml_runtime_source_path(&path).unwrap();
-    assert!(default_prompt_size(&format!("sha256:{digest}")).is_some());
-    assert!(qualified_source(&source).is_none());
-    std::fs::set_permissions(&path, original).unwrap();
-}
-
-#[cfg(test)]
-#[test]
-fn qualifies_only_the_catalog_granite_4_1_2b_fp16_and_q8_packs() {
-    let catalog: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../model-registry/catalog.public.json"
-    )))
-    .unwrap();
-    let mut accepted = Vec::new();
-    for model in catalog["models"].as_array().unwrap() {
-        for pack in model["quants"].as_array().unwrap() {
-            let hash = pack["sha256"].as_str().unwrap();
-            assert!(default_prompt_size(hash).is_none());
-            if default_prompt_size(&format!("sha256:{hash}")).is_some() {
-                assert_eq!(model["id"], "granite-speech-4.1-2b");
-                accepted.push(pack["quant"].as_str().unwrap());
-            }
-        }
-    }
-    accepted.sort_unstable();
-    assert_eq!(accepted, ["fp16", "q8_0"]);
 }

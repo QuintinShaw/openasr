@@ -22,6 +22,7 @@ use crate::models::prepared_runtime_cache::{
     PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
+use crate::models::runtime_memory::{cpu_quote_context, pool_quote};
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationQuote, SystemMemoryOwner, SystemMemoryOwnerError,
 };
@@ -76,7 +77,7 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     fn decoder_bytes(decoder: &Self::Decoder) -> Result<u64, String>;
 }
 
-type StagesKey = (
+pub(super) type StagesKey = (
     PackContentKey,
     ExecutionLaneKey,
     StrongFileIdentity,
@@ -226,6 +227,20 @@ where
         }
     }
 
+    /// Non-building probe for planning that needs an already-admitted model.
+    pub(crate) fn ready_model(
+        &self,
+        proof: &GgufRuntimeSourcePreflight,
+    ) -> Option<PreparedRuntimeHandle<LoadedModel<S::ModelData>>> {
+        let source = proof.runtime_source();
+        if source.package_probe().format != GgmlPackageFormat::GgufCompatible
+            || !is_sealed_store_source(source)
+        {
+            return None;
+        }
+        self.models.ready(source, ())
+    }
+
     pub(crate) fn evict(&self, id: &str) {
         let _fence = self.models.evict(id);
         self.resident
@@ -321,6 +336,23 @@ where
         )
     }
 
+    pub(super) fn session_key(
+        proof: &GgufRuntimeSourcePreflight,
+        resolved: ResolvedFamilyRuntimeInput,
+        stages: &S,
+        release_before_decode: bool,
+    ) -> StagesKey {
+        let source = proof.runtime_source();
+        (
+            PackContentKey::for_runtime_source(source),
+            current_execution_lane_key(resolved.backend()),
+            source.strong_file_identity(),
+            graph_identity(resolved, S::output_selector().is_some()),
+            stages.graph_variant(),
+            release_before_decode,
+        )
+    }
+
     fn checkout_with_scope(
         &self,
         pack: &VerifiedPack,
@@ -352,11 +384,15 @@ where
             None
         };
         let id = source.content_id();
-        let context = PreparedRuntimeQuoteContext {
-            model_architecture: pack.model_architecture(),
-            metadata: &proof.metadata,
-            tensor_index: &proof.tensor_index,
-            backend: resolved.backend(),
+        let context = if resolved.backend() == crate::ggml_runtime::GgmlCpuGraphBackend::Cpu {
+            cpu_quote_context(pack.model_architecture(), proof)
+        } else {
+            PreparedRuntimeQuoteContext {
+                model_architecture: pack.model_architecture(),
+                metadata: &proof.metadata,
+                tensor_index: &proof.tensor_index,
+                backend: resolved.backend(),
+            }
         };
         let load = || -> Result<_, S::Error> {
             Ok(LoadedModel {
@@ -394,14 +430,7 @@ where
                 .map_or(Ok(()), SealedModelTicket::check)
                 .map_err(ownership_error)
         };
-        let key = (
-            PackContentKey::for_runtime_source(source),
-            current_execution_lane_key(resolved.backend()),
-            source.strong_file_identity(),
-            graph_identity(resolved, S::output_selector().is_some()),
-            stages.graph_variant(),
-            release_before_decode,
-        );
+        let key = Self::session_key(proof, resolved, &stages, release_before_decode);
         // The split policy keeps neither graph beyond the view. It can load a
         // smaller decoder only after releasing the encoder's device buffers.
         let pool = if ticket.is_some() && !release_before_decode {
@@ -446,11 +475,11 @@ where
                         .ok_or_else(|| {
                             ownership_error::<S::Error>("model owner retention overflow")
                         })?;
-                    SystemMemoryAllocationQuote::new(
+                    pool_quote(
                         decoder.resource_id,
-                        encoder.peak_bytes.max(overlap),
-                        retained,
+                        (encoder.peak_bytes.max(overlap), retained),
                     )
+                    .map(|(_, quote)| quote)
                     .map_err(ownership_error)
                 }
             },
