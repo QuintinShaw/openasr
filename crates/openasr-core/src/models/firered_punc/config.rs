@@ -83,8 +83,6 @@ pub enum FireRedPuncConfigError {
         got: usize,
         expected: usize,
     },
-    #[error("firered-punc embedding_length {d_model} is not divisible by head_count {heads}")]
-    HeadDimNotDivisible { d_model: usize, heads: usize },
 }
 
 impl FireRedPuncExecutionMetadata {

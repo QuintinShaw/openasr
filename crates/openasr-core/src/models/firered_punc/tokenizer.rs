@@ -17,7 +17,6 @@
 
 const CLS_TOKEN: &str = "[CLS]";
 const UNK_TOKEN: &str = "[UNK]";
-const PAD_TOKEN: &str = "[PAD]";
 const WORDPIECE_CONTINUATION: &str = "##";
 /// BERT's `max_input_chars_per_word`: longer words map straight to `[UNK]`.
 const MAX_INPUT_CHARS_PER_WORD: usize = 100;
@@ -51,7 +50,6 @@ pub(crate) struct FireRedPuncTokenizer {
     token_to_id: std::collections::BTreeMap<String, u32>,
     cls_id: u32,
     unk_id: u32,
-    pad_id: u32,
 }
 
 impl FireRedPuncTokenizer {
@@ -71,13 +69,11 @@ impl FireRedPuncTokenizer {
         };
         let cls_id = lookup(CLS_TOKEN)?;
         let unk_id = lookup(UNK_TOKEN)?;
-        let pad_id = lookup(PAD_TOKEN)?;
         Ok(Self {
             vocab,
             token_to_id,
             cls_id,
             unk_id,
-            pad_id,
         })
     }
 
@@ -100,16 +96,8 @@ impl FireRedPuncTokenizer {
         Ok(bytes.finish())
     }
 
-    pub(crate) fn vocab_size(&self) -> usize {
-        self.vocab.len()
-    }
-
     pub(crate) fn cls_id(&self) -> u32 {
         self.cls_id
-    }
-
-    pub(crate) fn pad_id(&self) -> u32 {
-        self.pad_id
     }
 
     /// Tokenise `text` into content subwords with original-text char spans.

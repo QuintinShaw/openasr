@@ -19,18 +19,6 @@ use super::config::{
 };
 use crate::arch::GENERAL_ARCHITECTURE_KEY;
 
-/// Returns `true` when the pack declares the FireRedPunc architecture. The
-/// pull-time dispatch (`crate::models::aux_pack_registry`) matches the same
-/// `general.architecture` value directly against
-/// [`FIRERED_PUNC_ARCHITECTURE_VALUE`] rather than calling this helper; it
-/// stays as the geometry-parsing internal check and its own unit tests below.
-pub(crate) fn metadata_declares_firered_punc<M: ScalarMetadataView>(metadata: &M) -> bool {
-    metadata
-        .get_string_scalar(GENERAL_ARCHITECTURE_KEY)
-        .map(|arch| arch.trim() == FIRERED_PUNC_ARCHITECTURE_VALUE)
-        .unwrap_or(false)
-}
-
 pub(crate) fn parse_firered_punc_execution_metadata<M: ScalarMetadataView>(
     metadata: &M,
 ) -> Result<FireRedPuncExecutionMetadata, MetadataContractError> {
@@ -150,7 +138,6 @@ mod tests {
     #[test]
     fn parses_chinese_lert_base_geometry() {
         let meta = base_metadata();
-        assert!(metadata_declares_firered_punc(&meta));
         let parsed = parse_and_validate_firered_punc_metadata(&meta).expect("valid metadata");
         assert_eq!(parsed.layers, FIRERED_PUNC_EXPECTED_LAYERS);
         assert_eq!(parsed.d_model, FIRERED_PUNC_EXPECTED_D_MODEL);
@@ -165,7 +152,6 @@ mod tests {
     fn wrong_architecture_is_rejected() {
         let mut meta = base_metadata();
         meta.insert(GENERAL_ARCHITECTURE_KEY.to_string(), "bert".to_string());
-        assert!(!metadata_declares_firered_punc(&meta));
         assert!(parse_firered_punc_execution_metadata(&meta).is_err());
     }
 
