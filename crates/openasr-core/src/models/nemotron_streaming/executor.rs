@@ -164,7 +164,7 @@ impl NemotronStages {
     fn cpu(resolved: ResolvedFamilyRuntimeInput) -> Option<[GgmlCpuGraphConfig; 2]> {
         let backend = resolved.backend();
         let config = GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend);
-        SessionRequest::cpu_stages(backend, config, config, resolved.reuse_mode())
+        SessionRequest::cpu_live_stages(backend, config, config, resolved.reuse_mode())
     }
 }
 

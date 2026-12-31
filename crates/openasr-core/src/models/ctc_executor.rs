@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::RequestExecutionContext;
 use crate::ggml_runtime::GgmlCpuGraphConfig;
 use crate::models::ggml_asr_executor::GgmlAsrExecutionViewRequest;
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionPoolLimits, SessionRequest,
 };
@@ -55,6 +55,7 @@ where
 pub(crate) fn execute_ctc_view<S: CtcStages>(
     executor: &ModelExecutor<S>,
     request: &GgmlAsrExecutionViewRequest<'_>,
+    streaming: bool,
 ) -> Result<S::Output, S::Error>
 where
     LoadedModel<S::ModelData>: HostNeutralPreparedRuntime,
@@ -62,8 +63,16 @@ where
     let stages = S::from_view(request)?;
     let [encoder, decoder] = stages.graph_configs();
     let resolved = request.resolved_runtime;
-    let cpu =
-        SessionRequest::cpu_stages(resolved.backend(), encoder, decoder, resolved.reuse_mode());
+    let cpu = if streaming {
+        ViewCpu::Live(SessionRequest::cpu_live_stages(
+            resolved.backend(),
+            encoder,
+            decoder,
+            resolved.reuse_mode(),
+        ))
+    } else {
+        ViewCpu::File([encoder, decoder])
+    };
     let encode_context = Arc::clone(&request.execution_context);
     let decode_context = Arc::clone(&request.execution_context);
     executor.execute(

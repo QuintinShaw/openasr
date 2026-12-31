@@ -66,7 +66,7 @@ fn canceled_owner_recovers_and_keeps_both_stages_on_one_thread() {
                 executor.0.execute(
                     request,
                     stages,
-                    Some([sanm_graph_config(cpu), qwen_decoder_graph_config(cpu)]),
+                    [sanm_graph_config(cpu), qwen_decoder_graph_config(cpu)],
                     release,
                     || Ok(()),
                     move |(encoder, adapter), _, ()| {
@@ -130,7 +130,7 @@ fn sealed_fresh_graph_reuses_the_owner_but_rejects_a_replaced_mapping() {
                 executor.0.execute(
                     &request,
                     stages,
-                    None,
+                    ViewCpu::Live(None),
                     false,
                     || Ok(()),
                     |_, _, ()| Ok(std::thread::current().id()),

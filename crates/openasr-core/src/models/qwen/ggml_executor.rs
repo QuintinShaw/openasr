@@ -64,7 +64,7 @@ const QWEN3_RUNTIME_ACTOR_MAX_INSTANCES_PER_KEY: usize = 2;
 use crate::models::model_executor::{ModelExecutor, ModelStages};
 use crate::models::native_execution_services::current_execution_placement;
 use crate::models::native_execution_services::session::{
-    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    LoadedModel, SessionError, SessionPoolLimits,
 };
 use crate::models::system_memory_owner::SystemMemoryAllocationQuote;
 fn qwen_unified_runtime_owner_enabled(
@@ -335,11 +335,6 @@ impl Qwen3AsrGgmlExecutor {
         let preflight = request.runtime_source_preflight();
         let encoder = qwen_encoder_graph_config(backend);
         let decoder = qwen_decoder_graph_config(backend);
-        let cpu = if preflight.metadata().get_string("openasr.model.id") == Some("qwen3-asr-0.6b") {
-            SessionRequest::cpu_file_stages(backend, [encoder, decoder])
-        } else {
-            SessionRequest::cpu_stages(backend, encoder, decoder, runtime.reuse_mode())
-        };
         let split_cpu = cfg!(all(target_os = "linux", target_arch = "x86_64"))
             && resident_cpu
             && crate::nn::causal_lm::audio_decoder::cpu_split_weights(
@@ -371,7 +366,7 @@ impl Qwen3AsrGgmlExecutor {
             options.phrase_bias.is_some(),
         );
         self.owners.execute_with_model(
-            request, stages, cpu,
+            request, stages, [encoder, decoder],
             |prepared, stages| {
                 let metadata = prepared.metadata;
                 self.validate_prepared_audio_shape(metadata, &request.prepared_audio)?;

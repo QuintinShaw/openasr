@@ -18,7 +18,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits, SessionRequest, allocate_session,
 };
@@ -384,6 +384,7 @@ impl FireRedLlmGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, FireRedLlmExecutorError> {
         let expected = crate::arch::FIRERED_LLM_GGML_ADAPTER_ID;
         let found = request.selected_family.adapter_id;
@@ -415,16 +416,17 @@ impl FireRedLlmGgmlExecutor {
             ),
             request.request_options.longform_chunk_count_hint,
         );
-        let cpu = (!split)
-            .then(|| {
-                SessionRequest::cpu_stages(
-                    backend,
-                    firered_encoder_graph_config(backend),
-                    qwen_decoder_graph_config(backend),
-                    runtime.reuse_mode(),
-                )
+        let encoder = firered_encoder_graph_config(backend);
+        let decoder = qwen_decoder_graph_config(backend);
+        let cpu = if streaming {
+            ViewCpu::Live(if split {
+                None
+            } else {
+                SessionRequest::cpu_live_stages(backend, encoder, decoder, runtime.reuse_mode())
             })
-            .flatten();
+        } else {
+            ViewCpu::File([encoder, decoder])
+        };
         let stages = FireRedStages {
             encoder: parse_firered_llm_encoder_metadata(proof.metadata())
                 .map_err(contract_error)?,
@@ -525,7 +527,7 @@ impl FireRedLlmGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, true)
             .map_err(request.executor_error(STREAMING_EXECUTOR_ID))
     }
 }
@@ -556,7 +558,7 @@ impl GgmlAsrViewExecutor for FireRedLlmGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, false)
             .map_err(request.executor_error(EXECUTOR_ID))
     }
     fn unload_idle_state(&self) {

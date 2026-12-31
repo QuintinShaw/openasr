@@ -20,9 +20,9 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{FileCpuTeam, ModelExecutor, ModelStages};
 use crate::models::native_execution_services::session::{
-    LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
+    LoadedModel, SessionError, SessionPoolLimits,
 };
 use crate::models::prepared_runtime_cache::{
     HostNeutralPreparedRuntime, PreparedRuntimeQuoteContext, SystemMemoryMaterialization,
@@ -185,6 +185,16 @@ impl MimoStages {
 }
 
 impl ModelStages for MimoStages {
+    fn file_cpu_team(&self, request: &GgmlAsrExecutionViewRequest<'_>) -> FileCpuTeam {
+        if request.request_options.phrase_bias.is_some()
+            || crate::models::native_execution_services::selection_evidence_requested()
+        {
+            FileCpuTeam::Configured
+        } else {
+            FileCpuTeam::Default
+        }
+    }
+
     type ModelData = MimoModel;
     type Encoder = MimoEncoder;
     type Decoder = MimoLlmDecoderRuntime;
@@ -502,18 +512,12 @@ impl MimoAsrGgmlExecutor {
             inlocal,
             audiotok,
         };
-        let cpu = SessionRequest::cpu_stages(
-            backend,
+        let configs = [
             crate::models::graph_runtime_config::apply_request_execution_placement(
                 GgmlCpuGraphConfig::runtime_default_for_resolved_backend(backend),
             ),
             crate::nn::causal_lm::qwen_decoder_graph_config(backend),
-            runtime.reuse_mode(),
-        )
-        .filter(|_| {
-            request.request_options.phrase_bias.is_none()
-                && !crate::models::native_execution_services::selection_evidence_requested()
-        });
+        ];
         let samples = &request.prepared_audio.samples_f32;
         let rate = request.prepared_audio.sample_rate_hz;
         let seconds = samples.len() as f32 / rate.max(1) as f32;
@@ -532,7 +536,7 @@ impl MimoAsrGgmlExecutor {
         let result = self.0.execute(
             request,
             stages,
-            cpu,
+            configs,
             false,
             || {
                 resample_mono(samples, rate, mel.sample_rate_hz as u32).ok_or_else(|| {

@@ -196,6 +196,7 @@ struct Waiter {
     model: String,
     max_sessions: usize,
     minimum: usize,
+    limit: usize,
     bypassed: bool,
 }
 
@@ -209,12 +210,12 @@ impl Usage {
     // Skip saturated model slots, not just the head of the process queue.
     // A thread-limited waiter allows one smaller job to backfill the gap;
     // after that, drain enough capacity for it even under continuous arrivals.
-    fn next(&self, available: usize) -> Option<usize> {
+    fn next(&self) -> Option<usize> {
         for (index, waiter) in self.queue.iter().enumerate() {
             if !waiter.has_slot(&self.sessions) {
                 continue;
             }
-            if available >= waiter.minimum {
+            if waiter.limit.saturating_sub(self.threads) >= waiter.minimum {
                 return Some(index);
             }
             if waiter.bypassed {
@@ -227,6 +228,7 @@ impl Usage {
 
 struct ProcessCpuThreadBudget {
     limit: usize,
+    default_team: usize,
     preparing: AtomicUsize,
     usage: Mutex<Usage>,
     wake: Condvar,
@@ -255,28 +257,48 @@ struct CpuSessionPermit<'a> {
     model: Option<String>,
     threads: Cell<usize>,
     requested: usize,
+    limit: usize,
+    configured_threads: bool,
 }
 
 impl ProcessCpuThreadBudget {
     fn process() -> &'static Self {
         static PROCESS: OnceLock<ProcessCpuThreadBudget> = OnceLock::new();
-        PROCESS.get_or_init(|| Self::new(process_thread_limit()))
+        PROCESS.get_or_init(|| {
+            let logical = std::thread::available_parallelism().map_or(1, usize::from);
+            let mut budget = Self::new(logical);
+            budget.default_team = process_thread_limit(logical);
+            budget
+        })
     }
 
     fn new(limit: usize) -> Self {
         Self {
             limit,
+            default_team: limit,
             preparing: AtomicUsize::new(0),
             usage: Mutex::default(),
             wake: Condvar::new(),
         }
     }
 
+    #[cfg(test)]
     fn acquire<'a>(
         &'a self,
         model: &str,
         max_sessions: usize,
         requested: usize,
+        canceled: impl Fn() -> bool,
+    ) -> Result<CpuSessionPermit<'a>, SessionError> {
+        self.acquire_bounded(model, max_sessions, requested, self.limit, canceled)
+    }
+
+    fn acquire_bounded<'a>(
+        &'a self,
+        model: &str,
+        max_sessions: usize,
+        requested: usize,
+        limit: usize,
         canceled: impl Fn() -> bool,
     ) -> Result<CpuSessionPermit<'a>, SessionError> {
         let mut usage = self
@@ -286,8 +308,8 @@ impl ProcessCpuThreadBudget {
         let id = std::thread::current().id();
         // A graph cannot grow its team mid-flight. Give the first peer the
         // rounded-up share, but admit the next on the remainder (e.g. 4+3).
-        let first_share = self.limit.div_ceil(max_sessions);
-        let min_share = (self.limit / max_sessions).max(1);
+        let first_share = limit.div_ceil(max_sessions);
+        let min_share = (limit / max_sessions).max(1);
         // No queue storage or wakeup is needed on the uncontended path.
         let uncontended = usage.threads == 0 && usage.queue.is_empty();
         if !uncontended {
@@ -296,6 +318,7 @@ impl ProcessCpuThreadBudget {
                 model: model.to_owned(),
                 max_sessions,
                 minimum: requested.min(min_share),
+                limit,
                 bypassed: false,
             });
         }
@@ -310,7 +333,7 @@ impl ProcessCpuThreadBudget {
             if uncontended {
                 break model.to_owned();
             }
-            if let Some(index) = usage.next(self.limit.saturating_sub(usage.threads))
+            if let Some(index) = usage.next()
                 && usage.queue[index].id == id
             {
                 let Usage {
@@ -335,7 +358,7 @@ impl ProcessCpuThreadBudget {
         let grant = if usage.threads == 0 && self.preparing.load(Ordering::Relaxed) > 1 {
             first_share
         } else {
-            self.limit.saturating_sub(usage.threads)
+            limit.saturating_sub(usage.threads)
         };
         let threads = requested.min(grant);
         usage.threads += threads;
@@ -348,6 +371,8 @@ impl ProcessCpuThreadBudget {
             model: Some(key),
             threads: Cell::new(threads),
             requested,
+            limit,
+            configured_threads: false,
         })
     }
 
@@ -359,9 +384,9 @@ impl ProcessCpuThreadBudget {
         // A real-time push cannot queue behind a file that owns the entire
         // budget. Charge the temporary overage so subsequent files wait.
         let threads = requested.min(
-            self.limit
+            self.default_team
                 .saturating_sub(usage.threads)
-                .max(self.limit / max_sessions)
+                .max(self.default_team / max_sessions)
                 .max(1),
         );
         usage.threads += threads;
@@ -370,14 +395,15 @@ impl ProcessCpuThreadBudget {
             model: None,
             threads: Cell::new(threads),
             requested,
+            limit: self.default_team,
+            configured_threads: false,
         }
     }
 }
 
-// Respect affinity/cgroup limits. On Linux x86, avoid counting both SMT
-// siblings as independent cores for the shared compute team.
-fn process_thread_limit() -> usize {
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
+// Keep the established OpenMP team width on Linux x86; explicit file requests
+// still share a hard admission limit of the available logical CPUs.
+fn process_thread_limit(available: usize) -> usize {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
         let cores = info
@@ -432,7 +458,7 @@ impl CpuSessionPermit<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Our own frontend hint was dropped before dispatch.
         if usage.queue.is_empty() && self.budget.preparing.load(Ordering::Relaxed) == 0 {
-            let extra = (target - threads).min(self.budget.limit.saturating_sub(usage.threads));
+            let extra = (target - threads).min(self.limit.saturating_sub(usage.threads));
             usage.threads += extra;
             self.threads.set(threads + extra);
         }
@@ -445,20 +471,44 @@ impl CpuSessionPermit<'static> {
         max_sessions: usize,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
+        scope: CpuPermitScope,
         canceled: impl Fn() -> bool,
     ) -> Result<Self, SessionError> {
         let budget = ProcessCpuThreadBudget::process();
+        let configured_threads = matches!(
+            scope,
+            CpuPermitScope::File {
+                configured_threads: true,
+                ..
+            }
+        );
         let requested = request_inference_threads_override().unwrap_or_else(|| {
-            if super::super::graph_runtime_config::linux_x86_openmp()
+            if !configured_threads
+                && super::super::graph_runtime_config::linux_x86_openmp()
                 && !super::super::graph_runtime_config::has_explicit_thread_override()
             {
-                budget.limit.min(usize::from(crate::MAX_INFERENCE_THREADS))
+                budget
+                    .default_team
+                    .min(usize::from(crate::MAX_INFERENCE_THREADS))
+            } else if configured_threads {
+                encoder
+                    .n_threads
+                    .unwrap_or(4)
+                    .max(decoder.n_threads.unwrap_or(4))
             } else {
                 encoder.n_threads.max(decoder.n_threads).unwrap_or(4)
             }
         });
         if let Some(model) = model {
-            budget.acquire(model, max_sessions, requested, canceled)
+            let limit = if matches!(scope, CpuPermitScope::File { .. }) {
+                budget.limit
+            } else {
+                budget.default_team
+            };
+            let mut permit =
+                budget.acquire_bounded(model, max_sessions, requested, limit, canceled)?;
+            permit.configured_threads = configured_threads;
+            Ok(permit)
         } else if canceled() {
             Err(SessionError::PoolFailure {
                 reason: "transcription canceled before CPU operation".into(),
@@ -477,8 +527,9 @@ impl CpuSessionPermit<'static> {
     ) -> RequestInferenceThreadsOverrideGuard {
         // A narrower override installed after checkout still limits the job.
         // Never expand beyond the threads reserved by this lease.
-        let requested = request_inference_threads_override().unwrap_or_else(|| {
-            if super::super::graph_runtime_config::linux_x86_openmp() {
+        let ambient = request_inference_threads_override();
+        let requested = ambient.unwrap_or_else(|| {
+            if !self.configured_threads && super::super::graph_runtime_config::linux_x86_openmp() {
                 self.requested
             } else {
                 let config = match stage {
@@ -491,7 +542,15 @@ impl CpuSessionPermit<'static> {
         if matches!(stage, Stage::Decoder) {
             self.expand(requested);
         }
-        install_request_inference_threads_override(Some(requested.min(self.threads.get())))
+        let granted = self.threads.get();
+        let threads = if self.configured_threads && ambient.is_none() && granted >= self.requested {
+            // No throttling: each runner retains its configured baseline, including
+            // auxiliary graphs with their own workload-specific thread defaults.
+            None
+        } else {
+            Some(requested.min(granted))
+        };
+        install_request_inference_threads_override(threads)
     }
 }
 
@@ -522,7 +581,7 @@ pub(crate) struct SessionRequest<'a> {
 }
 
 impl SessionRequest<'_> {
-    /// A qualified CPU file route participates in process admission regardless of
+    /// A CPU file with two CPU stages participates in process admission regardless of
     /// platform or operator thread/scheduler settings. Scheduled CPU runners
     /// also apply the request's thread grant before compute (CPU and BLAS).
     pub(crate) fn cpu_file_stages(
@@ -534,21 +593,27 @@ impl SessionRequest<'_> {
         .then_some(stages)
     }
 
-    /// Eligibility for the default shared CPU owner, not file admission for
-    /// routes that already use a CPU owner independently of these defaults.
-    pub(crate) fn cpu_stages(
+    /// Preserve the legacy shared team where the selected graph supports it.
+    /// This controls threading/scheduling only, never file admission.
+    pub(crate) fn default_cpu_team(
+        backend: crate::ggml_runtime::GgmlCpuGraphBackend,
+        stages: [GgmlCpuGraphConfig; 2],
+        reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
+    ) -> bool {
+        use crate::ggml_runtime::GgmlDecodeReuseMode;
+        (reuse == GgmlDecodeReuseMode::FreshGraph || !stages[1].use_scheduler)
+            && crate::models::graph_runtime_config::default_cpu_owners_enabled()
+            && Self::cpu_file_stages(backend, stages).is_some()
+    }
+
+    pub(crate) fn cpu_live_stages(
         backend: crate::ggml_runtime::GgmlCpuGraphBackend,
         encoder: GgmlCpuGraphConfig,
         decoder: GgmlCpuGraphConfig,
         reuse: crate::ggml_runtime::GgmlDecodeReuseMode,
     ) -> Option<[GgmlCpuGraphConfig; 2]> {
-        use crate::ggml_runtime::GgmlDecodeReuseMode;
-        if (reuse != GgmlDecodeReuseMode::FreshGraph && decoder.use_scheduler)
-            || !crate::models::graph_runtime_config::default_cpu_owners_enabled()
-        {
-            return None;
-        }
-        Self::cpu_file_stages(backend, [encoder, decoder])
+        let stages = [encoder, decoder];
+        Self::default_cpu_team(backend, stages, reuse).then_some(stages)
     }
 }
 
@@ -572,11 +637,20 @@ pub(crate) fn allocate_session<R, E>(
     .map_err(crate::models::runtime_memory::transaction_error(failure))
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum CpuPermitScope {
     // Existing pools without a long-lived checkout keep their admission order.
     LegacySession,
-    Session { cpu_lane: bool },
-    Operation { cpu_lane: bool },
+    Session {
+        cpu_lane: bool,
+    },
+    File {
+        cpu_lane: bool,
+        configured_threads: bool,
+    },
+    Operation {
+        cpu_lane: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -648,6 +722,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
                     max_sessions,
                     encoder,
                     decoder,
+                    scope,
                     canceled,
                 )
                 .map(|permit| (permit, [encoder, decoder]))
@@ -671,7 +746,8 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
             None,
             max_sessions,
             match scope {
-                CpuPermitScope::Session { cpu_lane: true } => BorrowClass::CpuFile,
+                CpuPermitScope::Session { cpu_lane: true }
+                | CpuPermitScope::File { cpu_lane: true, .. } => BorrowClass::CpuFile,
                 CpuPermitScope::Operation { cpu_lane: true } => BorrowClass::CpuLive,
                 _ => BorrowClass::Shared,
             },
@@ -694,8 +770,10 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> SessionPool<K, R> {
         )?;
         drop(build_threads);
         let cpu = match scope {
-            CpuPermitScope::Session { .. } | CpuPermitScope::LegacySession => {
-                if permit.is_none() && matches!(scope, CpuPermitScope::Session { .. }) {
+            CpuPermitScope::Session { .. }
+            | CpuPermitScope::File { .. }
+            | CpuPermitScope::LegacySession => {
+                if permit.is_none() && !matches!(scope, CpuPermitScope::LegacySession) {
                     permit = acquire()?;
                 }
                 permit.map(|(p, cfg)| CpuAdmission::Reserved(p, cfg))
@@ -732,6 +810,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, R: 'static> Session<K, R> {
                     *max_sessions,
                     encoder,
                     decoder,
+                    CpuPermitScope::Operation { cpu_lane: true },
                     crate::ggml_runtime::thread_job_cancel_requested,
                 )?;
                 Some(job_permit.stage(stage, configs))

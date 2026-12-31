@@ -53,6 +53,11 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
     fn graph_variant(&self) -> u8 {
         0
     }
+    /// Preserve stage threading for specialized graph routes. This never
+    /// controls whether the file acquires a permit.
+    fn file_cpu_team(&self, _request: &GgmlAsrExecutionViewRequest<'_>) -> FileCpuTeam {
+        FileCpuTeam::Default
+    }
     fn load_model(
         proof: &GgufRuntimeSourcePreflight,
         backend: GgmlCpuGraphBackend,
@@ -83,6 +88,23 @@ pub(crate) trait ModelStages: Send + Sync + 'static {
         model: &LoadedModel<Self::ModelData>,
     ) -> Result<SystemMemoryAllocationQuote, Self::Error>;
     fn decoder_bytes(decoder: &Self::Decoder) -> Result<u64, String>;
+}
+
+pub(crate) enum FileCpuTeam {
+    Default,
+    Shared,
+    Configured,
+}
+
+pub(crate) enum ViewCpu {
+    File([GgmlCpuGraphConfig; 2]),
+    Live(Option<[GgmlCpuGraphConfig; 2]>),
+}
+
+impl From<[GgmlCpuGraphConfig; 2]> for ViewCpu {
+    fn from(configs: [GgmlCpuGraphConfig; 2]) -> Self {
+        Self::File(configs)
+    }
 }
 
 pub(super) type StagesKey = (
@@ -278,7 +300,7 @@ where
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
         stages: S,
-        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        cpu: impl Into<ViewCpu>,
         release_before_decode: bool,
         prepare: impl FnOnce() -> Result<I, S::Error>,
         encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
@@ -290,7 +312,7 @@ where
         self.execute_job(
             request,
             stages,
-            cpu,
+            cpu.into(),
             release_before_decode,
             || {
                 let input = prepare()?;
@@ -307,7 +329,7 @@ where
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
         stages: S,
-        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        configs: [GgmlCpuGraphConfig; 2],
         prepare: impl FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
         encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
         decode: impl FnOnce(&mut S::Decoder, &S::ModelData, A) -> Result<O, S::Error> + Send + 'static,
@@ -315,14 +337,22 @@ where
     where
         I: Send + 'static,
     {
-        self.execute_job(request, stages, cpu, false, || Ok(prepare), encode, decode)
+        self.execute_job(
+            request,
+            stages,
+            ViewCpu::File(configs),
+            false,
+            || Ok(prepare),
+            encode,
+            decode,
+        )
     }
 
     fn execute_job<I, A: Send + 'static, O: Send + 'static, P>(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
         stages: S,
-        cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        cpu: ViewCpu,
         release_before_decode: bool,
         prepare: impl FnOnce() -> Result<P, S::Error>,
         encode: impl FnOnce(&mut S::Encoder, &S::ModelData, I) -> Result<A, S::Error> + Send + 'static,
@@ -332,8 +362,34 @@ where
         I: Send + 'static,
         P: FnOnce(&S::ModelData, &mut S) -> Result<I, S::Error>,
     {
+        let resolved = request.resolved_runtime;
+        let cpu_lane = resolved.backend() == GgmlCpuGraphBackend::Cpu;
+        let (cpu, scope) = match cpu {
+            ViewCpu::Live(cpu) => (cpu, CpuPermitScope::Session { cpu_lane }),
+            ViewCpu::File(configs) => {
+                let configured_threads = match stages.file_cpu_team(request) {
+                    FileCpuTeam::Default => {
+                        release_before_decode
+                            || !SessionRequest::default_cpu_team(
+                                resolved.backend(),
+                                configs,
+                                resolved.reuse_mode(),
+                            )
+                    }
+                    FileCpuTeam::Shared => false,
+                    FileCpuTeam::Configured => true,
+                };
+                (
+                    SessionRequest::cpu_file_stages(resolved.backend(), configs),
+                    CpuPermitScope::File {
+                        cpu_lane,
+                        configured_threads,
+                    },
+                )
+            }
+        };
         let (session, input) =
-            self.prepare_file(request, stages, cpu, release_before_decode, prepare)?;
+            self.prepare_view(request, stages, cpu, scope, release_before_decode, prepare)?;
         session.run(input, encode, decode)
     }
 
@@ -379,17 +435,22 @@ where
     ) -> Result<(ModelSession<S>, I), S::Error> {
         let cpu =
             SessionRequest::cpu_file_stages(request.resolved_runtime.backend(), graph_configs);
-        self.prepare_file(request, stages, cpu, false, || {
+        let scope = CpuPermitScope::File {
+            cpu_lane: request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu,
+            configured_threads: false,
+        };
+        self.prepare_view(request, stages, cpu, scope, false, || {
             let input = prepare()?;
             Ok(|_: &S::ModelData, _: &mut S| Ok(input))
         })
     }
 
-    fn prepare_file<I, P>(
+    fn prepare_view<I, P>(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
         stages: S,
         cpu: Option<[GgmlCpuGraphConfig; 2]>,
+        scope: CpuPermitScope,
         release_before_decode: bool,
         prepare: impl FnOnce() -> Result<P, S::Error>,
     ) -> Result<(ModelSession<S>, I), S::Error>
@@ -405,9 +466,7 @@ where
             request.resolved_runtime,
             stages,
             cpu,
-            CpuPermitScope::Session {
-                cpu_lane: request.resolved_runtime.backend() == GgmlCpuGraphBackend::Cpu,
-            },
+            scope,
             release_before_decode,
             Arc::clone(control),
             prepare()?,
@@ -820,7 +879,9 @@ mod tests {
         use crate::models::ggml_asr_executor::{
             GgmlAsrBackendPreference, GgmlAsrDecoderState, GgmlAsrPreparedAudioView,
         };
-        use crate::models::graph_runtime_config::request_inference_threads_override;
+        use crate::models::graph_runtime_config::{
+            install_request_inference_threads_override, request_inference_threads_override,
+        };
         use crate::models::native_execution_services::session::{
             test_active_cpu_file_sessions, test_cpu_preparing_count,
         };
@@ -891,7 +952,7 @@ mod tests {
             .execute(
                 &request,
                 FixtureStages,
-                Some(configs),
+                ViewCpu::Live(Some(configs)),
                 false,
                 || Ok(()),
                 encode,
@@ -927,6 +988,23 @@ mod tests {
             ((0, None), (0, None))
         );
         drop(stream);
+
+        let logical = std::thread::available_parallelism().map_or(1, usize::from);
+        for (requested, expected) in [(1, 1), (logical + 1, logical)] {
+            let _threads = install_request_inference_threads_override(Some(requested));
+            let grants = executor
+                .execute(
+                    &request,
+                    FixtureStages,
+                    configs,
+                    false,
+                    || Ok(()),
+                    encode,
+                    decode,
+                )
+                .unwrap();
+            assert_eq!(grants, ((1, Some(expected)), (1, Some(expected))));
+        }
 
         // The fixture has no device kernels, so this checks accelerated admission
         // even on hosts without an accelerator.

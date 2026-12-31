@@ -189,22 +189,22 @@ mod tests {
             backend: Gpu,
             ..cpu
         };
-        assert!(SessionRequest::cpu_stages(Gpu, cpu, cpu, FreshGraph).is_none());
-        assert!(SessionRequest::cpu_stages(Cpu, cpu, gpu, FreshGraph).is_none());
-        assert!(SessionRequest::cpu_stages(Cpu, gpu, cpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Gpu, cpu, cpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Cpu, cpu, gpu, FreshGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Cpu, gpu, cpu, FreshGraph).is_none());
         let scheduled = GgmlCpuGraphConfig {
             use_scheduler: true,
             ..cpu
         };
-        assert!(SessionRequest::cpu_stages(Cpu, cpu, scheduled, ReusableGraph).is_none());
+        assert!(SessionRequest::cpu_live_stages(Cpu, cpu, scheduled, ReusableGraph).is_none());
         assert_eq!(
-            SessionRequest::cpu_stages(Cpu, cpu, cpu, ReusableGraph).is_some(),
-            SessionRequest::cpu_stages(Cpu, cpu, cpu, FreshGraph).is_some()
+            SessionRequest::cpu_live_stages(Cpu, cpu, cpu, ReusableGraph).is_some(),
+            SessionRequest::cpu_live_stages(Cpu, cpu, cpu, FreshGraph).is_some()
         );
         for cap in [None, Some(2), Some(8)] {
             let _guard = install_request_inference_threads_override(cap);
             assert_eq!(
-                SessionRequest::cpu_stages(Cpu, cpu, cpu, FreshGraph).is_some(),
+                SessionRequest::cpu_live_stages(Cpu, cpu, cpu, FreshGraph).is_some(),
                 linux_x86_openmp()
                     && !has_explicit_thread_override()
                     && std::env::var_os(GgmlCpuGraphConfig::USE_SCHEDULER_ENV).is_none()

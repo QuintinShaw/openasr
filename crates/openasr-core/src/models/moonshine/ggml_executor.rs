@@ -25,7 +25,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_FAST_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
@@ -205,13 +205,18 @@ impl MoonshineGgmlExecutor {
         let encoder = moonshine_encoder_graph_config(backend);
         let decoder = moonshine_decoder_graph_config(backend);
         let reuse = resolved.reuse_mode();
-        let cpu = SessionRequest::cpu_stages(backend, encoder, decoder, reuse);
+        let shared_team = SessionRequest::default_cpu_team(backend, [encoder, decoder], reuse);
+        let cpu = if streaming {
+            ViewCpu::Live(shared_team.then_some([encoder, decoder]))
+        } else {
+            ViewCpu::File([encoder, decoder])
+        };
         let stages = MoonshineStages {
             metadata,
             encoder,
             decoder,
             reuse,
-            native_q8_embedding: cpu.is_some(),
+            native_q8_embedding: shared_team,
         };
         let duration = request.prepared_audio.samples_f32.len() as f32
             / request.prepared_audio.sample_rate_hz.max(1) as f32;
@@ -236,7 +241,7 @@ impl MoonshineGgmlExecutor {
                 )?)
             },
             move |encoder, _, features| {
-                let result = if cpu.is_some() {
+                let result = if shared_team {
                     encoder.encode_bounded(&features)
                 } else {
                     encoder.encode(&features)

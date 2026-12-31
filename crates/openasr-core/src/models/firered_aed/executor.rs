@@ -19,7 +19,7 @@ use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, StreamingPartialTuning,
     build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
@@ -254,6 +254,7 @@ impl FireRedAedGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, FireRedAedExecutorError> {
         if request.selected_family.adapter_id != FIRERED_AED_GGML_ADAPTER_ID {
             return Err(FireRedAedExecutorError::AdapterMismatch(
@@ -271,12 +272,16 @@ impl FireRedAedGgmlExecutor {
         let backend = resolved.backend();
         let encoder_config = firered_encoder_graph_config(backend);
         let decoder_config = firered_decoder_graph_config(backend);
-        let cpu = SessionRequest::cpu_stages(
-            backend,
-            encoder_config,
-            decoder_config,
-            resolved.reuse_mode(),
-        );
+        let cpu = if streaming {
+            ViewCpu::Live(SessionRequest::cpu_live_stages(
+                backend,
+                encoder_config,
+                decoder_config,
+                resolved.reuse_mode(),
+            ))
+        } else {
+            ViewCpu::File([encoder_config, decoder_config])
+        };
         let discrete_device = request.has_proven_discrete_gpu_owner();
         let stages = FireRedStages {
             metadata,
@@ -335,7 +340,7 @@ impl FireRedAedGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, true)
             .map_err(request.executor_error(FIRERED_AED_STREAMING_EXECUTOR_ID))
     }
 }
@@ -378,7 +383,7 @@ impl GgmlAsrViewExecutor for FireRedAedGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, false)
             .map_err(request.executor_error(EXECUTOR_ID))
     }
 

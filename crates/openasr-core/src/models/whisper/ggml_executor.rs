@@ -37,7 +37,7 @@ use crate::models::ggml_asr_executor::{GgmlAsrCarryContext, OfflineBatching, Off
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_WHISPER_SEQ2SEQ, build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::current_execution_placement;
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
@@ -3160,8 +3160,7 @@ impl GgmlAsrViewExecutor for WhisperGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        // Offline decode: batch worker allowed.
-        self.execute_whisper_inner(request)
+        self.execute_whisper_inner(request, false)
     }
 
     fn unload_idle_state(&self) {
@@ -3176,12 +3175,13 @@ impl WhisperGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_whisper_inner(request)
+        self.execute_whisper_inner(request, true)
     }
 
     fn execute_whisper_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
         let decoder_state = Seq2SeqDecoderState::from_request_state(
             &request.decoder_state,
@@ -3226,8 +3226,9 @@ impl WhisperGgmlExecutor {
                 .map(|tensor| tensor.ggml_type),
         );
         let reuse_mode = resolved.reuse_mode();
-        let cpu = SessionRequest::cpu_stages(backend, encoder_config, decoder_config, reuse_mode);
-        if cpu.is_some()
+        let configs = [encoder_config, decoder_config];
+        let shared_team = SessionRequest::default_cpu_team(backend, configs, reuse_mode);
+        if shared_team
             && small_float_cpu_decoder(
                 decoder_config,
                 mode,
@@ -3238,6 +3239,11 @@ impl WhisperGgmlExecutor {
         {
             decoder_config.use_scheduler = false;
         }
+        let cpu = if streaming {
+            ViewCpu::Live(shared_team.then_some(configs))
+        } else {
+            ViewCpu::File([encoder_config, decoder_config])
+        };
         let stages = WhisperStages {
             discrete_device: crate::ggml_runtime::exact_discrete_gpu_unified_owner_is_proven(
                 preference.as_ref(),

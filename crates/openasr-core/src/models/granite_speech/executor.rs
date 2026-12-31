@@ -60,7 +60,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::mapped_token_embedding::{
     MappedTokenEmbeddingTable, load_mapped_token_embedding_table_from_reader,
 };
-use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages};
+use crate::models::model_executor::{ModelExecutor, ModelSession, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits, SessionRequest, is_sealed_store_source,
 };
@@ -95,14 +95,14 @@ type GraniteSession = ModelSession<GraniteStages>;
 type GraniteSpeechPreparedRuntimeCacheKey = crate::models::model_executor::StagesKey;
 
 impl GraniteStages {
-    fn cpu(&self) -> Option<[GgmlCpuGraphConfig; 2]> {
+    fn graph_configs(&self) -> [GgmlCpuGraphConfig; 2] {
         let backend = self.0.backend();
-        SessionRequest::cpu_stages(
-            backend,
-            encoder_graph_config(backend),
-            decoder_graph_config(backend),
-            self.0.reuse_mode(),
-        )
+        [encoder_graph_config(backend), decoder_graph_config(backend)]
+    }
+
+    fn cpu_live(&self) -> Option<[GgmlCpuGraphConfig; 2]> {
+        let [encoder, decoder] = self.graph_configs();
+        SessionRequest::cpu_live_stages(self.0.backend(), encoder, decoder, self.0.reuse_mode())
     }
 }
 
@@ -434,6 +434,7 @@ impl GraniteSpeechGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
         session: Option<&GraniteSession>,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, GraniteSpeechGgmlExecutorError> {
         if request.selected_family.adapter_id != GRANITE_SPEECH_GGML_ADAPTER_ID {
             return Err(GraniteSpeechGgmlExecutorError::AdapterMismatch {
@@ -581,7 +582,11 @@ impl GraniteSpeechGgmlExecutor {
             session.run(prepare()?, encode, decode)?
         } else {
             let stages = GraniteStages(request.resolved_runtime);
-            let cpu = stages.cpu();
+            let cpu = if streaming {
+                ViewCpu::Live(stages.cpu_live())
+            } else {
+                ViewCpu::File(stages.graph_configs())
+            };
             // All three graphs bind the same whole-pack arena on this lane.
             // Dropping the encoder cannot make a too-large weight arena fit;
             // retain the decoder and let admission enforce device capacity.
@@ -670,7 +675,7 @@ impl GgmlAsrViewExecutor for GraniteSpeechGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request, None)
+        self.execute_inner(request, None, false)
             .map_err(request.executor_error(GgmlAsrViewExecutor::executor_id(self)))
     }
 
@@ -716,7 +721,7 @@ impl crate::models::ggml_asr_executor::GgmlAsrStreamingExecutor for GraniteSpeec
                 let fail = request.executor_error(GRANITE_SPEECH_STREAMING_EXECUTOR_ID);
                 let checkout = || {
                     let stages = GraniteStages(request.resolved_runtime);
-                    let cpu = stages.cpu();
+                    let cpu = stages.cpu_live();
                     executor
                         .executor
                         .checkout(
@@ -732,7 +737,7 @@ impl crate::models::ggml_asr_executor::GgmlAsrStreamingExecutor for GraniteSpeec
                 if *sealed {
                     let session = checkout()?;
                     executor
-                        .execute_inner(request, Some(&session))
+                        .execute_inner(request, Some(&session), true)
                         .map_err(|e| fail(e.to_string()))
                 } else {
                     let mut session = local
@@ -742,7 +747,7 @@ impl crate::models::ggml_asr_executor::GgmlAsrStreamingExecutor for GraniteSpeec
                         *session = Some(checkout()?);
                     }
                     executor
-                        .execute_inner(request, session.as_ref())
+                        .execute_inner(request, session.as_ref(), true)
                         .map_err(|e| fail(e.to_string()))
                 }
             },

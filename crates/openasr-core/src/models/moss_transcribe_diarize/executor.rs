@@ -34,7 +34,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{FileCpuTeam, ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits, SessionRequest,
 };
@@ -211,6 +211,14 @@ struct MossStages {
 }
 
 impl ModelStages for MossStages {
+    fn file_cpu_team(&self, _: &GgmlAsrExecutionViewRequest<'_>) -> FileCpuTeam {
+        if crate::models::native_execution_services::selection_evidence_requested() {
+            FileCpuTeam::Configured
+        } else {
+            FileCpuTeam::Default
+        }
+    }
+
     type ModelData = MossTdTokenizer;
     type Encoder = MossEncoder;
     type Decoder = MossTdDecoderRuntime;
@@ -760,6 +768,7 @@ impl MossTdGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, MossTdExecutorError> {
         let expected = crate::arch::MOSS_TD_GGML_ADAPTER_ID;
         let found = request.selected_family.adapter_id;
@@ -784,11 +793,21 @@ impl MossTdGgmlExecutor {
         };
         let encoder_graph = moss_td_encoder_graph_config(backend);
         let decoder_graph = moss_td_runtime_graph_config(backend);
-        let cpu =
-            SessionRequest::cpu_stages(backend, encoder_graph, decoder_graph, runtime.reuse_mode())
+        let cpu = if streaming {
+            ViewCpu::Live(
+                SessionRequest::cpu_live_stages(
+                    backend,
+                    encoder_graph,
+                    decoder_graph,
+                    runtime.reuse_mode(),
+                )
                 .filter(|_| {
                     !crate::models::native_execution_services::selection_evidence_requested()
-                });
+                }),
+            )
+        } else {
+            ViewCpu::File([encoder_graph, decoder_graph])
+        };
         let stages = MossStages {
             config,
             adaptor,
@@ -972,7 +991,7 @@ impl GgmlAsrViewExecutor for MossTdGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, false)
             .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
                 executor_id: GgmlAsrViewExecutor::executor_id(self),
                 adapter_id: request.selected_family.adapter_id,
@@ -990,7 +1009,7 @@ impl MossTdGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, true)
             .map_err(|error| GgmlAsrExecutionError::ExecutorFailed {
                 executor_id: MOSS_TD_STREAMING_EXECUTOR_ID,
                 adapter_id: request.selected_family.adapter_id,
@@ -1321,7 +1340,7 @@ mod tests {
         };
         plan_test_request_decoder_state(&executor, &mut request);
         let result = executor
-            .execute_inner(&request)
+            .execute_inner(&request, false)
             .expect("moss-td transcribe");
         Some(result.transcription.segments)
     }

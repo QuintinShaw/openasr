@@ -19,7 +19,7 @@ use crate::models::ggml_asr_executor::{
 use crate::models::incremental_streaming_driver::{
     STREAMING_PARTIAL_TUNING_HEAVY_SNAPSHOT, build_seq2seq_streaming_session,
 };
-use crate::models::model_executor::{ModelExecutor, ModelStages};
+use crate::models::model_executor::{FileCpuTeam, ModelExecutor, ModelStages, ViewCpu};
 use crate::models::native_execution_services::session::{
     LoadedModel, SessionError, SessionPoolLimits,
 };
@@ -158,6 +158,14 @@ impl NanoStages {
 }
 
 impl ModelStages for NanoStages {
+    fn file_cpu_team(&self, _: &GgmlAsrExecutionViewRequest<'_>) -> FileCpuTeam {
+        if self.resolved.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph {
+            FileCpuTeam::Shared
+        } else {
+            FileCpuTeam::Configured
+        }
+    }
+
     type ModelData = FunasrNanoTokenizer;
     type Encoder = (FunasrNanoEncoderGraph, FunasrNanoAdapterGraph);
     type Decoder = FunasrNanoDecoderRuntime;
@@ -249,6 +257,7 @@ impl FunasrNanoGgmlExecutor {
     fn execute_inner(
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
+        streaming: bool,
     ) -> Result<GgmlAsrExecutionResult, FunasrNanoExecutorError> {
         let expected = crate::arch::FUNASR_NANO_GGML_ADAPTER_ID;
         let found = request.selected_family.adapter_id;
@@ -265,12 +274,15 @@ impl FunasrNanoGgmlExecutor {
         let backend = stages.resolved.backend();
         let resident_cpu = backend == GgmlCpuGraphBackend::Cpu
             && stages.resolved.reuse_mode() == GgmlDecodeReuseMode::ReusableGraph;
-        let cpu = resident_cpu.then(|| {
-            [
-                sanm_graph_config(backend),
-                qwen_decoder_graph_config(backend),
-            ]
-        });
+        let configs = [
+            sanm_graph_config(backend),
+            qwen_decoder_graph_config(backend),
+        ];
+        let cpu = if streaming {
+            ViewCpu::Live(resident_cpu.then_some(configs))
+        } else {
+            ViewCpu::File(configs)
+        };
         // FreshGraph (the streaming CPU plan) does not require rebuilding
         // immutable graph bindings on every view. Only the mixed layouts
         // outside the qualified F16/Q8 set need split-stage ownership.
@@ -336,7 +348,7 @@ impl FunasrNanoGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, true)
             .map_err(request.executor_error(STREAMING_EXECUTOR_ID))
     }
 }
@@ -420,7 +432,7 @@ impl GgmlAsrViewExecutor for FunasrNanoGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        self.execute_inner(request)
+        self.execute_inner(request, false)
             .map_err(request.executor_error(EXECUTOR_ID))
     }
 

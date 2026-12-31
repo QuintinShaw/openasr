@@ -714,7 +714,7 @@ impl GgmlAsrViewExecutor for DolphinGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        let (text, language) = execute_ctc_view(&self.0, request)
+        let (text, language) = execute_ctc_view(&self.0, request, false)
             .map_err(request.executor_error(DOLPHIN_EXECUTOR_COMPONENT_ID))?;
         let duration = request.prepared_audio.samples_f32.len() as f32
             / request.prepared_audio.sample_rate_hz.max(1) as f32;

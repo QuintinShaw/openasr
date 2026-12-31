@@ -443,7 +443,7 @@ impl SenseVoiceGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<CtcGreedyDecodeResult, GgmlAsrExecutionError> {
-        let (mut result, _) = execute_ctc_view(&self.0, request)
+        let (mut result, _) = execute_ctc_view(&self.0, request, true)
             .map_err(request.executor_error(SENSEVOICE_EXECUTOR_COMPONENT_ID))?;
         // Partial transcripts do not display the model's rich-text tag prefix.
         result.text = strip_sensevoice_tag_prefix(&result.text).1;
@@ -471,7 +471,7 @@ impl GgmlAsrViewExecutor for SenseVoiceGgmlExecutor {
         &self,
         request: &GgmlAsrExecutionViewRequest<'_>,
     ) -> Result<GgmlAsrExecutionResult, GgmlAsrExecutionError> {
-        let (result, requested_language) = execute_ctc_view(&self.0, request)
+        let (result, requested_language) = execute_ctc_view(&self.0, request, false)
             .map_err(request.executor_error(SENSEVOICE_EXECUTOR_COMPONENT_ID))?;
         let (text, language) = text_and_language(&result.text, requested_language);
         let duration = request.prepared_audio.samples_f32.len() as f32 / 16_000.0;

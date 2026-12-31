@@ -332,7 +332,7 @@ impl ParakeetStages {
     }
 
     fn cpu(&self, resolved: ResolvedFamilyRuntimeInput) -> Option<[GgmlCpuGraphConfig; 2]> {
-        SessionRequest::cpu_stages(
+        SessionRequest::cpu_live_stages(
             resolved.backend(),
             self.config,
             self.config,
