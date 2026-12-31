@@ -287,6 +287,19 @@ impl PackVerifier {
         self.verify_candidate_with_registry(candidate, OpenAsrArchitectureRegistry::with_builtins())
     }
 
+    /// Test-only variant of [`PackVerifier::verify_candidate`] that resolves
+    /// the route contract against a caller-supplied registry. Production
+    /// callers always use [`PackVerifier::verify_candidate`], which resolves
+    /// through the builtin inventory.
+    #[cfg(test)]
+    pub(crate) fn verify_candidate_with_registry_for_test(
+        self,
+        candidate: PackCandidate,
+        registry: OpenAsrArchitectureRegistry,
+    ) -> Result<VerifiedPack, PackVerificationError> {
+        self.verify_candidate_with_registry(candidate, registry)
+    }
+
     pub(crate) fn verify_candidate_with_registry(
         self,
         candidate: PackCandidate,

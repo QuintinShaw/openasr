@@ -10,3 +10,5 @@ pub(crate) mod grouped_conv;
 pub(crate) mod half;
 pub(crate) mod norm;
 pub(crate) mod sanm_support;
+#[cfg(test)]
+pub(crate) mod wav2vec2;

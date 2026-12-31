@@ -56,6 +56,7 @@ nemotron_streaming/subsampling.rs
 # rejects every other stored type, so no quantized weight is dequantized
 # at load; exact copies are uploaded arena-resident for parity
 # measurement against F32 reference outputs.
+omnilingual_llm/encoder_graph.rs
 nn/causal_lm/compile.rs
 nn/causal_lm/logits.rs
 nn/causal_lm/test_support.rs
