@@ -8,6 +8,11 @@ mod decode_conformance;
 mod logging;
 pub use logging::configure_cli_logging;
 mod execution_telemetry;
+// The bytes of ffi.rs are part of the GPU plugin ABI fingerprint. Editing the
+// file, even an unused declaration or a comment, makes every published plugin
+// incompatible, so trim it only in a release that rebuilds them. Host-only
+// bindings belong next to their caller.
+#[allow(dead_code)]
 pub(crate) mod ffi;
 mod gguf_c_parser_sandbox;
 pub mod gguf_header;

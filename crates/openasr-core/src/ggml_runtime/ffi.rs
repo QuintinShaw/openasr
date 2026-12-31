@@ -475,11 +475,14 @@ pub(crate) fn ggml_type_name_checked(raw: i32) -> Result<*const c_char, InvalidG
 }
 
 pub(crate) const GGML_LSTM_GATE_ORDER_IOFC: c_int = 0;
+pub(crate) const GGML_LSTM_GATE_ORDER_IFGO: c_int = 1;
 
+#[allow(dead_code)]
 pub(crate) const GGML_ROPE_TYPE_NEOX: c_int = 2;
 
 /// GPT-J / interleaved RoPE layout (rotates adjacent pairs x[2i], x[2i+1]).
 /// Matches HuggingFace `repeat_interleave(2)` rotary embedding (e.g. Moonshine).
+#[allow(dead_code)]
 pub(crate) const GGML_ROPE_TYPE_NORMAL: c_int = 0;
 
 #[repr(C)]
@@ -524,15 +527,7 @@ pub(crate) const GGUF_TYPE_STRING: c_int = 8;
 pub(crate) const GGUF_TYPE_ARRAY: c_int = 9;
 pub(crate) const GGUF_TYPE_UINT64: c_int = 10;
 
-pub(super) const GGML_LOG_LEVEL_WARN: c_int = 3;
-pub(super) const GGML_LOG_LEVEL_ERROR: c_int = 4;
-pub(super) const GGML_LOG_LEVEL_CONT: c_int = 5;
-
 unsafe extern "C" {
-    pub(super) fn ggml_log_set(
-        callback: unsafe extern "C" fn(c_int, *const c_char, *mut c_void),
-        data: *mut c_void,
-    );
     pub(crate) fn ggml_backend_name(backend: GgmlBackendRaw) -> *const c_char;
     pub(crate) fn ggml_backend_free(backend: GgmlBackendRaw);
     pub(crate) fn ggml_backend_free_status(backend: GgmlBackendRaw) -> c_int;
@@ -689,6 +684,11 @@ unsafe extern "C" {
         backend: GgmlBackendRaw,
         flags: u64,
     ) -> c_int;
+    pub(crate) fn ggml_backend_memory_api_quarantine_v1(
+        api: *const GgmlBackendMemoryApiV1,
+        backend: GgmlBackendRaw,
+        request: *const GgmlBackendMemoryQuarantineV1,
+    ) -> c_int;
     pub(crate) fn ggml_backend_sched_graph_compute(
         sched: GgmlBackendSchedRaw,
         cgraph: GgmlCgraphRaw,
@@ -818,6 +818,7 @@ unsafe extern "C" {
     pub(crate) fn ggml_blck_size(type_: c_int) -> i64;
     pub(crate) fn ggml_type_size(type_: c_int) -> usize;
     pub(crate) fn ggml_row_size(type_: c_int, ne: i64) -> usize;
+    #[allow(dead_code)]
     pub(crate) fn ggml_is_quantized(type_: c_int) -> bool;
     pub(crate) fn ggml_get_type_traits(type_: c_int) -> *const GgmlTypeTraits;
     pub(crate) fn ggml_quantize_chunk(
@@ -902,15 +903,18 @@ unsafe extern "C" {
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)] // last-max binding; unused until a native last-max lane is authorized
     pub(crate) fn ggml_argmax(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_argmax_first(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     #[cfg(test)]
     pub(crate) fn ggml_top_k(ctx: GgmlContextRaw, a: GgmlTensorRaw, k: c_int) -> GgmlTensorRaw;
     pub(crate) fn ggml_scale(ctx: GgmlContextRaw, a: GgmlTensorRaw, s: f32) -> GgmlTensorRaw;
+    pub(crate) fn ggml_sum(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_sum_rows(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_mean(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_norm(ctx: GgmlContextRaw, a: GgmlTensorRaw, eps: f32) -> GgmlTensorRaw;
-    // group normalize along ne0*ne1*n_groups.
+    // group normalize along ne0*ne1*n_groups (ggml.h:1382). wav2vec2 base uses
+    // feat_extract_norm=="group" with n_groups == n_channels (per-channel norm).
     pub(crate) fn ggml_group_norm(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -925,12 +929,15 @@ unsafe extern "C" {
         b: GgmlTensorRaw,
         dim: c_int,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_rms_norm(ctx: GgmlContextRaw, a: GgmlTensorRaw, eps: f32) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_repeat(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_repeat_4d(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -969,11 +976,13 @@ unsafe extern "C" {
         mask: GgmlTensorRaw,
         scale: f32,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_ssm_conv(
         ctx: GgmlContextRaw,
         sx: GgmlTensorRaw,
         c: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_lstm_seq(
         ctx: GgmlContextRaw,
         x: GgmlTensorRaw,
@@ -995,6 +1004,7 @@ unsafe extern "C" {
     ) -> GgmlTensorRaw;
     pub(crate) fn ggml_relu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_sigmoid(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
+    pub(crate) fn ggml_softplus(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_swoosh(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -1002,6 +1012,8 @@ unsafe extern "C" {
         shift: f32,
         linear_scale: f32,
     ) -> GgmlTensorRaw;
+    pub(crate) fn ggml_exp(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_im2col(
         ctx: GgmlContextRaw,
         kernel: GgmlTensorRaw,
@@ -1025,6 +1037,7 @@ unsafe extern "C" {
     ) -> GgmlTensorRaw;
     pub(crate) fn ggml_swiglu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_silu(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_cast(ctx: GgmlContextRaw, a: GgmlTensorRaw, type_: c_int) -> GgmlTensorRaw;
     pub(crate) fn ggml_cont(ctx: GgmlContextRaw, a: GgmlTensorRaw) -> GgmlTensorRaw;
     pub(crate) fn ggml_nelements(tensor: GgmlTensorRaw) -> i64;
@@ -1078,6 +1091,7 @@ unsafe extern "C" {
         nb2: usize,
         offset: usize,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_view_4d(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -1095,6 +1109,7 @@ unsafe extern "C" {
         a: GgmlTensorRaw,
         b: GgmlTensorRaw,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_set_rows(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -1159,6 +1174,7 @@ unsafe extern "C" {
         dilation0: c_int,
         dilation1: c_int,
     ) -> GgmlTensorRaw;
+    #[allow(dead_code)]
     pub(crate) fn ggml_rope_ext(
         ctx: GgmlContextRaw,
         a: GgmlTensorRaw,
@@ -1204,6 +1220,12 @@ unsafe extern "C" {
         limits: GgufParseLimits,
         error: *mut c_int,
     ) -> GgufContextRaw;
+    pub(crate) fn gguf_bounded_parser_structural_bytes(
+        n_kv: u64,
+        n_tensors: u64,
+        result: *mut usize,
+    ) -> bool;
+    pub(crate) fn gguf_bounded_parser_payload_wire_multiplier() -> usize;
     pub(crate) fn gguf_free(ctx: GgufContextRaw);
     pub(crate) fn gguf_get_n_kv(ctx: *const c_void) -> i64;
     pub(crate) fn gguf_get_key(ctx: *const c_void, key_id: i64) -> *const c_char;

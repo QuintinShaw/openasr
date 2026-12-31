@@ -1,10 +1,20 @@
-use super::ffi;
 use std::{
     cell::Cell,
     ffi::{CStr, c_char, c_int, c_void},
     io::Write,
     sync::Once,
 };
+
+const GGML_LOG_LEVEL_WARN: c_int = 3;
+const GGML_LOG_LEVEL_ERROR: c_int = 4;
+const GGML_LOG_LEVEL_CONT: c_int = 5;
+
+unsafe extern "C" {
+    fn ggml_log_set(
+        callback: unsafe extern "C" fn(c_int, *const c_char, *mut c_void),
+        data: *mut c_void,
+    );
+}
 
 /// Opt the CLI process into warning/error output. Call once at startup before
 /// spawning native work: ggml's callback is global, not per backend. Library
@@ -14,7 +24,7 @@ pub fn configure_cli_logging() {
     INSTALL.call_once(|| {
         if !crate::stage_timing::diagnostics().graph {
             // SAFETY: static callback, no borrowed state or user data.
-            unsafe { ffi::ggml_log_set(log_message, std::ptr::null_mut()) };
+            unsafe { ggml_log_set(log_message, std::ptr::null_mut()) };
         }
     });
 }
@@ -24,11 +34,8 @@ fn visible(level: c_int) -> bool {
     thread_local! { static PREVIOUS: Cell<bool> = const { Cell::new(false) }; }
     PREVIOUS
         .try_with(|previous| {
-            if level != ffi::GGML_LOG_LEVEL_CONT {
-                previous.set(matches!(
-                    level,
-                    ffi::GGML_LOG_LEVEL_WARN | ffi::GGML_LOG_LEVEL_ERROR
-                ));
+            if level != GGML_LOG_LEVEL_CONT {
+                previous.set(matches!(level, GGML_LOG_LEVEL_WARN | GGML_LOG_LEVEL_ERROR));
             }
             previous.get()
         })
@@ -53,7 +60,7 @@ fn graph_diagnostics_controls_native_logging() {
     const CHILD: &str = "OPENASR_LOGGING_TEST_CHILD";
     if let Some(expected) = std::env::var_os(CHILD) {
         // The callback is process-global; this branch only runs in a child process.
-        unsafe { ffi::ggml_log_set(sentinel, std::ptr::null_mut()) };
+        unsafe { ggml_log_set(sentinel, std::ptr::null_mut()) };
         configure_cli_logging();
         let mut callback: Option<Callback> = None;
         let mut data = std::ptr::null_mut();
@@ -85,7 +92,7 @@ fn graph_diagnostics_controls_native_logging() {
 
 #[test]
 fn continuations_follow_the_last_level_on_the_same_thread() {
-    use ffi::{GGML_LOG_LEVEL_CONT as CONT, GGML_LOG_LEVEL_ERROR as ERROR};
+    use {GGML_LOG_LEVEL_CONT as CONT, GGML_LOG_LEVEL_ERROR as ERROR};
     assert!(!visible(2));
     assert!(!visible(CONT));
     assert!(visible(ERROR));
