@@ -1097,31 +1097,12 @@ fn resident_model_actor_keys_exclude_request_capacity() {
 
 fn families_without_output_plan_keys_keep_plan_invariant_topology() {
     let root = models_root();
-    // Whisper retained decoder/unified graphs always emit complete logits.
-    // Compact vs full-logits is not a topology split, so the owner key must
-    // not grow a mechanical GgmlDecodeOutputPlan component.
-    assert_tuple_alias_components(
-        &root.join("whisper/ggml_executor.rs"),
-        "WhisperDecoderPersistentSessionKey",
-        &[
-            "PackContentKey",
-            "StrongFileIdentity",
-            "ExecutionLaneKey",
-            "Seq2SeqResidentCapacity",
-            "WhisperLoadedF16WeightMode",
-        ],
-    );
-    assert_tuple_alias_components(
-        &root.join("whisper/ggml_executor.rs"),
-        "WhisperUnifiedPersistentSessionKey",
-        &[
-            "PackContentKey",
-            "StrongFileIdentity",
-            "ExecutionLaneKey",
-            "Seq2SeqResidentCapacity",
-            "WhisperLoadedF16WeightMode",
-        ],
-    );
+    // Whisper uses the shared stage owner instead of a private decoder pool.
+    let whisper = ProductionSyntax::collect(&root.join("whisper/ggml_executor.rs"));
+    assert!(whisper.references_identifier("ModelExecutor"));
+    for private_owner in ["SessionPool", "SealedCpuSession"] {
+        assert!(!whisper.references_identifier(private_owner));
+    }
 
     let forbidden = [
         "GgmlDecodeOutputPlan",
