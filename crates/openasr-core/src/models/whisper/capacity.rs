@@ -38,17 +38,6 @@ pub(crate) fn plan_whisper_decoder_state(
     plan_whisper_decoder_state_with_components(input, metadata, &tokenizer)
 }
 
-pub(super) fn plan_whisper_decoder_state_with_prepared_runtime(
-    input: &GgmlAsrDecoderStatePlanningInput<'_>,
-    prepared: &super::ggml_executor::WhisperPreparedRuntime,
-) -> Result<crate::capacity::topology::DecoderStatePlan, GgmlAsrDecoderStatePlanningError> {
-    plan_whisper_decoder_state_with_components(
-        input,
-        prepared.execution.clone(),
-        &prepared.tokenizer,
-    )
-}
-
 fn plan_whisper_decoder_state_with_components(
     input: &GgmlAsrDecoderStatePlanningInput<'_>,
     metadata: WhisperGgmlExecutionMetadata,

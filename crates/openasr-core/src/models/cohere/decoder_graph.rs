@@ -119,7 +119,9 @@ pub(crate) fn run_cohere_decoder_graph_short_form_with_runtime(
         vocab_size: metadata.vocab_size,
         max_generated_tokens,
     };
-    let mut step_executor = Seq2SeqDecodeSession::start(decoder_runtime, encoder_output, state)?;
+    let mut step_executor = Seq2SeqDecodeSession::start(decoder_runtime, |decoder| {
+        decoder.prepare(encoder_output, state)
+    })?;
     let decode = run_cohere_transcribe_greedy_decode_loop(
         &config,
         tokenizer,
@@ -454,23 +456,25 @@ struct CohereDecoderCrossCacheLayerRuntime {
     hidden_size: usize,
 }
 
-impl Seq2SeqDecoder for CohereDecoderGraphRuntime {
-    type Audio = CohereTranscribeEncoderOutput;
-    type Error = CohereDecoderGraphError;
-
+impl CohereDecoderGraphRuntime {
     fn prepare(
         &mut self,
-        audio: &Self::Audio,
+        audio: &CohereTranscribeEncoderOutput,
         state: Seq2SeqDecoderState,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), CohereDecoderGraphError> {
         self.activate_decoder_state(state)?;
         self.populate_cross_attention_cache(audio)
     }
+}
+
+impl Seq2SeqDecoder for CohereDecoderGraphRuntime {
+    type Error = CohereDecoderGraphError;
 
     fn append(
         &mut self,
         tokens: &[u32],
         past: usize,
+        _step_index: usize,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error> {
         self.compute_step_output(tokens, past)
     }

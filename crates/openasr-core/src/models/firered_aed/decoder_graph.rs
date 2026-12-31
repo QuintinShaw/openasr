@@ -424,15 +424,12 @@ fn invalid(reason: impl Into<String>) -> FireRedDecoderError {
     }
 }
 
-impl Seq2SeqDecoder for FireRedDecoderGraphRuntime {
-    type Audio = FireRedEncoderOutput;
-    type Error = FireRedDecoderError;
-
+impl FireRedDecoderGraphRuntime {
     fn prepare(
         &mut self,
-        audio: &Self::Audio,
+        audio: &FireRedEncoderOutput,
         state: Seq2SeqDecoderState,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), FireRedDecoderError> {
         validate_state(self.metadata, state)?;
         state
             .cross_attention
@@ -456,11 +453,16 @@ impl Seq2SeqDecoder for FireRedDecoderGraphRuntime {
         self.decoder_state = state;
         self.project_cross_attention(&audio.rows, audio.frame_count)
     }
+}
+
+impl Seq2SeqDecoder for FireRedDecoderGraphRuntime {
+    type Error = FireRedDecoderError;
 
     fn append(
         &mut self,
         tokens: &[u32],
         past: usize,
+        _step_index: usize,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error> {
         let [token] = tokens else {
             return Err(invalid("FireRed requires one BOS or generated token"));
@@ -809,7 +811,8 @@ pub(crate) fn run_firered_aed_decoder_greedy_with_runtime(
         .map_err(|error| FireRedDecoderError::InvalidInput {
             reason: error.to_string(),
         })?;
-    let mut session = Seq2SeqDecodeSession::start(runtime, audio, state)?;
+    let mut session =
+        Seq2SeqDecodeSession::start(runtime, |decoder| decoder.prepare(audio, state))?;
     let max_generated_tokens = decode_budget.max_generated_tokens;
     let config = BuiltinSeq2SeqDecodePolicyConfigInput {
         initial_prompt_tokens: vec![metadata.sos_token_id],

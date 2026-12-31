@@ -106,7 +106,8 @@ pub(crate) fn run_moonshine_decoder_short_form_with_runtime(
             ),
         });
     }
-    let mut step_executor = Seq2SeqDecodeSession::start(runtime, encoder_output, state)?;
+    let mut step_executor =
+        Seq2SeqDecodeSession::start(runtime, |decoder| decoder.prepare(encoder_output, state))?;
     let config = BuiltinSeq2SeqDecodePolicyConfigInput {
         initial_prompt_tokens: prompt_tokens,
         eot_token_id: metadata.eos_token_id,
@@ -677,15 +678,12 @@ impl MoonshineDecoderGraphRuntime {
     }
 }
 
-impl Seq2SeqDecoder for MoonshineDecoderGraphRuntime {
-    type Audio = MoonshineEncoderOutput;
-    type Error = MoonshineDecoderGraphError;
-
+impl MoonshineDecoderGraphRuntime {
     fn prepare(
         &mut self,
-        audio: &Self::Audio,
+        audio: &MoonshineEncoderOutput,
         state: Seq2SeqDecoderState,
-    ) -> Result<(), Self::Error> {
+    ) -> Result<(), MoonshineDecoderGraphError> {
         use crate::capacity::topology::StateKind;
         state
             .self_attention
@@ -711,11 +709,16 @@ impl Seq2SeqDecoder for MoonshineDecoderGraphRuntime {
         }
         Ok(())
     }
+}
+
+impl Seq2SeqDecoder for MoonshineDecoderGraphRuntime {
+    type Error = MoonshineDecoderGraphError;
 
     fn append(
         &mut self,
         tokens: &[u32],
         past: usize,
+        _step_index: usize,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error> {
         let [token] = tokens else {
             return Err(invalid(

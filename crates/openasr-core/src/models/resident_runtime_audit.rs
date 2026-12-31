@@ -419,18 +419,6 @@ fn resident_inventory_set() -> BTreeSet<(String, String, String)> {
             "models/cohere_v2/weight_owner.rs",
             "CohereV2WeightOwnerActorPool",
         ),
-        (
-            "models/whisper/ggml_executor.rs",
-            "WhisperDecoderRuntimePool",
-        ),
-        (
-            "models/whisper/ggml_executor.rs",
-            "WhisperEncoderRuntimePool",
-        ),
-        (
-            "models/whisper/ggml_executor.rs",
-            "WhisperUnifiedRuntimePool",
-        ),
     ] {
         inventory.insert((
             path.to_string(),

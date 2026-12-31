@@ -1998,19 +1998,6 @@ mod pool {
         }
     }
 
-    pub(crate) fn call_session_async<K, R, O>(
-        checkout: SessionCheckout<K, R>,
-        operation: impl FnOnce(&mut R) -> O + Send + 'static,
-    ) -> Result<SessionCall<K, R, O>, Error>
-    where
-        K: Clone + Eq + Hash + Send + 'static,
-        R: 'static,
-        O: Send + 'static,
-    {
-        let reply = checkout.submit(operation, |_| true)?;
-        Ok(SessionCall { reply, checkout })
-    }
-
     pub(crate) fn call_session_fallible_async<K, R, O, E>(
         checkout: SessionCheckout<K, R>,
         operation: impl FnOnce(&mut R) -> Result<O, E> + Send + 'static,
@@ -2596,13 +2583,13 @@ mod pool {
                     )
                     .unwrap();
                 let _threads = install_request_inference_threads_override(Some(3));
-                call_session_async(first, move |grant| {
+                call_session_fallible_async(first, move |grant| {
                     wait.recv_timeout(Duration::from_secs(5)).unwrap();
-                    (
+                    Ok::<_, Error>((
                         **grant,
                         request_inference_threads_override(),
                         thread::current().id(),
-                    )
+                    ))
                 })
                 .unwrap()
             };
@@ -2610,7 +2597,7 @@ mod pool {
             let id = second.call_mut(|_| thread::current().id()).unwrap();
             assert_eq!(pool.usage_for_test(), (0, 0));
             release.send(()).unwrap();
-            let (built, submitted, first_id) = pending.join().unwrap();
+            let (built, submitted, first_id) = pending.join().unwrap().unwrap();
             assert_ne!(first_id, id);
             assert_eq!((built, submitted), (2, Some(3)));
             let warm = checkout(&pool, "key", 32);

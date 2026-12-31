@@ -20,8 +20,9 @@ Families are onboarded across several orchestration shapes:
 
 - `Seq2SeqEncoderDecoder` — Whisper (hand-written reference, the bit-identity
   regression gate), Cohere Transcribe (data-driven composer), Moonshine
-  (dedicated graphs with shared stage ownership), FireRedASR-AED (Conformer
-  encoder + Transformer decoder, no CTC branch, dedicated executor).
+  (dedicated waveform and rotary-attention graphs), FireRedASR-AED (Conformer
+  encoder + Transformer decoder, no CTC branch). These families share stage
+  ownership and a width-one decode session.
 - `LlmDecoder` — Qwen3-ASR, FunASR-Nano, FireRedASR2-LLM, MiMo-ASR, and
   MOSS-Transcribe-Diarize share a serial session and a single backend KV
   buffer per sequence. The admitted graph policy selects a growing or fixed

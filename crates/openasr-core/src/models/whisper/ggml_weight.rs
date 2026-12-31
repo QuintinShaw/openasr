@@ -103,14 +103,6 @@ pub(super) enum PersistentTensorUpload<F> {
 }
 
 impl<F: AsRef<[f32]>> PersistentTensorUpload<F> {
-    pub(super) fn bytes(&self) -> usize {
-        match self {
-            Self::F16(_, values, _) => std::mem::size_of_val(&values[..]),
-            Self::F32(_, values, _) => std::mem::size_of_val(values.as_ref()),
-            Self::Bytes(_, values, _) => values.len(),
-        }
-    }
-
     pub(super) fn upload(
         self,
         arena: &mut GgmlStaticTensorArena,

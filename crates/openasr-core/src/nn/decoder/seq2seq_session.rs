@@ -1,28 +1,20 @@
 //! Width-one decode over a thread-affine backend. Only the backend owns KV.
 
 use crate::ggml_runtime::GgmlSelectionEvidenceRef;
-use crate::models::seq2seq_decoder_state::Seq2SeqDecoderState;
 use crate::models::seq2seq_greedy_decode::{
     Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeStepExecutor, Seq2SeqGreedyDecodeStepInput,
     Seq2SeqGreedyDecodeStepLogitsOutput,
 };
 
 pub(crate) trait Seq2SeqDecoder {
-    type Audio: ?Sized;
     type Error: std::fmt::Display;
-
-    /// Reset the self-attention history and project the encoder output once.
-    fn prepare(
-        &mut self,
-        audio: &Self::Audio,
-        state: Seq2SeqDecoderState,
-    ) -> Result<(), Self::Error>;
 
     /// Append the prompt or one token, returning logits for the final position.
     fn append(
         &mut self,
         tokens: &[u32],
         past: usize,
+        step_index: usize,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error>;
 
     fn take_compute_evidence(&mut self) -> Option<GgmlSelectionEvidenceRef>;
@@ -31,13 +23,19 @@ pub(crate) trait Seq2SeqDecoder {
 pub(crate) struct Seq2SeqDecodeSession<'a, D>(&'a mut D);
 
 impl<'a, D: Seq2SeqDecoder> Seq2SeqDecodeSession<'a, D> {
+    /// Project the encoder output and initialize a new backend sequence.
     pub(crate) fn start(
         decoder: &'a mut D,
-        audio: &D::Audio,
-        state: Seq2SeqDecoderState,
+        prepare: impl FnOnce(&mut D) -> Result<(), D::Error>,
     ) -> Result<Self, D::Error> {
-        decoder.prepare(audio, state)?;
-        Ok(Self(decoder))
+        prepare(decoder)?;
+        Ok(Self::prepared(decoder))
+    }
+
+    /// Adopt a sequence whose cross attention was already prepared for a
+    /// family-specific probe. Generation still starts with a complete prompt.
+    pub(crate) fn prepared(decoder: &'a mut D) -> Self {
+        Self(decoder)
     }
 }
 
@@ -46,15 +44,9 @@ impl<D: Seq2SeqDecoder> Seq2SeqGreedyDecodeStepExecutor for Seq2SeqDecodeSession
         &mut self,
         input: Seq2SeqGreedyDecodeStepInput<'_>,
     ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        let (tokens, past) = match input.generated_tokens.split_last() {
-            None => (input.initial_prompt_tokens, 0),
-            Some((last, prior)) => (
-                std::slice::from_ref(last),
-                input.initial_prompt_tokens.len() + prior.len(),
-            ),
-        };
+        let (tokens, past) = step_tokens(&input);
         self.0
-            .append(tokens, past)
+            .append(tokens, past, input.step_index)
             .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
                 reason: error.to_string(),
             })
@@ -65,10 +57,19 @@ impl<D: Seq2SeqDecoder> Seq2SeqGreedyDecodeStepExecutor for Seq2SeqDecodeSession
     }
 }
 
+fn step_tokens<'a>(input: &Seq2SeqGreedyDecodeStepInput<'a>) -> (&'a [u32], usize) {
+    match input.generated_tokens.split_last() {
+        None => (input.initial_prompt_tokens, 0),
+        Some((last, prior)) => (
+            std::slice::from_ref(last),
+            input.initial_prompt_tokens.len() + prior.len(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::seq2seq_decoder_state::Seq2SeqStateAxis;
 
     #[derive(Default)]
     struct Backend {
@@ -77,18 +78,13 @@ mod tests {
     }
 
     impl Seq2SeqDecoder for Backend {
-        type Audio = ();
         type Error = std::convert::Infallible;
-
-        fn prepare(&mut self, _: &(), _: Seq2SeqDecoderState) -> Result<(), Self::Error> {
-            self.prepares += 1;
-            Ok(())
-        }
 
         fn append(
             &mut self,
             tokens: &[u32],
             past: usize,
+            _step_index: usize,
         ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Self::Error> {
             self.appends.push((tokens.to_vec(), past));
             Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
@@ -104,18 +100,13 @@ mod tests {
 
     #[test]
     fn prepares_once_and_appends_only_the_new_token_after_prefill() {
-        let axis = Seq2SeqStateAxis {
-            logical_positions: 4,
-            resident_positions: 4,
-            hard_position_cap: 4,
-        };
-        let state = Seq2SeqDecoderState {
-            self_attention: axis,
-            cross_attention: axis,
-        };
         let mut backend = Backend::default();
         for prompt in [&[10, 11][..], &[20]] {
-            let mut session = Seq2SeqDecodeSession::start(&mut backend, &(), state).unwrap();
+            let mut session = Seq2SeqDecodeSession::start(&mut backend, |decoder| {
+                decoder.prepares += 1;
+                Ok(())
+            })
+            .unwrap();
             for (step_index, generated_tokens) in
                 [&[][..], &[30], &[30, 31]].into_iter().enumerate()
             {
