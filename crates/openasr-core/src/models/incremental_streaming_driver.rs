@@ -24,6 +24,9 @@ use crate::{NativeAsrSession, RealtimeAudioFrame, StreamingPartialGranularity, T
 // arrives; this is not permission to drop undecoded audio from the final.
 const DEFAULT_TOKEN_INCREMENTAL_WINDOW_MS: u64 = 30_000;
 pub(crate) const STREAMING_PARTIAL_PROMPT_TAIL_WORDS: usize = 32;
+// A UTF-8 byte can produce at most one byte-level BPE token. One additional
+// token is reserved for the separator when this tail follows a user prompt.
+pub(crate) const STREAMING_PROMPT_TAIL_TOKEN_LIMIT: usize = 128;
 const STREAMING_WARM_UP_AUDIO_MS: usize = 1_000;
 const SAMPLES_PER_MS_16KHZ: usize = 16;
 // Three seconds gives short snapshots enough speech context to avoid turning
@@ -823,11 +826,14 @@ impl IncrementalStreamingTranscriptDriver {
         if context.is_empty() {
             return None;
         }
-        // For CJK (no whitespace) this is one "word" = the whole sentence, which is
-        // exactly the desired prompt; for latin it's the last `tail_words` words.
         let words: Vec<&str> = context.split_whitespace().collect();
         let start = words.len().saturating_sub(tail_words);
-        Some(words[start..].join(" "))
+        let tail = words[start..].join(" ");
+        let mut byte_start = tail.len().saturating_sub(STREAMING_PROMPT_TAIL_TOKEN_LIMIT);
+        while !tail.is_char_boundary(byte_start) {
+            byte_start += 1;
+        }
+        Some(tail[byte_start..].to_owned())
     }
 
     fn decode_display_window(

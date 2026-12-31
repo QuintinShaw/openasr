@@ -4,6 +4,48 @@ use crate::RealtimeAudioFormat;
 type Commit = (u64, u64, String);
 
 #[test]
+fn no_space_prompt_is_bounded() {
+    let mut driver = IncrementalStreamingTranscriptDriver::new(
+        "test",
+        "test",
+        "utt",
+        "seg",
+        0,
+        Box::new(|_, _, _| unreachable!()),
+    )
+    .with_partial_prompt_tail_words(Some(32));
+    let tokens = (0..=u8::MAX)
+        .map(|byte| {
+            (
+                crate::models::gpt2_bpe::bytes_to_unicode(&[byte]),
+                u32::from(byte),
+            )
+        })
+        .collect();
+    for text in ["中文".repeat(100), "日本語".repeat(100)] {
+        driver.prompt_context = text.clone();
+        let tail = driver.partial_prompt_tail().unwrap();
+        assert!(tail.len() <= STREAMING_PROMPT_TAIL_TOKEN_LIMIT);
+        assert!(tail.chars().count() > 32);
+        assert!(text.ends_with(&tail));
+        let encoded = crate::models::gpt2_bpe::encode_prompt_text(
+            &tail,
+            &tokens,
+            &Default::default(),
+            "test",
+        )
+        .unwrap();
+        assert!(encoded.len() <= STREAMING_PROMPT_TAIL_TOKEN_LIMIT);
+    }
+    let english = std::iter::repeat_n("cat", 32).collect::<Vec<_>>().join(" ");
+    driver.prompt_context = english.clone();
+    assert_eq!(
+        driver.partial_prompt_tail().as_deref(),
+        Some(english.as_str())
+    );
+}
+
+#[test]
 fn continuous_audio_is_finally_decoded_without_loss() {
     use std::sync::{Arc, Mutex};
     for window in [1_000, 30_000] {
