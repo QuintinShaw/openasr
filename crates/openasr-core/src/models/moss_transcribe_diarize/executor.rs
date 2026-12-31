@@ -51,17 +51,14 @@ use crate::models::prepared_runtime_cache::{
 };
 use crate::models::runtime_cache_coordinator::PackContentKey;
 use crate::models::seq2seq_greedy_decode::{
-    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStepExecutor,
-    Seq2SeqGreedyDecodeStepInput, Seq2SeqGreedyDecodeStepLogitsOutput,
-    Seq2SeqGreedyDecodeStopReason,
+    Seq2SeqGreedyDecodeError, Seq2SeqGreedyDecodeResult, Seq2SeqGreedyDecodeStopReason,
 };
 use crate::models::system_memory_owner::{
     SystemMemoryAllocationOutcome, SystemMemoryAllocationQuote,
     SystemMemoryAllocationTransactionError, SystemMemoryCapacity, SystemMemoryOwner,
 };
 use crate::nn::causal_lm::{
-    Qwen3AsrHostKvCacheOwner, Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError,
-    Qwen3AsrPromptTokenInput,
+    Qwen3AsrKvCacheCapacity, Qwen3AsrKvCacheCapacityError, Qwen3AsrPromptTokenInput,
 };
 
 pub(super) mod cpu;
@@ -423,94 +420,6 @@ const MOSS_TD_EXECUTOR_ID: &str = crate::arch::MOSS_TD_EXECUTOR_COMPONENT_ID;
 const MOSS_TD_STREAMING_EXECUTOR_ID: &str =
     "moss-transcribe-diarize-ggml-snapshot-streaming-executor-v1";
 
-struct MossTdGreedyStepExecutor<'a> {
-    decoder: &'a mut MossTdDecoderRuntime,
-    layer_kv_caches: Qwen3AsrHostKvCacheOwner,
-    kv_capacity: Qwen3AsrKvCacheCapacity,
-    prompt_input: Option<Qwen3AsrPromptTokenInput>,
-    cache_prompt_tokens: usize,
-    /// Explicit cancel/pause/resume control for this decode -- never a
-    /// thread-local. See [`crate::RequestExecutionContext`].
-    control: std::sync::Arc<crate::api::backend::TranscriptionControl>,
-}
-
-impl Seq2SeqGreedyDecodeStepExecutor for MossTdGreedyStepExecutor<'_> {
-    fn decode_step_logits(
-        &mut self,
-        input: Seq2SeqGreedyDecodeStepInput<'_>,
-    ) -> Result<Seq2SeqGreedyDecodeStepLogitsOutput, Seq2SeqGreedyDecodeError> {
-        if let Some(prompt_input) = self.prompt_input.take() {
-            self.cache_prompt_tokens = prompt_input.token_ids.len();
-            let prefill = self
-                .decoder
-                .prefill_token_ids_with_audio(
-                    &prompt_input.token_ids,
-                    &prompt_input.audio_rows,
-                    &prompt_input.audio_positions,
-                    &mut self.layer_kv_caches,
-                    self.kv_capacity,
-                    &self.control,
-                )
-                .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                    reason: error.to_string(),
-                })?;
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: prefill.logits,
-                greedy_token_hint: prefill.greedy_token_hint,
-            });
-        }
-        let last_token = input.generated_tokens.last().copied().ok_or_else(|| {
-            Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "moss-transcribe-diarize generated token history is unexpectedly empty"
-                    .to_string(),
-            }
-        })?;
-        let cache_position = self
-            .cache_prompt_tokens
-            .checked_add(input.generated_tokens.len())
-            .and_then(|total| total.checked_sub(1))
-            .ok_or_else(|| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: "moss-transcribe-diarize decode cache position underflowed".to_string(),
-            })?;
-        if let Some(token_id) = self
-            .decoder
-            .decode_step_reused_top1(
-                last_token,
-                cache_position,
-                &self.layer_kv_caches,
-                self.kv_capacity,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?
-        {
-            return Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-                logits: Vec::new(),
-                greedy_token_hint: Some(token_id),
-            });
-        }
-        let logits = self
-            .decoder
-            .decode_step(
-                last_token,
-                cache_position,
-                &mut self.layer_kv_caches,
-                self.kv_capacity,
-            )
-            .map_err(|error| Seq2SeqGreedyDecodeError::DecoderStepFailed {
-                reason: error.to_string(),
-            })?;
-        Ok(Seq2SeqGreedyDecodeStepLogitsOutput {
-            logits,
-            greedy_token_hint: None,
-        })
-    }
-
-    fn take_compute_evidence(&mut self) -> Option<crate::ggml_runtime::GgmlSelectionEvidenceRef> {
-        self.decoder.take_compute_evidence()
-    }
-}
-
 /// Upstream `_compute_audio_token_length`'s per-chunk audio-token count: how
 /// many post-merge adaptor tokens one Whisper-encoder chunk of `chunk_samples`
 /// raw 16kHz samples produces, given `token_stride` (`hop_length` * the
@@ -867,16 +776,8 @@ struct MossTdDecodeOutput {
     stop_reason: Seq2SeqGreedyDecodeStopReason,
 }
 
-/// Runs the ChatML+audio-splice prompt embedding through the cached, resident
-/// decoder runtime for this pack+backend: prefill, then the shared greedy
-/// decode driver through to `<|im_end|>` (or the fail-closed token budget),
-/// returning the trimmed decode text. Mirrors `firered_aed::executor`'s
-/// `decode_with_cached_runtime`: the runtime (loaded weights + the Qwen
-/// decode graph's reuse machinery) stays resident across calls. Every
-/// per-utterance host KV cache is allocated fresh at the exact logical span;
-/// the device arena/graph remains at the stable session-envelope reserve and
-/// is logically reset by the next prefill. `release_session_scoped_buffers`
-/// below drops poisoned resident state and CPU-only scratch before reuse.
+/// Decode a ChatML prompt on the cached decoder; speaker and timestamp tokens
+/// are interpreted by the caller, not by the serial attention session.
 #[allow(clippy::too_many_arguments)]
 fn run_moss_td_decoder_with_runtime(
     decoder: &mut MossTdDecoderRuntime,
@@ -906,17 +807,11 @@ fn run_moss_td_decoder_with_runtime(
         audio_positions: audio_pad_positions.to_vec(),
     };
 
-    let layer_kv_caches = decoder
-        .new_kv_caches(kv_capacity)
-        .map_err(|reason| MossTdExecutorError::DecoderFailed { reason })?;
-    let mut step_executor = MossTdGreedyStepExecutor {
-        decoder,
-        layer_kv_caches,
-        kv_capacity,
-        prompt_input: Some(prompt_input),
-        cache_prompt_tokens: 0,
-        control: Arc::clone(&control),
-    };
+    let mut step_executor = decoder
+        .serial_session(prompt_input, kv_capacity, &control)
+        .map_err(|error| MossTdExecutorError::DecoderFailed {
+            reason: error.to_string(),
+        })?;
     let config = BuiltinSeq2SeqDecodePolicyConfigInput {
         initial_prompt_tokens: decode_prompt_token_ids.to_vec(),
         eot_token_id: tokenizer.im_end_token_id,
@@ -944,7 +839,7 @@ fn run_moss_td_decoder_with_runtime(
     // runtime goes back into the cache -- unconditionally, on both success
     // and failure, so a failed decode never leaves session-scoped memory in
     // the cached runtime.
-    step_executor.decoder.release_session_scoped_buffers();
+    decoder.release_session_scoped_buffers();
     let result = match result {
         Ok(result) => result,
         // Budget exhausted before `<|im_end|>`: preserve the generated prefix
@@ -1203,7 +1098,6 @@ impl MossTdGgmlExecutor {
                 || {
                     let runtime = MossTdDecoderRuntime::new_with_prepared_state_from_preflight(
                         &preflight,
-                        prepared.decoder_metadata,
                         Arc::clone(&prepared.decoder_plan),
                         Arc::clone(&prepared.logits_head),
                         Arc::clone(&prepared.token_embedding),
@@ -1298,7 +1192,6 @@ impl MossTdGgmlExecutor {
                     })?;
                     let decoder = MossTdDecoderRuntime::new_with_prepared_state_from_preflight(
                         &preflight,
-                        prepared.decoder_metadata,
                         Arc::clone(&prepared.decoder_plan),
                         Arc::clone(&prepared.logits_head),
                         Arc::clone(&prepared.token_embedding),

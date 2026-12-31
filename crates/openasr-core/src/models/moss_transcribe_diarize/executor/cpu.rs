@@ -259,7 +259,6 @@ impl Cache {
                 })?;
                 let decoder = MossTdDecoderRuntime::new_with_prepared_state_from_preflight(
                     p,
-                    prepared.decoder_metadata,
                     Arc::clone(&prepared.decoder_plan),
                     Arc::clone(&prepared.logits_head),
                     Arc::clone(&prepared.token_embedding),
