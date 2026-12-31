@@ -1929,7 +1929,7 @@ mod tests {
     }
 
     /// Exact, ASR-independent hypothesis emitter for the locked diarization
-    /// corpus. Unlike `OPENASR_DIARIZE_DEBUG`, this runs the same production
+    /// corpus. Unlike `OPENASR_DIAGNOSTICS=tokens`, this runs the same production
     /// recording-level module directly and writes full-precision raw turns.
     /// Corpus scoring and the DER threshold are a separate gate: naming this
     /// an emitter prevents a successful inference run from being mistaken for

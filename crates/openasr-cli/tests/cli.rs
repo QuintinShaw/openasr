@@ -2916,7 +2916,7 @@ fn native_file_window_preserves_completed_outputs_and_stops_after_write_failure(
         std::fs::write(&sentinel, b"existing").unwrap();
         let mut command = openasr();
         command
-            .env("OPENASR_TIMING", "1")
+            .env("OPENASR_DIAGNOSTICS", "timing")
             .arg("transcribe")
             .args(&files)
             .args(["--model", "cohere-transcribe-2.0-nano:q4_k", "--model-pack"])
@@ -2971,7 +2971,7 @@ fn offline_inventory_queries_keep_internal_diagnostics_off_stderr() {
             .env("OPENASR_OFFLINE", "1")
             // Keep backend diagnostics visible: an accidental Metal probe
             // on a query must fail this test even with a quiet CLI default.
-            .env("OPENASR_LOG_GGML_BACKEND_INIT", "1")
+            .env("OPENASR_DIAGNOSTICS", "graph")
             .args(args)
             .assert()
             .success()
@@ -2986,7 +2986,7 @@ fn recommend_checks_one_exact_pack_offline_without_installing_or_calibrating() {
         let mut cmd = openasr_with_home(home.path());
         cmd.env("OPENASR_OFFLINE", "1")
             .env_remove("OPENASR_GGML_BACKEND")
-            .env_remove("OPENASR_LOG_GGML_BACKEND_INIT")
+            .env_remove("OPENASR_DIAGNOSTICS")
             .args(["recommend", "--json"])
             .args(args);
         cmd
@@ -3981,7 +3981,7 @@ fn transcribe_rejects_saved_default_model_when_unknown_family_ref_is_present() {
 #[test]
 fn doctor_reports_native_backend_line() {
     openasr()
-        .env_remove("OPENASR_LOG_GGML_BACKEND_INIT")
+        .env_remove("OPENASR_DIAGNOSTICS")
         .arg("doctor")
         .assert()
         .success()

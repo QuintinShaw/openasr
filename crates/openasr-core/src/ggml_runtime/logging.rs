@@ -1,4 +1,4 @@
-use super::{env_var_truthy, ffi};
+use super::ffi;
 use std::{
     cell::Cell,
     ffi::{CStr, c_char, c_int, c_void},
@@ -12,7 +12,7 @@ use std::{
 pub fn configure_cli_logging() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        if !env_var_truthy("OPENASR_LOG_GGML_BACKEND_INIT") {
+        if !crate::stage_timing::diagnostics().graph {
             // SAFETY: static callback, no borrowed state or user data.
             unsafe { ffi::ggml_log_set(log_message, std::ptr::null_mut()) };
         }
@@ -40,6 +40,46 @@ unsafe extern "C" fn log_message(level: c_int, text: *const c_char, _: *mut c_vo
         // SAFETY: ggml supplies a NUL-terminated string for the callback's duration.
         let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
         let _ = std::io::stderr().lock().write_all(bytes);
+    }
+}
+
+#[test]
+fn graph_diagnostics_controls_native_logging() {
+    type Callback = unsafe extern "C" fn(c_int, *const c_char, *mut c_void);
+    unsafe extern "C" {
+        fn ggml_log_get(callback: *mut Option<Callback>, data: *mut *mut c_void);
+    }
+    unsafe extern "C" fn sentinel(_: c_int, _: *const c_char, _: *mut c_void) {}
+    const CHILD: &str = "OPENASR_LOGGING_TEST_CHILD";
+    if let Some(expected) = std::env::var_os(CHILD) {
+        // The callback is process-global; this branch only runs in a child process.
+        unsafe { ffi::ggml_log_set(sentinel, std::ptr::null_mut()) };
+        configure_cli_logging();
+        let mut callback: Option<Callback> = None;
+        let mut data = std::ptr::null_mut();
+        unsafe { ggml_log_get(&mut callback, &mut data) };
+        let retained =
+            callback.is_some_and(|callback| std::ptr::fn_addr_eq(callback, sentinel as Callback));
+        assert_eq!(retained, expected == "graph");
+        return;
+    }
+    for (categories, expected) in [("", "quiet"), ("timing", "quiet"), ("graph", "graph")] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ggml_runtime::logging::graph_diagnostics_controls_native_logging",
+                "--nocapture",
+            ])
+            .env(CHILD, expected)
+            .env("OPENASR_DIAGNOSTICS", categories)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 }
 

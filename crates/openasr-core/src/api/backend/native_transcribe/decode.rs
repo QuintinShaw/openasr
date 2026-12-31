@@ -143,7 +143,7 @@ pub(super) fn run_native_transcription_impl(
         speaker_plan,
         selected_family.adapter_id,
     )?;
-    // OPENASR_TIMING=1 detail: model-pack path validation + gguf metadata/
+    // OPENASR_DIAGNOSTICS=timing detail: model-pack path validation + gguf metadata/
     // tensor-index preflight + family/adapter selection, i.e. everything
     // above this point in the request path. Nested inside the coarse
     // `inference` stage the caller (`run_native_transcription`) already logs
@@ -809,7 +809,7 @@ pub(super) fn run_native_transcription_impl(
                 if let Some(fallback) = slice_execution_fallback {
                     degraded_slice_fallbacks.push((slice_index, fallback));
                 }
-                // OPENASR_TIMING=1 detail: per-longform-slice decode time.
+                // OPENASR_DIAGNOSTICS=timing detail: per-longform-slice decode time.
                 // Coarse by default (only the whole-request `inference` stage
                 // is logged unconditionally) since a long recording can chunk
                 // into many slices -- one line per slice would be noisy for

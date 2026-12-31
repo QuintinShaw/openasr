@@ -5,7 +5,6 @@ pub(crate) mod backend_memory;
 pub(crate) mod backend_memory_admission;
 mod cpu_graph;
 mod decode_conformance;
-mod env_flags;
 mod logging;
 pub use logging::configure_cli_logging;
 mod execution_telemetry;
@@ -104,7 +103,6 @@ pub use decode_conformance::{
     run_diagnostic_decode_conformance_suite, run_diagnostic_four_quadrant_exact_route_probe,
     run_diagnostic_layer1_exact_route_probe, run_diagnostic_layer2_exact_route_probe,
 };
-pub(crate) use env_flags::env_var_truthy;
 pub use execution_telemetry::{
     GgmlExecutionNodeSample, GgmlExecutionPlacementSummary, GgmlExecutionTelemetryCollector,
     GgmlExecutionTelemetryGuard,

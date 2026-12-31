@@ -121,7 +121,7 @@ pub fn format_request_context_line(
 }
 
 /// Logs [`format_request_context_line`]'s output as an unconditional (not
-/// `OPENASR_TIMING`-gated) `daemon.log` line -- request-context is baseline
+/// `OPENASR_DIAGNOSTICS=timing`-gated) `daemon.log` line -- request-context is baseline
 /// observability, not opt-in profiling, matching `stage=ggml_backend` and
 /// `stage=host_system`'s always-on posture.
 #[allow(clippy::too_many_arguments)]
