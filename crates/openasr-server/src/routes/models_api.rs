@@ -269,6 +269,7 @@ pub(crate) fn activate_default_model_blocking(
     let _activation_activity =
         (runtime.backend == BackendKind::Native).then(NativeActivityGuard::enter);
 
+    #[cfg(any(test, feature = "test-support"))]
     runtime
         .model_pack_path
         .inject_activation_failure(ModelActivationFailpoint::PackVerification)?;
@@ -280,6 +281,7 @@ pub(crate) fn activate_default_model_blocking(
                 "default model pack is not a verified activation pack: {error}"
             ))
         })?;
+    #[cfg(any(test, feature = "test-support"))]
     runtime
         .model_pack_path
         .inject_activation_failure(ModelActivationFailpoint::CandidateResolution)?;
@@ -413,32 +415,42 @@ impl NativeActivationContext<'_> {
                 facts.exact_lane().candidate().placement,
             ),
         );
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::QuoteObservation)?;
         let quote = resolved_activation.quote().map_err(|reason| {
             ApiError::BadRequest(format!("default model activation quote failed: {reason}"))
         })?;
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::BrokerReservation)?;
         let reservation = quote.reserve(services.as_ref()).map_err(|reason| {
             ApiError::BadRequest(format!("default model activation reserve failed: {reason}"))
         })?;
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::NativeMaterialization)?;
         let guard = NativeActivationGuard::stage(runtime, identity, reservation);
+        #[cfg(any(test, feature = "test-support"))]
+        let injected = runtime
+            .model_pack_path
+            .selection_write_fault()
+            .map(|fault| facts.with_write_fault_for_test(fault));
+        #[cfg(any(test, feature = "test-support"))]
+        let facts = injected.as_ref().unwrap_or(facts);
         let result = facts.attest_and_commit(
             self.home,
             self.pack,
             self.preference.clone(),
             self.mode,
-            runtime.model_pack_path.selection_write_fault(),
             |facts| self.attest(facts, pin_lane, guard.reservation.context()),
         );
         guard.finish(result)?;
 
+        #[cfg(any(test, feature = "test-support"))]
         runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::DurableCommitBeforeLivePublish)?;
@@ -475,6 +487,7 @@ impl NativeActivationContext<'_> {
         if self.runtime.backend != BackendKind::Native {
             return Ok(identity);
         }
+        #[cfg(any(test, feature = "test-support"))]
         self.runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::FirstComputeAttestation)?;
@@ -494,6 +507,7 @@ impl NativeActivationContext<'_> {
         if let Some(snapshot) = probe {
             validate_native_activation_probe(snapshot, plan, lane)?;
         }
+        #[cfg(any(test, feature = "test-support"))]
         self.runtime
             .model_pack_path
             .inject_activation_failure(ModelActivationFailpoint::Reconciliation)?;

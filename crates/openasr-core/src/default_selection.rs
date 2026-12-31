@@ -1,7 +1,6 @@
 //! The checksummed V2 record is the sole authority for the default model.
 
 use std::{
-    cell::Cell,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -36,21 +35,25 @@ fn selection_write_lock() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+#[cfg(any(test, feature = "testing"))]
+use std::cell::Cell;
+
+#[cfg(any(test, feature = "testing"))]
 thread_local! {
     static PERSIST_COMMIT_FAILPOINT: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Test-only failpoint for activation persist. Production never enables this.
-#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 pub fn set_persist_commit_failpoint_for_test(enabled: bool) {
     PERSIST_COMMIT_FAILPOINT.with(|flag| flag.set(enabled));
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn persist_commit_failpoint_enabled() -> bool {
     PERSIST_COMMIT_FAILPOINT.with(Cell::get)
 }
 
-#[doc(hidden)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultSelectionWriteFault {
     BeforeStagingWrite,
@@ -65,13 +68,6 @@ static RECOVERY_FAIL_AFTER_EVIDENCE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 pub(crate) fn set_recovery_fail_after_evidence(enabled: bool) {
     RECOVERY_FAIL_AFTER_EVIDENCE.store(enabled, Ordering::SeqCst);
-}
-
-fn recovery_fail_after_evidence() -> bool {
-    #[cfg(test)]
-    return RECOVERY_FAIL_AFTER_EVIDENCE.load(Ordering::SeqCst);
-    #[cfg(not(test))]
-    false
 }
 
 struct SelectionFileLock {
@@ -717,6 +713,7 @@ pub fn persist_detailed(
         quant_preference,
         None,
         "auto",
+        #[cfg(any(test, feature = "testing"))]
         None,
         None,
     )
@@ -733,32 +730,14 @@ pub fn persist_activation_detailed(
     architecture_id: &str,
     execution_intent: &crate::device::execution_policy::ExecutionIntent,
 ) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
-    persist_activation_detailed_with_fault(
-        home,
-        pack,
-        quant_preference,
-        architecture_id,
-        execution_intent,
-        None,
-    )
-}
-
-#[doc(hidden)]
-pub fn persist_activation_detailed_with_fault(
-    home: &Path,
-    pack: &InstalledPack,
-    quant_preference: QuantPreference,
-    architecture_id: &str,
-    execution_intent: &crate::device::execution_policy::ExecutionIntent,
-    fault: Option<DefaultSelectionWriteFault>,
-) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     persist_activation_detailed_if_generation(
         home,
         pack,
         quant_preference,
         architecture_id,
         execution_intent,
-        fault,
+        #[cfg(any(test, feature = "testing"))]
+        None,
         None,
     )
 }
@@ -772,7 +751,7 @@ pub(crate) fn persist_activation_detailed_if_generation(
     quant_preference: QuantPreference,
     architecture_id: &str,
     execution_intent: &crate::device::execution_policy::ExecutionIntent,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
     expected_generation: Option<u64>,
 ) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     let execution_intent = execution_intent_to_v2_wire(execution_intent);
@@ -782,6 +761,7 @@ pub(crate) fn persist_activation_detailed_if_generation(
         quant_preference,
         Some(architecture_id),
         &execution_intent,
+        #[cfg(any(test, feature = "testing"))]
         fault,
         expected_generation,
     )
@@ -793,7 +773,7 @@ fn persist_detailed_with_activation_metadata(
     quant_preference: QuantPreference,
     architecture_id: Option<&str>,
     execution_intent: &str,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
     expected_generation: Option<u64>,
 ) -> Result<DefaultSelectionCommitOutcome, DefaultSelectionError> {
     let _lock = selection_write_lock();
@@ -806,6 +786,7 @@ fn persist_detailed_with_activation_metadata(
             reason: "durable default selection changed during startup reconciliation".to_string(),
         });
     }
+    #[cfg(any(test, feature = "testing"))]
     if persist_commit_failpoint_enabled() {
         return Ok(DefaultSelectionCommitOutcome::NotCommitted {
             reason: "injected persist failure".to_string(),
@@ -837,12 +818,18 @@ fn persist_detailed_with_activation_metadata(
             });
         }
     };
+    #[cfg(any(test, feature = "testing"))]
     if fault == Some(DefaultSelectionWriteFault::BeforeStagingWrite) {
         return Ok(DefaultSelectionCommitOutcome::NotCommitted {
             reason: "injected failure before V2 staging write".to_string(),
         });
     }
-    match persist_v2_record_unlocked_with_fault(home, record, fault) {
+    match persist_v2_record_unlocked_impl(
+        home,
+        record,
+        #[cfg(any(test, feature = "testing"))]
+        fault,
+    ) {
         Ok(_) => {}
         Err(error) => {
             return Ok(DefaultSelectionCommitOutcome::NotCommitted {
@@ -915,7 +902,8 @@ pub fn recover_corrupt_v2_detailed(
             })
         })?;
     crate::atomic_file::sync_parent_dir_best_effort(&evidence);
-    if recovery_fail_after_evidence() {
+    #[cfg(test)]
+    if RECOVERY_FAIL_AFTER_EVIDENCE.load(Ordering::SeqCst) {
         return Err(DefaultSelectionError::Corrupt {
             path,
             reason: "injected recovery failure after evidence copy".to_string(),
@@ -940,7 +928,12 @@ pub fn recover_corrupt_v2_detailed(
             path: active_model_selection_v2_path(home),
             reason: source.to_string(),
         })?;
-    persist_v2_record_without_generation(home, &record)?;
+    persist_v2_record_without_generation(
+        home,
+        &record,
+        #[cfg(any(test, feature = "testing"))]
+        None,
+    )?;
     Ok(DefaultSelectionRecoveryOutcome::Committed {
         record,
         evidence_path: evidence,
@@ -1030,13 +1023,18 @@ fn persist_v2_record_unlocked(
     home: &Path,
     record: ActiveModelSelectionV2,
 ) -> Result<ActiveModelSelectionV2, DefaultSelectionError> {
-    persist_v2_record_unlocked_with_fault(home, record, None)
+    persist_v2_record_unlocked_impl(
+        home,
+        record,
+        #[cfg(any(test, feature = "testing"))]
+        None,
+    )
 }
 
-fn persist_v2_record_unlocked_with_fault(
+fn persist_v2_record_unlocked_impl(
     home: &Path,
     mut record: ActiveModelSelectionV2,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
 ) -> Result<ActiveModelSelectionV2, DefaultSelectionError> {
     record.schema_version = ACTIVE_MODEL_SELECTION_V2_SCHEMA_VERSION;
     record.selection_generation = next_generation(home)?;
@@ -1048,21 +1046,19 @@ fn persist_v2_record_unlocked_with_fault(
             reason: format!("cannot serialize selection: {source}"),
         })?;
     record.validate(&active_model_selection_v2_path(home))?;
-    persist_v2_record_without_generation_with_fault(home, &record, fault)?;
+    persist_v2_record_without_generation(
+        home,
+        &record,
+        #[cfg(any(test, feature = "testing"))]
+        fault,
+    )?;
     Ok(record)
 }
 
 fn persist_v2_record_without_generation(
     home: &Path,
     record: &ActiveModelSelectionV2,
-) -> Result<(), DefaultSelectionError> {
-    persist_v2_record_without_generation_with_fault(home, record, None)
-}
-
-fn persist_v2_record_without_generation_with_fault(
-    home: &Path,
-    record: &ActiveModelSelectionV2,
-    fault: Option<DefaultSelectionWriteFault>,
+    #[cfg(any(test, feature = "testing"))] fault: Option<DefaultSelectionWriteFault>,
 ) -> Result<(), DefaultSelectionError> {
     std::fs::create_dir_all(home).map_err(|source| {
         DefaultSelectionError::Pull(PullError::Io {
@@ -1076,6 +1072,13 @@ fn persist_v2_record_without_generation_with_fault(
             path: path.clone(),
             reason: format!("cannot serialize selection: {source}"),
         })?;
+    #[cfg(not(any(test, feature = "testing")))]
+    let write = crate::atomic_file::write_file_atomically_detailed(
+        &path,
+        &contents,
+        crate::atomic_file::AtomicFileMode::Default,
+    );
+    #[cfg(any(test, feature = "testing"))]
     let write = match fault {
         Some(DefaultSelectionWriteFault::BeforeStagingSync) => {
             crate::atomic_file::write_file_atomically_detailed_with_failpoint(

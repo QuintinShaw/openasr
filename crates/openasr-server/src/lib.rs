@@ -1417,10 +1417,9 @@ pub struct ActiveRuntimeSlot {
     /// other as a model switch (for example, the two tracks of a meeting).
     /// Both sides still close the durable-commit versus live-publication race.
     activation_barrier: Arc<RwLock<()>>,
-    /// Test-only failpoint honored inside the shipped
-    /// [`crate::realtime::probe_native_activation`]. Production leaves this
-    /// unset so live warmup runs.
+    #[cfg(any(test, feature = "test-support"))]
     activation_probe_failpoint: Arc<RwLock<Option<Result<(), String>>>>,
+    #[cfg(any(test, feature = "test-support"))]
     activation_failpoint: Arc<RwLock<Option<ModelActivationFailpoint>>>,
     #[cfg(test)]
     activation_materialization_gate: Arc<std::sync::Mutex<Option<ActivationMaterializationGate>>>,
@@ -1453,7 +1452,7 @@ impl Drop for BootAttestationGuard {
     }
 }
 
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelActivationFailpoint {
     PackVerification,
@@ -1470,6 +1469,7 @@ pub enum ModelActivationFailpoint {
     DurableCommitBeforeLivePublish,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ModelActivationFailpoint {
     const fn label(self) -> &'static str {
         match self {
@@ -1635,7 +1635,9 @@ impl ActiveRuntimeSlot {
                 checked_file: None,
             })),
             activation_barrier: Arc::new(RwLock::new(())),
+            #[cfg(any(test, feature = "test-support"))]
             activation_probe_failpoint: Arc::new(RwLock::new(None)),
+            #[cfg(any(test, feature = "test-support"))]
             activation_failpoint: Arc::new(RwLock::new(None)),
             #[cfg(test)]
             activation_materialization_gate: Arc::default(),
@@ -1814,10 +1816,11 @@ impl ActiveRuntimeSlot {
             .as_ref()
             .and_then(|binding| binding.attested_identity.clone())
     }
+}
 
-    /// Inject a result into the shipped activation probe. Production leaves
-    /// this unset. Tests use it so set-default still enters
-    /// `probe_native_activation` instead of short-circuiting in the caller.
+#[cfg(any(test, feature = "test-support"))]
+impl ActiveRuntimeSlot {
+    /// Override only the probe result, not the enclosing activation transaction.
     pub fn set_activation_probe_failpoint(&self, result: Option<Result<(), String>>) {
         *self
             .activation_probe_failpoint

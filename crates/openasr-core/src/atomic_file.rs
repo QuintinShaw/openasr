@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 static ATOMIC_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AtomicFileFailpoint {
     BeforeSync,
@@ -34,6 +35,7 @@ pub(crate) fn set_atomic_file_failpoint(failpoint: Option<AtomicFileFailpoint>) 
     ATOMIC_FILE_FAILPOINT.with(|current| current.set(value));
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn failpoint_before_sync(explicit: Option<AtomicFileFailpoint>) -> io::Result<()> {
     if explicit == Some(AtomicFileFailpoint::BeforeSync) {
         return Err(io::Error::other("injected failure before staging sync"));
@@ -45,6 +47,7 @@ fn failpoint_before_sync(explicit: Option<AtomicFileFailpoint>) -> io::Result<()
     Ok(())
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn failpoint_before_replace(explicit: Option<AtomicFileFailpoint>) -> io::Result<()> {
     if explicit == Some(AtomicFileFailpoint::BeforeReplace) {
         return Err(io::Error::other(
@@ -60,6 +63,7 @@ fn failpoint_before_replace(explicit: Option<AtomicFileFailpoint>) -> io::Result
     Ok(())
 }
 
+#[cfg(any(test, feature = "testing"))]
 fn failpoint_after_replace(explicit: Option<AtomicFileFailpoint>) -> io::Result<()> {
     if explicit == Some(AtomicFileFailpoint::AfterReplace) {
         return Err(io::Error::other(
@@ -89,13 +93,14 @@ pub(crate) fn write_file_atomically_detailed(
     write_file_atomically_detailed_with(&RealAtomicFileSystem, path, contents, mode)
 }
 
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn write_file_atomically_detailed_with_failpoint(
     path: &Path,
     contents: &[u8],
     mode: AtomicFileMode,
     failpoint: AtomicFileFailpoint,
 ) -> Result<AtomicWriteOutcome, AtomicWriteError> {
-    write_file_atomically_detailed_with_injected(
+    write_file_atomically_detailed_impl(
         &RealAtomicFileSystem,
         path,
         contents,
@@ -241,15 +246,22 @@ fn write_file_atomically_detailed_with(
     contents: &[u8],
     mode: AtomicFileMode,
 ) -> Result<AtomicWriteOutcome, AtomicWriteError> {
-    write_file_atomically_detailed_with_injected(fs, path, contents, mode, None)
+    write_file_atomically_detailed_impl(
+        fs,
+        path,
+        contents,
+        mode,
+        #[cfg(any(test, feature = "testing"))]
+        None,
+    )
 }
 
-fn write_file_atomically_detailed_with_injected(
+fn write_file_atomically_detailed_impl(
     fs: &impl AtomicFileSystem,
     path: &Path,
     contents: &[u8],
     mode: AtomicFileMode,
-    failpoint: Option<AtomicFileFailpoint>,
+    #[cfg(any(test, feature = "testing"))] failpoint: Option<AtomicFileFailpoint>,
 ) -> Result<AtomicWriteOutcome, AtomicWriteError> {
     let temp_path = atomic_temp_path(path);
     let result = (|| {
@@ -263,14 +275,19 @@ fn write_file_atomically_detailed_with_injected(
         file.write_all(contents)
             .map_err(AtomicWriteError::NotCommitted)?;
         file.flush().map_err(AtomicWriteError::NotCommitted)?;
+        #[cfg(any(test, feature = "testing"))]
         failpoint_before_sync(failpoint).map_err(AtomicWriteError::NotCommitted)?;
         file.sync_all().map_err(AtomicWriteError::NotCommitted)?;
         drop(file);
+        #[cfg(any(test, feature = "testing"))]
         failpoint_before_replace(failpoint).map_err(AtomicWriteError::NotCommitted)?;
         fs.rename(&temp_path, path)
             .map_err(AtomicWriteError::NotCommitted)?;
 
+        #[cfg(any(test, feature = "testing"))]
         let mut warning = failpoint_after_replace(failpoint).err();
+        #[cfg(not(any(test, feature = "testing")))]
+        let mut warning = None;
         if warning.is_none() && mode == AtomicFileMode::OwnerOnly {
             warning = fs.set_owner_only_permissions(path).err();
         }

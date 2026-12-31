@@ -3418,14 +3418,12 @@ fn default_activation_rejects_mismatched_contract_and_evidence_before_persist() 
     let other = resolve("different-pull:q4".to_string());
     let preference = QuantPreference::pinned(&pack.quant);
     let mode = DefaultModelActivationMode::PersistSelection;
-    let mismatch = other.facts().attest_and_commit::<String>(
-        home,
-        &pack,
-        preference.clone(),
-        mode,
-        None,
-        |_| panic!("a mismatched pack must not be probed"),
-    );
+    let mismatch =
+        other
+            .facts()
+            .attest_and_commit::<String>(home, &pack, preference.clone(), mode, |_| {
+                panic!("a mismatched pack must not be probed")
+            });
     assert_eq!(
         mismatch.unwrap_err(),
         "activation attestation contract identity mismatch"
@@ -3433,7 +3431,7 @@ fn default_activation_rejects_mismatched_contract_and_evidence_before_persist() 
     let mismatch =
         candidate
             .facts()
-            .attest_and_commit::<String>(home, &pack, preference, mode, None, |_| {
+            .attest_and_commit::<String>(home, &pack, preference, mode, |_| {
                 Ok(other.facts().identity())
             });
     assert_eq!(

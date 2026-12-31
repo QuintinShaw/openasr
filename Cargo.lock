@@ -1836,6 +1836,7 @@ dependencies = [
  "hex",
  "mime",
  "openasr-core",
+ "openasr-server",
  "rcgen",
  "rustls",
  "serde",

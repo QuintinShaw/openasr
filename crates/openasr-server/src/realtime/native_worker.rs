@@ -1419,6 +1419,7 @@ pub(crate) async fn probe_native_activation(
     preferences_home: Option<PathBuf>,
     reservation_context: Option<openasr_core::ActivationReservationContext>,
 ) -> Result<Option<openasr_core::NativeExecutionReceiptSnapshot>, ApiError> {
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(failpoint) = runtime.model_pack_path.activation_probe_failpoint() {
         return failpoint.map(|()| None).map_err(ApiError::BadRequest);
     }

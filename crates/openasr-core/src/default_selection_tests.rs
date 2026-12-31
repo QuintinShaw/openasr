@@ -77,6 +77,38 @@ fn resolve_is_unset_with_no_config_and_no_pointer() {
 }
 
 #[test]
+fn persist_failure_keeps_the_previous_generation_and_allows_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let pack = write_installed_pack(home, "whisper-small", "q8_0", "q8");
+    persist(home, &pack, QuantPreference::Auto).unwrap();
+    let before = read_active_model_selection_v2(home).unwrap().unwrap();
+    let commit = || persist_detailed(home, &pack, QuantPreference::pinned(&pack.quant));
+    set_persist_commit_failpoint_for_test(true);
+    let failed = commit();
+    set_persist_commit_failpoint_for_test(false);
+    assert!(matches!(
+        failed.unwrap(),
+        DefaultSelectionCommitOutcome::NotCommitted { .. }
+    ));
+    assert_eq!(
+        read_active_model_selection_v2(home).unwrap().unwrap(),
+        before
+    );
+    assert!(matches!(
+        commit().unwrap(),
+        DefaultSelectionCommitOutcome::V2Committed
+    ));
+    assert_eq!(
+        read_active_model_selection_v2(home)
+            .unwrap()
+            .unwrap()
+            .selection_generation,
+        before.selection_generation + 1
+    );
+}
+
+#[test]
 fn activation_reconciliation_compares_generation_before_any_selection_write() {
     use crate::device::execution_policy::ExecutionIntent;
     let temp = tempfile::tempdir().unwrap();
